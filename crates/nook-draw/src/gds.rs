@@ -123,6 +123,8 @@ fn css(c: u32) -> String {
 
 /// 標籤最多畫幾個（太多字畫了也看不清，還拖慢）
 const MAX_LABELS: usize = 300;
+/// 上方提示（放大看細節、已截斷）的基線：在格線座標那一列（基線 11）下面
+const NOTE_Y: f64 = 28.0;
 const FONT_PX: f64 = 10.0;
 
 fn font() -> String {
@@ -423,6 +425,8 @@ impl Frame<'_> {
             });
         }
         let f = font();
+        // 已畫標籤占的框（左、上、右、下）；疊到的就不畫，先到的留著
+        let mut used: Vec<[f64; 4]> = vec![];
         for t in self
             .texts
             .iter()
@@ -431,6 +435,20 @@ impl Frame<'_> {
         {
             let (x, y) = self.px(h, t.at);
             if (0.0..=w).contains(&x) && (0.0..=h).contains(&y) {
+                let s = m.measure(t.text, &f);
+                let r = [
+                    x + 2.0,
+                    y - 2.0 - s.ascent,
+                    x + 2.0 + s.width,
+                    y - 2.0 + s.descent,
+                ];
+                if used
+                    .iter()
+                    .any(|u| r[0] < u[2] && u[0] < r[2] && r[1] < u[3] && u[1] < r[3])
+                {
+                    continue;
+                }
+                used.push(r);
                 out.push(Prim::Text {
                     text: t.text.to_string(),
                     x: x + 2.0,
@@ -491,7 +509,7 @@ impl Frame<'_> {
             out.push(Prim::Text {
                 text: "放大看細節".into(),
                 x: w - 8.0,
-                y: 16.0,
+                y: NOTE_Y,
                 font: f.clone(),
                 color: css(c.muted),
                 align: TextAlign::Right,
@@ -502,7 +520,7 @@ impl Frame<'_> {
             out.push(Prim::Text {
                 text: "已截斷（檔案太大，只畫了前面一部分）".into(),
                 x: 8.0,
-                y: 16.0,
+                y: NOTE_Y,
                 font: f,
                 color: css(c.muted),
                 align: TextAlign::Left,
@@ -778,5 +796,51 @@ mod tests {
         let _ = layer_color(i16::MIN, i16::MIN);
         let cs: std::collections::HashSet<u32> = (1..=6).map(|l| layer_color(l, 0)).collect();
         assert_eq!(cs.len(), 6, "相鄰的層不能同色");
+    }
+
+    #[test]
+    fn overlapping_labels_keep_the_first() {
+        let texts = [
+            Label {
+                layer: 0,
+                at: [10, 10],
+                text: "first",
+            },
+            Label {
+                layer: 0,
+                at: [12, 11],
+                text: "covered",
+            },
+            Label {
+                layer: 0,
+                at: [200, 200],
+                text: "far",
+            },
+        ];
+        let f = Frame {
+            x0: 0.0,
+            y0: 0.0,
+            db_per_px: 1.0,
+            db_in_user: 0.001,
+            unit: "µm",
+            layers: &[(68, 20)],
+            visible: &[true],
+            points: &[],
+            polygons: &[],
+            dots: &[],
+            texts: &texts,
+            truncated: false,
+            crowded: false,
+        };
+        let got: Vec<String> = f
+            .prims(400.0, 300.0, &C, &FixedWidthMeasurer)
+            .into_iter()
+            .filter_map(|p| match p {
+                Prim::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(got.iter().any(|t| t == "first") && got.iter().any(|t| t == "far"));
+        assert!(!got.iter().any(|t| t == "covered"));
     }
 }
