@@ -1426,7 +1426,8 @@ fn strip_html(s: &str, figs: &mut Vec<String>, audio: &HashMap<String, Option<St
 }
 
 /// 舊頁裡沒包 `<figure>` 的 SVG（wiki runner 直接寫進頁的數線、流程圖，網站照畫）：
-/// 只認自己一行開頭、`</svg>` 收尾前沒有空行的；內文中間提到 `<svg>`、沒收尾的都不動
+/// 只認頂格一行開頭（縮排的 markdown 當程式碼）、`</svg>` 收尾前沒有空行、沒有巢狀的；
+/// 內文中間提到 `<svg>`、沒收尾的都不動
 fn line_svgs(s: &str, figs: &mut Vec<String>) -> String {
     let mut out = String::with_capacity(s.len());
     let (mut from, mut at) = (0, 0);
@@ -1435,9 +1436,7 @@ fn line_svgs(s: &str, figs: &mut Vec<String>) -> String {
     while let Some(k) = s[at..].find("<svg") {
         let i = at + k;
         at = i + "<svg".len();
-        let head = s[..i].trim_end_matches([' ', '\t']);
-        if !(head.is_empty() || head.ends_with('\n'))
-            || !s[at..].starts_with([' ', '\t', '\r', '\n', '>'])
+        if !(i == 0 || s[..i].ends_with('\n')) || !s[at..].starts_with([' ', '\t', '\r', '\n', '>'])
         {
             continue;
         }
@@ -1455,6 +1454,11 @@ fn line_svgs(s: &str, figs: &mut Vec<String>) -> String {
         });
         if let Some(b) = blank {
             at = b;
+            continue;
+        }
+        // 巢狀的 svg：第一個 </svg> 是裡面那張的，整段當文字留著（不畫半張、不留半截標籤）
+        if s[at..close].contains("<svg") {
+            at = close;
             continue;
         }
         out.push_str(&s[from..i]);
@@ -1982,7 +1986,7 @@ mod tests {
         // 舊頁行首的裸 SVG（多行、後面一行斜體圖說）：照畫，圖說用 <title>
         let svg = "<svg viewBox=\"0 0 9 9\" role=\"img\" aria-labelledby=\"n-title\">\n<title id=\"n-title\">數線</title><g><text>i &lt; MIN</text></g>\n</svg>";
         let (got, figs) = prepare(
-            &format!("- 在範圍外：`i < MIN`\n\n{svg}\n\n*圖說：上下兩條*\n\n  <svg><g/></svg>\n"),
+            &format!("- 在範圍外：`i < MIN`\n\n{svg}\n\n*圖說：上下兩條*\n\n<svg><g/></svg>\n"),
             &t(),
             &Default::default(),
         );
@@ -1993,10 +1997,14 @@ mod tests {
                 && !got.contains("<svg"),
             "{got}"
         );
-        // 行首但沒收尾、收尾前有空行、<svgx>：都當內文留著
+        // 不在行首、縮排（markdown 的程式碼）、沒收尾、收尾前有空行、巢狀、<svgx>：都當內文留著
         for md in [
+            "前文 <svg><g/></svg> 後文",
+            "    <svg><g/></svg>",
+            "  <svg><g/></svg>",
             "<svg> 是向量圖\n\n後文",
             "<svg viewBox=\"0 0 9 9\">\n\n說明</svg>",
+            "<svg><svg><g/></svg></svg>",
             "<svgx>\n</svg>",
         ] {
             let (got, figs) = prepare(md, &t(), &Default::default());
