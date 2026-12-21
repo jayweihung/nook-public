@@ -1,0 +1,104 @@
+package org.quarktech.nook
+
+import android.graphics.Typeface
+import android.text.TextUtils
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.BaseAdapter
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** Wiki 的分類樹（同桌面左欄的「探索」）。樹、排法、哪些資料夾展開都在 nook-jni 的 wiki.rs，這裡只畫看得到的列 */
+internal class WikiTree(private val act: NookActivity) {
+    /** 還沒拿到是 null */
+    private var rows: JSONArray? = null
+    private var here = ""
+    private var loading = false
+    /** 登出一次加一：上一個帳號送出的回來就丟掉 */
+    private var epoch = 0
+    var note: String? = null
+        private set
+
+    private fun dp(n: Int) = act.dp(n)
+    private fun rows(toggle: String) { rows = JSONObject(NativeNook.wikiTreeRows(toggle)).optJSONArray("rows") }
+
+    /** 拿整站的樹（拿過就不做）；done 的參數是樹到了要重畫的那頁，沒有是 null */
+    fun load(done: (JSONObject?) -> Unit) {
+        if (loading || rows != null) return
+        loading = true; note = "載入分類中…"
+        val e = epoch
+        act.pics.execute {
+            val j = JSONObject(NativeNook.wikiTree())
+            act.ui.post {
+                if (act.isDestroyed || !act.signedIn || e != epoch) return@post
+                loading = false; note = null
+                if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
+                if (j.has("error")) note = "拿不到分類：" + j.optString("error") else { rows(""); adapter.notifyDataSetChanged() } // 浮出的樹開著也要補上
+                done(j.optJSONObject("page"))
+            }
+        }
+    }
+
+    fun reset() { epoch++; rows = null; loading = false; note = null; here = "" }
+
+    /** now 是開著的那頁（標出來，它的資料夾已經展開） */
+    fun view(now: String, top: View): View {
+        here = now
+        head.removeAllViews(); head.addView(top)
+        if (rows != null) rows("")
+        adapter.notifyDataSetChanged()
+        (list.parent as? ViewGroup)?.removeView(list)
+        // 畫面會把底部的系統列加在最外層的內距上，外面包一層
+        return LinearLayout(act).apply { addView(list, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)) }
+    }
+
+    private val adapter = object : BaseAdapter() {
+        override fun getCount() = rows?.length() ?: 0
+        override fun getItem(i: Int): JSONObject = rows!!.getJSONObject(i)
+        override fun getItemId(i: Int) = i.toLong()
+        override fun isEnabled(i: Int) = false // 整列自己接點擊，箭頭才分得開
+
+        override fun getView(i: Int, old: View?, parent: ViewGroup): View {
+            val r = getItem(i)
+            val v = old as? LinearLayout ?: LinearLayout(act).apply {
+                gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(48)
+                background = act.ripple(0)
+                addView(act.icon(R.drawable.ic_chevron_right, act.col(R.color.muted)).apply { setPadding(dp(11), dp(15), dp(11), dp(15)) }, LinearLayout.LayoutParams(dp(40), dp(48)))
+                addView(act.text("", 16f, act.col(R.color.fg)).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(8), 0, dp(8)) },
+                    LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            }
+            val arrow = v.getChildAt(0); val title = v.getChildAt(1) as TextView
+            val slug = r.getString("slug"); val folder = r.getBoolean("folder"); val open = r.getBoolean("open")
+            // 太深就不再往右縮，字才放得下
+            v.setPadding(dp(8 + 16 * r.getInt("depth").coerceAtMost(6)), 0, dp(16), 0)
+            val toggle = View.OnClickListener { rows(slug); notifyDataSetChanged() }
+            arrow.visibility = if (folder) View.VISIBLE else View.INVISIBLE; arrow.rotation = if (open) 90f else 0f
+            arrow.contentDescription = if (folder) (if (open) "收起 " else "展開 ") + r.getString("title") else null
+            arrow.setOnClickListener(if (folder) toggle else null); arrow.isClickable = folder
+            title.text = r.getString("title")
+            val on = slug == here
+            title.setTextColor(act.col(if (on) R.color.accent else R.color.fg))
+            title.typeface = if (on) SEMI else Typeface.DEFAULT
+            // 有頁就開；沒有自己那頁的資料夾只收合、展開（同桌面）
+            v.setOnClickListener(if (r.getBoolean("page")) View.OnClickListener { act.openWiki(slug, true) } else toggle)
+            return v
+        }
+    }
+
+    private val head by lazy { LinearLayout(act).apply { orientation = LinearLayout.VERTICAL } }
+    private val list by lazy {
+        ListView(act).apply {
+            divider = null; itemsCanFocus = true; clipToPadding = false
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS // 頁首的搜尋框要拿得到焦點
+            setPadding(0, 0, 0, dp(16))
+            addHeaderView(head, null, false)
+            adapter = this@WikiTree.adapter
+        }
+    }
+}

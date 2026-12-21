@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 沒有 androidx 的 AppCompat：用平台的 DeviceDefault；深淺色跟著系統，設定頁選了就由 NookActivity.attachBaseContext 蓋過 -->
+    <style name="Theme.Nook" parent="@android:style/Theme.DeviceDefault.DayNight">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:colorAccent">@color/accent</item>
+    </style>
+</resources>

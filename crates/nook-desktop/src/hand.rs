@@ -1,0 +1,564 @@
+//! 上課黑板下面的「舉手問老師」（#643）：這張問過的每一題、送出一題、盯著老師邊想邊寫到答完。
+//! 規則和 API 在 nook_core::hand（跟手機、網頁同一套），這裡只管計時、輸入框和畫。
+
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable, Sizable};
+use gpui_kit::{
+    div, prelude::*, rgb, AnyElement, Context, FontWeight, ImageSource, MouseButton, Window,
+};
+use nook_core::api::ApiError;
+use nook_core::hand::{self, Ask};
+use nook_core::lesson::lecture_lines;
+
+use crate::lesson::Seat;
+use crate::natasha::{hear, talk_pill, SayBar};
+use crate::theme::{px, tx, Tokens};
+use crate::voice::{Recorder, Speaker};
+use crate::{ui, Root};
+
+/// 多久看一次該不該問進度（真正多久問一次由 Hand::due 管）
+const TICK_MS: u64 = 250;
+/// 念答案時多久看一次念到哪句
+const SAY_MS: u64 = 200;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl Root {
+    /// 翻到這張：換了張就把這張問過的題讀回來（最新一題還沒答完就接著盯）
+    pub(crate) fn hand_open(&mut self, cx: &mut Context<Self>) {
+        let (Some(api), Some(s)) = (self.api.clone(), self.classroom.seat.as_mut()) else {
+            return;
+        };
+        let Some(key) = s.slide().map(|x| hand::slide_key(s.lesson_id(), x)) else {
+            return;
+        };
+        if !s.hand.open(key.clone()) {
+            return;
+        }
+        s.hand_retry = None;
+        s.answer.clear();
+        // 換了張從頭看
+        (s.page, s.follow) = Default::default();
+        let tutor = s.tutor.clone();
+        cx.spawn(async move |this, cx| {
+            let (a, t, k) = (api.clone(), tutor.clone(), key.clone());
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.slide_asks(&t, &k) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                let Some(s) = r.classroom.seat.as_mut().filter(|s| s.tutor == tutor) else {
+                    return;
+                };
+                match got {
+                    Ok(list) => s.hand.loaded(&key, list),
+                    Err(ApiError::Unauthorized) => return r.expired(),
+                    // 讀不到（沒權限、沒網路）：照樣能舉手，只是沒有舊的
+                    Err(_) => s.hand.loaded(&key, Vec::new()),
+                }
+                r.hand_tick(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 按「舉手」：打開輸入框（Enter 送出）
+    fn hand_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(s) = self.classroom.seat.as_mut() else {
+            return;
+        };
+        if s.hand_q.is_some() {
+            return;
+        }
+        let q = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("看不懂哪裡？直接問老師（Enter 送出）")
+        });
+        let sub = cx.subscribe_in(&q, window, |r, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                r.hand_send_input(window, cx);
+            }
+        });
+        q.update(cx, |q, cx| q.focus(window, cx));
+        s.hand_q = Some(q);
+        s._hand_sub = Some(sub);
+        cx.notify();
+    }
+
+    fn hand_send_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(q) = self.classroom.seat.as_ref().and_then(|s| s.hand_q.clone()) else {
+            return;
+        };
+        let raw = q.read(cx).value().to_string();
+        if self.hand_send(raw, cx) {
+            q.update(cx, |q, cx| q.set_value("", window, cx));
+        }
+    }
+
+    /// 送出一題（輸入框、延伸問題、再送一次都走這裡）；回有沒有送
+    pub(crate) fn hand_send(&mut self, raw: String, cx: &mut Context<Self>) -> bool {
+        let (Some(api), Some(s)) = (self.api.clone(), self.classroom.seat.as_mut()) else {
+            return false;
+        };
+        let Some(q) = s.hand.can_send(&raw) else {
+            return false;
+        };
+        let Some(slide) = s.slide().cloned() else {
+            return false;
+        };
+        let line = u32::try_from(s.line).ok();
+        let (key, tutor) = (s.hand.key.clone(), s.tutor.clone());
+        s.hand.sending();
+        s.hand_retry = None;
+        // 問新的：上一題的答案不念了
+        s.answer.clear();
+        if s.answering {
+            self.seat_quiet();
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (a, t, k, qq) = (api.clone(), tutor.clone(), key.clone(), q.clone());
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.ask_tutor(&t, &k, &slide, &qq, line) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                let Some(s) = r.classroom.seat.as_mut().filter(|s| s.tutor == tutor) else {
+                    return;
+                };
+                match got {
+                    Ok((id, err)) => {
+                        s.hand.sent(&key, id, q, err);
+                        s.follow = s.hand.key == key;
+                    }
+                    Err(ApiError::Unauthorized) => return r.expired(),
+                    Err(e) => {
+                        s.hand.send_failed(&key, hand::send_failure(&e));
+                        if s.hand.key == key {
+                            s.hand_retry = Some(q);
+                        }
+                    }
+                }
+                r.hand_tick(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// 盯著一題時每 TICK_MS 看一次，到時間就問進度；不盯了、離開這堂就停
+    fn hand_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.classroom.seat.as_mut() else {
+            return;
+        };
+        if s.hand_ticking || !s.hand.watching() {
+            return;
+        }
+        s.hand_ticking = true;
+        let tutor = s.tutor.clone();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(TICK_MS))
+                .await;
+            let go = this.update(cx, |r, cx| {
+                let s = r.classroom.seat.as_mut().filter(|s| s.tutor == tutor)?;
+                // 問太多次不盯了：due 自己停，畫面要更新
+                let id = s.hand.due(now_ms());
+                match r.api.clone().filter(|_| s.hand.watching()) {
+                    Some(api) => Some((api, s.hand.key.clone(), id)),
+                    None => {
+                        s.hand_ticking = false;
+                        cx.notify();
+                        None
+                    }
+                }
+            });
+            let Ok(Some((api, key, id))) = go else {
+                // 離開這堂（seat 換了）：新的那堂自己會開。答完的字晚一拍才排好，多跟一下再放手
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let _ = this.update(cx, |r, _| {
+                    let s = r.classroom.seat.as_mut();
+                    if let Some(s) = s.filter(|s| s.tutor == tutor && !s.hand.watching()) {
+                        s.follow = false;
+                    }
+                });
+                return;
+            };
+            let Some(id) = id else { continue };
+            let (a, t) = (api.clone(), tutor.clone());
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.ask_poll(&t, id) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                let Some(s) = r.classroom.seat.as_mut().filter(|s| s.tutor == tutor) else {
+                    return;
+                };
+                match got {
+                    Ok(st) => s.hand.status(&key, id, st, now_ms()),
+                    Err(_) => s.hand.status_failed(&key, id, now_ms()),
+                }
+                let say = s.hand.take_say();
+                r.hand_say(say, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 舉手的答案寫好了：用老師的聲音念，講解先停。不在這頁、正在錄音就先不念（控制列可以按念）
+    fn hand_say(&mut self, say: Vec<String>, cx: &mut Context<Self>) {
+        let Some(s) = self.classroom.seat.as_mut().filter(|_| !say.is_empty()) else {
+            return;
+        };
+        (s.answer, s.answer_at) = (say, 0);
+        if self.section == crate::Section::Classroom && s.hand_rec.is_none() {
+            self.answer_seek(0, cx);
+        }
+    }
+
+    /// 答案從第 i 句念到最後（上一句、下一句、重聽、點一句）；老師的講解先停
+    pub(crate) fn answer_seek(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(s) = self.classroom.seat.as_ref() else {
+            return;
+        };
+        if i >= s.answer.len() || !crate::theme::look().voice || self.classroom.mute.is_some() {
+            return;
+        }
+        let rest = s.answer[i..].to_vec();
+        self.lecture_hold(cx);
+        for (k, line) in rest.into_iter().enumerate() {
+            self.lecture_say(line, (i + k) as u64 + 1);
+        }
+        let Some(s) = self.classroom.seat.as_mut() else {
+            return;
+        };
+        (s.answer_at, s.answering) = (i, true);
+        s.answer_no += 1;
+        let no = s.answer_no;
+        cx.notify();
+        // 控制列跟著正在念的那句走，念完、停掉就收
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(SAY_MS))
+                .await;
+            let more = this.update(cx, |r, cx| {
+                let (Some(s), Some(sp)) = (r.classroom.seat.as_mut(), r.classroom.speaker.as_ref())
+                else {
+                    return false;
+                };
+                if !s.answering || s.answer_no != no {
+                    return false;
+                }
+                match sp.take_error() {
+                    Some(None) => {
+                        r.expired();
+                        return false;
+                    }
+                    Some(e) => r.classroom.mute = e,
+                    None => {}
+                }
+                let at = sp
+                    .now()
+                    .map_or(s.answer_at, |t| (t as usize).saturating_sub(1));
+                let on = sp.speaking();
+                if (at, on) != (s.answer_at, true) {
+                    (s.answer_at, s.answering) = (at, on);
+                    cx.notify();
+                }
+                on
+            });
+            if !matches!(more, Ok(true)) {
+                return;
+            }
+        })
+        .detach();
+    }
+
+    /// 答案暫停／繼續；念完了按就從頭再念
+    pub(crate) fn answer_pause(&mut self, cx: &mut Context<Self>) {
+        let on = (self.classroom.seat.as_ref()).is_some_and(|s| s.answering);
+        match self.classroom.speaker.as_ref().filter(|_| on) {
+            Some(sp) => {
+                sp.pause(!sp.paused());
+                cx.notify();
+            }
+            None => self.answer_seek(0, cx),
+        }
+    }
+
+    /// 念答案的控制列（同 Natasha）；念不出來就寫原因（有字幕的張寫在字幕下面）
+    fn answer_bar(&self, s: &Seat, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if s.answer.is_empty() || !crate::theme::look().voice {
+            return None;
+        }
+        if let Some(m) = &self.classroom.mute {
+            let shown = (s.slide()).is_some_and(|x| !lecture_lines(x).is_empty());
+            return (!shown).then(|| small(m.clone(), t.muted).into_any_element());
+        }
+        let bar = SayBar {
+            id: "hand-say",
+            script: &s.answer,
+            at: s.answer_at,
+            speaking: s.answering,
+            paused: (self.classroom.speaker.as_ref()).is_some_and(Speaker::paused),
+            seek: Self::answer_seek,
+            pause: Self::answer_pause,
+            stop: |r, cx| {
+                r.seat_quiet();
+                cx.notify();
+            },
+        };
+        Some(bar.view(t, cx).into_any_element())
+    }
+
+    /// 按住說話舉手：老師先停下來，才不會錄進去
+    fn hand_talk_down(&mut self, cx: &mut Context<Self>) {
+        let busy = |s: &Seat| s.hand_rec.is_some() || s.hand_hearing || s.hand.asking;
+        if self.api.is_none() || self.classroom.seat.as_ref().is_none_or(busy) {
+            return;
+        }
+        self.lecture_hold(cx);
+        if let Some(s) = self.classroom.seat.as_mut() {
+            s.hand.note = None;
+            s.hand_retry = None;
+            s.hand_rec = Some(Recorder::start());
+        }
+        cx.notify();
+    }
+
+    /// 放開：聽寫完直接送給老師；聽的時候翻了張就不送
+    fn hand_talk_up(&mut self, cx: &mut Context<Self>) {
+        let (Some(api), Some(s)) = (self.api.clone(), self.classroom.seat.as_mut()) else {
+            return;
+        };
+        let Some(rec) = s.hand_rec.take() else {
+            return;
+        };
+        s.hand_hearing = true;
+        let (tutor, key) = (s.tutor.clone(), s.hand.key.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { hear(&a, rec) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                let Some(s) = r.classroom.seat.as_mut().filter(|s| s.tutor == tutor) else {
+                    return;
+                };
+                s.hand_hearing = false;
+                match got {
+                    Ok(_) if s.hand.key != key => {
+                        s.hand.note = Some("翻到別張了，剛剛那句沒送".into())
+                    }
+                    Ok(q) => {
+                        r.hand_send(q, cx);
+                    }
+                    Err(Some(e)) => s.hand.note = Some(e),
+                    Err(None) => return r.expired(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 黑板下面那一區：問過的、正在答的、輸入框
+    pub(crate) fn hand_view(&self, s: &Seat, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let h = &s.hand;
+        let now = now_ms() as i64;
+        let mut d = div()
+            .id("hand")
+            .px(px(24.))
+            .max_w(px(crate::lesson::LINE_W + 48.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(ui::heading("舉手問老師"))
+                    .when(h.loaded && h.asks.is_empty(), |d| {
+                        d.child(small("這張還沒問過", t.muted))
+                    }),
+            );
+        for (i, a) in h.asks.iter().enumerate() {
+            d = d.child(ask_card(i, a, now, t, cx));
+        }
+        d = d.children(self.answer_bar(s, t, cx));
+        // 最新答完的那題有延伸問題：點了直接問
+        let follow = h
+            .asks
+            .last()
+            .filter(|a| a.answer.is_some() && !a.questions.is_empty())
+            .map(|a| a.questions.clone())
+            .unwrap_or_default();
+        if !follow.is_empty() {
+            d = d.child(ui::wrap().gap(px(8.)).children(
+                follow.into_iter().take(3).enumerate().map(|(i, q)| {
+                    let send = q.clone();
+                    ui::chip(("hand-follow", i), q, false, t)
+                        .disabled(h.asking)
+                        .on_click(cx.listener(move |r, _, _, cx| {
+                            r.hand_send(send.clone(), cx);
+                        }))
+                }),
+            ));
+        }
+        if let Some(n) = &h.note {
+            let retry = s.hand_retry.clone();
+            d = d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(small(n.clone(), t.warn))
+                    .children(retry.map(|q| {
+                        Button::new("hand-retry")
+                            .xsmall()
+                            .ghost()
+                            .label("再送一次")
+                            .on_click(cx.listener(move |r, _, _, cx| {
+                                r.hand_send(q.clone(), cx);
+                            }))
+                    })),
+            );
+        }
+        let talk = talk_pill("hand-talk", s.hand_rec.is_some(), s.hand_hearing, t)
+            .when(h.asking, |d| d.opacity(0.5))
+            .tooltip(|w, cx| Tooltip::new("按住滑鼠問老師，放開送出；老師會先停下來").build(w, cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|r, _, _, cx| r.hand_talk_down(cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|r, _, _, cx| r.hand_talk_up(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|r, _, _, cx| r.hand_talk_up(cx)),
+            );
+        d = match &s.hand_q {
+            None => d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("hand-raise")
+                            .small()
+                            .icon(Lucide::Hand)
+                            .label("舉手")
+                            .tooltip("這張看不懂的地方直接問老師；網頁上問過的也會出現在這裡")
+                            .on_click(cx.listener(|r, _, window, cx| r.hand_input(window, cx))),
+                    )
+                    .child(talk),
+            ),
+            Some(q) => d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().child(Input::new(q).small()))
+                    .child(talk)
+                    .child(
+                        Button::new("hand-send")
+                            .small()
+                            .primary()
+                            .label(if h.asking {
+                                "老師在答…"
+                            } else {
+                                "送出"
+                            })
+                            .disabled(h.asking)
+                            .on_click(
+                                cx.listener(|r, _, window, cx| r.hand_send_input(window, cx)),
+                            ),
+                    ),
+            ),
+        };
+        d.into_any_element()
+    }
+}
+
+fn small(s: impl Into<gpui_kit::SharedString>, c: u32) -> gpui_kit::Div {
+    div().text_size(tx(12.)).text_color(rgb(c)).child(s.into())
+}
+
+/// 一題：問的、老師答的（還在跑就寫進度，字淡一點）。回答是 markdown，跟 Natasha 的一樣畫；
+/// 連結只認 App 裡的（Wiki 頁、書、影音、晶片），同網頁
+fn ask_card(
+    i: usize,
+    a: &Ask,
+    now: i64,
+    t: &Tokens,
+    cx: &mut Context<Root>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let me = cx.entity().downgrade();
+    let running = a.running();
+    let words = a.words(now);
+    let failed = a.error.is_some() || (a.live.is_none() && a.answer.is_none());
+    ui::card(t)
+        .id(("hand-ask", i))
+        .p(px(14.))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(
+            div()
+                .text_size(tx(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("你問：{}", a.question)),
+        )
+        .children(
+            a.quote
+                .as_ref()
+                .map(|q| small(format!("指著：{q}"), t.muted)),
+        )
+        .children(a.forward_line().map(|f| small(f, t.accent)))
+        .child(
+            div()
+                .text_size(tx(14.))
+                .text_color(rgb(if running || failed { t.muted } else { t.fg }))
+                .child(
+                    TextView::markdown(("hand-answer", i), words)
+                        .selectable(true)
+                        .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
+                        .on_link_click(move |url, _, window, cx| {
+                            let url = url.to_string();
+                            if nook_core::spot::parse(&url).is_some() {
+                                let _ = me.update(cx, |r, cx| r.natasha_link(&url, window, cx));
+                            }
+                        }),
+                ),
+        )
+}

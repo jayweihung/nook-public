@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>Nook 影片</title>
+<meta http-equiv="Content-Security-Policy" content="{{csp}}">
+</head>
+<body>
+<!-- 熱門影片在 App 裡播。雙大括號的佔位字由 App（Rust）換成核過的網址、id、CSP、腳本。Mac 用 loadHTMLString 掛在 https://org.quarktech.nook/（YouTube 要 Referer，錯誤 153），
+     yt.js 由 App 注入、頁面不放腳本；Windows 照舊 https://nook.app/yt.html 放 yt.js，CSP 也在回應 header。
+     sandbox 不給 popups、top-navigation（#534 審查和資安審查）。
+     外型同 Herdr 熱門影片頁：玻璃外框包影片、下面字卡，背後是背光；樣式在 yt.js（頁面不准樣式），標題、字幕由 App 給、一律當純文字放 -->
+<div class="amb" aria-hidden="true"><i class="base"></i><i class="edge t"></i><i class="edge b"></i><i class="edge l"></i><i class="edge r"></i><div class="aurora"><i></i></div></div>
+<div class="amb" aria-hidden="true"><i class="base"></i><i class="edge t"></i><i class="edge b"></i><i class="edge l"></i><i class="edge r"></i><div class="aurora"><i></i></div></div>
+<div class="dark" aria-hidden="true"></div>
+<div class="layout">
+  <div class="pod mono">
+    <div class="row top"><span><span class="live" aria-hidden="true">●</span> NOW PLAYING<span id="ti"></span></span><button class="tog" id="tog" type="button">字卡 ON</button></div>
+    <div class="shot"><iframe id="v" src="{{src}}" data-id="{{id}}" sandbox="allow-scripts allow-same-origin allow-presentation" allow="autoplay; fullscreen; picture-in-picture" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe></div>
+    <div class="prog" id="prog" aria-hidden="true"></div>
+    <div class="row bot"><span id="meta"></span><span><span class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span> <span id="time">00:00 / --:--</span></span></div>
+  </div>
+  <div class="card"><div class="now" id="now"></div><div class="next" id="next"></div><div class="src mono" id="src"></div></div>
+</div>
+{{scripts}}
+</body>
+</html>

@@ -1,0 +1,710 @@
+//! 舉手問老師（#643）：上課黑板的每一張都能問。規則照網頁 useAsks／seatLearning.pollAsk／askPanel.askBody
+//! （同一支 API、同一個 slide_key 算法，網頁和 App 問過的題互相看得到）；桌面、手機同一份，計時和畫在各平台。
+//!
+//! 流程：翻到這張 → [`Client::slide_asks`]（先收尾再讀）→ [`Hand::loaded`]；送出 → [`Client::ask_tutor`] → [`Hand::sent`]；
+//! 之後各平台每 [`POLL_MS`] 問一次 [`Hand::due`]，有回 id 就 [`Client::ask_poll`] → [`Hand::status`]。
+
+use serde::{Deserialize, Serialize};
+
+use crate::api::{check_detail, Client, Result};
+use crate::classroom::url_seg;
+use crate::lesson::Slide;
+use crate::natasha::Speech;
+
+/// 盯著一題時多久問一次（同網頁 POLL_MS）
+pub const POLL_MS: u64 = 1000;
+/// 沒有額度暫停卻一直沒答完，問幾次就不盯了（同網頁 POLL_MAX，約 6 分鐘）
+pub const POLL_MAX: u32 = 360;
+/// 額度暫停中多久問一次（同網頁 HOLD_POLL_MS）；不算進 POLL_MAX
+pub const HOLD_POLL_MS: u64 = 15_000;
+/// 問題最多幾個字（後端 AskIn.question）
+pub const QUESTION_MAX: usize = 800;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    #[default]
+    Queued,
+    Thinking,
+    Writing,
+    Done,
+    Failed,
+    /// 後端之後加的階段：當成還在跑，照樣問
+    #[serde(other)]
+    Other,
+}
+
+/// 這題問錯科，老師轉給了誰（#821）；還沒轉、舊後端沒這欄都是 None
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Forwarded {
+    /// 轉給的那科（「韓文」）；後端沒給就不寫是哪科
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// GET／POST settle `.../asks/{id}` 回的進度（只取畫面用得到的）
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct AskStatus {
+    pub phase: Phase,
+    #[serde(default)]
+    pub answer: Option<String>,
+    #[serde(default)]
+    pub partial: Option<String>,
+    #[serde(default)]
+    pub ahead: Option<u32>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub doing: Option<String>,
+    /// 額度暫停到什麼時候（ISO UTC）
+    #[serde(default)]
+    pub hold_until: Option<String>,
+    /// 答案好了、老師還在外面找推薦書：繼續問到沒了
+    #[serde(default)]
+    pub more: bool,
+    #[serde(default)]
+    pub questions: Vec<String>,
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    pub forwarded: Option<Forwarded>,
+}
+
+/// 這張問過的一題（GET `.../asks?slide_key=` 的一筆，或剛送出的）
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Ask {
+    pub id: i64,
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub answer: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub quote: Option<String>,
+    /// 回答後的延伸問題（想一想）
+    #[serde(default)]
+    pub questions: Vec<String>,
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    pub forwarded: Option<Forwarded>,
+    /// 正在盯：最新的進度
+    #[serde(skip)]
+    pub live: Option<AskStatus>,
+    /// 等太久不盯了
+    #[serde(skip)]
+    pub gave_up: bool,
+}
+
+#[derive(Deserialize)]
+struct AsksResp {
+    #[serde(default)]
+    asks: Vec<Ask>,
+}
+
+#[derive(Deserialize)]
+struct Sent {
+    id: i64,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AskIn<'a> {
+    slide_key: &'a str,
+    slide_text: &'a str,
+    source: Option<&'a str>,
+    question: &'a str,
+    /// 舉手時老師正講到第幾句（0 起算）：回答從那一句講起
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sentence: Option<u32>,
+}
+
+/// 照 JS 的 `slice(0, n)`（UTF-16 單位）截：跟網頁算出同一把 key；不切開一個字
+fn js_slice(s: &str, n: usize) -> &str {
+    let mut used = 0;
+    for (i, c) in s.char_indices() {
+        used += c.len_utf16();
+        if used > n {
+            return &s[..i];
+        }
+    }
+    s
+}
+
+/// 這張板書的 key（同網頁 SeatBar：`${lessonId ?? 0}:${slide.head}`.slice(0, 64)）
+pub fn slide_key(lesson_id: Option<i64>, s: &Slide) -> String {
+    js_slice(&format!("{}:{}", lesson_id.unwrap_or(0), s.head), 64).to_owned()
+}
+
+/// 送給老師的板書全文（同網頁 colonyBoard.slideText：標題、講解每一格、答案、選項、為什麼、要點，最多 2000 字）
+pub fn slide_text(s: &Slide) -> String {
+    let mut parts: Vec<String> = vec![s.head.clone()];
+    parts.extend(s.blocks.iter().map(|b| format!("{}：{}", b.label, b.text)));
+    parts.extend(s.body.clone());
+    if let Some(q) = &s.quiz {
+        parts.extend(
+            q.choices
+                .iter()
+                .enumerate()
+                .map(|(k, c)| format!("({}) {c}", k + 1)),
+        );
+        parts.extend(q.why.clone());
+    }
+    parts.extend(s.bullets.iter().cloned());
+    let all = parts
+        .into_iter()
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    js_slice(&all, 2000).to_owned()
+}
+
+/// 額度恢復的時間（台北）：今天「14:05」、明天「明天 14:05」、其他「12/22 14:05」（同網頁 holdClock）
+pub fn hold_clock(iso: &str, now_ms: i64) -> Option<String> {
+    let at = crate::trend::iso_ms(iso)? / 1000 + 8 * 3600;
+    let today = (now_ms / 1000 + 8 * 3600).div_euclid(86_400);
+    let day = at.div_euclid(86_400);
+    let hm = format!(
+        "{:02}:{:02}",
+        at.rem_euclid(86_400) / 3600,
+        at.rem_euclid(3600) / 60
+    );
+    Some(match day - today {
+        0 => hm,
+        1 => format!("明天 {hm}"),
+        _ => {
+            let (_, m, d) = crate::trend::civil(day);
+            format!("{m}/{d} {hm}")
+        }
+    })
+}
+
+/// 舉手送不出去那一句：後端給了原話（額度、老師 AI 用完）照寫；403 是這把金鑰不能舉手（只有站長帳號可以）
+pub fn send_failure(e: &crate::api::ApiError) -> String {
+    use crate::api::ApiError;
+    match e {
+        ApiError::Refused(_, d) => d.clone(),
+        ApiError::Http(403) => "這個帳號不能舉手（要站長的帳號）".into(),
+        ApiError::Http(429) => "問得太快了：每分鐘一題、每天 30 題".into(),
+        _ => "舉手沒有送出去，稍後再試".into(),
+    }
+}
+
+/// 還沒答完的那一題現在寫什麼（同網頁 askBody）
+pub fn status_words(s: &AskStatus, now_ms: i64) -> String {
+    match s.phase {
+        Phase::Queued | Phase::Other => {
+            let ahead = s
+                .ahead
+                .filter(|&n| n > 0)
+                .map(|n| format!("（前面還有 {n} 件）"))
+                .unwrap_or_default();
+            match s.hold_until.as_deref().and_then(|h| hold_clock(h, now_ms)) {
+                Some(at) => format!("老師今天能用的 AI 用量用完了，約 {at} 恢復{ahead}——答案出來會自動補上，可以先繼續上課"),
+                None => format!("排隊中{ahead}…"),
+            }
+        }
+        Phase::Thinking => s
+            .doing
+            .as_ref()
+            .map_or("老師在想…".into(), |d| format!("老師{d}…")),
+        Phase::Writing => s.partial.clone().unwrap_or_else(|| "老師在想…".into()),
+        Phase::Done => s.answer.clone().unwrap_or_default(),
+        Phase::Failed => format!(
+            "（老師沒答上來：{}）",
+            s.error.as_deref().unwrap_or("不明原因")
+        ),
+    }
+}
+
+impl Ask {
+    /// 這一題下面寫的字：答案、錯誤、正在盯的進度、不盯了
+    pub fn words(&self, now_ms: i64) -> String {
+        if let Some(a) = self.answer.as_ref().filter(|a| !a.is_empty()) {
+            return a.clone();
+        }
+        if let Some(e) = &self.error {
+            return format!("（老師沒答上來：{e}）");
+        }
+        match &self.live {
+            Some(s) => status_words(s, now_ms),
+            None if self.gave_up => "老師還沒答完，晚點回到這張會自動補上".into(),
+            None => "還沒有回答，回到這張會再看一次".into(),
+        }
+    }
+
+    /// 老師轉給別科時，問題下面那行小字：「轉給韓文老師：問的是助詞」
+    pub fn forward_line(&self) -> Option<String> {
+        fn text(x: &Option<String>) -> Option<&str> {
+            x.as_deref().map(str::trim).filter(|x| !x.is_empty())
+        }
+        let f = self.forwarded.as_ref()?;
+        let why = text(&f.reason).map_or(String::new(), |w| format!("：{w}"));
+        Some(format!("轉給{}老師{why}", text(&f.name).unwrap_or("別科")))
+    }
+
+    /// 還在跑（排隊、想、寫）
+    pub fn running(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|s| !matches!(s.phase, Phase::Done | Phase::Failed))
+    }
+
+    fn merge(&mut self, s: AskStatus) {
+        self.forwarded = s.forwarded.clone().or(self.forwarded.take());
+        if s.phase == Phase::Done {
+            self.answer = s.answer.clone().or(self.answer.take());
+            if !s.questions.is_empty() {
+                self.questions = s.questions.clone();
+            }
+        }
+        if s.phase == Phase::Failed {
+            self.error = Some(s.error.clone().unwrap_or_else(|| "不明原因".into()));
+        }
+        self.live = Some(s);
+    }
+}
+
+/// 這張板書的舉手：問過的每一題（舊的在前）、正在盯哪一題
+#[derive(Debug, Default)]
+pub struct Hand {
+    /// 現在這張的 key（空＝沒有板書）
+    pub key: String,
+    pub asks: Vec<Ask>,
+    /// 歷史讀回來了沒（還沒讀回來時「這張還沒人問過」先不寫）
+    pub loaded: bool,
+    /// 送出中或老師在答：送出鈕鎖住（額度暫停時不鎖）
+    pub asking: bool,
+    /// 送不出去的原因（額度、權限、網路），照後端原話
+    pub note: Option<String>,
+    /// 盯著時剛答完、還沒念的答案（[`Hand::take_say`] 拿走）
+    say: Option<String>,
+    watching: Option<i64>,
+    ticks: u32,
+    next_at: u64,
+}
+
+impl Hand {
+    /// 翻到這張：不同張就清掉、停止盯舊的，回 true＝要去讀這張的歷史
+    pub fn open(&mut self, key: String) -> bool {
+        if key == self.key {
+            return false;
+        }
+        *self = Hand {
+            key,
+            ..Hand::default()
+        };
+        !self.key.is_empty()
+    }
+
+    /// 這張的歷史讀回來（後端新的在前）。換了張才回來的丟掉；讀回來之前就舉了手的，新的留在最後。
+    /// 最新一題還沒答完（沒答案也沒錯誤）就接回去盯
+    pub fn loaded(&mut self, key: &str, mut past: Vec<Ask>) {
+        if key != self.key {
+            return;
+        }
+        past.reverse();
+        past.retain(|p| !self.asks.iter().any(|a| a.id == p.id));
+        let latest = past
+            .last()
+            .filter(|a| a.answer.is_none() && a.error.is_none())
+            .map(|a| a.id);
+        past.append(&mut self.asks);
+        self.asks = past;
+        self.loaded = true;
+        if let (Some(id), None) = (latest, self.watching) {
+            self.watch(id);
+        }
+    }
+
+    /// 送出前：沒字、沒板書、老師還在答上一題就不送；回整理好的問題
+    pub fn can_send(&self, raw: &str) -> Option<String> {
+        let q = raw.trim();
+        (!q.is_empty() && !self.key.is_empty() && !self.asking)
+            .then(|| q.chars().take(QUESTION_MAX).collect())
+    }
+
+    /// 送出鈕按下去（還沒回來）
+    pub fn sending(&mut self) {
+        self.asking = true;
+        self.note = None;
+    }
+
+    /// 送出回來：排進佇列就開始盯；後端當下就回錯（沒排進去）就把錯寫在那一題
+    pub fn sent(&mut self, key: &str, id: i64, question: String, error: Option<String>) {
+        if key != self.key {
+            return;
+        }
+        let failed = error.is_some();
+        self.asks.push(Ask {
+            id,
+            question,
+            error,
+            ..Ask::default()
+        });
+        self.asking = false;
+        if !failed {
+            self.watch(id);
+        }
+    }
+
+    /// 送不出去（429 額度、403 權限、網路）
+    pub fn send_failed(&mut self, key: &str, why: String) {
+        if key == self.key {
+            self.asking = false;
+            self.note = Some(why);
+        }
+    }
+
+    /// 一次只盯一題
+    fn watch(&mut self, id: i64) {
+        self.watching = Some(id);
+        self.ticks = 0;
+        self.next_at = 0;
+        self.asking = true;
+        if let Some(a) = self.asks.iter_mut().find(|a| a.id == id) {
+            a.gave_up = false;
+            a.live = Some(AskStatus::default());
+        }
+    }
+
+    /// 現在要不要問進度：回要問的那一題 id（問太多次就不盯了）
+    pub fn due(&mut self, now_ms: u64) -> Option<i64> {
+        let id = self.watching?;
+        if now_ms < self.next_at {
+            return None;
+        }
+        self.ticks += 1;
+        if self.ticks > POLL_MAX {
+            self.watching = None;
+            self.asking = false;
+            if let Some(a) = self.asks.iter_mut().find(|a| a.id == id) {
+                a.live = None;
+                a.gave_up = true;
+            }
+            return None;
+        }
+        // 問的這段時間不要再問一次（回來時 status 會重排下一次）
+        self.next_at = now_ms + HOLD_POLL_MS;
+        Some(id)
+    }
+
+    /// 進度回來：畫上去；答完（且沒在找書）、失敗就不盯了。換了張、換盯別題才回來的丟掉
+    pub fn status(&mut self, key: &str, id: i64, s: AskStatus, now_ms: u64) {
+        if key != self.key || self.watching != Some(id) {
+            return;
+        }
+        let hold = s.hold_until.is_some();
+        let finished = matches!(s.phase, Phase::Done | Phase::Failed);
+        let stop = (s.phase == Phase::Done && !s.more) || s.phase == Phase::Failed;
+        if hold {
+            self.ticks = 0;
+            self.next_at = now_ms + HOLD_POLL_MS;
+        } else {
+            self.next_at = now_ms + POLL_MS;
+        }
+        if let Some(a) = self.asks.iter_mut().find(|a| a.id == id) {
+            // 答案好了還在找書（more）會再來幾次：只念第一次
+            let fresh = a.answer.is_none();
+            a.merge(s);
+            if fresh && finished {
+                self.say = a.answer.clone();
+            }
+        }
+        // 額度暫停要等幾個小時：不鎖送出鈕，可以先問別的（新的一題會接手盯）
+        self.asking = !hold && !finished;
+        if stop {
+            self.watching = None;
+        }
+    }
+
+    /// 剛答完的那題要用老師的聲音念的句子（切好、拿掉 markdown 記號）；拿一次就沒了，舊的題不念
+    pub fn take_say(&mut self) -> Vec<String> {
+        (self.say.take()).map_or_else(Vec::new, |a| Speech::default().feed(&a, true))
+    }
+
+    /// 問進度失敗（網路斷）：下一秒再問
+    pub fn status_failed(&mut self, key: &str, id: i64, now_ms: u64) {
+        if key == self.key && self.watching == Some(id) {
+            self.next_at = now_ms + POLL_MS;
+        }
+    }
+
+    /// 正在盯（要排下一次問）
+    pub fn watching(&self) -> bool {
+        self.watching.is_some()
+    }
+
+    /// 盯著時再過多久該問進度（手機排計時器用；不盯是 None）
+    pub fn wait_ms(&self, now_ms: u64) -> Option<u64> {
+        self.watching.map(|_| self.next_at.saturating_sub(now_ms))
+    }
+}
+
+impl Client {
+    /// 舉手：排進佇列就回 (id, 當下的錯)。429＝額度（每分鐘 1 題、每天 30 題）、409＝老師 AI 用完，原話在 Refused 裡
+    pub fn ask_tutor(
+        &self,
+        tutor: &str,
+        key: &str,
+        slide: &Slide,
+        question: &str,
+        sentence: Option<u32>,
+    ) -> Result<(i64, Option<String>)> {
+        let text = slide_text(slide);
+        let body = AskIn {
+            slide_key: key,
+            slide_text: if text.is_empty() { key } else { &text },
+            source: slide.source.as_deref().map(|s| js_slice(s, 500)),
+            question,
+            // 超過後端的上限整個舉手會 422：不帶就好
+            sentence: sentence.filter(|n| *n <= 10_000),
+        };
+        let path = format!("/knowledge/agents/tutor/{}/ask", url_seg(tutor));
+        let r: Sent = check_detail(self.post(&path, &body)?)?
+            .body_mut()
+            .read_json()?;
+        Ok((r.id, r.error))
+    }
+
+    /// 這一題的進度：先 POST settle 收尾（回的同一個形狀），收不成照樣 GET（同網頁 pollAsk）
+    pub fn ask_poll(&self, tutor: &str, id: i64) -> Result<AskStatus> {
+        let path = format!("/knowledge/agents/tutor/{}/asks/{id}", url_seg(tutor));
+        let settled = self
+            .post(&format!("{path}/settle"), &crate::api::empty_object())
+            .and_then(check_detail)
+            .and_then(|mut r| Ok(r.body_mut().read_json::<AskStatus>()?));
+        match settled {
+            Ok(s) => Ok(s),
+            Err(_) => self.get_json(&path, &[]),
+        }
+    }
+
+    /// 坐回這張：先收掉畫面不在時跑完的（收不成照樣讀），再讀這張問過的每一題（新的在前）
+    pub fn slide_asks(&self, tutor: &str, key: &str) -> Result<Vec<Ask>> {
+        let path = format!("/knowledge/agents/tutor/{}/asks", url_seg(tutor));
+        let _ = self.bearer().and_then(|auth| {
+            Ok(self
+                .agent()
+                .post(self.url(&format!("{path}/settle")))
+                .header("Authorization", auth)
+                .query("slide_key", key)
+                .send_json(crate::api::empty_object())?)
+        });
+        let r: AsksResp = self.get_json(&path, &[("slide_key", key.to_owned())])?;
+        Ok(r.asks.into_iter().filter(|a| a.id > 0).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lesson::{Block, Quiz};
+
+    fn slide() -> Slide {
+        Slide {
+            head: "火候".into(),
+            blocks: vec![Block {
+                label: "是什麼".into(),
+                text: "控制熱".into(),
+            }],
+            body: Some("答案".into()),
+            bullets: vec!["要點一".into()],
+            quiz: Some(Quiz {
+                choices: vec!["甲".into(), "乙".into()],
+                answer: 0,
+                why: Some("因為".into()),
+                hints: vec![],
+                level: 1,
+                qi: 0,
+            }),
+            ..Slide::default()
+        }
+    }
+
+    #[test]
+    fn forwarded_says_who_answers() {
+        let ask = |v| serde_json::from_value::<Ask>(v).unwrap();
+        let json = serde_json::json!({"id": 1, "forwarded": {"to": "ko", "name": "韓文", "reason": "問的是助詞", "at": "x"}});
+        let line = |a: &Ask| a.forward_line();
+        assert_eq!(line(&ask(json)).unwrap(), "轉給韓文老師：問的是助詞");
+        assert_eq!(
+            line(&ask(serde_json::json!({"id": 1, "forwarded": null}))),
+            None
+        );
+        // 盯著時才轉的也看得到；之後那次沒帶也不收掉
+        let mut h = Hand::default();
+        h.open("k".into());
+        h.sent("k", 1, "問".into(), None);
+        let st = |v| serde_json::from_value::<AskStatus>(v).unwrap();
+        h.status(
+            "k",
+            1,
+            st(serde_json::json!({"phase": "queued", "forwarded": {"to": "ko"}})),
+            0,
+        );
+        assert_eq!(line(&h.asks[0]).unwrap(), "轉給別科老師");
+        h.status(
+            "k",
+            1,
+            st(serde_json::json!({"phase": "done", "answer": "答"})),
+            0,
+        );
+        assert!(line(&h.asks[0]).is_some());
+    }
+
+    #[test]
+    fn key_and_text_match_web() {
+        let s = slide();
+        assert_eq!(slide_key(Some(42), &s), "42:火候");
+        assert_eq!(slide_key(None, &s), "0:火候");
+        let long = Slide {
+            head: "字".repeat(100),
+            ..Slide::default()
+        };
+        assert_eq!(slide_key(Some(7), &long).chars().count(), 64);
+        // emoji 佔兩個 UTF-16 單位：照 JS 算，不切開
+        let emo = Slide {
+            head: "😀".repeat(40),
+            ..Slide::default()
+        };
+        assert_eq!(slide_key(Some(1), &emo), format!("1:{}", "😀".repeat(31)));
+        assert_eq!(
+            slide_text(&s),
+            "火候\n是什麼：控制熱\n答案\n(1) 甲\n(2) 乙\n因為\n要點一"
+        );
+    }
+
+    #[test]
+    fn words_follow_phase() {
+        let now = crate::trend::iso_ms("2026-12-20T04:00:00Z").unwrap();
+        let q = AskStatus {
+            ahead: Some(2),
+            ..AskStatus::default()
+        };
+        assert_eq!(status_words(&q, now), "排隊中（前面還有 2 件）…");
+        let hold = AskStatus {
+            hold_until: Some("2026-12-20T06:30:00Z".into()),
+            ..AskStatus::default()
+        };
+        assert!(status_words(&hold, now).contains("約 14:30 恢復"));
+        let tmr = AskStatus {
+            hold_until: Some("2026-12-20T17:00:00Z".into()),
+            ..AskStatus::default()
+        };
+        assert!(status_words(&tmr, now).contains("約 明天 01:00 恢復"));
+        let t = AskStatus {
+            phase: Phase::Thinking,
+            doing: Some("在翻《料理》".into()),
+            ..AskStatus::default()
+        };
+        assert_eq!(status_words(&t, now), "老師在翻《料理》…");
+        let w = AskStatus {
+            phase: Phase::Writing,
+            partial: Some("先".into()),
+            ..AskStatus::default()
+        };
+        assert_eq!(status_words(&w, now), "先");
+        let f = AskStatus {
+            phase: Phase::Failed,
+            ..AskStatus::default()
+        };
+        assert_eq!(status_words(&f, now), "（老師沒答上來：不明原因）");
+        let odd: AskStatus = serde_json::from_str(r#"{"phase":"reading"}"#).unwrap();
+        assert_eq!(odd.phase, Phase::Other);
+    }
+
+    #[test]
+    fn hand_watches_one_ask_to_the_end() {
+        let mut h = Hand::default();
+        assert!(h.open("1:a".into()));
+        assert!(!h.open("1:a".into()));
+        // 讀回來之前就舉了手
+        h.sending();
+        assert!(h.can_send("再問").is_none());
+        h.sent("1:a", 9, "新的".into(), None);
+        assert!(h.asking);
+        // 歷史：後端新的在前；最新那題沒答完，但已經在盯新的，不換
+        let past = vec![
+            Ask {
+                id: 8,
+                question: "舊二".into(),
+                ..Ask::default()
+            },
+            Ask {
+                id: 7,
+                question: "舊一".into(),
+                answer: Some("答".into()),
+                ..Ask::default()
+            },
+        ];
+        h.loaded("1:a", past);
+        assert_eq!(h.asks.iter().map(|a| a.id).collect::<Vec<_>>(), [7, 8, 9]);
+        assert_eq!(h.due(0), Some(9));
+        assert_eq!(h.due(10), None, "問的時候不再問");
+        let writing = AskStatus {
+            phase: Phase::Writing,
+            partial: Some("一半".into()),
+            ..AskStatus::default()
+        };
+        h.status("1:a", 9, writing, 100);
+        assert_eq!(h.asks[2].words(0), "一半");
+        assert!(h.take_say().is_empty(), "還在寫：不念");
+        assert_eq!(h.due(500), None);
+        assert_eq!(h.due(1100), Some(9));
+        // 換張才回來的丟掉
+        h.status("1:b", 9, AskStatus::default(), 1200);
+        let done = AskStatus {
+            phase: Phase::Done,
+            answer: Some("好了".into()),
+            ..AskStatus::default()
+        };
+        h.status("1:a", 9, done, 1300);
+        assert!(!h.asking && !h.watching());
+        assert_eq!(h.asks[2].words(0), "好了");
+        assert_eq!(h.take_say(), ["好了"]);
+        assert!(h.take_say().is_empty(), "只念一次");
+        assert_eq!(h.can_send("  下一題 ").as_deref(), Some("下一題"));
+    }
+
+    #[test]
+    fn hand_resumes_unfinished_and_gives_up() {
+        let mut h = Hand::default();
+        h.open("2:x".into());
+        h.loaded(
+            "2:x",
+            vec![Ask {
+                id: 3,
+                question: "q".into(),
+                ..Ask::default()
+            }],
+        );
+        assert!(h.asking && h.watching());
+        // 額度暫停：不鎖送出、放慢、不算次數
+        let hold = AskStatus {
+            hold_until: Some("2026-12-20T06:30:00Z".into()),
+            ..AskStatus::default()
+        };
+        assert_eq!(h.due(0), Some(3));
+        h.status("2:x", 3, hold, 0);
+        assert!(!h.asking);
+        assert_eq!(h.due(POLL_MS), None);
+        assert_eq!(h.due(HOLD_POLL_MS), Some(3));
+        // 一直沒回：問滿 POLL_MAX 次就不盯
+        let mut t = HOLD_POLL_MS;
+        for _ in 0..POLL_MAX + 1 {
+            t += HOLD_POLL_MS;
+            if h.due(t).is_some() {
+                h.status_failed("2:x", 3, t);
+            }
+        }
+        assert!(!h.watching() && h.asks[0].gave_up);
+        // 換張：清掉
+        assert!(h.open("2:y".into()));
+        assert!(h.asks.is_empty() && !h.asking);
+        // 當下就回錯的不盯
+        h.sent("2:y", 5, "q".into(), Some("老師不在".into()));
+        assert!(!h.watching() && !h.asking);
+        assert_eq!(h.asks[0].words(0), "（老師沒答上來：老師不在）");
+    }
+}

@@ -1,0 +1,324 @@
+//! 坐在教室裡的這一堂：看到第幾張、作答、翻開沒、字幕講到哪。
+//! 規則在這裡（桌面、手機同一份）；計時、連網、畫在各平台。
+
+use crate::api::{ApiError, Client, Result};
+use crate::lesson::{
+    self, drill_answer, lecture_lines, quiz_answer, recap_answer, Answer, Kind, LessonEnd,
+    LessonResp, Progress, SelfGrade, Slide, State, Study,
+};
+
+/// 翻完一張多久才存進度（連翻只存最後一張）
+pub const SAVE_MS: u64 = 1000;
+/// 還在備課時多久重拿一次
+pub const PREP_POLL_MS: u64 = 10_000;
+/// finish 回 pending（還在判過關）時多久重送、最多幾次（同網頁）
+pub const FINISH_RETRY_MS: u64 = 15_000;
+pub const FINISH_TRIES: u32 = 120;
+
+#[derive(Default)]
+pub struct Seat {
+    pub tutor: String,
+    /// 連續天數（後端給）；did＝這次翻過或答過那天（台北），先在畫面上接上今天
+    pub study: Option<Study>,
+    pub did: Option<String>,
+    /// 寫入被擋（金鑰還沒開寫入）或沒記到那一句：照樣能上
+    pub write_note: Option<String>,
+    pub resp: Option<LessonResp>,
+    pub slides: Vec<Slide>,
+    /// 舊格式的課（App 還不會畫）
+    pub old: bool,
+    pub at: usize,
+    pub state: State,
+    pub reveal: bool,
+    pub sure: Option<bool>,
+    /// 字幕講到第幾句
+    pub line: usize,
+    /// 老師講解暫停：不念、不自動換句（換張也照樣停著，跟影音一樣）
+    pub paused: bool,
+    pub end: Option<LessonEnd>,
+    pub finishing: bool,
+}
+
+/// 進教室要拿的：這一堂、上次看到哪、連續天數（拿不到就不畫，不擋上課；備課中輪詢時不拿）
+pub fn fetch(api: &Client, tutor: &str) -> Result<(LessonResp, Option<Progress>, Option<Study>)> {
+    let (resp, saved) = (api.tutor_lesson(tutor)?, api.lesson_progress(tutor)?);
+    let study = (resp.lesson.is_some())
+        .then(|| api.tutor_study().ok().flatten())
+        .flatten();
+    Ok((resp, saved, study))
+}
+
+impl Seat {
+    pub fn lesson_id(&self) -> Option<i64> {
+        self.resp.as_ref()?.lesson.as_ref().map(|l| l.id)
+    }
+
+    pub fn slide(&self) -> Option<&Slide> {
+        self.slides.get(self.at)
+    }
+
+    /// 給 Natasha（後端 SeenLesson）：哪位老師、這一張的 key（同舉手）、正在講第幾句；還沒有板書是 None
+    pub fn seen(&self, selection: Option<String>) -> Option<crate::natasha::LessonAt> {
+        let slide = self.slide()?;
+        Some(crate::natasha::LessonAt {
+            tutor: self.tutor.clone(),
+            slide_key: crate::hand::slide_key(self.lesson_id(), slide),
+            sentence: u32::try_from(self.line).ok(),
+            selection,
+        })
+    }
+
+    /// 照現在的作答重排（後面同技能的題位會換難度；作答過的那張不會變）
+    fn restack(&mut self) {
+        let lesson = self.resp.as_ref().and_then(|r| r.lesson.as_ref());
+        let got = lesson.map(|l| lesson::slides(l, &self.state));
+        self.old = matches!(got, Some(None));
+        self.slides = got.flatten().unwrap_or_default();
+    }
+
+    /// 拿到課：進度是這一堂的就接著上，不是就從頭。有課的話接著要 [`Seat::go`] 到 at
+    pub fn load(&mut self, resp: LessonResp, saved: Option<Progress>, study: Option<Study>) {
+        let id = resp.lesson.as_ref().map(|l| l.id);
+        let saved = saved.filter(|p| Some(p.lesson_id) == id);
+        self.study = study;
+        self.resp = Some(resp);
+        self.end = None;
+        let slide = saved.as_ref().map_or(0, |p| p.slide);
+        self.state = saved.and_then(|p| p.state).unwrap_or_default();
+        self.restack();
+        self.at = slide.min(self.slides.len().saturating_sub(1));
+    }
+
+    /// 還沒有課（在備、排著、沒排）：停在這頁時要隔一陣子重拿
+    pub fn waiting(&self) -> bool {
+        self.resp.as_ref().is_some_and(|r| r.lesson.is_none())
+    }
+
+    /// 翻到第 n 張；沒有這張不動、回 false
+    pub fn go(&mut self, n: usize) -> bool {
+        if n >= self.slides.len() {
+            return false;
+        }
+        self.at = n;
+        self.reveal = false;
+        self.sure = None;
+        self.line = 0;
+        true
+    }
+
+    /// 在最後一張、還沒記上完：要送 finish
+    pub fn wants_finish(&self) -> bool {
+        self.at + 1 == self.slides.len() && self.end.is_none() && !self.finishing
+    }
+
+    /// 選擇題選第幾個（選過的不能改）；有條目 id 的才有要送的作答
+    pub fn pick(&mut self, pick: usize) -> Option<Answer> {
+        let (id, slide) = (self.lesson_id()?, self.slide()?);
+        let q = slide.quiz.as_ref()?;
+        if pick >= q.choices.len() || self.state.picked.contains_key(&self.at) {
+            return None;
+        }
+        let (answer, qi) = (quiz_answer(slide, pick, self.sure, id), q.qi);
+        self.state.asked.insert(self.at, qi);
+        self.state.picked.insert(self.at, pick);
+        self.restack();
+        answer
+    }
+
+    /// 回顧、練習的自評
+    pub fn grade(&mut self, g: SelfGrade) -> Option<Answer> {
+        let (id, slide) = (self.lesson_id()?, self.slide()?);
+        slide.labels?;
+        let answer = recap_answer(slide, g, id).or_else(|| drill_answer(slide, g, id));
+        self.state.answered.insert(self.at, g);
+        answer
+    }
+
+    /// 有把握／用猜的：再按一次拿掉
+    pub fn toggle_sure(&mut self, sure: bool) {
+        self.sure = (self.sure != Some(sure)).then_some(sure);
+    }
+
+    /// 字幕換下一句；講到最後一句停、回 false
+    pub fn next_line(&mut self) -> bool {
+        let more = self.line + 1 < self.slide().map_or(0, |s| lecture_lines(s).len());
+        self.line += usize::from(more);
+        more
+    }
+
+    /// 字幕跳到第 n 句（超過就到最後一句）；沒對白回 false
+    pub fn set_line(&mut self, n: usize) -> bool {
+        let len = self.slide().map_or(0, |s| lecture_lines(s).len());
+        if len == 0 {
+            return false;
+        }
+        self.line = n.min(len - 1);
+        true
+    }
+
+    /// 要存的進度
+    pub fn progress(&self) -> Option<Progress> {
+        Some(Progress {
+            lesson_id: self.lesson_id()?,
+            slide: self.at,
+            state: Some(self.state.clone()),
+        })
+    }
+}
+
+/// 黑板上一條一條的：要點；示範沒有要點就寫每一步
+pub fn board_lines(s: &Slide) -> Vec<String> {
+    if s.bullets.is_empty() && s.kind == Kind::Demo {
+        (s.blocks.iter())
+            .map(|x| format!("{}：{}", x.label, x.text))
+            .collect()
+    } else {
+        s.bullets.clone()
+    }
+}
+
+/// 拿不到課那一句（401 由呼叫的地方回登入）
+pub fn load_failure(e: &ApiError) -> String {
+    match e {
+        ApiError::Http(403) | ApiError::Refused(403, _) => {
+            "這把金鑰沒有教室的權限（教室只給站長的帳號看）".into()
+        }
+        e => format!("拿不到這堂課：{e}"),
+    }
+}
+
+/// 進度、作答沒記到那一句（401 由呼叫的地方回登入）
+pub fn write_failure(e: &ApiError) -> String {
+    match e {
+        ApiError::Http(403) | ApiError::Refused(403, _) => {
+            "這個連結還不能記上課（進度和作答先不會存），請到設定按重新連結".into()
+        }
+        e => format!("沒記到：{e}"),
+    }
+}
+
+/// 沒有課可以畫時那一句：舊格式，或做到哪一步、幾 %、老師停著
+pub fn empty_words(s: &Seat) -> String {
+    if s.old {
+        return "這堂是舊格式的課，App 還不會畫，請到網頁上".into();
+    }
+    let Some(r) = &s.resp else {
+        return "讀取中…".into();
+    };
+    if let Some(w) = r.wait.as_deref().filter(|w| !w.is_empty()) {
+        return format!("這堂課排著等老師備 —— 老師{w}");
+    }
+    if !r.preparing {
+        return "還沒有備好的課：在課程地圖選一節，或等老師每天早上備課".into();
+    }
+    let step = (r.step.as_deref())
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("：{s}"));
+    let pct = r.pct.map(|p| format!("（{p:.0}%）"));
+    format!(
+        "老師在備這堂課{}{}，約十幾分鐘；備好了這裡會自己換",
+        step.unwrap_or_default(),
+        pct.unwrap_or_default()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn resp(v: serde_json::Value) -> LessonResp {
+        serde_json::from_value(v).expect("lesson")
+    }
+
+    /// 目標、回顧（收自評）、重點、選擇題、小結、延伸
+    fn course() -> LessonResp {
+        resp(
+            json!({"lesson": {"id": 7, "title": "損益表", "content": {"v": 2,
+            "goal": {"objective": "讀損益表"}, "recap": [{"ask": "三張表？", "answer": "損益", "from": "k0"}],
+            "points": [{"id": 1, "no": 1, "seg": 1, "text": "營收", "cells": [{"label": "是什麼", "body": "第一句。第二句。"}]}],
+            "quiz": [{"id": 9, "q": "哪個是營收", "choices": ["甲", "乙"], "answer": 1, "after": 1}]}}}),
+        )
+    }
+
+    fn seat() -> Seat {
+        let mut s = Seat::default();
+        s.load(course(), None, None);
+        s
+    }
+
+    #[test]
+    fn 給_natasha_的上課畫面_key_同舉手_帶講到第幾句() {
+        let mut s = seat();
+        s.tutor = "fin".into();
+        assert!(s.go(2) && s.next_line());
+        let l = s.seen(None).expect("有板書");
+        let key = crate::hand::slide_key(Some(7), s.slide().unwrap());
+        assert_eq!(
+            (l.tutor.as_str(), l.slide_key, l.sentence),
+            ("fin", key, Some(1))
+        );
+        assert!(Seat::default().seen(None).is_none());
+    }
+
+    #[test]
+    fn 一堂課走完_選過不能改_最後一張才送完成() {
+        let mut s = seat();
+        assert_eq!((s.slides.len(), s.at), (6, 0));
+        assert!(!s.wants_finish());
+        assert!(s.go(1));
+        assert_eq!(s.grade(SelfGrade::Again).map(|a| a.score), Some(0));
+        assert!(s.go(2));
+        assert!(s.grade(SelfGrade::Know).is_none() && !s.state.answered.contains_key(&2)); // 重點不收自評
+        assert!(s.next_line() && !s.next_line());
+        assert!(s.set_line(0) && s.line == 0);
+        assert!(s.set_line(9) && s.line == 1); // 超過到最後一句
+        assert!(s.go(3));
+        assert_eq!(s.line, 0);
+        s.toggle_sure(true);
+        assert!(s.pick(5).is_none() && s.state.picked.is_empty()); // 沒這個選項
+        let a = s.pick(1).expect("送");
+        assert_eq!((a.item_id, a.score, a.sure), (Some(9), 1, Some(true)));
+        assert!(s.pick(0).is_none() && s.state.picked[&3] == 1);
+        assert!(!s.go(6) && s.at == 3);
+        assert!(s.go(5) && s.wants_finish());
+        s.finishing = true;
+        assert!(!s.wants_finish());
+    }
+
+    #[test]
+    fn 進度是這一堂的才接著上() {
+        let mut s = seat();
+        s.go(3);
+        s.pick(0);
+        let mut p = s.progress().expect("進度");
+        let mut t = Seat::default();
+        t.load(course(), Some(p.clone()), None);
+        assert_eq!((t.at, t.state.picked.get(&3)), (3, Some(&0)));
+        p.slide = 99;
+        t.load(course(), Some(p.clone()), None);
+        assert_eq!(t.at, 5);
+        p.lesson_id = 8;
+        t.load(course(), Some(p), None);
+        assert_eq!((t.at, t.state.picked.len()), (0, 0));
+    }
+
+    #[test]
+    fn 沒有課可以畫時那一句() {
+        let words = |v| {
+            let mut s = Seat::default();
+            s.load(resp(v), None, None);
+            (empty_words(&s), s.waiting())
+        };
+        let (w, poll) = words(json!({"lesson": null, "preparing": false}));
+        assert!(w.starts_with("還沒有備好的課") && poll);
+        assert_eq!(
+            words(json!({"lesson": null, "preparing": true, "step": "示範", "pct": 40})).0,
+            "老師在備這堂課：示範（40%），約十幾分鐘；備好了這裡會自己換"
+        );
+        let wait = json!({"lesson": null, "preparing": true, "wait": "暫停中"});
+        assert!(words(wait).0.contains("老師暫停中"));
+        let (w, poll) = words(json!({"lesson": {"id": 1, "content": {"points": []}}}));
+        assert!(w.starts_with("這堂是舊格式") && !poll);
+    }
+}

@@ -1,0 +1,220 @@
+package org.quarktech.nook
+
+import android.text.Editable
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.inputmethod.EditorInfo
+import android.widget.BaseAdapter
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 圖書館（書庫的另一頁，同桌面 catalog.rs）：策展收進來的書。篩選、排序在後端，換一次重拿一次；
+ * 搜尋、照分類分組、要寫的字在 nook-jni 的 catalog.rs，這裡只畫
+ */
+internal class Library(private val act: NookActivity) {
+    /** 書庫現在看的是圖書館 */
+    var shown = false
+        private set
+    private var j: JSONObject? = null
+    private var note: String? = null
+    private val pick = NookActivity.BookFilter()
+    /** 每拿一次加一：篩選連點時舊的晚回來就丟掉；登出也加 */
+    private var seq = 0
+    /** 登出一次加一：上一個帳號送出的「加入書架」回來就丟掉 */
+    private var epoch = 0
+    /** 正在加入書架的、加入失敗的原因（寫在那本下面） */
+    private val adding = HashSet<Long>()
+    private val errors = HashMap<Long, String>()
+    /** 清單的列：分類名（String）或一排書（List<JSONObject>） */
+    private var rows = emptyList<Any>()
+    private var cols = 1
+
+    private fun col(id: Int) = act.col(id)
+    private fun dp(n: Int) = act.dp(n)
+    private val q get() = box.text.toString()
+
+    private val box: EditText by lazy {
+        EditText(act).apply {
+            hint = "找書名、簡介或分類"
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setTextColor(col(R.color.fg)); setHintTextColor(col(R.color.muted))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(e: Editable?) { if (j != null) { j = JSONObject(NativeNook.libraryPick(q)); fill() } }
+            })
+        }
+    }
+    private val head by lazy { LinearLayout(act).apply { orientation = LinearLayout.VERTICAL } }
+    /** 沒有書時的說明；打字時只換這塊和清單，搜尋框才不會掉焦點 */
+    private val empty by lazy { LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL } }
+    private val list: ListView by lazy {
+        ListView(act).apply {
+            divider = null; clipToPadding = false; itemsCanFocus = true
+            descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            setPadding(0, 0, 0, dp(16))
+            addHeaderView(head, null, false)
+            adapter = books
+            addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
+                val n = act.columns(r - l)
+                if (n != cols) { cols = n; post { fill() } }
+            }
+        }
+    }
+
+    fun show(on: Boolean) {
+        shown = on; list.setSelection(0)
+        if (on && j == null) load() else act.render()
+    }
+
+    /** 登出：上一個帳號看過、搜過什麼都不留 */
+    fun reset() {
+        seq++; epoch++; shown = false; j = null; note = null; pick.clear(); pick.sort = null; adding.clear(); errors.clear(); rows = emptyList()
+        box.setText("")
+    }
+
+    fun load() {
+        val (n, query) = ++seq to q
+        note = "載入中…"; act.render()
+        val f = NookActivity.BookFilter().also { it.domain = pick.domain; it.sub = pick.sub; it.level = pick.level; it.nature = pick.nature; it.sort = pick.sort }
+        act.net.execute {
+            val got = JSONObject(NativeNook.library(query, f.domain, f.sub, f.level, f.nature, f.sort ?: "discovered_at"))
+            act.ui.post {
+                if (act.isDestroyed || !act.signedIn || n != seq) return@post
+                if (got.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
+                // 拿的途中又打了字：照現在的字重挑
+                if (got.has("groups")) { j = if (q == query) got else JSONObject(NativeNook.libraryPick(q)); note = null }
+                else note = "圖書館載入失敗：" + got.optString("error")
+                act.render()
+            }
+        }
+    }
+
+    fun page() = LinearLayout(act).apply {
+        orientation = LinearLayout.VERTICAL
+        head.removeAllViews()
+        head.addView(act.topBar(
+            act.title("館藏"),
+            act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { load() },
+        ))
+        head.addView(act.libraryHead(true, box.takeIf { j != null }))
+        note?.let { head.addView(act.text(it, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }) }
+        j?.let { v ->
+            act.filterRows(pick, v.optJSONObject("domains"), v.optJSONArray("sorts") ?: JSONArray()) { load() }.forEach { head.addView(it) }
+        }
+        head.addView(empty)
+        fill()
+        (list.parent as? ViewGroup)?.removeView(list)
+        addView(list, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+    }
+
+    /** 照 j 重排清單：一組一行分類名，底下一排 cols 本 */
+    private fun fill() {
+        val out = ArrayList<Any>()
+        val groups = j?.optJSONArray("groups") ?: JSONArray()
+        for (i in 0 until groups.length()) {
+            val g = groups.getJSONObject(i); val a = g.getJSONArray("books")
+            out.add(g.optString("name"))
+            out.addAll((0 until a.length()).map { a.getJSONObject(it) }.chunked(cols))
+        }
+        rows = out
+        books.notifyDataSetChanged()
+        empty.removeAllViews()
+        if (out.isNotEmpty() || j == null || note != null) return
+        val narrowed = q.isNotBlank() || pick.domain != 0L || pick.level != null || pick.nature != null
+        empty.addView(if (narrowed) act.blank(R.drawable.ic_search, "沒有符合條件的書", act = act.button("清除篩選", false) { pick.clear(); box.setText(""); load() })
+            else act.blank(R.drawable.ic_library_big, "圖書館還沒有書", "下次策展執行後會放進來"))
+    }
+
+    private fun add(id: Long) {
+        if (!adding.add(id)) return
+        errors.remove(id); books.notifyDataSetChanged()
+        val n = epoch
+        act.net.execute {
+            val r = JSONObject(NativeNook.libraryAdd(id))
+            act.ui.post {
+                if (act.isDestroyed || !act.signedIn || n != epoch) return@post
+                adding.remove(id)
+                if (r.has("error")) errors[id] = r.optString("error")
+                else { if (j != null) j = JSONObject(NativeNook.libraryPick(q)); act.loadShelf(true) }
+                fill()
+            }
+        }
+    }
+
+    private class Cell(val cover: Cover, val score: TextView, val title: TextView, val sub: TextView, val add: TextView, val error: TextView)
+
+    val books = object : BaseAdapter() {
+        override fun getCount() = rows.size
+        override fun getItem(i: Int) = rows[i]
+        override fun getItemId(i: Int) = i.toLong()
+        override fun getViewTypeCount() = 2
+        override fun getItemViewType(i: Int) = if (rows[i] is String) 0 else 1
+        override fun isEnabled(i: Int) = false
+
+        override fun getView(i: Int, old: View?, parent: ViewGroup): View {
+            val row = rows[i]
+            if (row is String) return (old as? TextView ?: act.heading("")).apply { text = row }
+            val v = (old as? LinearLayout)?.takeIf { it.childCount == cols } ?: LinearLayout(act).apply {
+                setPadding(dp(16), 0, dp(16), dp(20))
+                repeat(cols) { k -> addView(cell(), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (k > 0) leftMargin = dp(12) }) }
+            }
+            @Suppress("UNCHECKED_CAST") val books = row as List<JSONObject>
+            for (k in 0 until cols) bind(v.getChildAt(k), books.getOrNull(k))
+            return v
+        }
+    }
+
+    private fun cell() = LinearLayout(act).apply {
+        orientation = LinearLayout.VERTICAL
+        val cover = Cover(act)
+        val score = act.coverTag()
+        val title = act.text("", 14f, col(R.color.fg), true).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(8), 0, 0) }
+        val sub = act.text("", 12f, col(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        val add = act.text("", 13f, col(R.color.accent), true).apply { gravity = Gravity.CENTER_VERTICAL; minHeight = dp(48) }
+        val error = act.text("", 12f, col(R.color.warn))
+        addView(FrameLayout(context).apply {
+            addView(cover)
+            addView(score, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.END or Gravity.BOTTOM).apply { setMargins(0, 0, dp(6), dp(6)) }) // 字封面的書名在上面
+        })
+        addView(title); addView(sub); addView(add, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)); addView(error)
+        foreground = act.ripple(8)
+        tag = Cell(cover, score, title, sub, add, error)
+    }
+
+    private fun bind(v: View, b: JSONObject?) {
+        v.setOnClickListener(null); v.isClickable = false
+        if (b == null) { v.visibility = View.INVISIBLE; return }
+        v.visibility = View.VISIBLE
+        val c = v.tag as Cell
+        val id = b.getLong("id")
+        c.title.text = b.optString("title")
+        c.sub.text = b.optString("sub")
+        val score = act.str(b, "score")
+        c.score.visibility = if (score == null) View.GONE else View.VISIBLE
+        c.score.text = score
+        val on = b.optBoolean("shelf")
+        c.add.text = if (on) "已在書架" else if (id in adding) "加入中…" else "加入書架"
+        c.add.setTextColor(col(if (on) R.color.muted else R.color.accent))
+        c.add.setOnClickListener(if (on) null else View.OnClickListener { add(id) })
+        c.add.isClickable = !on
+        c.error.visibility = if (id in errors) View.VISIBLE else View.GONE
+        c.error.text = errors[id]
+        act.showCover(c.cover, b, b.optBoolean("cover"))
+        v.contentDescription = c.title.text
+        // 沒有書檔、格式不認得的開不了（同桌面、網頁）
+        if (!b.isNull("kind")) v.setOnClickListener { act.openBook(b) }
+    }
+}

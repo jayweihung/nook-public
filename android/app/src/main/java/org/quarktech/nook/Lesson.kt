@@ -1,0 +1,778 @@
+package org.quarktech.nook
+
+import android.animation.ValueAnimator
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.drawable.GradientDrawable
+import android.os.SystemClock
+import android.text.TextUtils
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.widget.EditText
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.Executors
+
+/** 後端的圖照黑板的粉筆色畫好了：淺色主題時墊在圖底下的深色（同 nook-core look.rs 的 CHALKBOARD） */
+private const val CHALKBOARD = 0xFF12202B.toInt()
+/** 要點一行一行寫出來：一行多久 */
+private const val WRITE_MS = 350L
+/** 翻頁、作答多久後存進度（連翻只存最後一次） */
+private const val SAVE_MS = 1000L
+/** 念稿時多久看一次念完沒；念完停一下再換下一句（#603） */
+private const val POLL_MS = 200L
+private const val GAP_MS = 600L
+
+/**
+ * 上課（#553，同桌面 lesson.rs）：黑板、講解、字幕、分段列。看到第幾張和作答都在 nook-jni 的 lesson.rs，
+ * 這裡照它給的樣子畫、按它說的時間去送；轉向、摺開摺合重建時再拿一次就接得上。
+ * 寬的時候黑板在左、講解在右各自捲；窄的時候講解接在黑板下面
+ */
+internal class Lesson(private val act: NookActivity) {
+    // 送作答、進度照順序，不擋教室頁那條
+    private val net = Executors.newSingleThreadExecutor { Thread(it, "nook-lesson") }
+    /** 在上誰的課；null 是沒在上課 */
+    var tutor: String? = null
+        private set
+    val shown get() = tutor != null
+    /** 現在的樣子（lessonView）；還沒拿到是 null */
+    private var j: JSONObject? = null
+    private var note: String? = null
+    /** 換課、離開、登出加一：之前的回來就丟掉 */
+    private var epoch = 0
+    private var front = false
+    private var host: LinearLayout? = null
+    private var drawnAt = -1
+    private var main: ScrollView? = null
+    private var words: TextView? = null
+    /** 講解控制列（#618）：換句時只重畫這條 */
+    private var ctl: LinearLayout? = null
+    /** 講解那塊：換句時只重畫它，標出老師講到的那句（#762） */
+    private var talkBox: LinearLayout? = null
+    /** 用老師的聲音念對白（#603）；念不出來的原因記在 mute，這堂就不再念、改看字 */
+    private var voice: Speaker? = null
+    private var mute: String? = null
+    /** 念到哪張哪句、那句什麼時候開始、有沒有聽到聲音 */
+    private var spoken = ""
+    private var since = 0L
+    private var heard = false
+    /** 現在這張的圖：哪一張、多寬畫的 */
+    private var pic: Pair<String, Bitmap>? = null
+    /** 舉手區（#643）：老師邊寫邊更新只重畫問過的那幾題；輸入列不動（焦點、打到一半的字都留著） */
+    private var handBox: LinearLayout? = null
+    private var handDrawn = ""
+    /** 上次畫了幾題、最後一題寫到哪（要不要跟著捲） */
+    private var handAsks = 0
+    private var handWords: String? = null
+    /** 舉手的答案念的每一句、是哪一張的、念到第幾句、正在念（含暫停）；控制列同 Natasha（act.sayBar） */
+    private val answer = ArrayList<String>()
+    private var answerFor = -1
+    private var answerAt = 0
+    private var answering = false
+    private var answerBox: LinearLayout? = null
+    private var answerDrawn: List<Any?>? = null
+    private var handQ: EditText? = null
+    private var handGo: TextView? = null
+    /** 按住說話舉手（同 Natasha 那顆）：錄音中、往上滑要取消、放開後聽寫中 */
+    private var handMic: TextView? = null
+    private var rec: Recorder? = null
+    private var recCancel = false
+    private var hearing = false
+
+    private fun col(id: Int) = act.col(id)
+    private fun dp(n: Int) = act.dp(n)
+    private fun str(o: JSONObject, k: String) = act.str(o, k)
+    private fun objs(a: JSONArray?) = a?.let { (0 until it.length()).map(it::getJSONObject) } ?: emptyList()
+    private fun text(s: String, size: Float, c: Int, bold: Boolean = false) = act.text(s, size, c, bold)
+    /** 板子的底和字，跟著外觀走（nook-core look.rs 的 Board） */
+    private fun ink(k: String) = act.look.getJSONObject("board").getInt(k) or (0xFF shl 24)
+    private fun chalk(x: JSONObject, size: Float, c: Int = ink("ink")) = Rich(act).line(x, size, c).apply { setTextIsSelectable(false) }
+    private fun box(gap: Int = 0) = LinearLayout(act).apply {
+        orientation = LinearLayout.VERTICAL
+        if (gap > 0) { showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE; dividerDrawable = GradientDrawable().apply { setSize(0, dp(gap)); setColor(0) } }
+    }
+    private fun frame(r: Int, fill: Int, line: Int) = GradientDrawable().apply { cornerRadius = dp(r).toFloat(); setColor(fill); setStroke(dp(1), line) }
+
+    // ---- 進出、送 ----
+
+    private val save = Runnable { send { NativeNook.lessonSync(true) } }
+    private val again = Runnable { if (front) send(NativeNook::lessonFinish) }
+    private val poll = Runnable { if (act.tab == 6) load() }
+    private val handTick = Runnable { if (act.tab == 6) hand(null) }
+    private val talk: Runnable = Runnable {
+        // 切到別頁：這句不念了，回來再從這句念
+        if (act.tab != 6) { hush(); return@Runnable }
+        val s = voice
+        heard = heard || (s?.level ?: 0f) > 0f
+        val wait = if (heard) GAP_MS else j?.optLong("lineMs") ?: 0
+        if (s?.speaking == true || SystemClock.uptimeMillis() - since < wait) act.ui.postDelayed(talk, POLL_MS) else nextLine()
+    }
+    private fun quiet(vararg rs: Runnable) = rs.forEach(act.ui::removeCallbacks)
+
+    fun open(id: String) { begin(id); act.render(); load() }
+
+    /** Activity 重建（摺疊換螢幕）：Rust 那邊還在就接著上，不在就重拿（進度在後端） */
+    fun restore(id: String) {
+        begin(id)
+        j = view()?.takeIf { it.optString("tutor") == id }
+        if (j == null) load()
+    }
+
+    private fun begin(id: String?) { epoch++; quiet(save, again, poll, talk, handTick); hush(); rec?.stop(true); rec = null; hearing = false; mute = null; tutor = id; j = null; note = null; pic = null; drawnAt = -1; answer.clear(); handQ?.setText("") }
+
+    fun close() {
+        begin(null)
+        net.execute { NativeNook.lessonClose() }
+        act.render()
+    }
+
+    /** 登出：Rust 那邊由 sign_out、set_token 清，還沒送的不送 */
+    fun reset() = begin(null)
+    fun destroy() { voice?.close(); net.shutdown() } // 排著的（存進度）跑完才停
+
+    fun pause() {
+        front = false
+        micUp(true)
+        quiet(save, again, poll, talk, handTick)
+        hush()
+        if (shown) net.execute { NativeNook.lessonSync(true) }
+    }
+
+    fun resume() { front = true; if (shown && j != null) view()?.let(::show) }
+
+    private fun work(f: () -> String, done: (JSONObject) -> Unit) {
+        val e = epoch
+        net.execute {
+            val got = JSONObject(f())
+            act.ui.post {
+                if (act.isDestroyed || e != epoch || !act.signedIn) return@post
+                if (got.optBoolean("login")) act.signOut("登入過期了，請重新登入") else done(got)
+            }
+        }
+    }
+
+    private fun load() {
+        val id = tutor ?: return
+        if (note != null) { note = null; j = null; fill() }
+        work({ NativeNook.lessonLoad(id) }) {
+            pic = null; drawnAt = -1
+            take(it)
+        }
+    }
+
+    /** 送完只拿最新的樣子回來；有變（沒記到、連續天數、小結）才重畫 */
+    private fun send(f: () -> String) = work(f) {
+        val (old, v) = (j ?: return@work) to (view() ?: return@work)
+        j = v
+        timers(v)
+        if (listOf("writeNote", "study", "end").any { k -> "${old.opt(k)}" != "${v.opt(k)}" }) fill()
+    }
+
+    private fun view() = NativeNook.lessonView()?.let(::JSONObject)?.takeUnless { it.has("error") }
+    private fun tap(what: String, i: Int = 0) { NativeNook.lessonDo(what, i)?.let { take(JSONObject(it)) } }
+    private fun take(v: JSONObject) { if (v.has("error")) { note = v.optString("error"); fill() } else show(v) }
+
+    private fun go(i: Int) {
+        tap("go", i)
+        val v = j ?: return
+        say("第 ${v.optInt("at") + 1} 張，共 ${v.optInt("n")} 張：${v.optJSONObject("head")?.optString("text")}")
+    }
+
+    private fun pick(i: Int) {
+        tap("pick", i)
+        say(j?.optJSONObject("explain")?.let(::verdict) ?: return)
+    }
+
+    @Suppress("DEPRECATION") // 換張、答對沒是按了才變的，念一次就好
+    private fun say(s: String) { host?.announceForAccessibility(s) }
+    private fun verdict(x: JSONObject) = if (x.optBoolean("ok")) "答對了" else "這題沒選對"
+
+    private fun show(v: JSONObject) { j = v; timers(v); fill() }
+
+    /** 照 lessonView 說的：作答、完成馬上送，進度等一下再存，備課中、還在判過關過一陣子再問 */
+    private fun timers(v: JSONObject) {
+        quiet(save, again, poll)
+        handTimer(v)
+        if (!front) return
+        if (v.optBoolean("save")) act.ui.postDelayed(save, SAVE_MS)
+        if (v.optBoolean("send")) send { NativeNook.lessonSync(false) }
+        if (v.optBoolean("finish")) send(NativeNook::lessonFinish)
+        v.optLong("again").takeIf { it > 0 }?.let { act.ui.postDelayed(again, it) }
+        v.optLong("poll").takeIf { it > 0 }?.let { act.ui.postDelayed(poll, it) }
+    }
+
+    // ---- 舉手問老師（#643）：讀、送、問進度都在 Rust 的 lessonHand，這裡只排時間和畫 ----
+
+    /** 換了張馬上讀這張問過的；正在盯老師答就照 handIn 的時間再問 */
+    private fun handTimer(v: JSONObject) {
+        quiet(handTick)
+        if (!front || v.isNull("handIn") || !v.has("handIn")) return
+        act.ui.postDelayed(handTick, v.optLong("handIn"))
+    }
+
+    private fun hand(q: String?) = work({ NativeNook.lessonHand(q) }) { v ->
+        if (!v.has("at")) return@work
+        // 這段時間翻了張：整頁重畫；同一張只換舉手那一塊
+        if (v.optInt("at") != drawnAt) return@work show(v)
+        j = v
+        handTimer(v)
+        drawHand(v)
+        handSay(v)
+    }
+
+    /** 老師剛答完：用老師的聲音念，講解先停（要繼續按「繼續講」）；不在這頁、正在錄音就先不念（控制列可以按念） */
+    private fun handSay(v: JSONObject) {
+        val say = v.optJSONArray("handSay") ?: return
+        if (say.length() == 0) return
+        answer.clear(); (0 until say.length()).mapTo(answer, say::getString)
+        answerFor = v.optInt("at"); answerAt = 0
+        if (front && act.tab == 6 && rec == null) answerSeek(0) else answerFill()
+    }
+
+    /** 答案從第 i 句念到最後（上一句、下一句、重聽、點一句）；老師的講解先停 */
+    private fun answerSeek(i: Int) {
+        if (i !in answer.indices || mute != null || !act.look.getBoolean("voice")) return
+        hold()
+        for (k in i until answer.size) speaker().say(answer[k], k + 1)
+        answerAt = i; answering = true
+        answerTick()
+    }
+
+    /** 暫停／繼續；念完了按就從頭再念 */
+    private fun answerPause() {
+        val s = voice
+        if (!answering || s == null) return answerSeek(0)
+        s.pause(!s.paused)
+        answerFill()
+    }
+
+    /** 念的時候每 0.2 秒看念到哪句；念完、停掉就收。切到別頁這句就不念了 */
+    private fun answerTick() {
+        quiet(answerLoop)
+        if (answering && act.tab != 6) hush()
+        val s = voice
+        if (answering && s != null) {
+            if (s.now > 0) answerAt = s.now - 1
+            answering = s.speaking
+        }
+        answerFill()
+        if (answering) act.ui.postDelayed(answerLoop, POLL_MS)
+    }
+    private val answerLoop = Runnable { answerTick() }
+
+    private fun answerFill() {
+        val c = answerBox ?: return
+        val paused = answering && voice?.paused == true
+        val on = act.look.getBoolean("voice")
+        val state = listOf(answer.firstOrNull(), answer.size, answerAt, answering, paused, on, mute)
+        if (state == answerDrawn) return
+        answerDrawn = state
+        c.visibility = if (answer.isEmpty() || !on) View.GONE else View.VISIBLE
+        val m = mute
+        if (m == null) return act.sayBar(c, answer, answerAt, answering, paused, ::answerSeek, ::answerPause) { hush(); answerFill() }
+        // 念不出來就寫原因（有字幕的張寫在字幕下面）
+        c.removeAllViews()
+        if (j?.isNull("line") != false) c.addView(text(m, 12f, col(R.color.muted))) else c.visibility = View.GONE
+    }
+
+    /** 老師講到一半先停下來；已經暫停的只停掉正在念的 */
+    internal fun hold() {
+        val v = j ?: return
+        if (!v.optBoolean("paused") && v.optInt("lines") > 0) lineDo("pause") else { hush(); tick() }
+    }
+
+    private fun micDown() {
+        if (rec != null || hearing || j?.optJSONObject("hand")?.optBoolean("asking") != false) return
+        if (!act.micReady()) return act.toast(MIC_ASK)
+        hold() // 老師先停，才不會錄進去
+        recCancel = false
+        rec = Recorder(act.audio)
+        drawMic()
+    }
+
+    /** 放開：聽寫完直接送給老師；聽的時候翻了張就不送 */
+    private fun micUp(cancel: Boolean) {
+        val r = rec ?: return
+        rec = null; hearing = !cancel
+        drawMic()
+        val (n, at) = epoch to drawnAt
+        net.execute {
+            val v = r.stop(cancel)?.let { JSONObject(NativeNook.natashaListen(it)) }
+            act.ui.post {
+                if (act.isDestroyed || n != epoch) return@post
+                hearing = false
+                drawMic()
+                when {
+                    v == null -> {}
+                    v.optBoolean("login") -> act.signOut("登入過期了，請重新登入")
+                    v.has("error") -> act.toast(v.optString("error"))
+                    at != drawnAt -> act.toast("翻到別張了，剛剛那句沒送")
+                    else -> ask(v.optString("text"))
+                }
+            }
+        }
+    }
+
+    private fun drawMic() {
+        val on = rec != null
+        handMic?.apply {
+            text = when { on && recCancel -> "放開取消"; on -> "放開送出"; hearing -> "聽寫中…"; else -> "按住說話" }
+            setTextColor(col(if (on) R.color.accent else R.color.muted))
+        }
+    }
+
+    /** 實體鍵盤：空白鍵暫停、←→ 上下句、R 重聽這句、M 靜音（在念舉手的答案就管那個），選擇題按數字作答（同電腦版 lesson_key） */
+    fun key(e: KeyEvent): Boolean {
+        val v = j ?: return false
+        if (!shown || !e.hasNoModifiers()) return false
+        val at = v.optInt("lineAt")
+        val q = v.optJSONObject("quiz")
+        val n = e.keyCode - KeyEvent.KEYCODE_1
+        val go: () -> Unit = when {
+            // 1、2、3… 就是第幾個選項，選過就不再換
+            q != null && n in 0 until (q.optJSONArray("choices")?.length() ?: 0) -> {{ if (!q.optBoolean("done")) pick(n) }}
+            answering && e.keyCode == KeyEvent.KEYCODE_SPACE -> ::answerPause
+            answering && e.keyCode == KeyEvent.KEYCODE_DPAD_LEFT -> {{ answerSeek(maxOf(answerAt - 1, 0)) }}
+            answering && e.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT -> {{ answerSeek(answerAt + 1) }}
+            answering && e.keyCode == KeyEvent.KEYCODE_R -> {{ answerSeek(answerAt) }}
+            v.optInt("lines") == 0 -> return false
+            else -> when (e.keyCode) {
+                KeyEvent.KEYCODE_SPACE -> {{ lineDo("pause") }}
+                KeyEvent.KEYCODE_DPAD_LEFT -> {{ lineDo("seek", maxOf(at - 1, 0)) }}
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {{ if (at + 1 < v.optInt("lines")) lineDo("seek", at + 1) }}
+                KeyEvent.KEYCODE_R -> {{ lineDo("seek", at) }}
+                KeyEvent.KEYCODE_M -> ::toggleVoice
+                else -> return false
+            }
+        }
+        if (e.action == KeyEvent.ACTION_DOWN && e.repeatCount == 0) go()
+        return true
+    }
+
+    /** 送出一題（輸入框、延伸問題、再送一次）；老師還在答上一題就不送 */
+    private fun ask(q: String) {
+        if (q.isBlank() || j?.optJSONObject("hand")?.optBoolean("asking") != false) return
+        quiet(handTick)
+        // 問新的：上一題的答案不念了
+        if (answering) hush()
+        answer.clear(); answerFill()
+        // 送出鈕先鎖起來（Rust 那邊也會擋重複送）
+        j?.let { v -> v.optJSONObject("hand")?.put("asking", true)?.put("note", JSONObject.NULL)?.put("retry", JSONObject.NULL); drawHand(v) }
+        hand(q.trim())
+    }
+
+    private fun askTyped() {
+        val box = handQ ?: return
+        val q = box.text.toString()
+        if (q.isBlank() || j?.optJSONObject("hand")?.optBoolean("asking") != false) return
+        box.setText("")
+        act.getSystemService(android.view.inputmethod.InputMethodManager::class.java).hideSoftInputFromWindow(box.windowToken, 0) // 鍵盤會蓋住回答
+        ask(q)
+    }
+
+    /** 舉手區：上面是問過的題（每次重畫），最下面一列輸入框（只建一次） */
+    private fun handArea(v: JSONObject) = box(10).apply {
+        handBox = box(10).also { addView(it) }
+        handDrawn = ""
+        if (answerFor != v.optInt("at")) answer.clear()
+        answerBox = box().apply { background = act.round(16, act.tone("card")); setPadding(dp(16), dp(8), dp(8), dp(4)) }.also { addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) }
+        answerDrawn = null; answerFill()
+        val q = handQ ?: EditText(act).apply {
+            hint = "看不懂哪裡？直接問老師"
+            imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            isSingleLine = true
+            textSize = 15f
+            background = null
+            setTextColor(col(R.color.fg)); setHintTextColor(col(R.color.muted))
+            setOnEditorActionListener { _, action, _ -> if (action == EditorInfo.IME_ACTION_SEND) { askTyped(); true } else false }
+        }.also { handQ = it }
+        (q.parent as? ViewGroup)?.removeView(q)
+        addView(LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), 0, dp(4), 0)
+            background = act.round(24, act.tone("card"))
+            addView(q, LinearLayout.LayoutParams(0, dp(48), 1f))
+            handMic = text("", 14f, col(R.color.muted), true).apply {
+                gravity = Gravity.CENTER
+                minHeight = dp(48); minWidth = dp(48)
+                setPadding(dp(8), 0, dp(8), 0)
+                contentDescription = "按住說話問老師，放開送出，往上滑取消"
+                act.onHold(this, ::micDown, { c -> if (rec != null && c != recCancel) { recCancel = c; drawMic() } }) { micUp(it || recCancel) }
+            }.also(::addView)
+            addView(act.button("送出", true) { askTyped() }.also { handGo = it })
+        })
+        drawMic()
+        drawHand(v)
+    }
+
+    private fun drawHand(v: JSONObject) {
+        val b = handBox ?: return
+        val h = v.optJSONObject("hand") ?: return
+        val asking = h.optBoolean("asking")
+        handGo?.apply { text = if (asking) "老師在答…" else "送出"; isEnabled = !asking; alpha = if (asking) .6f else 1f }
+        val seen = h.toString()
+        if (seen == handDrawn) return
+        val asks = objs(h.optJSONArray("asks"))
+        // 剛送出就捲到那題；答案越寫越長，正看著底下就跟著捲，自己往上看黑板了就不拉回來
+        val m = main
+        val end = m?.let { it.getChildAt(0).height - it.height } ?: 0
+        val follow = handDrawn.isNotEmpty() && (asks.size > handAsks && asking || end > 0 && m!!.scrollY >= end - dp(40) && asks.lastOrNull()?.optString("words") != handWords)
+        handDrawn = seen; handAsks = asks.size; handWords = asks.lastOrNull()?.optString("words")
+        if (follow) b.post { m?.let { it.scrollTo(0, it.getChildAt(0).height) } }
+        b.removeAllViews()
+        b.addView(LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(text("舉手問老師", 15f, col(R.color.fg), true))
+            if (h.optBoolean("loaded") && asks.isEmpty()) addView(text("這張還沒問過", 12f, col(R.color.muted)).apply { setPadding(dp(12), 0, 0, 0) })
+        })
+        for (a in asks) b.addView(box(6).apply {
+            background = act.round(16, act.tone("card"))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            addView(text("你問：${a.optString("q")}", 14f, col(R.color.fg), true))
+            str(a, "quote")?.let { addView(text("指著：$it", 12f, col(R.color.muted))) }
+            str(a, "forward")?.let { addView(text(it, 12f, col(R.color.accent))) }
+            Rich(act, inApp = true).fill(this, a.optString("words"), col(if (a.optBoolean("dim")) R.color.muted else R.color.fg))
+        })
+        // 最新答完那題的延伸問題：橫著一排，點了直接問
+        val more = h.optJSONArray("follow")?.let { f -> (0 until f.length()).map(f::getString) }.orEmpty()
+        if (more.isNotEmpty()) b.addView(act.sideRow(more.map { q ->
+            act.soft(q) { ask(q) }.apply { isEnabled = !asking; if (asking) alpha = .5f }
+        }, 0, 8))
+        str(h, "note")?.let { n ->
+            b.addView(LinearLayout(act).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(text(n, 12f, col(R.color.warn)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                str(h, "retry")?.let { q -> addView(act.button("再送一次", false) { ask(q) }) }
+            })
+        }
+    }
+
+    /** 字幕：換到新的一句就用老師的聲音念（設定「念出來」關了、這堂念不出來就不念），念完（沒念就照字數）換下一句，只換那一行 */
+    private fun tick() {
+        quiet(talk)
+        val v = j ?: return
+        val line = str(v, "line")
+        val key = "${v.optInt("at")}|$line|${v.optBoolean("paused")}"
+        if (front && key != spoken) {
+            hush()
+            spoken = key; since = SystemClock.uptimeMillis()
+            val parts = v.optJSONArray("lineSay")
+            if (parts != null && mute == null && act.look.getBoolean("voice")) (0 until parts.length()).forEach { speaker().say(parts.getString(it)) }
+        }
+        if (front && v.optLong("lineMs") > 0) act.ui.postDelayed(talk, POLL_MS)
+    }
+
+    /** 停掉正在念的；回來或換句再從這句念 */
+    internal fun hush() { voice?.stop(); spoken = ""; heard = false; answering = false }
+
+    private fun speaker() = voice ?: Speaker(act.audio, { e ->
+        act.ui.post {
+            if (e.optBoolean("login")) act.signOut("登入過期了，請重新登入")
+            else if (shown) { mute = e.optString("error"); fill() }
+        }
+    }, { t -> NativeNook.tutorTts(tutor ?: "", t) }).also { voice = it }
+
+    private fun nextLine() = lineDo("line")
+
+    /** 換句、跳句（seek 同一句＝重聽）、暫停／繼續：只換字幕那行和控制列 */
+    private fun lineDo(what: String, i: Int = 0) {
+        val v = JSONObject(NativeNook.lessonDo(what, i) ?: return)
+        if (v.has("error")) return
+        j = v
+        words?.text = "老師：${v.optString("line")}"
+        v.optJSONObject("explain")?.let { x -> talkBox?.let { b -> b.removeAllViews(); explainFill(b, x) } }
+        ctl?.let { lineBar(it, v) }
+        if (what == "seek") hush()
+        tick()
+    }
+
+    /** 靜音（跟設定的「念出回覆」同一個開關）：關了照字數換句；開回來再試一次念得出來沒 */
+    private fun toggleVoice() { act.setPref("voice:${!act.look.getBoolean("voice")}"); mute = null; hush(); fill() }
+
+    /** 講解控制列（像影音）：上面每句一格可點，下面上一句、暫停、下一句、重聽、靜音 */
+    private fun lineBar(c: LinearLayout, v: JSONObject) {
+        c.removeAllViews()
+        val (at, n, paused) = Triple(v.optInt("lineAt"), v.optInt("lines"), v.optBoolean("paused"))
+        c.visibility = if (n == 0) View.GONE else View.VISIBLE
+        if (n == 0) return
+        c.addView(LinearLayout(act).apply {
+            (0 until n).forEach { k ->
+                addView(FrameLayout(act).apply {
+                    contentDescription = "第 ${k + 1} 句"; setOnClickListener { lineDo("seek", k) }
+                    addView(View(act).apply { background = act.round(2, col(if (k <= at) R.color.accent else R.color.line)) },
+                        FrameLayout.LayoutParams(MATCH_PARENT, dp(4), Gravity.CENTER_VERTICAL))
+                }, LinearLayout.LayoutParams(0, dp(24), 1f).apply { if (k > 0) leftMargin = dp(4) })
+            }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        fun b(res: Int, s: String, ok: Boolean = true, go: () -> Unit) = act.iconButton(res, s, col(R.color.fg)) { go() }.apply { isEnabled = ok; if (!ok) alpha = .4f }
+        val voice = act.look.getBoolean("voice")
+        c.addView(LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(b(R.drawable.ic_chevron_left, "上一句", at > 0) { lineDo("seek", at - 1) })
+            addView(act.iconButton(if (paused) R.drawable.ic_play_fill else R.drawable.ic_pause_fill, if (paused) "繼續講" else "暫停", act.tone("on_accent")) { lineDo("pause") }.apply {
+                background = act.ripple(24, act.round(24, col(R.color.accent)))
+            })
+            addView(b(R.drawable.ic_chevron_right, "下一句", at + 1 < n) { lineDo("seek", at + 1) })
+            addView(text("${at + 1}/$n", 13f, col(R.color.muted)).apply { contentDescription = "第 ${at + 1} 句，共 $n 句" },
+                LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(8) })
+            addView(b(R.drawable.ic_rotate_ccw, "重聽這句") { lineDo("seek", at) })
+            addView(b(if (voice) R.drawable.ic_volume_2 else R.drawable.ic_volume_x, if (voice) "靜音" else "念出來") { toggleVoice() })
+        })
+    }
+
+    // ---- 畫 ----
+
+    fun page(): View = box().also { host = it; drawnAt = -1; fill(); if (front) j?.let(::timers) }
+
+    private fun fill() {
+        val h = host ?: return
+        val v = j
+        val at = v?.optInt("at") ?: -1
+        // 同一張重畫（作答、翻開）捲到哪留著，換張從頭
+        val keep = if (at == drawnAt) main?.scrollY ?: 0 else 0
+        val fresh = at != drawnAt
+        drawnAt = at; main = null; words = null; ctl = null; handBox = null; answerBox = null; handGo = null; handMic = null
+        h.removeAllViews()
+        val head = top(v)
+        // 進度沒存到：放在底部那條上面，捲到哪都看得到
+        val warn = v?.let { str(it, "writeNote") }?.let { text(it, 12f, col(R.color.warn)).apply { setPadding(dp(16), dp(6), dp(16), 0) } }
+        val msg = note ?: if (v == null) "讀取中…" else str(v, "say")
+        if (v == null || msg != null) {
+            h.addView(head)
+            warn?.let(h::addView)
+            h.addView(text(msg ?: "", 15f, col(R.color.muted)).apply { setPadding(dp(16), dp(12), dp(16), dp(12)) })
+            if (note != null) h.addView(act.button("再試一次", false) { load() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            return
+        }
+        val wide = act.roomW >= 800
+        talkBox = null
+        val talk = v.optJSONObject("explain")?.let(::explain)
+        val left = box(12).apply { setPadding(dp(16), 0, dp(if (wide && talk != null) 8 else 16), dp(12)); addView(board(v, wide, fresh)); v.optJSONObject("end")?.let { addView(end(it)) } }
+        // 頂列、黑板、解釋整頁一起捲；寬的解釋在黑板右邊
+        val body = LinearLayout(act)
+        body.addView(left, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.8f))
+        if (wide) talk?.let { x -> body.addView(box().apply { setPadding(dp(8), 0, dp(16), dp(12)); addView(x) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)) }
+        else talk?.let(left::addView)
+        if (v.has("hand")) left.addView(handArea(v))
+        main = act.scrollPage(head, body).also { h.addView(it, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)) }
+        warn?.let(h::addView)
+        ctl = box().apply { setPadding(dp(16), dp(4), dp(16), 0); lineBar(this, v) }.also(h::addView)
+        h.addView(bar(v))
+        h.post { main?.scrollTo(0, keep) }
+        tick()
+    }
+
+    /** 頂列：回教室、課名、連續天數（寬的時候連近 28 天一格一天） */
+    private fun top(v: JSONObject?) = act.topBar(
+        act.iconButton(R.drawable.ic_chevron_left, "回教室", col(R.color.fg)) { close() },
+        text(v?.let { str(it, "title") } ?: "上課", 17f, col(R.color.fg), true).apply {
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) }
+        },
+    ).apply {
+        setPadding(dp(4), 0, dp(16), 0)
+        // 上課問 Natasha：哪一張、講到第幾句由 Rust 帶（同電腦版打開 Natasha 欄）；老師先停
+        if (v != null) addView(act.iconButton(R.drawable.ic_message_circle, "問 Natasha") { hold(); act.natGo() })
+        val s = v?.optJSONObject("study") ?: return@apply
+        addView(text(s.optString("head"), 13f, col(R.color.accent)))
+        if (act.roomW < 800) return@apply
+        str(s, "tail")?.let { addView(text(it, 12f, col(R.color.muted)).apply { setPadding(dp(8), 0, 0, 0) }) }
+        val days = s.optJSONArray("days") ?: return@apply
+        addView(LinearLayout(act).apply {
+            setPadding(dp(10), 0, 0, 0)
+            for (i in 0 until days.length()) addView(View(act).apply {
+                // 今天還沒上：空心的一格，看得出就差這格
+                background = if (i == days.length() - 1 && !days.optBoolean(i)) frame(2, 0, col(R.color.accent))
+                else act.round(2, col(if (days.optBoolean(i)) R.color.accent else R.color.line))
+            },
+                LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(2) })
+        })
+    }
+
+    /** 黑板上的按鈕：粉筆框，選了的整塊填滿 */
+    private fun pill(s: String, on: Boolean, tap: () -> Unit) = act.button(s, false, tap).apply {
+        setTextColor(if (on) ink("bg") else ink("ink"))
+        background = frame(24, if (on) ink("ink") else 0, if (on) ink("ink") else ink("faint"))
+        isSelected = on
+    }
+
+    private fun row(vararg vs: View) = LinearLayout(act).apply {
+        vs.forEachIndexed { i, v -> addView(v, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { if (i > 0) leftMargin = dp(8) }) }
+    }
+
+    /** 黑板：位置、小標、標題、要點或選項或先想再看、圖、字幕 */
+    private fun board(v: JSONObject, wide: Boolean, fresh: Boolean) = box(10).apply {
+        background = act.round(16, ink("bg")).apply { if (!act.look.getBoolean("dark")) setStroke(dp(1), ink("rule")) }
+        val pad = dp(if (wide) 22 else 16)
+        setPadding(pad, pad, pad, if (v.isNull("line")) pad else dp(8)); minimumHeight = dp(260)
+        v.optJSONArray("place")?.let { p -> addView(text(p.optString(if (wide) 1 else 2), 12f, ink("faint"))) }
+        addView(row(text(v.optString("tag"), 13f, ink("tag")), text(str(v, "seg") ?: "", 12f, ink("faint"))))
+        addView(chalk(v.getJSONObject("head"), 22f).apply { setTypeface(typeface, android.graphics.Typeface.BOLD) })
+        val (quiz, think) = v.optJSONObject("quiz") to v.optJSONObject("think")
+        if (quiz != null) choices(this, quiz)
+        if (think != null) think(this, think)
+        objs(v.optJSONArray("items")).forEachIndexed { i, x -> addView(LinearLayout(act).apply {
+            // 換到這一張：沒寫到的先淡淡的，一行一行寫亮（系統關掉動畫時直接是寫好的）
+            if (fresh && ValueAnimator.areAnimatorsEnabled()) { alpha = .35f; animate().alpha(1f).setStartDelay(i * WRITE_MS).setDuration(WRITE_MS) }
+            addView(text("•", 17f, ink("good")).apply { setPadding(0, 0, dp(8), 0) })
+            addView(chalk(x, 17f), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            // 延伸閱讀在書庫的：點了開書
+            x.optJSONObject("open")?.let { b ->
+                gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(48); background = act.ripple(8)
+                addView(text("打開", 14f, ink("tag"), true).apply { setPadding(dp(8), 0, dp(4), 0) })
+                setOnClickListener {
+                    // 書架上的照書架開，不在書架的照書卡的格式；課停在這張，回來接著上
+                    val got = act.shelfBook(b.optLong("id")) ?: b.takeUnless { it.isNull("kind") }
+                    if (got == null) act.toast("這本不在書架上，請先到書庫把它加進書架") else act.openBookTab(got)
+                }
+            }
+        }) }
+        figure(this, v, wide)
+        str(v, "line")?.let { w ->
+            addView(View(act).apply { setBackgroundColor(ink("rule")) }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1)))
+            words = text("老師：$w", 14f, ink("faint")).apply {
+                gravity = Gravity.CENTER_VERTICAL; minHeight = dp(48)
+                setOnClickListener { nextLine() }
+            }
+            addView(words)
+            mute?.let { addView(text(it, 12f, ink("faint"))) }
+        }
+    }
+
+    /** 選擇題：先標有把握／用猜的（可以不標），點選項立刻揭曉 */
+    private fun choices(b: LinearLayout, q: JSONObject) {
+        val done = q.optBoolean("done")
+        val sure = if (q.isNull("sure")) null else q.optBoolean("sure")
+        if (!done) b.addView(text("先標有沒有把握（不標也行），再點答案", 13f, ink("faint")))
+        if (!done) b.addView(row(pill("有把握", sure == true) { tap("sure", 1) }, pill("用猜的", sure == false) { tap("sure", 0) }))
+        objs(q.optJSONArray("choices")).forEachIndexed { i, x ->
+            val (c, mark, told) = when (x.optString("is")) {
+                "ok" -> Triple(ink("good"), "✓", "，正確答案")
+                "bad" -> Triple(ink("wrong"), "✗", "，你選的，不對")
+                "off" -> Triple(ink("faint"), "", "")
+                else -> Triple(ink("ink"), "", "")
+            }
+            b.addView(LinearLayout(act).apply {
+                gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(52)
+                background = frame(8, 0, c); setPadding(dp(14), dp(10), dp(14), dp(10))
+                addView(text("${i + 1}.", 16f, c).apply { setPadding(0, 0, dp(10), 0) })
+                addView(chalk(x, 16f, c), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                if (mark.isNotEmpty()) addView(text(mark, 16f, c, true).apply { setPadding(dp(10), 0, 0, 0) })
+                contentDescription = "${i + 1}. ${x.optString("text")}$told"
+                if (!done) setOnClickListener { pick(i) }
+            })
+        }
+    }
+
+    /** 回顧、照範例做、先預測：先想 → 翻開 → 三格自評 */
+    private fun think(b: LinearLayout, t: JSONObject) {
+        b.addView(chalk(t.getJSONObject("ask"), 17f))
+        if (!t.optBoolean("open")) return b.addView(row(pill("想好了，翻開", false) { tap("reveal") }))
+        t.optJSONObject("body")?.let { x ->
+            b.addView(LinearLayout(act).apply {
+                addView(View(act).apply { setBackgroundColor(ink("good")) }, LinearLayout.LayoutParams(dp(2), MATCH_PARENT).apply { rightMargin = dp(12) })
+                addView(chalk(x, 16f, ink("good")), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            })
+        }
+        val l = t.optJSONArray("labels") ?: return
+        // 字放大時三格排不下就左右捲
+        b.addView(HorizontalScrollView(act).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(row(*Array(l.length()) { i -> pill(l.getString(i), t.optInt("graded", -1) == i) { tap("grade", i) } }))
+        })
+    }
+
+    /** 後端算好的圖：Rust 轉成點陣圖（背景做）；沒有圖就寫它畫什麼 */
+    private fun figure(b: LinearLayout, v: JSONObject, wide: Boolean) {
+        val what = str(v, "what")
+        val told = { b.addView(text("（圖：${what ?: "畫不出來"}）", 13f, ink("faint"))) }
+        if (!v.optBoolean("fig")) { if (what != null) told(); return }
+        val c = act.resources.configuration
+        val w = dp(act.roomW * (if (wide) 60 else 100) / 100)
+        val tall = dp((c.screenHeightDp * 3 / 10).coerceIn(200, 320)) // 矮的螢幕留地方給字幕
+        val key = "${v.optInt("at")}/$w/$tall"
+        val img = ImageView(act).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER; adjustViewBounds = true; maxHeight = tall
+            contentDescription = "圖：${what ?: v.optJSONObject("head")?.optString("text")}"
+            if (!act.look.getBoolean("dark")) { background = act.round(10, CHALKBOARD); setPadding(dp(12), dp(12), dp(12), dp(12)) }
+        }
+        b.addView(img, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        pic?.takeIf { it.first == key }?.let { return img.setImageBitmap(it.second) }
+        val (e, at) = epoch to v.optInt("at")
+        act.pics.execute {
+            val got = NativeNook.lessonFigure(at, w, tall)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            act.ui.post {
+                if (act.isDestroyed || e != epoch) return@post
+                if (got != null) { if (drawnAt == at) pic = key to got; img.setImageBitmap(got) }
+                else (img.parent as? LinearLayout)?.let { p -> val i = p.indexOfChild(img); p.removeView(img); p.addView(text("（圖：${what ?: "畫不出來"}）", 13f, ink("faint")), i) }
+            }
+        }
+    }
+
+    /** 黑板旁邊的講解：每一格全文、出處；選擇題選了才講 */
+    private fun explain(x: JSONObject) = box(10).apply {
+        background = act.round(16, act.tone("card"))
+        setPadding(dp(16), dp(14), dp(16), dp(14))
+        explainFill(this, x)
+    }.also { talkBox = it }
+
+    private fun explainFill(b: LinearLayout, x: JSONObject) = b.run {
+        addView(text("講解", 15f, col(R.color.fg), true))
+        str(x, "say")?.let { addView(text(it, 13f, col(R.color.muted))) }
+        if (x.has("ok")) addView(text(verdict(x), 15f, col(if (x.optBoolean("ok")) R.color.ok else R.color.warn), true))
+        val items = x.getJSONArray("items")
+        for (i in 0 until items.length()) items.getJSONArray(i).let { it ->
+            if (!it.isNull(0)) addView(text(it.getString(0), 12f, col(R.color.accent)))
+            addView(Rich(act).line(it.getJSONObject(1), 15f))
+        }
+        // 出處就是一頁 Wiki，點了開（同網頁）
+        str(x, "source")?.let { s -> addView(text(s, 12f, col(R.color.accent)).apply {
+            setPadding(0, dp(8), 0, dp(8))
+            str(x, "wiki")?.let { w -> setOnClickListener { act.openWikiTab(w) } }
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)) }
+    }
+
+    /** 翻到最後一張的那一行 */
+    private fun end(e: JSONObject) = box(4).apply {
+        background = act.round(16, act.tone("card"))
+        setPadding(dp(16), dp(12), dp(16), dp(12))
+        addView(text(e.optString("head"), 15f, col(R.color.accent), true))
+        for (k in listOf("skills", "next")) str(e, k)?.let { addView(text(it, 13f, col(R.color.muted))) }
+        if (e.optBoolean("ready")) addView(row(act.button("去下一堂", true) { load() }))
+    }
+
+    /** 最下面：分段（點了跳到那段第一張）＋上一張／下一張 */
+    private fun bar(v: JSONObject) = LinearLayout(act).apply {
+        gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(4), dp(16), dp(8))
+        val (at, n) = v.optInt("at") to v.optInt("n")
+        val segs = v.getJSONArray("segs")
+        var on: View? = null
+        val chips = row(*Array(segs.length()) { i ->
+            val s = segs.getJSONArray(i)
+            act.chip(s.getString(0), s.getBoolean(2)) { go(s.getInt(1)) }.also { c -> if (c.isSelected) on = c }
+        })
+        addView(HorizontalScrollView(act).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(chips)
+            post { on?.let { scrollTo(it.left - dp(40), 0) } }
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+        fun turn(res: Int, told: String, main: Boolean, ok: Boolean, to: Int) = act.iconButton(res, told, if (main) act.tone("on_accent") else col(R.color.fg)) { go(to) }.apply {
+            if (main) background = act.ripple(24, act.round(24, col(R.color.accent)))
+            isEnabled = ok; if (!ok) alpha = .4f
+        }
+        addView(turn(R.drawable.ic_chevron_left, "上一張", false, at > 0, at - 1))
+        addView(text("${at + 1}/$n", 13f, col(R.color.muted)).apply { setPadding(dp(4), 0, dp(8), 0); contentDescription = "第 ${at + 1} 張，共 $n 張" })
+        addView(turn(R.drawable.ic_chevron_right, "下一張", true, at + 1 < n, at + 1))
+    }
+}

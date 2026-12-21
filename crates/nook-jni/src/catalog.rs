@@ -1,0 +1,226 @@
+//! 圖書館分頁（Android）：策展收進來的書。篩選和排序在後端，搜尋、分組在 nook_core::shelf（跟桌面同一份）；Kotlin 只畫。
+
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+
+use jni::objects::{JClass, JString};
+use jni::sys::{jlong, jstring};
+use jni::JNIEnv;
+use nook_core::api::{ApiError, Domains, LibraryBook};
+use nook_core::cache::BookKind;
+use nook_core::shelf::{self, Filter};
+use serde_json::{json, Value};
+
+use crate::{
+    api, api_err, book_filter, call, domains_json, fail, keyed, lock, string, text, SHELF_ROUND,
+};
+
+/// 上次拿到的：照 filter 拿的書、篩選列的分類。登出、換金鑰由 [`crate::forget_shelf`] 清
+#[derive(Default)]
+struct Lib {
+    books: Vec<LibraryBook>,
+    filter: Filter,
+    domains: Option<Domains>,
+}
+
+static LIB: Mutex<Lib> = Mutex::new(Lib {
+    books: Vec::new(),
+    filter: Filter {
+        domain: None,
+        sub: None,
+        level: None,
+        nature: None,
+    },
+    domains: None,
+});
+
+pub fn forget() {
+    *lock(&LIB) = Lib::default();
+}
+
+/// 連網照篩選、排序拿書（分類拿不到不擋，篩選列就不出），回 [`pick`]
+pub fn load(f: Filter, sort: &str, query: &str) -> Value {
+    let round = SHELF_ROUND.load(Ordering::SeqCst);
+    let api = match api() {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    let books = match api.library_books(&f, sort) {
+        Ok(p) => p.items,
+        Err(e) => return api_err(e),
+    };
+    let domains = api.library_domains().ok();
+    {
+        let mut g = lock(&LIB);
+        if SHELF_ROUND.load(Ordering::SeqCst) != round {
+            return fail("拿圖書館的途中換了帳號，請重新整理");
+        }
+        // 這次沒拿到分類：留著上次的，篩選列才不會忽然不見
+        let domains = domains.or_else(|| g.domains.take());
+        *g = Lib {
+            books,
+            filter: f,
+            domains,
+        };
+    }
+    pick(query)
+}
+
+/// 在上次拿到的書上搜尋、分組（不連網）：
+/// `{"groups":[{"name","books":[{id,title,kind,sub,score,shelf,cover}]}],"total","domains":同 books(),"sorts":[{key,label}]}`。
+/// kind 是 null 就開不了（沒有書檔或格式不認得）
+pub fn pick(query: &str) -> Value {
+    let g = lock(&LIB);
+    let domains = g.domains.as_ref();
+    let found = shelf::library_pick(&g.books, query);
+    let groups = shelf::library_groups(&found, domains.map_or(&[], |d| &d.domains), &g.filter);
+    json!({
+        "groups": groups.into_iter().map(|(name, books)| json!({
+            "name": format!("{name}（{}）", books.len()),
+            "books": books.into_iter().map(row).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "total": g.books.len(),
+        "domains": domains.map(domains_json),
+        "sorts": keyed(&shelf::library_sorts(domains)),
+    })
+}
+
+fn row(b: &LibraryBook) -> Value {
+    let kind = b.file_type.as_deref().and_then(BookKind::from_ext);
+    json!({
+        "id": b.id,
+        "title": b.title(),
+        "kind": kind.filter(|_| b.has_file()).map(BookKind::ext),
+        "sub": b.domains.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", "),
+        "score": b.relevance_score.map(|s| format!("{}分", s.round())),
+        "shelf": b.in_shelf == Some(true),
+        "cover": b.thumbnail_path.as_deref().is_some_and(|t| !t.is_empty()),
+    })
+}
+
+/// 加入書架：成功回 `{}`（那本記成在書架上）。寫入這支 401／403 是舊連結沒有權限，不登出（同桌面）
+pub fn add(id: i64) -> Value {
+    match api().and_then(|a| a.add_to_shelf(id)) {
+        Ok(()) => {
+            for b in lock(&LIB).books.iter_mut().filter(|b| b.id == id) {
+                b.in_shelf = Some(true);
+            }
+            json!({})
+        }
+        Err(ApiError::Unauthorized | ApiError::Http(403)) => fail(shelf::NO_WRITE),
+        Err(e) => fail(format!("加入書架失敗：{e}")),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_library<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    query: JString<'l>,
+    domain: jlong,
+    sub: jlong,
+    level: JString<'l>,
+    nature: JString<'l>,
+    sort: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let f = book_filter(env, domain, sub, &level, &nature)?;
+        let (q, s) = (string(env, &query)?, string(env, &sort)?);
+        Ok(text(load(f, &s, &q)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_libraryPick<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    query: JString<'l>,
+) -> jstring {
+    call(env, |env| Ok(text(pick(&string(env, &query)?))))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_libraryAdd<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+) -> jstring {
+    call(env, |_| Ok(text(add(id))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{set_token, test_global};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn 圖書館_拿書_搜尋_加入書架_登出就清() {
+        let _g = test_global();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", l.local_addr().unwrap());
+        // 依序：書單、分類、加入成功、加入被擋（401）
+        let books = r#"{"items":[
+            {"id":1,"display_name":"期權","file_type":"pdf","file_path":"/x","relevance_score":87.6,
+             "domains":[{"id":11,"name":"技術分析","parent_id":1}],"in_shelf":false},
+            {"id":2,"display_name":"線代","file_type":"pdf","file_path":"","domains":[],"in_shelf":true}],"total":2}"#;
+        let doms = r#"{"domains":[{"id":1,"name":"財經","book_count":1,"parent_id":null},
+            {"id":11,"name":"技術分析","book_count":1,"parent_id":1}],"total_count":2}"#;
+        let h = std::thread::spawn(move || {
+            [("200 OK", books), ("200 OK", doms), ("200 OK", "{}"), ("401 Unauthorized", "{}")].map(
+                |(status, body)| {
+                    let (mut s, _) = l.accept().unwrap();
+                    let (mut req, mut buf) = (String::new(), [0; 4096]);
+                    // POST 的內容也要讀完才關：還有沒讀的就關，對方會收到連線重設
+                    let whole = |r: &str| {
+                        r.split_once("\r\n\r\n").is_some_and(|(h, b)| {
+                            let h = h.to_ascii_lowercase();
+                            match h.split("content-length: ").nth(1) {
+                                Some(n) => b.len() >= n.lines().next().unwrap().trim().parse().unwrap(),
+                                None => !h.contains("chunked") || b.ends_with("0\r\n\r\n"),
+                            }
+                        })
+                    };
+                    while !whole(&req) {
+                        let n = s.read(&mut buf).unwrap();
+                        req.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                    let len = body.len();
+                    write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}").unwrap();
+                    req.lines().next().unwrap().to_owned()
+                },
+            )
+        });
+        set_token(&site, Some("k".into())).unwrap();
+        let f = Filter {
+            domain: Some(1),
+            ..Default::default()
+        };
+        let v = load(f, shelf::LIBRARY_SORTS[0].0, "");
+        assert_eq!(v["groups"][0]["name"], "財經 > 技術分析（1）");
+        let a = &v["groups"][0]["books"][0];
+        assert_eq!(
+            (&a["kind"], &a["score"], &a["shelf"]),
+            (&json!("pdf"), &json!("88分"), &json!(false))
+        );
+        // 沒有書檔：開不了
+        let b = &v["groups"][1]["books"][0];
+        assert_eq!((&b["kind"], &b["shelf"]), (&Value::Null, &json!(true)));
+        assert_eq!(v["domains"]["top"][0]["subs"][0]["name"], "技術分析");
+        // 假後端的 domains 沒給選單：排序、難度用寫死的
+        assert_eq!(v["sorts"][0]["key"], "discovered_at");
+        assert_eq!(pick("線代")["groups"].as_array().unwrap().len(), 1);
+
+        assert_eq!(add(1), json!({}));
+        assert_eq!(pick("期權")["groups"][0]["books"][0]["shelf"], true);
+        assert_eq!(add(2), json!({ "error": shelf::NO_WRITE })); // 沒有 login：不登出
+        let reqs = h.join().unwrap();
+        assert!(reqs[0].contains("domain_id=1") && reqs[0].contains("status=auto"));
+        assert!(reqs[2].starts_with("POST /") && reqs[2].contains("/library/books/1/add-to-shelf"));
+
+        set_token("https://x.org", None).unwrap();
+        assert_eq!(pick("")["total"], 0);
+        assert_eq!(pick("")["domains"], Value::Null);
+    }
+}

@@ -1,0 +1,817 @@
+//! 影音頁上方的分頁：影音資料、聽力測驗、單字庫（照網頁 /engine/media 的 StudioTabs、QuizTab、VocabTab）。
+//! 資料和出題規則在 nook_core::quiz，跟 Android 共用。測驗音檔照 Wiki 朗讀：背景拿檔、解碼，用念稿的喇叭播。
+//! 切到那個分頁才拿；背景回來先核 same_api，登出、過期由 media_reset 清掉。
+//! 網頁的測驗、單字庫都只讀，沒寫回後端；這裡一樣只在本機作答、對答案。
+//! shortcut: 單字庫沒有標熟、測驗沒有記分；後端加了（例如 POST /knowledge/listening_quiz/result）再接
+
+use std::cell::Cell;
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
+use gpui_kit::{
+    div, prelude::*, relative, rgb, uniform_list, AnyElement, ClipboardItem, Context, Entity,
+    FontWeight, SharedString, Subscription, UniformListScrollHandle, Window,
+};
+use nook_core::api::ApiError;
+use nook_core::quiz::{self, Quiz, VocabWord, LEVELS, MAX_QUESTIONS};
+
+use crate::media::{card_cols, width_probe, WRONG};
+use crate::theme::{self, px, tx, Tokens};
+use crate::{now_ms, ui, Root};
+
+/// 單字卡多高、間隔
+const WORD_H: f32 = 84.;
+const WORD_GAP: f32 = 12.;
+/// 捲動區左右各多出這麼寬，卡片的影子才不會被切掉
+const BLEED: f32 = 8.;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) enum Tab {
+    #[default]
+    Video,
+    Quiz,
+    Vocab,
+}
+
+#[derive(Default)]
+pub(crate) struct Study {
+    tab: Tab,
+    /// 單字庫；None 是還沒拿到
+    words: Option<Vec<VocabWord>>,
+    /// 篩過留下的（words 的位置）；搜尋字、來源、清單變了重算
+    shown: Vec<usize>,
+    /// 單字庫裡有的來源（拿到時算一次）
+    sources: Vec<String>,
+    words_loading: bool,
+    words_note: Option<SharedString>,
+    search: Option<(Entity<InputState>, Subscription)>,
+    /// 選的來源（None 是全部）
+    source: Option<String>,
+    scroll: UniformListScrollHandle,
+    width: Rc<Cell<f32>>,
+    /// 測驗；None 是題目還沒拿到
+    quiz: Option<Quiz>,
+    quiz_loading: bool,
+    /// 拿不到題目、開始不了、音檔播不了
+    quiz_note: Option<SharedString>,
+    /// 測驗音檔：第一次播才開
+    speaker: Option<crate::voice::Speaker>,
+    /// 每播一次、換一題加一，慢回來的舊音檔不播
+    play_seq: u64,
+}
+
+/// CEFR 等級的色（同網頁 cefr-a1…c1 由淺到深；圖表那幾色）
+fn level_color(level: &str, t: &Tokens) -> u32 {
+    match level.to_ascii_lowercase().as_str() {
+        "a1" => t.series3,
+        "a2" => t.series2,
+        "b1" => t.series4,
+        "b2" => t.series5,
+        "c1" => t.series1,
+        _ => t.accent,
+    }
+}
+
+impl Root {
+    /// 登出、過期（media_reset 叫）：停音檔、全部清掉，搜尋框也重建
+    pub(crate) fn study_reset(&mut self) {
+        let s = &mut self.media.study;
+        if let Some(sp) = &s.speaker {
+            sp.stop();
+        }
+        let seq = s.play_seq + 1;
+        *s = Study::default();
+        s.play_seq = seq;
+    }
+
+    /// 畫之前要 window 才能做的：建單字庫的搜尋框（media_prepare 叫）
+    pub(crate) fn study_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.media.study.tab != Tab::Vocab || self.media.study.search.is_some() {
+            return;
+        }
+        let q =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜尋單字 / 詞性 / CEFR / 來源"));
+        let sub = cx.subscribe_in(&q, window, |r, _, ev: &InputEvent, _, cx| {
+            if let InputEvent::Change = ev {
+                r.vocab_refilter(cx);
+                cx.notify();
+            }
+        });
+        self.media.study.search = Some((q, sub));
+    }
+
+    fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        let s = &mut self.media.study;
+        s.tab = tab;
+        if tab != Tab::Quiz {
+            self.quiz_hush();
+        }
+        let s = &self.media.study;
+        match tab {
+            Tab::Quiz if s.quiz.is_none() && !s.quiz_loading => self.load_quiz(cx),
+            Tab::Vocab if s.words.is_none() && !s.words_loading => self.load_words(cx),
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    /// 拿單字庫（第一次切到、按重新整理）
+    fn load_words(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let s = &mut self.media.study;
+        s.words_loading = true;
+        s.words_note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.vocab_words() })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return; // 拿的途中登出或換了金鑰：不放回上一個帳號的
+                }
+                r.media.study.words_loading = false;
+                match got {
+                    Ok(w) => {
+                        r.media.study.sources = quiz::vocab_sources(&w);
+                        r.media.study.words = Some(w);
+                    }
+                    Err(ApiError::Unauthorized) => r.expired(),
+                    Err(e) => r.media.study.words_note = Some(e.to_string().into()),
+                }
+                r.vocab_refilter(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn vocab_refilter(&mut self, cx: &mut Context<Self>) {
+        let s = &self.media.study;
+        let q = s
+            .search
+            .as_ref()
+            .map(|(q, _)| q.read(cx).value().to_string())
+            .unwrap_or_default();
+        let shown = quiz::vocab_filter(
+            s.words.as_deref().unwrap_or_default(),
+            &q,
+            s.source.as_deref(),
+        );
+        self.media.study.shown = shown;
+    }
+
+    /// 拿測驗題目（第一次切到；拿不到時按再試一次）
+    fn load_quiz(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let s = &mut self.media.study;
+        s.quiz_loading = true;
+        s.quiz_note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.listening_quiz() })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                r.media.study.quiz_loading = false;
+                match got {
+                    Ok(items) => r.media.study.quiz = Some(Quiz::new(items)),
+                    Err(ApiError::Unauthorized) => r.expired(),
+                    Err(e) => r.media.study.quiz_note = Some(e.to_string().into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 開始、再測一次
+    fn quiz_start(&mut self, cx: &mut Context<Self>) {
+        self.quiz_hush();
+        let s = &mut self.media.study;
+        let Some(q) = s.quiz.as_mut() else { return };
+        s.quiz_note = q.start(now_ms() as u64).err().map(SharedString::from);
+        cx.notify();
+    }
+
+    fn quiz_answer(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(q) = self.media.study.quiz.as_mut() else {
+            return;
+        };
+        q.answer(i);
+        if !q.running {
+            self.quiz_hush(); // 最後一題答完直接看結果（同網頁）
+        }
+        cx.notify();
+    }
+
+    fn quiz_next(&mut self, cx: &mut Context<Self>) {
+        self.quiz_hush();
+        if let Some(q) = self.media.study.quiz.as_mut() {
+            q.next();
+        }
+        cx.notify();
+    }
+
+    /// 播這題的音檔：背景拿檔、解碼，回來還是同一把金鑰、還是這一題才播
+    fn quiz_play(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let s = &mut self.media.study;
+        let Some(url) = s
+            .quiz
+            .as_ref()
+            .and_then(|q| q.current())
+            .and_then(|q| q.audio_url.clone())
+        else {
+            return;
+        };
+        s.speaker
+            .get_or_insert_with(|| crate::voice::Speaker::new(api.clone()))
+            .stop();
+        s.play_seq += 1;
+        s.quiz_note = None;
+        let seq = s.play_seq;
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.quiz_audio(&url) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) || r.media.study.play_seq != seq {
+                    return;
+                }
+                match got {
+                    Ok((rate, pcm)) => {
+                        if let Some(sp) = &r.media.study.speaker {
+                            sp.play(rate, pcm);
+                        }
+                    }
+                    Err(ApiError::Unauthorized) => r.expired(),
+                    Err(e) => r.media.study.quiz_note = Some(format!("播不了：{e}").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 換題、換分頁：停音檔，還沒回來的也不播
+    fn quiz_hush(&mut self) {
+        let s = &mut self.media.study;
+        s.play_seq += 1;
+        if let Some(sp) = &s.speaker {
+            sp.stop();
+        }
+    }
+
+    /// 標題列的重新整理只重拿影音清單；聽力測驗、單字庫不畫（單字庫自己有一顆）
+    pub(crate) fn on_episodes(&self) -> bool {
+        self.media.study.tab == Tab::Video
+    }
+
+    /// 標題列的三個分頁
+    pub(crate) fn study_tabs(&self, t: &Tokens, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let on = self.media.study.tab;
+        ui::well(t).children(
+            [
+                (Tab::Video, "影音資料"),
+                (Tab::Quiz, "聽力測驗"),
+                (Tab::Vocab, "單字庫"),
+            ]
+            .map(|(tab, label)| {
+                ui::tab(label, label, tab == on, t)
+                    .on_click(cx.listener(move |r, _, _, cx| r.set_tab(tab, cx)))
+            }),
+        )
+    }
+
+    /// 影音頁沒開一集時，選到的那一頁
+    pub(crate) fn study_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        match self.media.study.tab {
+            Tab::Video => self.episodes_view(t, cx),
+            Tab::Quiz => self.quiz_view(t, cx),
+            Tab::Vocab => self.vocab_view(t, cx),
+        }
+    }
+
+    fn vocab_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.media.study;
+        let chip = |id: SharedString, label: String, on: bool| ui::chip(id, label, on, t);
+        // 只有一個來源就沒得挑，不畫
+        let mut sources = vec![
+            chip("voc-all".into(), "全部來源".into(), s.source.is_none()).on_click(cx.listener(
+                |r, _, _, cx| {
+                    r.media.study.source = None;
+                    r.vocab_refilter(cx);
+                    cx.notify();
+                },
+            )),
+        ];
+        for src in s.sources.clone() {
+            let on = s.source.as_deref() == Some(src.as_str());
+            sources.push(
+                chip(format!("voc-{src}").into(), src.clone(), on).on_click(cx.listener(
+                    move |r, _, _, cx| {
+                        r.media.study.source = Some(src.clone());
+                        r.vocab_refilter(cx);
+                        cx.notify();
+                    },
+                )),
+            );
+        }
+        let toolbar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .children(s.search.as_ref().map(|(q, _)| {
+                div().w(px(240.)).mr(px(8.)).child(
+                    Input::new(q)
+                        .small()
+                        .cleanable(true)
+                        .prefix(Icon::new(IconName::Search).small()),
+                )
+            }))
+            .when(s.sources.len() > 1, |d| {
+                d.child(div().flex().flex_wrap().gap(px(4.)).children(sources))
+            })
+            .child(div().flex_1())
+            .when(s.words.is_some(), |d| {
+                d.child(
+                    div()
+                        .text_size(tx(12.))
+                        .text_color(rgb(t.muted))
+                        .child(format!("{} 字", s.shown.len())),
+                )
+            })
+            .child(
+                Button::new("voc-reload")
+                    .small()
+                    .ghost()
+                    .icon(IconName::RefreshCw)
+                    .tooltip("重新拿單字庫")
+                    .accessibility_label("重新拿單字庫")
+                    .loading(s.words_loading)
+                    .on_click(cx.listener(|r, _, _, cx| r.load_words(cx))),
+            );
+        let body = if let Some(n) = s.words_note.clone() {
+            ui::empty(Lucide::CloudOff, "拿不到單字庫", Some(n), t)
+                .child(
+                    Button::new("voc-retry")
+                        .secondary()
+                        .small()
+                        .label("再試一次")
+                        .on_click(cx.listener(|r, _, _, cx| r.load_words(cx))),
+                )
+                .into_any_element()
+        } else if s.words.is_none() || s.words_loading {
+            let cols = card_cols(s.width.get());
+            div()
+                .grid()
+                .grid_cols(cols as u16)
+                .gap(px(WORD_GAP))
+                .children(
+                    (0..cols * 3)
+                        .map(|_| div().h(px(WORD_H)).rounded(px(ui::CARD_R)).bg(rgb(t.hover))),
+                )
+                .into_any_element()
+        } else if s.shown.is_empty() {
+            let none = s.words.as_ref().is_some_and(Vec::is_empty);
+            ui::empty(
+                Lucide::BookOpenText,
+                if none {
+                    "單字庫還沒有字"
+                } else {
+                    "沒有符合的單字"
+                },
+                (!none).then(|| "換個字，或改看全部來源".into()),
+                t,
+            )
+            .into_any_element()
+        } else {
+            let cols = card_cols(s.width.get());
+            uniform_list(
+                "vocab-grid",
+                s.shown.len().div_ceil(cols),
+                cx.processor(move |r, range: Range<usize>, window, cx| {
+                    let t = theme::tokens(window);
+                    let cols = card_cols(r.media.study.width.get());
+                    range
+                        .map(|row| {
+                            let s = &r.media.study;
+                            let words = s.words.as_deref().unwrap_or_default();
+                            let cards: Vec<AnyElement> = s
+                                .shown
+                                .iter()
+                                .skip(row * cols)
+                                .take(cols)
+                                .filter_map(|&i| Some((i, words.get(i)?)))
+                                .map(|(i, w)| word_card(i, w, t, cx))
+                                .collect();
+                            div()
+                                .h(px(WORD_H + WORD_GAP))
+                                .w_full()
+                                .px(px(BLEED))
+                                .pt(px(2.))
+                                .pb(px(WORD_GAP - 2.))
+                                .grid()
+                                .grid_cols(cols as u16)
+                                .gap(px(WORD_GAP))
+                                .children(cards)
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&s.scroll)
+            .flex_1()
+            .mx(px(-BLEED))
+            .into_any_element()
+        };
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(div().child(toolbar).child(width_probe(s.width.clone())))
+            .child(body)
+            .into_any_element()
+    }
+
+    fn quiz_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.media.study;
+        let note = s.quiz_note.clone().map(|n| ui::alert(n, t));
+        let Some(q) = s.quiz.as_ref() else {
+            // 還沒拿到題目：載入中，或拿不到時「再試一次」
+            return if s.quiz_loading {
+                ui::empty(Lucide::Headphones, "正在拿題目…", None, t)
+            } else {
+                ui::empty(Lucide::CloudOff, "拿不到聽力題目", s.quiz_note.clone(), t).child(
+                    Button::new("quiz-retry")
+                        .secondary()
+                        .small()
+                        .label("再試一次")
+                        .on_click(cx.listener(|r, _, _, cx| r.load_quiz(cx))),
+                )
+            }
+            .into_any_element();
+        };
+        if let Some(done) = q.done.filter(|_| !q.running) {
+            // 結果：每級一根柱子，測完的那級最高、到過的次高（同網頁 VU Meter）
+            let bars = LEVELS.iter().enumerate().map(|(i, lv)| {
+                let (h, color) = if i == done {
+                    (96., rgb(t.accent))
+                } else if q.peak.is_some_and(|p| i <= p) {
+                    (64., ui::tint(t.accent, 0x59))
+                } else {
+                    (32., rgb(t.hover))
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().w(px(40.)).h(px(h)).rounded(px(6.)).bg(color))
+                    .child(
+                        div()
+                            .text_size(tx(12.))
+                            .text_color(rgb(if i == done { t.fg } else { t.muted }))
+                            .child(lv.to_uppercase()),
+                    )
+            });
+            let mut line = vec![format!("答對 {} 題，共 {} 題", q.correct, q.answered)];
+            line.extend(
+                q.peak
+                    .map(|p| format!("最高到過 {}", LEVELS[p].to_uppercase())),
+            );
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .py(px(32.))
+                .child(
+                    div()
+                        .h(px(128.))
+                        .mb(px(16.))
+                        .flex()
+                        .items_end()
+                        .gap(px(12.))
+                        .children(bars),
+                )
+                .child(
+                    div()
+                        .text_size(tx(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("你的聽力在 {}", LEVELS[done].to_uppercase())),
+                )
+                .child(
+                    div()
+                        .text_size(tx(13.))
+                        .text_color(rgb(t.muted))
+                        .child(line.join(" · ")),
+                )
+                .children(note)
+                .child(
+                    div().pt(px(12.)).child(
+                        Button::new("quiz-again")
+                            .primary()
+                            .label("再測一次")
+                            .on_click(cx.listener(|r, _, _, cx| r.quiz_start(cx))),
+                    ),
+                )
+                .into_any_element();
+        }
+        let Some(cur) = q.current().filter(|_| q.running) else {
+            // 待命：說明＋開始
+            return ui::empty(
+                Lucide::Headphones,
+                "CEFR 聽力測驗",
+                Some(
+                    format!("{MAX_QUESTIONS} 題，從 A1 到 C1。答對變難、答錯變簡單，最後告訴你聽力在哪一級。")
+                        .into(),
+                ),
+                t,
+            )
+            .children(note)
+            .child(
+                div().pt(px(8.)).child(
+                    Button::new("quiz-start")
+                        .primary()
+                        .label("開始測驗")
+                        .disabled(q.items().is_empty())
+                        .on_click(cx.listener(|r, _, _, cx| r.quiz_start(cx))),
+                ),
+            )
+            .into_any_element();
+        };
+        // 作答中：第幾題、程度、進度線，下面一張題目卡
+        let answered = q.answered_current();
+        let status = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(tx(13.))
+            .text_color(rgb(t.muted))
+            .child(format!(
+                "第 {} 題，共 {MAX_QUESTIONS} 題",
+                (q.answered + usize::from(!answered)).min(MAX_QUESTIONS)
+            ))
+            .child({
+                let mut s = format!("程度 {}", LEVELS[q.level].to_uppercase());
+                if q.streak_correct > 0 {
+                    s += &format!(" · 連對 {}", q.streak_correct);
+                }
+                s
+            });
+        let progress = div()
+            .h(px(3.))
+            .w_full()
+            .rounded_full()
+            .bg(rgb(t.line))
+            .child(
+                div()
+                    .h_full()
+                    .rounded_full()
+                    .w(relative(
+                        (q.answered as f32 / MAX_QUESTIONS as f32).clamp(0., 1.),
+                    ))
+                    .bg(rgb(t.accent)),
+            );
+        let last = q.last.filter(|_| answered);
+        let options = cur
+            .options
+            .iter()
+            .enumerate()
+            .map(|(i, opt)| {
+                let right = answered && cur.correct_option == i as i64;
+                let wrong = last.is_some_and(|a| a.selected == i && !a.correct);
+                let mark = if right {
+                    Some((IconName::Check, t.ok))
+                } else {
+                    wrong.then_some((IconName::Close, WRONG))
+                };
+                div()
+                    .id(SharedString::from(format!("quiz-opt-{i}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .text_size(tx(14.))
+                    .bg(match mark {
+                        Some((_, c)) => ui::tint(c, 0x26),
+                        None => rgb(t.panel),
+                    })
+                    .when(answered && mark.is_none(), |d| d.text_color(rgb(t.muted)))
+                    .when(!answered, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(rgb(t.hover)))
+                            .on_click(cx.listener(move |r, _, _, cx| r.quiz_answer(i, cx)))
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(16.))
+                            .text_color(rgb(t.muted))
+                            .child(char::from(b'A' + (i as u8 % 26)).to_string()),
+                    )
+                    .child(div().flex_1().min_w_0().child(opt.clone()))
+                    .children(
+                        mark.map(|(icon, c)| Icon::new(icon).size(px(16.)).text_color(rgb(c))),
+                    )
+            })
+            .collect::<Vec<_>>();
+        let question = if cur.question.is_empty() {
+            "聽完音檔，選出正確的答案"
+        } else {
+            cur.question.as_str()
+        };
+        let card = ui::card(t)
+            .p(px(24.))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .when(cur.audio_url.is_some(), |d| {
+                        // 還沒作答時最主要的是聽音檔；答完換「下一題」
+                        d.child(
+                            Button::new("quiz-play")
+                                .small()
+                                .when(answered, |b| b.secondary())
+                                .when(!answered, |b| b.primary())
+                                .icon(IconName::Play)
+                                .label("播放音檔")
+                                .on_click(cx.listener(|r, _, _, cx| r.quiz_play(cx))),
+                        )
+                    })
+                    .child(if answered {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(tx(14.))
+                            .line_height(tx(22.))
+                            .child(cur.sentence.clone())
+                    } else {
+                        div()
+                            .text_size(tx(13.))
+                            .text_color(rgb(t.muted))
+                            .child("作答後會顯示句子")
+                    }),
+            )
+            .children(note)
+            .child(
+                div()
+                    .text_size(tx(17.))
+                    .line_height(tx(25.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(question.to_owned()),
+            )
+            .child(div().flex().flex_col().gap(px(8.)).children(options))
+            .when(answered, |d| {
+                d.child(
+                    div().flex().justify_end().child(
+                        Button::new("quiz-next")
+                            .primary()
+                            .small()
+                            .label("下一題")
+                            .on_click(cx.listener(|r, _, _, cx| r.quiz_next(cx))),
+                    ),
+                )
+            });
+        div()
+            .id("quiz")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(600.))
+                    .mx_auto()
+                    .pt(px(16.))
+                    .pb(px(24.))
+                    .px(px(4.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .child(status)
+                    .child(progress)
+                    .child(div().pt(px(8.)).child(card)),
+            )
+            .into_any_element()
+    }
+}
+
+/// 單字卡（同網頁 VocabCard）：等級、字、詞性、來源、複製
+fn word_card(i: usize, w: &VocabWord, t: &Tokens, cx: &mut Context<Root>) -> AnyElement {
+    let color = level_color(&w.cefr_level, t);
+    let word = w.word.clone();
+    ui::card(t)
+        .min_w_0()
+        .h(px(WORD_H))
+        .overflow_hidden()
+        .group("word")
+        .px(px(16.))
+        .py(px(12.))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(tx(17.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(w.word.clone()),
+                )
+                // 等級字用一般字色才讀得清楚，顏色只放在前面那一點
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(tx(12.))
+                        .text_color(rgb(t.muted))
+                        .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
+                        .child(w.cefr_level.to_uppercase()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(tx(12.))
+                .text_color(rgb(t.muted))
+                .child(
+                    div().flex_1().min_w_0().truncate().child(
+                        [w.part_of_speech.as_str(), w.source.as_str()]
+                            .into_iter()
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                    ),
+                )
+                .child(ui::reveal(
+                    Button::new(SharedString::from(format!("voc-copy-{i}")))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Copy)
+                        .tooltip("複製這個字")
+                        .accessibility_label(format!("複製 {}", w.word))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(word.clone()))
+                        })),
+                    "word",
+                )),
+        )
+        .into_any_element()
+}
+
+#[cfg(debug_assertions)]
+impl Root {
+    /// 測試用：NOOK_OPEN=quiz、quiz:run、vocab 開 App 就切到那個分頁（quiz:run 拿到題目就開始）
+    pub(crate) fn debug_open_study(&mut self, want: &str, cx: &mut Context<Self>) {
+        self.go(crate::Section::Media, cx);
+        if want == "vocab" {
+            return self.set_tab(Tab::Vocab, cx);
+        }
+        self.set_tab(Tab::Quiz, cx);
+        if want == "quiz:run" {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let _ = this.update(cx, |r, cx| r.quiz_start(cx));
+            })
+            .detach();
+        }
+    }
+}

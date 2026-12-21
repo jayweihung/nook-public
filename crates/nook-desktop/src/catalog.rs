@@ -1,0 +1,546 @@
+//! 圖書館分頁（桌面）：策展收進來的書，照網頁 /engine/books 的 Library 分頁：分類篩選、排序、搜尋、照分類分組的書卡。
+//! 篩選和排序在後端（換一次重拿一次），搜尋和分組在 nook_core::shelf；點了有書檔的書用書架同一個閱讀器開。
+//! 書卡下面有「加入書架」（同網頁），加好了改成「已在書架」並重拿書架。
+
+use std::collections::{HashMap, HashSet};
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Icon, IconName, Sizable};
+use gpui_kit::{
+    div, hsla, prelude::*, rgb, AnyElement, Context, Entity, FontWeight, SharedString,
+    Subscription, Window,
+};
+use nook_core::api::{ApiError, Domains, LibraryBook};
+use nook_core::cache::BookKind;
+use nook_core::shelf::{self, Filter};
+
+use crate::shelf::{board, book_title, book_w, columns, cover_h, BOOK_R, GAP, INSET};
+use crate::theme::{px, tx, Tokens};
+use crate::{library, ui, Root};
+
+enum Books {
+    Loading,
+    Ready(Vec<LibraryBook>),
+    Failed(String),
+}
+
+#[derive(Default)]
+pub(crate) struct Catalog {
+    /// 書庫現在看的是圖書館
+    pub(crate) shown: bool,
+    /// None：還沒拿過（第一次切過來才拿）
+    books: Option<Books>,
+    filter: Filter,
+    /// 排序選單（shelf::library_sorts）的第幾個
+    sort: usize,
+    /// 篩選列的領域和本數；拿不到就只留排序
+    domains: Option<Domains>,
+    query: Option<Entity<InputState>>,
+    _query_sub: Option<Subscription>,
+    /// 每拿一次書單加一；回來的不是最新那次就丟掉（篩選連點時舊的晚回來）
+    seq: u64,
+    /// 正在加入書架的書（還沒回來前再按不送第二次）
+    adding: HashSet<i64>,
+    /// 加入書架失敗的原因，寫在那本書卡下面
+    add_errors: HashMap<i64, String>,
+}
+
+/// 開得了的話：id、格式、書名（沒書檔、格式不認得的開不了，同網頁沒書檔不給開）
+fn openable(b: &LibraryBook) -> Option<(u64, BookKind, SharedString)> {
+    let kind = b.file_type.as_deref().and_then(BookKind::from_ext)?;
+    let id = u64::try_from(b.id).ok()?;
+    b.has_file()
+        .then(|| (id, kind, b.title().to_owned().into()))
+}
+
+impl Root {
+    /// 切到圖書館；第一次才拿
+    pub(crate) fn show_catalog(&mut self, cx: &mut Context<Self>) {
+        self.mine = None;
+        self.wiki_src.tab = None;
+        self.catalog.shown = true;
+        if self.catalog.books.is_none() {
+            self.load_catalog(cx);
+            self.load_catalog_domains(cx);
+        }
+        cx.notify();
+    }
+
+    /// 照現在的篩選和排序拿書單，再拿還沒有的封面
+    pub(crate) fn load_catalog(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let c = &mut self.catalog;
+        c.seq += 1;
+        let seq = c.seq;
+        c.books = Some(Books::Loading);
+        let sorts = shelf::library_sorts(c.domains.as_ref());
+        // 清單換過、少了一個：沒有這一格就用預設（第一個）
+        let sort = sorts
+            .get(c.sort)
+            .or(sorts.first())
+            .map_or("", |s| s.0)
+            .to_owned();
+        let f = c.filter.clone();
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.library_books(&f, &sort) })
+                .await;
+            let ids = this
+                .update(cx, |r, cx| {
+                    // 拿的途中登出、換金鑰或又換了篩選：丟掉
+                    if !r.same_api(&api) || r.catalog.seq != seq {
+                        return Vec::new();
+                    }
+                    let mut ids = Vec::new();
+                    match got {
+                        Ok(p) => {
+                            // 有封面路徑才拿（同網頁）；書架拿過的不再拿
+                            ids = p
+                                .items
+                                .iter()
+                                .filter(|b| {
+                                    b.thumbnail_path.as_deref().is_some_and(|t| !t.is_empty())
+                                })
+                                .filter(|b| !r.covers.contains_key(&b.id))
+                                .map(|b| b.id)
+                                .collect();
+                            r.catalog.books = Some(Books::Ready(p.items));
+                        }
+                        Err(ApiError::Unauthorized) => r.expired(),
+                        Err(e) => r.catalog.books = Some(Books::Failed(e.to_string())),
+                    }
+                    cx.notify();
+                    ids
+                })
+                .unwrap_or_default();
+            // shortcut: 封面一次一張、不存磁碟（同書架）；書多了再一起改
+            for id in ids {
+                let a = api.clone();
+                let pic = cx
+                    .background_executor()
+                    .spawn(async move { a.thumbnail(id).ok().and_then(library::cover) })
+                    .await;
+                let Some(pic) = pic else { continue };
+                let go_on = this
+                    .update(cx, |r, cx| {
+                        if !r.same_api(&api) {
+                            return false;
+                        }
+                        r.covers.insert(id, pic);
+                        cx.notify();
+                        // 換了篩選：剩下的交給新的那次拿
+                        r.catalog.seq == seq
+                    })
+                    .unwrap_or(false);
+                if !go_on {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 加入書架：背景送，回來先核金鑰；成功把那本標成在書架上、重拿書架，失敗把原因寫在書卡下面
+    fn add_to_shelf(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        if !self.catalog.adding.insert(id) {
+            return;
+        }
+        self.catalog.add_errors.remove(&id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.add_to_shelf(id) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                r.catalog.adding.remove(&id);
+                match got {
+                    Ok(()) => {
+                        if let Some(Books::Ready(books)) = &mut r.catalog.books {
+                            for b in books.iter_mut().filter(|b| b.id == id) {
+                                b.in_shelf = Some(true);
+                            }
+                        }
+                        r.load_shelf(cx);
+                    }
+                    // 寫入這支 401 多半是舊金鑰還沒有 library:write（或後端還沒上線），不登出；真的過期由讀取那幾支走 expired()
+                    Err(ApiError::Unauthorized | ApiError::Http(403)) => {
+                        r.catalog.add_errors.insert(id, shelf::NO_WRITE.to_owned());
+                    }
+                    Err(e) => {
+                        r.catalog
+                            .add_errors
+                            .insert(id, format!("加入書架失敗：{e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 篩選列的領域和本數（只算圖書館的，跟網頁同一支）；拿不到就不畫篩選
+    fn load_catalog_domains(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.library_domains() })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                match got {
+                    Ok(d) => r.catalog.domains = Some(d),
+                    // 金鑰過期由書單那支走 expired()；這支失敗只是不畫篩選
+                    Err(e) => eprintln!("nook: 拿不到圖書館分類：{e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 標題列右邊：搜尋框、重新整理
+    pub(crate) fn catalog_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let q = match &self.catalog.query {
+            Some(q) => q.clone(),
+            None => {
+                let q = cx.new(|cx| InputState::new(window, cx).placeholder("找書名、簡介或分類"));
+                let sub = cx.subscribe_in(&q, window, |_, _, ev: &InputEvent, _, cx| {
+                    if let InputEvent::Change = ev {
+                        cx.notify();
+                    }
+                });
+                self.catalog.query = Some(q.clone());
+                self.catalog._query_sub = Some(sub);
+                q
+            }
+        };
+        vec![
+            div().flex_1().into_any_element(),
+            div()
+                .w(px(240.))
+                .child(
+                    Input::new(&q)
+                        .small()
+                        .cleanable(true)
+                        .prefix(Icon::new(IconName::Search).small()),
+                )
+                .into_any_element(),
+            Button::new("catalog-refresh")
+                .ghost()
+                .small()
+                .icon(IconName::RefreshCw)
+                .tooltip("重新整理")
+                .accessibility_label("重新整理")
+                .on_click(cx.listener(|r, _, _, cx| {
+                    r.load_catalog(cx);
+                    r.load_catalog_domains(cx);
+                }))
+                .into_any_element(),
+        ]
+    }
+
+    pub(crate) fn catalog_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let c = &self.catalog;
+        let query = c
+            .query
+            .as_ref()
+            .map(|q| q.read(cx).value())
+            .unwrap_or_default();
+
+        let root = cx.entity().downgrade();
+        let sorts = ui::sort_menu(
+            "lib-sort",
+            shelf::library_sorts(c.domains.as_ref())
+                .iter()
+                .map(|(_, label)| label.to_string())
+                .collect(),
+            c.sort,
+            move |i, _, cx| {
+                let _ = root.update(cx, |r, cx| {
+                    if r.catalog.sort != i {
+                        r.catalog.sort = i;
+                        r.load_catalog(cx);
+                    }
+                });
+            },
+            t,
+        );
+        let tools = c.domains.as_ref().map(|d| {
+            self.filter_rows(
+                d,
+                &c.filter,
+                |r| &mut r.catalog.filter,
+                |r, cx| r.load_catalog(cx),
+                t,
+                cx,
+            )
+        });
+        let title = div()
+            .flex()
+            .items_center()
+            .child(ui::heading("圖書館"))
+            .child(div().flex_1())
+            .child(sorts);
+
+        let body = match &c.books {
+            None | Some(Books::Loading) => self.skeleton(t),
+            Some(Books::Failed(e)) => {
+                ui::empty(Lucide::CloudOff, "拿不到圖書館", Some(e.clone().into()), t)
+                    .child(
+                        Button::new("catalog-retry")
+                            .secondary()
+                            .small()
+                            .label("再試一次")
+                            .on_click(cx.listener(|r, _, _, cx| r.load_catalog(cx))),
+                    )
+                    .into_any_element()
+            }
+            Some(Books::Ready(all)) => {
+                let picked = shelf::library_pick(all, &query);
+                let narrowed = !c.filter.is_empty() || !query.trim().is_empty();
+                if picked.is_empty() && (narrowed || !all.is_empty()) {
+                    ui::empty(Lucide::ListFilter, "沒有符合的書", None, t)
+                        .child(
+                            Button::new("catalog-clear")
+                                .secondary()
+                                .small()
+                                .label("清除篩選")
+                                .on_click(cx.listener(|r, _, window, cx| {
+                                    if let Some(q) = r.catalog.query.clone() {
+                                        q.update(cx, |q, cx| q.set_value("", window, cx));
+                                    }
+                                    if !r.catalog.filter.is_empty() {
+                                        r.catalog.filter = Filter::default();
+                                        r.load_catalog(cx);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                } else if picked.is_empty() {
+                    ui::empty(
+                        Lucide::LibraryBig,
+                        "圖書館還沒有書",
+                        Some("策展跑完會把挑到的書放在這裡".into()),
+                        t,
+                    )
+                    .into_any_element()
+                } else {
+                    let w = self.shelf_ui.width.get();
+                    let cols = columns(w);
+                    let w = book_w(w, cols);
+                    let domains = c.domains.as_ref().map_or(&[][..], |d| &d.domains[..]);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(32.))
+                        .children(
+                            shelf::library_groups(&picked, domains, &c.filter)
+                                .into_iter()
+                                .map(|(label, books)| {
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(16.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .text_size(tx(14.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(label),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(tx(12.))
+                                                        .text_color(rgb(t.muted))
+                                                        .child(format!("{} 本", books.len())),
+                                                ),
+                                        )
+                                        .children(
+                                            books
+                                                .chunks(cols)
+                                                .map(|row| self.catalog_row(row, w, t, cx)),
+                                        )
+                                }),
+                        )
+                        .into_any_element()
+                }
+            }
+        };
+
+        self.shelf_frame(
+            "catalog",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(24.))
+                .children(tools)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(16.))
+                        .child(title)
+                        .child(body),
+                )
+                .into_any_element(),
+            t,
+        )
+    }
+
+    /// 一排書（同書架）：封面站在層板上（右上角是策展分數），書名和分類在層板下面
+    fn catalog_row(
+        &self,
+        row: &[&LibraryBook],
+        w: f32,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let click =
+            |d: gpui_kit::Stateful<gpui_kit::Div>, b: &LibraryBook, cx: &mut Context<Self>| {
+                match openable(b) {
+                    Some((id, kind, title)) => d.cursor_pointer().on_click(
+                        cx.listener(move |r, _, _, cx| r.open(id, kind, title.clone(), None, cx)),
+                    ),
+                    None => d,
+                }
+            };
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(cover_h(w) + 8.))
+                    .px(px(INSET))
+                    .flex()
+                    .items_end()
+                    .gap(px(GAP))
+                    .children(row.iter().map(|b| {
+                        let card = div()
+                            .id(("lib-book", b.id as usize))
+                            .relative()
+                            .rounded(px(BOOK_R))
+                            .shadow_md()
+                            .when(openable(b).is_some(), |d| {
+                                d.hover(|s| s.shadow_lg().mb(px(4.)))
+                            })
+                            .child(self.cover(b.id, b.title(), None, w, cover_h(w), t))
+                            .children(b.relevance_score.map(|s| {
+                                div()
+                                    .absolute()
+                                    .top(px(8.))
+                                    .right(px(8.))
+                                    .px(px(6.))
+                                    .rounded(px(4.))
+                                    .bg(hsla(0., 0., 0., 0.6))
+                                    .text_color(gpui_kit::white())
+                                    .text_size(tx(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(format!("{} 分", s.round()))
+                            }));
+                        click(card, b, cx)
+                    })),
+            )
+            .child(board(t))
+            .child(
+                div()
+                    .px(px(INSET))
+                    .pt(px(10.))
+                    .flex()
+                    .gap(px(GAP))
+                    .children(row.iter().map(|b| {
+                        let meta = div()
+                            .id(("lib-meta", b.id as usize))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(book_title(b.title()))
+                            .child(
+                                div()
+                                    .h(tx(18.))
+                                    .text_size(tx(12.))
+                                    .text_color(rgb(t.muted))
+                                    .truncate()
+                                    .child(
+                                        b.domains
+                                            .iter()
+                                            .map(|d| d.name.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("、"),
+                                    ),
+                            );
+                        // 按鈕放在可點開書的那塊外面，按了才不會順便開書
+                        div()
+                            .w(px(w))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(click(meta, b, cx))
+                            .child(self.shelf_state(b, t, cx))
+                            .children(self.catalog.add_errors.get(&b.id).map(|e| {
+                                div()
+                                    .text_size(tx(12.))
+                                    .text_color(rgb(t.warn))
+                                    .child(e.clone())
+                            }))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// 書卡下面：在書架上寫「已在書架」，不在就是「加入書架」（送出中按不了）
+    fn shelf_state(&self, b: &LibraryBook, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        if b.in_shelf == Some(true) {
+            return div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .h(px(24.))
+                .text_size(tx(12.))
+                .text_color(rgb(t.muted))
+                .child(
+                    Icon::new(IconName::Check)
+                        .size(px(13.))
+                        .text_color(rgb(t.accent)),
+                )
+                .child("已在書架")
+                .into_any_element();
+        }
+        let id = b.id;
+        let busy = self.catalog.adding.contains(&id);
+        div()
+            .child(
+                Button::new(("lib-add", id as usize))
+                    .secondary()
+                    .small()
+                    .icon(IconName::Plus)
+                    .label(if busy { "加入中…" } else { "加入書架" })
+                    .loading(busy)
+                    .on_click(cx.listener(move |r, _, _, cx| r.add_to_shelf(id, cx))),
+            )
+            .into_any_element()
+    }
+}

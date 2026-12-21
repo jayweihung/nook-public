@@ -1,0 +1,293 @@
+package org.quarktech.nook;
+
+/**
+ * nook-jni（Rust，crates/nook-jni/src/lib.rs）。資料、白名單、快取都在 Rust，Kotlin 不自己打 HTTP。
+ * 回傳是 JSON 字串（錯誤 {"error":…}，要重新登入的多 "login":true）或 null。
+ * 會連網的（books、cover、openBook、message、flush、closeBook、loginExchange）不要在 UI 執行緒叫；
+ * openBook、message、flush、closeBook 在同一條背景執行緒照順序叫。
+ */
+public final class NativeNook {
+    static { System.loadLibrary("nook_jni"); }
+    private NativeNook() {}
+
+    /** 連結（#679）提示條：{"text","url","go","help"}，url 已核過是本站；沒有待核准（或後端沒有這支）是 {}。會連網 */
+    public static native String linkPending();
+    /** 設定頁「連結」：{"group","rows":[{"id","machine","scopes":[{"text","danger"}],"times","revoke","revokeHelp","note"}]（note：機器那筆會撤整台，null 是一般連結）,"error","enroll":{"label","help","url"}|null,"page","log","hide","loading"}，
+     *  後端沒有這支是 {}；enroll 是「允許新機器登記」、page 是中止要開的網站連結頁（url 都已核過是本站；Nook 金鑰只讀）。會連網 */
+    public static native String links();
+    /** 一條的紀錄：{"lines":[…]}。會連網 */
+    public static native String linkLog(String id);
+    /** 館藏「原始碼」「網站」分頁（#765、#769）：kind 是 repo 或 site；{"help","rows":[{…,"pages":[{"slug","label"}]}],"empty",…}
+     *  或 {"hidden"}（不是站長）或 {"error"}（讀不到）。會連網 */
+    public static native String wikiSources(String kind);
+    /** 在 kind 那個分頁登記一個來源（貼的網址或建議鈕的網址）：{"ok","note"}；ok=false 是網址看不懂或不是這個分頁那種、沒送出。會連網 */
+    public static native String wikiSourceAdd(String url, String kind);
+    /** 停用／打開：{"note"}。會連網 */
+    public static native String wikiSourceSet(long id, boolean on);
+    /** 移除：{"note"}。會連網 */
+    public static native String wikiSourceDelete(long id);
+
+    /** 教室（#553）：tutor 是 null 拿整頁，不然是那位老師的課程地圖，照 width（dp）排好。會連網 */
+    public static native String classroom(String tutor, float width);
+
+    /** 選一節來上（寫進帳號、後端排備課）：fromHere＝這條線從這一節往下，不然只上這一次。
+     *  {"said": 選好之後那一句, "page": 重拿的整頁（同 classroom(null)）}，沒選成是 {"error"}。會連網 */
+    public static native String classroomPick(String tutor, String key, boolean fromHere);
+    /** 站長核可課綱草稿（draft 是他看的那一份）：{"said","ok","page"}，連不上是 {"error"}。會連網 */
+    public static native String classroomApprove(String tutor, long draft);
+    /** 那位老師想加的書：{"books":{…}}（什麼都沒有是 {"books":{}}），拿不到是 {"error"}。會連網 */
+    public static native String classroomBooks(String tutor);
+    /** 對一本書送一個動作（act：approve、skip、unskip、search、choose、retry；index 是 choose 挑第幾個檔，其他給 -1），再重拿書單：
+     *  {"books"}，沒成功多 "error"（原因，照原話給站長看；不會要求重新登入）。會連網 */
+    public static native String classroomBook(String tutor, long id, String act, int index);
+    /** 找不到檔：改書名、作者再找（書名空白回 {"error"}），回的跟 classroomBook 一樣。會連網 */
+    public static native String classroomBookSearch(String tutor, long id, String title, String author);
+    /** 教室裡其他會寫進帳號的鈕（what：draft 請老師排／接著排／重排，text 是意見；refill、rebuild 用 key＝節，waiting＝老師停著；
+     *  start 用 id＝整理那一件；own、drop、restore、book 用 id＝缺口單，book 的 text、author 是書名作者；approve 的 text 是書單 id，逗號分開；why、guide 請老師寫為什麼先學、章介紹）：
+     *  {"said": 送成之後那一句，null 就用鈕自己帶的}，沒成功 {"error"}。會連網 */
+    public static native String classroomSend(String tutor, String what, String key, long id, String text, String author, boolean waiting);
+    /** 跳級小考（what：plan 用 key＝按「從這一節開始往下」的那一節，要問就回 {"plan","test","jump"}，不用問就直接跳、回的跟 classroomPick 一樣；
+     *  start 用 key、poll 用 id、submit 用 id 和 picks＝每題選第幾個（逗號分開）→ {"id","text","wait","phase","questions","start","submit","again","jump"}，
+     *  交完卷再多 "page"＝重拿的整頁），沒成功 {"error"}。會連網 */
+    public static native String classroomSkip(String tutor, String what, String key, long id, String picks);
+    /** 遊戲老師的隊伍、收集：兩個都 null 是拿；party（四列 JSON）或 collected（名字 JSON 陣列）給了先存再拿。回的樣子見 nook-jni classroom.rs game_json，
+     *  存了隊伍多 "said"；沒成功 {"error"}。會連網 */
+    public static native String classroomGame(String party, String collected);
+    /** 隊伍改了一列（不連網，UI 執行緒可叫）：data 是 classroomGame 回的 data，rows 是畫面上那四列；who 不是 null 就把第 i 列換成這個人 →
+     *  重算的整份（每列可選的人、頭目照這四列算），格式跟 classroomGame 一樣；格式不對 {"error"} */
+    public static native String classroomGameRows(String data, String rows, int i, String who);
+
+    /** 外觀（不連網，UI 執行緒可叫）：path 是存的檔，set 是要改的一項（mode:dark、theme:rose-pine、text:large、reopen:true、last:2、voice:false、figure:off）或 null，night 是系統現在深色 →
+     *  {"reopen","last","voice","figure","mode","text","scale","dark","key","keys":[深色選的,淺色選的],"c":{色票},"js":閱讀器換色,"themes":[{"key","name","t"}],"error"} */
+    public static native String look(String path, String set, boolean night);
+    /** 書的快取放這個資料夾；錯誤訊息或 null */
+    public static native String init(String dir);
+    /** 換金鑰（null 是登出）；錯誤訊息或 null */
+    public static native String setToken(String site, String token);
+    /** {"url","verifier","state"} */
+    public static native String loginStart(String site, String client, String device);
+    /** {"key":"qtk_…"} 或 {"error"} */
+    public static native String loginExchange(String site, String code, String verifier);
+    /** 連網拿書架和分類：{"books":[{"id","title","author","kind","percent","done","wiki":徽章的字,"page":wiki 頁}],"resume":[…],"total","domains":{"top":[{id,name,count,subs}],"levels":[{key,label,count}],"natures":[…],"total"}|null,"sorts":[{key,label}],"poll":過幾毫秒再拿一次（0 不用）} */
+    public static native String books();
+    /** 在上次 books() 拿到的書上搜尋、篩選、排序（不連網，UI 執行緒可叫）：{"books":[…],"resume":[…],"total"}；
+     *  domain、sub ≤ 0 是不篩，level、nature 空或 null 是不篩，sort 是 books() 的 sorts 的 key */
+    public static native String shelfPick(String query, long domain, long sub, String level, String nature, String sort);
+    /** 圖書館：連網照篩選、排序拿書（參數同 shelfPick，sort 是下面 sorts 的 key，第一個是預設），回 libraryPick(query) */
+    public static native String library(String query, long domain, long sub, String level, String nature, String sort);
+    /** 在上次 library() 拿到的書上搜尋（不連網）：{"groups":[{"name","books":[{"id","title","kind":開不了是 null,"sub","score","shelf","cover"}]}],"total","domains":同 books(),"sorts"} */
+    public static native String libraryPick(String query);
+    /** 圖書館的一本加入書架（連網）：{} 或 {"error"} */
+    public static native String libraryAdd(long id);
+    /** 封面（PNG、JPEG、WebP、GIF）；沒有是 null */
+    public static native byte[] cover(long id);
+    /** 下載（快取沒有的話）、拿位置和劃線：{"url":閱讀器網址}；from 是我的劃線那筆的 location（null 從上次位置開） */
+    public static native String openBook(long id, String kind, String from);
+    /** 我的劃線：{"items":[{"book","title","kind","location","text","note","rgb"}],"more"} */
+    public static native String mine(long offset);
+    /** 熱門頁（熱門、影片、報告、播影片、聽歌）的動作：{"op",…,"tz"} → 整頁要畫的，欄位見 nook-jni trend.rs 的 view；{"error","login"}。
+     *  op 是 load、flush、run、extra 的會連網，其他不連網（UI 執行緒可叫）。回的 "push" 是 true 就排一次 flush */
+    public static native String trendDo(String op);
+    /** 影片縮圖（會連網）；沒有是 null */
+    public static native byte[] ytThumb(String id);
+    /** 設定頁「下載的書」（讀檔，不連網）：{"n","size","error"}；clear 先清掉，開著的那本留著 */
+    public static native String savedBooks(boolean clear);
+    /** 設定頁的新版（#538）：me 是裝的 versionCode；JSON 見 nook-jni app_latest */
+    public static native String appLatest(long me);
+
+    /** 這版改了什麼（#758）：seen 上次打開的 versionCode（沒記過傳 -1），history 是設定頁的改動紀錄；{"versions":[{"name","date","items"}]} */
+    public static native String whatsNew(long seen, boolean usedBefore, long me, boolean history);
+    /** 一份報告：{"html","csp"}（顯示時關掉 JS、header 帶 csp） */
+    public static native String trendReport(String name);
+    /** Wiki 一頁（空的是首頁）：{"slug","title","html","csp","strip","pre"}（html 是內文，顯示時關掉 JS、header 帶 csp；strip 是這頁屬於哪本書、下一頁、原書，pre 是書首頁的先修，沒有是 null） */
+    public static native String wikiPage(String slug);
+    /** 第一次進 Wiki：接回上次讀到的頁（別台讀的也接，不見了開首頁），同 wikiPage，多 "jump":"sN" 是上次那段。會連網 */
+    public static native String wikiStart();
+    /** 每 5 秒：捲到哪、整頁多高（CSS px）、最近 3 分鐘動過、看得到這頁、剛接回還沒動。存讀到哪、送閱讀時間；{} 或 {"login"}。會連網 */
+    public static native String wikiTick(float scroll, float height, boolean active, boolean seen, boolean hold);
+    /** 先不提醒："next" 這本書的下一頁、"pre" 這頁的先修；回 {"strip","pre"}（同 wikiPage 裡的），不連網 */
+    public static native String wikiQuiet(String what);
+    /** 原書：捲到哪、整頁多高（CSS px）。{"book":{id,kind,title},"from":頁碼|null}、{"media","title"} 或 {"error"}。書摘頁第一次會連網拿原書目錄 */
+    public static native String wikiSource(float scroll, float height);
+    /** 「請 Natasha 講解」：捲到哪、整頁多高（CSS px）、選的字（沒選給空字串）。{"ask","text"}（text 放 natashaSay 的 here.selection）或 {}（沒開頁），不連網 */
+    public static native String wikiExplain(float scroll, float height, String sel);
+    /** Wiki 搜尋：{"hits":[{"slug","label","snippet"}]} */
+    public static native String wikiSearch(String q);
+    /** Wiki 的 audio: 連結：拿檔解碼切段，{"rate"}，接著 wikiAudioRead 讀 s16le 單聲道；{"error","login"}。會連網 */
+    public static native String wikiAudio(String link);
+    /** 讀進 buf，回幾個 byte；0 是播完 */
+    public static native int wikiAudioRead(byte[] buf);
+    /** Wiki 書目：{"books":[{"title","pages":[{"slug","name"}]}]} */
+    public static native String wikiBooks();
+    /** 每日複習卡（連網，每次打開重拿今天的）：{"card":{key,kind:chapter|word|highlight,book,heading,new,claims,ask,note,color,sound,retire,open:{label,page}|{label,book:{id,kind,title},from}|{label,error}},"left","empty":{title,hint},"retired":"已移出…","grades":[{id,label}],"retire","note"} 或 {"error","login"} */
+    public static native String wikiReview();
+    /** 評第一張：again、hard、good、retire（連網）；回同 wikiReview */
+    public static native String wikiGrade(String grade);
+    /** 復原剛才的「不再出」（連網）；回同 wikiReview */
+    public static native String wikiUndo();
+    /** 搜尋／跳到（同桌面 ⌘K）：extra 是 Kotlin 有的各頁和影音 [{kind:page|media,title,note,key}]（影音的 key 是那集的 id），Rust 補書架和已拿到的 Wiki 頁、照 nook_core::find 排；
+     *  回 {rows:[{kind:page|media|book|wiki|search,title,note,key,book?}]}，沒打字是繼續讀和各頁，打字最後一列是「在 Wiki 全文搜」 */
+    public static native String find(String query, String extra);
+    /** 整站的分類樹（連網，第一次約 1MB；拿過就不再連網）：{"page"} 或 {"error"}。page 同 wikiPage，開著的那頁要重畫（麵包屑、標籤、圖）才有 */
+    public static native String wikiTree();
+    /** 樹現在看得到的列（不連網，UI 執行緒可叫）：{"rows":[{"slug","title","page":能開,"folder","open","depth"}]}，還沒拿到樹 rows 是 null；toggle 是要收合、展開的資料夾，"" 不動 */
+    public static native String wikiTreeRows(String toggle);
+    /** 頁裡的站內圖，path 是網址 /wiki/img/ 後面那段；帶金鑰拿（不要在 UI 執行緒叫），拿不到是 null */
+    public static native byte[] wikiImage(String path);
+    /** 頁面的一則訊息：{"eval"}、{"later"}、{"saved"}、{"wiki":頁}、{"full":"toggle"|"leave"}、{"export":true}、{}、錯誤；丟掉的是 null */
+    public static native String message(String body);
+    /** 開著這本的劃線匯出成 Markdown（不連網）：{"name":"書名-筆記.md","md"} 或 {"error"}；now 是印在最後的當地時間 */
+    public static native String notesExport(String title, String now);
+    /** 下載原檔存到 App 的暫存檔 path（Kotlin 再抄到使用者選的位置）：{} 或 {"error"} */
+    public static native String saveBook(long id, String path);
+    /** 書架的「整理到 Wiki」（#769）：{"status"}（pending 排隊、unassigned 沒有對應的學院）或 {"error","login"}。會連網 */
+    public static native String bookIngest(long id);
+    /** 送出還沒送的位置；錯誤或 null */
+    public static native String flush();
+    /** 回書架（先送位置）；錯誤或 null */
+    public static native String closeBook();
+    /** 按登出：送位置、關書、叫後端撤金鑰、清書、拿掉金鑰；錯誤或 null（Keystore 的金鑰由呼叫端刪） */
+    public static native String signOut();
+    /** /book/ 後面那段 → {"status","csp","mime","file","start","count","range"} */
+    public static native String book(String rest, String range);
+    /** appassets 的 / 後面那段 → {"file","mime","csp"}；表外的 null */
+    public static native String asset(String path);
+    /** 影音清單：{"items":[{"id","title","sub","frac","source","category","date","badge","page","web","can","label","dur","thumb"}],"resume":第幾筆|null,"busy","suggest":[{"id","name"}],"sources":[{"key","label","n"}],"cats":{來源:[分類]}} */
+    public static native String mediaList();
+    /** 影音封面：mediaList 的 thumb（會連網，外站、不帶金鑰）；拿不到、不是圖是 null */
+    public static native byte[] mediaThumb(String url);
+    /** 整理進 wiki：what 是 start／cancel（id 是建議的編號）、ingest（id 是 video_id）。錯誤或 null（會連網） */
+    public static native String mediaWiki(String what, String id);
+    /** 開一集（前一集忘掉）：{"id","title","source","url","web","start","dur","subs","cues":[[開始 ms,長度 ms,文字,廣告,中譯|null,[[字從哪,到哪,幾時念 ms,第幾個重點詞|-1]]]],"terms":[[重點詞,詞性,中文]]|null,"paged":整理進 wiki 了,"study":聽力教材|null（格式看 nook-jni media.rs 的 study）} */
+    public static native String mediaOpen(String videoId);
+    /** 正在播的那集第 i 個詞的單字圖，等比放進 w×h 像素的 PNG；沒有、畫不出來是 null（不連網，但要一點時間） */
+    public static native byte[] mediaFigure(int i, int w, int h);
+    /** 正在播的那集（mediaOpen 回的那份）；沒有是 null */
+    public static native String mediaNow();
+    /** 音檔網址過期時重拿：{"url"} */
+    public static native String mediaUrl();
+    /** 播放器報位置（ms）；到時間或剛停下就存。錯誤或 null（會連網） */
+    public static native String mediaTick(long ms, long durMs, boolean playing);
+    /** 不播了：ms ≥ 0 先存位置；ms < 0 只忘掉。錯誤或 null（會連網） */
+    public static native String mediaStop(long ms, long durMs);
+    /** 正在念第幾句，-1 是沒人講話（不連網，UI 執行緒可叫） */
+    public static native int mediaCue(long ms);
+    /** 上一句／下一句（forward）的開頭 ms；沒有逐字稿 -1（不連網） */
+    public static native long mediaStep(long ms, boolean forward);
+    /** 重聽這句：正在念那句的開頭 ms；沒有 -1（不連網） */
+    public static native long mediaReplay(long ms);
+    /** 循環到尾巴要跳回哪（ms），-1 不用跳（不連網） */
+    public static native long mediaBack(long ms);
+    /** 跟讀開關：每句念完自動停（聽寫時傳 false；不連網） */
+    public static native void mediaShadow(boolean on);
+    /** 播放器跳了位置（任何 seek）：跟讀重算，跳過句尾不算念完（不連網） */
+    public static native void mediaSeeked();
+    /** 播放中每 50ms 報位置：跟讀開著、剛念完一句回 true 要暫停（不連網） */
+    public static native boolean mediaShadowStop(long ms);
+    /** 循環鈕：key 是 l、a、b、off → {"cue","a","ab","text"}（不連網） */
+    public static native String mediaLoop(String key, long ms);
+    /** 點了第 i 句：單句循環中就改循環這句（不連網） */
+    public static native void mediaPick(int i);
+    /** 聽寫的第 i 句，-1 是從頭：{"i","hint","next":下一句|null}（不連網，下面三個也是） */
+    public static native String mediaDict(int i);
+    /** 聽寫對答案：[[正確句子的字,對不對]] */
+    public static native String mediaDictDiff(int i, String input);
+    /** 填空每句挖哪幾段：[[[從哪,到哪]]]；level 是 easy／medium／hard */
+    public static native String mediaCloze(String level);
+    /** 填空答對沒（大小寫、標點不算） */
+    public static native boolean mediaClozeOk(String answer, String word);
+    /** 書庫找書（Anna）：都是 JSON 字串，格式寫在 nook-jni 的 anna.rs；都會連網，別在主執行緒叫 */
+    public static native String annaSearch(String q);
+
+    public static native String annaPoll(String job, long secs);
+
+    public static native String annaImport(String raw);
+
+    public static native String annaProgress(String task);
+
+    public static native String annaQuota();
+
+    public static native byte[] annaCover(String url);
+
+    /** 播客來源：{"items":[{"id","name","on","limit","ads","line","bad"}],"foot","web"}（會連網，下面那個也是） */
+    public static native String podcasts();
+    /** 改一個來源：what 是 on（n 是 1／0）、limit（n 集）→ {} 或 {"error","login"} */
+    public static native String podcastDo(long id, String what, long n);
+    /** 單字庫：{"words":[[字,詞性,等級,來源]],"sources":[來源]}（會連網） */
+    public static native String vocab();
+    /** 單字庫篩過留下第幾個字；source null 是全部（不連網） */
+    public static native int[] vocabPick(String query, String source);
+    /** 聽力測驗的題目（會連網），回測驗現在的樣子，欄位見 nook-jni study.rs 的 quiz_view */
+    public static native String quizLoad();
+    /** 測驗的動作：start、answer（選第 i 個）、next（不連網），回的同 quizLoad */
+    public static native String quizDo(String what, int i);
+    /** 這題的音檔：{"rate"}，接著 wikiAudioRead 讀（會連網） */
+    public static native String quizAudio();
+    /** 上課：進教室、備課中重拿、去下一堂（會連網）。回現在的樣子，欄位見 nook-jni lesson.rs 的 view；{"error","login"} */
+    public static native String lessonLoad(String tutor);
+    /** 這一堂現在的樣子（不連網）；沒在上課是 null */
+    public static native String lessonView();
+    /** go 第 i 張、pick 選第 i 個、grade 自評 0–2、reveal 翻開、sure 1／0、line 下一句（不連網），回的同 lessonView */
+    public static native String lessonDo(String what, int i);
+    /** 送還沒送的作答，all 時連進度（會連網，下面兩個也是）：{} 或 {"error","login"} */
+    public static native String lessonSync(boolean all);
+    /** 翻到最後一張：記上完、判過關 */
+    public static native String lessonFinish();
+    /** 離開教室：還沒送的送完就收掉 */
+    public static native String lessonClose();
+    /** 舉手問老師（#643，會連網）：換了張就讀這張問過的、question 不是 null 就送出、正在盯的到時間就問進度。
+     *  回的同 lessonView（hand、handIn 欄位）；{"error","login"} */
+    public static native String lessonHand(String question);
+    /** 晶片頁（#757）範例清單（會連網）：{"examples":[{title,level,story,look_at,concepts,kind}]}；{"error","login"} */
+    public static native String chipExamples();
+    /** 下載第 i 個範例、開第 file 個檔（-1 是範例說先開的；會連網、讀檔）。回的同 chipView；下載時又點了別的是 {"stale":true} */
+    public static native String chipOpen(int i, int file);
+    public static native String chipOpenAt(String design, String file);
+    /** 晶片頁現在的樣子（不連網）：kind 是 none、wave、src、later，欄位見 nook-jni chip.rs 的 view_of */
+    public static native String chipView();
+    /** 波形的操作（不連網）：zoom（a=x、b=倍數）、pan（a=往右拖）、full、tap（a=x、b=y）、scroll（a=列）、toggle（a=訊號 id）、
+     *  edge（a=1 往後、0 往前）、close。座標是 CSS 像素（dp）。回的同 chipView */
+    public static native String chipDo(String what, double a, double b);
+    /** 波形畫進 w×h（dp）、dpr 倍的 PNG；沒開波形是 null（不連網，但要一點時間） */
+    public static native byte[] chipWave(double w, double h, double dpr);
+    /** 第 n 張黑板的圖，等比放進 w×h 像素的 PNG；沒有是 null（不連網，但要一點時間） */
+    public static native byte[] lessonFigure(int n, int w, int h);
+    /** 她的回答切成幾塊（不連網，UI 執行緒可叫）：{"blocks":[{"text","spans":[[開始,結束,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]} */
+    public static native String natashaRich(String md);
+    public static native String spot(String url);
+    /** Natasha 對話串（舊的在前）：{"lines":[{"mine","body"}],"job":還在寫的那輪|null} */
+    public static native String natashaChat();
+    /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補：{"job"|null} */
+    public static native String natashaSay(String text, String here);
+    /** 寫到哪：{"writing","partial","mood","looking","say":[可以念的句子]}；writing 是 false 就叫 natashaFinish */
+    public static native String natashaLive(long job);
+    /** 收尾：{"lines","say":[最後還沒念的]} */
+    public static native String natashaFinish(long job);
+    /** 插話（job < 0：只停念稿）；錯誤或 null */
+    public static native String natashaInterrupt(long job);
+    /** 聽寫（16kHz 單聲道 s16le）：{"text"} */
+    public static native String natashaListen(byte[] pcm);
+    /** 念一句：{"rate"}，接著 natashaTtsRead 讀 s16le 單聲道；{"error","busy"} */
+    public static native String natashaTts(String text);
+    /** 用老師的聲音念一句（上課，#603）：同 natashaTts，一樣用 natashaTtsRead 讀 */
+    public static native String tutorTts(String tutor, String text);
+    /** 讀進 buf，回幾個 byte；0 是念完 */
+    public static native int natashaTtsRead(byte[] buf);
+    /** 人物模型下載到 path（App 私人資料夾），已經有就不下載：{} 或 {"error","login"}。會連網，在畫圖執行緒叫 */
+    public static native String natashaModel(String path);
+    /**
+     * Natasha 人物：開模型（App 私人資料夾的路徑）和畫面大小（像素）→ {"gpu","w","h","ms"} 或 {"error"}。
+     * 同一個模型只換大小（摺開摺合）時不重讀模型。會等 GPU，在畫圖執行緒叫，下面三個也是
+     */
+    public static native String avatarOpen(String modelPath, int width, int height);
+    /**
+     * 畫一幀寫進 out（allocateDirect(寬×高×4)，預乘 alpha 的 RGBA，ARGB_8888 的 Bitmap 直接 copyPixelsFromBuffer）。
+     * state：idle、listening、thinking、speaking；mood 是後端的〔…〕字或 null；level 0–1 是播放音量；words 是正在念的那句。
+     * 還沒開回 false；out 太小丟 IllegalArgumentException
+     */
+    public static native boolean avatarDraw(String state, String mood, float level, String words, java.nio.ByteBuffer out);
+    /** 上次叫到現在每幀花多久，叫完重算：{"gpu","w","h","frames","p50","p95","gpu_p50","gpu_p95"}（毫秒）；還沒開是 null */
+    public static native String avatarStats();
+    /** 放掉 GPU 和模型（離開畫面、登出；signOut 也會放）。模型檔由呼叫端刪 */
+    public static native void avatarClose();
+}

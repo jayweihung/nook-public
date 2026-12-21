@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<!-- 跟 nook:// 回應的 header 一樣（src/web/mod.rs 的 CSP）；兩邊要一起改 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self'; worker-src 'self'; frame-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; media-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
+<title>Nook 閱讀器</title>
+<style>
+  /* 打開時的顏色（nook-core look.rs 的 Nook 主題）；載好後 App 用 window.nook.look 換成選的主題 */
+  :root { color-scheme: light dark; --bg: #fbfaf7; --panel: #f2efe8; --fg: #24221e; --muted: #6f6a60; --line: #dcd6ca; --accent: #8a5a2b; --bad: #9a4a3e; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #1b1a18; --panel: #24221f; --fg: #e8e4dc; --muted: #a39d91; --line: #3a3732; --accent: #d29a5c; --bad: #d0857a; } }
+  /* 底色按鈕選的（淺色／深色／護眼，跟網頁版 useReaderTheme 一樣三種）；沒選就跟 App */
+  :root[data-theme="light"] { color-scheme: light; --bg: #fbfaf7; --panel: #f2efe8; --fg: #24221e; --muted: #6f6a60; --line: #dcd6ca; --accent: #8a5a2b; --bad: #9a4a3e; }
+  :root[data-theme="dark"] { color-scheme: dark; --bg: #1b1a18; --panel: #24221f; --fg: #e8e4dc; --muted: #a39d91; --line: #3a3732; --accent: #d29a5c; --bad: #d0857a; }
+  :root[data-theme="sepia"] { color-scheme: light; --bg: #f4ecd8; --panel: #ebe0c6; --fg: #5b4636; --muted: #86715d; --line: #d8c8a6; --accent: #8a5a2b; --bad: #9a4a3e; }
+  :root[data-theme="dark"] .page { background: #1e1e1e; }
+  :root[data-theme="dark"] .page canvas { filter: invert(.9) hue-rotate(180deg); }
+  :root[data-theme="dark"] .hl div { mix-blend-mode: normal; opacity: .35; }
+  :root[data-theme="sepia"] .page { background: #f4ecd8; }
+  :root[data-theme="sepia"] .page canvas { filter: sepia(.3) brightness(.97); }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.5 -apple-system, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif; }
+  body { display: flex; flex-direction: column; }
+  /* 按鈕共用一套：沒有框，滑過、開著才墊一層淡底（--tint、--tint2） */
+  :root { --tint: color-mix(in srgb, var(--fg) 7%, transparent); --tint2: color-mix(in srgb, var(--fg) 12%, transparent); --lift: 0 0 0 1px color-mix(in srgb, var(--fg) 8%, transparent), 0 8px 24px rgb(0 0 0 / .16); }
+  button { font: inherit; color: var(--fg); background: transparent; border: 0; border-radius: 8px; cursor: pointer; transition: background-color .12s, color .12s; }
+  button:hover { background: var(--tint); }
+  button:disabled { opacity: .35; cursor: default; background: transparent; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .i { width: 18px; height: 18px; display: block; margin: auto; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
+  header { position: relative; z-index: 14; display: flex; align-items: center; gap: 2px; padding: 6px 12px; background: var(--bg); min-height: 32px; }
+  header button { flex: none; width: 32px; height: 32px; padding: 0; color: var(--muted); }
+  header button:hover:not(:disabled) { color: var(--fg); }
+  header button.w { width: auto; padding: 0 10px; }
+  header button[aria-expanded="true"] { background: var(--tint2); color: var(--fg); }
+  #bm[aria-pressed="true"] { color: var(--accent); }
+  #bm[aria-pressed="true"] .i { fill: currentColor; }
+  /* 一組一組：翻頁｜書籤、筆記、搜尋｜縮放｜翻法、底色 */
+  #prev, #bm, #zout, #flow, #title { margin-left: 12px; }
+  #zoom { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 3.2em; text-align: center; }
+  #title { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%; }
+  #where { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status { margin-left: auto; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
+  #status.bad { color: var(--bad); }
+  /* 窄（手機）：一行放不下的收進 ⋯（reader.js 的 fit），書名 App 上面已經有；提示蓋在書上面一行，不擠動書的大小 */
+  @media (max-width: 760px) {
+    header { padding: 4px 8px; }
+    #prev, #bm { margin-left: 4px; }
+    #menu :is(#zout, #flow) { margin-left: 0; }
+    #title { display: none; }
+    #where { flex: 0 1 auto; }
+    #more { margin-left: auto; }
+    #status { position: absolute; top: 100%; left: 0; right: 0; padding: 6px 12px; background: var(--panel); }
+    #status:empty { display: none; }
+  }
+  @media (pointer: coarse) { header button, #menu button { height: 40px !important; min-width: 40px; } }
+  main { flex: 1; position: relative; overflow: hidden; }
+  /* 放大後頁面比框大時用捲的；margin: auto 置中，不會把超出的部分切掉 */
+  #pdf { position: absolute; inset: 0; display: flex; overflow: auto; background: var(--panel); }
+  .page { position: relative; flex: none; margin: auto; background: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .05), 0 2px 12px rgb(0 0 0 / .12); }
+  .page canvas { display: block; }
+  .links a { position: absolute; display: block; cursor: pointer; }
+  /* 一次一頁：左右滑是翻頁，不給瀏覽器拿去當上一頁 */
+  #pdf:not(.scroll) { overscroll-behavior-x: contain; }
+  /* 連續捲動：整本由上往下排 */
+  #pdf.scroll { display: block; }
+  /* 上面的頁、章變高時 epub.js 和 reader.js 自己補捲動位置；Chromium 也會補，會變成補兩次 */
+  #pdf, .epub-container { overflow-anchor: none; }
+  #pdf.scroll .page { margin: 16px auto; }
+  /* 視窗很寬時一行不要太長：限寬、置中 */
+  #epub { position: absolute; inset: 0 24px; max-width: 900px; margin: 0 auto; }
+  [hidden] { display: none !important; }
+
+  /* 劃線：PDF 的色塊畫在 canvas 上、文字層下；選字後浮出的工具列 */
+  .hl { position: absolute; inset: 0; pointer-events: none; }
+  .hl div { position: absolute; opacity: .4; mix-blend-mode: multiply; }
+  .hl div.find { opacity: .35; mix-blend-mode: normal; background: var(--accent) !important; } /* 不用外框：一句跨兩段字時兩個框會疊在字上 */
+  #hlbar { position: absolute; z-index: 10; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 8px; width: max-content; max-width: 320px;
+    background: var(--bg); border-radius: 12px; box-shadow: var(--lift); }
+  #hlbar button { height: 30px; padding: 0 8px; }
+  #hlbar .sw { width: 22px; height: 22px; padding: 0; border-radius: 50%; }
+  #hlbar .sw[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--fg); }
+  #hlbar #hldel { color: var(--bad); }
+  #hlform { display: flex; gap: 6px; width: 100%; align-items: flex-end; }
+  /* 頁邊標記：已整理進 wiki 的句子，點了看小卡 */
+  #lk { position: absolute; inset: 0; pointer-events: none; z-index: 5; }
+  #lk .mk { position: absolute; pointer-events: auto; width: 12px; height: 12px; margin-top: 2px; padding: 0; border: 0; border-radius: 3px; background: var(--accent); opacity: .75; cursor: pointer; }
+  #lk .mk:hover, #lk .mk:focus-visible { opacity: 1; outline: 2px solid var(--accent); outline-offset: 1px; }
+  #lkcard { position: absolute; z-index: 11; width: 280px; max-height: 60%; overflow: auto; padding: 12px 16px;
+    background: var(--bg); border-radius: 12px; box-shadow: var(--lift); }
+  #lkcard button { display: block; font-weight: 600; color: var(--accent); background: none; padding: 0; text-align: left; }
+  #lkcard button:hover { text-decoration: underline; }
+  #lkcard p { margin: 2px 0 10px; color: var(--fg); }
+  #lkcard p:last-child { margin-bottom: 0; }
+  /* 這本的筆記側欄（劃線、筆記、書籤三分頁，跟網頁版 NotesSidebar 一樣）；窄的時候蓋滿 */
+  #side { position: absolute; z-index: 12; top: 0; right: 0; bottom: 0; width: min(320px, 100%); display: flex; flex-direction: column;
+    background: var(--panel); box-shadow: -8px 0 24px rgb(0 0 0 / .1); }
+  /* 三分頁：一條槽，選到的那塊深一點 */
+  #side nav { display: flex; gap: 2px; margin: 12px 12px 8px; padding: 3px; border-radius: 10px; background: var(--tint); }
+  #side nav button { flex: 1; color: var(--muted); height: 28px; border-radius: 7px; }
+  #side nav button[aria-pressed="true"] { background: var(--tint2); color: var(--fg); font-weight: 600; }
+  #sidelist { flex: 1; overflow: auto; margin: 0; padding: 4px 8px; list-style: none; }
+  #sidelist li { display: flex; gap: 8px; align-items: flex-start; padding: 10px 8px; border-radius: 8px; cursor: pointer; }
+  #sidelist li:hover, #sidelist li:focus-visible { background: var(--tint); outline: none; }
+  #sidelist li.empty { color: var(--muted); cursor: default; background: none; }
+  #sidelist .dot { flex: none; width: 10px; height: 10px; margin-top: 6px; border-radius: 50%; }
+  #sidelist .body { flex: 1; min-width: 0; }
+  #sidelist .q { overflow-wrap: anywhere; }
+  #sidelist .n { color: var(--muted); margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #sidelist .where { color: var(--muted); font-size: 12px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  #sidecolors { display: flex; gap: 4px; padding: 0 12px 4px; }
+  #sidecolors button { display: flex; align-items: center; gap: 6px; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted); height: 28px; padding: 0 10px; border-radius: 14px; }
+  #sidecolors button[aria-pressed="true"] { background: var(--tint2); color: var(--fg); font-weight: 600; }
+  #sidecolors span { width: 10px; height: 10px; border-radius: 50%; }
+  #sidelist .rm { flex: none; color: var(--muted); min-width: 28px; height: 28px; padding: 0 5px; margin: -3px 0; }
+  #sidelist .rm .i { width: 16px; height: 16px; }
+  #sidelist .rm:hover { color: var(--bad); }
+  #sidelist li.edit { flex-direction: column; align-items: stretch; cursor: default; background: var(--bg); }
+  #sidelist li.edit .sws, #sidelist li.edit .btns { display: flex; gap: 8px; }
+  #sidelist li.edit .btns { justify-content: flex-end; }
+  #sidelist li.edit .sw { width: 22px; height: 22px; padding: 0; border-radius: 50%; border: 2px solid transparent; cursor: pointer; }
+  #sidelist li.edit .sw[aria-pressed="true"] { border-color: var(--fg); }
+  #sidelist li.edit textarea { font: inherit; color: var(--fg); background: var(--panel); border: 0; border-radius: 8px; padding: 8px; resize: vertical; }
+  #sidelist li.edit .btns button { height: 30px; padding: 0 12px; }
+  #sidelist li.edit .btns button:last-child { color: var(--accent); font-weight: 600; }
+  /* 左邊的目錄、書內搜尋（同時只開一個）；窄的時候蓋滿 */
+  .left { position: absolute; z-index: 12; top: 0; left: 0; bottom: 0; width: min(300px, 100%); display: flex; flex-direction: column;
+    background: var(--panel); box-shadow: 8px 0 24px rgb(0 0 0 / .1); }
+  main.pushed .left { box-shadow: none; }
+  .left ol { flex: 1; overflow: auto; margin: 0; padding: 8px; list-style: none; }
+  .left li { padding: 7px 8px; border-radius: 8px; cursor: pointer; overflow-wrap: anywhere; }
+  .left li:hover, .left li:focus-visible { background: var(--tint); outline: none; }
+  .left li.cur { color: var(--accent); font-weight: 600; }
+  .left li.empty { color: var(--muted); cursor: default; background: none; }
+  .left li .where { float: right; margin-left: 8px; color: var(--muted); font-size: 12px; }
+  .left li .seen { display: inline-block; width: 1.4em; color: var(--muted); font-weight: 400; }
+  .left li .seen.done { color: var(--accent); }
+  .left li mark { background: rgb(250 204 21 / .45); color: inherit; }
+  /* 夠寬時目錄／搜尋不蓋書，書往右推 */
+  main.pushed #pdf { left: 300px; }
+  main.pushed #epub { left: 324px; }
+  #findform { display: flex; gap: 4px; padding: 12px 12px 4px; }
+  #findq { flex: 1; min-width: 0; font: inherit; color: var(--fg); background: var(--bg); border: 0; border-radius: 8px; padding: 6px 10px; }
+  #findq:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  #findform button { color: var(--accent); font-weight: 600; padding: 0 12px; }
+  #findrow { display: flex; align-items: center; padding: 4px 16px; color: var(--muted); font-size: 12px; }
+  #findrow:not(:has(#findnav:not([hidden]), #findinfo:not(:empty))) { display: none; }
+  #findinfo { flex: 1; }
+  /* 搜尋結果第幾個、上一個、下一個：搜尋開著時在清單上面，收起來就到最下面那條 */
+  #findnav { display: flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #findnav button { color: var(--muted); width: 26px; height: 24px; padding: 0; border-radius: 6px; }
+  #findnav .i { width: 16px; height: 16px; }
+  #findrow #findoff { display: none; }
+  /* 最下面：整本讀到哪。看起來是細細一條，可以點的有 20px 高；填滿的那段用 --p（reader.js 的 showPct） */
+  footer { display: flex; align-items: center; gap: 10px; min-height: 28px; padding: 0 16px; background: var(--bg); }
+  #pct { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; min-width: 2.8em; text-align: right; }
+  #seek { flex: 1; min-width: 0; height: 20px; margin: 0; background: none; cursor: pointer; -webkit-appearance: none; appearance: none; }
+  #seek::-webkit-slider-runnable-track { height: 3px; border-radius: 2px; background: linear-gradient(to right, var(--accent) var(--p, 0%), var(--line) var(--p, 0%)); }
+  #seek::-webkit-slider-thumb { -webkit-appearance: none; width: 11px; height: 11px; margin-top: -4px; border-radius: 50%; background: var(--accent); opacity: 0; }
+  #seek:hover::-webkit-slider-thumb, #seek:focus-visible::-webkit-slider-thumb, #seek:active::-webkit-slider-thumb { opacity: 1; }
+  #seek:focus-visible { outline: 1px solid var(--accent); border-radius: 6px; }
+  #seek:disabled { cursor: default; }
+  /* ⋯ 選單 */
+  #menu { position: absolute; z-index: 13; top: 4px; right: 8px; max-width: calc(100% - 16px); box-sizing: border-box; display: flex; flex-direction: column; gap: 4px; padding: 6px;
+    background: var(--bg); border-radius: 12px; box-shadow: var(--lift); }
+  #menu div { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
+  #autoline span { padding: 0 8px; color: var(--muted); }
+  #menu div:empty { display: none; }
+  #menu button { min-width: 32px; height: 32px; padding: 0 8px; }
+  #menu button[aria-pressed="true"] { background: var(--tint2); font-weight: 600; }
+  #menu > button { text-align: left; }
+  #menu kbd { float: right; font: inherit; color: var(--muted); }
+  #hltext { flex: 1; min-width: 200px; font: inherit; color: var(--fg); background: var(--panel); border: 0; border-radius: 8px; padding: 8px; resize: vertical; }
+
+  /* pdf.js 的文字層（pdfjs-dist 6.5.438 web/pdf_viewer.css 的 .textLayer，只留選字要的） */
+  .textLayer { position: absolute; inset: 0; overflow: clip; line-height: 1; text-align: initial; transform-origin: 0 0; z-index: 0;
+    --min-font-size: 1; --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size)); --min-font-size-inv: calc(1 / var(--min-font-size)); }
+  .textLayer :is(span, br) { color: transparent; position: absolute; white-space: pre; cursor: text; transform-origin: 0% 0%; user-select: text; -webkit-user-select: text; }
+  .textLayer > :not(.markedContent), .textLayer .markedContent span:not(.markedContent) { z-index: 1; --font-height: 0; font-size: calc(var(--text-scale-factor) * var(--font-height));
+    --scale-x: 1; --rotate: 0deg; transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv)); }
+  .textLayer .markedContent { display: contents; }
+  .textLayer ::selection { background: rgb(138 90 43 / .3); color: transparent; }
+  .textLayer .endOfContent { display: block; position: absolute; inset: 100% 0 0; z-index: 0; cursor: default; user-select: none; }
+</style>
+</head>
+<body>
+<!-- 線條圖示（Lucide，同 App 其他頁） -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-left" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6" /></symbol>
+  <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6" /></symbol>
+  <symbol id="i-bookmark" viewBox="0 0 24 24"><path d="M17 3a2 2 0 0 1 2 2v15a1 1 0 0 1-1.496.868l-4.512-2.578a2 2 0 0 0-1.984 0l-4.512 2.578A1 1 0 0 1 5 20V5a2 2 0 0 1 2-2z" /></symbol>
+  <symbol id="i-notes" viewBox="0 0 24 24"><path d="m9 11-6 6v3h9l3-3" /><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4" /></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><path d="m21 21-4.34-4.34" /><circle cx="11" cy="11" r="8" /></symbol>
+  <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14" /></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14" /><path d="M12 5v14" /></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1" /><circle cx="19" cy="12" r="1" /><circle cx="5" cy="12" r="1" /></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></symbol>
+  <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" /><path d="m15 5 4 4" /></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></symbol>
+</svg>
+<header>
+  <button id="toc" class="w" title="目錄（T）" aria-expanded="false">目錄</button>
+  <button id="prev" title="上一頁（←）" disabled><svg class="i" aria-hidden="true"><use href="#i-left"/></svg></button>
+  <span id="where"></span>
+  <button id="next" title="下一頁（→）" disabled><svg class="i" aria-hidden="true"><use href="#i-right"/></svg></button>
+  <button id="bm" title="這一頁加書籤（B）" aria-label="書籤" aria-pressed="false" disabled><svg class="i" aria-hidden="true"><use href="#i-bookmark"/></svg></button>
+  <button id="notes" title="這本的劃線、筆記、書籤" aria-label="這本的筆記" aria-expanded="false"><svg class="i" aria-hidden="true"><use href="#i-notes"/></svg></button>
+  <button id="find" title="書內搜尋（⌘F／Ctrl+F）" aria-label="書內搜尋" aria-expanded="false"><svg class="i" aria-hidden="true"><use href="#i-search"/></svg></button>
+  <button id="zout" title="縮小（-）" aria-label="縮小"><svg class="i" aria-hidden="true"><use href="#i-minus"/></svg></button>
+  <span id="zoom"></span>
+  <button id="zin" title="放大（+）" aria-label="放大"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg></button>
+  <button id="flow" class="w"></button>
+  <button id="theme" class="w" title="換底色：跟 App 的主題、淺色、深色、護眼"></button>
+  <span id="title"></span>
+  <span id="status"></span>
+  <button id="auto" class="w" title="停止自動翻頁" hidden></button>
+  <button id="more" title="更多" aria-label="更多" aria-expanded="false"><svg class="i" aria-hidden="true"><use href="#i-more"/></svg></button>
+</header>
+<main>
+  <div id="pdf" hidden></div>
+  <div id="epub" hidden></div>
+  <div id="lk"></div>
+  <div id="lkcard" hidden></div>
+  <aside id="tocside" class="left" hidden aria-label="目錄"><ol id="toclist"></ol></aside>
+  <aside id="findside" class="left" hidden aria-label="書內搜尋">
+    <form id="findform"><input id="findq" type="search" maxlength="200" placeholder="找這本書裡的字" aria-label="要找的字"><button id="findgo">找</button></form>
+    <div id="findrow"><div id="findinfo"></div></div>
+    <ol id="findlist"></ol>
+  </aside>
+  <aside id="side" hidden aria-label="這本的筆記">
+    <nav>
+      <button data-tab="highlight" aria-pressed="true">劃線</button>
+      <button data-tab="note" aria-pressed="false">筆記</button>
+      <button data-tab="bookmark" aria-pressed="false">書籤</button>
+    </nav>
+    <div id="sidecolors" hidden></div>
+    <ol id="sidelist"></ol>
+  </aside>
+  <div id="hlbar" hidden>
+    <button class="sw" data-color="yellow" title="黃色" aria-label="黃色劃線"></button>
+    <button class="sw" data-color="green" title="綠色" aria-label="綠色劃線"></button>
+    <button class="sw" data-color="red" title="紅色" aria-label="紅色劃線"></button>
+    <button class="sw" data-color="blue" title="藍色" aria-label="藍色劃線"></button>
+    <button id="hlnote">筆記</button>
+    <button id="hlask" title="請 Natasha 講解這段">講解</button>
+    <button id="hlcopy" title="複製這段字">複製</button>
+    <button id="hldel">刪</button>
+    <div id="hlform" hidden>
+      <textarea id="hltext" rows="3" aria-label="筆記"></textarea>
+      <button id="hlsave">存</button>
+    </div>
+  </div>
+  <div id="menu" hidden>
+    <div id="tools"></div>
+    <div id="autoline"><span>自動翻頁</span></div>
+    <button id="full">全螢幕<kbd>F</kbd></button>
+    <button id="export" title="這本的劃線和筆記存成 .md 檔">匯出筆記（Markdown）</button>
+  </div>
+</main>
+<footer id="foot" hidden>
+  <span id="findnav" hidden><button id="fprev" title="上一個（⇧⌘G／Ctrl+Shift+G）" aria-label="上一個結果"><svg class="i" aria-hidden="true"><use href="#i-left"/></svg></button><span id="findpos"></span><button id="fnext" title="下一個（⌘G／Ctrl+G）" aria-label="下一個結果"><svg class="i" aria-hidden="true"><use href="#i-right"/></svg></button><button id="findoff" title="收起搜尋結果" aria-label="收起搜尋結果"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button></span>
+  <input id="seek" type="range" min="0" max="100" step="any" value="0" disabled title="整本讀到哪；點一下跳過去" aria-label="整本讀到哪">
+  <span id="pct"></span>
+</footer>
+<!-- epub.js 要全域的 JSZip -->
+<script src="jszip.js"></script>
+<script src="epub.js"></script>
+<script type="module" src="reader.js"></script>
+</body>
+</html>

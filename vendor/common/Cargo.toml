@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["crates/auth", "crates/chart", "crates/chart-gpui"]
+# 預設不編 chart-gpui（GPUI，Linux 要一堆系統函式庫）；用它的 App 自己編
+default-members = ["crates/auth", "crates/chart"]
+
+[workspace.package]
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+
+[profile.release]
+debug = false

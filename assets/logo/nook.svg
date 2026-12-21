@@ -1,0 +1,16 @@
+<!-- Nook 圖示（Mac／通用）：拱形讀書角落、暖光、翻開的書。1024 畫布、824 圓角方塊，照 macOS 圖示格線 -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<defs>
+<linearGradient id="plate" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f8f1e4"/><stop offset="1" stop-color="#ead8bb"/></linearGradient>
+<linearGradient id="wood" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9a6633"/><stop offset="1" stop-color="#6e4422"/></linearGradient>
+<radialGradient id="glow" cx="0.5" cy="0.78" r="0.75"><stop offset="0" stop-color="#ffe1a3"/><stop offset="0.55" stop-color="#f0b766"/><stop offset="1" stop-color="#c98742"/></radialGradient>
+<filter id="sh" x="-10%" y="-10%" width="120%" height="125%"><feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000" flood-opacity=".28"/></filter>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#plate)" filter="url(#sh)"/>
+<path d="M292 812V476a220 220 0 0 1 440 0v336z" fill="url(#wood)"/>
+<path d="M340 812V484a172 172 0 0 1 344 0v328z" fill="url(#glow)"/>
+<path d="M512 742c-52-34-110-40-150-30v78c40-10 98-4 150 30z" fill="#fffaf0"/>
+<path d="M512 742c52-34 110-40 150-30v78c-40-10-98-4-150 30z" fill="#fbf1de"/>
+<path d="M512 742v78" stroke="#c98742" stroke-width="6"/>
+<rect x="252" y="800" width="520" height="40" rx="20" fill="#5a3920"/>
+</svg>

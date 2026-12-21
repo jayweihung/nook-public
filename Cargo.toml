@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/nook-core", "crates/nook-draw", "crates/nook-desktop", "crates/nook-jni"]
+# Linux CI 不編桌面版：沒指定 -p 時只編這幾個（nook-jni 的測試在電腦上跑，Android 的 .so 由 android/build-rust.sh 編）
+default-members = ["crates/nook-core", "crates/nook-draw", "crates/nook-jni"]
+exclude = ["vendor/gpui-pre-windows"]
+
+[workspace.package]
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+
+# Windows release 在 CI 的 Linux 機器用 cargo xwin 編：gpui 的 shader 用 Windows 編譯機的 fxc 先編好放 prebuilt/（見 vendor/gpui-pre-windows/build.rs）
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }

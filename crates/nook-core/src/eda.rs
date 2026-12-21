@@ -1,0 +1,2169 @@
+//! 晶片模擬（#680）：家裡的 eda-worker 回報設計、領工作跑 Icarus／Verilator，Nook 電腦版晶片頁只送跑、看狀態、拿波形。
+//! 後端 `/api/v1/eda`（quarktech #6082）只認站長的 Nook 登入；qtk_ 金鑰、link token 會 401/403。
+//! 型別欄位都 serde(default)：後端多給、少給都不壞。下載的檔核過 sha256 才交出去，名字只收三個。
+//! 範例（#687）：後端固定的教學案例，檔案鏡像在本站；一個案例的檔下載到同一個資料夾，核過 sha256 再打開。
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::api::{check, copy_limited, lenient, ApiError, Client, Hashing, Result};
+use crate::links::{safe_id, tpe_md_hm};
+use crate::wave::{self, Module, Radix, Scale, SigId};
+
+/// 有在排隊、在跑的時候多久重讀一次
+pub const POLL_SECS: u64 = 4;
+/// 送跑的鈕：(flow, 鈕上的字)；yosys 是合成（不出波形，出元件統計）；systemc 編設計裡的 .cpp 模型來跑（出波形），
+/// 沒有 .cpp 的設計不給（見 [`Design::flows`]）
+pub const FLOWS: [(&str, &str); 4] = [
+    ("systemc", "SystemC"),
+    ("icarus", "Icarus"),
+    ("verilator", "Verilator"),
+    ("yosys", "Yosys 合成"),
+];
+/// 後端只給這三個檔，下載也只收這三個
+pub const ARTIFACTS: [&str; 3] = ["wave.fst", "wave.vcd", "run.log"];
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Worker {
+    pub online: bool,
+    pub busy: bool,
+    pub reason: String,
+}
+
+impl Worker {
+    /// 晶片頁那一行：`模擬機閒置`、`模擬機忙：跑 alu`、`模擬機忙：主機忙（load 高）`
+    pub fn text(&self) -> String {
+        let reason = self.reason.trim();
+        match (self.online, self.busy) {
+            (false, _) => "模擬機離線（送了會排隊，等它上線）".into(),
+            (true, true) if !reason.is_empty() => format!("模擬機忙：{reason}"),
+            (true, true) => "模擬機忙".into(),
+            (true, false) => "模擬機閒置".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct DesignFile {
+    pub path: String,
+    pub size: u64,
+    /// 原始碼純文字：只有 [`Client::eda_design`] 給（worker 只送小的文字檔，大的、二進位的沒有）
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Design {
+    pub name: String,
+    pub files: Vec<DesignFile>,
+    pub sha: String,
+    /// 帶 `?fields=rtl` 才有（#719 ③）：每個模組的訊號宣告在哪行、哪幾行驅動它
+    pub rtl: Option<Rtl>,
+    /// 這個設計的說明（#698，後端 design_notes.json，跟範例同格式）：比喻、看波形時看哪裡、名詞；沒寫是 null／空。
+    /// 說明是格子手寫、後端照原樣轉的：型別不對就當沒寫（名詞只丟寫壞的那條），不能讓整份設計清單解析不了
+    #[serde(deserialize_with = "loose_str")]
+    pub story: Option<String>,
+    #[serde(deserialize_with = "loose_str")]
+    pub look_at: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    pub concepts: Vec<Concept>,
+}
+
+impl Design {
+    /// 這個設計能送哪幾種：SystemC 要有 .cpp 才編得起來，其他都給
+    pub fn flows(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        let model = self.files.iter().any(|f| ext(&f.path) == "cpp");
+        (FLOWS.iter().copied()).filter(move |(f, _)| *f != "systemc" || model)
+    }
+}
+
+/// 是字串才收，其他（數字、陣列、物件）當沒有
+fn loose_str<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?
+        .as_str()
+        .map(str::to_owned))
+}
+
+/// 後端用正則解析設計的 Verilog（照設計 sha 快取）；解析失敗 modules 是空的、error 寫原因
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Rtl {
+    pub sha: String,
+    /// eda.json 寫的頂層；沒寫是 None
+    pub top: Option<String>,
+    #[serde(deserialize_with = "lenient")]
+    pub modules: Vec<RtlModule>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RtlModule {
+    pub name: String,
+    pub file: String,
+    pub line: usize,
+    #[serde(deserialize_with = "lenient")]
+    pub signals: Vec<RtlSignal>,
+    #[serde(deserialize_with = "lenient")]
+    pub instances: Vec<RtlInstance>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RtlSignal {
+    pub name: String,
+    /// input、output、inout、wire、reg、logic…
+    pub kind: String,
+    pub width: u32,
+    pub file: String,
+    pub line: usize,
+    /// assign、always 裡寫到它的行
+    #[serde(deserialize_with = "lenient")]
+    pub drivers: Vec<SrcAt>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SrcAt {
+    pub file: String,
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RtlInstance {
+    pub name: String,
+    pub module: String,
+    pub file: String,
+    pub line: usize,
+}
+
+impl Rtl {
+    /// 波形的完整路徑（`Top.dut.count`）找到原始碼裡的那個訊號：第一段是最上層模組
+    /// （波形最上層通常是 testbench，跟 eda.json 的 top 不一定一樣，兩個都試），
+    /// 中間每段是實例名，照 instances 走到下一個模組；最後一段是訊號名（`count[3:0]` 的範圍不算）
+    pub fn locate(&self, path: &str) -> Option<&RtlSignal> {
+        let module = |n: &str| self.modules.iter().find(|m| m.name == n);
+        let mut segs = path.split('.');
+        let first = segs.next()?;
+        let mut rest: Vec<&str> = segs.collect();
+        let name = rest.pop()?;
+        let name = name.split_once('[').map_or(name, |(a, _)| a).trim_end();
+        let mut m = module(first).or_else(|| self.top.as_deref().and_then(module))?;
+        for inst in rest {
+            let i = m.instances.iter().find(|i| i.name == inst)?;
+            m = module(&i.module)?;
+        }
+        m.signals.iter().find(|s| s.name == name)
+    }
+}
+
+impl Design {
+    /// 清單那一列的小字：`3 個檔`。不帶 seen_at：那是 worker 每次全量回報都會刷新的時間（每分鐘都變），
+    /// 不是設計改過的時間，放在清單上看起來像每個設計剛剛都被改過
+    pub fn info(&self) -> String {
+        format!("{} 個檔", self.files.len())
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Designs {
+    /// 一個設計壞掉只略過它，其他照樣列
+    #[serde(deserialize_with = "lenient")]
+    pub designs: Vec<Design>,
+    pub worker: Worker,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Artifact {
+    pub name: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Run {
+    pub id: String,
+    pub design: String,
+    pub flow: String,
+    /// queued、running、done、failed、timeout、cancelled
+    pub status: String,
+    pub created_at: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub exit_code: Option<i64>,
+    pub artifacts: Vec<Artifact>,
+    /// 只有 GET /runs/{id} 給：尾 16KB，後端已清控制字元；帶 since 時只給那之後的（見 [`LiveLog`]）
+    pub log_tail: Option<String>,
+    /// 後端那份 log 有多長（字數，不是位元組），下次 since 帶這個
+    pub log_len: Option<usize>,
+    /// 這次給的是整份（結束時 log 換成尾巴、或 since 對不上）：要整份取代，不是接在後面
+    pub log_reset: bool,
+    pub worker: Option<Worker>,
+    /// 只有 GET /runs/{id}、yosys 跑完才有（#719 ④）；網表讀不了是 null
+    pub synth: Option<Synth>,
+}
+
+/// Yosys 合成後頂層模組的統計：proc; opt_clean 之後、沒 techmap，元件是 $add、$mux、$dff 這類
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Synth {
+    pub top: String,
+    pub cells: u64,
+    pub by_type: std::collections::BTreeMap<String, u64>,
+    pub wires: u64,
+    pub wire_bits: u64,
+    /// 沒有 liberty 時是 null
+    pub area: Option<f64>,
+}
+
+impl Synth {
+    /// `頂層 Top：12 個元件、9 條線（34 位元）`
+    pub fn summary(&self) -> String {
+        format!(
+            "頂層 {}：{} 個元件、{} 條線（{} 位元）",
+            self.top, self.cells, self.wires, self.wire_bits
+        )
+    }
+
+    /// 元件種類照個數多到少（一樣多照名字），附白話：`($add, "加法器", 3)`
+    pub fn kinds(&self) -> Vec<(&str, &'static str, u64)> {
+        let mut v: Vec<_> = (self.by_type.iter())
+            .map(|(k, &n)| (k.as_str(), cell_text(k), n))
+            .collect();
+        v.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(b.0)));
+        v
+    }
+}
+
+/// Yosys 內建元件的白話（沒列到的、子模組實例是空字串）
+pub fn cell_text(t: &str) -> &'static str {
+    match t {
+        "$add" => "加法器",
+        "$sub" => "減法器",
+        "$mul" => "乘法器",
+        "$div" | "$divfloor" => "除法器",
+        "$mod" | "$modfloor" => "取餘數",
+        "$neg" => "取負號",
+        "$shl" | "$sshl" => "左移",
+        "$shr" | "$sshr" => "右移",
+        "$shift" | "$shiftx" => "位移",
+        "$and" => "AND 閘",
+        "$or" => "OR 閘",
+        "$xor" => "XOR 閘",
+        "$xnor" => "XNOR 閘",
+        "$not" => "反相器",
+        "$logic_and" => "邏輯 AND（&&）",
+        "$logic_or" => "邏輯 OR（||）",
+        "$logic_not" => "邏輯 NOT（!）",
+        "$reduce_and" => "全部位元 AND",
+        "$reduce_or" | "$reduce_bool" => "任一位元是 1",
+        "$reduce_xor" => "同位（XOR 全部位元）",
+        "$eq" | "$eqx" => "相等比較",
+        "$ne" | "$nex" => "不相等比較",
+        "$lt" | "$le" | "$gt" | "$ge" => "大小比較",
+        "$mux" => "多工器（二選一）",
+        "$pmux" => "多選一多工器（case）",
+        "$bmux" | "$demux" => "多工器",
+        "$dff" => "正反器（暫存器）",
+        "$adff" | "$adffe" => "正反器，非同步重置",
+        "$sdff" | "$sdffe" | "$sdffce" => "正反器，同步重置",
+        "$dffe" => "正反器，有致能",
+        "$dlatch" | "$adlatch" => "閂鎖器（latch，通常是漏寫 else）",
+        "$mem" | "$mem_v2" | "$memrd" | "$memrd_v2" | "$memwr" | "$memwr_v2" | "$meminit"
+        | "$meminit_v2" => "記憶體",
+        "$pos" => "直通",
+        _ => "",
+    }
+}
+
+impl Run {
+    /// 還沒結束：要輪詢、可以取消
+    pub fn active(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "running")
+    }
+
+    /// 沒跑成：可以展開看 log
+    pub fn broken(&self) -> bool {
+        matches!(self.status.as_str(), "failed" | "timeout")
+    }
+
+    pub fn status_text(&self) -> &str {
+        match self.status.as_str() {
+            "queued" => "排隊中",
+            "running" => "執行中",
+            "done" => "完成",
+            "failed" => "失敗",
+            "timeout" => "逾時",
+            "cancelled" => "已取消",
+            s => s,
+        }
+    }
+
+    fn flow_label(&self) -> &str {
+        FLOWS
+            .iter()
+            .find(|(f, _)| *f == self.flow)
+            .map_or(self.flow.as_str(), |(_, l)| l)
+    }
+
+    /// 一列：`Icarus · 完成 · 12/19 15:30`；沒跑成才帶 `exit N`
+    pub fn line(&self) -> String {
+        let mut s = format!("{} · {}", self.flow_label(), self.status_text());
+        if let Some(t) = self.created_at.as_deref().and_then(tpe_md_hm) {
+            s += &format!(" · {t}");
+        }
+        match self.exit_code {
+            Some(c) if c != 0 || self.status != "done" => s += &format!(" · exit {c}"),
+            _ => {}
+        }
+        s
+    }
+
+    /// 打開的波形標題：`alu · Icarus · 12/19 15:30`
+    pub fn title(&self) -> String {
+        let mut s = format!("{} · {}", self.design, self.flow_label());
+        if let Some(t) = self.created_at.as_deref().and_then(tpe_md_hm) {
+            s += &format!(" · {t}");
+        }
+        s
+    }
+
+    /// 完成的才有：先拿 wave.fst，沒有再 wave.vcd
+    pub fn wave(&self) -> Option<&'static str> {
+        if self.status != "done" {
+            return None;
+        }
+        ["wave.fst", "wave.vcd"]
+            .into_iter()
+            .find(|n| self.artifacts.iter().any(|a| a.name == *n))
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Runs {
+    pub runs: Vec<Run>,
+    pub worker: Worker,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Concept {
+    pub term: String,
+    pub text: String,
+}
+
+/// 範例的一個檔；回應裡的 url 不讀（網址自己組，只打本站）
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ExampleFile {
+    pub name: String,
+    /// vcd、gds、sch、sym、v、license
+    pub kind: String,
+    pub size: u64,
+    pub sha256: String,
+    pub license: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Example {
+    pub id: String,
+    pub title: String,
+    /// 入門、基礎、進階
+    pub level: String,
+    /// 比喻
+    pub story: String,
+    /// 打開後看哪裡
+    pub look_at: String,
+    pub concepts: Vec<Concept>,
+    pub files: Vec<ExampleFile>,
+    /// 先開哪個檔名
+    pub open: String,
+    /// 已登記在 /eda/designs 的設計名：有才能送模擬
+    pub design: Option<String>,
+    /// 後端分好的四步（#782），鍵是 STEPS 的 key；舊後端沒給就照副檔名自己分
+    pub steps: std::collections::HashMap<String, StepInfo>,
+}
+
+impl Example {
+    /// 給 Natasha 的設計名：有登記的用設計名（後端讀得到原始碼），沒有的用標題，至少講得出在看什麼
+    pub fn seen_name(&self) -> &str {
+        self.design.as_deref().unwrap_or(&self.title)
+    }
+
+    /// [`Self::seen_name`]（或代號）是 `design` 的範例裡，`file` 是第幾個檔（Natasha 的連結點回來）。
+    /// 設計的檔帶資料夾（`rtl/alu.sv`），範例的只有檔名：只比檔名
+    pub fn file_of(&self, design: &str, file: &str) -> Option<usize> {
+        let name = file.rsplit('/').next().unwrap_or(file);
+        (self.seen_name() == design || self.id == design)
+            .then(|| self.files.iter().position(|f| f.name == name))
+            .flatten()
+    }
+}
+
+/// 後端給的一步：`{state:"ok"|"skip", files:[檔名], run?:"yosys", reason?}`
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StepInfo {
+    pub state: String,
+    pub files: Vec<String>,
+    /// 沒有檔、要送模擬機跑才有的（電路圖：yosys）
+    pub run: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// 每個範例固定的五步，照這個順序畫：key、標題、算這一步的副檔名
+/// （SystemC 模型在 RTL 前面：先用 C++ 寫行為、再寫成硬體，站長 12/20 要的）
+pub const STEPS: [(&str, &str, &[&str]); 5] = [
+    ("model", "SystemC 模型", &MODEL_EXTS),
+    ("rtl", "RTL", &["v", "sv"]),
+    ("wave", "波形", &["vcd", "fst", "ghw"]),
+    ("circuit", "電路圖", &["sch"]),
+    ("layout", "版圖", &["gds"]),
+];
+
+/// 範例的一步：有檔就給 files 的索引；沒檔但能送模擬機跑的給 run（FLOWS 的 key）；
+/// 兩個都沒有給原因（後端的 reason，或前端補的說明）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub file: Option<usize>,
+    pub run: Option<&'static str>,
+    pub why: String,
+}
+
+fn ext(name: &str) -> String {
+    name.rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// testbench：檔名主幹 _tb 結尾或 tb_ 開頭
+fn is_tb(name: &str) -> bool {
+    let stem = name
+        .rsplit_once('.')
+        .map_or(name, |(s, _)| s)
+        .to_ascii_lowercase();
+    stem.ends_with("_tb") || stem.starts_with("tb_")
+}
+
+impl Example {
+    /// 固定五步 SystemC 模型 → RTL → 波形 → 電路圖 → 版圖：後端有分就照它（檔名要在 files 裡才算），沒分照副檔名。
+    /// 一步有好幾個檔時先挑 open 那個，再挑不是 testbench、副檔名排在前面的
+    pub fn steps(&self) -> Vec<Step> {
+        STEPS
+            .iter()
+            .map(|&(key, label, exts)| {
+                let info = self.steps.get(key);
+                let hits: Vec<usize> = (self.files.iter().enumerate())
+                    .filter(|(_, f)| match info {
+                        Some(s) => s.state != "skip" && s.files.contains(&f.name),
+                        None => exts.contains(&ext(&f.name).as_str()),
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                // 沒 open 的：不是 testbench 的先，再照這步副檔名的順序（模型先 .cpp，不先挑它的 _model.vcd）
+                let rank = |i: usize| {
+                    let n = &self.files[i].name;
+                    let e = ext(n);
+                    (
+                        is_tb(n),
+                        exts.iter().position(|x| *x == e).unwrap_or(exts.len()),
+                    )
+                };
+                let file = (hits.iter().copied())
+                    .find(|&i| self.files[i].name == self.open)
+                    .or_else(|| hits.iter().copied().min_by_key(|&i| rank(i)));
+                // 只認得 FLOWS 裡的，要有設計才送得出去
+                let run = (info.filter(|_| file.is_none() && self.design.is_some()))
+                    .and_then(|s| s.run.as_deref())
+                    .and_then(|r| FLOWS.iter().find(|(f, _)| *f == r).map(|(f, _)| *f));
+                let reason = (info.and_then(|s| s.reason.as_deref()))
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty());
+                let why = match (file.or(run.map(|_| 0)), reason) {
+                    (Some(_), _) => String::new(),
+                    (None, Some(r)) => r.to_string(),
+                    (None, None) if key == "wave" && self.design.is_some() => "按跑模擬產生".into(),
+                    (None, None) => "這個範例還沒有".into(),
+                };
+                Step {
+                    key,
+                    label,
+                    file,
+                    run,
+                    why,
+                }
+            })
+            .collect()
+    }
+
+    /// 打開 files[i]：複製一份把 open 換成那個檔名，交給 eda_example
+    pub fn with_open(&self, i: usize) -> Option<Example> {
+        let f = self.files.get(i)?;
+        Some(Example {
+            open: f.name.clone(),
+            ..self.clone()
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct Examples {
+    examples: Vec<Example>,
+    /// 級別的順序（#783）
+    levels: Vec<String>,
+}
+
+impl Examples {
+    /// 照後端的級別順序排好、同級的排在一起（前端換級別就畫一個標題）；沒標或不認得的歸「其他」放最後。
+    /// 後端沒給順序就照先出現的
+    fn grouped(self) -> Vec<Example> {
+        let mut levels = self.levels;
+        if levels.is_empty() {
+            for x in self.examples.iter().filter(|x| !x.level.is_empty()) {
+                if !levels.contains(&x.level) {
+                    levels.push(x.level.clone());
+                }
+            }
+        }
+        let mut list = self.examples;
+        for x in &mut list {
+            if !levels.contains(&x.level) {
+                x.level = "其他".into();
+            }
+        }
+        list.sort_by_key(|x| {
+            levels
+                .iter()
+                .position(|l| *l == x.level)
+                .unwrap_or(levels.len())
+        });
+        list
+    }
+}
+
+/// 範例檔名只收後端用的字元 [A-Za-z0-9._-]，不能 . 開頭（擋 ..、隱藏檔；沒有 /、\ 就拼不出別的路徑），
+/// 也不能是 Windows 的保留名或 . 結尾（Windows 會指到裝置或去掉那個點）
+fn safe_name(n: &str) -> bool {
+    !n.is_empty()
+        && !n.starts_with('.')
+        && !n.ends_with('.')
+        && !win_reserved(n)
+        && (n.bytes()).all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// CON、PRN、AUX、NUL、COM1–9、LPT1–9，不分大小寫，帶副檔名也算（con.txt 一樣指到裝置）
+fn win_reserved(n: &str) -> bool {
+    let stem = n.split('.').next().unwrap_or(n).to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+/// 模擬 log（使用者的 Verilog 跑出來的）當純文字畫：去掉控制字元（終端機色碼）和看不見的方向、
+/// 零寬字元（U+202E 能讓一行倒著顯示、假裝成別的訊息），只留最後 16000 字
+pub fn log_text(s: &str) -> String {
+    let l: Vec<char> = s.chars().filter(|&c| !hidden(c)).collect();
+    l[l.len().saturating_sub(16_000)..].iter().collect()
+}
+
+/// 畫面上看不到、會讓字看起來是別的的字元：控制字元（留換行、tab）、方向控制、零寬
+fn hidden(c: char) -> bool {
+    (c.is_control() && !matches!(c, '\n' | '\t'))
+        || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}'..='\u{200F}' | '\u{061C}' | '\u{FEFF}')
+}
+
+/// 原始碼給畫面：拿掉 [`hidden`] 那些（方向字元會讓程式碼看起來跟實際不同），\r\n 當一行
+pub fn src_text(s: &str) -> String {
+    s.chars().filter(|&c| !hidden(c)).collect()
+}
+
+/// 主控台：跑的時候用 `?since=` 一段一段讀，接起來；後端說 `log_reset` 就整份換掉。
+/// 畫面只留最後 [`LiveLog::KEEP`] 字（位移照後端算，不受影響）
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveLog {
+    pub text: String,
+    /// 下次 since 帶這個；None 是還沒讀過（帶 0 拿整份）
+    pub len: Option<usize>,
+}
+
+impl LiveLog {
+    pub const KEEP: usize = 64_000;
+
+    pub fn since(&self) -> usize {
+        self.len.unwrap_or(0)
+    }
+
+    /// 接上這次讀到的。後端舊版沒給 log_len 時當整份（不會重複接）
+    pub fn apply(&mut self, r: &Run) {
+        let got = src_text(r.log_tail.as_deref().unwrap_or(""));
+        match r.log_len {
+            Some(n) if !r.log_reset => {
+                self.text.push_str(&got);
+                self.len = Some(n);
+            }
+            n => {
+                self.len = Some(n.unwrap_or_else(|| got.chars().count()));
+                self.text = got;
+            }
+        }
+        let n = self.text.chars().count();
+        if n > Self::KEEP {
+            self.text = self.text.chars().skip(n - Self::KEEP).collect();
+        }
+    }
+}
+
+/// log 一行指到哪個原始碼的哪一行（主控台點錯誤跳過去）：Icarus `rtl/a.v:12: syntax error`、
+/// Verilator `%Error: rtl/a.v:12:5: …`、絕對路徑 `/w/rtl/a.v:12:`。先比完整路徑（長的先），
+/// 比不到再比檔名（設計裡只有一個這個檔名才算）。回 (files 的第幾個, 第幾行，從 1 起)
+pub fn log_ref(line: &str, files: &[DesignFile]) -> Option<(usize, usize)> {
+    let at = |key: &str| {
+        line.match_indices(key).find_map(|(i, _)| {
+            let before = line[..i].chars().next_back();
+            let edge = before.is_none_or(|c| {
+                c.is_whitespace() || matches!(c, '/' | '\\' | '\'' | '"' | '(' | '[')
+            });
+            let digits: String = (line[i + key.len()..].strip_prefix(':')?)
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse().ok().filter(|&n| edge && n > 0)
+        })
+    };
+    let mut by_len: Vec<usize> = (0..files.len())
+        .filter(|&i| !files[i].path.is_empty())
+        .collect();
+    by_len.sort_by_key(|&i| std::cmp::Reverse(files[i].path.len()));
+    if let Some(hit) = by_len.iter().find_map(|&i| Some((i, at(&files[i].path)?))) {
+        return Some(hit);
+    }
+    let base = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or(p).to_owned();
+    // 路徑以 / 結尾的檔名是空的，空字串會對到任何「:數字」，跳過
+    let hits: Vec<(usize, usize)> = by_len
+        .iter()
+        .filter(|&&i| !base(&files[i].path).is_empty())
+        .filter_map(|&i| Some((i, at(&base(&files[i].path))?)))
+        .collect();
+    let unique = |i: usize| {
+        files
+            .iter()
+            .filter(|f| base(&f.path) == base(&files[i].path))
+            .count()
+            == 1
+    };
+    match hits.as_slice() {
+        [(i, n)] if unique(*i) => Some((*i, *n)),
+        _ => None,
+    }
+}
+
+/// 原始碼存到快取 `dir/src/<設計>/<路徑的 sha 前 16 碼>.<副檔名>` 好讓晶片頁照開檔那條路打開、「返回」回得來。
+/// 檔名不用後端給的路徑（可能有 ..），副檔名只留認得的 HDL，其他存 .txt
+pub fn src_cache(
+    dir: &Path,
+    design: &str,
+    file: &DesignFile,
+) -> std::result::Result<PathBuf, String> {
+    if !safe_name(design) {
+        return Err(format!("設計名不對：{design}"));
+    }
+    let text = file
+        .text
+        .as_deref()
+        .ok_or_else(|| format!("{} 沒有帶原始碼（太大或不是文字檔）", file.path))?;
+    let ext = Path::new(&file.path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .filter(|e| SRC_EXTS.contains(&e.as_str()))
+        .unwrap_or_else(|| "txt".into());
+    let dir = dir.join("src").join(design);
+    let path = dir.join(format!("{}.{ext}", src_key(&file.path)));
+    let save = |e: std::io::Error| format!("存不進去：{e}");
+    std::fs::create_dir_all(&dir).map_err(save)?;
+    std::fs::write(&path, text).map_err(save)?;
+    Ok(path)
+}
+
+/// 快取檔名：路徑的 sha256 前 16 碼
+fn src_key(path: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(path.as_bytes());
+    sha_hex(h)[..16].to_owned()
+}
+
+/// 設計裡已經沒有的檔，從原始碼快取刪掉（[`src_cache`] 只寫不清）；設計名不對、資料夾不在就不動
+pub fn src_prune(dir: &Path, design: &str, files: &[DesignFile]) {
+    if !safe_name(design) {
+        return;
+    }
+    let keep: std::collections::HashSet<String> = files.iter().map(|f| src_key(&f.path)).collect();
+    let Ok(list) = std::fs::read_dir(dir.join("src").join(design)) else {
+        return;
+    };
+    for e in list.flatten() {
+        let p = e.path();
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        if p.is_file() && !keep.contains(stem) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+/// 原始碼頁「這個檔用到的語法」：(認得的字, 標題, 一句說明)；同一個標題的字只列一次
+const HDL_GLOSS: &[(&[&str], &str, &str)] = &[
+    (
+        &["module", "endmodule"],
+        "module … endmodule",
+        "一個電路方塊的開頭和結尾；括號裡列出它對外的接腳",
+    ),
+    (
+        &["input", "output", "inout"],
+        "input／output",
+        "接腳方向：input 從外面進來、output 送出去、inout 兩邊都行",
+    ),
+    (
+        &["wire"],
+        "wire",
+        "線：把訊號接起來，值隨時跟著驅動它的那一端",
+    ),
+    (
+        &["reg"],
+        "reg",
+        "在 always／initial 裡被指定的訊號要宣告成 reg（不一定真的變成正反器）",
+    ),
+    (
+        &["logic"],
+        "logic",
+        "SystemVerilog 的通用型別，wire、reg 的地方都能用",
+    ),
+    (
+        &["assign"],
+        "assign",
+        "連續指定：右邊一變，左邊馬上跟著變（組合邏輯）",
+    ),
+    (
+        &["always"],
+        "always @(…)",
+        "括號裡的事件每發生一次，就把裡面執行一次",
+    ),
+    (
+        &["posedge", "negedge"],
+        "posedge／negedge",
+        "訊號從 0 變 1（上升緣）／從 1 變 0（下降緣）的那一刻；時脈電路用 posedge clk",
+    ),
+    (
+        &["always_ff", "always_comb", "always_latch"],
+        "always_ff／always_comb",
+        "SystemVerilog 明講這段是正反器（時序）或組合邏輯，工具會幫你檢查",
+    ),
+    (
+        &["begin", "end"],
+        "begin … end",
+        "把好幾行包成一組，像其他語言的 { }",
+    ),
+    (
+        &["if", "else"],
+        "if／else",
+        "條件；在 always 裡用，會變成選擇器（多工器）",
+    ),
+    (
+        &["case", "casex", "casez", "endcase", "default"],
+        "case … endcase",
+        "照一個值選一條路；default 是都不符合時",
+    ),
+    (
+        &["initial"],
+        "initial",
+        "模擬一開始執行一次；多半在測試檔（testbench）裡給輸入，不會變成電路",
+    ),
+    (
+        &["parameter", "localparam"],
+        "parameter",
+        "常數；parameter 用的時候可以改，localparam 不行",
+    ),
+    (
+        &["integer", "genvar", "for", "generate", "endgenerate"],
+        "for／generate",
+        "迴圈：在 generate 裡是複製好幾份電路，在 initial 裡才是一步一步跑",
+    ),
+    (
+        &["function", "endfunction", "task", "endtask"],
+        "function／task",
+        "把一段重複的算法包起來；function 回一個值，task 可以等時間",
+    ),
+    (
+        &["`timescale"],
+        "`timescale",
+        "時間單位／精度：1ns/1ps 表示 #1 是 1 奈秒",
+    ),
+    (
+        &["`define", "`include", "`ifdef", "`endif"],
+        "`define／`include",
+        "前置處理：先替換文字或把別的檔貼進來，再編譯",
+    ),
+    (
+        &["$dumpfile", "$dumpvars"],
+        "$dumpfile／$dumpvars",
+        "把訊號的變化寫進波形檔（.vcd），晶片頁打開的波形就是它",
+    ),
+    (
+        &["$display", "$monitor", "$write", "$strobe"],
+        "$display",
+        "在 log 印字；$monitor 是訊號一變就印",
+    ),
+    (&["$finish", "$stop"], "$finish", "結束模擬"),
+];
+
+/// 符號類的語法（不是一個字）：看原始碼裡有沒有出現
+const HDL_SIGNS: &[(&str, &str, &str)] = &[
+    ("<=", "<=", "非阻塞指定：同一個時脈緣上的都先用舊值算、一起更新（正反器用它）；寫在條件裡則是「小於等於」"),
+    ("'", "4'd1、8'hFF", "數字寫法「位元數 ' 進位 值」：4'd1 是 4 位元的十進位 1，8'hFF 是 8 位元的 16 進位 FF"),
+    ("#", "#5", "等 5 個時間單位再往下（只在模擬有意義，電路裡沒有）"),
+    ("[", "[3:0]", "位元範圍：[3:0] 是 4 條線，3 是最高位；q[0] 取最低那一位"),
+];
+
+/// 這個檔用到哪些語法，照第一次出現的順序（註解、字串裡的不算），給原始碼頁的說明（電腦、Android 共用）
+pub fn hdl_glossary(text: &str) -> Vec<(&'static str, &'static str)> {
+    let mut out: Vec<(&'static str, &'static str)> = Vec::new();
+    let mut add = |t: &'static str, d: &'static str| {
+        if !out.iter().any(|(o, _)| *o == t) {
+            out.push((t, d));
+        }
+    };
+    let toks = hdl_tokens(text);
+    for (line, toks) in text.split('\n').zip(&toks) {
+        // 註解、字串挖掉，剩下的看符號
+        let mut code = String::new();
+        let mut at = 0;
+        for (r, k) in toks {
+            if matches!(k, Tok::Comment | Tok::Str) {
+                code.push_str(line.get(at..r.start).unwrap_or_default());
+                at = r.end;
+            }
+        }
+        code.push_str(line.get(at..).unwrap_or_default());
+        for (r, k) in toks {
+            let Some(w) = line.get(r.clone()) else {
+                continue;
+            };
+            if matches!(k, Tok::Keyword | Tok::Directive) {
+                if let Some((_, t, d)) = HDL_GLOSS.iter().find(|(ws, _, _)| ws.contains(&w)) {
+                    add(t, d);
+                }
+            }
+        }
+        for (sign, t, d) in HDL_SIGNS {
+            let hit = match *sign {
+                // 數字寫法要在數字 token 裡；[ 要像 [3:0]
+                "'" => toks.iter().any(|(r, k)| {
+                    *k == Tok::Number && line.get(r.clone()).is_some_and(|w| w.contains('\''))
+                }),
+                "[" => code.contains('[') && code.contains(':'),
+                "#" => code
+                    .split('#')
+                    .skip(1)
+                    .any(|a| a.trim_start().starts_with(|c: char| c.is_ascii_digit())),
+                s => code.contains(s),
+            };
+            if hit {
+                add(t, d);
+            }
+        }
+    }
+    out
+}
+
+/// 原始碼上色的一段（位元組範圍）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tok {
+    /// module、always、begin…
+    Keyword,
+    /// 可能是訊號名（點了到波形找）
+    Ident,
+    Number,
+    Str,
+    Comment,
+    /// `timescale、$display 這類系統指令
+    Directive,
+}
+
+const HDL_KEYWORDS: &[&str] = &[
+    "always",
+    "always_comb",
+    "always_ff",
+    "always_latch",
+    "assign",
+    "automatic",
+    "begin",
+    "bit",
+    "case",
+    "casex",
+    "casez",
+    "default",
+    "defparam",
+    "else",
+    "end",
+    "endcase",
+    "endfunction",
+    "endgenerate",
+    "endinterface",
+    "endmodule",
+    "endpackage",
+    "endtask",
+    "enum",
+    "for",
+    "forever",
+    "function",
+    "generate",
+    "genvar",
+    "if",
+    "initial",
+    "inout",
+    "input",
+    "int",
+    "integer",
+    "interface",
+    "localparam",
+    "logic",
+    "module",
+    "negedge",
+    "or",
+    "output",
+    "package",
+    "parameter",
+    "posedge",
+    "real",
+    "reg",
+    "repeat",
+    "return",
+    "signed",
+    "struct",
+    "task",
+    "typedef",
+    "unsigned",
+    "while",
+    "wire",
+];
+
+/// Verilog／SystemVerilog 一行一行切成上色的段（沒列到的是一般字）。`/* */` 跨行接著算；
+/// 字串裡、註解裡的不算關鍵字。回每一行的 (範圍, 種類)
+pub fn hdl_tokens(text: &str) -> Vec<Vec<(std::ops::Range<usize>, Tok)>> {
+    let mut in_block = false;
+    text.split('\n')
+        .map(|line| {
+            let b = line.as_bytes();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < b.len() {
+                let start = i;
+                if in_block {
+                    match line[i..].find("*/") {
+                        Some(e) => {
+                            i += e + 2;
+                            in_block = false;
+                        }
+                        None => i = b.len(),
+                    }
+                    out.push((start..i, Tok::Comment));
+                    continue;
+                }
+                let c = b[i];
+                let word = |j: usize| {
+                    j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'$')
+                };
+                if line[i..].starts_with("//") {
+                    out.push((i..b.len(), Tok::Comment));
+                    break;
+                } else if line[i..].starts_with("/*") {
+                    in_block = true;
+                    i += 2;
+                    match line[i..].find("*/") {
+                        Some(e) => {
+                            i += e + 2;
+                            in_block = false;
+                        }
+                        None => i = b.len(),
+                    }
+                    out.push((start..i, Tok::Comment));
+                } else if c == b'"' {
+                    i += 1;
+                    while i < b.len() && b[i] != b'"' {
+                        i += if b[i] == b'\\' { 2 } else { 1 };
+                    }
+                    i = (i + 1).min(b.len());
+                    out.push((start..i, Tok::Str));
+                } else if c == b'`' || c == b'$' {
+                    i += 1;
+                    while word(i) {
+                        i += 1;
+                    }
+                    out.push((start..i, Tok::Directive));
+                } else if c.is_ascii_digit()
+                    || (c == b'\'' && i + 1 < b.len() && b[i + 1].is_ascii_alphabetic())
+                {
+                    // 4'd1、'b0、8'hFF、1_000
+                    i += 1;
+                    while i < b.len()
+                        && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'\'' | b'.'))
+                    {
+                        i += 1;
+                    }
+                    out.push((start..i, Tok::Number));
+                } else if c.is_ascii_alphabetic() || c == b'_' {
+                    while word(i) {
+                        i += 1;
+                    }
+                    let w = &line[start..i];
+                    out.push((
+                        start..i,
+                        if HDL_KEYWORDS.contains(&w) {
+                            Tok::Keyword
+                        } else {
+                            Tok::Ident
+                        },
+                    ));
+                } else {
+                    i += line[i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+/// SystemC 模型（C++）的副檔名：當原始碼開
+pub const MODEL_EXTS: [&str; 5] = ["cpp", "cc", "cxx", "h", "hpp"];
+
+/// 晶片頁當原始碼打開的副檔名
+pub const SRC_EXTS: [&str; 7] = ["v", "sv", "vh", "svh", "vhd", "vhdl", "txt"];
+/// 原始碼最多讀多大（後端一個檔 64KB；本機開的檔放寬一點）
+pub const SRC_MAX: u64 = 2 * 1024 * 1024;
+
+/// 給畫面的錯誤：認得的狀態碼說人話，其他照 [`ApiError`] 的字
+pub fn error_text(e: &ApiError) -> String {
+    match e {
+        ApiError::Unauthorized | ApiError::Http(401 | 403) => {
+            "模擬要用 Nook 登入（這次的登入不能用），登出再登入一次".into()
+        }
+        ApiError::Http(429) => "排隊已滿（最多 5 個），等前面的跑完".into(),
+        ApiError::Http(409) => "這筆已經結束了".into(),
+        ApiError::Http(404) => "找不到（設計或這筆已經不在）".into(),
+        e => e.to_string(),
+    }
+}
+
+/// 下載的檔放哪：書的快取資料夾旁邊（Mac Library/Caches/Nook/eda、Windows %LOCALAPPDATA%\Nook\eda）
+pub fn dir() -> Option<PathBuf> {
+    Some(crate::cache::default_dir().ok()?.parent()?.join("eda"))
+}
+
+fn sha_hex(h: Sha256) -> String {
+    format!("{:x}", h.finalize())
+}
+
+/// 檔案的 sha256；讀不了是 None
+fn file_sha(path: &Path) -> Option<String> {
+    let mut h = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(path).ok()?, &mut h).ok()?;
+    Some(sha_hex(h))
+}
+
+/// 存起來的波形視圖（#719 ⑤）：每個設計、每個使用者一份，存在後端（`/eda/designs/{name}/view`）。
+/// 下次從模擬開這個設計的波形，照它勾訊號、設進位、回到同一段時間和游標。
+/// 訊號用完整路徑（`Top.dut.count`）認，換一次模擬 id 會變、路徑不會
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WaveSave {
+    #[serde(default)]
+    pub v: u32,
+    /// 存的時候檔案的時間單位（`1ns`、`10ps`）；跟現在的檔不同，時間就不套（只套訊號）
+    #[serde(default)]
+    pub unit: String,
+    /// 後端收 null（沒存時間範圍）
+    #[serde(default)]
+    pub win: Option<(u64, u64)>,
+    #[serde(default)]
+    pub cursor: Option<u64>,
+    #[serde(default)]
+    pub cursor2: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub marks: Vec<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub signals: Vec<SavedSig>,
+    /// 後端回的，送出去不帶
+    #[serde(default, skip_serializing)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedSig {
+    pub path: String,
+    /// hex、dec、signed、bin；不認得的當 hex
+    #[serde(default)]
+    pub radix: String,
+}
+
+/// 照後端量大小的方式算長度：Python `json.dumps(…, ensure_ascii=False)` 的預設格式
+/// （陣列、物件的分隔是 `, `，鍵後是 `: `），`len()` 算的是字數不是位元組
+fn py_len<T: Serialize>(v: &T) -> usize {
+    struct PySep;
+    impl serde_json::ser::Formatter for PySep {
+        fn begin_array_value<W: ?Sized + std::io::Write>(
+            &mut self,
+            w: &mut W,
+            first: bool,
+        ) -> std::io::Result<()> {
+            if first {
+                Ok(())
+            } else {
+                w.write_all(b", ")
+            }
+        }
+        fn begin_object_key<W: ?Sized + std::io::Write>(
+            &mut self,
+            w: &mut W,
+            first: bool,
+        ) -> std::io::Result<()> {
+            if first {
+                Ok(())
+            } else {
+                w.write_all(b", ")
+            }
+        }
+        fn begin_object_value<W: ?Sized + std::io::Write>(
+            &mut self,
+            w: &mut W,
+        ) -> std::io::Result<()> {
+            w.write_all(b": ")
+        }
+    }
+    let mut out = Vec::new();
+    let mut ser = serde_json::Serializer::with_formatter(&mut out, PySep);
+    match v.serialize(&mut ser) {
+        Ok(()) => String::from_utf8_lossy(&out).chars().count(),
+        Err(_) => usize::MAX,
+    }
+}
+
+/// 套到這個檔上的結果：訊號照存的順序（檔裡找不到的略過），時間單位對不上就沒有 time
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewApplied {
+    pub signals: Vec<(SigId, Radix)>,
+    /// 找不到的訊號幾條（給一句提示）
+    pub missing: usize,
+    pub time: Option<ViewTime>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewTime {
+    pub win: (u64, u64),
+    pub cursor: Option<u64>,
+    pub cursor2: Option<u64>,
+    pub marks: Vec<u64>,
+}
+
+impl WaveSave {
+    /// 後端的上限（超過回 413）：訊號 500 條、標記 200 個
+    pub const MAX_SIGNALS: usize = 500;
+    pub const MAX_MARKS: usize = 200;
+
+    /// 整份的上限：後端 #6189 是 `len(json.dumps(model_dump(), ensure_ascii=False)) > 64 * 1024` 回 413，
+    /// 量法照 [`py_len`]（Python 預設的 `, `、`: ` 分隔，算字數）
+    pub const MAX_BYTES: usize = 64 * 1024;
+
+    /// 照現在畫面上的樣子做一份。後端不收的路徑（[`saveable`]）略過，訊號、標記、整份大小超過上限的從後面截掉
+    pub fn new(
+        tree: &[Module],
+        scale: Option<Scale>,
+        picked: &[(SigId, Radix)],
+        t: ViewTime,
+    ) -> WaveSave {
+        let signals = (picked.iter())
+            .filter_map(|&(id, r)| {
+                Some(SavedSig {
+                    path: sig_path(tree, id).filter(|p| saveable(p))?,
+                    radix: radix_key(r).into(),
+                })
+            })
+            .take(Self::MAX_SIGNALS)
+            .collect();
+        let mut v = WaveSave {
+            v: 1,
+            unit: unit_key(scale),
+            win: Some(t.win),
+            cursor: t.cursor,
+            cursor2: t.cursor2,
+            marks: t.marks.into_iter().take(Self::MAX_MARKS).collect(),
+            signals,
+            updated_at: None,
+        };
+        // 量一次整份，之後每拿掉一條扣它自己和前面的 `, `
+        let mut len = py_len(&v);
+        while v.signals.len() > 1 && len > Self::MAX_BYTES {
+            let s = v.signals.pop().expect("len > 1");
+            len -= py_len(&s) + 2;
+        }
+        v
+    }
+
+    /// 套到這個檔：訊號照路徑找；時間在檔案範圍外、單位不同或視窗是空的就不套時間
+    pub fn apply(&self, tree: &[Module], scale: Option<Scale>, range: (u64, u64)) -> ViewApplied {
+        let mut signals: Vec<(SigId, Radix)> = Vec::new();
+        let mut missing = 0;
+        for s in &self.signals {
+            match sig_by_path(tree, &s.path) {
+                Some(id) if !signals.iter().any(|(i, _)| *i == id) => {
+                    signals.push((id, radix_of(&s.radix)))
+                }
+                Some(_) => {}
+                None => missing += 1,
+            }
+        }
+        let inside = |t: u64| t >= range.0 && t <= range.1;
+        let (a, b) = self.win.unwrap_or_default();
+        let time =
+            (self.unit == unit_key(scale) && a < b && a <= range.1 && b >= range.0).then(|| {
+                ViewTime {
+                    win: (a.max(range.0), b.min(range.1).max(a.max(range.0) + 1)),
+                    cursor: self.cursor.filter(|&t| inside(t)),
+                    cursor2: self.cursor2.filter(|&t| inside(t)),
+                    marks: self.marks.iter().copied().filter(|&t| inside(t)).collect(),
+                }
+            });
+        ViewApplied {
+            signals,
+            missing,
+            time,
+        }
+    }
+}
+
+/// `1ns`、`10ps`；檔案沒寫單位是空字串
+fn unit_key(scale: Option<Scale>) -> String {
+    scale.map_or_else(String::new, |s| {
+        format!("{}{}", s.factor, wave::unit(Some(Scale { factor: 1, ..s }))).replace('µ', "u")
+    })
+}
+
+/// 後端收的訊號路徑（PR #6189 的 _VIEW_PATH）：1–300 字，只有英數和 `_$.[]:\ -`；
+/// 其他的（Verilog 跳脫名裡的怪字）送了整份會被 422 退回，所以存的時候略過
+fn saveable(p: &str) -> bool {
+    (1..=300).contains(&p.len())
+        && (p.bytes()).all(|b| b.is_ascii_alphanumeric() || b"_$.[]:\\ -".contains(&b))
+}
+
+fn radix_key(r: Radix) -> &'static str {
+    match r {
+        Radix::Hex => "hex",
+        Radix::Dec => "dec",
+        Radix::Signed => "signed",
+        Radix::Bin => "bin",
+    }
+}
+
+fn radix_of(s: &str) -> Radix {
+    match s {
+        "dec" => Radix::Dec,
+        "signed" => Radix::Signed,
+        "bin" => Radix::Bin,
+        _ => Radix::Hex,
+    }
+}
+
+fn join_path(module: &str, name: &str) -> String {
+    if module.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{module}.{name}")
+    }
+}
+
+fn sig_path(tree: &[Module], id: SigId) -> Option<String> {
+    tree.iter().find_map(|m| {
+        (m.signals.iter())
+            .find(|s| s.id == id)
+            .map(|s| join_path(&m.path, &s.name))
+    })
+}
+
+fn sig_by_path(tree: &[Module], path: &str) -> Option<SigId> {
+    tree.iter().find_map(|m| {
+        (m.signals.iter())
+            .find(|s| join_path(&m.path, &s.name) == path)
+            .map(|s| s.id)
+    })
+}
+
+impl Client {
+    /// 清單：不帶 fields 是全部欄位、但 files 不含原始碼文字（輕，輪詢也打這支）
+    pub fn eda_designs(&self) -> Result<Designs> {
+        self.get_json("/api/v1/eda/designs", &[])
+    }
+
+    /// 一個設計，files 帶原始碼文字（打開原始碼時才讀），rtl 帶訊號宣告／驅動的行（後端照 sha 快取，同一版只解析一次）
+    pub fn eda_design(&self, name: &str) -> Result<Design> {
+        if !safe_name(name) {
+            return Err(ApiError::Parse(format!("設計名不對：{name}")));
+        }
+        self.get_json(
+            &format!("/api/v1/eda/designs/{name}"),
+            &[("fields", "rtl".into())],
+        )
+    }
+
+    /// 這個設計最近 20 筆，新的在前
+    pub fn eda_runs(&self, design: &str) -> Result<Runs> {
+        self.get_json(
+            "/api/v1/eda/runs",
+            &[("design", design.into()), ("limit", "20".into())],
+        )
+    }
+
+    /// 一筆（含 log_tail）
+    pub fn eda_run(&self, id: &str) -> Result<Run> {
+        safe_id(id)?;
+        self.get_json(&format!("/api/v1/eda/runs/{id}"), &[])
+    }
+
+    /// 主控台的下一段：since 之後的 log（見 [`LiveLog::apply`]）
+    pub fn eda_run_since(&self, id: &str, since: usize) -> Result<Run> {
+        safe_id(id)?;
+        self.get_json(
+            &format!("/api/v1/eda/runs/{id}"),
+            &[("since", since.to_string())],
+        )
+    }
+
+    /// 送跑；worker 離線也會排隊（回的 worker 說得出來）
+    pub fn eda_start(&self, design: &str, flow: &str) -> Result<Run> {
+        if !FLOWS.iter().any(|(f, _)| *f == flow) {
+            return Err(ApiError::Parse(format!("不認得的 flow：{flow}")));
+        }
+        let body = serde_json::json!({ "design": design, "flow": flow });
+        Ok(check(self.post("/api/v1/eda/runs", &body)?)?
+            .body_mut()
+            .read_json()?)
+    }
+
+    /// 這個設計存的視圖；沒存過是 None
+    pub fn eda_view(&self, name: &str) -> Result<Option<WaveSave>> {
+        if !safe_name(name) {
+            return Err(ApiError::Parse(format!("設計名不對：{name}")));
+        }
+        match self.get_json(&format!("/api/v1/eda/designs/{name}/view"), &[]) {
+            Ok(v) => Ok(Some(v)),
+            Err(ApiError::Http(404)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 存視圖（覆寫）；太大後端回 413
+    pub fn eda_view_put(&self, name: &str, view: &WaveSave) -> Result<()> {
+        if !safe_name(name) {
+            return Err(ApiError::Parse(format!("設計名不對：{name}")));
+        }
+        check(self.put(&format!("/api/v1/eda/designs/{name}/view"), view)?).map(|_| ())
+    }
+
+    /// 排隊中的直接取消，在跑的要求取消（worker 下次心跳殺掉）；已結束是 409
+    pub fn eda_cancel(&self, id: &str) -> Result<()> {
+        safe_id(id)?;
+        let resp = self
+            .agent()
+            .delete(self.url(&format!("/api/v1/eda/runs/{id}")))
+            .header("Authorization", self.bearer()?)
+            .call()?;
+        check(resp).map(|_| ())
+    }
+
+    /// 下載這筆的一個檔到 `dir/<run id>/<name>`，sha256 跟 artifacts 寫的一樣才交出路徑。
+    /// 已經下載過、內容對得上就不再拿。先寫 .part，對上了才換成正式檔名
+    pub fn eda_artifact(
+        &self,
+        run: &Run,
+        name: &str,
+        dir: &Path,
+    ) -> std::result::Result<PathBuf, String> {
+        safe_id(&run.id).map_err(|e| error_text(&e))?;
+        let art = (run.artifacts.iter())
+            .find(|a| a.name == name && ARTIFACTS.contains(&name))
+            .ok_or_else(|| format!("這筆沒有 {name}"))?;
+        let dir = dir.join(&run.id);
+        self.eda_fetch(
+            &format!("/api/v1/eda/runs/{}/artifacts/{name}", run.id),
+            &dir,
+            name,
+            &art.sha256,
+        )
+    }
+
+    /// 範例清單（#687）：後端固定的 12 個，照 level 分組畫
+    pub fn eda_examples(&self) -> Result<Vec<Example>> {
+        Ok(self
+            .get_json::<Examples>("/api/v1/eda/examples", &[])?
+            .grouped())
+    }
+
+    /// 下載一個範例的全部檔到 `dir/examples/<id>/`（.sch 要找同資料夾的 .sym），交出 `open` 那個檔的路徑。
+    /// 名字先全部核過才發請求；網址自己組，不用回應裡的 url
+    pub fn eda_example(&self, ex: &Example, dir: &Path) -> std::result::Result<PathBuf, String> {
+        if safe_id(&ex.id).is_err() || win_reserved(&ex.id) {
+            return Err(format!("範例的 id 不對：{}", ex.id));
+        }
+        if let Some(f) = ex.files.iter().find(|f| !safe_name(&f.name)) {
+            return Err(format!("範例的檔名不對：{}", f.name));
+        }
+        if !ex.files.iter().any(|f| f.name == ex.open) {
+            return Err(format!("這個範例沒有 {}", ex.open));
+        }
+        let dir = dir.join("examples").join(&ex.id);
+        for f in &ex.files {
+            self.eda_fetch(
+                &format!("/api/v1/eda/examples/{}/files/{}", ex.id, f.name),
+                &dir,
+                &f.name,
+                &f.sha256,
+            )?;
+        }
+        Ok(dir.join(&ex.open))
+    }
+
+    /// 下載 `url` 到 `dir/<name>`，sha256 跟 `sha` 一樣才交出路徑。
+    /// 已經下載過、內容對得上就不再拿。先寫 .part，對上了才換成正式檔名
+    fn eda_fetch(
+        &self,
+        url: &str,
+        dir: &Path,
+        name: &str,
+        sha: &str,
+    ) -> std::result::Result<PathBuf, String> {
+        let want = sha.to_ascii_lowercase();
+        if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("{name} 的 sha256 不對"));
+        }
+        let path = dir.join(name);
+        if file_sha(&path).as_deref() == Some(want.as_str()) {
+            return Ok(path);
+        }
+        let save = |e: std::io::Error| format!("存不進去：{e}");
+        std::fs::create_dir_all(dir).map_err(save)?;
+        let resp = self
+            .get_big(url)
+            .map_err(|e| format!("下載失敗：{}", error_text(&e)))?;
+        let part = dir.join(format!("{name}.part"));
+        let mut f = std::fs::File::create(&part).map_err(save)?;
+        let mut out = Hashing(&mut f, Sha256::new());
+        let got = copy_limited(resp, &mut out, crate::wave::MAX_BYTES)
+            .map(|_| sha_hex(out.1))
+            .map_err(|e| format!("下載失敗：{e}"));
+        drop(f);
+        let done = match got {
+            Ok(h) if h == want => std::fs::rename(&part, &path).map_err(save),
+            Ok(_) => Err(format!("下載的 {name} 對不上（sha256）")),
+            Err(e) => Err(e),
+        };
+        if done.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        done.map(|()| path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ex_files(names: &[&str]) -> Example {
+        Example {
+            id: "x".into(),
+            files: (names.iter())
+                .map(|n| ExampleFile {
+                    name: n.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn 範例四步_照副檔名分_rtl_先挑不是testbench() {
+        let mut e = ex_files(&[
+            "adder_tb.v",
+            "adder.v",
+            "adder.vcd",
+            "inv.sch",
+            "inv.sym",
+            "LICENSE",
+        ]);
+        let s = e.steps()[1..].to_vec();
+        assert_eq!(
+            s.iter().map(|s| s.key).collect::<Vec<_>>(),
+            ["rtl", "wave", "circuit", "layout"]
+        );
+        assert_eq!(
+            (
+                e.steps()[0].key,
+                e.steps()[0].file,
+                e.steps()[0].why.as_str()
+            ),
+            ("model", None, "這個範例還沒有")
+        );
+        assert_eq!(s[0].file, Some(1));
+        assert_eq!(s[1].file, Some(2));
+        assert_eq!(s[2].file, Some(3));
+        assert_eq!((s[3].file, s[3].why.as_str()), (None, "這個範例還沒有"));
+        // open 指到 testbench 就開它
+        e.open = "adder_tb.v".into();
+        e.files.push(ExampleFile {
+            name: "adder.CPP".into(),
+            ..Default::default()
+        });
+        assert_eq!(e.steps()[0].file, Some(6), "SystemC 模型照 .cpp");
+        assert_eq!(e.steps()[1].file, Some(0));
+    }
+
+    #[test]
+    fn 範例四步_照後端分的_缺的寫原因_電路圖可送yosys() {
+        let mut e = ex_files(&["a.V", "a_tb.v", "a.vcd", "x.gds"]);
+        e.design = Some("a".into());
+        let s = e.steps()[1..].to_vec();
+        assert_eq!((s[0].file, s[0].why.as_str()), (Some(0), ""));
+        assert_eq!(s[2].why, "這個範例還沒有");
+        // 後端分的：照它，不照副檔名；skip 的檔不算；run 只認 FLOWS
+        let j: Example = serde_json::from_str(
+            r#"{"id":"b","design":"b","open":"b_tb.v",
+                "files":[{"name":"b.v"},{"name":"b_tb.v"},{"name":"b.gds"}],
+                "steps":{"rtl":{"state":"ok","files":["b.v","b_tb.v"]},
+                         "wave":{"state":"skip","files":[],"reason":" 不用模擬 "},
+                         "circuit":{"state":"ok","files":[],"run":"yosys"},
+                         "layout":{"state":"skip","files":["b.gds"],"reason":"沒有元件"}}}"#,
+        )
+        .unwrap();
+        let s = j.steps()[1..].to_vec();
+        assert_eq!(s[0].file, Some(1), "open 指的 testbench 先開");
+        assert_eq!((s[1].file, s[1].why.as_str()), (None, "不用模擬"));
+        assert_eq!(
+            (s[2].file, s[2].run, s[2].why.as_str()),
+            (None, Some("yosys"), "")
+        );
+        assert_eq!((s[3].file, s[3].why.as_str()), (None, "沒有元件"));
+        // 沒有設計送不了；不認得的 flow 不給
+        let mut k = j.clone();
+        k.design = None;
+        assert_eq!(k.steps()[3].run, None);
+        k.design = Some("b".into());
+        k.steps.get_mut("circuit").unwrap().run = Some("rm".into());
+        assert_eq!(k.steps()[3].run, None);
+        // 沒分的那步照舊：有設計沒波形叫人跑模擬
+        k.steps.remove("wave");
+        assert_eq!(k.steps()[2].why, "按跑模擬產生");
+        assert_eq!(e.with_open(0).unwrap().open, "a.V");
+        assert!(e.with_open(9).is_none());
+        // 模型那步後端列了 _model.vcd 在 .cpp 前面：照副檔名順序先開 .cpp
+        let m: Example = serde_json::from_str(
+            r#"{"id":"m","files":[{"name":"m_model.vcd"},{"name":"m_model.cpp"}],
+                "steps":{"model":{"state":"ok","files":["m_model.vcd","m_model.cpp"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.steps()[0].file, Some(1));
+    }
+
+    #[test]
+    fn log_去控制和方向字元_留最後() {
+        let s = "ok\u{1b}[31m err\u{202E}gnp.\u{200B}x\u{FEFF}\r\n\tnext";
+        assert_eq!(log_text(s), "ok[31m errgnp.x\n\tnext");
+        assert_eq!(log_text(&"a".repeat(16_005)).len(), 16_000);
+    }
+    use serde_json::json;
+
+    fn tree() -> Vec<Module> {
+        use crate::wave::SigInfo;
+        let sig = |id: usize, name: &str| SigInfo {
+            id,
+            name: name.into(),
+            width: 8,
+        };
+        vec![
+            Module {
+                path: "Top".into(),
+                signals: vec![sig(0, "clk")],
+            },
+            Module {
+                path: "Top.dut".into(),
+                signals: vec![sig(1, "count"), sig(2, "en")],
+            },
+        ]
+    }
+
+    #[test]
+    fn 視圖_存了再套回來() {
+        let ns = Some(Scale { factor: 1, exp: -9 });
+        let t = ViewTime {
+            win: (10, 90),
+            cursor: Some(20),
+            cursor2: None,
+            marks: vec![30, 500],
+        };
+        let v = WaveSave::new(&tree(), ns, &[(1, Radix::Signed), (0, Radix::Hex)], t);
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(j["unit"], "1ns");
+        assert_eq!(
+            j["signals"][0],
+            json!({"path": "Top.dut.count", "radix": "signed"})
+        );
+        assert!(j.get("updated_at").is_none());
+
+        // 後端多帶 updated_at、少帶 cursor2
+        let mut back = j.clone();
+        back["updated_at"] = json!("2026-12-20T07:00:00Z");
+        back.as_object_mut().unwrap().remove("cursor2");
+        back["signals"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"path": "Top.gone", "radix": "bin"}));
+        back["signals"].as_array_mut().unwrap().push(json!(3));
+        let got: WaveSave = serde_json::from_value(back).unwrap();
+        let a = got.apply(&tree(), ns, (0, 100));
+        assert_eq!(a.signals, vec![(1, Radix::Signed), (0, Radix::Hex)]);
+        assert_eq!(a.missing, 1);
+        let time = a.time.unwrap();
+        assert_eq!((time.win, time.cursor), ((10, 90), Some(20)));
+        assert_eq!(time.marks, vec![30], "檔案外的標記丟掉");
+
+        // 後端不收的路徑略過、null 的 win 收得下、不套時間
+        assert!(
+            saveable("Top.dut.q[3:0]")
+                && saveable("\\bus$x ")
+                && !saveable("a/b")
+                && !saveable("a\"b")
+        );
+        let n: WaveSave =
+            serde_json::from_value(json!({"v": 1, "unit": "1ns", "win": null})).unwrap();
+        assert!(n.apply(&tree(), ns, (0, 100)).time.is_none());
+
+        // 單位不同：只套訊號
+        let ps = Some(Scale {
+            factor: 10,
+            exp: -12,
+        });
+        assert_eq!(unit_key(ps), "10ps");
+        assert!(got.apply(&tree(), ps, (0, 100)).time.is_none());
+        // 視窗整段在檔案外：不套時間
+        assert!(got.apply(&tree(), ns, (200, 300)).time.is_none());
+    }
+
+    #[test]
+    fn 視圖_照後端算法截到_65536() {
+        use crate::wave::SigInfo;
+        // 500 條、路徑約 100 字，書籤 200 個：照後端 json.dumps 預設格式量，不能超過 65536 字
+        let m = Module {
+            path: format!("Top.{}", "u_core_pipeline_stage.".repeat(4))
+                .trim_end_matches('.')
+                .into(),
+            signals: (0..500)
+                .map(|i| SigInfo {
+                    id: i,
+                    name: format!("sig_{i:03}_{}", "x".repeat(6)),
+                    width: 1,
+                })
+                .collect(),
+        };
+        let picked: Vec<_> = (0..500).map(|i| (i, Radix::Hex)).collect();
+        let t = ViewTime {
+            win: (0, 1_000_000),
+            cursor: Some(123_456),
+            cursor2: Some(654_321),
+            marks: (0..200).map(|i| 1_000_000 + i).collect(),
+        };
+        let ns = Some(Scale { factor: 1, exp: -9 });
+        let v = WaveSave::new(&[m], ns, &picked, t);
+        let path_len = v.signals[0].path.len();
+        assert!((95..=120).contains(&path_len), "路徑 {path_len} 字");
+        assert!(v.signals.len() < 500, "要截掉一些");
+        // 後端：len(json.dumps(model_dump(), ensure_ascii=False))
+        // 緊湊 JSON 字串外的 , 和 : 後面補一個空白，就是 Python 的預設格式
+        let (mut py, mut in_str, mut esc) = (String::new(), false, false);
+        for c in serde_json::to_string(&v).unwrap().chars() {
+            py.push(c);
+            match c {
+                _ if esc => esc = false,
+                '\\' if in_str => esc = true,
+                '"' => in_str = !in_str,
+                ',' | ':' if !in_str => py.push(' '),
+                _ => {}
+            }
+        }
+        assert_eq!(py_len(&v), py.chars().count());
+        assert!(py_len(&v) <= 65536);
+        // 再多一條就會超過（截得剛好，不是截太多）
+        let mut more = v.clone();
+        more.signals.push(v.signals[0].clone());
+        assert!(py_len(&more) > 65536);
+    }
+
+    #[test]
+    fn 設計說明_有寫才有_null_吃得下() {
+        // 後端 #6136：沒寫的設計 story／look_at 是 null、concepts 是 []
+        let d: Designs = serde_json::from_value(json!({"designs": [
+            {"name": "counter", "files": [], "sha": "a",
+             "story": "像計數器", "look_at": "看 count 每拍加一", "concepts": [{"term": "時脈", "text": "每一拍"}]},
+            {"name": "mine", "files": [], "sha": "b", "story": null, "look_at": null, "concepts": []}
+        ]}))
+        .unwrap();
+        let c = &d.designs[0];
+        assert_eq!(c.story.as_deref(), Some("像計數器"));
+        assert_eq!(c.look_at.as_deref(), Some("看 count 每拍加一"));
+        assert_eq!(c.concepts[0].term, "時脈");
+        assert!(d.designs[1].story.is_none() && d.designs[1].concepts.is_empty());
+
+        // 說明寫錯：story 是數字、look_at 是陣列、concepts 是字串或 term 不是字串，那一段當沒寫，設計照樣列
+        let d: Designs = serde_json::from_value(json!({"designs": [
+            {"name": "adder", "sha": "a", "story": 3, "look_at": ["x"], "concepts": "進位"},
+            {"name": "dff", "sha": "b", "concepts": [{"term": 1, "text": "x"}, {"term": "正反器", "text": "記住一位元"}]},
+            {"name": "counter", "sha": "c", "story": "像計數器"},
+            "壞掉的一筆"
+        ]}))
+        .unwrap();
+        let names: Vec<&str> = d.designs.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["adder", "dff", "counter"]);
+        let a = &d.designs[0];
+        assert!(a.story.is_none() && a.look_at.is_none() && a.concepts.is_empty());
+        assert_eq!(d.designs[1].concepts.len(), 1);
+        assert_eq!(d.designs[1].concepts[0].term, "正反器");
+        assert_eq!(d.designs[2].story.as_deref(), Some("像計數器"));
+    }
+
+    #[test]
+    fn 合成統計() {
+        let r: Run = serde_json::from_value(json!({
+            "id": "a", "flow": "yosys", "status": "done",
+            "synth": {"top": "counter", "cells": 6, "by_type": {"$add": 1, "$adff": 4, "$mux": 1, "sub_m": 0},
+                      "wires": 5, "wire_bits": 13, "area": null}
+        }))
+        .unwrap();
+        let s = r.synth.as_ref().unwrap();
+        assert_eq!(s.summary(), "頂層 counter：6 個元件、5 條線（13 位元）");
+        assert_eq!(s.kinds()[0], ("$adff", "正反器，非同步重置", 4));
+        assert_eq!(s.kinds()[1], ("$add", "加法器", 1));
+        assert_eq!(s.kinds()[3], ("sub_m", "", 0));
+        assert_eq!(r.line(), "Yosys 合成 · 完成");
+        assert!(r.wave().is_none());
+        // 網表讀不了：null
+        let r: Run = serde_json::from_value(json!({"id": "b", "synth": null})).unwrap();
+        assert!(r.synth.is_none());
+    }
+
+    // 後端 PR #6192 測試裡的形狀
+    #[test]
+    fn rtl_從波形路徑找到宣告和驅動() {
+        let d: Design = serde_json::from_value(json!({"name": "counter", "files": [], "sha": "a1", "rtl": {
+            "sha": "a1", "top": "Top", "error": null, "modules": [
+                {"name": "counter", "file": "c.v", "line": 2, "instances": [], "signals": [
+                    {"name": "count", "kind": "output", "width": 4, "file": "c.v", "line": 3,
+                     "drivers": [{"file": "c.v", "line": 7}, {"file": "c.v", "line": 8}]},
+                    {"name": "up", "kind": "wire", "width": 1, "file": "c.v", "line": 5, "drivers": []}]},
+                {"name": "Top", "file": "tb.v", "line": 1, "signals": [
+                    {"name": "clk", "kind": "reg", "width": 1, "file": "tb.v", "line": 2, "drivers": [{"file": "tb.v", "line": 5}]}],
+                 "instances": [{"name": "dut", "module": "counter", "file": "tb.v", "line": 4}]},
+                7]}
+        }))
+        .unwrap();
+        let rtl = d.rtl.as_ref().unwrap();
+        assert_eq!(rtl.modules.len(), 2, "壞掉的一筆略過");
+        let c = rtl.locate("Top.dut.count").unwrap();
+        assert_eq!((c.file.as_str(), c.line, c.drivers.len()), ("c.v", 3, 2));
+        assert_eq!(rtl.locate("Top.dut.count[3:0]").unwrap().line, 3);
+        assert_eq!(
+            rtl.locate("Top.clk").unwrap().drivers[0],
+            SrcAt {
+                file: "tb.v".into(),
+                line: 5
+            }
+        );
+        assert!(rtl.locate("Top.nope.count").is_none());
+        assert!(rtl.locate("Top.dut.gone").is_none());
+        // 波形最上層名字不在 modules 裡：從 eda.json 的 top 開始
+        assert_eq!(rtl.locate("tb.dut.up").unwrap().line, 5);
+        // 沒帶 rtl（舊後端）：None
+        let d: Design = serde_json::from_value(json!({"name": "x"})).unwrap();
+        assert!(d.rtl.is_none());
+    }
+
+    // 後端給的回應形狀；多的欄位（size、design_sha）不壞，少的照預設
+    #[test]
+    fn 解析設計和_runs() {
+        let d: Designs = serde_json::from_value(json!({
+            "designs": [
+                {"name": "alu", "files": [{"path": "alu.v", "size": 10}, {"path": "tb.v", "size": 20}],
+                 "sha": "ab", "seen_at": "2026-12-19T07:30:00+00:00"},
+                {"name": "bare"}
+            ],
+            "worker": {"online": false, "busy": false, "reason": ""}
+        }))
+        .unwrap();
+        assert_eq!(d.designs[0].info(), "2 個檔");
+        assert_eq!(d.designs[1].info(), "0 個檔");
+        assert_eq!(d.worker.text(), "模擬機離線（送了會排隊，等它上線）");
+
+        let r: Runs = serde_json::from_value(json!({
+            "runs": [{"id": "0f8e2c1a-ab12", "design": "alu", "flow": "icarus", "status": "done",
+                      "created_at": "2026-12-19T07:30:00.123+00:00", "started_at": null, "finished_at": null,
+                      "exit_code": 0, "artifacts": [{"name": "wave.vcd", "size": 3, "sha256": "x"}], "extra": 1}],
+            "worker": {"online": true, "busy": true, "reason": "跑 alu"}
+        }))
+        .unwrap();
+        let run = &r.runs[0];
+        assert_eq!(run.line(), "Icarus · 完成 · 12/19 15:30");
+        assert_eq!(run.title(), "alu · Icarus · 12/19 15:30");
+        assert_eq!(run.wave(), Some("wave.vcd"));
+        assert!(!run.active() && !run.broken());
+        assert_eq!(r.worker.text(), "模擬機忙：跑 alu");
+    }
+
+    // mutation：queued 不算 active → 不輪詢；fst 不優先 → 拿大的 vcd；沒完成也給波形 → 拿到半份
+    #[test]
+    fn 狀態字_輪詢_波形() {
+        let run = |status: &str, arts: &[&str]| Run {
+            status: status.into(),
+            flow: "verilator".into(),
+            artifacts: (arts.iter())
+                .map(|n| Artifact {
+                    name: (*n).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let words: Vec<_> = [
+            "queued",
+            "running",
+            "done",
+            "failed",
+            "timeout",
+            "cancelled",
+            "new",
+        ]
+        .iter()
+        .map(|s| run(s, &[]).status_text().to_owned())
+        .collect();
+        assert_eq!(
+            words,
+            ["排隊中", "執行中", "完成", "失敗", "逾時", "已取消", "new"]
+        );
+        assert!(run("queued", &[]).active() && run("running", &[]).active());
+        assert!(!run("cancelled", &[]).active());
+        assert!(run("failed", &[]).broken() && run("timeout", &[]).broken());
+        assert_eq!(run("queued", &[]).line(), "Verilator · 排隊中");
+        // 沒跑成才帶 exit（127＝容器裡找不到指令，看得到才好問）；完成的 exit 0 不寫
+        let failed = Run {
+            exit_code: Some(127),
+            ..run("failed", &[])
+        };
+        assert_eq!(failed.line(), "Verilator · 失敗 · exit 127");
+        let ok = Run {
+            exit_code: Some(0),
+            ..run("done", &[])
+        };
+        assert_eq!(ok.line(), "Verilator · 完成");
+        let both = ["wave.vcd", "wave.fst", "run.log"];
+        assert_eq!(run("done", &both).wave(), Some("wave.fst"));
+        assert_eq!(run("running", &both).wave(), None);
+        assert_eq!(run("done", &["run.log"]).wave(), None);
+    }
+
+    // mutation：檔名放過 /、\、.. → 寫到資料夾外面；. 開頭放過 → 寫出隱藏檔
+    #[test]
+    fn 範例_解析和檔名() {
+        let v: Examples = serde_json::from_value(json!({"examples": [
+            {"id": "adder", "title": "加法器", "level": "入門", "concepts": [{"term": "進位", "text": "滿十進一"}],
+             "files": [{"name": "adder.vcd", "kind": "vcd", "url": "https://evil/x", "sha256": "ab", "new": 1}],
+             "open": "adder.vcd", "design": "adder"},
+            {"id": "gate"}
+        ]}))
+        .unwrap();
+        assert_eq!(v.examples[0].design.as_deref(), Some("adder"));
+        assert_eq!(v.examples[0].concepts[0].term, "進位");
+        assert_eq!(v.examples[1].design, None);
+        // 分組：照後端的順序；沒給順序照先出現的；不認得、沒標的放最後
+        let ids = |levels: serde_json::Value| {
+            let v: Examples = serde_json::from_value(json!({"levels": levels, "examples": [
+                {"id": "a", "level": "進階"}, {"id": "b"}, {"id": "c", "level": "入門"}, {"id": "d", "level": "進階"}
+            ]}))
+            .unwrap();
+            let g = v.grouped();
+            g.iter()
+                .map(|x| format!("{}{}", x.id, x.level))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(ids(json!(["入門", "進階"])), "c入門 a進階 d進階 b其他");
+        assert_eq!(ids(json!([])), "a進階 d進階 c入門 b其他");
+        assert_eq!(ids(json!(["入門"])), "c入門 a其他 b其他 d其他");
+        for ok in [
+            "adder.vcd",
+            "inv_1.sym",
+            "COPYING",
+            "a..b",
+            "console.v",
+            "com0.v",
+            "com10",
+            "nul_gate.v",
+        ] {
+            assert!(safe_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "a b",
+            "a:b",
+            "é.vcd",
+            "a.",
+            "CON",
+            "nul.vcd",
+            "Com1.sym",
+            "lpt9",
+            "aux.tar.gz",
+        ] {
+            assert!(!safe_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn 錯誤說人話() {
+        assert_eq!(
+            error_text(&ApiError::Http(429)),
+            "排隊已滿（最多 5 個），等前面的跑完"
+        );
+        assert_eq!(error_text(&ApiError::Http(409)), "這筆已經結束了");
+        for e in [ApiError::Unauthorized, ApiError::Http(403)] {
+            assert!(error_text(&e).starts_with("模擬要用 Nook 登入"), "{e:?}");
+        }
+        assert_eq!(error_text(&ApiError::Http(500)), "伺服器回 HTTP 500");
+    }
+
+    // mutation：不核白名單 → 名字拼出別的路徑；不核 sha 格式 → 空字串的 sha 讓任何內容都過
+    #[test]
+    fn 下載前先擋_不發請求() {
+        // 9 號埠沒人聽：有發請求就會是「下載失敗」
+        let c = Client::new("http://127.0.0.1:9", Some(crate::api::Token("k".into()))).unwrap();
+        let dir = std::env::temp_dir().join(format!("nook-eda-pre-{}", std::process::id()));
+        let sha = "a".repeat(64);
+        let art = |name: &str, sha: &str| Artifact {
+            name: name.into(),
+            size: 1,
+            sha256: sha.into(),
+        };
+        let run = |id: &str, a: Artifact| Run {
+            id: id.into(),
+            status: "done".into(),
+            artifacts: vec![a],
+            ..Default::default()
+        };
+        let e = c.eda_artifact(&run("r1", art("../x", &sha)), "../x", &dir);
+        assert_eq!(e.unwrap_err(), "這筆沒有 ../x");
+        let e = c.eda_artifact(&run("r1", art("wave.fst", "")), "wave.fst", &dir);
+        assert_eq!(e.unwrap_err(), "wave.fst 的 sha256 不對");
+        let e = c.eda_artifact(&run("../r1", art("wave.fst", &sha)), "wave.fst", &dir);
+        assert_eq!(e.unwrap_err(), "伺服器回 HTTP 400");
+        assert!(c.eda_start("alu", "rm -rf").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // mutation：reset 時接在後面 → 重複一份；沒給 log_len 當增量 → 舊後端每次整份又接一次
+    #[test]
+    fn 主控台_增量接上_reset_整份換() {
+        let run = |tail: &str, len: Option<usize>, reset: bool| Run {
+            log_tail: Some(tail.into()),
+            log_len: len,
+            log_reset: reset,
+            ..Default::default()
+        };
+        let mut l = LiveLog::default();
+        assert_eq!(l.since(), 0);
+        l.apply(&run("line1\n", Some(6), false));
+        l.apply(&run("第二行\u{202E}\n", Some(10), false));
+        assert_eq!((l.text.as_str(), l.since()), ("line1\n第二行\n", 10));
+        l.apply(&run("…tail\n", Some(6), true));
+        assert_eq!((l.text.as_str(), l.since()), ("…tail\n", 6));
+        l.apply(&run("whole\n", None, false));
+        assert_eq!((l.text.as_str(), l.since()), ("whole\n", 6));
+        l.apply(&run(
+            &"x".repeat(LiveLog::KEEP + 5),
+            Some(LiveLog::KEEP + 11),
+            false,
+        ));
+        assert_eq!(l.text.chars().count(), LiveLog::KEEP);
+        assert_eq!(l.since(), LiveLog::KEEP + 11);
+    }
+
+    // mutation：不看邊界 → xa.v 算成 a.v；短的先比 → rtl/a.v 算成 a.v；檔名重複也跳 → 跳錯檔
+    #[test]
+    fn log_一行找原始碼() {
+        let f = |p: &str| DesignFile {
+            path: p.into(),
+            ..Default::default()
+        };
+        let files = [
+            f("a.v"),
+            f("rtl/a.v"),
+            f("tb/top_tb.sv"),
+            f("lib/x.v"),
+            f("lib2/x.v"),
+        ];
+        assert_eq!(log_ref("rtl/a.v:12: syntax error", &files), Some((1, 12)));
+        assert_eq!(
+            log_ref("%Error: a.v:3:5: Unsupported", &files),
+            Some((0, 3))
+        );
+        assert_eq!(
+            log_ref("/work/abc/rtl/a.v:7: warning", &files),
+            Some((1, 7))
+        );
+        assert_eq!(
+            log_ref("%Warning-WIDTH: top_tb.sv:40:9: …", &files),
+            Some((2, 40))
+        );
+        assert_eq!(log_ref("xa.v:3: nope", &files), None);
+        assert_eq!(log_ref("rtl/a.v:0: nope", &files), None);
+        assert_eq!(log_ref("rtl/a.v: no line", &files), None);
+        assert_eq!(log_ref("x.v:9: 兩個 x.v，不知道哪個", &files), None);
+        assert_eq!(log_ref("lib2/x.v:9: ok", &files), Some((4, 9)));
+        assert_eq!(log_ref("VCD info: dumpfile wave.vcd opened", &files), None);
+        // 路徑以 / 結尾：檔名是空的，不能拿去比任何「:數字」
+        let dir = [f("rtl/"), f("a.v")];
+        assert_eq!(log_ref("at time :12 done", &dir), None);
+        assert_eq!(log_ref("a.v:4: ok", &dir), Some((1, 4)));
+    }
+
+    // mutation：用後端的路徑當檔名 → ../ 寫到資料夾外；副檔名照收 → .gds 被當版圖開
+    #[test]
+    fn 原始碼存快取_檔名自己取() {
+        let dir = std::env::temp_dir().join(format!("nook-src-{}", std::process::id()));
+        let f = |p: &str, t: Option<&str>| DesignFile {
+            path: p.into(),
+            text: t.map(Into::into),
+            ..Default::default()
+        };
+        let p = src_cache(&dir, "counter", &f("../../evil.SV", Some("module m;"))).unwrap();
+        assert!(p.starts_with(dir.join("src").join("counter")));
+        assert_eq!(p.extension().unwrap(), "sv");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "module m;");
+        let g = src_cache(&dir, "counter", &f("x.gds", Some("t"))).unwrap();
+        assert_eq!(g.extension().unwrap(), "txt");
+        assert_ne!(p, g);
+        assert!(src_cache(&dir, "../x", &f("a.v", Some("t"))).is_err());
+        assert!(src_cache(&dir, "counter", &f("big.v", None)).is_err());
+        let d: Design = serde_json::from_value(
+            json!({"name": "c", "files": [{"path": "a.v", "size": 3, "text": "m;"}]}),
+        )
+        .unwrap();
+        assert_eq!(d.files[0].text.as_deref(), Some("m;"));
+        // 設計裡只剩 x.gds：evil.SV 的快取清掉，x.gds 的留著；設計名不對不動
+        // ../outside 會指到 src 外面的 dir/outside：設計名擋下，那裡的檔不能刪
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), "x").unwrap();
+        src_prune(&dir, "../outside", &[]);
+        assert!(outside.join("keep.txt").exists());
+        src_prune(&dir, "counter", &[f("x.gds", None)]);
+        assert!(!p.exists() && g.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn 原始碼語法說明_照出現順序_註解不算() {
+        let src = "// module 只是註解 <=\n`timescale 1ns/1ps\nmodule c(input clk, output reg [3:0] q);\n  always @(posedge clk) q <= q + 4'd1;\n  initial begin #5 $finish; end\nendmodule";
+        let got: Vec<&str> = hdl_glossary(src).iter().map(|(t, _)| *t).collect();
+        assert_eq!(
+            got,
+            [
+                "`timescale",
+                "module … endmodule",
+                "input／output",
+                "reg",
+                "[3:0]",
+                "always @(…)",
+                "posedge／negedge",
+                "<=",
+                "4'd1、8'hFF",
+                "initial",
+                "begin … end",
+                "$finish",
+                "#5",
+            ]
+        );
+        // 只有註解：什麼都不列
+        assert!(hdl_glossary("// always <= #5 [3:0]").is_empty());
+    }
+
+    // mutation：註解裡算關鍵字 → 註解變色；跨行 /* 不接 → 下一行當程式；4'd1 拆開 → 'd1 當名字
+    #[test]
+    fn 有_cpp_的設計才給_systemc() {
+        let d = |files: &[&str]| Design {
+            files: (files.iter())
+                .map(|p| DesignFile {
+                    path: (*p).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let keys = |d: &Design| d.flows().map(|(f, _)| f).collect::<Vec<_>>();
+        assert_eq!(
+            keys(&d(&["counter.v", "counter_model.cpp"])),
+            ["systemc", "icarus", "verilator", "yosys"]
+        );
+        assert_eq!(
+            keys(&d(&["counter.v", "cpp"])),
+            ["icarus", "verilator", "yosys"]
+        );
+    }
+
+    #[test]
+    fn 原始碼上色() {
+        let src = "module c(input wire clk); // 時脈 module\n  /* a\n b */ reg [3:0] q = 4'd1;\n  $display(\"x=%d end\", q);";
+        let t = hdl_tokens(src);
+        let lines: Vec<&str> = src.split('\n').collect();
+        let pick = |l: usize, k: Tok| -> Vec<&str> {
+            t[l].iter()
+                .filter(|(_, x)| *x == k)
+                .map(|(r, _)| &lines[l][r.clone()])
+                .collect()
+        };
+        assert_eq!(pick(0, Tok::Keyword), ["module", "input", "wire"]);
+        assert_eq!(pick(0, Tok::Ident), ["c", "clk"]);
+        assert_eq!(pick(0, Tok::Comment), ["// 時脈 module"]);
+        assert_eq!(pick(1, Tok::Comment), ["/* a"]);
+        assert_eq!(pick(1, Tok::Keyword), Vec::<&str>::new());
+        assert_eq!(pick(2, Tok::Comment), [" b */"]);
+        assert_eq!(pick(2, Tok::Keyword), ["reg"]);
+        assert_eq!(pick(2, Tok::Number), ["3", "0", "4'd1"]);
+        assert_eq!(pick(2, Tok::Ident), ["q"]);
+        assert_eq!(pick(3, Tok::Directive), ["$display"]);
+        assert_eq!(pick(3, Tok::Str), ["\"x=%d end\""]);
+        assert_eq!(pick(3, Tok::Ident), ["q"]);
+    }
+}

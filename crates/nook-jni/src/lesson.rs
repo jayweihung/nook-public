@@ -1,0 +1,865 @@
+//! 上課（黑板，#553）：規則在 nook_core::seat（跟桌面同一份），這裡留著現在這一堂、組成 Kotlin 直接畫的樣子。
+//! 狀態放在 Rust：轉向、摺開摺合時 Activity 重建也接得上。翻頁、作答（[`act`]、[`view`]）不連網；
+//! 要送的先記在這裡，由 Kotlin 的上課執行緒叫 [`sync`]、[`finish`] 送。
+//!
+//! 換帳號：開課那刻的連線跟著這一堂走（寫入只用它），登出、換金鑰就整堂丟掉，所以還沒送的不會寫到新帳號。
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use jni::objects::{JClass, JString};
+use jni::sys::{jboolean, jbyteArray, jint, jstring};
+use jni::JNIEnv;
+use nook_core::api::{ApiError, Client, Result};
+use nook_core::cache::BookKind;
+use nook_core::hand::{self, Hand};
+use nook_core::lesson::{
+    end_words, lecture_lines, lecture_marks, line_ms, seg_of, segments, skill_words, streak_parts,
+    tpe_day, with_today, Answer, SelfGrade, Slide,
+};
+use nook_core::seat::{self, Seat};
+use resvg::{tiny_skia, usvg};
+use serde_json::{json, Value};
+
+use crate::rich::{script, script_said};
+use crate::{api, api_err, call, fail, guard, lock, now_ms, opt_string, string, text};
+
+static SEAT: Mutex<Option<Sitting>> = Mutex::new(None);
+/// 開課、登出、換金鑰都加一：連網回來對不上就不寫回
+static NO: AtomicU64 = AtomicU64::new(0);
+
+struct Sitting {
+    no: u64,
+    /// 開課那刻的帳號
+    api: Arc<Client>,
+    seat: Seat,
+    /// 進度還沒送
+    unsaved: bool,
+    /// 還沒送的作答
+    answers: Vec<Answer>,
+    /// 翻到最後一張，還沒送完成
+    due: bool,
+    tries: u32,
+    /// 這張板書的舉手（#643）
+    hand: Hand,
+    /// 送不出去的那一題（「再送一次」）
+    hand_retry: Option<String>,
+}
+
+/// 登出、換金鑰：這一堂和還沒送的都丟掉（API 換好之後才叫）
+pub(crate) fn forget() {
+    let mut g = lock(&SEAT);
+    NO.fetch_add(1, Ordering::SeqCst);
+    *g = None;
+}
+
+/// 給 Natasha：開著的課在哪一張、講到第幾句（沒在上課是 None）
+pub(crate) fn seen() -> Option<nook_core::natasha::LessonAt> {
+    lock(&SEAT).as_ref()?.seat.seen(None)
+}
+
+/// 現在這一堂（連網回來時用 no 認是不是同一次）
+fn sitting(no: u64) -> Option<MutexGuard<'static, Option<Sitting>>> {
+    let g = lock(&SEAT);
+    g.as_ref().is_some_and(|s| s.no == no).then_some(g)
+}
+
+impl Sitting {
+    fn go(&mut self, n: usize) {
+        if self.seat.go(n) {
+            self.unsaved = true;
+            self.due = self.seat.wants_finish();
+        }
+    }
+
+    fn view(&self) -> Value {
+        let s = &self.seat;
+        let study = s.study.as_ref().and_then(|x| {
+            let x = with_today(x, s.did.as_deref());
+            let (head, tail) = streak_parts(&x)?;
+            Some(json!({ "head": head, "tail": tail, "days": x.days }))
+        });
+        let title = (s.resp.as_ref())
+            .and_then(|r| r.lesson.as_ref())
+            .map(|l| &l.title);
+        let mut v =
+            json!({ "tutor": s.tutor, "title": title, "study": study, "writeNote": s.write_note });
+        let Some(slide) = s.slide() else {
+            v["say"] = json!(seat::empty_words(s));
+            v["poll"] = json!(if s.waiting() { seat::PREP_POLL_MS } else { 0 });
+            return v;
+        };
+        let picked = s.state.picked.get(&s.at).copied();
+        let lines = lecture_lines(slide);
+        let labels: Vec<&str> = s.slides.iter().map(|x| seg_of(x.kind)).collect();
+        let segs: Vec<Value> = segments(&labels)
+            .iter()
+            .map(|g| json!([g.label, g.from, (g.from..g.to).contains(&s.at)]))
+            .collect();
+        let more = json!({
+            "at": s.at, "n": s.slides.len(), "segs": segs,
+            "place": slide.place, "tag": slide.tag, "seg": slide.seg, "head": script(&slide.head),
+            "items": [], "explain": explain(slide, picked, s.line),
+            "fig": slide.figure.as_ref().is_some_and(|f| f.svg.is_some()),
+            "what": slide.figure.as_ref().and_then(|f| f.what.as_ref()),
+            "line": lines.get(s.line),
+            // 講解控制列（#618）：第幾句、共幾句、暫停中（暫停時不念、不換句）
+            "lineAt": s.line, "lines": lines.len(), "paused": s.paused,
+            // 念稿一次最多 TTS_MAX 字：切好給手機一段一段念（#603）
+            "lineSay": lines.get(s.line).filter(|_| !s.paused).map(|l| nook_core::natasha::chunks(l)),
+            "lineMs": if s.line + 1 < lines.len() && !s.paused { line_ms(&lines[s.line]) } else { 0 },
+            "end": s.end.as_ref().map(|e| {
+                let (head, next, ready) = end_words(e);
+                let skills: Vec<String> = skill_words(e).into_iter().map(|(w, _)| w).collect();
+                let skills = (!skills.is_empty())
+                    .then(|| format!("這一堂每一塊對幾題：{}", skills.join(" · ")));
+                json!({ "head": head, "next": next, "ready": ready, "skills": skills })
+            }),
+            "save": self.unsaved, "send": !self.answers.is_empty(), "finish": self.due,
+            "again": if s.end.as_ref().is_some_and(|e| e.pending) && self.tries < seat::FINISH_TRIES {
+                seat::FINISH_RETRY_MS
+            } else { 0 },
+        });
+        for (k, x) in more.as_object().into_iter().flatten() {
+            v[k] = x.clone();
+        }
+        self.hand_view(slide, &mut v);
+        if let Some(q) = &slide.quiz {
+            let choices: Vec<Value> = (q.choices.iter().enumerate())
+                .map(|(i, c)| {
+                    let mut c = script(c);
+                    c["is"] = json!(match picked {
+                        Some(_) if i == q.answer => "ok",
+                        Some(p) if p == i => "bad",
+                        Some(_) => "off",
+                        None => "open",
+                    });
+                    c
+                })
+                .collect();
+            v["quiz"] = json!({ "choices": choices, "sure": s.sure, "done": picked.is_some() });
+        } else if let Some(ask) = &slide.ask {
+            let graded = s.state.answered.get(&s.at);
+            let open = s.reveal || graded.is_some();
+            let body = slide.body.as_ref().filter(|b| open && !b.is_empty());
+            let labels = slide.labels.filter(|_| open);
+            let graded = graded.and_then(|g| GRADES.iter().position(|x| x == g));
+            v["think"] = json!({
+                "ask": script(ask), "open": open, "body": body.map(|b| script(b)),
+                "labels": labels, "graded": graded,
+            });
+        } else {
+            // 延伸閱讀的書：點那條開
+            v["items"] = (seat::board_lines(slide).iter().enumerate())
+                .map(|(i, l)| {
+                    let mut x = script(l);
+                    if let Some(b) = slide.books.get(i).and_then(Option::as_ref) {
+                        let kind = b.file_type.as_deref().and_then(BookKind::from_ext);
+                        x["open"] = json!({ "id": b.doc_id, "title": b.title, "kind": kind.map(BookKind::ext) });
+                    }
+                    x
+                })
+                .collect();
+        }
+        v
+    }
+}
+
+impl Sitting {
+    /// 現在這張的舉手 key（沒有板書是空字串）
+    fn hand_key(&self) -> String {
+        let s = &self.seat;
+        s.slide()
+            .map(|x| hand::slide_key(s.lesson_id(), x))
+            .unwrap_or_default()
+    }
+
+    /// 黑板下面的「舉手問老師」：`hand` 是畫的樣子，`handIn` 是幾毫秒後叫 [`hand`]（換了張是 0、沒在盯是 null）
+    fn hand_view(&self, slide: &Slide, v: &mut Value) {
+        let h = &self.hand;
+        let now = now_ms();
+        let asks: Vec<Value> = (h.asks.iter())
+            .map(|a| {
+                let running = a.running();
+                json!({
+                    "q": a.question, "quote": a.quote, "words": a.words(now), "running": running, "forward": a.forward_line(),
+                    // 還在跑、沒答上來、不盯了：字淡一點
+                    "dim": running || a.error.is_some() || (a.live.is_none() && a.answer.is_none()),
+                })
+            })
+            .collect();
+        // 最新答完的那題有延伸問題：點了直接問
+        let follow = (h.asks.last())
+            .filter(|a| a.answer.is_some())
+            .map(|a| a.questions.iter().take(3).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let key = hand::slide_key(self.seat.lesson_id(), slide);
+        v["hand"] = json!({
+            "asks": asks, "follow": follow, "asking": h.asking, "loaded": h.loaded && h.key == key,
+            "note": h.note, "retry": self.hand_retry,
+        });
+        v["handIn"] = if h.key != key {
+            json!(0)
+        } else {
+            json!(h.wait_ms(now as u64))
+        };
+    }
+}
+
+/// 舉手（會連網，Kotlin 的上課執行緒叫）：翻到新的一張就讀這張問過的；question 有字就送出；
+/// 正在盯的那題到時間就問進度。回 [`view`]（多一個 handSay：這次剛答完、要用老師聲音念的句子），金鑰失效是 `{"error","login"}`，其他送不出去寫在 hand.note
+pub fn hand(question: Option<String>) -> Value {
+    let (no, api, tutor, key, fresh) = {
+        let mut g = lock(&SEAT);
+        let Some(s) = g.as_mut() else {
+            return json!({});
+        };
+        let key = s.hand_key();
+        let fresh = s.hand.open(key.clone());
+        if fresh {
+            s.hand_retry = None;
+        }
+        (s.no, s.api.clone(), s.seat.tutor.clone(), key, fresh)
+    };
+    if fresh {
+        let got = api.slide_asks(&tutor, &key);
+        let Some(mut g) = sitting(no) else {
+            return json!({});
+        };
+        let s = g.as_mut().expect("sitting");
+        match got {
+            Ok(list) => s.hand.loaded(&key, list),
+            Err(ApiError::Unauthorized) => return api_err(ApiError::Unauthorized),
+            // 讀不到（沒權限、沒網路）：照樣能舉手，只是沒有舊的
+            Err(_) => s.hand.loaded(&key, Vec::new()),
+        }
+    }
+    let ask = question.and_then(|raw| {
+        let mut g = sitting(no)?;
+        let s = g.as_mut()?;
+        let q = s.hand.can_send(&raw).filter(|_| s.hand.key == key)?;
+        let slide = s.seat.slide()?.clone();
+        let line = u32::try_from(s.seat.line).ok();
+        s.hand.sending();
+        s.hand_retry = None;
+        Some((q, slide, line))
+    });
+    if let Some((q, slide, line)) = ask {
+        let got = api.ask_tutor(&tutor, &key, &slide, &q, line);
+        let Some(mut g) = sitting(no) else {
+            return json!({});
+        };
+        let s = g.as_mut().expect("sitting");
+        match got {
+            Ok((id, err)) => s.hand.sent(&key, id, q, err),
+            Err(ApiError::Unauthorized) => return api_err(ApiError::Unauthorized),
+            Err(e) => {
+                s.hand.send_failed(&key, hand::send_failure(&e));
+                if s.hand.key == key {
+                    s.hand_retry = Some(q);
+                }
+            }
+        }
+    }
+    let id = sitting(no).and_then(|mut g| g.as_mut()?.hand.due(now_ms() as u64));
+    if let Some(id) = id {
+        let got = api.ask_poll(&tutor, id);
+        let Some(mut g) = sitting(no) else {
+            return json!({});
+        };
+        let s = g.as_mut().expect("sitting");
+        match got {
+            Ok(st) => s.hand.status(&key, id, st, now_ms() as u64),
+            Err(ApiError::Unauthorized) => return api_err(ApiError::Unauthorized),
+            Err(_) => s.hand.status_failed(&key, id, now_ms() as u64),
+        }
+    }
+    let Some(mut g) = sitting(no) else {
+        return json!({});
+    };
+    let s = g.as_mut().expect("sitting");
+    let mut v = s.view();
+    v["handSay"] = json!(s.hand.take_say());
+    v
+}
+
+/// 三格自評，左到右
+const GRADES: [SelfGrade; 3] = [SelfGrade::Know, SelfGrade::Hard, SelfGrade::Again];
+
+/// 黑板旁邊的講解（同桌面 explain）：`{"say"|"ok","items":[[小標,字]],"source","wiki"}`（wiki＝出處那頁，點了開），什麼都沒有（目標、小結）是 null。
+/// 老師正在講第 `line` 句：那格的字多一段 "said" 標出那句（#762）
+fn explain(slide: &Slide, picked: Option<usize>, line: usize) -> Value {
+    let mut items: Vec<Value> = Vec::new();
+    let mut v = json!({ "source": slide.source.as_ref().map(|s| format!("出處：{s}")), "wiki": slide.source });
+    match (&slide.quiz, picked) {
+        (Some(_), None) => v["say"] = json!("選了答案才會講"),
+        (Some(q), Some(p)) => {
+            let ok = p == q.answer;
+            v["ok"] = json!(ok);
+            let hint = q.hints.get(p).cloned().flatten().filter(|_| !ok);
+            let words = hint.into_iter().chain(q.why.clone());
+            items.extend(words.map(|w| json!([null, script(&w)])));
+        }
+        _ if slide.blocks.is_empty() && slide.source.is_none() => return Value::Null,
+        _ => {
+            let said = lecture_marks(slide).into_iter().nth(line);
+            items.extend(slide.blocks.iter().enumerate().map(|(bi, b)| {
+                let at = said.as_ref().filter(|m| m.block == bi).map(|m| {
+                    // 行內範圍換成整格的位元組位置：前面每行再加一個 \n
+                    let base: usize = b.text.split('\n').take(m.line).map(|l| l.len() + 1).sum();
+                    base + m.range.start..base + m.range.end
+                });
+                let words = match at {
+                    Some(r) => script_said(&b.text, r),
+                    None => script(&b.text),
+                };
+                json!([b.label, words])
+            }))
+        }
+    }
+    v["items"] = json!(items);
+    v
+}
+
+/// 進教室、備課中重拿、去下一堂（會連網）：回 [`view`]，拿不到是 `{"error","login"}`。還沒送的先送
+pub fn load(tutor: &str) -> Value {
+    let _ = sync(true);
+    let no = NO.load(Ordering::SeqCst); // 先記輪數再拿金鑰：兩步中間換金鑰也比得出來
+    let api = match api() {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    let got = seat::fetch(&api, tutor);
+    let mut g = lock(&SEAT);
+    if NO.load(Ordering::SeqCst) != no {
+        return fail("拿課的途中換了帳號，請重新進教室");
+    }
+    let (resp, saved, study) = match got {
+        Ok(x) => x,
+        Err(ApiError::Unauthorized) => return api_err(ApiError::Unauthorized),
+        Err(e) => return fail(seat::load_failure(&e)),
+    };
+    let same = g.take().filter(|s| s.seat.tutor == tutor);
+    let mut s = Sitting {
+        no: no + 1,
+        api,
+        seat: same.map_or_else(
+            || Seat {
+                tutor: tutor.into(),
+                ..Seat::default()
+            },
+            |s| s.seat,
+        ),
+        unsaved: false,
+        answers: Vec::new(),
+        due: false,
+        tries: 0,
+        hand: Hand::default(),
+        hand_retry: None,
+    };
+    NO.store(s.no, Ordering::SeqCst); // 輪數只在 SEAT 的鎖裡改
+    s.seat.load(resp, saved, study);
+    s.seat.finishing = false;
+    s.go(s.seat.at);
+    g.insert(s).view()
+}
+
+/// 現在的樣子；沒在上課是 None。欄位照畫面用到的取名，Kotlin 的 Lesson.kt 照著畫：
+/// save／send／finish／again 是還有東西要送（1 秒後存進度、馬上送作答、馬上送完成、這麼多毫秒後重送完成）
+pub fn view() -> Option<Value> {
+    lock(&SEAT).as_ref().map(Sitting::view)
+}
+
+/// 翻到第 i 張 go、選第 i 個 pick、自評 grade（0–2）、翻開 reveal、有把握 sure（1／0）、下一句 line、
+/// 跳到第 i 句 seek、暫停／繼續講解 pause。不連網，回 [`view`]
+pub fn act(what: &str, i: usize) -> Option<Value> {
+    let mut g = lock(&SEAT);
+    let s = g.as_mut()?;
+    match what {
+        "go" => s.go(i),
+        "pick" | "grade" => {
+            let a = match GRADES.get(i) {
+                _ if what == "pick" => s.seat.pick(i),
+                Some(g) => s.seat.grade(*g),
+                None => None,
+            };
+            s.answers.extend(a);
+            s.unsaved = true;
+        }
+        "reveal" => s.seat.reveal = true,
+        "sure" => s.seat.toggle_sure(i == 1),
+        "line" => _ = s.seat.next_line(),
+        "seek" => _ = s.seat.set_line(i),
+        "pause" => s.seat.paused = !s.seat.paused,
+        _ => {}
+    }
+    Some(s.view())
+}
+
+/// 送還沒送的作答，all 時連進度一起（會連網）。沒記到的寫進 [`view`] 的 writeNote，只有金鑰失效才回錯。
+/// shortcut: 沒記到的作答不重送（後端每送一次就多記一筆），進度下次翻頁會整份再送；後端認得重複時再補
+pub fn sync(all: bool) -> Value {
+    loop {
+        let (no, api, tutor, job) = {
+            let mut g = lock(&SEAT);
+            let Some(s) = g.as_mut() else {
+                return json!({});
+            };
+            let job = if !s.answers.is_empty() {
+                Ok(s.answers.remove(0))
+            } else if all && std::mem::take(&mut s.unsaved) {
+                match s.seat.progress() {
+                    Some(p) => Err(p),
+                    None => return json!({}),
+                }
+            } else {
+                return json!({});
+            };
+            (s.no, s.api.clone(), s.seat.tutor.clone(), job)
+        };
+        let saved = job.is_err();
+        let got = match &job {
+            Ok(a) => api.lesson_answer(&tutor, a),
+            Err(p) => api.save_lesson_progress(&tutor, p),
+        };
+        if let Some(e) = settle(no, got, |s, ()| {
+            if saved {
+                s.seat.did = Some(tpe_day(now_ms() / 1000));
+            }
+        }) {
+            return e;
+        }
+    }
+}
+
+/// 送完寫回這一堂；已經換課或登出就不管。回 Some 是金鑰失效
+fn settle<T>(no: u64, got: Result<T>, ok: impl FnOnce(&mut Sitting, T)) -> Option<Value> {
+    let mut g = sitting(no)?;
+    let s = g.as_mut()?;
+    match got {
+        Ok(x) => ok(s, x),
+        Err(ApiError::Unauthorized) => return Some(api_err(ApiError::Unauthorized)),
+        Err(e) => s.seat.write_note = Some(seat::write_failure(&e)),
+    }
+    None
+}
+
+/// 翻到最後一張：記上完、判過關（會連網）；不用送時不做事。還在批改時 [`view`] 的 again 說多久後再叫
+pub fn finish() -> Value {
+    let (no, api, tutor, id) = {
+        let mut g = lock(&SEAT);
+        let Some((s, id)) = g.as_mut().and_then(|s| s.seat.lesson_id().map(|i| (s, i))) else {
+            return json!({});
+        };
+        if !s.due && !s.seat.end.as_ref().is_some_and(|e| e.pending) {
+            return json!({});
+        }
+        s.due = false;
+        s.tries += 1;
+        s.seat.finishing = true;
+        (s.no, s.api.clone(), s.seat.tutor.clone(), id)
+    };
+    let got = api.finish_lesson(&tutor, id);
+    if let Some(mut g) = sitting(no) {
+        g.iter_mut().for_each(|s| s.seat.finishing = false);
+    }
+    settle(no, got, |s, e| s.seat.end = Some(e)).unwrap_or_else(|| json!({}))
+}
+
+/// 離開教室（會連網）：還沒送的送完就收掉
+pub fn close() -> Value {
+    let r = sync(true);
+    forget();
+    r
+}
+
+/// 手機的中文字型：svg 裡寫的是 Noto Sans TC 這些，手機上叫 Noto Sans CJK TC
+fn fonts() -> Arc<usvg::fontdb::Database> {
+    static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        if cfg!(target_os = "android") {
+            db.load_fonts_dir("/system/fonts"); // fontdb 的 load_system_fonts 不認得 Android
+        } else {
+            db.load_system_fonts();
+        }
+        let named = |k: &str| {
+            let mut all = db.faces().flat_map(|f| &f.families).map(|(n, _)| n);
+            all.find(|n| n.contains("Sans") && n.contains(k)).cloned()
+        };
+        if let Some(n) = named("CJK TC").or_else(|| named("CJK")) {
+            db.set_sans_serif_family(n.clone());
+            db.set_serif_family(n);
+        }
+        Arc::new(db)
+    })
+    .clone()
+}
+
+/// svg（後端給的，過了 safe_svg）畫成 PNG，等比放進 w×h 像素；不載外面的圖（影音的單字圖也用）
+pub(crate) fn raster(svg: &str, w: u32, h: u32) -> Option<Vec<u8>> {
+    let opt = usvg::Options {
+        fontdb: fonts(),
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    };
+    let tree = usvg::Tree::from_str(svg, &opt).ok()?;
+    let (w, h) = (w.clamp(1, 2048) as f32, h.clamp(1, 2048) as f32);
+    let k = (w / tree.size().width()).min(h / tree.size().height());
+    let px = |x: f32| ((x * k).round() as u32).clamp(1, 2048);
+    let mut map = tiny_skia::Pixmap::new(px(tree.size().width()), px(tree.size().height()))?;
+    let to = tiny_skia::Transform::from_scale(k, k);
+    resvg::render(&tree, to, &mut map.as_mut());
+    map.encode_png().ok()
+}
+
+/// 第 n 張黑板的圖，放進 w×h 像素（畫圖要一點時間，不要在 UI 執行緒叫）
+pub fn figure(n: usize, w: u32, h: u32) -> Option<Vec<u8>> {
+    let svg =
+        (lock(&SEAT).as_ref()).and_then(|s| s.seat.slides.get(n)?.figure.as_ref()?.svg.clone())?;
+    // 回的是 bytes、沒地方放錯誤：壞的圖讓 resvg panic 時當成畫不出來，不要丟到 Kotlin 的背景執行緒
+    std::panic::catch_unwind(|| raster(&svg, w, h))
+        .ok()
+        .flatten()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonLoad<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    tutor: JString<'l>,
+) -> jstring {
+    call(env, |env| Ok(text(load(&string(env, &tutor)?))))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonView<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(view().and_then(text)))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonDo<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    what: JString<'l>,
+    i: jint,
+) -> jstring {
+    call(env, |env| {
+        let what = string(env, &what)?;
+        Ok(act(&what, usize::try_from(i).unwrap_or(usize::MAX)).and_then(text))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonSync<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    all: jboolean,
+) -> jstring {
+    call(env, |_| Ok(text(sync(all != 0))))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonFinish<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(finish())))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonClose<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(close())))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonHand<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    question: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let q = opt_string(env, &question)?;
+        Ok(text(hand(q)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonFigure<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    n: jint,
+    w: jint,
+    h: jint,
+) -> jbyteArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let u = |x: jint| u32::try_from(x).unwrap_or(0);
+        Ok(match figure(u(n) as usize, u(w), u(h)) {
+            Some(b) => env.byte_array_from_slice(&b)?.into_raw(),
+            None => std::ptr::null_mut(),
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{set_token, test_global};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    const LESSON: &str = r##"{"lesson":{"id":7,"title":"損益表","content":{"v":2,"goal":{"objective":"讀損益表"},
+        "recap":[{"ask":"三張表？","answer":"損益","from":"k0"}],
+        "points":[{"id":1,"no":1,"seg":1,"text":"營收 T_c","cells":[{"label":"是什麼","body":"一。二。"}],
+          "figure":{"tool":"plot","svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 40 20\"><rect width=\"40\" height=\"20\" fill=\"#fff\"/><text x=\"2\" y=\"15\">價</text></svg>"}}],
+        "quiz":[{"id":9,"q":"哪個是營收","choices":["甲","乙"],"answer":1,"after":1,"why":"因為","hints":["不是",null]}],
+        "next":{"reading":[{"book":"證券分析","key":"sa"},{"book":"刪了的","key":"x"}]},"books":{"sa":{"doc_id":31,"title":"證券分析","file_type":"epub"},"x":{"doc_id":null}}}}}"##;
+
+    /// 假後端：讀都給，寫入一律回 write 那個狀態；收到的寫入記下來（金鑰＋第一行）
+    fn server(write: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", l.local_addr().unwrap());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let (mut req, mut buf) = (Vec::new(), [0; 4096]);
+                let body_at = loop {
+                    let n = s.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                    if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&req[..body_at]).to_string();
+                let len = (head.lines())
+                    .find_map(|l| {
+                        l.to_lowercase()
+                            .strip_prefix("content-length: ")?
+                            .parse()
+                            .ok()
+                    })
+                    .unwrap_or(0);
+                while req.len() < body_at + len {
+                    let n = s.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let line = head.lines().next().unwrap().to_owned();
+                let (status, out) = if !line.starts_with("GET") {
+                    let key = head.split("Bearer ").nth(1).unwrap_or("");
+                    let key = key.lines().next().unwrap_or("");
+                    lock(&seen).push(format!("{key} {line}"));
+                    let out = if line.contains("/ask ") {
+                        r#"{"id":5,"error":null}"#
+                    } else if line.contains("/asks/5/settle") {
+                        r#"{"phase":"done","answer":"因為熱","more":false,"questions":["那冷呢"],"forwarded":{"to":"ko","name":"韓文","reason":"問的是助詞","at":"x"}}"#
+                    } else {
+                        r#"{"pending":true}"#
+                    };
+                    (write, out)
+                } else if line.contains("/asks?") {
+                    (
+                        "200 OK",
+                        r#"{"asks":[{"id":3,"question":"舊的","answer":"舊答"}]}"#,
+                    )
+                } else if line.contains("/lesson") {
+                    ("200 OK", LESSON)
+                } else {
+                    ("200 OK", "{}")
+                };
+                write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).unwrap();
+            }
+        });
+        (site, log)
+    }
+
+    #[test]
+    fn 上一堂課_寫入被擋照樣上_只提示不登出() {
+        let _g = test_global();
+        let (site, log) = server("403 Forbidden");
+        set_token(&site, Some("a".into())).unwrap();
+        let v = load("fin");
+        assert_eq!(
+            (&v["title"], &v["n"], &v["save"]),
+            (&json!("損益表"), &json!(6), &json!(true))
+        );
+        assert_eq!(v["explain"], Value::Null);
+        assert_eq!(act("go", 1).unwrap()["think"]["labels"], Value::Null);
+        assert_eq!(act("reveal", 0).unwrap()["think"]["body"]["text"], "損益");
+        let v = act("grade", 1).unwrap();
+        assert_eq!(
+            (&v["think"]["graded"], &v["send"]),
+            (&json!(1), &json!(true))
+        );
+        let v = act("go", 2).unwrap();
+        assert_eq!((&v["fig"], &v["items"]), (&json!(true), &json!([])));
+        assert_eq!(
+            v["head"],
+            json!({"text": "營收 Tc", "spans": [[4, 5, "sub"]]})
+        );
+        assert_eq!(v["explain"]["items"][0][0], "是什麼");
+        // 老師講第一句：講解那格標出同一句（#762）
+        let w = &v["explain"]["items"][0][1];
+        let said = w["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x[2] == "said")
+            .unwrap();
+        let u: Vec<u16> = w["text"].as_str().unwrap().encode_utf16().collect();
+        let (a, z) = (
+            said[0].as_u64().unwrap() as usize,
+            said[1].as_u64().unwrap() as usize,
+        );
+        assert_eq!(
+            String::from_utf16(&u[a..z]).unwrap(),
+            v["line"].as_str().unwrap()
+        );
+        assert!(v["lineMs"].as_u64().unwrap() > 0);
+        assert_eq!(v["lineSay"][0], v["line"], "短句不切，整句一段");
+        // 暫停：不念、不換句；跳句、再按一次繼續
+        let v = act("pause", 0).unwrap();
+        assert_eq!(
+            (&v["paused"], &v["lineSay"], &v["lineMs"]),
+            (&json!(true), &Value::Null, &json!(0))
+        );
+        let v = act("seek", 9).unwrap();
+        assert_eq!((&v["lineAt"], &v["lines"]), (&json!(1), &json!(2)));
+        let v = act("pause", 0).unwrap();
+        assert!(v["paused"] == false && v["lineSay"][0] == v["line"]);
+        act("seek", 0).unwrap();
+        assert!(figure(2, 400, 400).unwrap().starts_with(b"\x89PNG") && figure(1, 9, 9).is_none());
+        assert_eq!(act("go", 3).unwrap()["explain"]["say"], "選了答案才會講");
+        let v = act("pick", 0).unwrap();
+        assert_eq!(v["quiz"]["choices"][0]["is"], "bad");
+        assert_eq!(v["explain"]["items"][0][1]["text"], "不是");
+
+        assert_eq!(sync(true), json!({})); // 403 不是登出
+        let v = view().unwrap();
+        assert!(v["writeNote"].as_str().unwrap().contains("還不能記上課"));
+        assert_eq!((&v["save"], &v["send"]), (&json!(false), &json!(false))); // 不會一直重送
+        let v = act("go", 5).unwrap();
+        assert_eq!(v["finish"], true);
+        assert_eq!(
+            (&v["items"][0]["open"], &v["items"][1]["open"]),
+            (
+                &json!({"id": 31, "title": "證券分析", "kind": "epub"}),
+                &Value::Null
+            )
+        );
+        assert_eq!(finish(), json!({}));
+        let v = view().unwrap();
+        assert_eq!((&v["finish"], &v["again"]), (&json!(false), &json!(0)));
+        let log = lock(&log).clone();
+        assert_eq!(log.len(), 4, "{log:?}"); // 兩筆作答、一次進度、一次完成
+        set_token(&site, None).unwrap();
+    }
+
+    #[test]
+    fn 舉手_讀這張問過的_送出盯到答完_翻張重讀() {
+        let _g = test_global();
+        let (site, log) = server("200 OK");
+        set_token(&site, Some("a".into())).unwrap();
+        let v = load("fin");
+        assert_eq!(
+            (&v["handIn"], &v["hand"]["loaded"]),
+            (&json!(0), &json!(false))
+        );
+        let v = hand(None);
+        assert_eq!(v["handSay"], json!([]), "以前答過的不念");
+        assert_eq!(
+            v["hand"]["asks"],
+            json!([{"q": "舊的", "quote": null, "words": "舊答", "running": false, "dim": false, "forward": null}])
+        );
+        assert_eq!(
+            (&v["hand"]["loaded"], &v["handIn"]),
+            (&json!(true), &Value::Null)
+        );
+        assert_eq!(
+            hand(Some("  ".into()))["hand"]["asks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "空白不送"
+        );
+        // 送出：排進去就盯，同一次就問到答完
+        let v = hand(Some(" 為什麼要大火 ".into()));
+        assert_eq!(v["hand"]["asks"][1]["q"], "為什麼要大火");
+        assert_eq!(v["hand"]["asks"][1]["words"], "因為熱");
+        assert_eq!(v["hand"]["asks"][1]["forward"], "轉給韓文老師：問的是助詞");
+        assert_eq!(v["hand"]["follow"], json!(["那冷呢"]));
+        assert_eq!(v["handSay"], json!(["因為熱"]), "剛答完的念");
+        assert_eq!(
+            (&v["hand"]["asking"], &v["handIn"]),
+            (&json!(false), &Value::Null)
+        );
+        assert_eq!(hand(None)["handSay"], json!([]), "只念一次");
+        // 翻到下一張：馬上要讀那張的
+        assert_eq!(act("go", 1).unwrap()["handIn"], 0);
+        assert_eq!(hand(None)["hand"]["asks"][0]["q"], "舊的");
+        let log = lock(&log).clone();
+        let asks: Vec<_> = log
+            .iter()
+            .filter(|l| l.contains("/tutor/fin/ask"))
+            .collect();
+        assert_eq!(asks.len(), 4, "{log:?}"); // 兩張各收尾一次、送一題、收那一題
+        assert!(
+            log.iter()
+                .any(|l| l.starts_with("a POST /knowledge/agents/tutor/fin/ask ")),
+            "{log:?}"
+        );
+        set_token(&site, None).unwrap();
+    }
+
+    #[test]
+    fn 登出換帳號_還沒送的不寫到新帳號_同一把金鑰重設不清() {
+        let _g = test_global();
+        let (site, log) = server("200 OK");
+        set_token(&site, Some("a".into())).unwrap();
+        load("fin");
+        act("go", 3);
+        act("pick", 1);
+        set_token(&site, Some("a".into())).unwrap(); // Activity 重建
+        assert_eq!(view().unwrap()["at"], 3);
+        set_token(&site, Some("b".into())).unwrap();
+        assert!(view().is_none() && act("go", 1).is_none());
+        assert_eq!(
+            (sync(true), finish(), close()),
+            (json!({}), json!({}), json!({}))
+        );
+        assert!(lock(&log).is_empty());
+
+        load("fin");
+        act("go", 5);
+        let no = lock(&SEAT).as_ref().unwrap().no;
+        crate::sign_out();
+        // 送到一半登出：回來時對不上，什麼都不寫回，也不再登出一次
+        assert!(settle(no, Err::<(), _>(ApiError::Unauthorized), |_, ()| ()).is_none());
+        assert!(view().is_none());
+        assert!(!lock(&log).iter().any(|l| l.contains("/tutor/")));
+
+        set_token(&site, Some("c".into())).unwrap();
+        load("fin");
+        act("go", 5);
+        finish();
+        assert_eq!(view().unwrap()["again"], seat::FINISH_RETRY_MS); // 還在批改
+        close();
+        let log = lock(&log).clone();
+        assert!(
+            view().is_none() && log.iter().any(|l| l.starts_with("c PUT")),
+            "{log:?}"
+        );
+        set_token(&site, None).unwrap();
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "nook-jni"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Android（Kotlin）經 JNI 用 nook-core：登入、書架、下載書、閱讀器的 bridge 和 /book/"
+
+[lib]
+# cdylib：Android 載入的 libnook_jni.so；rlib：給 cargo test
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nook-core = { path = "../nook-core" }
+# Natasha 人物：跟桌面同一份畫法（wgpu，Android 走 Vulkan）
+nook-draw = { path = "../nook-draw" }
+# 晶片頁的波形：nook-draw 出的 Prim 寫成 SVG（跟 nook-draw 同一份子模組）
+qt-chart = { path = "../../vendor/common/crates/chart", package = "common-chart" }
+# 登入（PKCE、換金鑰），跟桌面版同一份；Android 的金鑰存 Keystore（qt-auth/android 的 KeyVault）
+qt-auth = { path = "../../vendor/common/crates/auth", package = "common-auth" }
+# 跟 qt-jni 同版
+jni = "=0.21.1"
+serde_json = "=1.0.157"
+# Wiki 頁轉 HTML（Android 用 WebView 顯示）；跟 gpui-component 用的同版
+markdown = "=1.0.0"
+# 上課黑板的圖（svg）轉成 PNG 給 Kotlin；跟 gpui 用的同版
+resvg = { version = "=0.46.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }

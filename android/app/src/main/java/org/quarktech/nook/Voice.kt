@@ -1,0 +1,212 @@
+package org.quarktech.nook
+
+import android.annotation.SuppressLint
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.util.Log
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.sqrt
+
+/** 還沒有麥克風權限時說的 */
+internal const val MIC_ASK = "允許用麥克風後，再按住說話"
+
+/** 念稿、錄音時拿短暫的音訊焦點：影音（PlayerService 讓 ExoPlayer 管焦點）先停，放掉後接著播；別的 App 的音樂也一樣 */
+private class Focus(private val am: AudioManager, usage: Int) {
+    private val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+        .setAudioAttributes(AudioAttributes.Builder().setUsage(usage).build()).build()
+    fun take() { am.requestAudioFocus(req) }
+    fun drop() { am.abandonAudioFocusRequest(req) }
+}
+
+/** 念稿的串流只有一個槽（nook-jni natasha.rs 的 TTS，Natasha 和上課老師共用），兩個喇叭一次只念一個，不然互搶變雜音 */
+private val SAY = java.util.concurrent.locks.ReentrantLock()
+/** 現在拿著 SAY 在念的 Speaker：別的要開口時，它若在暫停就先停掉，不然暫停會一直占著槽（#775 審查 808fbf6） */
+@Volatile private var sayHolder: Speaker? = null
+
+/** 這一塊的音量（0–1，s16le），給人物外圈亮 */
+private fun level(b: ByteArray, n: Int): Float {
+    var sum = 0.0
+    var count = 0
+    var i = 0
+    while (i + 1 < n) {
+        val s = ((b[i + 1].toInt() shl 8) or (b[i].toInt() and 0xff)).toShort() / 32768.0
+        sum += s * s; count++; i += 2
+    }
+    return if (count == 0) 0f else (sqrt(sum / count) * 4).coerceAtMost(1.0).toFloat()
+}
+
+/**
+ * 按住說話：16kHz 單聲道 s16le 錄在記憶體，最長 60 秒，放開交出去就丟（設計稿 §6：不寫檔）。
+ * 呼叫前要先拿到 RECORD_AUDIO。
+ */
+class Recorder(am: AudioManager) {
+    private val focus = Focus(am, AudioAttributes.USAGE_ASSISTANT)
+    private val buf = ByteArrayOutputStream()
+    @Volatile private var on = true
+    @Volatile var level = 0f; private set
+    private val thread: Thread
+
+    init {
+        thread = Thread({ run() }, "nook-rec").apply { start() }
+    }
+
+    @SuppressLint("MissingPermission") // 呼叫端先拿權限
+    private fun run() {
+        val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        val rec = try {
+            AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 8192))
+        } catch (e: Exception) { Log.w("nook", "開不了麥克風", e); return }
+        if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return }
+        val chunk = ByteArray(3200) // 0.1 秒
+        try {
+            focus.take() // 錄音時影音先停，才不會錄進去
+            rec.startRecording()
+            while (on && buf.size() < MAX) {
+                val n = rec.read(chunk, 0, chunk.size)
+                if (n <= 0) break
+                buf.write(chunk, 0, minOf(n, MAX - buf.size()))
+                level = level(chunk, n)
+            }
+        } finally {
+            rec.stop(); rec.release(); level = 0f; focus.drop()
+        }
+    }
+
+    /** 放開：錄到的（cancel 時丟掉回 null）；會等錄音執行緒停 */
+    fun stop(cancel: Boolean = false): ByteArray? {
+        on = false
+        thread.join(1000)
+        return if (cancel) null else buf.toByteArray()
+    }
+
+    companion object {
+        const val RATE = 16000
+        const val MAX = RATE * 2 * 60
+    }
+}
+
+/**
+ * 念稿：句子排隊，一句一句跟後端拿 L16 串流、邊拿邊放（nook-jni 的 natashaTts／natashaTtsRead）。
+ * stop() 之後排著的、念到一半的都丟掉。[onBusy] 在念稿執行緒叫，給 natashaTts 的錯誤（念稿沒空、要重新登入），後面的句子不念。
+ */
+/** 預設念 Natasha 的稿；open／read 換成別的來源（Wiki 朗讀：wikiAudio／wikiAudioRead）。onFail 每次失敗都叫 */
+class Speaker(
+    am: AudioManager,
+    private val onBusy: (JSONObject) -> Unit,
+    private val open: (String) -> String = NativeNook::natashaTts,
+    private val read: (ByteArray) -> Int = NativeNook::natashaTtsRead,
+    /** 用念稿串流那個槽的（Natasha、老師）才要排 SAY；Wiki 朗讀有自己的槽，不用等 Natasha 念完 */
+    private val shared: Boolean = true,
+    private val onFail: (JSONObject) -> Unit = {},
+) {
+    private val focus = Focus(am, AudioAttributes.USAGE_ASSISTANT)
+    private val worker = Executors.newSingleThreadExecutor { Thread(it, "nook-say") }
+    private val round = AtomicInteger()
+    private val pending = AtomicInteger()
+    @Volatile var level = 0f; private set
+    /** 正在念的那句（人物對嘴用），沒在念是空的 */
+    @Volatile var words = ""; private set
+    /** 正在念第幾句（say 給的 tag；念稿控制列照它標），都念完是 0 */
+    @Volatile var now = 0; private set
+    /** 暫停中：喇叭停、念稿執行緒停在這句等，繼續從停的地方接著念 */
+    @Volatile var paused = false; private set
+    @Volatile private var track: AudioTrack? = null
+
+    /** 還有句子在排或在念 */
+    val speaking get() = pending.get() > 0
+
+    fun say(text: String, tag: Int = 0) {
+        val r = round.get()
+        pending.incrementAndGet()
+        worker.execute {
+            try {
+                val go = { if (r == round.get()) { words = text; now = tag; play(text, r) } }
+                if (r == round.get()) {
+                    if (shared) {
+                        // 等槽：拿著的在暫停就停掉它（暫停不能一直占著）；等的時候自己被停掉就不等了
+                        while (!SAY.tryLock(100, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                            if (r != round.get()) return@execute
+                            sayHolder?.takeIf { it !== this && it.paused }?.stop()
+                        }
+                        try { sayHolder = this; go() } finally { sayHolder = null; SAY.unlock() }
+                    } else go()
+                }
+            }
+            // AudioTrack 建不起來（原生的用完了）、寫的時候壞掉：這句不念，不能讓例外在執行緒裡把整個 App 帶走
+            catch (e: Exception) { Log.w("nook", "念不出來", e); onFail(JSONObject().put("error", e.message ?: "播放器壞了")) }
+            finally { if (pending.decrementAndGet() == 0) { focus.drop(); now = 0 }; level = 0f; words = "" }
+        }
+    }
+
+    /** 暫停／繼續（還沒念的照排，不丟） */
+    fun pause(on: Boolean) {
+        paused = on
+        track?.let { runCatching { if (on) it.pause() else it.play() } }
+        if (on) level = 0f
+    }
+
+    fun stop() {
+        round.incrementAndGet()
+        paused = false
+        track?.let { runCatching { it.pause(); it.flush() } }
+        level = 0f
+    }
+
+    /** 重建（換外觀、深淺色）時叫：原生的 AudioTrack 要 release，不然每次漏一個；排在 worker 上，正在念的那句停了才放 */
+    fun close() {
+        stop()
+        runCatching { worker.execute { track?.release(); track = null } }
+        worker.shutdown()
+    }
+
+    private fun play(text: String, r: Int) {
+        val j = JSONObject(open(text))
+        if (!j.has("rate")) {
+            // 已經停掉的那句出錯不算（登入過期除外）：不然 round+1 會把接著排的句子（暫停後繼續）一起取消
+            if (r != round.get() && !j.optBoolean("login")) return
+            Log.w("nook", "念不出來：" + j.optString("error"))
+            onFail(j)
+            if (j.optBoolean("busy") || j.optBoolean("login")) { round.incrementAndGet(); onBusy(j) }
+            return
+        }
+        val rate = j.getInt("rate")
+        focus.take() // 排著的句子念完才放（say 的 finally）
+        val t = track?.takeIf { it.sampleRate == rate } ?: run {
+            track?.release()
+            AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build().also { track = it }
+        }
+        hold(r)
+        t.play()
+        val b = ByteArray(8193)
+        val tmp = ByteArray(8192)
+        var have = 0 // 上一塊剩一個 byte（s16 兩個一組）
+        while (r == round.get()) {
+            hold(r)
+            val n = read(tmp)
+            if (n <= 0) break
+            System.arraycopy(tmp, 0, b, have, n)
+            val total = have + n
+            val even = total - total % 2
+            if (even > 0) { level = level(b, even); t.write(b, 0, even) }
+            have = total % 2
+            if (have == 1) b[0] = b[total - 1]
+        }
+        // 串流模式的 stop 會把寫進去的放完；被插話就直接丟
+        if (r == round.get()) t.stop() else { t.pause(); t.flush() }
+    }
+
+    /** 暫停時停在這裡等（停掉、插話就放開） */
+    private fun hold(r: Int) { while (paused && r == round.get()) Thread.sleep(50) }
+}

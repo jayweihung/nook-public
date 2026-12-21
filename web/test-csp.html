@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<!-- 只在 debug build 編進去（src/web/mod.rs）。CSP 跟 reader.html 一樣 -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; connect-src 'self'; worker-src 'self'; frame-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; media-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
+<title>Nook CSP 驗證（debug）</title>
+<style>
+  :root { color-scheme: light dark; --bg: #fbfaf7; --fg: #24221e; --muted: #6f6a60; --line: #dcd6ca; --ok: #3d7a4a; --bad: #9a4a3e; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #1b1a18; --fg: #e8e4dc; --muted: #a39d91; --line: #3a3732; --ok: #7fbf8c; --bad: #d0857a; } }
+  html, body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.6 -apple-system, "Segoe UI", "PingFang TC", "Microsoft JhengHei", sans-serif; }
+  main { max-width: 42em; margin: 0 auto; padding: 24px 28px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.lead { color: var(--muted); margin: 0 0 16px; }
+  ul { list-style: none; padding: 0; margin: 0; border-top: 1px solid var(--line); }
+  li { padding: 6px 0; border-bottom: 1px solid var(--line); }
+  .ok { color: var(--ok); }
+  .bad { color: var(--bad); }
+  .wait { color: var(--muted); }
+</style>
+</head>
+<body>
+<main>
+  <h1>CSP 驗證頁（nook://app/test-csp.html）</h1>
+  <p class="lead">只有 debug build 有這頁：CSP 有沒有擋住不該跑的東西、子框架能不能碰 bridge。</p>
+  <ul>
+    <li id="js" class="wait">reader.js：還沒跑</li>
+    <li id="inline" class="wait">inline script：等結果</li>
+    <li id="fetch" class="wait">fetch https://example.com：等結果</li>
+    <li id="missing" class="wait">nook://app/ 沒有的檔：等結果</li>
+    <li id="book" class="wait">nook://app/book/ 不合法的 id：等結果</li>
+    <li id="frame" class="wait">子框架裡的 bridge：等結果</li>
+    <li id="csp" class="wait">CSP 擋下的：（還沒有）</li>
+  </ul>
+</main>
+<!-- CSP 有效的話這段不會跑 -->
+<script>window.__inlineRan = true; document.getElementById("inline").textContent = "inline script：跑了（CSP 沒擋！）";</script>
+<script src="test-csp.js"></script>
+</body>
+</html>

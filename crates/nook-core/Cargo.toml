@@ -1,0 +1,35 @@
+[package]
+name = "nook-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# 跟 qt-app 同一個 HTTP 用戶端（qt-app 的 Cargo.lock 鎖 3.5.2）
+ureq = { version = "=3.5.2", default-features = false, features = ["json", "rustls"] }
+# merman 要 1.0.230 起
+serde = { version = "=1.0.230", features = ["derive"] }
+# 回應 JSON、書快取對照表（cache.rs）；跟 nook-desktop 同版
+serde_json = "=1.0.157"
+uuid = { version = "=1.29.3", features = ["v4"] }
+# Wiki 朗讀音檔解 mp3（純 Rust，只開 mp3；audio.rs）
+symphonia = { version = "=0.5.5", default-features = false, features = ["mp3"] }
+# 下載的安裝檔核 sha256（qt-auth 已經帶了這版）
+sha2 = "=0.10.9"
+# 晶片的波形檔（VCD／FST／GHW，wave.rs）；BSD-3，沒有選用 feature
+wellen = "=0.25.7"
+# 晶片 7d GDS 版圖（gds.rs）：MIT、逐筆讀；依賴 thiserror 2、zerocopy 0.8 本來就在 Cargo.lock
+gdsii = "=0.3.0"
+# Wiki 頁的 ```mermaid 畫成 SVG（wiki.rs，#768）：MIT／Apache、純 Rust（不用瀏覽器、不連網，Zed 也用它）；
+# 只開後端存頁收的那幾種圖（MERMAID_KINDS：flowchart／graph、sequence、state、class、er），輸出精簡 SVG
+merman = { version = "=0.13.1", default-features = false, features = [
+    "svg",
+    "native-compact",
+    "layout-shoal",
+    "diagram-flowchart",
+    "diagram-sequence",
+    "diagram-state",
+    "diagram-class",
+    "diagram-er",
+] }

@@ -1,0 +1,1212 @@
+//! 晶片頁左欄的「模擬」（#680，字和規則在 nook_core::eda）：家裡 worker 回報的設計清單、worker 狀態，
+//! 選一個設計送 Icarus／Verilator，列這個設計最近的 runs；在跑的可以取消，完成的下載波形用晶片頁同一條路打開，
+//! 每筆都能展開主控台看 log：在跑的跟著輪詢用 `?since=` 一段一段接（#719 第二段），指到原始碼的那行點了跳過去。
+//! 選的設計底下列原始碼檔，點了打開（chip/src.rs）。有在排隊、在跑的才每 4 秒重讀，離開晶片頁就停（回來畫的時候再排）。
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
+use gpui_kit::{div, prelude::*, rgb, AnyElement, Context, FontWeight, ScrollHandle, SharedString};
+use nook_core::api::ApiError;
+use nook_core::eda::{
+    self, Design, DesignFile, LiveLog, Rtl, Run, Synth, ViewTime, WaveSave, Worker,
+};
+
+use crate::theme::{px, tx, Tokens};
+use crate::{Root, Section};
+
+#[derive(Default)]
+pub(crate) struct Sim {
+    /// None：還沒讀（畫晶片頁時讀一次）
+    designs: Option<Vec<Design>>,
+    pub(super) loading: bool,
+    pub(super) worker: Option<Worker>,
+    pub(super) pick: Option<String>,
+    /// 選的設計最近的，新的在前
+    runs: Vec<Run>,
+    /// 4 秒後重讀的那次排好了（不排第二條）
+    armed: bool,
+    /// 展開主控台的那筆
+    log: Option<Console>,
+    /// 原始碼快取檔 → (設計, 檔案路徑)：原始碼頁左邊列同設計的檔、標題用
+    src_of: HashMap<PathBuf, (String, String)>,
+    /// 正在讀原始碼（連點不重送）
+    opening: bool,
+    /// 設計 → 這次打開過的最新波形（原始碼點訊號名到這裡找）
+    waves: HashMap<String, PathBuf>,
+    /// 每開一次主控台加一：收起又打開同一筆時，舊的那次讀回來不接上去
+    gen: u64,
+    /// 正在下載波形的那筆
+    fetching: Option<String>,
+    /// 送出模擬、還沒回：連按不再送一筆（worker 只排得下 5 個）
+    pub(super) starting: bool,
+    /// 這次在這裡送的那筆：跑完自動打開波形、失敗自動展開 log
+    follow: Option<String>,
+    /// 歷史全部列出（不然只列最近幾筆）
+    more: bool,
+    pub(super) note: Option<SharedString>,
+    /// 設計 → 後端存的視圖（下載波形時一起讀、存了換新的）：開這個設計的波形時套上
+    views: HashMap<String, WaveSave>,
+    /// 存視圖送出去還沒回（連按不重送）
+    pub(super) saving: bool,
+    /// 設計 → 後端解析的訊號宣告／驅動行（讀原始碼時一起拿）
+    rtl: HashMap<String, Rtl>,
+    /// 上次「跳到驅動」跳的是哪條訊號的第幾個：同一條再按換下一行
+    trace: Option<(String, usize)>,
+}
+
+/// 歷史先列幾筆
+const RECENT: usize = 3;
+/// 主控台只畫最後幾行（整份 64K 字都在，畫太多行會慢）
+const CONSOLE_LINES: usize = 400;
+/// 選的設計底下先列幾個原始碼檔
+const SRC_SHOWN: usize = 8;
+
+struct Console {
+    id: String,
+    gen: u64,
+    log: LiveLog,
+    /// 上次讀的時候那筆還在跑：輪詢時再接下一段（結束後再讀一次拿整份）
+    live: bool,
+    /// 有一次在讀（不疊第二次）
+    busy: bool,
+    /// 讀不到的原因
+    err: Option<String>,
+    scroll: ScrollHandle,
+    /// Yosys 跑完的元件統計（詳情才有）
+    synth: Option<Synth>,
+}
+
+impl Root {
+    /// 每次畫晶片頁：還沒讀設計就讀；有在排隊、在跑的，或模擬機還說在忙，就排下一次重讀
+    /// （模擬機回報閒置比那筆變完成晚一點，不再讀的話會一直停在「正在跑」）
+    pub(super) fn sim_prepare(&mut self, cx: &mut Context<Self>) {
+        let s = &self.chip.sim;
+        if s.designs.is_none() && !s.loading && self.api.is_some() {
+            self.sim_load(cx);
+        }
+        let s = &mut self.chip.sim;
+        let busy = s.worker.as_ref().is_some_and(|w| w.busy);
+        if s.armed || !(busy || s.runs.iter().any(Run::active)) {
+            return;
+        }
+        s.armed = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(eda::POLL_SECS))
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.chip.sim.armed = false;
+                // 離開晶片頁就停；回來畫的時候 sim_prepare 再排
+                // 沒選設計就讀不了那個設計的紀錄：改讀設計清單，模擬機的忙／閒一樣會更新
+                if r.section == Section::Chip {
+                    if r.chip.sim.pick.is_some() {
+                        r.sim_runs(cx);
+                    } else {
+                        r.sim_load(cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sim_note(&mut self, e: String, cx: &mut Context<Self>) {
+        self.chip.sim.note = Some(e.into());
+        cx.notify();
+    }
+
+    /// 設計清單和 worker 狀態
+    fn sim_load(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        self.chip.sim.loading = true;
+        self.chip.sim.note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.eda_designs() })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                let s = &mut r.chip.sim;
+                s.loading = false;
+                match got {
+                    Ok(d) => {
+                        s.worker = Some(d.worker);
+                        s.designs = Some(d.designs);
+                        #[cfg(debug_assertions)]
+                        if let Some((n, _)) = debug_sim().filter(|(n, _)| {
+                            s.pick.is_none() && s.designs.iter().flatten().any(|g| g.name == *n)
+                        }) {
+                            r.sim_pick(n, cx);
+                        }
+                    }
+                    // 讀不到也當讀過（不然每次畫都再打一次），按「重新整理」再讀
+                    Err(e) => {
+                        s.designs = Some(Vec::new());
+                        s.note = Some(eda::error_text(&e).into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn sim_pick(&mut self, name: String, cx: &mut Context<Self>) {
+        let s = &mut self.chip.sim;
+        s.pick = Some(name);
+        s.runs.clear();
+        s.log = None;
+        s.note = None;
+        s.follow = None;
+        s.more = false;
+        self.sim_runs(cx);
+    }
+
+    /// 範例的「跑模擬」：選這個設計、送 Icarus；送出去的那筆在跑就會輪詢，順便讀回這個設計其他的 runs
+    pub(super) fn sim_try(&mut self, design: String, cx: &mut Context<Self>) {
+        let s = &mut self.chip.sim;
+        if s.starting {
+            return;
+        }
+        s.pick = Some(design);
+        s.runs.clear();
+        s.log = None;
+        s.note = None;
+        s.more = false;
+        self.sim_start("icarus", cx);
+    }
+
+    /// 選的設計最近的 runs（順便更新 worker 狀態）
+    fn sim_runs(&mut self, cx: &mut Context<Self>) {
+        let (Some(api), Some(name)) = (self.api.clone(), self.chip.sim.pick.clone()) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let (a, n) = (api.clone(), name.clone());
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.eda_runs(&n) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                // 中間換了設計、換了帳號：丟掉
+                if !r.same_api(&api) || r.chip.sim.pick.as_deref() != Some(name.as_str()) {
+                    return;
+                }
+                let s = &mut r.chip.sim;
+                match got {
+                    Ok(v) => {
+                        s.runs = v.runs;
+                        s.worker = Some(v.worker);
+                        #[cfg(debug_assertions)]
+                        if let Some(run) = (debug_sim().is_some_and(|(_, w)| w)
+                            && r.chip.cur.is_none()
+                            && s.fetching.is_none())
+                        .then(|| s.runs.iter().find(|x| x.wave().is_some()).cloned())
+                        .flatten()
+                        {
+                            r.sim_wave(run, cx);
+                        }
+                    }
+                    Err(e) => s.note = Some(eda::error_text(&e).into()),
+                }
+                r.sim_follow(cx);
+                // 主控台開著的那筆還在跑（或剛結束、還沒拿整份）：接下一段
+                let s = &r.chip.sim;
+                if let Some(c) = s.log.as_ref() {
+                    if c.live || s.runs.iter().any(|x| x.id == c.id && x.active()) {
+                        r.sim_log_more(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn sim_start(&mut self, flow: &'static str, cx: &mut Context<Self>) {
+        let (Some(api), Some(name)) = (self.api.clone(), self.chip.sim.pick.clone()) else {
+            return;
+        };
+        if self.chip.sim.starting {
+            return;
+        }
+        self.chip.sim.starting = true;
+        self.chip.sim.note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (a, n) = (api.clone(), name.clone());
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.eda_start(&n, flow) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                r.chip.sim.starting = false;
+                if r.chip.sim.pick.as_deref() != Some(name.as_str()) {
+                    return cx.notify();
+                }
+                let s = &mut r.chip.sim;
+                match got {
+                    Ok(mut run) => {
+                        s.worker = run.worker.take().or(s.worker.take());
+                        s.follow = Some(run.id.clone());
+                        let id = run.id.clone();
+                        s.runs.insert(0, run);
+                        // 像專業軟體送跑後下面的主控台跟著跑：直接打開這筆的 log
+                        s.log = None;
+                        r.sim_log(id, cx);
+                    }
+                    Err(e) => s.note = Some(eda::error_text(&e).into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 這裡送的那筆結束了：完成就打開波形（合成就展開看元件統計），沒跑成就展開 log；之後不再管它
+    fn sim_follow(&mut self, cx: &mut Context<Self>) {
+        let s = &self.chip.sim;
+        let Some(run) = (s.follow.as_ref())
+            .and_then(|f| s.runs.iter().find(|r| r.id == *f))
+            .filter(|r| !r.active())
+            .cloned()
+        else {
+            return;
+        };
+        self.chip.sim.follow = None;
+        if run.wave().is_some() && self.chip.sim.fetching.is_none() && !self.chip.loading {
+            self.sim_wave(run, cx);
+        } else if (run.broken() || run.flow == "yosys") && self.chip.sim.log.is_none() {
+            self.sim_log(run.id, cx);
+        }
+    }
+
+    fn sim_cancel(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.eda_cancel(&id) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                if let Err(e) = got {
+                    r.sim_note(eda::error_text(&e), cx);
+                }
+                r.sim_runs(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 展開、收起一筆的主控台
+    fn sim_log(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.chip.sim.log.as_ref().is_some_and(|c| c.id == id) {
+            self.chip.sim.log = None;
+            cx.notify();
+            return;
+        }
+        self.chip.sim.gen += 1;
+        self.chip.sim.log = Some(Console {
+            id,
+            gen: self.chip.sim.gen,
+            log: LiveLog::default(),
+            live: false,
+            busy: false,
+            err: None,
+            scroll: ScrollHandle::new(),
+            synth: None,
+        });
+        self.sim_log_more(cx);
+        cx.notify();
+    }
+
+    /// 主控台接下一段（第一次 since=0 拿整份）；原本捲在最底就跟著捲到底
+    fn sim_log_more(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let Some(c) = self.chip.sim.log.as_mut().filter(|c| !c.busy) else {
+            return;
+        };
+        c.busy = true;
+        let (id, gen, since) = (c.id.clone(), c.gen, c.log.since());
+        cx.spawn(async move |this, cx| {
+            let (a, i) = (api.clone(), id.clone());
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.eda_run_since(&i, since) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                let Some(c) = r.chip.sim.log.as_mut().filter(|c| c.gen == gen) else {
+                    return;
+                };
+                c.busy = false;
+                // offset 往下捲是負的；離最底 4 像素內算在最底（剛打開時兩個都是 0）
+                let bottom = -c.scroll.offset().y >= c.scroll.max_offset().y - px(4.);
+                match got {
+                    Ok(run) => {
+                        c.live = run.active();
+                        c.err = None;
+                        if run.synth.is_some() {
+                            c.synth = run.synth.clone();
+                        }
+                        let before = c.log.text.len();
+                        c.log.apply(&run);
+                        if bottom && c.log.text.len() != before {
+                            c.scroll.scroll_to_bottom();
+                        }
+                    }
+                    Err(e) => {
+                        c.live = false;
+                        c.err = Some(format!("讀不到 log：{}", eda::error_text(&e)));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 打開設計的一個原始碼檔（後端給的文字存到快取再走 chip_open）；`line` 有給就亮那一行（從 1 起）
+    pub(super) fn sim_src(
+        &mut self,
+        design: String,
+        file: String,
+        line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(api) = self.api.clone() else { return };
+        // 已經開著這個檔：只換亮的那行
+        let here = (self.chip.cur.as_ref()).and_then(|d| self.chip.sim.src_of.get(d.path()));
+        if here.is_some_and(|(d, f)| *d == design && *f == file) {
+            if let (Some(l), Some(super::Doc::Src(s))) = (line, self.chip.cur.as_mut()) {
+                s.goto(l, &self.chip.src_scroll);
+            }
+            return cx.notify();
+        }
+        let Some(dir) = eda::dir() else {
+            return self.sim_note("找不到快取資料夾，存不了原始碼".into(), cx);
+        };
+        if self.chip.sim.opening || self.chip.loading {
+            return;
+        }
+        self.chip.sim.opening = true;
+        self.chip.note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (a, d, f) = (api.clone(), design.clone(), file.clone());
+            let got = cx
+                .background_executor()
+                .spawn(async move {
+                    let g = a.eda_design(&d).map_err(|e| eda::error_text(&e))?;
+                    eda::src_prune(&dir, &d, &g.files);
+                    // 從範例開的檔沒有資料夾（Natasha 的連結會這樣給）：只有一個同名的就是它
+                    let name = |x: &&eda::DesignFile| x.path.rsplit('/').next() == Some(f.as_str());
+                    let mut same = g.files.iter().filter(name);
+                    let hit = (g.files.iter().find(|x| x.path == f))
+                        .or_else(|| same.next().filter(|_| same.next().is_none()))
+                        .ok_or_else(|| format!("{d} 裡沒有 {f}"))?;
+                    let p = eda::src_cache(&dir, &d, hit)?;
+                    Ok::<_, String>((p, hit.path.clone(), g.rtl))
+                })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.chip.sim.opening = false;
+                if !r.same_api(&api) {
+                    return cx.notify();
+                }
+                let got = got.map(|(p, file, rtl)| {
+                    match rtl {
+                        Some(x) => r.chip.sim.rtl.insert(design.clone(), x),
+                        None => r.chip.sim.rtl.remove(&design),
+                    };
+                    (p, file)
+                });
+                match got {
+                    Ok((p, file)) => {
+                        r.chip
+                            .titles
+                            .insert(p.clone(), format!("{design} · {file}").into());
+                        r.chip.sim.src_of.insert(p.clone(), (design, file));
+                        r.chip.goto = line.map(|l| (p.clone(), l));
+                        r.chip_open(p, cx);
+                    }
+                    Err(e) => {
+                        r.chip.note = Some(e.into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 波形選的那條訊號跳到原始碼（#719 ③）：宣告那行；drivers 是跳到寫它的那行（assign、always），
+    /// 同一條再按換下一行。還沒讀過這個設計的解析結果就先讀（跟打開原始碼同一支）
+    pub(super) fn sim_trace(&mut self, drivers: bool, cx: &mut Context<Self>) {
+        let Some(super::Doc::Wave(o)) = self.chip.cur.as_ref() else {
+            return;
+        };
+        let Some(path) = o.sel.and_then(|id| o.path_of(id)) else {
+            self.chip.note = Some("先點一條訊號，再跳到原始碼".into());
+            return cx.notify();
+        };
+        let Some(design) = self.sim_design_of_wave(&o.path).map(str::to_owned) else {
+            self.chip.note = Some("這個波形不是從模擬開的，找不到原始碼".into());
+            return cx.notify();
+        };
+        if self.chip.sim.rtl.contains_key(&design) {
+            return self.sim_trace_go(design, path, drivers, cx);
+        }
+        let Some(api) = self.api.clone() else { return };
+        if self.chip.sim.opening {
+            return;
+        }
+        self.chip.sim.opening = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (a, d) = (api.clone(), design.clone());
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.eda_design(&d) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.chip.sim.opening = false;
+                if !r.same_api(&api) {
+                    return cx.notify();
+                }
+                match got.map(|g| g.rtl) {
+                    Ok(Some(x)) => {
+                        r.chip.sim.rtl.insert(design.clone(), x);
+                        r.sim_trace_go(design, path, drivers, cx);
+                    }
+                    Ok(None) => {
+                        r.chip.note = Some("後端還沒給訊號對原始碼的資料".into());
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        r.chip.note = Some(format!("讀不到原始碼：{}", eda::error_text(&e)).into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn sim_trace_go(
+        &mut self,
+        design: String,
+        path: String,
+        drivers: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rtl) = self.chip.sim.rtl.get(&design) else {
+            return;
+        };
+        let Some(sig) = rtl.locate(&path) else {
+            self.chip.note = Some(
+                match &rtl.error {
+                    Some(e) => format!("原始碼解析失敗：{e}"),
+                    None => format!("原始碼裡找不到 {path}"),
+                }
+                .into(),
+            );
+            return cx.notify();
+        };
+        let at = |f: &str, l: usize| format!("{f}:{l}");
+        let list = (sig.drivers.iter())
+            .map(|d| at(&d.file, d.line))
+            .collect::<Vec<_>>()
+            .join("、");
+        let (file, line, note) = if drivers {
+            if sig.drivers.is_empty() {
+                self.chip.note = Some(
+                    format!(
+                        "{}：原始碼裡沒有寫它的地方（{}，可能是輸入）",
+                        sig.name, sig.kind
+                    )
+                    .into(),
+                );
+                return cx.notify();
+            }
+            let k = match &self.chip.sim.trace {
+                Some((p, k)) if *p == path => (k + 1) % sig.drivers.len(),
+                _ => 0,
+            };
+            self.chip.sim.trace = Some((path, k));
+            let d = &sig.drivers[k];
+            let n = sig.drivers.len();
+            (
+                d.file.clone(),
+                d.line,
+                format!(
+                    "{}：寫它的第 {}／{n} 處（{list}）；回波形再按 D 換下一處",
+                    sig.name,
+                    k + 1
+                ),
+            )
+        } else {
+            let w = if sig.width > 1 {
+                format!(" [{}:0]", sig.width - 1)
+            } else {
+                String::new()
+            };
+            let by = if list.is_empty() {
+                String::new()
+            } else {
+                format!("；寫它的在 {list}（波形按 D 跳過去）")
+            };
+            (
+                sig.file.clone(),
+                sig.line,
+                format!(
+                    "{}{w}：{} 宣告在 {}{by}",
+                    sig.name,
+                    sig.kind,
+                    at(&sig.file, sig.line)
+                ),
+            )
+        };
+        self.sim_src(design, file, Some(line), cx);
+        self.chip.note = Some(note.into());
+        cx.notify();
+    }
+
+    /// 給 Natasha：開著哪個設計的哪個檔、檔裡的內容（#838）。原始碼帶選的那行（那行的字當 selection），
+    /// 波形帶游標時間，版圖帶勾著的圖層；本機開的檔不屬於任何設計、範例，設計名寫「本機檔」
+    pub(crate) fn chip_at(&self) -> Option<nook_core::natasha::ChipAt> {
+        let doc = self.chip.cur.as_ref()?;
+        let p = doc.path();
+        let (design, file) = match self.chip.sim.src_of.get(p) {
+            Some((d, f)) => (d.clone(), f.clone()),
+            None => {
+                let d = (self.sim_design_of_wave(p).map(str::to_owned))
+                    .or_else(|| self.ex_here(p).map(|x| x.seen_name().to_owned()))
+                    .unwrap_or_else(|| "本機檔".into());
+                (d, super::file_name(p))
+            }
+        };
+        let mut at = nook_core::natasha::ChipAt {
+            design,
+            file,
+            ..Default::default()
+        };
+        let text = match doc {
+            super::Doc::Src(s) => {
+                at.line = s.hl.map(|i| i as u32 + 1);
+                at.selection = (s.hl)
+                    .and_then(|i| s.line_text(i))
+                    .map(|l| l.trim().to_owned())
+                    .filter(|l| !l.is_empty());
+                Some(s.tell(&self.chip.src_scroll))
+            }
+            super::Doc::Wave(o) => {
+                at.wave_at = o.cursor.map(|c| nook_core::wave::fmt_time(o.scale, c));
+                o.tell()
+            }
+            super::Doc::Gds(g) => {
+                at.layers = g.shown_layers();
+                Some(g.tell())
+            }
+            super::Doc::Sch(s) => Some(s.tell()),
+        };
+        at.text = nook_core::chip_text::with_note(self.ex_here(p).as_deref(), text);
+        Some(at)
+    }
+
+    /// 這個原始碼檔所屬設計開過的波形（沒有就不能點訊號名）
+    pub(super) fn sim_wave_of(&self, src: &Path) -> Option<PathBuf> {
+        let (design, _) = self.chip.sim.src_of.get(src)?;
+        self.chip.sim.waves.get(design).cloned()
+    }
+
+    /// 這個原始碼的設計最近一筆有波形、還沒下載的 run：分頁列照樣有「波形」，點了才下載
+    pub(super) fn sim_wave_run_of(&self, src: &Path) -> Option<&Run> {
+        let (design, _) = self.chip.sim.src_of.get(src)?;
+        (self.chip.sim.runs.iter()).find(|r| r.design == *design && r.wave().is_some())
+    }
+
+    /// 分頁列點「波形」：照 id 找回那筆下載打開（正在下載、正在開別的就不重送）
+    pub(super) fn sim_wave_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        let s = &self.chip.sim;
+        if s.fetching.is_some() || self.chip.loading {
+            return;
+        }
+        if let Some(run) = s.runs.iter().find(|r| r.id == id).cloned() {
+            self.sim_wave(run, cx);
+        }
+    }
+
+    /// 這個波形檔是哪個設計跑出來的（從模擬紀錄開的才有）
+    pub(super) fn sim_design_of_wave(&self, wave: &Path) -> Option<&str> {
+        (self.chip.sim.waves.iter())
+            .find(|(_, p)| p.as_path() == wave)
+            .map(|(d, _)| d.as_str())
+    }
+
+    /// 這個波形檔的設計存過的視圖（從模擬開的才有）
+    pub(super) fn sim_view_for(&self, wave: &Path) -> Option<&WaveSave> {
+        self.chip.sim.views.get(self.sim_design_of_wave(wave)?)
+    }
+
+    /// 波形現在的樣子（勾的訊號、進位、時間、游標、書籤）存成這個設計的視圖，下次從模擬打開就照這樣
+    pub(super) fn sim_save_view(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let Some(super::Doc::Wave(o)) = self.chip.cur.as_ref() else {
+            return;
+        };
+        let Some(design) = self.sim_design_of_wave(&o.path).map(str::to_owned) else {
+            return;
+        };
+        if self.chip.sim.saving {
+            return;
+        }
+        let picked: Vec<_> = o.picked.iter().map(|&id| (id, o.rx(id))).collect();
+        let t = ViewTime {
+            win: o.win,
+            cursor: o.cursor,
+            cursor2: o.cursor2,
+            marks: o.marks.clone(),
+        };
+        let view = WaveSave::new(&o.tree, o.scale, &picked, t);
+        self.chip.sim.saving = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (a, v, d) = (api.clone(), view.clone(), design.clone());
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.eda_view_put(&d, &v) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.chip.sim.saving = false;
+                if !r.same_api(&api) {
+                    return cx.notify();
+                }
+                r.chip.note = Some(match got {
+                    Ok(()) => {
+                        r.chip.sim.views.insert(design.clone(), view);
+                        format!("存好了：下次打開 {design} 的波形會照現在這樣").into()
+                    }
+                    Err(ApiError::Http(413)) => "訊號或書籤太多，存不了".into(),
+                    Err(e) => format!("存不了視圖：{}", eda::error_text(&e)).into(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 設計裡第一個原始碼檔（分頁「原始碼」先開它）
+    pub(super) fn sim_first_src(&self, design: &str) -> Option<String> {
+        (self.sim_files(design).iter())
+            .map(|f| f.path.clone())
+            .find(|p| {
+                eda::SRC_EXTS.iter().any(|e| {
+                    p.rsplit_once('.')
+                        .is_some_and(|(_, x)| x.eq_ignore_ascii_case(e))
+                })
+            })
+    }
+
+    /// 清單裡的這個設計
+    pub(super) fn sim_design(&self, design: &str) -> Option<&Design> {
+        (self.chip.sim.designs.iter().flatten()).find(|g| g.name == design)
+    }
+
+    /// 設計的檔（清單那支不帶文字，只有路徑）
+    fn sim_files(&self, design: &str) -> &[DesignFile] {
+        self.sim_design(design).map_or(&[], |g| g.files.as_slice())
+    }
+
+    /// 原始碼頁左邊：同一個設計的檔，現在這個標出來（本機開的檔沒有）
+    pub(super) fn sim_src_files(
+        &self,
+        path: &Path,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (design, now) = self.chip.sim.src_of.get(path)?;
+        let files = self.sim_files(design);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .pb(px(4.))
+                        .text_size(tx(12.))
+                        .text_color(rgb(t.muted))
+                        .child(format!("{design} 的原始碼")),
+                )
+                .children(files.iter().enumerate().map(|(i, f)| {
+                    let on = f.path == *now;
+                    let (d, p) = (design.clone(), f.path.clone());
+                    div()
+                        .id(("chip-src-file", i))
+                        .px(px(6.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .truncate()
+                        .text_size(tx(13.))
+                        .map(|x| {
+                            if on {
+                                x.bg(rgb(t.sel)).font_weight(FontWeight::MEDIUM)
+                            } else {
+                                x.hover(|x| x.bg(rgb(t.hover)))
+                            }
+                        })
+                        .child(f.path.clone())
+                        .on_click(
+                            cx.listener(move |r, _, _, cx| {
+                                r.sim_src(d.clone(), p.clone(), None, cx)
+                            }),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// 下載波形到快取，好了用晶片頁開本機檔那條路打開
+    fn sim_wave(&mut self, run: Run, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let Some(name) = run.wave() else { return };
+        let Some(dir) = eda::dir() else {
+            return self.sim_note("找不到快取資料夾，存不了波形".into(), cx);
+        };
+        self.chip.sim.fetching = Some(run.id.clone());
+        self.chip.sim.note = None;
+        let title = SharedString::from(run.title());
+        let design = run.design.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let d = design.clone();
+            let (got, view) = cx
+                .background_executor()
+                .spawn(async move {
+                    // 視圖讀不到（還沒上線、網路）就照預設開，不擋波形
+                    let view = a.eda_view(&d).ok().flatten();
+                    (a.eda_artifact(&run, name, &dir), view)
+                })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.chip.sim.fetching = None;
+                if !r.same_api(&api) {
+                    return cx.notify();
+                }
+                match view {
+                    Some(v) => r.chip.sim.views.insert(design.clone(), v),
+                    None => r.chip.sim.views.remove(&design),
+                };
+                match got {
+                    Ok(p) => {
+                        r.chip.titles.insert(p.clone(), title);
+                        r.chip.sim.waves.insert(design, p.clone());
+                        r.chip_open(p, cx);
+                    }
+                    Err(e) => r.sim_note(e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 範例標題的「重新整理」：範例、設計和選的設計的紀錄一起重讀
+    pub(super) fn chip_reload(&mut self, cx: &mut Context<Self>) {
+        self.sim_load(cx);
+        self.sim_runs(cx);
+        self.ex_load(cx);
+    }
+
+    /// 左欄「我的設計」：模擬機回報、又不屬任何範例的設計（範例的設計在範例底下跑，見 ex_item）。
+    /// 沒有就整塊不畫
+    pub(super) fn sim_view(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let s = &self.chip.sim;
+        self.api.as_ref()?;
+        let small = |x: String| div().text_size(tx(12.)).text_color(rgb(t.muted)).child(x);
+        let ex = self.ex_designs();
+        let mine: Vec<(usize, &Design)> = (s.designs.as_deref().unwrap_or_default().iter())
+            .enumerate()
+            .filter(|(_, g)| !ex.contains(&g.name.as_str()))
+            .collect();
+        // 選的設計不在清單上（清單還沒讀到、或剛送的），也不是範例的：照樣放在最後
+        let stray = (s.pick.as_deref())
+            .filter(|p| !ex.contains(p) && !mine.iter().any(|(_, g)| g.name == *p));
+        if mine.is_empty() && stray.is_none() {
+            return None;
+        }
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .pb(px(12.))
+            .mb(px(8.))
+            .border_b_1()
+            .border_color(rgb(t.line))
+            .child(div().font_weight(FontWeight::MEDIUM).child("我的設計"));
+        // 選的設計：鈕和紀錄接在它底下，跟它圍在同一塊
+        col = col.children(mine.into_iter().map(|(i, g)| {
+            let on = s.pick.as_deref() == Some(g.name.as_str());
+            let name = g.name.clone();
+            let row = div()
+                .id(("sim-design", i))
+                .px(px(8.))
+                .py(px(4.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(!on, |d| d.hover(|d| d.bg(rgb(t.hover))))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(tx(13.))
+                        .when(on, |d| d.font_weight(FontWeight::MEDIUM))
+                        .child(g.name.clone()),
+                )
+                .child(small(g.info()))
+                .on_click(cx.listener(move |r, _, _, cx| {
+                    if r.chip.sim.pick.as_deref() != Some(name.as_str()) {
+                        r.sim_pick(name.clone(), cx);
+                    }
+                }));
+            if !on {
+                return row.into_any_element();
+            }
+            div()
+                .rounded(px(8.))
+                .pb(px(8.))
+                .bg(rgb(t.sel))
+                .child(row)
+                .child(self.sim_picked(true, t, cx))
+                .into_any_element()
+        }));
+        if stray.is_some() {
+            col = col.child(self.sim_picked(true, t, cx));
+        }
+        Some(col.into_any_element())
+    }
+
+    /// 選的設計底下：送 Icarus／Verilator 的鈕、最近幾筆；`src` 時多一排原始碼鈕
+    /// （範例底下不放：RTL 那一步就是它）
+    pub(super) fn sim_picked(&self, src: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.chip.sim;
+        let none = Design::default(); // 清單還沒讀到這個設計：先給不挑檔的那幾種
+        let flows: Vec<_> = (s.designs.iter().flatten())
+            .find(|d| Some(&d.name) == s.pick.as_ref())
+            .unwrap_or(&none)
+            .flows()
+            .collect();
+        div()
+            .px(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .pt(px(4.))
+                    .children(flows.into_iter().map(|(flow, label)| {
+                        Button::new(SharedString::from(format!("sim-{flow}")))
+                            .small()
+                            .icon(Lucide::Play)
+                            .label(label)
+                            .tooltip(flow_tip(flow))
+                            .disabled(s.starting)
+                            .on_click(cx.listener(move |r, _, _, cx| r.sim_start(flow, cx)))
+                    })),
+            )
+            .children(src.then(|| self.sim_src_links(t, cx)).flatten())
+            .children(
+                (s.runs.iter())
+                    .take(if s.more { usize::MAX } else { RECENT })
+                    .map(|run| self.sim_run(run, t, cx)),
+            )
+            .children((s.runs.len() > RECENT).then(|| {
+                Button::new("sim-more")
+                    .ghost()
+                    .xsmall()
+                    .label(if s.more {
+                        "收起".to_string()
+                    } else {
+                        format!("更早的 {} 筆", s.runs.len() - RECENT)
+                    })
+                    .on_click(cx.listener(|r, _, _, cx| {
+                        r.chip.sim.more = !r.chip.sim.more;
+                        cx.notify();
+                    }))
+            }))
+            .into_any_element()
+    }
+
+    /// 選的設計的原始碼檔：一個一個小鈕，點了打開
+    fn sim_src_links(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let design = self.chip.sim.pick.clone()?;
+        let files = self.sim_files(&design);
+        if files.is_empty() {
+            return None;
+        }
+        let base = |p: &str| p.rsplit(['/', '\\']).next().unwrap_or(p).to_owned();
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(2.))
+                .pt(px(2.))
+                .child(
+                    div()
+                        .text_size(tx(12.))
+                        .text_color(rgb(t.muted))
+                        .mr(px(2.))
+                        .child("原始碼"),
+                )
+                .children(files.iter().take(SRC_SHOWN).enumerate().map(|(i, f)| {
+                    let (d, p) = (design.clone(), f.path.clone());
+                    Button::new(("sim-src", i))
+                        .ghost()
+                        .xsmall()
+                        .label(base(&f.path))
+                        .tooltip(f.path.clone())
+                        .disabled(self.chip.sim.opening)
+                        .on_click(
+                            cx.listener(move |r, _, _, cx| {
+                                r.sim_src(d.clone(), p.clone(), None, cx)
+                            }),
+                        )
+                }))
+                .children((files.len() > SRC_SHOWN).then(|| {
+                    div()
+                        .text_size(tx(12.))
+                        .text_color(rgb(t.muted))
+                        .child(format!(
+                            "還有 {} 個，打開一個後在左邊看全部",
+                            files.len() - SRC_SHOWN
+                        ))
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// 主控台：一行一列，錯誤字樣標警告色；指到原始碼的那行加底線，點了跳過去
+    fn sim_console(
+        &self,
+        c: &Console,
+        design: &str,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let files = self.sim_files(design);
+        let text = &c.log.text;
+        let all: Vec<&str> = text.lines().collect();
+        let skip = all.len().saturating_sub(CONSOLE_LINES);
+        let body: Vec<AnyElement> = if c.log.len.is_none() && c.err.is_none() {
+            vec![div().child("讀取中…").into_any_element()]
+        } else if text.trim().is_empty() && c.err.is_none() {
+            vec![div()
+                .child(if c.live {
+                    "還沒有輸出…"
+                } else {
+                    "沒有 log"
+                })
+                .into_any_element()]
+        } else {
+            all[skip..]
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let low = l.to_ascii_lowercase();
+                    let bad = low.contains("error") || low.contains("fatal");
+                    let warn = !bad && low.contains("warning");
+                    let line = div()
+                        .id(SharedString::from(format!("sim-log-{}-{i}", c.id)))
+                        .whitespace_normal()
+                        .when(bad, |d| d.text_color(rgb(t.warn)))
+                        .when(warn, |d| d.text_color(rgb(t.accent)))
+                        .child(l.to_string());
+                    match eda::log_ref(l, files) {
+                        Some((fi, n)) => {
+                            let (d, p) = (design.to_owned(), files[fi].path.clone());
+                            line.underline()
+                                .cursor_pointer()
+                                .hover(|x| x.bg(rgb(t.hover)))
+                                .on_click(cx.listener(move |r, _, _, cx| {
+                                    r.sim_src(d.clone(), p.clone(), Some(n), cx)
+                                }))
+                                .into_any_element()
+                        }
+                        None => line.into_any_element(),
+                    }
+                })
+                .collect()
+        };
+        div()
+            .id(SharedString::from(format!("sim-log-text-{}", c.id)))
+            .track_scroll(&c.scroll)
+            .max_h(px(260.))
+            .overflow_y_scroll()
+            .p(px(6.))
+            .rounded(px(6.))
+            .bg(rgb(t.panel))
+            .text_size(tx(11.))
+            .font_family(cx.theme().mono_font_family.clone())
+            .when(skip > 0, |d| {
+                d.child(
+                    div()
+                        .text_color(rgb(t.muted))
+                        .child(format!("（前面 {skip} 行略過）")),
+                )
+            })
+            .children(body)
+            .children(
+                c.err
+                    .clone()
+                    .map(|e| div().text_color(rgb(t.warn)).child(e)),
+            )
+            .into_any_element()
+    }
+
+    /// 一筆 run：狀態和鈕同一列（取消、打開波形、看 log），放不下才換行
+    fn sim_run(&self, run: &Run, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let s = &self.chip.sim;
+        let id = run.id.clone();
+        let tag = |what: &str| SharedString::from(format!("sim-{what}-{id}"));
+        let color = match run.status.as_str() {
+            "failed" | "timeout" => t.warn,
+            "done" => t.fg,
+            _ => t.muted,
+        };
+        let mut b = div().flex().flex_col().gap(px(2.)).pt(px(4.));
+        let mut btns = div().flex().items_center().gap(px(4.)).child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(tx(12.))
+                .text_color(rgb(color))
+                .child(run.line()),
+        );
+        if run.active() {
+            let i = id.clone();
+            btns = btns.child(
+                Button::new(tag("cancel"))
+                    .ghost()
+                    .xsmall()
+                    .label("取消")
+                    .on_click(cx.listener(move |r, _, _, cx| r.sim_cancel(i.clone(), cx))),
+            );
+        }
+        if run.wave().is_some() {
+            let busy = s.fetching.is_some();
+            let mine = s.fetching.as_deref() == Some(id.as_str());
+            let r0 = run.clone();
+            btns = btns.child(
+                Button::new(tag("wave"))
+                    .ghost()
+                    .xsmall()
+                    .label(if mine { "下載中…" } else { "打開波形" })
+                    .disabled(busy || self.chip.loading)
+                    .on_click(cx.listener(move |r, _, _, cx| r.sim_wave(r0.clone(), cx))),
+            );
+        }
+        let open = s.log.as_ref().filter(|c| c.id == id);
+        {
+            let i = id.clone();
+            btns = btns.child(
+                Button::new(tag("log"))
+                    .ghost()
+                    .xsmall()
+                    .label(if open.is_some() {
+                        "收起 log"
+                    } else {
+                        "看 log"
+                    })
+                    .on_click(cx.listener(move |r, _, _, cx| r.sim_log(i.clone(), cx))),
+            );
+        }
+        b = b.child(btns);
+        if let Some(c) = open {
+            b = b.children(c.synth.as_ref().map(|y| sim_synth(y, t)));
+            b = b.child(self.sim_console(c, &run.design, t, cx));
+        }
+        b.into_any_element()
+    }
+}
+
+/// 開發版：`NOOK_OPEN=chip:sim:<設計>[:wave]` 一打開就選這個設計，加 `:wave` 再打開它最新的波形（截圖檢查用）
+#[cfg(debug_assertions)]
+fn debug_sim() -> Option<(String, bool)> {
+    let s = std::env::var("NOOK_OPEN").ok()?;
+    let rest = s.strip_prefix("chip:sim:")?;
+    Some(match rest.strip_suffix(":wave") {
+        Some(n) => (n.to_owned(), true),
+        None => (rest.to_owned(), false),
+    })
+}
+
+/// Yosys 合成的結果：一句總數，底下每種元件一列（多的在前）：`×4  正反器，非同步重置  $adff`
+fn sim_synth(y: &Synth, t: &Tokens) -> AnyElement {
+    let row = |(code, text, n): (&str, &'static str, u64)| {
+        div()
+            .flex()
+            .gap(px(8.))
+            .text_size(tx(12.))
+            .child(div().w(px(36.)).flex_none().child(format!("×{n}")))
+            .child(div().flex_1().min_w_0().child(if text.is_empty() {
+                code.to_owned()
+            } else {
+                text.to_owned()
+            }))
+            .children(
+                (!text.is_empty()).then(|| div().text_color(rgb(t.muted)).child(code.to_owned())),
+            )
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .p(px(6.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(t.line))
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(tx(12.))
+                .child(y.summary()),
+        )
+        .children(y.kinds().into_iter().map(row))
+        .into_any_element()
+}
+
+/// 各流程差在哪（滑鼠停在鈕上看）
+fn flow_tip(flow: &str) -> &'static str {
+    match flow {
+        "systemc" => "SystemC：把 C++ 寫的行為模型編起來跑，看它的波形，再跟 RTL 的比",
+        "icarus" => "Icarus：幾乎不用等就開跑，小設計、先試用這個",
+        "verilator" => "Verilator：先編成程式再跑，第一次要等編譯，大設計、長時間模擬比較快",
+        "yosys" => "Yosys：不跑模擬，把設計合成成電路，看用了幾個加法器、多工器、正反器",
+        _ => "送這個設計去跑",
+    }
+}

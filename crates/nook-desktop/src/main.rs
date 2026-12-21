@@ -1,0 +1,2716 @@
+//! Nook 桌面版（Mac、Windows）。
+//! 左側欄（書庫、影音、Wiki、熱門、Natasha）、中間內容、右邊 Natasha 欄。第 1 步：書庫和閱讀器；熱門清單和報告。
+//! 測試時可以用 `NOOK_WINDOW=寬x高` 開固定大小的視窗，而且不搶焦點（截圖用）。
+
+mod anna;
+mod catalog;
+mod chart;
+mod chip;
+mod classroom;
+mod hand;
+mod icons;
+mod lesson;
+mod library;
+mod links;
+mod login;
+mod media;
+mod natasha;
+mod palette;
+mod podcast;
+mod settings;
+mod shelf;
+mod split;
+mod stage;
+mod study;
+mod teacher;
+mod theme;
+mod trend;
+mod ui;
+mod update;
+mod voice;
+mod web;
+mod whatsnew;
+mod wiki;
+mod wiki_src;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable, Icon, IconName, Sizable, TitleBar};
+use gpui_kit::{
+    actions, canvas, div, prelude::*, rgb, size, App, Bounds, Context, FocusHandle, FontWeight,
+    Image, KeyBinding, Menu, MenuItem, Pixels, SharedString, Size, Subscription, Task,
+    TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions,
+};
+use nook_core::api::{Annotation, ApiError, Book, Client};
+use nook_core::cache::BookKind;
+use nook_core::look::Look;
+use nook_core::reader::{self, At, Msg, NoteChange};
+
+use theme::{px, tx, Tokens};
+use trend::Hot;
+
+actions!(
+    nook,
+    [
+        Quit,
+        ShowLibrary,
+        ShowMedia,
+        ShowWiki,
+        ShowHot,
+        ShowClassroom,
+        ShowChip,
+        ShowSettings,
+        ToggleNatasha,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        OpenPalette
+    ]
+);
+
+// KeyBinding 只收 &'static str，在編譯時就串好：Mac 用 ⌘、Windows 用 Ctrl
+macro_rules! k {
+    ($k:literal) => {
+        if cfg!(target_os = "macos") {
+            concat!("cmd-", $k)
+        } else {
+            concat!("ctrl-", $k)
+        }
+    };
+}
+
+const MOD: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl+"
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Section {
+    Library,
+    Media,
+    Wiki,
+    Hot,
+    Classroom,
+    Chip,
+    Natasha,
+    Settings,
+}
+
+impl Section {
+    /// 側欄由上到下；分隔線在熱門和 Natasha 中間。設定另外放在側欄最下面
+    const ALL: [Section; 7] = [
+        Section::Library,
+        Section::Media,
+        Section::Wiki,
+        Section::Hot,
+        Section::Classroom,
+        Section::Chip,
+        Section::Natasha,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Section::Library => "館藏",
+            Section::Media => "影音",
+            Section::Wiki => "Wiki",
+            Section::Hot => "熱門",
+            Section::Classroom => "教室",
+            Section::Chip => "晶片",
+            Section::Natasha => "Natasha",
+            Section::Settings => "設定",
+        }
+    }
+
+    fn icon(self) -> Lucide {
+        match self {
+            Section::Library => Lucide::LibraryBig,
+            Section::Media => Lucide::Headphones,
+            Section::Wiki => Lucide::BookOpenText,
+            Section::Hot => Lucide::Flame,
+            Section::Classroom => Lucide::GraduationCap,
+            Section::Chip => Lucide::Cpu,
+            Section::Natasha => Lucide::MessageCircle,
+            Section::Settings => Lucide::Settings,
+        }
+    }
+}
+
+/// 依視窗寬度的三種版面
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Layout {
+    /// ≥1200：三欄
+    Wide,
+    /// 800–1200：側欄只剩圖示，右欄浮在右邊
+    Mid,
+    /// <800：側欄收成抽屜
+    Narrow,
+}
+
+/// 視窗至少這麼寬，Natasha 右欄才並排；再窄就浮在內容上面（可收起）
+const DOCK_MIN_W: f32 = 1000.;
+/// 標題列的高（gpui-component 的 TITLE_BAR_HEIGHT）
+const TITLE_H: f32 = 34.;
+
+fn layout(w: f32) -> Layout {
+    if w >= 1200. {
+        Layout::Wide
+    } else if w >= 800. {
+        Layout::Mid
+    } else {
+        Layout::Narrow
+    }
+}
+
+/// 書架的狀態
+enum Shelf {
+    /// 還沒登入；Some 是要顯示的一行（登入中、失敗原因、過期）
+    NoLogin(Option<SharedString>),
+    Loading,
+    Ready(Vec<Book>),
+    Failed(String),
+}
+
+/// 開書時要閱讀器找的地方：原句、EPUB 的章（書裡的檔）
+#[derive(Default)]
+pub(crate) struct Seek {
+    pub quote: Option<String>,
+    pub href: Option<String>,
+}
+
+/// 正在讀的那本
+struct Reading {
+    id: u64,
+    kind: BookKind,
+    /// 頁邊標記拿過的頁（PDF 一頁一頁拿；EPUB 一次拿全本，記 0）
+    linked: HashSet<u32>,
+    title: SharedString,
+    /// 下載中、打開失敗這類的一行字；None 就是開好了
+    status: Option<SharedString>,
+    /// 書開著時要提醒的一行（劃線沒存到）；跟 status 分開，status 有值時整個頁面會藏起來
+    notice: Option<SharedString>,
+    notes: Vec<nook_core::api::Annotation>,
+    marks: Vec<nook_core::api::Bookmark>,
+    /// 按了全螢幕（F）：側欄、Natasha 欄收起來，留邊變小。實際是不是全螢幕看視窗（綠燈也會切）
+    full: bool,
+    /// 還沒送出的位置（停 1.5 秒才送，翻很快時只送最後一頁）
+    unsent: Option<(At, Option<u8>)>,
+    /// 開書時拿不到進度：頁面第一次回報的位置（從頭開的那頁）不存
+    hold: bool,
+    /// 讀到哪（給 Natasha 的 context）
+    at: Option<At>,
+    /// 每換一次位置加一，計時到了還是同一號才送
+    seq: u64,
+}
+
+/// 跨書「我的劃線」：新的在前，一次拿一頁
+struct Mine {
+    items: Vec<Annotation>,
+    /// 載入中、失敗這類的一行字
+    status: Option<SharedString>,
+    /// 上一頁拿滿了，可能還有
+    more: bool,
+}
+
+const MINE_PAGE: u32 = 50;
+const MINE_LOADING: &str = "載入中…";
+const MINE_EMPTY: &str = "還沒有劃線";
+
+/// 劃線在哪本書
+fn mine_title(a: &Annotation) -> &str {
+    a.document_title.as_deref().unwrap_or("（沒有書名）")
+}
+
+/// 本地時區（分鐘），給 nook-core 的 trend 排時間
+fn tz_min() -> i32 {
+    chrono::Local::now().offset().local_minus_utc() / 60
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+struct Root {
+    section: Section,
+    /// 從別的區（教室、Natasha、搜尋）開的書：關書回那一區（同手機版）
+    book_from: Option<Section>,
+    /// 書庫切到「我的劃線」；None 是書架
+    mine: Option<Mine>,
+    wiki: wiki::Wiki,
+    natasha: natasha::Natasha,
+    api: Option<Arc<Client>>,
+    shelf: Shelf,
+    shelf_ui: shelf::ShelfUi,
+    /// 書庫的「圖書館」分頁
+    catalog: catalog::Catalog,
+    /// 影音頁齒輪開的播客來源設定；None 是沒開
+    podcasts: Option<podcast::Podcasts>,
+    anna: Option<anna::Anna>,
+    /// ⌘K 快速跳到；開著才有
+    palette: Option<palette::Palette>,
+    /// 「這版改了什麼」浮層要列的版本（#758）；空的就沒開
+    whats_new: Vec<nook_core::changes::Version>,
+    /// 是設定頁按開的（標題寫「改動紀錄」，不是「已更新到」）
+    whats_new_asked: bool,
+    /// 這次開 App 開過的書、Wiki 頁、影音（⌘K 沒打字時列在最上面）
+    recent: Vec<palette::Pick>,
+    hot: Option<Hot>,
+    covers: HashMap<i64, Arc<Image>>,
+    reading: Option<Reading>,
+    /// 瀏覽器登入中（不重開第二個）
+    signing_in: bool,
+    _inbox: Task<()>,
+    natasha_open: bool,
+    drawer_open: bool,
+    /// 中間內容區多寬（扣掉側欄、右欄、左右留白；每次畫時算）
+    main_w: f32,
+    /// 視窗多寬（每次畫時記；分隔線照它夾欄寬）
+    view_w: f32,
+    /// 正在拖的分隔線
+    split: Option<split::Drag>,
+    focus: FocusHandle,
+    _appearance: Subscription,
+    /// 回到前景時再讀一次待核准的連結
+    _active: Subscription,
+    /// 晶片頁的 Tab 換分頁：在按鍵綁定之前攔（一般的 key_down 輪不到 Tab）
+    _tab: Subscription,
+    links: links::Links,
+    wiki_src: wiki_src::WikiSrc,
+    /// 書庫那塊的閱讀器頁面（原生 webview，蓋在 gpui 畫的東西上面）
+    web: web::Slot,
+    media: media::Media,
+    settings: settings::Settings,
+    classroom: classroom::Classroom,
+    chip: chip::Chip,
+    _player_inbox: Task<()>,
+    _video_inbox: Task<()>,
+    _link_inbox: Task<()>,
+    /// 熱門每分鐘看一次要不要重拿（側欄的數字、報告寫好的提示）
+    _hot_tick: Task<()>,
+}
+
+impl Root {
+    /// 外觀換過了：開著的閱讀器換色、量過高度的逐字稿重量、整個重畫
+    fn looked(&mut self, cx: &mut Context<Self>) {
+        if let Some(page) = self.web.borrow().as_ref() {
+            page.eval(&theme::reader_js());
+        }
+        self.media_remeasure();
+        cx.notify();
+    }
+
+    /// 改外觀設定（設定頁、⌘＋／⌘－／⌘0）
+    pub(crate) fn set_look(
+        &mut self,
+        edit: impl FnOnce(&mut Look),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        theme::change(edit, window, cx);
+        self.natasha_settings();
+        self.looked(cx);
+    }
+
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        // 元件（標題列、按鈕、提示）也跟著外觀設定；選「跟系統」時系統換深淺色再套一次
+        theme::apply(window, cx);
+        let _appearance = cx.observe_window_appearance(window, |r: &mut Self, window, cx| {
+            theme::apply(window, cx);
+            r.looked(cx);
+        });
+        let me = cx.weak_entity();
+        let _tab = cx.intercept_keystrokes(move |ev, window, cx| {
+            let hit = me
+                .update(cx, |r, cx| {
+                    r.palette_tab_key(&ev.keystroke, cx)
+                        || r.chip_tab_key(&ev.keystroke, window, cx)
+                })
+                .unwrap_or(false);
+            if hit {
+                cx.stop_propagation();
+            }
+        });
+        let _active = cx.observe_window_activation(window, |r: &mut Self, window, cx| {
+            if window.is_window_active() {
+                r.links_check(cx);
+            }
+        });
+        let web = web::Slot::default();
+        web::open(&web, web::Kind::Reader, window, cx);
+        // 頁面送來的訊息（已照白名單檢查過）
+        let inbox = web::inbox();
+        let _inbox = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(m) = inbox.recv().await {
+                if this
+                    .update_in(cx, |r, window, cx| r.on_page(m, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        // 影音播放器頁的回報
+        let player = web::player_inbox();
+        let _player_inbox = cx.spawn(async move |this, cx| {
+            while let Ok(m) = player.recv().await {
+                if this.update(cx, |r, cx| r.on_player(m, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        // 熱門影片頁的回報
+        let video = web::video_inbox();
+        let _video_inbox = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(m) = video.recv().await {
+                if this
+                    .update_in(cx, |r, window, cx| r.on_video(m, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        // 報告裡按了的連結：用系統瀏覽器開（報告關掉了就不開）
+        let links = web::link_inbox();
+        let _link_inbox = cx.spawn(async move |this, cx| {
+            while let Ok(url) = links.recv().await {
+                let opened = this.update(cx, |r: &mut Self, cx| {
+                    if r.hot.as_ref().is_some_and(|h| h.report.is_some()) {
+                        cx.open_url(&url);
+                    }
+                });
+                if opened.is_err() {
+                    break;
+                }
+            }
+        });
+        let _hot_tick = cx.spawn(async move |this, cx| loop {
+            let on = this.update(cx, |r, cx| {
+                r.hot_tick(cx);
+                r.update_tick(cx);
+            });
+            if on.is_err() {
+                break;
+            }
+            cx.background_executor()
+                .timer(Duration::from_secs(60))
+                .await;
+        });
+        let api = login::saved().and_then(library::client);
+        let whats_new = whatsnew::on_start(api.is_some());
+        let mut root = Root {
+            api,
+            whats_new,
+            whats_new_asked: false,
+            shelf: Shelf::NoLogin(None),
+            shelf_ui: shelf::ShelfUi::default(),
+            catalog: catalog::Catalog::default(),
+            podcasts: None,
+            anna: None,
+            palette: None,
+            recent: Vec::new(),
+            hot: None,
+            covers: HashMap::new(),
+            reading: None,
+            mine: None,
+            wiki: wiki::Wiki::default(),
+            natasha: natasha::Natasha::default(),
+            signing_in: false,
+            _inbox,
+            web,
+            media: media::Media::default(),
+            settings: settings::Settings::default(),
+            classroom: classroom::Classroom::default(),
+            chip: chip::Chip::default(),
+            _player_inbox,
+            _video_inbox,
+            _link_inbox,
+            _hot_tick,
+            section: Section::Library,
+            book_from: None,
+            natasha_open: true,
+            drawer_open: false,
+            main_w: 0.,
+            view_w: 0.,
+            split: None,
+            focus,
+            _appearance,
+            _active,
+            _tab,
+            links: links::Links::default(),
+            wiki_src: wiki_src::WikiSrc::default(),
+        };
+        root.load_shelf(cx);
+        root.links_check(cx);
+        let l = theme::look();
+        if l.reopen && root.api.is_some() {
+            if let Some(s) = Section::ALL.into_iter().find(|s| s.title() == l.last) {
+                root.go(s, cx);
+            }
+        }
+        #[cfg(debug_assertions)]
+        root.debug_open_media(window, cx);
+        #[cfg(debug_assertions)]
+        root.debug_input(window, cx);
+        root.snap(window, cx);
+        // NOOK_OPEN 開 App 就切到那一頁：library、media、wiki、hot、classroom、chip、natasha、settings 正式版也認（配 NOOK_SHOT），
+        // 指到某一項的（chip:<範例 id>、chip:sim:<設計>[:wave]、lesson:…、wiki:…，下面那些）只有 debug 版
+        match std::env::var("NOOK_OPEN").as_deref() {
+            Ok("library") => root.go(Section::Library, cx),
+            Ok("wiki") => root.go(Section::Wiki, cx),
+            Ok("natasha") => root.section = Section::Natasha,
+            Ok("settings") => root.go(Section::Settings, cx),
+            #[cfg(debug_assertions)]
+            Ok("whatsnew") => root.open_whats_new(cx),
+            Ok("media") => root.go(Section::Media, cx),
+            Ok("hot") => root.go(Section::Hot, cx),
+            Ok(s) if s.starts_with("chip") => root.go(Section::Chip, cx),
+            Ok(s) if s.starts_with("classroom") => root.go(Section::Classroom, cx),
+            _ => {}
+        }
+        // 測試用：NOOK_OPEN=lesson:<老師> 開 App 就進那位老師的課（停在後端存的那張）
+        #[cfg(debug_assertions)]
+        if let Some(tutor) = std::env::var("NOOK_OPEN")
+            .ok()
+            .and_then(|s| s.strip_prefix("lesson:").map(str::to_owned))
+        {
+            root.go(Section::Classroom, cx);
+            root.open_seat(tutor, cx);
+        }
+        // 測試用：NOOK_OPEN=wiki:<頁> 開 App 就切到 Wiki 開那頁（空的是首頁）
+        #[cfg(debug_assertions)]
+        if let Some(slug) = std::env::var("NOOK_OPEN")
+            .ok()
+            .and_then(|s| s.strip_prefix("wiki:").map(str::to_owned))
+        {
+            root.section = Section::Wiki;
+            root.open_wiki(slug, false, cx);
+        }
+        // 測試用：NOOK_OPEN=video:<id> 開 App 就切到熱門、在 App 裡播那支
+        #[cfg(debug_assertions)]
+        if let Some(id) = std::env::var("NOOK_OPEN")
+            .ok()
+            .and_then(|s| s.strip_prefix("video:").map(str::to_owned))
+        {
+            root.go(Section::Hot, cx);
+            root.debug_open_video(id, window, cx);
+        }
+        // 測試用：NOOK_OPEN=anna:<書名> 開 App 就打開書庫的找書、送出搜尋
+        #[cfg(debug_assertions)]
+        if let Some(q) = std::env::var("NOOK_OPEN")
+            .ok()
+            .and_then(|s| s.strip_prefix("anna:").map(str::to_owned))
+        {
+            root.go(Section::Library, cx);
+            root.debug_anna(q, window, cx);
+        }
+        // 測試用：NOOK_OPEN=podcasts 開 App 就切到影音、打開播客來源設定
+        #[cfg(debug_assertions)]
+        if std::env::var("NOOK_OPEN").is_ok_and(|s| s == "podcasts") {
+            root.go(Section::Media, cx);
+            root.open_podcasts(cx);
+        }
+        // 測試用：NOOK_OPEN=quiz、quiz:run、vocab 切到影音的那個分頁，catalog 切到圖書館
+        #[cfg(debug_assertions)]
+        match std::env::var("NOOK_OPEN").as_deref() {
+            Ok(s @ ("quiz" | "quiz:run" | "vocab")) => root.debug_open_study(s, cx),
+            Ok("catalog") => root.show_catalog(cx),
+            _ => {}
+        }
+        root
+    }
+
+    /// 拿書架，再一本一本拿封面
+    fn load_shelf(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        self.shelf = Shelf::Loading;
+        self.load_domains(cx);
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.list_books() })
+                .await;
+            let ids: Vec<i64> = got.iter().flatten().map(|b| b.id).collect();
+            let ok = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return false; // 拿的途中登出或換了金鑰：不放回上一個金鑰的書
+                }
+                match got {
+                    Ok(b) => r.shelf = Shelf::Ready(b),
+                    Err(ApiError::Unauthorized) => r.expired(),
+                    Err(e) => r.shelf = Shelf::Failed(e.to_string()),
+                }
+                r.poll_shelf_wiki(cx);
+                // 測試用：debug build 用 NOOK_OPEN=<書的 id> 載完書架就打開那本，NOOK_OPEN=mine 切到我的劃線
+                #[cfg(debug_assertions)]
+                if let Shelf::Ready(books) = &r.shelf {
+                    let want = std::env::var("NOOK_OPEN").ok();
+                    let pick = books
+                        .iter()
+                        .find(|b| want.as_deref() == Some(&b.id.to_string()))
+                        .cloned();
+                    if want.as_deref() == Some("mine") {
+                        r.show_mine(true, cx);
+                    }
+                    if let Some(b) = pick {
+                        r.open_book(&b, cx);
+                    }
+                }
+                cx.notify();
+                true
+            });
+            if !matches!(ok, Ok(true)) {
+                return;
+            }
+            // shortcut: 封面每次開 App 都重拿、一次一張；書多了再存到磁碟、同時拿幾張
+            for id in ids {
+                let a = api.clone();
+                let pic = cx
+                    .background_executor()
+                    .spawn(async move { a.thumbnail(id).ok().and_then(library::cover) })
+                    .await;
+                let Some(pic) = pic else { continue };
+                if !this
+                    .update(cx, |r, cx| {
+                        if !r.same_api(&api) {
+                            return false;
+                        }
+                        r.covers.insert(id, pic);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 背景拿的東西回來時，還是不是送出時那把金鑰（中間登出、換金鑰就丟掉）
+    pub(crate) fn same_api(&self, a: &Arc<Client>) -> bool {
+        self.api.as_ref().is_some_and(|x| Arc::ptr_eq(x, a))
+    }
+
+    /// 金鑰被撤銷或過期：清掉，回登入（書庫、熱門都顯示登入）
+    fn expired(&mut self) {
+        let msg = match login::forget() {
+            Ok(()) => "登入過期了，請重新登入".to_string(),
+            Err(e) => format!("登入過期了，請重新登入（{e}）"),
+        };
+        self.api = None;
+        web::set_video(None);
+        self.drop_account();
+        self.shelf = Shelf::NoLogin(Some(msg.into()));
+    }
+
+    /// 登入、重新連結的一行字：連著時寫在設定頁（書架照常用），還沒登入寫在登入畫面
+    fn sign_in_note(&mut self, s: SharedString) {
+        if self.api.is_some() {
+            self.settings.link = Some(s);
+        } else {
+            self.shelf = Shelf::NoLogin(Some(s));
+        }
+    }
+
+    fn sign_in_failed(&mut self, e: &str) {
+        self.sign_in_note(if self.api.is_some() {
+            format!("沒有重新連結：{e}。照用現在的連結").into()
+        } else {
+            format!("登入失敗：{e}").into()
+        });
+    }
+
+    /// 開瀏覽器登入，背景等回呼、換金鑰；拿到就載書架。已經登入時是重新連結：拿到新金鑰才換，取消或失敗照用現在的
+    fn sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.signing_in {
+            return;
+        }
+        let (p, l, url) = match login::start() {
+            Ok(x) => x,
+            Err(e) => {
+                self.sign_in_failed(&e);
+                cx.notify();
+                return;
+            }
+        };
+        login::open_page(&url, cx);
+        self.signing_in = true;
+        self.sign_in_note("在瀏覽器按同意，完成後會回到這裡…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move { login::finish(p, l) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.signing_in = false;
+                match got.map(library::client) {
+                    Ok(Some(api)) => r.signed_in(api, cx),
+                    Ok(None) => r.sign_in_failed("後端網址不能用"),
+                    Err(e) => r.sign_in_failed(&e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 拿到新金鑰（已存進系統保管）。還連著舊的就先收掉畫面、撤舊金鑰、清本機，都做完才換上新的：
+    /// 可能換了帳號，舊帳號的書和紀錄不留；邊清邊下載會把新下載的也清掉
+    fn signed_in(&mut self, api: Arc<Client>, cx: &mut Context<Self>) {
+        let Some(old) = self.leave(cx) else {
+            self.use_api(api, cx);
+            return;
+        };
+        self.signing_in = true;
+        self.shelf = Shelf::NoLogin(Some("換成新的連結…".into()));
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move { login::retire(&old) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.signing_in = false;
+                r.use_api(api, cx);
+                r.settings.link = Some(match got {
+                    Ok(()) => "已重新連結".into(),
+                    Err(e) => format!("已重新連結；{e}").into(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 換上這把金鑰，載書架和現在這一頁
+    fn use_api(&mut self, api: Arc<Client>, cx: &mut Context<Self>) {
+        self.api = Some(api);
+        self.load_shelf(cx);
+        self.links_check(cx);
+        self.go(self.section, cx);
+    }
+
+    fn open_book(&mut self, b: &Book, cx: &mut Context<Self>) {
+        let (Some(kind), Ok(id)) = (
+            b.file_type.as_deref().and_then(BookKind::from_ext),
+            u64::try_from(b.id),
+        ) else {
+            let ext = b.file_type.as_deref().unwrap_or("別的格式").to_uppercase();
+            let note =
+                format!("App 只能開 PDF 和 EPUB，這本是 {ext}；按右邊下載原檔，用別的程式開");
+            return self.book_note(b.id, note, true, cx);
+        };
+        self.palette_seen(palette::Pick::book(b));
+        self.open(id, kind, b.title().to_owned().into(), None, cx);
+    }
+
+    /// 打開一本；`jump` 有給就開在那裡（點劃線跳過去），沒給開在上次讀到的地方
+    fn open(
+        &mut self,
+        id: u64,
+        kind: BookKind,
+        title: SharedString,
+        jump: Option<At>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_at(id, kind, title, jump, Seek::default(), cx);
+    }
+
+    /// 同 open，多要閱讀器找的地方（Wiki 的「原書」、↗）：原句找到就跳過去標亮；EPUB 的章先於
+    /// jump、上次讀到的地方，書裡沒有那章才照它們
+    fn open_at(
+        &mut self,
+        id: u64,
+        kind: BookKind,
+        title: SharedString,
+        jump: Option<At>,
+        seek: Seek,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(api) = self.api.clone() else { return };
+        self.flush_progress(cx);
+        // 頁面只有一個：開書就關掉報告
+        self.close_report();
+        self.reading = Some(Reading {
+            id,
+            kind,
+            linked: HashSet::new(),
+            title,
+            status: Some("打開中…".into()),
+            notice: None,
+            notes: Vec::new(),
+            marks: Vec::new(),
+            full: false,
+            unsent: None,
+            hold: false,
+            at: None,
+            seq: 0,
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move { library::fetch(&api, id, kind) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                // 下載途中登出了：書可能在登出清快取之後才寫進去，再清一次
+                if r.api.is_none() {
+                    if let Some(c) = web::books() {
+                        cx.background_executor()
+                            .spawn(async move {
+                                if let Err(e) = c.clear() {
+                                    eprintln!("nook: 登出後清不掉下載的書：{e}");
+                                }
+                            })
+                            .detach();
+                    }
+                    return;
+                }
+                let Some(book) = r.reading.as_mut().filter(|b| b.id == id) else {
+                    return;
+                };
+                match got {
+                    Ok(o) => {
+                        book.status = None;
+                        book.at = jump.clone().or(o.at.clone());
+                        // 指定跳到某處、某章是自己要去的，照常存
+                        book.hold = o.hold && jump.is_none() && seek.href.is_none();
+                        book.notes = o.notes;
+                        book.marks = o.marks;
+                        if let Some(page) = r.web.borrow().as_ref() {
+                            let at = jump.as_ref().or(o.at.as_ref());
+                            let mut url = reader::reader_url(web::START, id, kind, at);
+                            url += &seek
+                                .quote
+                                .as_deref()
+                                .map(reader::quote_arg)
+                                .unwrap_or_default();
+                            url += &seek
+                                .href
+                                .as_deref()
+                                .map(reader::href_arg)
+                                .unwrap_or_default();
+                            page.load(&url);
+                        }
+                    }
+                    Err(e) => book.status = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 回書架（還沒送的位置先送）
+    fn close_book(&mut self, cx: &mut Context<Self>) {
+        self.flush_progress(cx);
+        self.reading = None;
+        if let Some(page) = self.web.borrow().as_ref() {
+            page.load(web::START);
+        }
+        if let Some(s) = self.book_from.take() {
+            self.go(s, cx);
+        }
+        cx.notify();
+    }
+
+    /// 從別的區開書：切到館藏，記住從哪來，關書回那裡
+    fn go_read(&mut self, cx: &mut Context<Self>) {
+        let was = self.section;
+        self.go(Section::Library, cx);
+        self.book_from = (was != Section::Library).then_some(was);
+    }
+
+    /// 這本書按了全螢幕，視窗也真的還在全螢幕
+    fn read_full(&self, window: &Window) -> bool {
+        self.section == Section::Library
+            && self.reading.as_ref().is_some_and(|b| b.full)
+            && window.is_fullscreen()
+    }
+
+    /// 匯出筆記：選要存哪，寫成 Markdown
+    fn export_notes(&mut self, cx: &mut Context<Self>) {
+        let Some(book) = self.reading.as_mut() else {
+            return;
+        };
+        cx.notify();
+        if book.notes.is_empty() {
+            book.notice = Some("這本還沒有劃線或筆記可以匯出".into());
+            return;
+        }
+        book.notice = None;
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
+        let (id, md) = (book.id, reader::notes_md(&book.title, &book.notes, &now));
+        let home = std::env::home_dir().unwrap_or_default();
+        let ask = cx.prompt_for_new_path(
+            &home.join("Downloads"),
+            Some(&reader::notes_file(&book.title)),
+        );
+        cx.spawn(async move |this, cx| {
+            let done = match ask.await {
+                // 按了取消
+                Ok(Ok(None)) | Err(_) => return,
+                Ok(Ok(Some(path))) => cx
+                    .background_executor()
+                    .spawn(async move { std::fs::write(&path, md).map(|_| path) })
+                    .await
+                    .map_err(|e| e.to_string()),
+                Ok(Err(e)) => Err(e.to_string()),
+            };
+            let _ = this.update(cx, |r, cx| {
+                let Some(b) = r.reading.as_mut().filter(|b| b.id == id) else {
+                    return;
+                };
+                b.notice = Some(match done {
+                    Ok(p) => {
+                        let name = p.file_name().unwrap_or_default().to_string_lossy();
+                        format!("筆記存好了：{name}").into()
+                    }
+                    Err(e) => format!("筆記沒存到：{e}").into(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_page(&mut self, m: Msg, window: &mut Window, cx: &mut Context<Self>) {
+        let full = self.read_full(window);
+        let Some(book) = self.reading.as_mut() else {
+            return;
+        };
+        match m {
+            Msg::Ready => {
+                // 書還在下載時收到的 ready 是前一頁（START）的，不是這本的
+                if book.status.is_some() {
+                    return;
+                }
+                if let Some(page) = self.web.borrow().as_ref() {
+                    page.eval(&theme::reader_js());
+                    page.eval(&reader::paint_js(&book.notes));
+                    page.eval(&reader::bookmarks_js(&book.marks));
+                }
+                if book.kind == BookKind::Epub {
+                    self.fetch_links(None, cx);
+                }
+            }
+            Msg::Progress(at, pct) => {
+                if let At::Page(p) = at {
+                    self.fetch_links(Some(p), cx);
+                }
+                let Some(book) = self.reading.as_mut() else {
+                    return;
+                };
+                book.at = Some(at.clone());
+                if !std::mem::take(&mut book.hold) {
+                    book.unsent = Some((at, pct));
+                }
+                book.seq += 1;
+                let (id, seq) = (book.id, book.seq);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1500))
+                        .await;
+                    let _ = this.update(cx, |r, cx| {
+                        if r.reading
+                            .as_ref()
+                            .is_some_and(|b| b.id == id && b.seq == seq)
+                        {
+                            r.flush_progress(cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            Msg::Highlight {
+                color,
+                note,
+                text,
+                at,
+            } => {
+                let Some(api) = self.api.clone() else { return };
+                let (id, new) = (book.id, reader::annotation_of(color, &text, &note, &at));
+                cx.spawn(async move |this, cx| {
+                    let got = cx
+                        .background_executor()
+                        .spawn(async move { api.create_annotation(id as i64, &new) })
+                        .await;
+                    let _ = this.update(cx, |r, cx| {
+                        let Some(b) = r.reading.as_mut().filter(|b| b.id == id) else {
+                            return;
+                        };
+                        match got {
+                            // 再畫一次：頁面拿到 id 和筆記，側欄才列得完整
+                            Ok(a) => {
+                                if let Some(p) = r.web.borrow().as_ref() {
+                                    p.eval(&reader::paint_js(std::slice::from_ref(&a)));
+                                }
+                                b.notes.push(a);
+                            }
+                            // shortcut: 沒存到只提醒（頁面上已經標了，關掉就不見）；離線佇列做好再改成排進佇列重送
+                            Err(e) => {
+                                eprintln!("nook: 劃線沒存到：{e}");
+                                b.notice = Some("剛才那筆劃線沒存到，關掉這本就會不見".into());
+                                cx.notify();
+                            }
+                        }
+                    });
+                })
+                .detach();
+            }
+            Msg::Bookmark { at, label } => self.set_bookmark(at, Some(label), cx),
+            Msg::Unbookmark { at } => self.set_bookmark(at, None, cx),
+            Msg::EditNote { id, change } => self.edit_note(id, change, cx),
+            // 選的字：下一句話帶在 context.book.selection
+            Msg::Selection { text, .. } => self.natasha_selection(text),
+            // 全螢幕時 Natasha 欄收著：先離開才看得到她
+            Msg::Explain { text } => {
+                if full {
+                    book.full = false;
+                    if window.is_fullscreen() {
+                        window.toggle_fullscreen();
+                    }
+                }
+                self.natasha_explain_book(text, cx);
+            }
+            Msg::Wiki { slug } => {
+                self.section = Section::Wiki;
+                self.drawer_open = false;
+                self.open_wiki(slug, true, cx);
+            }
+            Msg::Fullscreen { leave } => {
+                if leave && !full {
+                    return;
+                }
+                book.full = !full;
+                if book.full != window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                }
+                cx.notify();
+            }
+            Msg::Export => self.export_notes(cx),
+        }
+    }
+
+    /// 改刪劃線：頁面先改了畫面；背景存好畫上後端回的那筆，沒存到把原本那筆畫回去
+    fn edit_note(&mut self, note: i64, change: NoteChange, cx: &mut Context<Self>) {
+        let Some(book) = self.reading.as_ref() else {
+            return;
+        };
+        let (id, notes) = (book.id, book.notes.clone());
+        let Some(api) = self.api.clone() else {
+            if let Some(p) = self.web.borrow().as_ref() {
+                p.eval(&reader::note_js(&notes, note));
+            }
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move { reader::edit_note(&api, id as i64, &notes, note, &change) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                let Some(b) = r.reading.as_mut().filter(|b| b.id == id) else {
+                    return;
+                };
+                match got {
+                    Ok(one) => reader::apply_note(&mut b.notes, note, one),
+                    Err(e) => {
+                        eprintln!("nook: 劃線沒改到：{e}");
+                        if matches!(e, ApiError::Unauthorized) {
+                            let js = reader::note_js(&b.notes, note);
+                            r.expired();
+                            if let Some(p) = r.web.borrow().as_ref() {
+                                p.eval(&js);
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        b.notice = Some(format!("劃線沒改到：{e}").into());
+                        cx.notify();
+                    }
+                }
+                if let Some(p) = r.web.borrow().as_ref() {
+                    p.eval(&reader::note_js(&b.notes, note));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 書籤鈕：背景存好再把整份清單交回頁面（頁面的鈕等清單回來才放開；沒存到也交回原本那份）
+    fn set_bookmark(&mut self, at: At, label: Option<String>, cx: &mut Context<Self>) {
+        let Some(book) = self.reading.as_ref() else {
+            return;
+        };
+        let Some(api) = self.api.clone() else {
+            // 登出或過期了：把原本那份送回去，頁面的 ☆ 才不會一直鎖著
+            if let Some(p) = self.web.borrow().as_ref() {
+                p.eval(&reader::bookmarks_js(&book.marks));
+            }
+            return;
+        };
+        let (id, marks) = (book.id, book.marks.clone());
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move {
+                    reader::set_bookmark(&api, id as i64, &marks, &at, label.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                let Some(b) = r.reading.as_mut().filter(|b| b.id == id) else {
+                    return;
+                };
+                match got {
+                    Ok(m) => b.marks = m,
+                    Err(ApiError::Unauthorized) => {
+                        let marks = b.marks.clone();
+                        r.expired();
+                        if let Some(p) = r.web.borrow().as_ref() {
+                            p.eval(&reader::bookmarks_js(&marks));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("nook: 書籤沒存到：{e}");
+                        b.notice = Some(format!("書籤沒存到：{e}").into());
+                        cx.notify();
+                    }
+                }
+                if let Some(p) = r.web.borrow().as_ref() {
+                    p.eval(&reader::bookmarks_js(&b.marks));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 頁邊標記：PDF 拿那一頁的（page），EPUB 拿全本（None）；拿過的不再拿。拿不到只記 log
+    fn fetch_links(&mut self, page: Option<u32>, cx: &mut Context<Self>) {
+        let (Some(api), Some(book)) = (self.api.clone(), self.reading.as_mut()) else {
+            return;
+        };
+        if !book.linked.insert(page.unwrap_or(0)) {
+            return;
+        }
+        let id = book.id;
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move { api.book_links(id as i64, page) })
+                .await;
+            let _ = this.update(cx, |r, _| match got {
+                Ok(l) if !l.links.is_empty() => {
+                    if r.reading.as_ref().is_some_and(|b| b.id == id) {
+                        if let Some(p) = r.web.borrow().as_ref() {
+                            p.eval(&reader::links_js(&l));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("nook: 頁邊標記拿不到：{e}");
+                    // 下次翻到再試
+                    if let Some(b) = r.reading.as_mut().filter(|b| b.id == id) {
+                        b.linked.remove(&page.unwrap_or(0));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 送出還沒送的位置
+    fn flush_progress(&mut self, cx: &mut Context<Self>) {
+        let (Some(api), Some(book)) = (self.api.clone(), self.reading.as_mut()) else {
+            return;
+        };
+        let Some((at, pct)) = book.unsent.take() else {
+            return;
+        };
+        let (book_id, p) = (book.id, reader::progress_of(&at, pct));
+        let id = book_id as i64;
+        self.note_progress(id, &p);
+        let a = api.clone();
+        cx.spawn(async move |this, cx| {
+            let sent = cx
+                .background_executor()
+                .spawn(async move { api.save_progress(id, &p) })
+                .await;
+            if let Err(e) = sent {
+                eprintln!("nook: 進度沒存到：{e}");
+                if !e.retryable() {
+                    return;
+                }
+                // 斷線、5xx：同一本、還沒有新位置就放回去，下次再送（手機的 flush 一樣）；書關了、換帳號就算了
+                let _ = this.update(cx, |r, _| {
+                    if !r.same_api(&a) {
+                        return;
+                    }
+                    if let Some(b) = r
+                        .reading
+                        .as_mut()
+                        .filter(|b| b.id == book_id && b.unsent.is_none())
+                    {
+                        b.unsent = Some((at, pct));
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// 登出、換金鑰共用：先送還沒存的位置，收掉這個帳號的畫面，交回原本的金鑰（沒登入是 None）
+    fn leave(&mut self, cx: &mut Context<Self>) -> Option<Arc<Client>> {
+        self.flush_progress(cx);
+        // 影片的位置先排進待送（金鑰還在才送得出去），頁面跟著 hot 一起丟掉
+        self.close_video(cx);
+        self.stop_player(cx);
+        let api = self.api.take()?;
+        self.drop_account();
+        Some(api)
+    }
+
+    /// 收掉這個帳號的畫面和資料（登出、換金鑰、金鑰過期都走這裡，換帳號才不會看到上一個的）
+    fn drop_account(&mut self) {
+        self.media_reset();
+        if self.reading.take().is_some() {
+            if let Some(page) = self.web.borrow().as_ref() {
+                page.load(web::START);
+            }
+        }
+        self.close_report();
+        self.hot = None;
+        self.wiki_reset();
+        self.shelf_reset();
+        self.catalog = catalog::Catalog::default();
+        self.podcasts = None;
+        self.anna = None;
+        self.palette = None;
+        self.recent.clear();
+        self.natasha_reset();
+        self.mine = None;
+        self.covers.clear();
+        self.settings_reset();
+        self.classroom_reset();
+        // 背景還在算的波形回來時核對 Arc，對不上就丟
+        self.chip = chip::Chip::default();
+    }
+
+    /// 登出：畫面回登入，背景撤金鑰、清本機
+    fn sign_out(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.leave(cx) else { return };
+        self.shelf = Shelf::NoLogin(Some("登出中…".into()));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move { login::sign_out(&api) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if r.api.is_none() {
+                    r.shelf = Shelf::NoLogin(Some(match got {
+                        Ok(()) => "已登出".into(),
+                        Err(e) => format!("已登出本機；{e}").into(),
+                    }));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 書架 ⇄ 我的劃線；切過去第一次才拿（圖書館分頁也收起來）
+    fn show_mine(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.catalog.shown = false;
+        self.wiki_src.tab = None;
+        if !on {
+            self.mine = None;
+        } else if self.mine.is_none() {
+            self.mine = Some(Mine {
+                items: Vec::new(),
+                status: None,
+                more: false,
+            });
+            self.load_mine(cx);
+        }
+        cx.notify();
+    }
+
+    /// 接著拿下一頁
+    fn load_mine(&mut self, cx: &mut Context<Self>) {
+        let (Some(api), Some(m)) = (self.api.clone(), self.mine.as_mut()) else {
+            return;
+        };
+        let offset = u32::try_from(m.items.len()).unwrap_or(u32::MAX);
+        m.status = Some(MINE_LOADING.into());
+        m.more = false;
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.all_annotations(None, MINE_PAGE, offset) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                // 換了帳號：上一個人的劃線不接到這個人的清單後面
+                if !r.same_api(&api) {
+                    return;
+                }
+                let Some(m) = r.mine.as_mut() else { return };
+                match got {
+                    Ok(a) => {
+                        m.more = a.len() == MINE_PAGE as usize;
+                        m.status = (m.items.is_empty() && a.is_empty()).then(|| MINE_EMPTY.into());
+                        m.items.extend(a);
+                    }
+                    Err(e) => m.status = Some(format!("拿不到劃線：{e}").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 我的劃線：連著同一本書的放一組，書名在上面；每則左邊一條是劃線的顏色
+    fn mine_view(&self, m: &Mine, t: &Tokens, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let status = m.status.clone();
+        if m.items.is_empty() {
+            return match status {
+                Some(s) if s.as_ref() == MINE_LOADING => div()
+                    .max_w(px(760.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .children([0.3, 0.9, 0.75, 0.85].map(|k| {
+                        div()
+                            .h(px(16.))
+                            .w(gpui_kit::relative(k))
+                            .rounded(px(4.))
+                            .bg(rgb(t.hover))
+                    }))
+                    .into_any_element(),
+                Some(s) if s.as_ref() != MINE_EMPTY => {
+                    let why = s.strip_prefix("拿不到劃線：").unwrap_or(&s).to_owned();
+                    ui::empty(Lucide::CloudOff, "拿不到劃線", Some(why.into()), t)
+                        .child(
+                            Button::new("mine-retry")
+                                .secondary()
+                                .small()
+                                .label("再試一次")
+                                .on_click(cx.listener(|r, _, _, cx| r.load_mine(cx))),
+                        )
+                        .into_any_element()
+                }
+                _ => ui::empty(
+                    Lucide::Highlighter,
+                    MINE_EMPTY,
+                    Some("讀書時選一段字按「劃線」，就會收在這裡".into()),
+                    t,
+                )
+                .into_any_element(),
+            };
+        }
+        let row = |i: usize, a: &Annotation, cx: &mut Context<Self>| {
+            let title: SharedString = mine_title(a).to_owned().into();
+            let go = a
+                .document_id
+                .and_then(|d| u64::try_from(d).ok())
+                .zip(reader::note_at(a));
+            // 後端給 UTC，照這台的時區寫日期
+            let day = chrono::DateTime::parse_from_rfc3339(&a.created_at)
+                .ok()
+                .map(|d| d.with_timezone(&chrono::Local).format("%m/%d").to_string())
+                .or_else(|| nook_core::media::date_short(&a.created_at));
+            div()
+                .id(("note", i))
+                .flex()
+                .gap(px(16.))
+                .px(px(12.))
+                .py(px(12.))
+                .rounded(px(8.))
+                .when_some(go, |d, (id, (kind, at))| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(rgb(t.hover)))
+                        .on_click(cx.listener(move |r, _, _, cx| {
+                            r.open(id, kind, title.clone(), Some(at.clone()), cx)
+                        }))
+                })
+                .child(
+                    div()
+                        .w(px(3.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(rgb(reader::color_rgb(&a.color))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(tx(15.))
+                                .line_height(tx(25.))
+                                .line_clamp(4)
+                                .text_ellipsis()
+                                .child(a.selected_text.clone()),
+                        )
+                        .children(a.note.clone().filter(|n| !n.is_empty()).map(|n| {
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .text_size(tx(13.))
+                                .line_height(tx(20.))
+                                .text_color(rgb(t.muted))
+                                .child(
+                                    Icon::new(Lucide::NotebookPen)
+                                        .flex_none()
+                                        .mt(px(3.))
+                                        .size(px(14.)),
+                                )
+                                .child(div().flex_1().min_w_0().child(n))
+                        })),
+                )
+                .children(day.map(|d| {
+                    div()
+                        .flex_none()
+                        .text_size(tx(12.))
+                        .line_height(tx(25.))
+                        .text_color(rgb(t.muted))
+                        .child(d)
+                }))
+        };
+        // 新的在前的順序不動，只把連著的同一本收成一組
+        let mut groups = Vec::new();
+        let mut i = 0;
+        for g in m
+            .items
+            .chunk_by(|a, b| (a.document_id, mine_title(a)) == (b.document_id, mine_title(b)))
+        {
+            groups.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                ui::heading(mine_title(&g[0]).to_owned())
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_size(tx(12.))
+                                    .text_color(rgb(t.muted))
+                                    .child(format!("{} 則", g.len())),
+                            ),
+                    )
+                    .children(g.iter().enumerate().map(|(k, a)| row(i + k, a, cx))),
+            );
+            i += g.len();
+        }
+        div()
+            .id("mine")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .max_w(px(800.))
+                    // 滑過的底色往左右多出去，字跟頁名對齊
+                    .ml(px(-12.))
+                    .pb(px(32.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(32.))
+                    .children(groups)
+                    .children(status.map(|s| {
+                        div()
+                            .px(px(12.))
+                            .text_size(tx(13.))
+                            .text_color(rgb(t.muted))
+                            .child(s)
+                    }))
+                    .when(m.more, |d| {
+                        d.child(
+                            div().px(px(12.)).child(
+                                Button::new("mine-more")
+                                    .secondary()
+                                    .small()
+                                    .label("再多一些")
+                                    .on_click(cx.listener(|r, _, _, cx| r.load_mine(cx))),
+                            ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// 還沒登入的那一整頁：一排書背、一句話、登入鈕、登入中或失敗的一行
+    fn sign_in_view(
+        &self,
+        note: Option<SharedString>,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        // 書背的寬、高、顏色：高高低低才像自己的書架
+        let spines = [
+            (18., 84., t.series1),
+            (12., 72., t.series4),
+            (24., 96., t.series2),
+            (14., 78., t.muted),
+            (20., 88., t.series3),
+            (12., 66., t.series6),
+            (16., 80., t.series5),
+        ]
+        .map(|(w, h, c)| {
+            div()
+                .w(px(w))
+                .h(px(h))
+                .pt(px(12.))
+                .rounded_t(px(3.))
+                .bg(ui::tint(c, 0xb0))
+                .child(div().h(px(2.)).bg(ui::tint(t.card, 0x80)))
+        });
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .pb(px(72.))
+            .child(
+                div()
+                    .mb(px(20.))
+                    .px(px(20.))
+                    .flex()
+                    .items_end()
+                    .gap(px(3.))
+                    .border_b_1()
+                    .border_color(rgb(t.line))
+                    .children(spines),
+            )
+            .child(
+                div()
+                    .text_size(tx(22.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("你的書房"),
+            )
+            .child(
+                div()
+                    .text_center()
+                    .line_height(tx(22.))
+                    .text_color(rgb(t.muted))
+                    .child("書、影音、Wiki、熱門和課都在這裡")
+                    .child("看到哪裡，下次就從哪裡接著看"),
+            )
+            .child(
+                Button::new("sign-in")
+                    .primary()
+                    .mt(px(12.))
+                    .label("用 QuarkTech 帳號登入")
+                    .on_click(cx.listener(|r, _, _, cx| r.sign_in(cx))),
+            )
+            .children(note.map(|n| {
+                div()
+                    .max_w(px(420.))
+                    .text_center()
+                    .text_size(tx(13.))
+                    .text_color(rgb(t.muted))
+                    .child(n)
+            }))
+            .into_any_element()
+    }
+
+    fn go(&mut self, s: Section, cx: &mut Context<Self>) {
+        if s != Section::Hot {
+            self.hot_left();
+        }
+        let was = std::mem::replace(&mut self.section, s);
+        self.book_from = None;
+        // 離開教室：這句不念了，回來再從這句念（同手機版）
+        if (was == Section::Classroom) != (s == Section::Classroom) {
+            self.lecture_moved(cx);
+        }
+        self.drawer_open = false;
+        if s != Section::Settings {
+            theme::remember(s.title());
+        }
+        if s == Section::Hot {
+            self.hot_opened(cx);
+        }
+        if s == Section::Media && self.media_unloaded() {
+            self.load_media(cx);
+        }
+        if s == Section::Wiki && self.wiki_unloaded() {
+            self.wiki_start(cx);
+        }
+        if s == Section::Settings {
+            self.settings_opened(cx);
+        }
+        if s == Section::Classroom {
+            self.classroom_opened(cx);
+        }
+        cx.notify();
+    }
+
+    fn sidebar(&self, t: &Tokens, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let row = |s: Section, cx: &mut Context<Self>| {
+            let on = s == self.section;
+            // 後面的記號：沒看過的幾則、有新版。要注意的（新報告、Reddit 擋了）才用警告色
+            let mark = match s {
+                Section::Hot => self.hot_badge().map(|(n, alert)| {
+                    let quiet = if compact { t.accent } else { t.muted };
+                    (n, if alert { t.warn } else { quiet })
+                }),
+                Section::Settings => self.has_update().then_some((0, t.accent)),
+                _ => None,
+            };
+            div()
+                .id(SharedString::from(s.title()))
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(34.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .when(compact, |d| d.justify_center())
+                .text_color(rgb(if on { t.fg } else { t.muted }))
+                .map(|d| {
+                    if on {
+                        d.bg(rgb(t.sel)).font_weight(FontWeight::MEDIUM)
+                    } else {
+                        d.hover(|d| d.bg(rgb(t.hover)).text_color(rgb(t.fg)))
+                    }
+                })
+                .on_click(cx.listener(move |r, _, _, cx| r.go(s, cx)))
+                .when(compact, |d| {
+                    let tip: SharedString = match mark {
+                        Some((n, _)) if n > 0 => format!("{}（{n} 則沒看過）", s.title()).into(),
+                        _ => s.title().into(),
+                    };
+                    d.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                })
+                .child(
+                    Icon::new(s.icon())
+                        .size(px(17.))
+                        .flex_none()
+                        .when(on, |i| i.text_color(rgb(t.accent))),
+                )
+                .when(!compact, |d| d.child(s.title()))
+                .when_some(
+                    (s == Section::Hot && !compact)
+                        .then(|| self.hot_state())
+                        .flatten(),
+                    |d, (label, red)| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(tx(11.))
+                                .text_color(rgb(if red { t.series5 } else { t.muted }))
+                                .child(label),
+                        )
+                    },
+                )
+                .children(mark.map(|(n, c)| {
+                    // 數字和圓點的中心在同一直線；側欄收窄時只剩圖示角落的圓點
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .min_w(px(15.))
+                        .map(|d| {
+                            if compact {
+                                d.absolute().top(px(5.)).right(px(5.))
+                            } else {
+                                d.ml_auto()
+                            }
+                        })
+                        .map(|d| {
+                            if n > 0 && !compact {
+                                d.text_size(tx(12.)).text_color(rgb(c)).child(n.to_string())
+                            } else {
+                                d.child(div().size(px(7.)).rounded_full().bg(rgb(c)))
+                            }
+                        })
+                }))
+        };
+        div()
+            .w(px(if compact {
+                56.
+            } else {
+                self.pane_w(&split::SIDEBAR)
+            }))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .p(px(8.))
+            .bg(rgb(t.panel))
+            .border_r_1()
+            .border_color(rgb(t.line))
+            .children(Section::ALL[..6].iter().map(|&s| row(s, cx)))
+            .child(div().h_px().mx(px(6.)).my(px(6.)).bg(rgb(t.line)))
+            .child(row(Section::Natasha, cx))
+            .child(div().flex_1())
+            .child(row(Section::Settings, cx))
+    }
+
+    fn natasha_panel(
+        &mut self,
+        t: &Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let h = theme::unpx(window.viewport_size().height) - TITLE_H;
+        let w = self.pane_w(&split::NATASHA);
+        let body = self.natasha_body(w, h, t, window, cx);
+        let line = self.splitter(&split::NATASHA, t, cx);
+        let panel = div()
+            .relative()
+            .w(px(w))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(t.panel))
+            .child(body)
+            .child(
+                div().absolute().top(px(8.)).right(px(8.)).child(
+                    Button::new("natasha-close")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Close)
+                        .tooltip(format!("收起（{MOD}\\）"))
+                        .on_click(cx.listener(|r, _, _, cx| r.natasha_toggle(cx))),
+                ),
+            );
+        div().flex().flex_none().h_full().child(line).child(panel)
+    }
+}
+
+impl Render for Root {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.wiki_src_input(window, cx);
+        let t = theme::tokens(window);
+        let view_w = theme::unpx(window.viewport_size().width);
+        self.view_w = view_w;
+        let lay = layout(view_w);
+        // 右欄並排（擠窄內容）還是浮在上面：寬的、或中寬但還有 1000 寬時並排，不蓋住 Wiki 的搜尋框和右欄
+        let dock = lay == Layout::Wide || view_w >= DOCK_MIN_W;
+
+        // Mac：標題列跟工具列合成一條（左邊讓紅綠燈）；Windows：gpui-kit 預設的標題列（右邊最小化、放大、關閉）
+        let bar = TitleBar::new()
+            .bg(rgb(t.panel))
+            .border_color(rgb(t.line))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .when(lay == Layout::Narrow, |d| {
+                        d.child(
+                            Button::new("drawer")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Menu)
+                                .tooltip("側欄")
+                                .on_click(cx.listener(|r, _, _, cx| {
+                                    r.drawer_open = !r.drawer_open;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(div().text_color(rgb(t.fg)).child("Nook")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .pr(px(8.))
+                    .children((self.settings.ready).then(|| settings::restart_button("restart")))
+                    .child(
+                        Button::new("natasha-toggle")
+                            .ghost()
+                            .small()
+                            .icon(IconName::PanelRight)
+                            .tooltip(format!("Natasha 欄（{MOD}\\）"))
+                            .on_click(cx.listener(|r, _, _, cx| r.natasha_toggle(cx))),
+                    ),
+            );
+
+        // 原生 webview 蓋在 gpui 上面：被浮動的右欄蓋住的那段切掉，抽屜打開時整個藏起來
+        // shortcut: gpui 的提示、選單碰到頁面會被蓋住；之後有浮在上面的東西再照 herdr-app 的 covers 做
+        let in_library = self.section == Section::Library;
+        let in_hot = self.section == Section::Hot;
+        let in_media = self.section == Section::Media;
+        if in_media {
+            self.media_prepare(window, cx);
+        }
+        if in_hot {
+            self.hot_input(window, cx);
+        }
+        let full = self.media_full() || self.read_full(window);
+        let in_wiki = self.section == Section::Wiki;
+        let wiki_bar = (in_wiki && self.api.is_some()).then(|| self.wiki_bar(t, window, cx));
+        let in_catalog = in_library && self.catalog.shown && self.api.is_some();
+        let catalog_bar = (in_catalog && self.mine.is_none() && self.reading.is_none())
+            .then(|| self.catalog_bar(window, cx));
+        let shelf_bar = (in_library
+            && !in_catalog
+            && self.wiki_src.tab.is_none()
+            && self.mine.is_none()
+            && self.reading.is_none()
+            && matches!(self.shelf, Shelf::Ready(ref b) if !b.is_empty()))
+        .then(|| self.shelf_bar(window, cx));
+        // 側欄點 Natasha：中間整塊是她，右欄不另外開
+        let room = view_w
+            - 64.
+            - match lay {
+                Layout::Wide => self.pane_w(&split::SIDEBAR),
+                Layout::Mid => 56.,
+                Layout::Narrow => 0.,
+            };
+        self.teacher_prepare(room, window, cx);
+        if self.section == Section::Chip {
+            self.chip_prepare(cx);
+        }
+        let open = if self.in_lesson() {
+            self.classroom.ask_natasha
+        } else {
+            self.natasha_open
+        };
+        let side = open && self.section != Section::Natasha && !full;
+        let natasha_w = self.pane_w(&split::NATASHA);
+        self.main_w = room - if side && dock { natasha_w } else { 0. };
+        let natasha_page = (self.section == Section::Natasha).then(|| {
+            let h = theme::unpx(window.viewport_size().height) - TITLE_H;
+            self.natasha_body(self.main_w + 64., h, t, window, cx)
+        });
+        let natasha_panel = side.then(|| self.natasha_panel(t, window, cx));
+        if natasha_page.is_none() && natasha_panel.is_none() {
+            self.natasha_hidden();
+        }
+        let podcasts = self.podcasts_view(t, window, cx);
+        let anna = self.anna_view(t, window, cx);
+        let palette = self.palette_view(t, window, cx);
+        let whats_new = self.whats_new_view(t, window, cx);
+        let report = self
+            .hot
+            .as_ref()
+            .and_then(|h| h.report.as_ref())
+            .filter(|_| in_hot);
+        let video = self.hot.as_ref().and_then(|h| h.video.as_ref());
+        // 抽屜或播客設定蓋在上面時，原生網頁（閱讀器、報告、影片）收起來，不然會蓋過 gpui 畫的
+        let covered = (lay == Layout::Narrow && self.drawer_open)
+            || podcasts.is_some()
+            || anna.is_some()
+            || palette.is_some()
+            || whats_new.is_some();
+        let show_video = in_hot && video.is_some_and(|v| !v.blocked) && !covered;
+        let show_web = ((in_library && self.reading.as_ref().is_some_and(|b| b.status.is_none()))
+            || report.is_some_and(|r| r.status.is_none()))
+            && !covered
+            && !show_video;
+        let right_edge = (side && !dock).then(|| window.viewport_size().width - px(natasha_w));
+        if !show_web {
+            if let Some(page) = self.web.borrow().as_ref() {
+                page.place(None);
+            }
+        }
+        if let Some(v) = video.filter(|_| !show_video) {
+            if let Some(page) = v.page.borrow().as_ref() {
+                page.place(None);
+            }
+        }
+        let video = video.filter(|_| in_hot);
+        let slot = match video.filter(|_| show_video) {
+            Some(v) => v.page.clone(),
+            None => self.web.clone(),
+        };
+        let center = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .gap(px(if full { 8. } else { 14. }))
+            .map(|d| {
+                if self.section == Section::Natasha {
+                    // 她站滿整頁，不留邊
+                    d
+                } else if full {
+                    d.p(px(12.))
+                } else if show_web {
+                    // 書、報告鋪滿到邊（下面的 -20），只有標題那排留邊
+                    d.px(px(20.)).pt(px(14.))
+                } else {
+                    // 清單捲到視窗底，下面不留一條空；影片、播放器不貼邊
+                    let page = video.is_some() || in_media && self.media_playing();
+                    d.px(px(32.))
+                        .pt(px(24.))
+                        .pb(px(if page { 24. } else { 0. }))
+                }
+            })
+            .map(|d| match (&self.reading, in_library) {
+                (Some(book), true) => d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("back")
+                                .ghost()
+                                .small()
+                                .icon(IconName::ArrowLeft)
+                                .tooltip(if self.book_from.is_some() {
+                                    "返回"
+                                } else {
+                                    "回館藏"
+                                })
+                                .on_click(cx.listener(|r, _, window, cx| {
+                                    if r.read_full(window) {
+                                        window.toggle_fullscreen();
+                                    }
+                                    r.close_book(cx)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(tx(18.))
+                                .truncate()
+                                .child(book.title.clone()),
+                        )
+                        .children(
+                            book.status
+                                .clone()
+                                .map(|s| div().text_color(rgb(t.muted)).child(s)),
+                        )
+                        .children(
+                            book.notice
+                                .clone()
+                                .map(|s| div().text_color(rgb(t.warn)).child(s)),
+                        ),
+                ),
+                _ if self.section == Section::Natasha => d,
+                // 開了一集：播放器自己畫標題列
+                _ if in_media && self.media_playing() => d,
+                _ if video.is_some() => {
+                    let v = video.expect("剛看過");
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("video-back")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ArrowLeft)
+                                    .tooltip("回影片清單")
+                                    .on_click(cx.listener(|r, _, _, cx| r.close_video(cx))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(tx(18.))
+                                    .truncate()
+                                    .child(v.title.clone()),
+                            )
+                            .children(self.video_queue_bar(t, cx))
+                            .child({
+                                let (label, tip, on) = self.video_notes_btn();
+                                Button::new("video-notes-ask")
+                                    .ghost()
+                                    .small()
+                                    .label(label)
+                                    .tooltip(tip)
+                                    .disabled(!on)
+                                    .on_click(cx.listener(|r, _, _, cx| r.natasha_notes(cx)))
+                            })
+                            .child(
+                                Button::new("video-ask")
+                                    .ghost()
+                                    .small()
+                                    .label("問這支影片")
+                                    .tooltip(
+                                        "問 Natasha，例如：這段在講什麼？會帶著現在播到的那段字幕",
+                                    )
+                                    .on_click(
+                                        cx.listener(|r, _, w, cx| r.natasha_ask_video(w, cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("video-glow")
+                                    .ghost()
+                                    .small()
+                                    .label(if self.video_glow() {
+                                        "背光：開"
+                                    } else {
+                                        "背光：關"
+                                    })
+                                    .tooltip("影片四周的光，顏色跟著畫面換")
+                                    .on_click(cx.listener(|r, _, _, cx| r.toggle_glow(cx))),
+                            )
+                            .child(
+                                Button::new("video-outside")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("用瀏覽器開")
+                                    .on_click(cx.listener(|r, _, _, cx| r.video_outside(cx))),
+                            ),
+                    )
+                    .when(v.blocked, |d| {
+                        d.child(
+                            div()
+                                .text_color(rgb(t.warn))
+                                .child("這部不能在 App 裡播，請用瀏覽器開"),
+                        )
+                    })
+                }
+                _ if report.is_some() => {
+                    let rep = report.expect("剛看過");
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("report-back")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::ArrowLeft)
+                                    .tooltip("回報告清單")
+                                    .on_click(cx.listener(|r, _, _, cx| {
+                                        r.close_report();
+                                        if let Some(h) = r.hot.as_mut() {
+                                            h.save();
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(tx(18.))
+                                    .truncate()
+                                    .child(rep.title.clone()),
+                            )
+                            .child(
+                                Button::new("report-reload")
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::RefreshCw)
+                                    .tooltip("重新載入")
+                                    .accessibility_label("重新載入報告")
+                                    .on_click(cx.listener(|r, _, _, cx| r.reload_report(cx))),
+                            )
+                            .children(
+                                rep.status
+                                    .clone()
+                                    .map(|s| div().text_color(rgb(t.muted)).child(s)),
+                            ),
+                    )
+                }
+                // 上課時只留課名那一行
+                _ if self.section == Section::Classroom && self.classroom.seat.is_some() => d,
+                _ => d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(16.))
+                        .child(
+                            div()
+                                .text_size(tx(22.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.section.title()),
+                        )
+                        .when_some(
+                            self.hot.as_ref().filter(|_| in_hot && self.api.is_some()),
+                            |d, h| d.w_full().gap(px(8.)).children(self.hot_bar(h, t, cx)),
+                        )
+                        .when_some(wiki_bar, |d, bar| d.w_full().gap(px(8.)).children(bar))
+                        .when(in_media && self.api.is_some(), |d| {
+                            d.w_full()
+                                .child(self.study_tabs(t, cx))
+                                .child(div().flex_1())
+                                .child(
+                                    Button::new("media-podcasts")
+                                        .ghost()
+                                        .small()
+                                        .icon(Lucide::Rss)
+                                        .tooltip("播客來源")
+                                        .accessibility_label("播客來源")
+                                        .on_click(cx.listener(|r, _, _, cx| r.open_podcasts(cx))),
+                                )
+                                .children(self.on_episodes().then(|| {
+                                    Button::new("media-refresh")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::RefreshCw)
+                                        .tooltip("重新整理")
+                                        .accessibility_label("重新整理")
+                                        .on_click(cx.listener(|r, _, _, cx| r.load_media(cx)))
+                                }))
+                        })
+                        .when(in_library && self.api.is_some(), |d| {
+                            let mine = self.mine.is_some();
+                            let src = self.wiki_src.tab;
+                            d.child(
+                                ui::well(t)
+                                    .child(
+                                        ui::tab(
+                                            "tab-shelf",
+                                            "書架",
+                                            !mine && !in_catalog && src.is_none(),
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(|r, _, _, cx| r.show_mine(false, cx)),
+                                        ),
+                                    )
+                                    // Wiki 的另外兩種來源（#769）：GitHub repo、網站
+                                    .children(["repo", "site"].into_iter().map(|k| {
+                                        ui::tab(
+                                            ("tab-src", (k == "site") as usize),
+                                            nook_core::wiki_sources::tab_label(k),
+                                            src == Some(k),
+                                            t,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |r, _, _, cx| r.show_wiki_src(k, cx)),
+                                        )
+                                    }))
+                                    .child(
+                                        ui::tab("tab-catalog", "圖書館", !mine && in_catalog, t)
+                                            .on_click(
+                                                cx.listener(|r, _, _, cx| r.show_catalog(cx)),
+                                            ),
+                                    )
+                                    .child(ui::tab("tab-mine", "我的劃線", mine, t).on_click(
+                                        cx.listener(|r, _, _, cx| r.show_mine(true, cx)),
+                                    )),
+                            )
+                        })
+                        .when_some(shelf_bar, |d, bar| d.w_full().children(bar))
+                        .when_some(catalog_bar, |d, bar| d.w_full().children(bar)),
+                ),
+            })
+            .when(in_library && self.reading.is_none(), |d| match &self.mine {
+                Some(m) => d.child(self.mine_view(m, t, cx)),
+                None if in_catalog => d.child(self.catalog_view(t, cx)),
+                None if self.wiki_src.tab.is_some() => d.child(self.wiki_src_view(t, cx)),
+                None => d.child(self.shelf_view(t, cx)),
+            })
+            .when(in_hot && report.is_none() && video.is_none(), |d| {
+                d.child(self.hot_view(t, cx))
+            })
+            .when(in_media, |d| d.child(self.media_view(t, cx)))
+            .when(in_wiki, |d| d.child(self.wiki_view(t, cx)))
+            .when(self.section == Section::Classroom, |d| {
+                d.child(self.classroom_view(t, cx))
+            })
+            .when(self.section == Section::Chip, |d| {
+                d.child(self.chip_view(t, cx))
+            })
+            .when(self.section == Section::Settings, |d| {
+                d.child(self.settings_view(t, cx))
+            })
+            .when_some(natasha_page, |d, b| d.child(b))
+            .when(show_web || show_video, |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .when(show_web && !full, |d| d.mx(px(-20.)))
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |mut b, _, _, _| {
+                                    if let Some(r) = right_edge {
+                                        b.size.width = b.size.width.min(r - b.origin.x);
+                                    }
+                                    if let Some(page) = slot.borrow().as_ref() {
+                                        page.place(Some(b));
+                                    }
+                                },
+                            )
+                            .size_full(),
+                        ),
+                )
+            })
+            .when(show_video, |d| d.children(self.video_notes(t, cx)));
+
+        // 蓋在內容上面的東西（中、窄的右欄，窄的抽屜）
+        let overlay = |d: gpui_kit::Div| d.absolute().top_0().bottom_0().shadow_lg();
+
+        div()
+            .track_focus(&self.focus)
+            // 按住說話的鍵先攔（輸入框有焦點也算）
+            .capture_key_down(cx.listener(|r, ev: &gpui_kit::KeyDownEvent, _, cx| {
+                if r.whats_new_key(ev, cx) || r.natasha_key_down(ev, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_key_up(cx.listener(|r, ev: &gpui_kit::KeyUpEvent, _, cx| {
+                if r.natasha_key_up(ev, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_down(cx.listener(|r, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                r.media_key(ev, window, cx);
+                r.lesson_key(ev, window, cx);
+                r.chip_key(ev, window, cx);
+                r.wiki_key(ev, window, cx);
+            }))
+            .on_action(cx.listener(|r, _: &ShowLibrary, _, cx| r.go(Section::Library, cx)))
+            .on_action(cx.listener(|r, _: &ShowMedia, _, cx| r.go(Section::Media, cx)))
+            .on_action(cx.listener(|r, _: &ShowWiki, _, cx| r.go(Section::Wiki, cx)))
+            .on_action(cx.listener(|r, _: &ShowHot, _, cx| r.go(Section::Hot, cx)))
+            .on_action(cx.listener(|r, _: &ShowClassroom, _, cx| r.go(Section::Classroom, cx)))
+            .on_action(cx.listener(|r, _: &ShowChip, _, cx| r.go(Section::Chip, cx)))
+            .on_action(cx.listener(|r, _: &ShowSettings, _, cx| r.go(Section::Settings, cx)))
+            .on_action(cx.listener(|r, _: &ZoomIn, w, cx| r.set_look(|l| l.zoom_by(1), w, cx)))
+            .on_action(cx.listener(|r, _: &ZoomOut, w, cx| r.set_look(|l| l.zoom_by(-1), w, cx)))
+            .on_action(cx.listener(|r, _: &ZoomReset, w, cx| r.set_look(|l| l.zoom = 100, w, cx)))
+            .on_action(cx.listener(|r, _: &ToggleNatasha, _, cx| r.natasha_toggle(cx)))
+            .on_action(cx.listener(|r, _: &OpenPalette, w, cx| r.palette_toggle(w, cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(t.bg))
+            .text_color(rgb(t.fg))
+            .text_size(tx(14.))
+            .child(bar)
+            .children(self.links_banner(t, cx))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .when(lay != Layout::Narrow && !full, |d| {
+                        d.child(self.sidebar(t, lay == Layout::Mid, cx))
+                    })
+                    .when(lay == Layout::Wide && !full, |d| {
+                        d.child(self.splitter(&split::SIDEBAR, t, cx))
+                    })
+                    .child(center)
+                    .when_some(natasha_panel, |d, panel| {
+                        if dock {
+                            d.child(panel)
+                        } else {
+                            d.child(overlay(div()).right_0().child(panel))
+                        }
+                    })
+                    .when(lay == Layout::Narrow && self.drawer_open, |d| {
+                        d.child(
+                            div()
+                                .id("drawer-scrim")
+                                .absolute()
+                                .inset_0()
+                                .bg(gpui_kit::black().opacity(0.3))
+                                .on_click(cx.listener(|r, _, _, cx| {
+                                    r.drawer_open = false;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(overlay(div()).left_0().child(self.sidebar(t, false, cx)))
+                    })
+                    .children(self.split_watch(cx))
+                    .children(podcasts)
+                    .children(anna)
+                    .children(palette)
+                    .children(whats_new),
+            )
+    }
+}
+
+fn main() {
+    // 截圖用：固定大小、不搶焦點
+    let fixed = std::env::var("NOOK_WINDOW").ok().and_then(|s| {
+        let (w, h) = s.split_once('x')?;
+        Some(size(
+            gpui_kit::px(w.parse().ok()?),
+            gpui_kit::px(h.parse().ok()?),
+        ))
+    });
+    // 剛裝好時這個資料夾還沒有：先建，不然第一次開記不住外觀、上次那頁、看過哪版
+    if let Ok(d) = nook_core::cache::default_dir() {
+        let _ = d.parent().map(std::fs::create_dir_all);
+    }
+    let app = gpui_kit::application().with_assets(icons::Assets);
+    // Mac：視窗關了 App 還在，點 Dock 圖示要重開一個
+    app.on_reopen(move |cx| {
+        if cx.windows().is_empty() {
+            if update::ready() {
+                return cx.restart();
+            }
+            open_main(fixed, cx);
+            cx.activate(true);
+        }
+    });
+    app.run(move |cx: &mut App| {
+        if let Some(app) = update::better() {
+            cx.set_restart_path(app);
+            return cx.restart();
+        }
+        gpui_kit::init(cx);
+        gpui_kit::component::set_locale("zh-TW");
+        // 系統通知要知道是哪個 App；點了通知就把視窗叫出來、切到熱門
+        cx.set_app_identity("org.quarktech.nook", "Nook");
+        cx.on_system_notification_response(move |_, cx| {
+            if cx.windows().is_empty() {
+                open_main(fixed, cx);
+            }
+            cx.activate(true);
+            if let Some(w) = cx.windows().first() {
+                let _ = w.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    window.dispatch_action(Box::new(ShowHot), cx);
+                });
+            }
+        });
+        cx.bind_keys([
+            KeyBinding::new(k!("q"), Quit, None),
+            KeyBinding::new(k!("1"), ShowLibrary, None),
+            KeyBinding::new(k!("2"), ShowMedia, None),
+            KeyBinding::new(k!("3"), ShowWiki, None),
+            KeyBinding::new(k!("4"), ShowHot, None),
+            KeyBinding::new(k!("5"), ShowClassroom, None),
+            KeyBinding::new(k!("6"), ShowChip, None),
+            KeyBinding::new(k!(","), ShowSettings, None),
+            KeyBinding::new(k!("\\"), ToggleNatasha, None),
+            KeyBinding::new(k!("="), ZoomIn, None),
+            KeyBinding::new(k!("+"), ZoomIn, None),
+            KeyBinding::new(k!("-"), ZoomOut, None),
+            KeyBinding::new(k!("0"), ZoomReset, None),
+            KeyBinding::new(k!("k"), OpenPalette, None),
+        ]);
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        // Mac 的選單列（Windows 的 GPUI 收下不畫，靠快捷鍵）；Mac 會把第一個選單換成 App 名稱
+        cx.set_menus([
+            Menu::new("Nook").items([
+                MenuItem::action("設定…", ShowSettings),
+                MenuItem::separator(),
+                MenuItem::action("結束 Nook", Quit),
+            ]),
+            Menu::new("顯示").items([
+                MenuItem::action("館藏", ShowLibrary),
+                MenuItem::action("影音", ShowMedia),
+                MenuItem::action("Wiki", ShowWiki),
+                MenuItem::action("熱門", ShowHot),
+                MenuItem::action("教室", ShowClassroom),
+                MenuItem::action("晶片", ShowChip),
+                MenuItem::separator(),
+                MenuItem::action("放大", ZoomIn),
+                MenuItem::action("縮小", ZoomOut),
+                MenuItem::action("實際大小", ZoomReset),
+            ]),
+        ]);
+        open_main(fixed, cx);
+        // Windows：關掉最後一個視窗就結束（Mac 照慣例留在 Dock，點了由 on_reopen 重開）
+        if !cfg!(target_os = "macos") {
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        }
+        if fixed.is_none() {
+            cx.activate(true);
+        }
+    });
+}
+
+fn open_main(fixed: Option<Size<Pixels>>, cx: &mut App) {
+    let bounds = Bounds::centered(
+        None,
+        fixed.unwrap_or(size(gpui_kit::px(1400.), gpui_kit::px(900.))),
+        cx,
+    );
+    gpui_kit::open_window(
+        WindowOptions {
+            // 開起來就最大化（bounds 是還原後的大小）
+            window_bounds: Some(match fixed {
+                Some(_) => WindowBounds::Windowed(bounds),
+                None => WindowBounds::Maximized(bounds),
+            }),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Nook".into()),
+                ..TitleBar::title_bar_options()
+            }),
+            window_min_size: Some(size(gpui_kit::px(480.), gpui_kit::px(360.))),
+            // 截圖用的固定視窗浮在最上層、不拿焦點：Mac 的 gpui 視窗被擋住就不重畫，背景載入的東西截不到
+            kind: if fixed.is_some() {
+                WindowKind::PopUp
+            } else {
+                WindowKind::Normal
+            },
+            focus: fixed.is_none(),
+            ..TitleBar::window_options()
+        },
+        cx,
+        |window, cx| cx.new(|cx| Root::new(window, cx)),
+    )
+    .expect("開不了視窗");
+}
+
+/// 測試用：`NOOK_INPUT="w8 k:down k:right c:400,200"` 開 App 後照順序送按鍵、點擊（每步隔 1.2 秒），
+/// 走跟真的鍵盤滑鼠同一條派送路（截圖用的固定視窗不拿焦點，外面送的點擊、按鍵進不來）。
+/// 步驟：`w<秒>` 等、`k:<鍵>`（gpui 寫法，例如 `shift-down`）、`c:x,y` 點、`sc:x,y` Shift＋點、
+/// `rc:x,y` 右鍵、`mv:x,y` 只移過去（截滑過才出的按鈕）、`d:x1,y1,x2,y2` 按住拖、`sd:…` Shift＋拖、`md:x,y`／`mm:x,y`／`mu:x,y` 分開按下、按著移、放開；座標是視窗裡的點。
+/// `say:<字>` 跟 Natasha 說一句（不能有空白）、`shot:<png 路徑>` 截這個視窗（見 [`shot`]）、`quit` 離開 App：
+/// `NOOK_OPEN=chip NOOK_INPUT="w8 shot:/tmp/chip.png quit"` 開到那頁、截圖、離開（scripts/shots.sh 用）
+#[cfg(debug_assertions)]
+impl Root {
+    fn debug_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui_kit::{
+            Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+            PlatformInput,
+        };
+        let Ok(script) = std::env::var("NOOK_INPUT") else {
+            return;
+        };
+        let at =
+            |s: &str| -> Vec<f32> { s.split(',').filter_map(|v| v.trim().parse().ok()).collect() };
+        let pt = |x: f32, y: f32| gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+        cx.spawn_in(window, async move |this, cx| {
+            for step in script.split_whitespace() {
+                let wait = step
+                    .strip_prefix('w')
+                    .and_then(|n| n.parse::<f32>().ok())
+                    .unwrap_or(1.2);
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs_f32(wait))
+                    .await;
+                let step = step.to_owned();
+                // 只拿視窗、不先借 Root：派送的事件會再進 Root
+                let _ = cx.update(|window, cx| {
+                    let (kind, arg) = step.split_once(':').unwrap_or((step.as_str(), ""));
+                    let p = at(arg);
+                    let click = |window: &mut Window,
+                                 cx: &mut gpui_kit::App,
+                                 b: MouseButton,
+                                 shift: bool,
+                                 x: f32,
+                                 y: f32| {
+                        let modifiers = Modifiers {
+                            shift,
+                            ..Default::default()
+                        };
+                        let position = pt(x, y);
+                        window.dispatch_event(
+                            PlatformInput::MouseMove(MouseMoveEvent {
+                                position,
+                                pressed_button: None,
+                                modifiers,
+                            }),
+                            cx,
+                        );
+                        window.dispatch_event(
+                            PlatformInput::MouseDown(MouseDownEvent {
+                                button: b,
+                                position,
+                                modifiers,
+                                click_count: 1,
+                                first_mouse: false,
+                            }),
+                            cx,
+                        );
+                        window.dispatch_event(
+                            PlatformInput::MouseUp(MouseUpEvent {
+                                button: b,
+                                position,
+                                modifiers,
+                                click_count: 1,
+                            }),
+                            cx,
+                        );
+                    };
+                    match (kind, p.as_slice()) {
+                        ("k", _) => {
+                            if let Ok(k) =
+                                Keystroke::parse(Box::leak(arg.to_owned().into_boxed_str()))
+                            {
+                                window.dispatch_keystroke(k, cx);
+                            }
+                        }
+                        ("c", [x, y]) => click(window, cx, MouseButton::Left, false, *x, *y),
+                        ("sc", [x, y]) => click(window, cx, MouseButton::Left, true, *x, *y),
+                        ("rc", [x, y]) => click(window, cx, MouseButton::Right, false, *x, *y),
+                        // 按下、放開分兩步（中間隔一幀）：InteractiveText 這種要畫過一次才收放開
+                        ("md", [x, y]) => {
+                            for e in [
+                                PlatformInput::MouseMove(MouseMoveEvent {
+                                    position: pt(*x, *y),
+                                    pressed_button: None,
+                                    modifiers: Modifiers::default(),
+                                }),
+                                PlatformInput::MouseDown(MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position: pt(*x, *y),
+                                    modifiers: Modifiers::default(),
+                                    click_count: 1,
+                                    first_mouse: false,
+                                }),
+                            ] {
+                                window.dispatch_event(e, cx);
+                            }
+                        }
+                        // 按著左鍵移過去（md、mm、mu 分三步：分隔線這種按下後才開始聽移動的）
+                        ("mm", [x, y]) => {
+                            window.dispatch_event(
+                                PlatformInput::MouseMove(MouseMoveEvent {
+                                    position: pt(*x, *y),
+                                    pressed_button: Some(MouseButton::Left),
+                                    modifiers: Modifiers::default(),
+                                }),
+                                cx,
+                            );
+                        }
+                        // 只把滑鼠移過去：截滑過才出的按鈕
+                        ("mv", [x, y]) => {
+                            window.dispatch_event(
+                                PlatformInput::MouseMove(MouseMoveEvent {
+                                    position: pt(*x, *y),
+                                    pressed_button: None,
+                                    modifiers: Modifiers::default(),
+                                }),
+                                cx,
+                            );
+                            window.refresh();
+                        }
+                        ("mu", [x, y]) => {
+                            window.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position: pt(*x, *y),
+                                    modifiers: Modifiers::default(),
+                                    click_count: 1,
+                                }),
+                                cx,
+                            );
+                        }
+                        ("d" | "sd", [x1, y1, x2, y2]) => {
+                            let m = Modifiers {
+                                shift: kind == "sd",
+                                ..Default::default()
+                            };
+                            let (a, b) = (pt(*x1, *y1), pt(*x2, *y2));
+                            // 先移過去：按下時視窗才知道按在誰上面（不然還是上一步的位置）
+                            window.dispatch_event(
+                                PlatformInput::MouseMove(MouseMoveEvent {
+                                    position: a,
+                                    pressed_button: None,
+                                    modifiers: m,
+                                }),
+                                cx,
+                            );
+                            window.dispatch_event(
+                                PlatformInput::MouseDown(MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position: a,
+                                    modifiers: m,
+                                    click_count: 1,
+                                    first_mouse: false,
+                                }),
+                                cx,
+                            );
+                            for i in 1..=8 {
+                                let t = i as f32 / 8.;
+                                let position = pt(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
+                                window.dispatch_event(
+                                    PlatformInput::MouseMove(MouseMoveEvent {
+                                        position,
+                                        pressed_button: Some(MouseButton::Left),
+                                        modifiers: m,
+                                    }),
+                                    cx,
+                                );
+                            }
+                            window.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position: b,
+                                    modifiers: m,
+                                    click_count: 1,
+                                }),
+                                cx,
+                            );
+                        }
+                        ("shot", _) => {
+                            shot(window, arg);
+                        }
+                        // 跟 Natasha 說一句（輸入框收不到送進來的按鍵當字）
+                        ("say", _) => {
+                            let _ = this.update(cx, |r, cx| r.natasha_say(arg.to_owned(), cx));
+                        }
+                        ("quit", _) => cx.quit(),
+                        _ => {}
+                    }
+                    eprintln!("nook: NOOK_INPUT {step}");
+                    window.refresh();
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+impl Root {
+    /// `NOOK_SHOT=<檔.png>`：開 App 後等 `NOOK_SHOT_WAIT` 秒（沒寫是 10，等資料載完）把畫面存成圖就離開，正式版也認；
+    /// 配 `NOOK_OPEN` 挑頁。存不成結束碼 1（#822 試裝：沒人登入桌面的 Windows 也存得到）
+    fn snap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(file) = std::env::var("NOOK_SHOT") else {
+            return;
+        };
+        // 剛更新完跳的那個會擋住畫面；沒記成看過，下次正常開還是會跳
+        self.whats_new.clear();
+        let wait = std::env::var("NOOK_SHOT_WAIT").ok();
+        let wait = wait.and_then(|s| s.parse().ok()).unwrap_or(10);
+        cx.spawn_in(window, async move |_, cx| {
+            let ex = cx.background_executor().clone();
+            let timer = |ms| ex.timer(std::time::Duration::from_millis(ms));
+            timer(u64::saturating_mul(wait, 1000)).await;
+            let Ok(done) = cx.update(|window, _| shot(window, &file)) else {
+                std::process::exit(1);
+            };
+            // 20 秒還沒畫出一幀：當作存不成
+            for _ in 0..100 {
+                match done.try_recv() {
+                    Ok(true) => std::process::exit(0),
+                    Ok(false) => std::process::exit(1),
+                    Err(_) => timer(200).await,
+                }
+            }
+            eprintln!("nook: shot {file} 失敗：20 秒沒有畫出一幀");
+            std::process::exit(1);
+        })
+        .detach();
+    }
+}
+
+/// 把這個視窗存成圖：存好（true）、存不成（false）從回的那端拿，同時印 `nook: shot <路徑> ok／失敗：原因` 給腳本看。
+/// Mac 叫系統的 screencapture；Windows 拿自己畫好的下一幀（內嵌網頁那塊是另外的視窗，會空著）
+fn shot(window: &mut Window, file: &str) -> async_channel::Receiver<bool> {
+    let (tx, rx) = async_channel::bounded(1);
+    let name = file.to_owned();
+    save_shot(window, file, move |r| {
+        match &r {
+            Ok(()) => eprintln!("nook: shot {name} ok"),
+            Err(e) => eprintln!("nook: shot {name} 失敗：{e}"),
+        }
+        let _ = tx.try_send(r.is_ok());
+    });
+    rx
+}
+
+/// 拿自己視窗的編號叫系統的 screencapture（-o 不要陰影、-x 不出聲），等它存好才回
+#[cfg(target_os = "macos")]
+fn save_shot(window: &mut Window, file: &str, done: impl FnOnce(Result<(), String>)) {
+    use objc2::{msg_send, runtime::AnyObject};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(RawWindowHandle::AppKit(h)) = HasWindowHandle::window_handle(window).map(|h| h.as_raw())
+    else {
+        return done(Err("拿不到視窗".into()));
+    };
+    let view = h.ns_view.as_ptr().cast::<AnyObject>();
+    // SAFETY: ns_view 是 gpui 這個視窗活著的 NSView（在主執行緒拿、當場用）；NSView.window、NSWindow.windowNumber 都是唯讀屬性
+    let num: isize = unsafe {
+        let w: *mut AnyObject = msg_send![view, window];
+        if w.is_null() {
+            return done(Err("視窗還沒放上去".into()));
+        }
+        msg_send![w, windowNumber]
+    };
+    let start = std::time::SystemTime::now();
+    done(
+        match std::process::Command::new("/usr/sbin/screencapture")
+            .args(["-x", "-o", &format!("-l{num}"), file])
+            .status()
+        {
+            // 寫不進去它也回 0，看檔有沒有真的換新
+            Ok(s) if s.success() => match std::fs::metadata(file).and_then(|m| m.modified()) {
+                Ok(t) if t >= start => Ok(()),
+                _ => Err("檔沒寫出來".into()),
+            },
+            Ok(s) => Err(format!("screencapture {s}")),
+            Err(e) => Err(e.to_string()),
+        },
+    );
+}
+
+#[cfg(windows)]
+fn save_shot(
+    window: &mut Window,
+    file: &str,
+    done: impl FnOnce(Result<(), String>) + Send + 'static,
+) {
+    let file = file.to_owned();
+    gpui_windows::capture_next_frame(move |img| {
+        let saved = img.and_then(|i| Ok(i.save(&file)?));
+        done(saved.map_err(|e| e.to_string()));
+    });
+    window.refresh();
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn save_shot(_: &mut Window, _: &str, done: impl FnOnce(Result<(), String>)) {
+    done(Err("只有 Mac、Windows 版會截圖".into()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_by_width() {
+        assert_eq!(layout(1400.), Layout::Wide);
+        assert_eq!(layout(1200.), Layout::Wide);
+        assert_eq!(layout(1199.), Layout::Mid);
+        assert_eq!(layout(800.), Layout::Mid);
+        assert_eq!(layout(799.), Layout::Narrow);
+    }
+    #[test]
+    fn shortcuts_use_ctrl_off_mac() {
+        let want = if cfg!(target_os = "macos") {
+            "cmd-1"
+        } else {
+            "ctrl-1"
+        };
+        assert_eq!(k!("1"), want);
+        // 分隔線下面只有 Natasha，沒有數字鍵
+        assert_eq!(Section::ALL[6], Section::Natasha);
+    }
+}

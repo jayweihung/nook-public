@@ -1,0 +1,375 @@
+//! 各頁共用的樣子：卡片、分頁鈕和放它的凹槽、篩選鈕、小標題、空狀態。顏色只從 [`Tokens`] 拿。
+//!
+//! 排版照這幾條（#559）：
+//! - 間距是 4 的倍數；同一組裡 8、組和組之間 24。
+//! - 不用框線圍東西：卡片靠底色和很淡的影子浮起來，一列一列的靠間距；分隔線只用在同一張卡的列和列之間。
+//! - 主色只給主要的那顆鈕、選到的、讀到哪那條線。豐富的顏色留給封面、縮圖和人物。
+//! - 字重 400、500，頁名和小標題 600；小字 12 以上。
+
+use std::rc::Rc;
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::{Icon, Selectable, Sizable};
+use gpui_kit::{
+    div, hsla, point, prelude::*, rgb, rgba, Anchor, App, BoxShadow, Div, ElementId, FontWeight,
+    Hsla, Rgba, SharedString, Stateful, Window,
+};
+
+use crate::theme::{px, tx, Tokens};
+
+/// 卡片的圓角
+pub const CARD_R: f32 = 12.;
+
+/// 淡淡的一層色（選到的底、標籤底）
+pub fn tint(c: u32, a: u8) -> Rgba {
+    rgba((c << 8) | a as u32)
+}
+
+/// 卡片：沒有框線。淺色靠一圈很淡的邊和影子浮起來，深色靠底色亮一階
+pub fn card(t: &Tokens) -> Div {
+    let d = div().rounded(px(CARD_R)).bg(rgb(t.card));
+    if t.dark {
+        return d;
+    }
+    let fg = |a: f32| Hsla::from(rgb(t.fg)).opacity(a);
+    d.shadow(vec![
+        BoxShadow::new(px(0.), px(0.), fg(0.07)).spread_radius(px(1.)),
+        BoxShadow::new(px(0.), px(1.), fg(0.05)).blur_radius(px(3.)),
+    ])
+}
+
+/// 滑到可以按的卡片上
+pub fn card_hover(t: &Tokens) -> Vec<BoxShadow> {
+    let c = if t.dark {
+        hsla(0., 0., 0., 0.45)
+    } else {
+        Hsla::from(rgb(t.fg)).opacity(0.14)
+    };
+    vec![BoxShadow {
+        color: c,
+        offset: point(px(0.), px(4.)),
+        blur_radius: px(16.),
+        spread_radius: px(0.),
+        inset: false,
+    }]
+}
+
+/// 放一排分頁鈕的凹槽
+pub fn well(t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.))
+        .p(px(3.))
+        .rounded(px(9.))
+        .bg(rgb(t.hover))
+}
+
+/// 凹槽裡的一顆：選到的浮起來
+pub fn tab(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+    t: &Tokens,
+) -> Button {
+    let b = Button::new(id)
+        .ghost()
+        .small()
+        .rounded(ButtonRounded::Size(px(7.)))
+        .h(px(24.))
+        .px(px(11.))
+        .label(label)
+        .selected(on);
+    if on {
+        b.bg(rgb(if t.dark { t.sel } else { t.card }))
+            .text_color(rgb(t.fg))
+            .shadow_sm()
+    } else {
+        b.text_color(rgb(t.muted))
+    }
+}
+
+/// 篩選鈕：選到的墊一層底，沒選的只有字
+pub fn chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+    t: &Tokens,
+) -> Button {
+    let b = Button::new(id)
+        .ghost()
+        .xsmall()
+        .rounded(ButtonRounded::Size(px(14.)))
+        .h(px(28.))
+        .px(px(12.))
+        .label(label)
+        .selected(on);
+    if on {
+        b.bg(rgb(t.sel)).text_color(rgb(t.fg))
+    } else {
+        b.text_color(rgb(t.muted))
+    }
+}
+
+/// 一段的小標題
+pub fn heading(s: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(tx(15.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(s.into())
+}
+
+/// 一排篩選：左邊固定寬的名字，右邊的鈕可以換行
+pub fn filters(name: &'static str, name_w: f32, t: &Tokens) -> Div {
+    div().flex().items_start().child(
+        div()
+            .w(px(name_w))
+            .h(px(28.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .text_size(tx(12.))
+            .text_color(rgb(t.muted))
+            .child(name),
+    )
+}
+
+/// [`filters`] 右邊放鈕的那塊
+pub fn wrap() -> Div {
+    div().flex_1().min_w_0().flex().flex_wrap().gap(px(4.))
+}
+
+/// 沒東西、拿不到：圖示、一句話、（可以做什麼）；要按鈕就接著 `.child(…)`
+pub fn empty(
+    icon: Lucide,
+    title: impl Into<SharedString>,
+    hint: Option<SharedString>,
+    t: &Tokens,
+) -> Div {
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(8.))
+        .py(px(64.))
+        .child(
+            div()
+                .size(px(56.))
+                .mb(px(8.))
+                .rounded_full()
+                .bg(rgb(t.hover))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgb(t.muted))
+                .child(Icon::new(icon).size(px(24.))),
+        )
+        .child(
+            div()
+                .text_size(tx(15.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(title.into()),
+        )
+        .children(hint.map(|h| {
+            div()
+                .max_w(px(420.))
+                .text_center()
+                .text_size(tx(13.))
+                .text_color(rgb(t.muted))
+                .child(h)
+        }))
+}
+
+/// 可以按的一列：沒有框，滑到才墊一層底。放它的清單往左右各讓 12，字才跟標題對齊
+pub fn row(id: impl Into<ElementId>, t: &Tokens) -> Stateful<Div> {
+    let hover = rgb(t.hover);
+    div()
+        .id(id)
+        .flex_none()
+        .p(px(12.))
+        .rounded(px(10.))
+        .hover(move |s| s.bg(hover))
+}
+
+/// 一列的動作：平常淡淡的（鍵盤走過來還看得到），滑到 `group` 那一列才清楚
+pub fn actions(group: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(2.))
+        .opacity(0.5)
+        .group_hover(group, |s| s.opacity(1.))
+}
+
+/// 小圓點：來源、狀態
+pub fn dot(c: u32) -> Div {
+    div().flex_none().size(px(7.)).rounded_full().bg(rgb(c))
+}
+
+/// 提示的外框：一條或好幾條 [`note`] 放一組
+pub fn notes(t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_none()
+        .self_start()
+        .max_w_full()
+        .py(px(4.))
+        .rounded(px(10.))
+        .bg(rgb(t.hover))
+}
+
+/// 一條提示：小圖示、一句話；關閉鈕接著 `.child(…)`
+pub fn note(icon: impl Into<Icon>, color: u32, text: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .pl(px(12.))
+        .pr(px(6.))
+        .py(px(4.))
+        .text_size(tx(13.))
+        .child(icon.into().size(px(15.)).flex_none().text_color(rgb(color)))
+        .child(div().flex_1().min_w_0().child(text.into()))
+}
+
+/// 名字第一個字的小圓章（老師、線的頭像）；同一個名字永遠同一色（圖表那六色輪流）
+pub fn seal(name: &str, size: f32, t: &Tokens) -> Div {
+    let h = name.bytes().fold(2_166_136_261u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(16_777_619)
+    });
+    let c = [
+        t.series1, t.series2, t.series3, t.series4, t.series5, t.series6,
+    ][h as usize % 6];
+    div()
+        .size(px(size))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(tint(c, 0x30))
+        .text_size(tx(size * 0.48))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(t.fg))
+        .children(name.chars().next().map(|c| c.to_string()))
+}
+
+/// 長段文字切到 `lines` 行、補「…」；`line` 是一行放幾個中文字（還沒量到寬度就給 0 以下，不切）。
+/// gpui 的 line_clamp 用主字型量中文，量得太窄，「…」會畫到框外，所以先自己切
+pub fn clip(s: &str, line: f32, lines: u8) -> String {
+    // 每行折行時最多空一兩個字，最後留一個給「…」
+    let room = (line - 1.5) * f32::from(lines) - 1.;
+    let mut used = 0.;
+    let end = s.char_indices().find(|&(_, c)| {
+        used += match c {
+            ' ' => 0.3,
+            c if c.is_ascii() => 0.58,
+            _ => 1.,
+        };
+        used > room
+    });
+    match end {
+        Some((i, _)) if room > 0. => format!("{}…", s[..i].trim_end()),
+        _ => s.to_owned(),
+    }
+}
+
+/// 滑到 `group` 那張卡片上才出的鈕；鍵盤走到它時也看得到
+pub fn reveal(b: Button, group: &'static str) -> Button {
+    b.opacity(0.)
+        .group_hover(group, |s| s.opacity(1.))
+        .focus_visible(|s| s.opacity(1.))
+}
+
+/// 要注意的一行：小圖示、一句話、淡底；要按鈕就接著 `.child(…)`
+pub fn alert(s: impl Into<SharedString>, t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(8.))
+        .bg(tint(t.warn, 0x1a))
+        .text_size(tx(13.))
+        .child(
+            Icon::new(Lucide::TriangleAlert)
+                .size(px(14.))
+                .flex_none()
+                .text_color(rgb(t.warn)),
+        )
+        .child(div().flex_1().min_w_0().child(s.into()))
+}
+
+/// 排序：一顆鈕寫現在怎麼排，按了出選單（方向鍵、Enter 也能選）
+pub fn sort_menu(
+    id: &'static str,
+    labels: Vec<impl Into<SharedString>>,
+    on: usize,
+    pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+    t: &Tokens,
+) -> impl IntoElement {
+    let pick = Rc::new(pick);
+    let labels: Vec<SharedString> = labels.into_iter().map(Into::into).collect();
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(Lucide::ArrowDownWideNarrow)
+        .label(labels.get(on).cloned().unwrap_or_default())
+        .dropdown_caret(true)
+        .tooltip("換排序")
+        .text_color(rgb(t.muted))
+        .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+            for (i, label) in labels.iter().enumerate() {
+                let pick = pick.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .checked(i == on)
+                        .on_click(move |_, window, cx| pick(i, window, cx)),
+                );
+            }
+            menu
+        })
+}
+
+/// 閱讀頁的鍵盤捲動：PageDown／空白往下一頁、PageUp／Shift＋空白往上、Home／End 到頭尾。
+/// gpui 的捲動區本身不接鍵盤；有接到回 true
+pub fn page_keys(h: &gpui_kit::ScrollHandle, key: &str, shift: bool) -> bool {
+    let view = h.bounds().size.height;
+    let max = h.max_offset().y;
+    let y = -h.offset().y;
+    let page = (view - gpui_kit::px(48.)).max(view * 0.5);
+    let to = match key {
+        "pagedown" => y + page,
+        "space" if !shift => y + page,
+        "pageup" => y - page,
+        "space" => y - page,
+        "home" => gpui_kit::px(0.),
+        "end" => max,
+        _ => return false,
+    };
+    let to = to.max(gpui_kit::px(0.)).min(max);
+    h.set_offset(gpui_kit::point(h.offset().x, -to));
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clip;
+
+    #[test]
+    fn clip_long_text() {
+        let s = "字".repeat(30);
+        assert_eq!(clip(&s, 11.5, 2), format!("{}…", "字".repeat(19)));
+        assert_eq!(clip("短的", 11.5, 2), "短的");
+        assert_eq!(clip(&s, -2., 2), s);
+    }
+}

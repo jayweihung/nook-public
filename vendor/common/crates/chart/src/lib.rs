@@ -1,0 +1,23 @@
+//! common-chart：lightweight-charts v5.3.0（Apache-2.0，TradingView）算圖層的 Rust 移植。
+//! 見同資料夾 LICENSE、NOTICE。
+pub mod bubbles;
+pub mod category;
+pub mod chart;
+pub mod formatters;
+pub mod gauge;
+pub mod grid;
+pub mod heatmap;
+pub mod helpers;
+pub mod hit_test;
+pub mod holdings;
+pub mod horizon;
+pub mod model;
+pub mod pnl;
+pub mod render;
+pub mod rrg;
+pub mod sankey;
+pub mod scatter;
+pub mod sparkline;
+pub mod stack;
+pub mod treemap;
+pub mod waterfall;

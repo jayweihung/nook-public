@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 影音在背景播（PlayerService）；媒體播放的通知不用另外要通知權限 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Natasha 按住說話：第一次按才問；只在按著時錄、存在記憶體，不寫檔（設計稿 §6） -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- allowBackup=false：金鑰（Keystore 加密的密文）和書的快取不進雲端備份 -->
+    <application
+        android:label="Nook"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:theme="@style/Theme.Nook"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:enableOnBackInvokedCallback="true"
+        android:supportsRtl="false">
+        <!-- 摺開、摺合、轉向不重建，只重新排版（設計稿 §3.2），WebView 和讀到哪都留著 -->
+        <activity
+            android:name=".NookActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|density|keyboard|keyboardHidden|navigation">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- 一鍵授權：網站按同意後用 intent 指定 package org.quarktech.nook 導回這裡（照 qt-android，後端 PR #5894）；
+                 指定了 package 就不經 App Link 驗證，不用 autoVerify、assetlinks 也不用放指紋 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="www.quarktech.org" android:path="/api/v1/trend/link/nook/done" />
+            </intent-filter>
+        </activity>
+        <!-- 影音播放（Media3）：exported 是讓系統的通知列、鎖屏、藍牙接得到；別的 App 在 onConnect 擋掉 -->
+        <service
+            android:name=".PlayerService"
+            android:exported="true"
+            android:foregroundServiceType="mediaPlayback">
+            <intent-filter>
+                <action android:name="androidx.media3.session.MediaSessionService" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

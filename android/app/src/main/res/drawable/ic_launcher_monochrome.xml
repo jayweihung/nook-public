@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 主題圖示（Android 13+）用的單色層：只看透明度，系統自己上色 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="1024" android:viewportHeight="1024">
+    <group android:pivotX="512" android:pivotY="512" android:scaleX="0.75" android:scaleY="0.75" android:translateY="-27">
+        <path android:fillColor="#FFFFFFFF" android:fillType="evenOdd"
+            android:pathData="M292,812V476a220,220 0,0 1,440 0v336zM340,812V484a172,172 0,0 1,344 0v328z"/>
+        <path android:fillColor="#FFFFFFFF" android:pathData="M506,738c-50,-31 -104,-36 -144,-26v78c40,-10 94,-4 144,27zM518,738c50,-31 104,-36 144,-26v78c-40,-10 -94,-4 -144,27z"/>
+        <path android:fillColor="#FFFFFFFF" android:pathData="M272,800h480a20,20 0,0 1,0 40h-480a20,20 0,0 1,0 -40z"/>
+    </group>
+</vector>

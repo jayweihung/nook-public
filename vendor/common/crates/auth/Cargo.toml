@@ -1,0 +1,21 @@
+[package]
+name = "common-auth"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "QuarkTech 登入拿 qtk_ 金鑰（PKCE S256＋state、loopback 回呼）；qt-app 和 Nook 共用"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3.5", default-features = false, features = ["json", "rustls"] }
+base64 = "0.22"
+getrandom = "0.3"
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+socket2 = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+# 電腦版金鑰放系統保管（store.rs）：Windows 認證管理員用 keyring；Mac 走 /usr/bin/security、Linux 走 secret-tool（不用連 libdbus）
+keyring = { version = "3", features = ["windows-native"] }

@@ -1,0 +1,930 @@
+//! Natasha 對話（設計稿 v5 §5）：打網頁 /knowledge/agents/chief 同一組端點，桌面和 Android 共用。
+//!
+//! 一輪：（按住說話 → `listen` 轉成字）→ `say` 拿 job → 每秒 `live` 拿寫到哪 → 不是 pending／running 就 `finish`。
+//! 寫出來的字由 [`Speech`] 切句，一句一句 `tts`（audio/L16）念；念稿中再說話就 `interrupt`。
+//! App 只帶「在看什麼」的 id 和位置（[`Seeing`]），書的原文、選的字只放 `selection`，不拼進對話本文。
+//! 金鑰要有 natasha scope（而且帳號是管理員）；聽寫、念稿 GPU 掛了回 503，畫面改打字，不送外部語音服務。
+
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::time::Duration;
+use ureq::http::Response;
+use ureq::Body;
+
+use crate::api::{check, ApiError, Client, Result};
+
+/// 對話串裡 Natasha 那一方的 `from`（後端 runs.MANAGER_KEY）
+pub const NATASHA: &str = "manager.chief";
+/// 一句話的上限（後端 SAY_MAX）
+pub const SAY_MAX: usize = 2000;
+/// 整份字幕的上限（後端 SeenMedia.transcript）
+pub const TRANSCRIPT_MAX: usize = 40_000;
+/// 晶片頁開著的內容的上限（後端 SeenChip.text，#838）
+pub const CHIP_TEXT_MAX: usize = 24_000;
+/// 念稿一次的上限（後端 SayIn.text）
+pub const TTS_MAX: usize = 200;
+/// 聽寫一次的上限（後端 LISTEN_MAX_BYTES，約 60 秒 16kHz 單聲道 WAV）
+pub const LISTEN_MAX: usize = 2 * 1024 * 1024;
+/// 錄音最長秒數（設計稿 §5：60 秒）
+pub const RECORD_MAX_S: usize = 60;
+/// 聽寫送的取樣率
+pub const LISTEN_RATE: u32 = 16_000;
+/// 模型檔下載上限（現在約 17MB）
+pub const MAX_AVATAR_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 「在看什麼」（後端 chief.Seeing）：只帶 id 和位置；送出前 [`Seeing::fit`] 照後端的長度上限截
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct Seeing {
+    /// library | reader | media | wiki | trend | chip | natasha | classroom
+    pub screen: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub book: Option<BookAt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaAt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wiki: Option<WikiAt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trend: Option<TrendAt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chip: Option<ChipAt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lesson: Option<LessonAt>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub visible: Vec<String>,
+}
+
+/// 上課畫面（後端 SeenLesson，#778）：哪位老師、哪一張（同舉手的 slide_key）、正在講第幾句（0 起算）；課的內容由後端照 id 讀
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct LessonAt {
+    pub tutor: String,
+    pub slide_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sentence: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct BookAt {
+    pub id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cfi: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct MediaAt {
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    /// 整份字幕，整理重點才帶
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct WikiAt {
+    pub slug: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct TrendAt {
+    pub tab: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+}
+
+/// 晶片頁開著的檔（後端 SeenChip）：設計名、檔名、亮的那行、波形游標時間、勾著的圖層，
+/// 內容寫成字放 `text`（`chip_text`；波形、電路圖、版圖、本機的檔後端讀不到）
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct ChipAt {
+    pub design: String,
+    pub file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    /// 波形游標的模擬時間，照波形的單位寫好（`wave::fmt_time`，例 "125 ns"）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wave_at: Option<String>,
+    /// 版圖勾著顯示的圖層名
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+fn cut(s: &mut Option<String>, max: usize) {
+    if let Some(v) = s {
+        if let Some((i, _)) = v.char_indices().nth(max) {
+            v.truncate(i);
+        }
+    }
+}
+
+impl Seeing {
+    /// 照後端 Seeing 的上限截（超過整個 say 會被 422）：selection 2000 字、cfi 太長就不帶、頁碼 1..=100000、
+    /// slug 300、晶片設計名 64／檔名 200／行號 1..=1000000／游標時間 40／圖層 64 個各 60 字／內容 24000 字、visible 最多 50 個、每個 100 字；空的 id 拿掉整塊
+    pub fn fit(mut self) -> Seeing {
+        if let Some(b) = &mut self.book {
+            cut(&mut b.selection, SAY_MAX);
+            if b.cfi.as_ref().is_some_and(|c| c.chars().count() > 500) {
+                b.cfi = None;
+            }
+            b.page = b.page.filter(|p| (1..=100_000).contains(p));
+        }
+        self.book = self.book.filter(|b| b.id >= 1);
+        if let Some(m) = &mut self.media {
+            cut(&mut m.selection, SAY_MAX);
+            cut(&mut m.transcript, TRANSCRIPT_MAX);
+            m.position_ms = m.position_ms.map(|p| p.clamp(0, 86_400_000));
+        }
+        self.media = self
+            .media
+            .filter(|m| (1..=64).contains(&m.id.chars().count()));
+        if let Some(w) = &mut self.wiki {
+            cut(&mut w.selection, SAY_MAX);
+        }
+        self.wiki = self
+            .wiki
+            .filter(|w| (1..=300).contains(&w.slug.chars().count()));
+        if let Some(t) = &mut self.trend {
+            cut(&mut t.report, 200);
+        }
+        self.trend = self
+            .trend
+            .filter(|t| (1..=40).contains(&t.tab.chars().count()));
+        if let Some(c) = &mut self.chip {
+            cut(&mut c.selection, SAY_MAX);
+            cut(&mut c.text, CHIP_TEXT_MAX);
+            c.line = c.line.filter(|l| (1..=1_000_000).contains(l));
+            c.wave_at = (c.wave_at.take()).filter(|w| (1..=40).contains(&w.chars().count()));
+            c.layers.retain(|l| (1..=60).contains(&l.chars().count()));
+            c.layers.truncate(64);
+        }
+        self.chip = self.chip.filter(|c| {
+            (1..=64).contains(&c.design.chars().count())
+                && (1..=200).contains(&c.file.chars().count())
+        });
+        if let Some(l) = &mut self.lesson {
+            cut(&mut l.selection, SAY_MAX);
+            l.sentence = l.sentence.filter(|n| *n <= 10_000);
+        }
+        self.lesson = self.lesson.filter(|l| {
+            (1..=32).contains(&l.tutor.chars().count())
+                && (1..=64).contains(&l.slide_key.chars().count())
+        });
+        self.visible.truncate(50);
+        self.visible
+            .retain(|v| !v.is_empty() && v.chars().count() <= 100);
+        self
+    }
+}
+
+/// 對話串的一則（chief 頁的 `chat`；只收畫面用得到的）
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Line {
+    pub id: i64,
+    pub from: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub at: Option<String>,
+}
+
+impl Line {
+    pub fn hers(&self) -> bool {
+        self.from == NATASHA
+    }
+}
+
+/// 收尾了，她最後沒有一則、也沒寫到半句的時候畫面講的話（不講看起來像沒送出，站長 12/18 23:25）
+pub const NO_REPLY: &str = "她這輪沒回成（後端沒寫出字），再說一次試試";
+
+/// 收尾後的對話串最後不是她、寫到的也是空的：後端那輪沒寫出字（失敗、逾時、找不到那輪）
+pub fn no_reply(chat: &[Line], tail: &str) -> bool {
+    tail.trim().is_empty() && !chat.last().is_some_and(Line::hers)
+}
+
+/// 打開時要的：最近 30 則（舊的在前）和還在寫的那一輪
+#[derive(Debug, Clone, Deserialize)]
+pub struct Chat {
+    #[serde(default)]
+    pub chat: Vec<Line>,
+    #[serde(default)]
+    pub live: Option<LiveJob>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LiveJob {
+    pub job: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Said {
+    /// 你那一則的 id
+    pub id: i64,
+    /// None：排不進去，她下次醒來才回
+    pub job: Option<i64>,
+}
+
+/// `live/{job}` 和 `finish` 的回應
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Live {
+    pub status: String,
+    #[serde(default)]
+    pub partial: String,
+    #[serde(default)]
+    pub mood: Option<String>,
+    /// 她正在查的（搜尋字、在讀的頁）
+    #[serde(default)]
+    pub searching: Vec<String>,
+    #[serde(default)]
+    pub reading: Vec<String>,
+    /// 她被額度擋住、這輪不會醒（後端 #6042，排隊／寫的時候才帶）
+    #[serde(default)]
+    pub paused: Option<Paused>,
+}
+
+/// 後端寫好的一句（「暫停中，約…恢復」），照著顯示；reason、until 畫面用不到不收
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Paused {
+    #[serde(default)]
+    pub words: String,
+}
+
+impl Live {
+    /// 等的時候「…」下面那一行：暫停中優先（不然看起來像沒送出），再來是在查什麼
+    pub fn looking(&self) -> Option<String> {
+        if let Some(p) = self.paused.as_ref().filter(|p| !p.words.is_empty()) {
+            return Some(p.words.clone());
+        }
+        let l: Vec<&str> = self
+            .searching
+            .iter()
+            .chain(&self.reading)
+            .map(String::as_str)
+            .collect();
+        (!l.is_empty()).then(|| format!("在查：{}", l.join("、")))
+    }
+
+    /// 還在排或在寫；其他（done、failed、cancelled、missing）都要 `finish` 收尾
+    pub fn writing(&self) -> bool {
+        matches!(self.status.as_str(), "pending" | "running")
+    }
+}
+
+impl Client {
+    /// 對話串和還在寫的那一輪（chief 整頁；其他欄位不收）
+    pub fn chat(&self) -> Result<Chat> {
+        self.get_json("/knowledge/agents/chief", &[])
+    }
+
+    /// 說一句；她還在回上一句的話後端先打斷那句
+    pub fn say(&self, text: &str, seeing: Seeing) -> Result<Said> {
+        let text = text.trim();
+        if text.is_empty() || text.chars().count() > SAY_MAX {
+            return Err(ApiError::Parse(format!("一句要 1–{SAY_MAX} 字")));
+        }
+        let body = serde_json::json!({ "text": text, "context": seeing.fit() });
+        Ok(check(self.post("/knowledge/agents/chief/say", &body)?)?
+            .body_mut()
+            .read_json()?)
+    }
+
+    pub fn live(&self, job: i64) -> Result<Live> {
+        self.get_json(&format!("/knowledge/agents/chief/live/{job}"), &[])
+    }
+
+    /// 寫完了：存成一則，回最後的狀態
+    pub fn finish(&self, job: i64) -> Result<Live> {
+        let path = format!("/knowledge/agents/chief/live/{job}/finish");
+        Ok(check(self.post(&path, &serde_json::json!({}))?)?
+            .body_mut()
+            .read_json()?)
+    }
+
+    /// 打斷：還在排就取消，在寫就把寫到的存成一則（「（被你打斷）」）；打兩次沒關係
+    pub fn interrupt(&self, job: i64) -> Result<()> {
+        let path = format!("/knowledge/agents/chief/live/{job}/interrupt");
+        check(self.post(&path, &serde_json::json!({}))?)?;
+        Ok(())
+    }
+
+    /// 聽寫：16kHz 單聲道 WAV（[`wav`] 包好的）。GPU 不通回 `Http(503)`，畫面改打字
+    pub fn listen(&self, wav: &[u8]) -> Result<String> {
+        if wav.len() > LISTEN_MAX {
+            return Err(ApiError::TooLarge(LISTEN_MAX as u64));
+        }
+        const B: &str = "nook-listen-7f3a9c";
+        let mut body = format!(
+            "--{B}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"say.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(wav);
+        body.extend_from_slice(format!("\r\n--{B}--\r\n").as_bytes());
+        let resp = self
+            .agent()
+            .post(self.url("/knowledge/agents/listen"))
+            .header("Authorization", self.bearer()?)
+            .header("Content-Type", format!("multipart/form-data; boundary={B}"))
+            .config()
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .build()
+            .send(&body[..])?;
+        #[derive(Deserialize)]
+        struct Heard {
+            text: String,
+        }
+        let h: Heard = check(resp)?.body_mut().read_json()?;
+        Ok(h.text)
+    }
+
+    /// 念一句（≤200 字）：回 (取樣率, 一路讀進來的 s16le 單聲道)。念稿沒醒會等它醒（最多 40 秒）
+    pub fn tts(&self, text: &str) -> Result<(u32, Box<dyn Read + Send>)> {
+        self.tts_as(None, text)
+    }
+
+    /// 同 [`Client::tts`]，`tutor` 有給就用那位老師的聲音（#603：同一支 /say 帶 voice=tutor.<id>；
+    /// 還沒有聲音、GPU 用不了都回 503，名冊外 422，每分鐘超過 30 句 429）
+    pub fn tts_as(&self, tutor: Option<&str>, text: &str) -> Result<(u32, Box<dyn Read + Send>)> {
+        let mut body = serde_json::json!({ "text": text, "wake": true, "stream": true });
+        if let Some(t) = tutor {
+            body["voice"] = format!("tutor.{t}").into();
+        }
+        let resp = self
+            .agent()
+            .post(self.url("/knowledge/agents/say"))
+            .header("Authorization", self.bearer()?)
+            .config()
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            // 一句 ≤200 字，串流卡住最多等這麼久（不然念稿執行緒跟著卡，審查 a25f480）
+            .timeout_recv_body(Some(Duration::from_secs(120)))
+            .build()
+            .send_json(body)?;
+        let resp = no_voice(resp)?;
+        let resp = check(resp)?;
+        let h = |k| resp.headers().get(k).and_then(|v| v.to_str().ok());
+        if !h("content-type").is_some_and(|t| t.starts_with("audio/L16")) {
+            return Err(ApiError::Parse("念稿回的不是 audio/L16".into()));
+        }
+        if h("x-channels").is_some_and(|c| c.trim() != "1") {
+            return Err(ApiError::Parse("念稿回的不是單聲道".into()));
+        }
+        // shortcut: 沒帶 X-Sample-Rate 時照語音服務現在的 24kHz，後端改了要跟著改
+        let rate = h("x-sample-rate")
+            .and_then(|r| r.trim().parse().ok())
+            .filter(|r| (8_000..=96_000).contains(r))
+            .unwrap_or(24_000);
+        Ok((rate, Box::new(resp.into_body().into_reader())))
+    }
+
+    /// 人物模型（VRM；tutor 給老師 id，None＝Natasha）：授權不可再散佈，只存 App 私人資料夾，不匯出
+    pub fn avatar(&self, tutor: Option<&str>) -> Result<Vec<u8>> {
+        let path = format!("/knowledge/agents/{}/avatar", avatar_key(tutor));
+        let resp = self
+            .agent()
+            .get(self.url(&path))
+            .header("Authorization", self.bearer()?)
+            .config()
+            // 最多 64MB：跟書一樣給大檔的上限，慢網路才下得完
+            .timeout_recv_body(Some(crate::api::BIG_BODY))
+            .build()
+            .call()?;
+        let mut out = Vec::new();
+        crate::api::copy_limited(check(resp)?, &mut out, MAX_AVATAR_BYTES)?;
+        Ok(out)
+    }
+}
+
+/// 人物的 key（後端 AVATARS 的）：網址和存檔名都用它，老師 id 只留英數、- 和 _
+pub fn avatar_key(tutor: Option<&str>) -> String {
+    tutor.map_or("manager.chief".into(), |t| {
+        format!("tutor.{}", crate::classroom::url_seg(t))
+    })
+}
+
+/// 句子結尾
+fn ends(c: char) -> bool {
+    matches!(c, '。' | '！' | '？' | '!' | '?' | '；' | ';' | '\n' | '…')
+}
+
+/// `[文字](網址)` 從 `](` 的 `(` 起：網址收在哪（byte，含右括號）。括號要成對（epubcfi 裡有）
+enum Dest {
+    End(usize),
+    /// 串流還沒寫到右括號
+    Open,
+    /// 不是連結：網址裡不會有空白
+    No,
+}
+
+fn dest(s: &str) -> Dest {
+    let mut deep = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => deep += 1,
+            ')' if deep == 1 => return Dest::End(i + 1),
+            ')' => deep -= 1,
+            c if c.is_whitespace() => return Dest::No,
+            _ => {}
+        }
+    }
+    Dest::Open
+}
+
+/// 念的時候不要念出來的：連結的網址（只念連結的字）、markdown 記號
+fn speakable(s: &str) -> String {
+    let mut text = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find("](") {
+        text.push_str(&rest[..i]);
+        rest = match dest(&rest[i + 1..]) {
+            Dest::End(n) => &rest[i + 1 + n..],
+            _ => &rest[i + 1..],
+        };
+    }
+    text.push_str(rest);
+    let text = text
+        .chars()
+        .filter(|c| !matches!(c, '*' | '#' | '`' | '_' | '>' | '[' | ']'))
+        .collect::<String>();
+    let text = text.trim();
+    // 清單的「- 」
+    text.strip_prefix("- ").unwrap_or(text).trim().to_string()
+}
+
+/// 老師還沒有聲音：後端回 503 {detail:{reason:"no_voice"}}，交回 `Refused(503, "no_voice")` 跟 GPU 用不了分開寫
+fn no_voice(mut resp: Response<Body>) -> Result<Response<Body>> {
+    if resp.status().as_u16() != 503 {
+        return Ok(resp);
+    }
+    let v = resp
+        .body_mut()
+        .with_config()
+        .limit(64 * 1024)
+        .read_json::<serde_json::Value>()
+        .unwrap_or_default();
+    let d = v.get("detail").unwrap_or(&v);
+    Err(match d.get("reason").and_then(|r| r.as_str()) {
+        Some("no_voice") => ApiError::Refused(503, "no_voice".into()),
+        _ => ApiError::Http(503),
+    })
+}
+
+/// 超過念稿上限的一句：在上限內最後一個逗號切，沒有就硬切（後端超過上限回 422）
+pub fn chunks(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while rest.chars().count() > TTS_MAX {
+        let end = rest
+            .char_indices()
+            .nth(TTS_MAX)
+            .map_or(rest.len(), |(i, _)| i);
+        let at = rest[..end]
+            .rfind(['，', ',', '、', '：', ':', ' '])
+            .map(|i| i + rest[i..].chars().next().map_or(1, char::len_utf8))
+            .filter(|&i| i > 0)
+            .unwrap_or(end);
+        out.push(rest[..at].trim().to_string());
+        rest = &rest[at..];
+    }
+    out.push(rest.trim().to_string());
+    out
+}
+
+/// 串流中的回覆一路切成可以念的句子：`feed` 每次給到目前為止的全文，回新寫完的句子；
+/// `done` 時連最後沒句號的那段也交出來。英文的 `.` 後面要有空白才算一句
+#[derive(Debug, Default)]
+pub struct Speech {
+    /// 已經切出去的位置（byte）
+    taken: usize,
+}
+
+impl Speech {
+    pub fn feed(&mut self, text: &str, done: bool) -> Vec<String> {
+        // 後端只會越寫越長；不是同一段（重新開始、被改寫）就從頭
+        if self.taken > text.len() || !text.is_char_boundary(self.taken) {
+            self.taken = 0;
+        }
+        let rest = &text[self.taken..];
+        let mut out = Vec::new();
+        let mut start = 0;
+        // 連結的網址裡也有 `!` `?`（epubcfi、https），整段跳過不斷句
+        let mut skip = 0;
+        let mut it = rest.char_indices().peekable();
+        while let Some((i, c)) = it.next() {
+            if i < skip {
+                continue;
+            }
+            let end = i + c.len_utf8();
+            if c == ']' && rest[end..].starts_with('(') {
+                match dest(&rest[end..]) {
+                    Dest::End(n) => skip = end + n,
+                    Dest::Open if !done => break,
+                    _ => {}
+                }
+                continue;
+            }
+            // 清單的「1.」不是一句：前面要有字
+            let stop = ends(c)
+                || (c == '.'
+                    && it.peek().is_some_and(|(_, n)| n.is_whitespace())
+                    && rest[start..i].chars().any(char::is_alphabetic));
+            // 連續的結尾符號（「？！」「……」）算同一句
+            if stop && !it.peek().is_some_and(|&(_, n)| ends(n)) {
+                out.push(&rest[start..end]);
+                start = end;
+            }
+        }
+        if done && start < rest.len() {
+            out.push(&rest[start..]);
+            start = rest.len();
+        }
+        self.taken += start;
+        out.into_iter()
+            .map(speakable)
+            .filter(|s| s.chars().any(char::is_alphanumeric))
+            .flat_map(|s| chunks(&s))
+            .collect()
+    }
+}
+
+/// 16kHz 單聲道 s16 → WAV（聽寫送這個；60 秒約 1.9MB，在 2MB 上限內，不另外壓 opus）
+pub fn wav(samples: &[i16]) -> Vec<u8> {
+    let data = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // 單聲道
+    out.extend_from_slice(&LISTEN_RATE.to_le_bytes());
+    out.extend_from_slice(&(LISTEN_RATE * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data.to_le_bytes());
+    for s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+/// 麥克風給的（任意取樣率、交錯多聲道 f32）→ 16kHz 單聲道 s16：聲道取平均、線性內插
+pub fn to_listen(input: &[f32], rate: u32, channels: usize) -> Vec<i16> {
+    let channels = channels.max(1);
+    let mono: Vec<f32> = input
+        .chunks(channels)
+        .map(|f| f.iter().sum::<f32>() / f.len() as f32)
+        .collect();
+    if mono.is_empty() || rate == 0 {
+        return Vec::new();
+    }
+    let step = rate as f64 / LISTEN_RATE as f64;
+    let n = ((mono.len() as f64) / step).floor() as usize;
+    (0..n)
+        .map(|k| {
+            let x = k as f64 * step;
+            let i = x as usize;
+            let f = (x - i as f64) as f32;
+            let a = mono[i];
+            let b = *mono.get(i + 1).unwrap_or(&a);
+            ((a + (b - a) * f).clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+        })
+        .collect()
+}
+
+/// 一段 s16 的音量（RMS，0–1）：念稿時每 1/30 秒給人物的嘴
+pub fn rms(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = samples.iter().map(|&s| (s as f64 / 32768.0).powi(2)).sum();
+    (sum / samples.len() as f64).sqrt() as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 暫停中先講() {
+        let l: Live = serde_json::from_str(
+            r#"{"status":"pending","searching":["x"],"paused":{"reason":"AI 用量用完了","until":"2026-12-23T10:00:00+08:00","words":"暫停中，約 4 天後恢復"}}"#,
+        )
+        .unwrap();
+        assert_eq!(l.looking().as_deref(), Some("暫停中，約 4 天後恢復"));
+        let l: Live =
+            serde_json::from_str(r#"{"status":"running","searching":["x"],"reading":["y"]}"#)
+                .unwrap();
+        assert_eq!(l.looking().as_deref(), Some("在查：x、y"));
+        let l: Live = serde_json::from_str(r#"{"status":"running"}"#).unwrap();
+        assert_eq!(l.looking(), None);
+    }
+
+    #[test]
+    fn 收尾沒回才講() {
+        let l = |from: &str| Line {
+            id: 1,
+            from: from.into(),
+            body: "x".into(),
+            at: None,
+        };
+        assert!(no_reply(&[l("jay")], ""));
+        assert!(no_reply(&[], " "));
+        assert!(!no_reply(&[l("jay")], "寫到一半"));
+        assert!(!no_reply(&[l("jay"), l(NATASHA)], ""));
+    }
+
+    #[test]
+    fn 串流一路切句() {
+        let mut s = Speech::default();
+        assert!(s.feed("你好", false).is_empty());
+        assert_eq!(s.feed("你好。這本", false), ["你好。"]);
+        assert_eq!(
+            s.feed("你好。這本書在講什麼？！還有", false),
+            ["這本書在講什麼？！"]
+        );
+        assert_eq!(
+            s.feed("你好。這本書在講什麼？！還有 **一點**", true),
+            ["還有 一點"]
+        );
+        assert!(s
+            .feed("你好。這本書在講什麼？！還有 **一點**", true)
+            .is_empty());
+    }
+
+    #[test]
+    fn 英文句點後面要空白_純符號不念() {
+        let mut s = Speech::default();
+        assert_eq!(s.feed("3.14 is pi. Next", false), ["3.14 is pi."]);
+        assert!(Speech::default().feed("……\n", true).is_empty());
+    }
+
+    #[test]
+    fn 清單的號碼跟後面同一句() {
+        let mut s = Speech::default();
+        assert_eq!(
+            s.feed("兩件事：\n1. 先看波形。\n2. 再看 RTL。\n", false),
+            ["兩件事：", "1. 先看波形。", "2. 再看 RTL。"]
+        );
+        // 沒號碼的清單：「- 」不念
+        assert_eq!(
+            Speech::default().feed("兩件事：\n- 先看**波形**。\n- 再看 RTL。\n", false),
+            ["兩件事：", "先看波形。", "再看 RTL。"]
+        );
+    }
+
+    #[test]
+    fn 連結只念字_網址裡的驚嘆號不斷句() {
+        let mut s = Speech::default();
+        // 網址還沒寫完：先不切，等它收尾
+        assert!(s
+            .feed("看[第三章](book:7#cfi=epubcfi(/6/4!/4", false)
+            .is_empty());
+        let all = "看[第三章](book:7#cfi=epubcfi(/6/4!/4))那句。再看[這裡](media:a@1200)。";
+        assert_eq!(s.feed(all, false), ["看第三章那句。", "再看這裡。"]);
+        // 寫到一半就結束、不是連結的括號：照樣念
+        assert_eq!(
+            Speech::default().feed("a[0](第 1 個)。好", true),
+            ["a0(第 1 個)。", "好"]
+        );
+        assert_eq!(Speech::default().feed("看[這](book:1", true).len(), 1);
+    }
+
+    #[test]
+    fn 換了一段就從頭切() {
+        let mut s = Speech::default();
+        assert_eq!(s.feed("很長的一句話。", false), ["很長的一句話。"]);
+        assert_eq!(s.feed("短。", false), ["短。"]);
+    }
+
+    #[test]
+    fn 太長的句子在逗號切且每段不超過上限() {
+        let long = format!("{}，{}。", "字".repeat(150), "字".repeat(150));
+        let out = Speech::default().feed(&long, false);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|s| s.chars().count() <= TTS_MAX));
+        let hard = "字".repeat(450);
+        let out = Speech::default().feed(&hard, true);
+        assert_eq!(
+            out.iter().map(|s| s.chars().count()).collect::<Vec<_>>(),
+            [200, 200, 50]
+        );
+    }
+
+    #[test]
+    fn context_照後端上限截() {
+        let s = Seeing {
+            screen: "reader",
+            book: Some(BookAt {
+                id: 3,
+                page: Some(0),
+                cfi: Some("x".repeat(501)),
+                selection: Some("字".repeat(2100)),
+            }),
+            wiki: Some(WikiAt {
+                slug: String::new(),
+                selection: None,
+            }),
+            visible: (0..60).map(|i| i.to_string()).collect(),
+            ..Default::default()
+        }
+        .fit();
+        let b = s.book.as_ref().unwrap();
+        assert_eq!(b.page, None);
+        assert_eq!(b.cfi, None);
+        assert_eq!(b.selection.as_ref().unwrap().chars().count(), SAY_MAX);
+        assert!(s.wiki.is_none());
+        assert_eq!(s.visible.len(), 50);
+        let j = serde_json::to_value(&s).unwrap();
+        assert_eq!(j["screen"], "reader");
+        assert!(j.get("media").is_none());
+        assert!(j["book"].get("cfi").is_none());
+    }
+
+    #[test]
+    fn 整份字幕照後端上限截() {
+        let s = Seeing {
+            screen: "video",
+            media: Some(MediaAt {
+                id: "v1".into(),
+                transcript: Some("字".repeat(TRANSCRIPT_MAX + 1)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .fit();
+        let t = s.media.unwrap().transcript.unwrap();
+        assert_eq!(t.chars().count(), TRANSCRIPT_MAX);
+    }
+
+    #[test]
+    fn 上課畫面帶老師_哪一張_第幾句_照後端上限截() {
+        let s = Seeing {
+            screen: "classroom",
+            lesson: Some(LessonAt {
+                tutor: "chef".into(),
+                slide_key: "42:火候".into(),
+                sentence: Some(2),
+                selection: Some("字".repeat(SAY_MAX + 1)),
+            }),
+            ..Default::default()
+        }
+        .fit();
+        let j = serde_json::to_value(&s).unwrap();
+        assert_eq!(j["screen"], "classroom");
+        assert_eq!(j["lesson"]["tutor"], "chef");
+        assert_eq!(j["lesson"]["slide_key"], "42:火候");
+        assert_eq!(j["lesson"]["sentence"], 2);
+        assert_eq!(
+            s.lesson.unwrap().selection.unwrap().chars().count(),
+            SAY_MAX
+        );
+        for (tutor, key) in [
+            ("", "1:a"),
+            ("chef", ""),
+            (&*"x".repeat(33), "1:a"),
+            ("chef", &*"x".repeat(65)),
+        ] {
+            let s = Seeing {
+                screen: "classroom",
+                lesson: Some(LessonAt {
+                    tutor: tutor.into(),
+                    slide_key: key.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .fit();
+            assert!(s.lesson.is_none(), "{tutor:?} {key:?}");
+        }
+    }
+
+    #[test]
+    fn 晶片原始碼照後端上限截() {
+        let s = Seeing {
+            screen: "chip",
+            chip: Some(ChipAt {
+                design: "counter".into(),
+                file: "rtl/top.v".into(),
+                line: Some(0),
+                selection: Some("字".repeat(SAY_MAX + 1)),
+                wave_at: Some("1".repeat(41)),
+                layers: (0..70)
+                    .map(|i| {
+                        if i == 0 {
+                            "長".repeat(61)
+                        } else {
+                            format!("met{i}")
+                        }
+                    })
+                    .collect(),
+                text: Some("字".repeat(CHIP_TEXT_MAX + 1)),
+            }),
+            ..Default::default()
+        }
+        .fit();
+        let c = s.chip.as_ref().unwrap();
+        assert_eq!(c.wave_at, None);
+        assert_eq!((c.layers.len(), &*c.layers[0]), (64, "met1"));
+        assert_eq!(c.line, None);
+        assert_eq!(c.text.as_ref().unwrap().chars().count(), CHIP_TEXT_MAX);
+        assert_eq!(c.selection.as_ref().unwrap().chars().count(), SAY_MAX);
+        let j = serde_json::to_value(&s).unwrap();
+        assert_eq!(j["chip"]["design"], "counter");
+        assert!(j["chip"].get("line").is_none());
+        for (design, file) in [
+            ("", "a.v"),
+            ("d", ""),
+            (&*"x".repeat(65), "a.v"),
+            ("d", &*"x".repeat(201)),
+        ] {
+            let s = Seeing {
+                screen: "chip",
+                chip: Some(ChipAt {
+                    design: design.into(),
+                    file: file.into(),
+                    line: Some(3),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+            .fit();
+            assert!(s.chip.is_none(), "{design:?} {file:?}");
+        }
+    }
+
+    #[test]
+    fn 書的id不到1就不帶() {
+        let s = Seeing {
+            screen: "reader",
+            book: Some(BookAt {
+                id: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .fit();
+        assert!(s.book.is_none());
+    }
+
+    #[test]
+    fn 聽寫太大不送() {
+        // 沒有伺服器：超過上限要在連線前就擋下
+        let c = crate::api::Client::new("https://127.0.0.1:9", Some(crate::api::Token("t".into())))
+            .unwrap();
+        assert!(matches!(
+            c.listen(&vec![0; LISTEN_MAX + 1]),
+            Err(ApiError::TooLarge(n)) if n == LISTEN_MAX as u64
+        ));
+    }
+
+    #[test]
+    fn wav_標頭和長度() {
+        let w = wav(&[0, 1, -1]);
+        assert_eq!(w.len(), 44 + 6);
+        assert_eq!(&w[..4], b"RIFF");
+        assert_eq!(u32::from_le_bytes(w[24..28].try_into().unwrap()), 16_000);
+        assert_eq!(u32::from_le_bytes(w[40..44].try_into().unwrap()), 6);
+        // 60 秒剛好在聽寫上限內
+        assert!(wav(&vec![0; LISTEN_RATE as usize * RECORD_MAX_S]).len() <= LISTEN_MAX);
+    }
+
+    #[test]
+    fn 轉成16k單聲道() {
+        // 48kHz 立體聲 0.1 秒 → 16kHz 1600 個
+        let st: Vec<f32> = (0..4800).flat_map(|_| [0.5, 0.5]).collect();
+        let m = to_listen(&st, 48_000, 2);
+        assert_eq!(m.len(), 1600);
+        assert!(m.iter().all(|&s| (s - 16383).abs() <= 1));
+        assert!(to_listen(&[], 48_000, 2).is_empty());
+    }
+
+    #[test]
+    fn 音量() {
+        assert_eq!(rms(&[]), 0.0);
+        assert!((rms(&[16384, -16384]) - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn 誰說的() {
+        let l: Line =
+            serde_json::from_str(r#"{"id":1,"from":"manager.chief","body":"嗨","extra":1}"#)
+                .unwrap();
+        assert!(l.hers());
+        let live: Live =
+            serde_json::from_str(r#"{"status":"running","partial":"在","mood":null}"#).unwrap();
+        assert!(live.writing());
+        let live: Live = serde_json::from_str(r#"{"status":"missing"}"#).unwrap();
+        assert!(!live.writing());
+    }
+}

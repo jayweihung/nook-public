@@ -1,0 +1,518 @@
+//! Natasha（第 5 步，Android）：跟桌面同一批 /knowledge/agents API、同一份切句（nook_core::natasha）。
+//! context 的書（哪本、哪頁、選的字）由這裡照開著的書補上，Kotlin 只說在哪個畫面；錄音、播放、畫面在 Kotlin。
+
+use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+use jni::objects::{JByteArray, JClass, JString};
+use jni::sys::{jint, jlong, jstring};
+use jni::JNIEnv;
+use nook_core::api::ApiError;
+use nook_core::natasha::{self, BookAt, Line, Live, MediaAt, Seeing, Speech, TrendAt, WikiAt};
+use nook_core::reader::At;
+use serde_json::{json, Value};
+
+use crate::{api, api_err, call, fail, guard, open, string, text};
+
+/// 切到哪了（新的一輪、插話、登出時重來）
+static SPEECH: Mutex<Option<Speech>> = Mutex::new(None);
+/// 正在念的那句（Kotlin 的念稿執行緒一次只讀一句）
+static TTS: Mutex<Option<Box<dyn Read + Send>>> = Mutex::new(None);
+/// forget 一次加一：讀網路時不拿著鎖（forget 不用等），讀完看這個決定放不放回去（審查 a25f480）
+static TTS_ROUND: AtomicU64 = AtomicU64::new(0);
+
+fn speech() -> MutexGuard<'static, Option<Speech>> {
+    SPEECH.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn tts_now() -> MutexGuard<'static, Option<Box<dyn Read + Send>>> {
+    TTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 登出、換人：切句和念到一半的都丟掉
+pub fn forget() {
+    *speech() = None;
+    // 先清再加：讀到一半的那條讀完看到新的一輪就不放回去（資安審查 bd78532）
+    *tts_now() = None;
+    TTS_ROUND.fetch_add(1, Ordering::SeqCst);
+}
+
+fn lines(chat: &[Line]) -> Value {
+    chat.iter()
+        .map(|l| json!({ "mine": !l.hers(), "body": l.body }))
+        .collect()
+}
+
+/// 新寫完的句子（`done` 時連最後沒句號的）
+fn feed(text: &str, done: bool) -> Vec<String> {
+    speech()
+        .get_or_insert_with(Speech::default)
+        .feed(text, done)
+}
+
+/// Kotlin 說的畫面（`{"screen","media":{"id","ms"},"wiki","tab","report","video","notes","visible"}`）加上開著的書、開著的課 → 送後端的 context
+pub fn seeing(here: &Value) -> Seeing {
+    let s = |k: &str| here.get(k).and_then(Value::as_str).map(str::to_string);
+    let screen = match here.get("screen").and_then(Value::as_str) {
+        Some("library") => "library",
+        Some("reader") => "reader",
+        Some("media") => "media",
+        Some("wiki") => "wiki",
+        Some("trend") => "trend",
+        Some("classroom") => "classroom",
+        Some("chip") => "chip",
+        _ => "natasha",
+    };
+    let mut out = Seeing {
+        screen,
+        ..Default::default()
+    };
+    match screen {
+        "reader" => {
+            out.book = open().as_ref().map(|b| {
+                let (page, cfi) = match &b.at {
+                    Some(At::Page(p)) => (Some(*p), None),
+                    Some(At::Cfi(c)) => (None, Some(c.clone())),
+                    None => (None, None),
+                };
+                BookAt {
+                    id: b.id as i64,
+                    page,
+                    cfi,
+                    selection: b.selection.clone(),
+                }
+            });
+            if out.book.is_none() {
+                out.screen = "library";
+            }
+        }
+        "media" => {
+            out.media = here.get("media").and_then(|m| {
+                let id = m.get("id")?.as_str()?.to_string();
+                let ms = m.get("ms").and_then(Value::as_i64);
+                Some(MediaAt {
+                    // 正在播的那句；前後的字幕後端照位置自己讀
+                    selection: ms.and_then(|ms| crate::media::line(&id, ms)),
+                    id,
+                    position_ms: ms,
+                    transcript: None,
+                })
+            });
+        }
+        "wiki" => {
+            // selection：「請 Natasha 講解」選的字或畫面上那段（wikiExplain 給的 text）
+            // 首頁的路徑是空的，後端認 index
+            out.wiki = s("wiki").map(|w| WikiAt {
+                slug: if w.is_empty() { "index".into() } else { w },
+                selection: s("selection").filter(|x| !x.trim().is_empty()),
+            });
+        }
+        "trend" => {
+            out.trend = Some(TrendAt {
+                tab: s("tab").unwrap_or_else(|| "hot".into()),
+                report: s("report"),
+            });
+            // 影片開著：播到哪、那一段字幕（整理重點時是整份）由 Rust 補
+            let on = |k: &str| here.get(k).and_then(Value::as_bool).unwrap_or(false);
+            if let Some((m, about)) = crate::trend::video_at(on("notes")).filter(|_| on("video")) {
+                out.media = Some(m);
+                out.visible = about;
+            }
+        }
+        // 晶片頁開著哪個範例的哪個檔、內容、波形游標由 Rust 照開著的檔補；Kotlin 只給原始碼看得到哪幾行
+        "chip" => {
+            let n = |k: &str| here.get(k).and_then(Value::as_u64).map(|n| n as usize);
+            let lines = n("from").zip(n("to")).map(|(a, b)| a..b);
+            out.chip = crate::chip::seen(lines);
+            if out.chip.is_none() {
+                out.screen = "natasha";
+            }
+        }
+        "classroom" => {
+            out.lesson = crate::lesson::seen();
+            if out.lesson.is_none() {
+                out.screen = "natasha";
+            }
+        }
+        _ => {}
+    }
+    if let Some(v) = here.get("visible").and_then(Value::as_array) {
+        out.visible = v
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_owned))
+            .collect();
+    }
+    out
+}
+
+/// 打開時：`{"lines":[{"mine","body"}],"job":還在寫的那輪|null}`
+pub fn chat() -> Value {
+    match api().and_then(|a| a.chat()) {
+        Ok(c) => json!({ "lines": lines(&c.chat), "job": c.live.and_then(|l| l.job) }),
+        Err(e) => api_err(e),
+    }
+}
+
+/// 說一句：`{"job":…|null}`（null：她現在排不進去，下次醒來才回）
+pub fn say(text: &str, here: &str) -> Value {
+    let text = text.trim();
+    if text.is_empty() {
+        return fail("沒有字");
+    }
+    let here: Value = serde_json::from_str(here).unwrap_or(Value::Null);
+    *speech() = None;
+    let seen = seeing(&here);
+    // 選的字只跟著下一句送一次（審查 1d2dd8c）
+    if let Some(b) = open().as_mut() {
+        b.selection = None;
+    }
+    match api().and_then(|a| a.say(text, seen)) {
+        Ok(s) => json!({ "job": s.job }),
+        Err(e) => api_err(e),
+    }
+}
+
+fn live_view(l: &Live, say: Vec<String>) -> Value {
+    json!({
+        "writing": l.writing(),
+        "partial": l.partial,
+        "mood": l.mood,
+        "looking": l.looking(),
+        "say": say,
+    })
+}
+
+/// 寫到哪：`{"writing","partial","mood","looking","say":[新寫完、可以念的句子]}`；
+/// writing 是 false 就叫 finish 收尾（最後幾個字等 finish 拿存好的那則再念）
+pub fn live(job: i64) -> Value {
+    match api().and_then(|a| a.live(job)) {
+        Ok(l) => {
+            let say = feed(&l.partial, false);
+            live_view(&l, say)
+        }
+        Err(e) => api_err(e),
+    }
+}
+
+/// 收尾：拿存好的對話串，她最後那則沒念完的也交出來：`{"lines","say","note"?}`；note：她這輪沒寫出字
+pub fn finish(job: i64) -> Value {
+    let api = match api() {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    let tail = match api.finish(job) {
+        Ok(l) => l.partial,
+        Err(e) => return api_err(e),
+    };
+    match api.chat() {
+        Ok(c) => {
+            let last = c.chat.last().filter(|l| l.hers());
+            let say = feed(last.map_or(&tail, |l| &l.body), true);
+            *speech() = None;
+            let note = natasha::no_reply(&c.chat, &tail).then_some(natasha::NO_REPLY);
+            json!({ "lines": lines(&c.chat), "say": say, "note": note })
+        }
+        Err(e) => api_err(e),
+    }
+}
+
+/// 插話：停念稿、叫後端停那一輪（打兩次沒關係）；錯誤或 null
+pub fn interrupt(job: Option<i64>) -> Option<Value> {
+    forget();
+    let job = job?;
+    api().and_then(|a| a.interrupt(job)).err().map(api_err)
+}
+
+/// 聽寫：16kHz 單聲道 s16le → `{"text"}`
+pub fn listen(pcm: &[u8]) -> Value {
+    let samples: Vec<i16> = pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| i16::from_le_bytes(*b))
+        .collect();
+    if samples.len() < natasha::LISTEN_RATE as usize * 3 / 10 {
+        return fail("太短了，按住再說");
+    }
+    match api().and_then(|a| a.listen(&natasha::wav(&samples))) {
+        Ok(t) if t.trim().is_empty() => fail("沒聽到字，再說一次"),
+        Ok(t) => json!({ "text": t }),
+        Err(ApiError::Http(503)) => fail("現在聽不到，用打字"),
+        Err(ApiError::Http(413) | ApiError::TooLarge(_)) => fail("太長了，一次說一句"),
+        Err(e) => api_err(e),
+    }
+}
+
+/// 念一句：`{"rate"}`，接著 ttsRead 一路讀 s16le 單聲道；錯誤 `{"error","busy"}`（busy：念稿沒空，後面的也別念）。
+/// `tutor` 有給用那位老師的聲音（#603）
+pub fn tts(tutor: Option<&str>, text: &str) -> Value {
+    *tts_now() = None;
+    match api().and_then(|a| a.tts_as(tutor, text)) {
+        Ok((rate, r)) => {
+            *tts_now() = Some(r);
+            json!({ "rate": rate })
+        }
+        Err(ApiError::Http(503)) => json!({ "error": "現在念不出來，看字就好", "busy": true }),
+        Err(ApiError::Refused(503, _)) => {
+            json!({ "error": "這位老師還沒有聲音，看字就好", "busy": true })
+        }
+        Err(ApiError::Http(404 | 422)) => {
+            json!({ "error": "這位老師還沒有聲音，看字就好", "busy": true })
+        }
+        Err(ApiError::Http(429)) => json!({ "error": "念太多句了，等一分鐘", "busy": true }),
+        Err(e) => api_err(e),
+    }
+}
+
+/// 讀進 buf：讀到幾個 byte，0 是念完（或被停了）
+pub fn tts_read(buf: &mut [u8]) -> usize {
+    let round = TTS_ROUND.load(Ordering::SeqCst);
+    let Some(mut r) = tts_now().take() else {
+        return 0;
+    };
+    match r.read(buf) {
+        Ok(n) if n > 0 => {
+            if TTS_ROUND.load(Ordering::SeqCst) == round {
+                *tts_now() = Some(r);
+            }
+            n
+        }
+        _ => 0,
+    }
+}
+
+/// 人物模型放到 `path`（App 的 noBackupFilesDir，授權不可再散佈）：已經有就不下載。`{}` 或錯誤。
+/// 同一條畫圖執行緒叫，Kotlin 登出刪檔也排在同一條，下載途中登出時這裡存完才刪，不會留下來
+pub fn model(path: &str) -> Value {
+    if std::path::Path::new(path).is_file() {
+        return json!({});
+    }
+    let bytes = match api().and_then(|a| a.avatar(None)) {
+        Ok(b) => b,
+        Err(e) => return api_err(e),
+    };
+    let tmp = format!("{path}.part");
+    let saved = std::path::Path::new(path)
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&tmp, &bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    match saved {
+        Ok(()) => json!({}),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            fail(format!("模型存不了：{e}"))
+        }
+    }
+}
+
+// ---- JNI ----
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaChat<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(chat())))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaSay<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    t: JString<'l>,
+    here: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let (t, here) = (string(env, &t)?, string(env, &here)?);
+        Ok(text(say(&t, &here)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaLive<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    job: jlong,
+) -> jstring {
+    call(env, |_| Ok(text(live(job))))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaFinish<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    job: jlong,
+) -> jstring {
+    call(env, |_| Ok(text(finish(job))))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaInterrupt<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    job: jlong,
+) -> jstring {
+    call(env, |_| {
+        Ok(interrupt((job >= 0).then_some(job)).and_then(text))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaListen<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    pcm: JByteArray<'l>,
+) -> jstring {
+    call(env, |env| {
+        let pcm = env.convert_byte_array(&pcm)?;
+        Ok(text(listen(&pcm)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaTts<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    t: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let t = string(env, &t)?;
+        Ok(text(tts(None, &t)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_tutorTts<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    tutor: JString<'l>,
+    t: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let (tutor, t) = (string(env, &tutor)?, string(env, &t)?);
+        Ok(text(tts(Some(&tutor), &t)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaTtsRead<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    buf: JByteArray<'l>,
+) -> jint {
+    guard(&mut env, 0, |env| {
+        let len = env.get_array_length(&buf)? as usize;
+        let mut b = vec![0u8; len];
+        let n = tts_read(&mut b);
+        // jbyte 是 i8
+        let s: Vec<i8> = b[..n].iter().map(|&x| x as i8).collect();
+        env.set_byte_array_region(&buf, 0, &s)?;
+        Ok(n as jint)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaModel<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    path: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let path = string(env, &path)?;
+        Ok(text(model(&path)))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_kept_or_needs_login() {
+        let _g = crate::test_global();
+        let dir = std::env::temp_dir().join(format!("nook-model-{}", std::process::id()));
+        let path = dir.join("manager.chief.vrm");
+        let p = path.to_str().unwrap();
+        crate::set_token("https://127.0.0.1:9", None).unwrap();
+        // 沒登入又沒有檔：要登入，不留半個檔
+        let v = model(p);
+        assert_eq!(v["login"], true, "{v}");
+        assert!(!path.exists());
+        // 已經有檔：不連網直接用
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, b"vrm").unwrap();
+        assert_eq!(model(p), json!({}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn context_of_screens() {
+        let _g = crate::test_global();
+        let c = |v: Value| serde_json::to_value(seeing(&v).fit()).unwrap();
+        assert_eq!(c(json!({"screen":"library"})), json!({"screen":"library"}));
+        // 沒有開著的書就算書庫
+        assert_eq!(c(json!({"screen":"reader"})), json!({"screen":"library"}));
+        assert_eq!(
+            c(json!({"screen":"media","media":{"id":"abc","ms":1500}})),
+            json!({"screen":"media","media":{"id":"abc","position_ms":1500}})
+        );
+        assert_eq!(
+            c(json!({"screen":"wiki","wiki":"a/b"})),
+            json!({"screen":"wiki","wiki":{"slug":"a/b"}})
+        );
+        assert_eq!(
+            c(json!({"screen":"wiki","wiki":""})),
+            json!({"screen":"wiki","wiki":{"slug":"index"}})
+        );
+        // 「請 Natasha 講解」：那段的字放 selection；空白的不帶
+        assert_eq!(
+            c(json!({"screen":"wiki","wiki":"a/b","selection":"均線是…"})),
+            json!({"screen":"wiki","wiki":{"slug":"a/b","selection":"均線是…"}})
+        );
+        assert_eq!(
+            c(json!({"screen":"wiki","wiki":"a/b","selection":" "})),
+            json!({"screen":"wiki","wiki":{"slug":"a/b"}})
+        );
+        assert_eq!(
+            c(json!({"screen":"trend","tab":"reports","report":"r1"})),
+            json!({"screen":"trend","trend":{"tab":"reports","report":"r1"}})
+        );
+        // 熱門卡的「三句話」帶著那張卡的內容
+        assert_eq!(
+            c(json!({"screen":"trend","visible":["PTT",3,"https://x.com/1"]})),
+            json!({"screen":"trend","trend":{"tab":"hot"},"visible":["PTT","https://x.com/1"]})
+        );
+        // 不認得的畫面不照抄
+        assert_eq!(c(json!({"screen":"<x>"})), json!({"screen":"natasha"}));
+        // 開著的書：哪本、在哪、選的字都由這裡補（Kotlin 給的不算）
+        *open() = Some(crate::Open {
+            id: 7,
+            notes: vec![],
+            marks: vec![],
+            unsent: None,
+            hold: false,
+            kind: nook_core::cache::BookKind::Epub,
+            linked: Default::default(),
+            at: Some(At::Cfi("epubcfi(/6/4)".into())),
+            selection: Some("選的字".into()),
+        });
+        assert_eq!(
+            c(json!({"screen":"reader","book":{"id":99}})),
+            json!({"screen":"reader","book":{"id":7,"cfi":"epubcfi(/6/4)","selection":"選的字"}})
+        );
+        // 送出一句後選字就清掉（沒登入也一樣）
+        say("這段在講什麼", r#"{"screen":"reader"}"#);
+        assert_eq!(open().as_ref().unwrap().selection, None);
+        *open() = None;
+    }
+
+    #[test]
+    fn listen_too_short() {
+        assert!(listen(&[0u8; 100])["error"]
+            .as_str()
+            .unwrap()
+            .contains("太短"));
+    }
+}

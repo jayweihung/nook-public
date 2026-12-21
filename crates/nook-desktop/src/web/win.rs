@@ -1,0 +1,114 @@
+//! Windows：wry 的 WebView2 當 gpui 視窗（HWND）的子視窗。照 herdr-app 的 src/web/win.rs：
+//!
+//! - wry 等 WebView2 建好時會自己跑這條執行緒的訊息迴圈，在畫面流程（或 `cx.update`）裡建會讓
+//!   gpui 在忙的時候又跑它的 task（panic）。所以交給一個 task，在外面只用 HWND 建，建好再 refresh。
+//! - `nook://app/` 在 WebView2 是 `https://nook.app/`（wry 的變通，`with_https_scheme`）；
+//!   協定 handler 收到的網址 wry 會換回 `nook://app/`，導覽和訊息看到的是 https 那個（`super::PAGE`）。
+//! - gpui-pre-windows 0.3.12 的 DirectComposition 不是 topmost（`CreateTargetForHwnd(hwnd, false)`），
+//!   子視窗會蓋在 gpui 畫的東西上面，頁面看得到。
+//! - wry 的 navigation handler 只管主框架（NavigationStarting）；子框架另外掛 FrameNavigationStarting，
+//!   一樣走 `nav_check(url, false)`：只准 EPUB 書頁的 about:srcdoc（frame-src 之外多一層，資安審查 fc32e1f）。
+//! - 資料（WebView2 的 user data）放 `%LOCALAPPDATA%\Nook\WebView2`，不放執行檔旁邊（安裝時會被換掉）。
+//!   播放器頁放 `WebView2-player`：它多了自動播放的瀏覽器參數，同一個資料夾的 WebView2 參數要一樣，不然建不起來。
+//!   熱門影片頁放 `WebView2-video`，而且是 InPrivate：YouTube 的 storage 不寫磁碟，跟閱讀器分開（#534 資安審查意見 ⑤）。
+//!
+//! 還沒在 Windows 上跑過（第 0 步只在 Mac 驗證）。
+
+use std::num::NonZeroIsize;
+use std::path::PathBuf;
+
+use gpui_kit::{App, Window};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
+use webview2_com::{take_pwstr, NavigationStartingEventHandler};
+use windows_core::{BOOL, PWSTR};
+use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
+
+pub fn open_later(slot: super::Slot, kind: super::Kind, window: &mut Window, cx: &mut App) {
+    let here = match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd,
+        _ => {
+            eprintln!("nook: 拿不到視窗的 HWND，不開 webview");
+            return;
+        }
+    };
+    window
+        .spawn(cx, async move |cx| {
+            match build(here, kind) {
+                Ok(page) => *slot.borrow_mut() = Some(page),
+                Err(e) => eprintln!("nook: 開不了 webview：{e}"),
+            }
+            let _ = cx.update(|window, _| window.refresh());
+        })
+        .detach();
+}
+
+fn build(hwnd: NonZeroIsize, kind: super::Kind) -> Result<super::Page, String> {
+    // 頁面是這個視窗的子視窗，跟著視窗走；視窗在，handle 就有效
+    let parent =
+        unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(hwnd))) };
+    // 沒有 LOCALAPPDATA 就不開頁面，不退到 temp（別的使用者、清理程式碰得到）
+    let base = std::env::var_os("LOCALAPPDATA").ok_or("沒有 LOCALAPPDATA，不建頁面資料夾")?;
+    let dir = match kind {
+        super::Kind::Reader => "WebView2",
+        super::Kind::Player => "WebView2-player",
+        // 影片頁是 InPrivate（configure 的 with_incognito），這個資料夾只放瀏覽器自己的東西
+        super::Kind::Video => "WebView2-video",
+    };
+    let mut context = WebContext::new(Some(PathBuf::from(base).join("Nook").join(dir)));
+    let web = super::configure(WebViewBuilder::new_with_web_context(&mut context), kind)
+        .with_https_scheme(true)
+        // 瀏覽器自己的快捷鍵（重新整理、尋找、縮放）不要
+        .with_browser_accelerator_keys(false)
+        .build_as_child(&parent)
+        .map_err(|e| e.to_string())?;
+    let mut token = 0i64;
+    // 掛不上就不開頁面：少了子框架這層不放行
+    unsafe {
+        web.webview().add_FrameNavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut uri = PWSTR::null();
+                // 讀不到網址就擋（審查 f54d523）
+                let ok =
+                    args.Uri(&mut uri).is_ok() && super::nav_check(&take_pwstr(uri), false, kind);
+                args.SetCancel(!ok)?;
+                Ok(())
+            })),
+            &mut token,
+        )
+    }
+    .map_err(|e| format!("掛不上子框架的導覽檢查：{e}"))?;
+    // 主框架的導覽 wry 已經擋；這裡只看是不是使用者按的連結（報告的交給系統瀏覽器）。掛不上只是連結按了沒反應
+    if kind == super::Kind::Reader {
+        let mut token = 0i64;
+        let hung = unsafe {
+            web.webview().add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |page, args| {
+                    let (Some(page), Some(args)) = (page, args) else {
+                        return Ok(());
+                    };
+                    let mut by_user = BOOL::default();
+                    args.IsUserInitiated(&mut by_user)?;
+                    if by_user.as_bool() {
+                        let (mut uri, mut from) = (PWSTR::null(), PWSTR::null());
+                        args.Uri(&mut uri)?;
+                        let uri = take_pwstr(uri);
+                        page.Source(&mut from)?;
+                        super::clicked(&take_pwstr(from), &uri, kind);
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )
+        };
+        if let Err(e) = hung {
+            eprintln!("nook: 報告的連結按了不會開：{e}");
+        }
+    }
+    Ok(super::Page {
+        web,
+        zoom: std::cell::Cell::new(1.),
+        dark: std::cell::Cell::new(None),
+        _context: context,
+    })
+}

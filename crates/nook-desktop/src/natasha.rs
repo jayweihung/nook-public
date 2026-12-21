@@ -1,0 +1,1310 @@
+//! Natasha（第 5 步，桌面）：右欄（或側欄點 Natasha 時整塊）上面是人物，下面對話串，最底下輸入框和按住說話。
+//! 對話、切句、context 的規則在 nook_core::natasha；錄音、念稿在 voice，人物在 stage。
+//! 按住 ⌥Space（Windows Ctrl+Space）或按住麥克風鈕說話，放開送出；她在念、在寫時再說話就是插話。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::text::TextView;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
+use gpui_kit::{
+    div, img, linear_color_stop, linear_gradient, point, prelude::*, rgb, AnyElement, BoxShadow,
+    Context, Div, Entity, Focusable, Hsla, ImageSource, KeyDownEvent, KeyUpEvent, MouseButton,
+    RenderImage, ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
+};
+use nook_core::api::{ApiError, Client};
+use nook_core::look::{mix, Figure};
+use nook_core::natasha::{self, BookAt, Line, Live, MediaAt, Seeing, Speech, TrendAt, WikiAt};
+use nook_core::reader::{self, At};
+use nook_core::{api::TrendRow, media, trend};
+use nook_draw::avatar::{AvatarState, Mood};
+
+use crate::stage::{self, Stage};
+use crate::theme::{self, px, tx, Tokens};
+use crate::voice::{Recorder, Speaker};
+use crate::{ui, Root, Section};
+
+/// 我這邊的 `from`（只在畫面上分左右用）
+const ME: &str = "me";
+/// 這麼寬才把對話放在她旁邊
+const BESIDE_W: f32 = 860.;
+
+#[derive(Default)]
+pub struct Natasha {
+    lines: Vec<Line>,
+    loaded: bool,
+    /// 載入中、錯誤、「現在聽不到」這類的一行
+    note: Option<SharedString>,
+    /// 她正在回的那一輪
+    job: Option<i64>,
+    partial: String,
+    mood: Option<String>,
+    /// 她在查什麼
+    looking: Option<SharedString>,
+    speech: Speech,
+    /// 最近交給念稿的一句（人物的嘴型照它）
+    words: String,
+    /// 這次回答交給念稿的句子（念稿控制列：上一句、下一句、點一句跳過去，#775）
+    script: Vec<String>,
+    /// 正在念 script 的第幾句
+    at: Option<usize>,
+    rec: Option<Recorder>,
+    /// 放開了、聽寫中
+    hearing: bool,
+    speaker: Option<Speaker>,
+    stage: Option<Stage>,
+    /// 閱讀器最後選的字（書 id、字）
+    selection: Option<(u64, String)>,
+    /// 這一輪是整理哪支影片的重點
+    notes_for: Option<String>,
+    input: Option<Entity<InputState>>,
+    _input_sub: Option<Subscription>,
+    /// 視窗失焦：按著說話時收不到放開，錄到的丟掉（資安審查 1d2dd8c）
+    _focus_sub: Option<Subscription>,
+    scroll: ScrollHandle,
+    /// 每換一輪、登出加一，舊的回應丟掉
+    seq: u64,
+    _tick: Option<Task<()>>,
+    /// 上一幀，換新的時從 gpui 的圖集拿掉
+    shown: Option<Arc<RenderImage>>,
+    frames: u64,
+}
+
+/// 放開之後：停錄、聽寫（連網，背景執行緒叫）。錯誤是給人看的一句，None 是登入過期
+pub(crate) fn hear(api: &Client, rec: Recorder) -> Result<String, Option<String>> {
+    let pcm = rec.finish().map_err(Some)?;
+    match api.listen(&natasha::wav(&pcm)) {
+        Ok(t) if t.trim().is_empty() => Err(Some("沒聽到說什麼".into())),
+        Ok(t) => Ok(t),
+        Err(ApiError::Http(503)) => Err(Some("現在聽不到，用打字".into())),
+        Err(ApiError::Http(413)) => Err(Some("太長了，一次說一句".into())),
+        Err(ApiError::Unauthorized) => Err(None),
+        Err(e) => Err(Some(format!("聽不到：{e}"))),
+    }
+}
+
+/// 「按住說話」鈕的樣子（Natasha、上課舉手共用）；按下、放開由呼叫端接
+pub(crate) fn talk_pill(
+    id: &'static str,
+    recording: bool,
+    hearing: bool,
+    t: &Tokens,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px(px(10.))
+        .h(px(32.))
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .rounded_full()
+        .text_color(rgb(if recording { t.accent } else { t.muted }))
+        .when(recording, |d| d.bg(ui::tint(t.accent, 0x24)))
+        .hover(|d| d.bg(rgb(t.hover)))
+        .text_size(tx(13.))
+        .cursor_pointer()
+        .child(Icon::new(IconName::Mic).small())
+        .child(if recording {
+            "放開送出"
+        } else if hearing {
+            "聽寫中…"
+        } else {
+            "按住說話"
+        })
+}
+
+impl Root {
+    /// 登出、金鑰失效：停念、停錄、停人物、刪模型，對話串和輸入框都清掉
+    pub(crate) fn natasha_reset(&mut self) {
+        let n = &mut self.natasha;
+        if let Some(s) = &n.speaker {
+            s.stop();
+        }
+        let seq = n.seq + 1;
+        *n = Natasha {
+            seq,
+            ..Default::default()
+        };
+        // 老師的也先停：停了才刪，下載到一半的不會又寫回來
+        self.classroom.teacher = None;
+        stage::forget_model();
+    }
+
+    /// 打開 Natasha 欄；上課中老師退下讓給她
+    pub(crate) fn natasha_show(&mut self) {
+        self.natasha_open = true;
+        self.classroom.ask_natasha = true;
+    }
+
+    /// Natasha 欄開關。上課時另外記：上課她先收著，下課照原本開著或收著
+    pub(crate) fn natasha_toggle(&mut self, cx: &mut Context<Self>) {
+        if self.in_lesson() {
+            self.classroom.ask_natasha = !self.classroom.ask_natasha;
+        } else {
+            self.natasha_open = !self.natasha_open;
+        }
+        cx.notify();
+    }
+
+    /// 老師上場：她的人物退下，不同時養兩個
+    pub(crate) fn natasha_rest(&mut self) {
+        self.natasha.stage = None;
+    }
+
+    /// 閱讀器選了字：下一句話帶在 context.book.selection
+    pub(crate) fn natasha_selection(&mut self, text: String) {
+        self.natasha.selection = self.reading.as_ref().map(|b| (b.id, text));
+    }
+
+    /// 設定頁改了念不念、畫不畫人物：馬上照做
+    pub(crate) fn natasha_settings(&mut self) {
+        let l = theme::look();
+        let n = &mut self.natasha;
+        if let Some(s) = n.speaker.as_ref().filter(|_| !l.voice) {
+            s.stop();
+        }
+        // 改成要畫：看得到她時 natasha_open 會開，這裡不開（上課中放大縮小也走到這，會跟老師一起載）
+        if l.figure == Figure::Off {
+            n.stage = None;
+        }
+    }
+
+    /// 第一次看到 Natasha 欄：拿對話串，開人物和念稿
+    pub(crate) fn natasha_open(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        if self.natasha.loaded {
+            // 上課時讓給老師的，回來再上場
+            if self.natasha.stage.is_none() && theme::look().figure != Figure::Off {
+                self.natasha.stage = Some(Stage::start(api, None));
+            }
+            return;
+        }
+        self.natasha.loaded = true;
+        if theme::look().figure != Figure::Off {
+            self.natasha.stage = Some(Stage::start(api.clone(), None));
+        }
+        self.natasha.speaker = Some(Speaker::new(api.clone()));
+        self.natasha.note = Some("載入中…".into());
+        let seq = self.natasha.seq;
+        // 人物畫好一幀、念稿的音量變了就重畫
+        self.natasha._tick = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(33))
+                .await;
+            if this.update(cx, |r, cx| r.natasha_tick(cx)).is_err() {
+                break;
+            }
+        }));
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move { api.chat() })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                let Some(c) = r.natasha_done(seq, got) else {
+                    return;
+                };
+                r.natasha.lines = c.chat;
+                r.natasha.scroll.scroll_to_bottom();
+                // 上次問到一半（App 關掉時她還在寫）：接著等
+                if let Some(job) = c.live.and_then(|l| l.job) {
+                    r.natasha_follow(job, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 回應回來：舊的、已登出丟掉；401 走登入過期；其他錯誤寫在說明。Ok 才回 Some
+    fn natasha_done<T>(&mut self, seq: u64, res: Result<T, ApiError>) -> Option<T> {
+        if self.api.is_none() || self.natasha.seq != seq {
+            return None;
+        }
+        match res {
+            Err(ApiError::Unauthorized) => {
+                self.expired();
+                None
+            }
+            Err(e) => {
+                self.natasha.notes_for = None;
+                self.natasha.note = Some(e.to_string().into());
+                None
+            }
+            Ok(v) => {
+                self.natasha.note = None;
+                Some(v)
+            }
+        }
+    }
+
+    /// 現在在看什麼（只帶 id 和位置；選的字放 selection）
+    fn seeing(&self) -> Seeing {
+        let mut s = Seeing {
+            screen: "natasha",
+            ..Default::default()
+        };
+        match self.section {
+            Section::Library => match &self.reading {
+                Some(b) => {
+                    s.screen = "reader";
+                    let (page, cfi) = match &b.at {
+                        Some(At::Page(p)) => (Some(*p), None),
+                        Some(At::Cfi(c)) => (None, Some(c.clone())),
+                        None => (None, None),
+                    };
+                    s.book = Some(BookAt {
+                        id: b.id as i64,
+                        page,
+                        cfi,
+                        selection: self
+                            .natasha
+                            .selection
+                            .as_ref()
+                            .filter(|(id, _)| *id == b.id)
+                            .map(|(_, t)| t.clone()),
+                    });
+                }
+                None => s.screen = "library",
+            },
+            Section::Media => {
+                s.screen = "media";
+                s.media = self.media_at().map(|(id, ms, line)| MediaAt {
+                    id,
+                    position_ms: Some(ms),
+                    selection: line,
+                    transcript: None,
+                });
+            }
+            Section::Wiki => {
+                s.screen = "wiki";
+                s.wiki = self.wiki_slug().map(|slug| WikiAt {
+                    slug,
+                    selection: None,
+                });
+            }
+            Section::Hot => {
+                s.screen = "trend";
+                let (tab, report) = self.hot_at();
+                s.trend = Some(TrendAt {
+                    tab: tab.into(),
+                    report,
+                });
+                if let Some((media, about)) = self.video_at() {
+                    s.media = Some(media);
+                    s.visible = about;
+                }
+            }
+            // 晶片頁：哪個設計的哪個檔、檔裡的內容、波形游標、版圖圖層
+            Section::Chip => {
+                if let Some(c) = self.chip_at() {
+                    s.screen = "chip";
+                    s.chip = Some(c);
+                }
+            }
+            // 上課中：哪位老師、哪一張、講到第幾句（課的內容後端照 id 讀）
+            Section::Classroom => {
+                if let Some(l) = (self.classroom.seat.as_ref()).and_then(|s| s.seen(None)) {
+                    s.screen = "classroom";
+                    s.lesson = Some(l);
+                }
+            }
+            Section::Natasha | Section::Settings => {}
+        }
+        s
+    }
+
+    /// 熱門卡的「三句話」：打開右欄，替我問這一句；內容當資料帶過去
+    pub(crate) fn natasha_three(&mut self, r: &TrendRow, cx: &mut Context<Self>) {
+        self.natasha_show();
+        self.natasha_open(cx);
+        let (ask, visible) = trend::three_ask(r);
+        let seeing = Seeing {
+            visible,
+            ..self.seeing()
+        };
+        self.natasha_say_with(ask, seeing, cx);
+    }
+
+    /// 晶片原始碼的「請 Natasha 解釋」：選了行就講那一行附近，沒選講整個檔；內容跟著 chip_at 送
+    pub(crate) fn natasha_explain_chip(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.chip_at() else { return };
+        let ask = match at.line {
+            Some(l) => format!("解釋 {} 第 {l} 行附近在做什麼", at.file),
+            None => format!("解釋 {} 這個檔在做什麼", at.file),
+        };
+        self.natasha_show();
+        self.natasha_open(cx);
+        let seeing = self.seeing();
+        self.natasha_say_with(ask, seeing, cx);
+    }
+
+    /// 閱讀器工具列的「講解」：講選的（或點到的劃線）那段
+    pub(crate) fn natasha_explain_book(&mut self, text: String, cx: &mut Context<Self>) {
+        self.natasha_selection(text);
+        self.natasha_show();
+        self.natasha_open(cx);
+        self.natasha_say(reader::EXPLAIN_ASK.into(), cx);
+    }
+
+    /// 影音的「講解這句」：先暫停，不跟她的聲音疊在一起
+    pub(crate) fn natasha_explain_line(&mut self, cx: &mut Context<Self>) {
+        self.media_pause();
+        self.natasha_show();
+        self.natasha_open(cx);
+        self.natasha_say(media::EXPLAIN_ASK.into(), cx);
+    }
+
+    /// Wiki 頁首的「請 Natasha 講解」：選了字講選的，沒選講畫面最上面那段；那段的字放進 seeing 的 wiki.selection
+    pub(crate) fn natasha_explain_wiki(&mut self, selected: String, cx: &mut Context<Self>) {
+        let Some((ask, text)) = self.wiki_explain(selected) else {
+            return;
+        };
+        self.natasha_show();
+        self.natasha_open(cx);
+        let mut seeing = self.seeing();
+        if let Some(w) = &mut seeing.wiki {
+            w.selection = (!text.trim().is_empty()).then_some(text);
+        }
+        self.natasha_say_with(ask, seeing, cx);
+    }
+
+    /// 影片頁的「問這支影片」：打開右欄、游標放進輸入框；播到哪、那一段字幕由 [`Root::seeing`] 帶
+    pub(crate) fn natasha_ask_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.natasha_show();
+        let q = self.natasha_input(window, cx);
+        q.update(cx, |q, cx| q.focus(window, cx));
+        cx.notify();
+    }
+
+    /// 影片頁的「整理重點」：整份字幕給她，寫好存成這支的重點（不念出來）
+    pub(crate) fn natasha_notes(&mut self, cx: &mut Context<Self>) {
+        // 沒登入送不出去，按鈕不能停在「整理中」
+        let Some((id, ask, transcript)) = self.video_transcript().filter(|_| self.api.is_some())
+        else {
+            return;
+        };
+        self.natasha_show();
+        self.natasha_open(cx);
+        let mut seeing = self.seeing();
+        if let Some(m) = &mut seeing.media {
+            m.selection = None;
+            m.transcript = Some(transcript);
+        }
+        self.natasha_say_with(ask, seeing, cx);
+        self.natasha.notes_for = Some(id);
+    }
+
+    /// 正在整理哪支的重點
+    pub(crate) fn natasha_noting(&self, id: &str) -> bool {
+        self.natasha.notes_for.as_deref() == Some(id)
+    }
+
+    /// 說一句：她還在念、在寫就先停（後端也會打斷上一輪）
+    pub(crate) fn natasha_say(&mut self, text: String, cx: &mut Context<Self>) {
+        let seeing = self.seeing();
+        self.natasha_say_with(text, seeing, cx);
+    }
+
+    fn natasha_say_with(&mut self, text: String, seeing: Seeing, cx: &mut Context<Self>) {
+        let text = text.trim().to_string();
+        let Some(api) = self.api.clone() else { return };
+        if text.is_empty() {
+            return;
+        }
+        self.natasha_hush();
+        // 選的字只跟著下一句送一次（審查 1d2dd8c）
+        self.natasha.selection = None;
+        let n = &mut self.natasha;
+        n.seq += 1;
+        n.job = None;
+        let seq = n.seq;
+        n.note = None;
+        cx.notify();
+        let shown = text.clone();
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move { api.say(&text, seeing) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                let Some(said) = r.natasha_done(seq, got) else {
+                    return;
+                };
+                r.natasha.lines.push(Line {
+                    id: said.id,
+                    from: ME.into(),
+                    body: shown,
+                    at: None,
+                });
+                r.natasha.scroll.scroll_to_bottom();
+                match said.job {
+                    Some(job) => r.natasha_follow(job, cx),
+                    None => {
+                        r.natasha.notes_for = None;
+                        r.natasha.note = Some("她現在忙，下次醒來會回".into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 插話：停念稿；她還在寫就打斷（寫到的存成一則）
+    fn natasha_hush(&mut self) {
+        if let Some(s) = &self.natasha.speaker {
+            s.stop();
+        }
+        if let (Some(job), Some(api)) = (self.natasha.job.take(), self.api.clone()) {
+            std::thread::spawn(move || {
+                if let Err(e) = api.interrupt(job) {
+                    eprintln!("nook: 打斷沒送到：{e}");
+                }
+            });
+            if !self.natasha.partial.is_empty() {
+                let body = format!("{}（被你打斷）", self.natasha.partial);
+                self.natasha.lines.push(Line {
+                    id: -job,
+                    from: natasha::NATASHA.into(),
+                    body,
+                    at: None,
+                });
+            }
+        }
+        self.natasha.partial.clear();
+        self.natasha.looking = None;
+        self.natasha.notes_for = None;
+        self.natasha.speech = Speech::default();
+        self.natasha.script.clear();
+        self.natasha.at = None;
+        // 還在路上的收尾、對話串不要再念
+        self.natasha.seq += 1;
+    }
+
+    /// 每秒問一次寫到哪，新寫完的句子交給念稿；寫完收尾、換成存好的那則
+    fn natasha_follow(&mut self, job: i64, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let n = &mut self.natasha;
+        n.job = Some(job);
+        n.partial.clear();
+        n.speech = Speech::default();
+        n.script.clear();
+        n.at = None;
+        let seq = n.seq;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move {
+                    let l = a.live(job)?;
+                    if l.writing() {
+                        return Ok((l, false));
+                    }
+                    a.finish(job)?;
+                    Ok::<_, ApiError>((l, true))
+                })
+                .await;
+            let go_on = this
+                .update(cx, |r, cx| {
+                    if r.natasha.job != Some(job) {
+                        return false;
+                    }
+                    let Some((l, done)) = r.natasha_done(seq, got) else {
+                        r.natasha.job = None;
+                        return false;
+                    };
+                    r.natasha_live(l, done);
+                    if done {
+                        r.natasha_reload(true, cx);
+                    }
+                    cx.notify();
+                    !done
+                })
+                .unwrap_or(false);
+            if !go_on {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn natasha_live(&mut self, l: Live, done: bool) {
+        let n = &mut self.natasha;
+        n.looking = l.looking().map(Into::into);
+        if !l.partial.is_empty() {
+            n.partial = l.partial;
+        }
+        if l.mood.is_some() {
+            n.mood = l.mood;
+        }
+        // 最後幾個字等收尾存好的那則再念（live 的片段可能慢一步）
+        let text = n.partial.clone();
+        self.natasha_speak(&text, false);
+        let n = &mut self.natasha;
+        n.scroll.scroll_to_bottom();
+        if done {
+            n.job = None;
+        }
+    }
+
+    /// 新寫完的句子交給念稿；`done` 時連最後沒句號的也念
+    fn natasha_speak(&mut self, text: &str, done: bool) {
+        let n = &mut self.natasha;
+        if n.notes_for.is_some() {
+            return;
+        }
+        // 關了念稿也照樣餵：中途打開從新的句子念起，不會把前面的補念一遍
+        let voice = theme::look().voice;
+        for s in n.speech.feed(text, done) {
+            if let Some(sp) = n.speaker.as_ref().filter(|_| voice) {
+                n.words.clone_from(&s);
+                n.script.push(s.clone());
+                sp.say_tag(n.script.len() as u64, s);
+            }
+        }
+    }
+
+    /// 從第 i 句重新念到最後（上一句、下一句、重聽、點一句）；念過的幾句有存，不用再等念稿
+    fn natasha_seek(&mut self, i: usize, cx: &mut Context<Self>) {
+        let n = &mut self.natasha;
+        let Some(sp) = n.speaker.as_ref() else { return };
+        if i >= n.script.len() {
+            return;
+        }
+        sp.stop();
+        for (j, s) in n.script.iter().enumerate().skip(i) {
+            sp.say_tag(j as u64 + 1, s.clone());
+        }
+        n.at = Some(i);
+        n.words.clone_from(&n.script[i]);
+        cx.notify();
+    }
+
+    /// 暫停／繼續；念完了按就從頭再念
+    fn natasha_pause(&mut self, cx: &mut Context<Self>) {
+        let Some(sp) = self.natasha.speaker.as_ref() else {
+            return;
+        };
+        if sp.speaking() {
+            sp.pause(!sp.paused());
+            cx.notify();
+        } else {
+            self.natasha_seek(0, cx);
+        }
+    }
+
+    /// 她的念稿控制列
+    fn natasha_say_bar(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let n = &self.natasha;
+        let sp = n.speaker.as_ref()?;
+        if n.script.is_empty() || !theme::look().voice || n.notes_for.is_some() {
+            return None;
+        }
+        let bar = SayBar {
+            id: "natasha-say",
+            script: &n.script,
+            at: n.at.unwrap_or(0),
+            speaking: sp.speaking(),
+            paused: sp.paused(),
+            seek: Self::natasha_seek,
+            pause: Self::natasha_pause,
+            stop: |r, cx| {
+                if let Some(sp) = &r.natasha.speaker {
+                    sp.stop();
+                }
+                cx.notify();
+            },
+        };
+        let d = bar.view(t, cx).flex_none().mx(px(12.)).mb(px(8.));
+        Some(d.into_any_element())
+    }
+
+    /// 收尾後拿存好的對話串（她那則是後端存的版本）；`rest`：把她最後那則還沒念的念完
+    fn natasha_reload(&mut self, rest: bool, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let seq = self.natasha.seq;
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move { api.chat() })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if r.natasha.seq != seq {
+                    return;
+                }
+                let tail = r.natasha.partial.clone();
+                if let Some(c) = r.natasha_done(seq, got) {
+                    r.natasha.lines = c.chat;
+                    if let Some(id) = r.natasha.notes_for.take().filter(|_| rest) {
+                        // 只認後端存好的那則；寫到一半的不存
+                        let last = r.natasha.lines.last().filter(|l| l.hers());
+                        match last.and_then(|l| trend::notes_in(&l.body)) {
+                            Some(t) => r.video_note_save(&id, t.to_owned(), cx),
+                            None => r.natasha.note = Some("這次沒整理出重點，沒有存".into()),
+                        }
+                    } else if rest {
+                        if natasha::no_reply(&r.natasha.lines, &tail) {
+                            r.natasha.note = Some(natasha::NO_REPLY.into());
+                        }
+                        let last = r.natasha.lines.last().filter(|l| l.hers());
+                        let body = last.map_or(tail, |l| l.body.clone());
+                        r.natasha_speak(&body, true);
+                    }
+                    r.natasha.partial.clear();
+                    r.natasha.looking = None;
+                    r.natasha.scroll.scroll_to_bottom();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 按下說話：她在念、在寫就插話
+    pub(crate) fn natasha_talk_down(&mut self, cx: &mut Context<Self>) {
+        if self.api.is_none() || self.natasha.rec.is_some() || self.natasha.hearing {
+            return;
+        }
+        self.natasha_open(cx);
+        self.natasha_hush();
+        self.natasha.note = None;
+        self.natasha.rec = Some(Recorder::start());
+        cx.notify();
+    }
+
+    /// 放開：停錄、聽寫、送出；聽寫 GPU 掛了就叫你打字
+    pub(crate) fn natasha_talk_up(&mut self, cx: &mut Context<Self>) {
+        let Some(rec) = self.natasha.rec.take() else {
+            return;
+        };
+        let Some(api) = self.api.clone() else { return };
+        self.natasha.hearing = true;
+        let seq = self.natasha.seq;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { hear(&a, rec) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                // 先放開：等的時候打了字、按了三句話（seq 變了）也不能一直卡在聽寫中
+                r.natasha.hearing = false;
+                if r.natasha.seq != seq {
+                    return cx.notify();
+                }
+                match got {
+                    Ok(text) => r.natasha_say(text, cx),
+                    Err(Some(e)) => r.natasha.note = Some(e.into()),
+                    // 401：跟其他畫面一樣走登入過期
+                    Err(None) => return r.expired(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 按住說話的鍵：Mac ⌥Space、Windows Ctrl+Space（先攔下來，輸入框才不會打進空白）
+    pub(crate) fn natasha_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let m = &ev.keystroke.modifiers;
+        let held = if cfg!(target_os = "macos") {
+            m.alt && !m.control && !m.platform
+        } else {
+            m.control && !m.alt
+        };
+        if ev.keystroke.key != "space" || !held || self.api.is_none() {
+            return false;
+        }
+        if !ev.is_held {
+            // 錄音時看得到她（右欄收著就打開，資安審查 1d2dd8c）
+            self.natasha_show();
+            self.natasha_talk_down(cx);
+        }
+        true
+    }
+
+    pub(crate) fn natasha_key_up(&mut self, ev: &KeyUpEvent, cx: &mut Context<Self>) -> bool {
+        if ev.keystroke.key == "space" && self.natasha.rec.is_some() {
+            self.natasha_talk_up(cx);
+            return true;
+        }
+        false
+    }
+
+    /// 每 1/30 秒：人物的狀態、音量；念稿出錯的話寫出來；有新的一幀才重畫
+    fn natasha_tick(&mut self, cx: &mut Context<Self>) {
+        let n = &mut self.natasha;
+        let paused = n.speaker.as_ref().is_some_and(Speaker::paused);
+        let speaking = !paused && n.speaker.as_ref().is_some_and(Speaker::speaking);
+        let level = n.speaker.as_ref().map_or(0.0, Speaker::level);
+        let mut changed = false;
+        // 控制列跟著正在播的那句走；人物的嘴型也照這句
+        let now = n.speaker.as_ref().and_then(Speaker::now);
+        if let Some(i) = now.and_then(|t| (t as usize).checked_sub(1)) {
+            if n.at != Some(i) && i < n.script.len() {
+                n.at = Some(i);
+                n.words.clone_from(&n.script[i]);
+                changed = true;
+            }
+        }
+        if let Some(e) = n.speaker.as_ref().and_then(Speaker::take_error) {
+            if e.is_none() {
+                return self.expired();
+            }
+            n.note = e.map(Into::into);
+            changed = true;
+        }
+        let state = if n.rec.is_some() {
+            AvatarState::Listening
+        } else if speaking {
+            AvatarState::Speaking
+        } else if n.hearing || n.job.is_some() {
+            AvatarState::Thinking
+        } else {
+            AvatarState::Idle
+        };
+        let look = (self.reading.is_some() || self.section == Section::Media)
+            .then_some(nook_draw::avatar::Side::Left);
+        if let Some(st) = &n.stage {
+            let mood = n.mood.as_deref().and_then(Mood::parse);
+            let words = n.words.clone();
+            st.set(|i| {
+                i.state = state;
+                i.mood = mood;
+                i.level = if speaking { level } else { 0.0 };
+                i.words = words;
+                i.look_at = look;
+            });
+            let c = st.count.load(std::sync::atomic::Ordering::SeqCst);
+            if c != n.frames || matches!(st.status(), stage::Status::Failed(_)) && speaking {
+                n.frames = c;
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn natasha_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(q) = &self.natasha.input {
+            return q.clone();
+        }
+        let q = cx.new(|cx| InputState::new(window, cx).placeholder("跟 Natasha 說…"));
+        let sub = cx.subscribe_in(&q, window, |root, q, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter {
+                secondary: false, ..
+            } = ev
+            {
+                let text = q.read(cx).value().to_string();
+                q.update(cx, |s, cx| s.set_value("", window, cx));
+                root.natasha_say(text, cx);
+            }
+        });
+        self.natasha.input = Some(q.clone());
+        self.natasha._input_sub = Some(sub);
+        self.natasha._focus_sub = Some(cx.observe_window_activation(window, |r, w, cx| {
+            if !w.is_window_active() && r.natasha.rec.take().is_some() {
+                // 丟掉 Recorder 就停錄，不送聽寫
+                r.natasha.note = Some("切到別的視窗，剛剛那句沒送".into());
+                cx.notify();
+            }
+        }));
+        q
+    }
+
+    fn natasha_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(q) = self.natasha.input.clone() {
+            let text = q.read(cx).value().to_string();
+            q.update(cx, |s, cx| s.set_value("", window, cx));
+            self.natasha_say(text, cx);
+        }
+    }
+
+    /// 人物：放在 `w` 寬的一塊正中間，頂端留 `top`；背後一圈主色的光，說話時跟著音量亮。
+    /// 沒畫好（下載中、GPU 起不來）是退路：圓裡一個 N
+    fn natasha_figure(
+        &mut self,
+        w: f32,
+        top: f32,
+        h: f32,
+        t: &Tokens,
+        window: &mut Window,
+    ) -> AnyElement {
+        let n = &mut self.natasha;
+        let level = n.speaker.as_ref().map_or(0.0, Speaker::level);
+        let loud = if n.rec.is_some() {
+            1.
+        } else {
+            (level * 6.).min(1.)
+        };
+        let glow = h * 0.4;
+        let a = 0.32 + 0.2 * loud;
+        let base = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(px(w))
+            .h(px(top + h))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(top + h * 0.08))
+                    .left(px((w - glow) / 2.))
+                    .size(px(glow))
+                    .rounded_full()
+                    .shadow(vec![BoxShadow {
+                        color: Hsla::from(rgb(t.accent)).opacity(a),
+                        offset: point(px(0.), px(0.)),
+                        blur_radius: px(h * 0.22),
+                        spread_radius: px(0.),
+                        inset: false,
+                    }]),
+            );
+        if let Some(f) = n.stage.as_ref().and_then(Stage::frame) {
+            if n.shown.as_ref().is_some_and(|s| !Arc::ptr_eq(s, &f)) {
+                if let Some(old) = n.shown.take() {
+                    let _ = window.drop_image(old);
+                }
+            }
+            n.shown = Some(f.clone());
+            let fw = h * 2. / 3.;
+            return base
+                .child(
+                    img(ImageSource::Render(f))
+                        .absolute()
+                        .top(px(top))
+                        .left(px((w - fw) / 2.))
+                        .w(px(fw))
+                        .h(px(h)),
+                )
+                .into_any_element();
+        }
+        let why: SharedString = match n.stage.as_ref().map(Stage::status) {
+            Some(stage::Status::Failed(e)) => e.into(),
+            None => SharedString::default(), // 設定成不畫
+            _ => "人物載入中…".into(),
+        };
+        base.child(
+            div()
+                .absolute()
+                .top(px(top + h * 0.12))
+                .left_0()
+                .w(px(w))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .size(px(96.))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(ui::tint(t.accent, 0x24))
+                        .text_color(rgb(t.accent))
+                        .text_size(tx(36.))
+                        .child("N"),
+                )
+                // 側欄窄、錯誤字會換行：留邊、置中，不要貼齊左邊
+                .child(
+                    div()
+                        .px(px(16.))
+                        .text_center()
+                        .text_size(tx(12.))
+                        .text_color(rgb(t.muted))
+                        .child(why),
+                ),
+        )
+        .into_any_element()
+    }
+
+    /// 回答裡的連結：book:／media:／chip: 回那頁、那秒、那行（[`nook_core::spot`]），其他同 Wiki 頁
+    pub(crate) fn natasha_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use nook_core::cache::BookKind;
+        use nook_core::spot::{parse, Spot};
+        match parse(url) {
+            Some(Spot::Book { id, at }) => {
+                let book = match &self.shelf {
+                    crate::Shelf::Ready(l) => {
+                        l.iter().find(|b| u64::try_from(b.id) == Ok(id)).cloned()
+                    }
+                    _ => None,
+                };
+                let wants = at.as_ref().map(|a| match a {
+                    At::Page(_) => BookKind::Pdf,
+                    At::Cfi(_) => BookKind::Epub,
+                });
+                let have = book
+                    .as_ref()
+                    .and_then(|b| b.file_type.as_deref().and_then(BookKind::from_ext));
+                // 書架還沒載到：照連結的位置認格式；都沒有就留在書庫
+                self.go_read(cx);
+                let Some(kind) = have.or(wants) else {
+                    self.book_from = None;
+                    return;
+                };
+                let title = book.map_or(String::new(), |b| b.title().to_owned());
+                // 頁碼給了 EPUB 這種對不上的：開在上次讀到的地方
+                let at = at.filter(|_| wants == Some(kind));
+                self.open(id, kind, title.into(), at, cx);
+            }
+            Some(Spot::Media { id, ms }) => self.open_media_at(id, ms, window, cx),
+            Some(Spot::Chip { design, file, line }) => {
+                self.go(Section::Chip, cx);
+                self.chip_open_at(design, file, line, cx);
+            }
+            Some(Spot::Wiki(slug)) => {
+                self.open_wiki(slug, true, cx);
+                self.go(Section::Wiki, cx);
+            }
+            None => self.wiki_link(url, cx),
+        }
+    }
+
+    fn natasha_chat(&self, w: f32, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let me = cx.entity().downgrade();
+        let bubble = |i: usize, body: &str, hers: bool| {
+            let me = me.clone();
+            let text = TextView::markdown(("natasha-line", i), body.to_string())
+                .selectable(true)
+                .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
+                .on_link_click(move |url, _, window, cx| {
+                    let url = url.to_string();
+                    let _ = me.update(cx, |r, cx| r.natasha_link(&url, window, cx));
+                });
+            div().flex().when(!hers, |d| d.justify_end()).child(
+                div()
+                    .max_w(px((w * 0.85).min(560.)))
+                    .px(px(14.))
+                    .py(px(9.))
+                    .rounded(px(18.))
+                    .bg(if hers {
+                        ui::tint(mix(t.card, t.fg, 0.05), 0xe6)
+                    } else {
+                        ui::tint(mix(t.card, t.accent, 0.28), 0xf0)
+                    })
+                    .text_size(tx(14.))
+                    .child(text),
+            )
+        };
+        let n = &self.natasha;
+        let mut list = div()
+            .id("natasha-chat")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&n.scroll)
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(16.))
+            .py(px(12.))
+            // 話少的時候貼著輸入列，不浮在最上面
+            .child(div().flex_1());
+        if n.lines.is_empty() && n.job.is_none() && n.partial.is_empty() {
+            list = list.child(
+                div()
+                    .px(px(12.))
+                    .text_size(tx(13.))
+                    .text_color(rgb(t.muted))
+                    .text_center()
+                    .child("問我正在看的這頁，或按住說話"),
+            );
+        }
+        for (i, l) in n.lines.iter().enumerate() {
+            list = list.child(bubble(i, &l.body, l.hers()));
+        }
+        // 寫完到存好的那則拿回來之間，片段先留著，不閃
+        if n.job.is_some() || !n.partial.is_empty() {
+            let body = if n.partial.is_empty() {
+                "…".to_string()
+            } else {
+                n.partial.clone()
+            };
+            list = list.child(bubble(n.lines.len(), &body, true));
+        }
+        if let Some(l) = &n.looking {
+            list = list.child(
+                div()
+                    .text_size(tx(12.))
+                    .text_color(rgb(t.muted))
+                    .child(l.clone()),
+            );
+        }
+        list.into_any_element()
+    }
+
+    /// `w`×`h` 的一塊（整頁或右欄）：人物站滿，對話和輸入列浮在上面，沒有分隔線。
+    /// 夠寬時對話在她右邊，窄的疊在她下半身，底色往下漸深讓字看得清楚
+    pub(crate) fn natasha_body(
+        &mut self,
+        w: f32,
+        h: f32,
+        t: &Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.api.is_none() {
+            return div()
+                .p(px(12.))
+                .text_color(rgb(t.muted))
+                .child("登入後就能跟 Natasha 說話")
+                .into_any_element();
+        }
+        self.natasha_open(cx);
+        if let Some(s) = &self.natasha.stage {
+            s.visible(true);
+            s.height(if w >= BESIDE_W && theme::look().figure == Figure::Fine {
+                stage::LARGE
+            } else {
+                stage::SMALL
+            });
+        }
+        let beside = w >= BESIDE_W;
+        let chat_w = if beside {
+            (w * 0.36).clamp(340., 460.)
+        } else {
+            w
+        };
+        // 旁邊有位置就放大到腰上，腳在畫面外；疊著的時候整個人縮進來一點
+        let (fig_w, top, fig_h) = if beside {
+            (w - chat_w, h * 0.05, h * 1.3)
+        } else {
+            (w, 12., (w * 1.6).min(h * 0.85))
+        };
+        let figure = self.natasha_figure(fig_w, top, fig_h, t, window);
+        let input = self.natasha_input(window, cx);
+        let chat = self.natasha_chat(chat_w, t, cx);
+        let say_bar = self.natasha_say_bar(t, cx);
+        let n = &self.natasha;
+        let recording = n.rec.is_some();
+        let talk = talk_pill("natasha-talk", recording, n.hearing, t)
+            .tooltip(|w, cx| {
+                Tooltip::new(if cfg!(target_os = "macos") {
+                    "按住滑鼠或 ⌥Space 說話，放開送出"
+                } else {
+                    "按住滑鼠或 Ctrl+Space 說話，放開送出"
+                })
+                .build(w, cx)
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|r, _, _, cx| r.natasha_talk_down(cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|r, _, _, cx| r.natasha_talk_up(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|r, _, _, cx| r.natasha_talk_up(cx)),
+            );
+        let focused = input.read(cx).focus_handle(cx).is_focused(window);
+        let composer = div()
+            .flex_none()
+            .mx(px(12.))
+            .mb(px(14.))
+            .px(px(6.))
+            .h(px(44.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .rounded(px(22.))
+            .bg(ui::tint(t.card, 0xf2))
+            .border_1()
+            .border_color(if focused {
+                ui::tint(t.accent, 0x99)
+            } else {
+                ui::tint(t.fg, 0x14)
+            })
+            .shadow_md()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&input).appearance(false)),
+            )
+            .child(talk)
+            .child(
+                Button::new("natasha-send")
+                    .primary()
+                    .small()
+                    .rounded(ButtonRounded::Size(px(16.)))
+                    .size(px(32.))
+                    .icon(IconName::ArrowUp)
+                    .tooltip("送出（Enter）")
+                    .disabled(n.hearing)
+                    .on_click(cx.listener(|r, _, window, cx| r.natasha_send(window, cx))),
+            );
+        let base = if beside { t.bg } else { t.panel };
+        let chat_top = if beside { 0. } else { top + fig_h * 0.5 };
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(rgb(base))
+            .child(figure)
+            .child(
+                div()
+                    .absolute()
+                    .top(px(chat_top))
+                    .bottom_0()
+                    .right_0()
+                    .w(px(chat_w))
+                    .flex()
+                    .flex_col()
+                    .when(!beside, |d| {
+                        d.bg(linear_gradient(
+                            180.,
+                            linear_color_stop(ui::tint(base, 0), 0.),
+                            linear_color_stop(ui::tint(base, 0xf0), 0.45),
+                        ))
+                    })
+                    .child(chat)
+                    .when_some(n.note.clone(), |d, note| {
+                        d.child(
+                            div()
+                                .px(px(18.))
+                                .pb(px(6.))
+                                .text_size(tx(12.))
+                                .text_color(rgb(t.muted))
+                                .child(note),
+                        )
+                    })
+                    .children(say_bar)
+                    .child(composer),
+            )
+            .into_any_element()
+    }
+
+    /// Natasha 欄收起來、切到別頁：人物停畫
+    pub(crate) fn natasha_hidden(&self) {
+        if let Some(s) = &self.natasha.stage {
+            s.visible(false);
+        }
+    }
+}
+
+/// 念稿控制列（像影音、上課；Natasha 和舉手的回答共用）：上一句、暫停、下一句、x/n、重聽；
+/// 上面是上一句、這句、下一句，點了跳過去
+pub(crate) struct SayBar<'a> {
+    pub id: &'static str,
+    /// 不能是空的
+    pub script: &'a [String],
+    pub at: usize,
+    pub speaking: bool,
+    pub paused: bool,
+    pub seek: fn(&mut Root, usize, &mut Context<Root>),
+    pub pause: fn(&mut Root, &mut Context<Root>),
+    pub stop: fn(&mut Root, &mut Context<Root>),
+}
+
+impl SayBar<'_> {
+    pub(crate) fn view(&self, t: &Tokens, cx: &mut Context<Root>) -> gpui_kit::Stateful<Div> {
+        let total = self.script.len();
+        let at = self.at.min(total.saturating_sub(1));
+        let (speaking, paused) = (self.speaking, self.paused);
+        let (seek, pause, stop) = (self.seek, self.pause, self.stop);
+        let line = |i: usize, cur: bool, cx: &mut Context<Root>| {
+            let d = div()
+                .id(("line", i))
+                .cursor_pointer()
+                .text_size(tx(if cur { 14. } else { 12. }))
+                .line_clamp(if cur { 3 } else { 1 })
+                .on_click(cx.listener(move |r, _, _, cx| seek(r, i, cx)))
+                .child(self.script[i].clone());
+            if cur {
+                d.pl(px(10.))
+                    .border_l_2()
+                    .border_color(rgb(t.accent))
+                    .text_color(rgb(t.fg))
+            } else {
+                d.text_color(rgb(t.muted))
+                    .hover(|d| d.text_color(rgb(t.fg)))
+            }
+        };
+        let icon = |id: &'static str, i: IconName, tip: &'static str| {
+            Button::new(id).small().ghost().icon(i).tooltip(tip)
+        };
+        let (play_icon, play_tip) = if !speaking {
+            (IconName::Play, "從頭再念")
+        } else if paused {
+            (IconName::Play, "繼續念")
+        } else {
+            (IconName::Pause, "暫停")
+        };
+        div()
+            .id(self.id)
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .rounded(px(12.))
+            .bg(ui::tint(t.card, 0xf2))
+            .border_1()
+            .border_color(ui::tint(t.fg, 0x14))
+            .children(at.checked_sub(1).map(|i| line(i, false, cx)))
+            .child(line(at, true, cx))
+            .children((at + 1 < total).then(|| line(at + 1, false, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        icon("prev", IconName::ChevronLeft, "上一句")
+                            .disabled(at == 0)
+                            .on_click(
+                                cx.listener(move |r, _, _, cx| seek(r, at.saturating_sub(1), cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("play")
+                            .small()
+                            .primary()
+                            .icon(play_icon)
+                            .accessibility_label(play_tip)
+                            .tooltip(play_tip)
+                            .on_click(cx.listener(move |r, _, _, cx| pause(r, cx))),
+                    )
+                    .child(
+                        icon("next", IconName::ChevronRight, "下一句")
+                            .disabled(at + 1 >= total)
+                            .on_click(cx.listener(move |r, _, _, cx| seek(r, at + 1, cx))),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(tx(12.))
+                            .text_color(rgb(t.muted))
+                            .child(format!("{}/{total}", at + 1)),
+                    )
+                    .child(
+                        Button::new("again")
+                            .small()
+                            .ghost()
+                            .icon(gpui_kit::assets::IconName::Repeat1)
+                            .tooltip("重聽這句")
+                            .on_click(cx.listener(move |r, _, _, cx| seek(r, at, cx))),
+                    )
+                    .child(
+                        icon("stop", IconName::Close, "不念了")
+                            .disabled(!speaking)
+                            .on_click(cx.listener(move |r, _, _, cx| stop(r, cx))),
+                    ),
+            )
+    }
+}

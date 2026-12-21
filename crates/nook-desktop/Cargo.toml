@@ -1,0 +1,51 @@
+[package]
+name = "nook-desktop"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "nook"
+path = "src/main.rs"
+
+[dependencies]
+# 跟 qt-app 鎖同一版（gpui-kit 帶的 gpui-pre 由 Cargo.lock 鎖在 0.3.12）
+gpui-kit = "=0.10.0"
+serde_json = "=1.0.157"
+# 頁面訊息送回畫面（gpui 已經帶了這版）
+async-channel = "=2.5.0"
+# 熱門的時間要本地時區（gpui 已經帶了這版，不多編）
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+# 書的快取（/book/<id> 只回對照表裡有的那本）
+nook-core = { path = "../nook-core" }
+# 登入（PKCE）和存金鑰，跟 qt-app 同一份（vendor/common 子模組）
+qt-auth = { path = "../../vendor/common/crates/auth", package = "common-auth" }
+# Natasha 人物（wgpu 離屏畫，換成 gpui 的圖）
+nook-draw = { path = "../nook-draw" }
+# Wiki 關係圖：nook-draw 出的 qt-chart Prim 畫到 gpui（qt-desktop 共用）
+qt-chart-gpui = { path = "../../vendor/common/crates/chart-gpui", package = "common-chart-gpui" }
+# 畫好的一幀包成 gpui 的 RenderImage（gpui 已經帶了這版）
+image = { version = "=0.25.10", default-features = false }
+# 按住說話錄音、念稿播放（Mac CoreAudio、Windows WASAPI）
+cpal = "=0.18.2"
+
+# 原生 webview（src/web）：跟 herdr-app 同版。Linux 桌面版不支援，不拉。
+[target.'cfg(target_os = "macos")'.dependencies]
+wry = { version = "=0.57.1", default-features = false }
+# 自己的 WKNavigationDelegate（src/web/macos.rs）分得出主框架、子框架；跟 wry 用同一版
+objc2 = "=0.6.5"
+block2 = "=0.6.2"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSObject", "NSString", "NSURL", "NSURLRequest"] }
+objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "objc2-app-kit", "block2", "WKFrameInfo", "WKNavigationAction", "WKNavigation", "WKNavigationDelegate", "WKWebView"] }
+# 存圖（NOOK_SHOT、NOOK_INPUT 的 shot:）拿自己視窗的編號給 screencapture；gpui 已經帶了這版
+raw-window-handle = "=0.6.2"
+
+[target.'cfg(windows)'.dependencies]
+# 存圖（NOOK_SHOT）要 vendor 那份加的 capture_next_frame；gpui-kit 本來就用它
+gpui_windows = { version = "=0.3.12", package = "gpui-pre-windows" }
+wry = { version = "=0.57.1", default-features = false }
+raw-window-handle = "=0.6.2"
+# 子框架導覽另外擋（FrameNavigationStarting，src/web/win.rs）；跟 wry 用同一版
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"

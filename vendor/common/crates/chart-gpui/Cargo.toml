@@ -1,0 +1,12 @@
+[package]
+name = "common-chart-gpui"
+version = "0.1.0"
+description = "common-chart 的 Prim 畫到 GPUI、用 GPUI 的字型量字（qt-desktop 和 Nook 共用）"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+common-chart = { path = "../chart" }
+# 跟 qt-desktop 同一版（Nook 用 git 依賴釘 commit，跟著這版）
+gpui-kit = "=0.10.0"

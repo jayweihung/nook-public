@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 只准 https（金鑰不走明文）；閱讀器頁面在 appassets 網域，由 App 自己回，不連網 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 只有 debug 版：模擬器接假後端（adb reverse 到 127.0.0.1）時，播放器要用 http 拿音檔。
+     正式版用 src/main 那份，只准 https -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>

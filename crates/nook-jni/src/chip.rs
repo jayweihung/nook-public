@@ -1,0 +1,844 @@
+//! 晶片頁（#757）：跟電腦版同一套 core（範例、波形、原始碼上色）和 nook-draw 的波形畫法。
+//! 波形在 Rust 畫成 SVG 再轉 PNG 給 Kotlin（跟上課黑板的圖同一條路）；手勢（點、拖、捏、捲）Kotlin 換成
+//! 像素傳進來，時間怎麼換算、游標值、只算看得到的列都在這裡做，Kotlin 只畫。
+//! 會連網、讀檔的（chipExamples、chipOpen）和出圖（chipWave）不要在 UI 執行緒叫。
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use jni::objects::{JClass, JString};
+use jni::sys::{jbyteArray, jdouble, jint, jstring};
+use jni::JNIEnv;
+use nook_core::chip_text;
+use nook_core::eda::{self, Example, Tok};
+use nook_core::gds::Layout;
+use nook_core::natasha::ChipAt;
+use nook_core::sch::SchView;
+use nook_core::wave::{self as cw, Module, Radix, Scale, SigId, Wave};
+use nook_draw::chip_theme;
+use nook_draw::wave as dw;
+use nook_draw::wiki_chart::EstMeasurer;
+use qt_chart::render::svg::{svg, Layer};
+use serde_json::{json, Value};
+
+use crate::{api, api_err, call, fail, guard, lock, string, text};
+
+/// 範例下載到哪（App 私人資料夾旁邊的 eda/）；init 時設
+static DIR: OnceLock<PathBuf> = OnceLock::new();
+static STATE: Mutex<Chip> = Mutex::new(Chip {
+    examples: Vec::new(),
+    doc: None,
+    note: None,
+});
+/// 開一次檔加 1：下載到一半又點了別的，回來時對不上就丟掉
+static ROUND: AtomicU64 = AtomicU64::new(0);
+
+/// 一次最多勾幾條（預設勾的）
+const FIRST_PICK: usize = 8;
+
+struct Chip {
+    examples: Vec<Example>,
+    doc: Option<Doc>,
+    /// 最近一次的錯誤或說明，view 裡帶一次
+    note: Option<String>,
+}
+
+struct Doc {
+    /// 從哪個範例開的（範例清單的第幾個）
+    ex: Option<usize>,
+    path: PathBuf,
+    body: Body,
+}
+
+enum Body {
+    Wave(Box<Opened>),
+    /// 原始碼：每行一串（字, 種類）
+    Src(Vec<Vec<(String, &'static str)>>),
+    /// 版圖、電路圖：這版還沒畫
+    Later(&'static str),
+}
+
+struct Opened {
+    wave: Wave,
+    tree: Vec<Module>,
+    range: (u64, u64),
+    scale: Option<Scale>,
+    picked: Vec<SigId>,
+    win: (u64, u64),
+    cursor: Option<u64>,
+    /// 選起來的那條（訊號 id）
+    sel: Option<SigId>,
+    /// 從第幾列看起
+    top: usize,
+    /// 上次畫的（點的時候換算時間、列）和畫布大小（CSS 像素）
+    shown: Option<(dw::WaveView, f64, f64)>,
+}
+
+impl Opened {
+    fn plot_w(&self) -> f64 {
+        self.shown
+            .as_ref()
+            .map_or(1.0, |s| (s.1 - dw::label_w(s.1)).max(1.0))
+    }
+
+    /// 上次畫的名字欄寬（窄螢幕會縮，點選要跟畫出來的一致）
+    fn label_w(&self) -> f64 {
+        self.shown
+            .as_ref()
+            .map_or(dw::LABEL_W, |s| dw::label_w(s.1))
+    }
+
+    fn fit(h: f64) -> usize {
+        ((h - dw::AXIS_H) / dw::ROW_H).floor().max(0.0) as usize
+    }
+}
+
+/// init 時記下 eda 資料夾：書的快取資料夾 `dir` 的上一層底下的 eda/（跟電腦版 eda::dir 同樣放法）
+pub(crate) fn set_dir(books: &str) {
+    let base = Path::new(books).parent().unwrap_or(Path::new(books));
+    let _ = DIR.set(base.join("eda"));
+}
+
+/// 登出、換金鑰：範例和開著的檔都不留
+pub(crate) fn forget() {
+    ROUND.fetch_add(1, Ordering::SeqCst);
+    let mut g = lock(&STATE);
+    g.examples.clear();
+    g.doc = None;
+    g.note = None;
+}
+
+/// 範例清單（連網）：`{"examples":[{title,level,story,look_at,concepts:[{term,text}],kind,steps}]}`，steps 見 steps_json
+pub fn examples() -> Value {
+    match api().and_then(|a| a.eda_examples()) {
+        Ok(list) => {
+            let mut g = lock(&STATE);
+            g.examples = list;
+            json!({ "examples": g.examples.iter().map(example_json).collect::<Vec<_>>() })
+        }
+        Err(e) => api_err(e),
+    }
+}
+
+fn example_json(e: &Example) -> Value {
+    json!({
+        "title": e.title,
+        "level": e.level,
+        "story": e.story,
+        "look_at": e.look_at,
+        "concepts": e.concepts.iter().map(|c| json!({ "term": c.term, "text": c.text })).collect::<Vec<_>>(),
+        "kind": kind_of(&e.open),
+        "steps": steps_json(e),
+    })
+}
+
+/// 固定五步 SystemC 模型 → RTL → 波形 → 電路圖 → 版圖（nook_core::eda::STEPS）：`[{key,label,file,why}]`，
+/// file 是 files 的索引（給 chipOpen），沒有是 -1、why 寫原因。手機沒有模擬，叫人去電腦版跑
+fn steps_json(e: &Example) -> Vec<Value> {
+    (e.steps().into_iter())
+        .map(|s| {
+            // 手機沒有模擬：要送模擬機跑的、缺波形的，都叫人去電腦版
+            let why = match s.run {
+                Some(flow) => {
+                    let name =
+                        (eda::FLOWS.iter().find(|(f, _)| *f == flow)).map_or(flow, |(_, n)| n);
+                    format!("在電腦版按這一步跑 {name}")
+                }
+                None if s.why == "按跑模擬產生" => "在電腦版按跑模擬產生".to_string(),
+                None => s.why,
+            };
+            json!({
+                "key": s.key,
+                "label": s.label,
+                "file": s.file.map_or(-1, |i| i as i64),
+                "why": why,
+            })
+        })
+        .collect()
+}
+
+fn ext(name: &str) -> String {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// 檔名 → 畫面種類：wave、src、gds、sch、other
+fn kind_of(name: &str) -> &'static str {
+    let e = ext(name);
+    if cw::EXTS.contains(&e.as_str()) {
+        "wave"
+    } else if matches!(e.as_str(), "v" | "sv" | "vh" | "svh")
+        || eda::MODEL_EXTS.contains(&e.as_str())
+    {
+        "src"
+    } else if e == "gds" {
+        "gds"
+    } else if matches!(e.as_str(), "sch" | "sym") {
+        "sch"
+    } else {
+        "other"
+    }
+}
+
+/// Natasha 連結的設計、檔（設計名照 [`seen`] 給她的那個）→ 開那個範例的那個檔。範例清單還沒讀過就先讀（連網）
+pub fn open_at(design: &str, file: &str) -> Value {
+    if lock(&STATE).examples.is_empty() {
+        let got = examples();
+        if got.get("examples").is_none() {
+            return got;
+        }
+    }
+    let at = lock(&STATE)
+        .examples
+        .iter()
+        .enumerate()
+        .find_map(|(i, e)| e.file_of(design, file).map(|k| (i, k)));
+    match at {
+        Some((i, k)) => open_example(i, k as i64),
+        None => fail(format!("範例裡沒有 {design} 的 {file}，到電腦版看")),
+    }
+}
+
+/// 開第 i 個範例的第 `file` 個檔（-1 是範例說先開的那個）：下載全部檔再開（連網、讀檔）
+pub fn open_example(i: usize, file: i64) -> Value {
+    let Some(dir) = DIR.get().cloned() else {
+        return fail("還沒初始化（沒有放範例的資料夾）");
+    };
+    let Some(ex) = lock(&STATE).examples.get(i).cloned() else {
+        return fail("沒有這個範例，請重新整理");
+    };
+    let name = match usize::try_from(file).ok().and_then(|k| ex.files.get(k)) {
+        Some(f) => f.name.clone(),
+        None => ex.open.clone(),
+    };
+    let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
+    let api = match api() {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    let first = match api.eda_example(&ex, &dir) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let path = first.with_file_name(&name);
+    let body = load(&path);
+    let mut g = lock(&STATE);
+    if ROUND.load(Ordering::SeqCst) != round {
+        // 下載的時候又點了別的
+        return json!({ "stale": true });
+    }
+    match body {
+        Ok(body) => {
+            g.doc = Some(Doc {
+                ex: Some(i),
+                path,
+                body,
+            });
+            g.note = None;
+        }
+        Err(e) => g.note = Some(e),
+    }
+    view_of(&mut g)
+}
+
+/// 照副檔名讀檔
+fn load(path: &Path) -> Result<Body, String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match kind_of(&name) {
+        "wave" => {
+            let w = Wave::open(path).map_err(|e| format!("{name}：{e}"))?;
+            let (tree, range, scale) = (w.tree().to_vec(), w.range(), w.scale());
+            // 先勾最上層有訊號的模組前 8 個（跟電腦版一樣）
+            let picked = (tree.iter().find(|m| !m.signals.is_empty()))
+                .map(|m| m.signals.iter().take(FIRST_PICK).map(|s| s.id).collect())
+                .unwrap_or_default();
+            Ok(Body::Wave(Box::new(Opened {
+                wave: w,
+                tree,
+                range,
+                scale,
+                picked,
+                win: cw::full_window(range),
+                cursor: None,
+                sel: None,
+                top: 0,
+                shown: None,
+            })))
+        }
+        "src" => {
+            let raw = std::fs::read(path).map_err(|e| format!("{name}：讀不了（{e}）"))?;
+            Ok(Body::Src(colored(&eda::src_text(
+                &String::from_utf8_lossy(&raw),
+            ))))
+        }
+        "gds" => Ok(Body::Later("版圖這版先在電腦版看")),
+        "sch" => Ok(Body::Later("電路圖這版先在電腦版看")),
+        _ => Ok(Body::Later("這種檔這版還不能看")),
+    }
+}
+
+fn tok_name(t: Tok) -> &'static str {
+    match t {
+        Tok::Keyword => "kw",
+        Tok::Ident => "id",
+        Tok::Number => "num",
+        Tok::Str => "str",
+        Tok::Comment => "cmt",
+        Tok::Directive => "dir",
+    }
+}
+
+/// 原始碼切成每行的（字, 種類）；沒上色的種類是 ""
+fn colored(text: &str) -> Vec<Vec<(String, &'static str)>> {
+    let toks = eda::hdl_tokens(text);
+    text.split('\n')
+        .zip(toks)
+        .map(|(line, toks)| {
+            let mut out = Vec::new();
+            let mut at = 0;
+            for (r, t) in toks {
+                let (Some(plain), Some(hit)) = (line.get(at..r.start), line.get(r.clone())) else {
+                    continue;
+                };
+                if !plain.is_empty() {
+                    out.push((plain.to_string(), ""));
+                }
+                out.push((hit.to_string(), tok_name(t)));
+                at = r.end;
+            }
+            if let Some(rest) = line.get(at..).filter(|s| !s.is_empty()) {
+                out.push((rest.to_string(), ""));
+            }
+            out
+        })
+        .collect()
+}
+
+/// 給 Natasha：開著哪個範例的哪個檔、檔裡的內容（#838，寫法跟電腦版同一份 chip_text）、波形游標停在哪。
+/// `lines` 是原始碼畫面上看得到的行（從 0 起，Kotlin 量的）。電路圖、版圖手機還沒畫，內容照樣讀給她
+pub(crate) fn seen(lines: Option<Range<usize>>) -> Option<ChipAt> {
+    let mut g = lock(&STATE);
+    let Chip { examples, doc, .. } = &mut *g;
+    let d = doc.as_mut()?;
+    let file = d.path.file_name()?.to_string_lossy().into_owned();
+    let (mut wave_at, mut text) = (None, None);
+    match &mut d.body {
+        Body::Wave(o) => {
+            wave_at = o.cursor.map(|c| cw::fmt_time(o.scale, c));
+            text = chip_text::wave(&mut o.wave, &o.picked, &[], o.win, o.cursor).ok();
+        }
+        Body::Src(l) => {
+            let l: Vec<String> = (l.iter())
+                .map(|segs| segs.iter().map(|(s, _)| s.as_str()).collect())
+                .collect();
+            text = Some(chip_text::source(&l, lines));
+        }
+        Body::Later(_) => match kind_of(&file) {
+            "sch" => {
+                let v = SchView::open(&d.path).ok();
+                text = v.map(|v| chip_text::schematic(&v, None));
+            }
+            "gds" => {
+                let l = Layout::open(&d.path).ok();
+                text = l.map(|l| chip_text::layout(&l, nook_draw::gds::sky130_name));
+            }
+            _ => {}
+        },
+    }
+    let ex = examples.get(d.ex?)?;
+    Some(ChipAt {
+        design: ex.seen_name().to_owned(),
+        file,
+        wave_at,
+        text: chip_text::with_note(Some(ex), text),
+        ..Default::default()
+    })
+}
+
+/// 現在的畫面（不連網）
+pub fn view() -> Value {
+    view_of(&mut lock(&STATE))
+}
+
+fn view_of(g: &mut Chip) -> Value {
+    let note = g.note.take();
+    let Some(d) = g.doc.as_ref() else {
+        return json!({ "kind": "none", "note": note });
+    };
+    let ex = d.ex.and_then(|i| g.examples.get(i));
+    let name = d
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut v = json!({
+        "file": name,
+        "example": d.ex,
+        "title": ex.map(|e| e.title.clone()),
+        "story": ex.map(|e| e.story.clone()),
+        "look_at": ex.map(|e| e.look_at.clone()),
+        "files": ex.map(|e| e.files.iter().map(|f| json!({ "name": f.name, "kind": kind_of(&f.name) })).collect::<Vec<_>>()),
+        "steps": ex.map(steps_json),
+        "note": note,
+    });
+    match &d.body {
+        Body::Wave(o) => {
+            v["kind"] = "wave".into();
+            v["wave"] = wave_json(o);
+        }
+        Body::Src(lines) => {
+            v["kind"] = "src".into();
+            v["lines"] = lines
+                .iter()
+                .map(|l| l.iter().map(|(s, k)| json!([s, k])).collect::<Vec<_>>())
+                .collect();
+        }
+        Body::Later(why) => {
+            v["kind"] = "later".into();
+            v["later"] = (*why).into();
+        }
+    }
+    v
+}
+
+fn wave_json(o: &Opened) -> Value {
+    let t = |x: u64| cw::fmt_time(o.scale, x);
+    json!({
+        "from": t(o.win.0),
+        "to": t(o.win.1),
+        "cursor": o.cursor.map(t),
+        "rows": o.picked.len(),
+        "top": o.top,
+        "modules": o.tree.iter().filter(|m| !m.signals.is_empty()).map(|m| json!({
+            "path": m.path,
+            "signals": m.signals.iter().map(|s| json!({
+                "id": s.id,
+                "name": s.name,
+                "width": s.width,
+                "on": o.picked.contains(&s.id),
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// 波形畫進 w×h（CSS 像素），dpr 倍出 PNG；沒開波形或畫不出來是 None（讀檔、算段要時間，不要在 UI 執行緒叫）
+pub fn wave_png(w: f64, h: f64, dpr: f64) -> Option<Vec<u8>> {
+    if !(w >= 1.0 && h >= 1.0 && dpr > 0.0) {
+        return None;
+    }
+    let mut g = lock(&STATE);
+    let Some(Body::Wave(o)) = g.doc.as_mut().map(|d| &mut d.body) else {
+        return None;
+    };
+    let rows = cw::visible(o.picked.len(), o.top, Opened::fit(h));
+    o.top = rows.start;
+    let ids = o.picked[rows].to_vec();
+    let radix = vec![Radix::Hex; ids.len()];
+    let plot = (w - dw::label_w(w)).max(1.0) as u32;
+    let v = match o.wave.view(&ids, &radix, o.win, plot, o.cursor) {
+        Ok(v) => v,
+        Err(e) => {
+            g.note = Some(e);
+            return None;
+        }
+    };
+    let sel = o.sel.and_then(|s| ids.iter().position(|&i| i == s));
+    let dv = dw::WaveView { sel, ..to_draw(v) };
+    let prims = dv.prims(w, &chip_theme::WAVE, &EstMeasurer);
+    o.shown = Some((dv, w, h));
+    drop(g);
+    let bg = format!("#{:06x}", chip_theme::COLORS.bg);
+    let s = svg(
+        w,
+        h,
+        1.0,
+        &bg,
+        &[Layer {
+            origin: (0.0, 0.0),
+            clip: (0.0, 0.0, w, h),
+            prims: &prims,
+        }],
+    );
+    let (pw, ph) = ((w * dpr).round() as u32, (h * dpr).round() as u32);
+    std::panic::catch_unwind(|| crate::lesson::raster(&s, pw, ph))
+        .ok()
+        .flatten()
+}
+
+/// 操作（不連網，讀檔的只有載入新勾的訊號）：
+/// - `zoom` a=手指中間的 x、b=倍數（>1 拉近）
+/// - `pan` a=往右拖幾像素
+/// - `full` 整個檔
+/// - `tap` a=x、b=y：點名字欄選那列，點波形放游標
+/// - `scroll` a=捲幾列（正的往下）
+/// - `toggle` a=訊號 id：勾或取消
+/// - `edge` a=1 往後、0 往前：游標跳到選的那條（沒選就全部看得到的）下一個變化
+/// - `close` 關掉檔
+pub fn act(what: &str, a: f64, b: f64) -> Value {
+    let mut g = lock(&STATE);
+    if what == "close" {
+        g.doc = None;
+        return view_of(&mut g);
+    }
+    let Some(Body::Wave(o)) = g.doc.as_mut().map(|d| &mut d.body) else {
+        return view_of(&mut g);
+    };
+    let mut note = None;
+    match what {
+        "zoom" if b.is_finite() && b > 0.0 => {
+            let at = time_at(o, a).unwrap_or((o.win.0 + o.win.1) / 2);
+            // core 的倍數是窗變幾倍寬；手指張開（b>1）是拉近，窗要變窄
+            o.win = cw::zoom(o.win, at, 1.0 / b, o.range);
+        }
+        "pan" if a.is_finite() => {
+            let pw = o.plot_w();
+            o.win = cw::pan(o.win, a, pw, o.range);
+        }
+        "full" => o.win = cw::full_window(o.range),
+        "tap" => {
+            if a < o.label_w() {
+                let row = o.shown.as_ref().and_then(|s| s.0.row_at(b));
+                let id = row.and_then(|r| o.picked.get(o.top + r).copied());
+                o.sel = if id == o.sel { None } else { id };
+            } else if b >= dw::AXIS_H {
+                o.cursor = time_at(o, a);
+            }
+        }
+        "scroll" if a.is_finite() => {
+            let n = o.picked.len();
+            let to = (o.top as f64 + a.round()).max(0.0) as usize;
+            o.top = to.min(n.saturating_sub(1));
+        }
+        "toggle" => {
+            let id = a as SigId;
+            if o.tree.iter().any(|m| m.signals.iter().any(|s| s.id == id)) {
+                match o.picked.iter().position(|&p| p == id) {
+                    Some(i) => {
+                        o.picked.remove(i);
+                        if o.sel == Some(id) {
+                            o.sel = None;
+                        }
+                    }
+                    None => o.picked.push(id),
+                }
+            }
+        }
+        "edge" => {
+            let ids = match o.sel {
+                Some(s) => vec![s],
+                None => o.picked.clone(),
+            };
+            let from = o.cursor.unwrap_or(o.win.0);
+            match o.wave.edge(&ids, from, a > 0.5) {
+                Ok(Some(t)) => {
+                    o.cursor = Some(t);
+                    o.win = cw::show(o.win, t, o.range);
+                }
+                Ok(None) => note = Some("那個方向沒有變化了".to_string()),
+                Err(e) => note = Some(e),
+            }
+        }
+        _ => {}
+    }
+    if note.is_some() {
+        g.note = note;
+    }
+    view_of(&mut g)
+}
+
+/// 畫面上 x（CSS 像素）是哪個時間：照上次畫的那張換算
+fn time_at(o: &Opened, x: f64) -> Option<u64> {
+    let (v, w, _) = o.shown.as_ref()?;
+    // 上次畫完後窗動過（連續捏合）：照現在的窗換算，不用舊的
+    let v = dw::WaveView {
+        t0: o.win.0,
+        t1: o.win.1,
+        ..v.clone()
+    };
+    v.time_at(*w, x)
+}
+
+/// core 的結果換成 nook-draw 的型別（欄位一樣；跟電腦版 chip.rs 的 to_draw 同一段）
+fn to_draw(v: cw::WaveView) -> dw::WaveView {
+    let val = |v: cw::Val| match v {
+        cw::Val::Bit(b) => dw::Val::Bit(b),
+        cw::Val::X => dw::Val::X,
+        cw::Val::Z => dw::Val::Z,
+        cw::Val::Bus(s) => dw::Val::Bus(s),
+        cw::Val::Dense => dw::Val::Dense,
+    };
+    dw::WaveView {
+        t0: v.t0,
+        t1: v.t1,
+        unit: v.unit,
+        cursor: v.cursor,
+        cursor2: None,
+        sel: None,
+        marks: Vec::new(),
+        rows: (v.rows.into_iter())
+            .map(|r| dw::Row {
+                name: r.name,
+                width: r.width,
+                value: r.value,
+                segs: (r.segs.into_iter())
+                    .map(|s| dw::Seg {
+                        t0: s.t0,
+                        t1: s.t1,
+                        v: val(s.v),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+// ---- JNI ----
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipExamples<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(examples())))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipOpenAt<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    design: JString<'l>,
+    file: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let (d, f) = (string(env, &design)?, string(env, &file)?);
+        Ok(text(open_at(&d, &f)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipOpen<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    i: jint,
+    file: jint,
+) -> jstring {
+    call(env, |_| {
+        Ok(text(open_example(
+            usize::try_from(i).unwrap_or(usize::MAX),
+            i64::from(file),
+        )))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipView<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(view())))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipDo<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    what: JString<'l>,
+    a: jdouble,
+    b: jdouble,
+) -> jstring {
+    call(env, |env| {
+        let what = string(env, &what)?;
+        Ok(text(act(&what, a, b)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipWave<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    w: jdouble,
+    h: jdouble,
+    dpr: jdouble,
+) -> jbyteArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        // 壞的波形讓畫的時候 panic：當成畫不出來，不要丟到 Kotlin 的背景執行緒
+        match std::panic::catch_unwind(|| wave_png(w, h, dpr))
+            .ok()
+            .flatten()
+        {
+            Some(b) => Ok(env.byte_array_from_slice(&b)?.into_raw()),
+            None => Ok(std::ptr::null_mut()),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 給natasha看開著的檔() {
+        let _g = crate::test_global();
+        forget();
+        assert_eq!(seen(None), None);
+        {
+            let mut g = lock(&STATE);
+            g.examples = vec![Example {
+                title: "計數器".into(),
+                design: Some("counter".into()),
+                ..Default::default()
+            }];
+            g.doc = Some(Doc {
+                ex: Some(0),
+                path: "/x/eda/1/counter.v".into(),
+                body: Body::Src(colored("module counter;\nendmodule")),
+            });
+        }
+        let s = seen(Some(0..1)).unwrap();
+        assert_eq!((&*s.design, &*s.file), ("counter", "counter.v"));
+        // 內容跟著送，寫明畫面上看到哪
+        assert_eq!(
+            s.text.as_deref(),
+            Some("共 2 行，畫面上看到第 1–1 行\n1: module counter;\n2: endmodule\n")
+        );
+        // 沒登記設計的範例：用標題
+        lock(&STATE).examples[0].design = None;
+        assert_eq!(seen(None).unwrap().design, "計數器");
+        forget();
+    }
+
+    #[test]
+    fn 範例四步_手機缺波形叫人去電腦版() {
+        let mut e = Example {
+            files: vec![nook_core::eda::ExampleFile {
+                name: "a.v".into(),
+                ..Default::default()
+            }],
+            design: Some("a".into()),
+            ..Default::default()
+        };
+        let v = steps_json(&e);
+        assert_eq!(v[0]["key"], "model");
+        assert_eq!(v[1]["file"], 0);
+        assert_eq!(v[2]["file"], -1);
+        assert_eq!(v[2]["why"], "在電腦版按跑模擬產生");
+        assert_eq!(v[4]["why"], "這個範例還沒有");
+        e.steps.insert(
+            "wave".into(),
+            eda::StepInfo {
+                state: "skip".into(),
+                reason: Some("不用模擬".into()),
+                ..Default::default()
+            },
+        );
+        e.steps.insert(
+            "circuit".into(),
+            eda::StepInfo {
+                state: "ok".into(),
+                run: Some("yosys".into()),
+                ..Default::default()
+            },
+        );
+        let v = steps_json(&e);
+        assert_eq!(v[2]["why"], "不用模擬");
+        assert_eq!(v[3]["file"], -1);
+        assert_eq!(v[3]["why"], "在電腦版按這一步跑 Yosys 合成");
+    }
+
+    #[test]
+    fn 檔名分種類() {
+        assert_eq!(kind_of("a.VCD"), "wave");
+        assert_eq!(kind_of("top.sv"), "src");
+        assert_eq!(kind_of("adder.cpp"), "src");
+        assert_eq!(kind_of("inv.gds"), "gds");
+        assert_eq!(kind_of("inv.sym"), "sch");
+        assert_eq!(kind_of("LICENSE"), "other");
+    }
+
+    #[test]
+    fn 原始碼上色_拼回去跟原文一樣() {
+        let src = "module top; // 註解\n  assign y = 8'hff;\nendmodule";
+        let lines = colored(src);
+        let back: Vec<String> = lines
+            .iter()
+            .map(|l| l.iter().map(|(s, _)| s.as_str()).collect())
+            .collect();
+        assert_eq!(back.join("\n"), src);
+        assert!(lines[0].iter().any(|(s, k)| s == "module" && *k == "kw"));
+        assert!(lines[0].iter().any(|(_, k)| *k == "cmt"));
+    }
+
+    #[test]
+    fn 開波形_畫圖_點和縮放() {
+        let _g = crate::test_global(); // 登出、換帳號的測試會 chip::forget() 清掉開著的檔
+        let dir = std::env::temp_dir().join(format!("nook-chip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("t.vcd");
+        std::fs::write(
+            &p,
+            "$timescale 1ns $end\n$scope module top $end\n$var wire 1 ! clk $end\n\
+             $var wire 4 \" cnt $end\n$upscope $end\n$enddefinitions $end\n\
+             #0\n0!\nb0000 \"\n#5\n1!\n#10\n0!\nb0001 \"\n#15\n1!\n#20\n0!\nb0010 \"\n",
+        )
+        .unwrap();
+        let body = load(&p).unwrap();
+        {
+            let mut g = lock(&STATE);
+            g.doc = Some(Doc {
+                ex: None,
+                path: p.clone(),
+                body,
+            });
+        }
+        let v = view();
+        assert_eq!(v["kind"], "wave");
+        assert_eq!(v["wave"]["rows"], 2);
+        let png = wave_png(400.0, 120.0, 2.0).expect("畫得出來");
+        assert_eq!(&png[1..4], b"PNG");
+        // 點波形中間放游標：值要算出來
+        let v = act("tap", dw::label_w(400.0) + 116.0, 60.0);
+        assert!(v["wave"]["cursor"].is_string(), "{v}");
+        // 窄畫布名字欄縮了：寬螢幕名字欄以內、窄欄以外的點是放游標，不是選列
+        assert!(dw::label_w(400.0) < dw::LABEL_W - 10.0);
+        let before = v["wave"]["cursor"].clone();
+        let v = act("tap", dw::LABEL_W - 10.0, dw::AXIS_H + 2.0);
+        assert_ne!(v["wave"]["cursor"], before, "{v}");
+        assert!(
+            matches!(&lock(&STATE).doc.as_ref().unwrap().body, Body::Wave(o) if o.sel.is_none())
+        );
+        // 拉近兩倍：窗變窄
+        act("zoom", dw::label_w(400.0) + 116.0, 2.0);
+        let (a, b) = match &lock(&STATE).doc.as_ref().unwrap().body {
+            Body::Wave(o) => o.win,
+            _ => unreachable!(),
+        };
+        assert!(b - a <= 11, "{a}..{b}");
+        act("full", 0.0, 0.0);
+        // 點名字欄第 1 列：選起來，再點一次取消
+        act("tap", 10.0, dw::AXIS_H + 2.0);
+        assert!(
+            matches!(&lock(&STATE).doc.as_ref().unwrap().body, Body::Wave(o) if o.sel.is_some())
+        );
+        act("tap", 10.0, dw::AXIS_H + 2.0);
+        assert!(
+            matches!(&lock(&STATE).doc.as_ref().unwrap().body, Body::Wave(o) if o.sel.is_none())
+        );
+        // 取消勾一條
+        let id = v["wave"]["modules"][0]["signals"][0]["id"]
+            .as_f64()
+            .unwrap();
+        let v = act("toggle", id, 0.0);
+        assert_eq!(v["wave"]["rows"], 1);
+        forget();
+        assert_eq!(view()["kind"], "none");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

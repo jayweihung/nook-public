@@ -1,0 +1,15 @@
+//! Nook 的畫圖核心（nook-chart 管）：Avatar、統計圖、Wiki 內文的 K 線圖。介面見 #311 卡上的 1214-2400-nook-draw元件介面.md。
+
+pub mod avatar;
+
+pub mod stats;
+
+pub mod wiki_chart;
+
+pub mod wave;
+
+pub mod gds;
+
+pub mod sch;
+
+pub mod chip_theme;

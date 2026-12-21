@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 畫面的顏色由 nook-core look.rs 給（NookActivity.col）；這裡的值只用在開 App 那一下的底色和對話框的主色。深色在 values-night -->
+<resources>
+    <color name="bg">#fbfaf7</color>
+    <color name="panel">#f2efe8</color>
+    <color name="fg">#24221e</color>
+    <color name="muted">#6f6a60</color>
+    <color name="line">#dcd6ca</color>
+    <color name="accent">#8a5a2b</color>
+    <color name="bad">#9a4a3e</color>
+    <color name="ok">#3d7a4a</color>
+    <color name="warn">#a1661b</color>
+    <color name="blue">#3d6b8a</color>
+</resources>
