@@ -613,8 +613,7 @@ impl Root {
         let text = match doc {
             super::Doc::Src(s) => {
                 at.line = s.hl.map(|i| i as u32 + 1);
-                at.selection = (s.hl)
-                    .and_then(|i| s.line_text(i))
+                at.selection = (s.picked_text())
                     .map(|l| l.trim().to_owned())
                     .filter(|l| !l.is_empty());
                 Some(s.tell(&self.chip.src_scroll))

@@ -25,6 +25,10 @@ pub(super) struct Src {
     toks: Vec<Vec<(Range<usize>, Tok)>>,
     /// 亮的那一行（從 0 起）
     pub(super) hl: Option<usize>,
+    /// Shift＋點行號選一段時的另一頭（從 0 起）；沒有就只選 `hl` 那一行
+    pub(super) to: Option<usize>,
+    /// 剛複製了幾行（選的範圍一變就清掉），讀數那裡寫「已複製」
+    copied: Option<usize>,
     /// 這個檔用到的語法和一句說明（右邊那欄）
     gloss: Vec<(&'static str, &'static str)>,
 }
@@ -36,10 +40,48 @@ impl Src {
     }
 
     pub(super) fn info(&self) -> String {
-        match self.hl {
-            Some(l) => format!("{} 行 · 第 {} 行", self.lines.len(), l + 1),
-            None => format!("{} 行", self.lines.len()),
+        let n = self.lines.len();
+        let mut s = match self.picked() {
+            Some(r) if r.start() == r.end() => format!("{n} 行 · 第 {} 行", r.start() + 1),
+            Some(r) => format!("{n} 行 · 第 {}–{} 行", r.start() + 1, r.end() + 1),
+            None => format!("{n} 行"),
+        };
+        if let Some(c) = self.copied {
+            s += &format!(" · 已複製 {c} 行");
         }
+        s
+    }
+
+    /// 選的那幾行（從 0 起，含兩頭）
+    pub(super) fn picked(&self) -> Option<std::ops::RangeInclusive<usize>> {
+        let a = self.hl?;
+        let b = self.to.unwrap_or(a);
+        Some(a.min(b)..=a.max(b))
+    }
+
+    /// 選的那幾行的原文（換行接起來）
+    pub(super) fn picked_text(&self) -> Option<String> {
+        let r = self.picked()?;
+        Some(self.lines.get(r)?.join("\n"))
+    }
+
+    /// 點行號：沒按 Shift 選這一行（再點一次取消）；按 Shift 從已選的那行選到這行
+    fn click_line(&mut self, i: usize, shift: bool) {
+        match self.hl {
+            Some(_) if shift => self.to = Some(i),
+            _ => {
+                self.hl = (self.hl != Some(i) || self.to.is_some()).then_some(i);
+                self.to = None;
+            }
+        }
+        self.copied = None;
+    }
+
+    /// 複製選的行，沒選就整個檔；回寫進剪貼簿的字
+    pub(super) fn copy(&mut self) -> String {
+        let text = self.picked_text().unwrap_or_else(|| self.lines.join("\n"));
+        self.copied = Some(self.picked().map_or(self.lines.len(), |r| r.count()));
+        text
     }
 
     /// 給 Natasha 的內容：標行號，`scroll` 現在捲到哪就寫他看到哪幾行
@@ -54,17 +96,14 @@ impl Src {
         nook_core::chip_text::source(&self.lines, seen)
     }
 
-    /// 第 `i` 行（從 0 起）的字
-    pub(super) fn line_text(&self, i: usize) -> Option<&str> {
-        self.lines.get(i).map(|l| l.as_ref())
-    }
-
     /// 亮第 `line` 行（從 1 起）、捲到中間
     pub(super) fn goto(&mut self, line: usize, scroll: &UniformListScrollHandle) {
         let i = line
             .saturating_sub(1)
             .min(self.lines.len().saturating_sub(1));
         self.hl = Some(i);
+        self.to = None;
+        self.copied = None;
         scroll.scroll_to_item(i, ScrollStrategy::Center);
     }
 }
@@ -113,6 +152,8 @@ impl Root {
                         lines,
                         toks,
                         hl: None,
+                        to: None,
+                        copied: None,
                         gloss,
                     };
                     match line {
@@ -152,14 +193,14 @@ impl Root {
                         range
                             .filter_map(|i| Some((i, s.lines.get(i)?.clone())))
                             .map(|(i, l)| {
-                                let on = s.hl == Some(i);
+                                let on = s.picked().is_some_and(|r| r.contains(&i));
                                 div()
                                     .flex()
                                     .w_full()
                                     .whitespace_nowrap()
                                     .when(on, |d| d.bg(rgb(t.sel)))
                                     .child({
-                                        // 點行號選這一行（再點一次取消）：「請 Natasha 解釋」就講這一行附近
+                                        // 點行號選這一行（再點一次取消）、Shift＋點選一段：「請 Natasha 解釋」講這段附近，「複製」複製這段
                                         let me = me.downgrade();
                                         div()
                                             .id(("chip-src-ln", i))
@@ -172,10 +213,11 @@ impl Root {
                                             .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
                                             .hover(|d| d.text_color(rgb(t.fg)))
                                             .child((i + 1).to_string())
-                                            .on_click(move |_, _, cx| {
+                                            .on_click(move |ev, _, cx| {
+                                                let shift = ev.modifiers().shift;
                                                 let _ = me.update(cx, |r, cx| {
                                                     if let Some(Doc::Src(s)) = r.chip.cur.as_mut() {
-                                                        s.hl = (s.hl != Some(i)).then_some(i);
+                                                        s.click_line(i, shift);
                                                     }
                                                     cx.notify();
                                                 });

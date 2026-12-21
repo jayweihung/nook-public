@@ -729,6 +729,15 @@ impl Root {
         self.chip_tab_step(m.shift, cx)
     }
 
+    /// 原始碼的「複製」：選的行，沒選就整個檔
+    fn chip_copy_src(&mut self, cx: &mut Context<Self>) {
+        let Some(Doc::Src(s)) = self.chip.cur.as_mut() else {
+            return;
+        };
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(s.copy()));
+        cx.notify();
+    }
+
     pub(crate) fn chip_key(
         &mut self,
         ev: &gpui_kit::KeyDownEvent,
@@ -736,6 +745,25 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         let m = ev.keystroke.modifiers;
+        // ⌘C（Windows、Linux 是 Ctrl+C）：原始碼複製選的行，沒選就整個檔
+        let cmd = if cfg!(target_os = "macos") {
+            m.platform && !m.control
+        } else {
+            m.control && !m.platform
+        };
+        if cmd
+            && !m.alt
+            && !m.shift
+            && ev.keystroke.key == "c"
+            && self.section == crate::Section::Chip
+            && !self.chip.about
+            && matches!(self.chip.cur, Some(Doc::Src(_)))
+            && !window.context_stack().iter().any(|c| c.contains("Input"))
+        {
+            self.chip_copy_src(cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.section != crate::Section::Chip
             || self.chip.cur.is_none()
             || m.control
@@ -1094,9 +1122,9 @@ impl Root {
             Doc::Src(s) => (
                 Some(s.info()),
                 if self.sim_wave_of(&s.path).is_some() {
-                    "點行號選一行 · 點訊號名到波形加上那條 · 主控台點錯誤那行會跳到這裡 · 左邊換同一個設計的其他檔"
+                    "點行號選一行、Shift＋點選一段 · 複製或 ⌘C／Ctrl+C 拿走 · 點訊號名到波形加上那條 · 主控台點錯誤那行會跳到這裡 · 左邊換同一個設計的其他檔"
                 } else {
-                    "點行號選一行 · 主控台點錯誤那行會跳到這裡 · 打開這個設計的波形後，點訊號名就到波形加上那條"
+                    "點行號選一行、Shift＋點選一段 · 複製或 ⌘C／Ctrl+C 拿走 · 主控台點錯誤那行會跳到這裡 · 打開這個設計的波形後，點訊號名就到波形加上那條"
                 },
                 self.chip_src(s, t, cx),
             ),
@@ -1202,8 +1230,17 @@ impl Root {
                         .small()
                         .icon(Lucide::MessageCircle)
                         .label("請 Natasha 解釋")
-                        .tooltip("點行號選一行就講那一行附近，沒選講整個檔")
+                        .tooltip("點行號選一行（Shift＋點選一段）就講那附近，沒選講整個檔")
                         .on_click(cx.listener(|r, _, _, cx| r.natasha_explain_chip(cx))),
+                )
+                .child(
+                    Button::new("chip-copy")
+                        .ghost()
+                        .small()
+                        .icon(Lucide::Copy)
+                        .label("複製")
+                        .tooltip(format!("複製選的行，沒選就整個檔（{}C）", crate::MOD))
+                        .on_click(cx.listener(|r, _, _, cx| r.chip_copy_src(cx))),
                 )
             })
             .when(!about && !matches!(d, Doc::Src(_)), |bar| {
