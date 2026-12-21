@@ -36,6 +36,10 @@ const BESIDE_W: f32 = 860.;
 pub struct Natasha {
     lines: Vec<Line>,
     loaded: bool,
+    /// lines 是哪一串（[`Seeing::topic`]，#870）：每個在看的東西一串，換頁就換；None 是一般那串
+    topic: Option<String>,
+    /// say 送出去、還沒拿到 job：這時不換串（不然她的回答沒人接）
+    sending: bool,
     /// 載入中、錯誤、「現在聽不到」這類的一行
     note: Option<SharedString>,
     /// 她正在回的那一輪
@@ -183,9 +187,12 @@ impl Root {
             if self.natasha.stage.is_none() && theme::look().figure != Figure::Off {
                 self.natasha.stage = Some(Stage::start(api, None));
             }
+            self.natasha_topic_check(cx);
             return;
         }
         self.natasha.loaded = true;
+        let topic = self.seeing_of(false).fit().topic();
+        self.natasha.topic = topic.clone();
         if theme::look().figure != Figure::Off {
             self.natasha.stage = Some(Stage::start(api.clone(), None));
         }
@@ -204,7 +211,7 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let got = cx
                 .background_executor()
-                .spawn(async move { api.chat() })
+                .spawn(async move { api.chat(topic.as_deref()) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 let Some(c) = r.natasha_done(seq, got) else {
@@ -244,8 +251,55 @@ impl Root {
         }
     }
 
+    /// 換了在看的東西（#870）：對話串換成那一串，回到之前看的就看得到那串以前的討論。
+    /// 她在回、在送、在錄、在聽寫、在整理重點時不換（那一輪屬於原本那串），回完下一次畫面再換；念到一半的照念
+    fn natasha_topic_check(&mut self, cx: &mut Context<Self>) {
+        let n = &self.natasha;
+        if n.job.is_some() || n.sending || n.rec.is_some() || n.hearing || n.notes_for.is_some() {
+            return;
+        }
+        let topic = self.seeing_of(false).fit().topic();
+        if topic == self.natasha.topic {
+            return;
+        }
+        let Some(api) = self.api.clone() else { return };
+        let n = &mut self.natasha;
+        n.topic = topic.clone();
+        n.lines.clear();
+        n.replay = None;
+        n.note = Some("載入中…".into());
+        n.seq += 1;
+        let seq = n.seq;
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move { api.chat(topic.as_deref()) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if let Some(c) = r.natasha_done(seq, got) {
+                    r.natasha.lines = c.chat;
+                    r.natasha.scroll.scroll_to_bottom();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 對話串上方的「在聊：…」
+    fn natasha_topic_label(&self) -> String {
+        natasha::topic_label(self.natasha.topic.as_deref(), |slug| {
+            self.wiki_title_of(slug)
+        })
+    }
+
     /// 現在在看什麼（只帶 id 和位置；選的字放 selection）
     fn seeing(&self) -> Seeing {
+        self.seeing_of(true)
+    }
+
+    /// `full` false：只算是哪一串用（晶片不寫檔案內容，每一幀都會叫）
+    fn seeing_of(&self, full: bool) -> Seeing {
         let mut s = Seeing {
             screen: "natasha",
             ..Default::default()
@@ -303,7 +357,17 @@ impl Root {
             }
             // 晶片頁：哪個設計的哪個檔、檔裡的內容、波形游標、版圖圖層
             Section::Chip => {
-                if let Some(c) = self.chip_at() {
+                let at = if full {
+                    self.chip_at()
+                } else {
+                    self.chip_where()
+                        .map(|(design, file)| nook_core::natasha::ChipAt {
+                            design,
+                            file,
+                            ..Default::default()
+                        })
+                };
+                if let Some(c) = at {
                     s.screen = "chip";
                     s.chip = Some(c);
                 }
@@ -421,7 +485,15 @@ impl Root {
         self.natasha_hush();
         // 選的字只跟著下一句送一次（審查 1d2dd8c）
         self.natasha.selection = None;
+        let topic = seeing.clone().fit().topic();
         let n = &mut self.natasha;
+        // 按鈕直接問的（解釋這行、整理重點）可能比畫面先換頁：先換到這句的那一串
+        if topic != n.topic {
+            n.topic = topic;
+            n.lines.clear();
+            n.replay = None;
+        }
+        n.sending = true;
         n.seq += 1;
         n.job = None;
         let seq = n.seq;
@@ -434,6 +506,9 @@ impl Root {
                 .spawn(async move { api.say(&text, seeing) })
                 .await;
             let _ = this.update(cx, |r, cx| {
+                if r.natasha.seq == seq {
+                    r.natasha.sending = false;
+                }
                 let Some(said) = r.natasha_done(seq, got) else {
                     return;
                 };
@@ -648,10 +723,11 @@ impl Root {
     fn natasha_reload(&mut self, rest: bool, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         let seq = self.natasha.seq;
+        let topic = self.natasha.topic.clone();
         cx.spawn(async move |this, cx| {
             let got = cx
                 .background_executor()
-                .spawn(async move { api.chat() })
+                .spawn(async move { api.chat(topic.as_deref()) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if r.natasha.seq != seq {
@@ -999,7 +1075,13 @@ impl Root {
             && theme::look().voice
             && self.natasha.job.is_none()
             && self.natasha.notes_for.is_none();
-        let reading = self.natasha.replay;
+        // 「念這則中」只在念稿還在念（或暫停）時；念完就變回「再念一次」
+        let reading = self.natasha.replay.filter(|_| {
+            self.natasha
+                .speaker
+                .as_ref()
+                .is_some_and(|s| s.speaking() || s.paused())
+        });
         let bubble = |i: usize, body: &str, hers: bool, replay: bool| {
             let again = replay.then(|| {
                 let me = me.clone();
@@ -1134,6 +1216,7 @@ impl Root {
         let input = self.natasha_input(window, cx);
         let chat = self.natasha_chat(chat_w, t, cx);
         let say_bar = self.natasha_say_bar(t, cx);
+        let label = self.natasha_topic_label();
         let n = &self.natasha;
         let recording = n.rec.is_some();
         let talk = talk_pill("natasha-talk", recording, n.hearing, t)
@@ -1219,6 +1302,18 @@ impl Root {
                             linear_color_stop(ui::tint(base, 0xf0), 0.45),
                         ))
                     })
+                    // 在聊哪個（#870）：右上角是收起鈕，右邊留位置
+                    .child(
+                        div()
+                            .flex_none()
+                            .pl(px(18.))
+                            .pr(px(44.))
+                            .pt(px(10.))
+                            .text_size(tx(12.))
+                            .text_color(rgb(t.muted))
+                            .truncate()
+                            .child(format!("在聊：{label}")),
+                    )
                     .child(chat)
                     .when_some(n.note.clone(), |d, note| {
                         d.child(

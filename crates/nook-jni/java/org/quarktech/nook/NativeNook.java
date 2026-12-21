@@ -262,10 +262,12 @@ public final class NativeNook {
     /** 她的回答切成幾塊（不連網，UI 執行緒可叫）：{"blocks":[{"text","spans":[[開始,結束,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]} */
     public static native String natashaRich(String md);
     public static native String spot(String url);
-    /** Natasha 對話串（舊的在前）：{"lines":[{"mine","body"}],"job":還在寫的那輪|null} */
     /** 她以前的一則回答切成念稿的句子（["…"]，跟念新回答同一套切法），不連網、不動正在念的那輪 */
     public static native String natashaSentences(String body);
-    public static native String natashaChat();
+    /** Natasha 對話串（舊的在前），here 那一頁的那一串（#870）：{"lines":[{"mine","body"}],"job":還在寫的那輪|null,"topic","label"} */
+    public static native String natashaChat(String here);
+    /** 這一頁（natHere 那份）歸哪一串對話，不連網：{"topic":鍵|null,"label"}（#870） */
+    public static native String natashaTopic(String here);
     /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補：{"job"|null} */
     public static native String natashaSay(String text, String here);
     /** 寫到哪：{"writing","partial","mood","looking","say":[可以念的句子]}；writing 是 false 就叫 natashaFinish */

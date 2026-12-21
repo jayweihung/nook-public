@@ -591,20 +591,25 @@ impl Root {
         cx.notify();
     }
 
-    /// 給 Natasha：開著哪個設計的哪個檔、檔裡的內容（#838）。原始碼帶選的那行（那行的字當 selection），
-    /// 波形帶游標時間，版圖帶勾著的圖層；本機開的檔不屬於任何設計、範例，設計名寫「本機檔」
-    pub(crate) fn chip_at(&self) -> Option<nook_core::natasha::ChipAt> {
-        let doc = self.chip.cur.as_ref()?;
-        let p = doc.path();
-        let (design, file) = match self.chip.sim.src_of.get(p) {
+    /// 開著的檔是哪個設計（範例）的哪個檔；不屬於任何設計、範例的，設計名寫「本機檔」
+    pub(crate) fn chip_where(&self) -> Option<(String, String)> {
+        let p = self.chip.cur.as_ref()?.path();
+        Some(match self.chip.sim.src_of.get(p) {
             Some((d, f)) => (d.clone(), f.clone()),
             None => {
                 let d = (self.sim_design_of_wave(p).map(str::to_owned))
                     .or_else(|| self.ex_here(p).map(|x| x.seen_name().to_owned()))
-                    .unwrap_or_else(|| "本機檔".into());
+                    .unwrap_or_else(|| nook_core::natasha::LOCAL_DESIGN.into());
                 (d, super::file_name(p))
             }
-        };
+        })
+    }
+
+    /// 給 Natasha：開著哪個設計的哪個檔、檔裡的內容（#838）。原始碼帶選的那行（那行的字當 selection），
+    /// 波形帶游標時間，版圖帶勾著的圖層；本機開的檔不屬於任何設計、範例，設計名寫「本機檔」
+    pub(crate) fn chip_at(&self) -> Option<nook_core::natasha::ChipAt> {
+        let doc = self.chip.cur.as_ref()?;
+        let (design, file) = self.chip_where()?;
         let mut at = nook_core::natasha::ChipAt {
             design,
             file,
@@ -628,7 +633,7 @@ impl Root {
             }
             super::Doc::Sch(s) => Some(s.tell()),
         };
-        at.text = nook_core::chip_text::with_note(self.ex_here(p).as_deref(), text);
+        at.text = nook_core::chip_text::with_note(self.ex_here(doc.path()).as_deref(), text);
         Some(at)
     }
 

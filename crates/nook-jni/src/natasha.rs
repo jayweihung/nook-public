@@ -19,6 +19,8 @@ use crate::{api, api_err, call, fail, guard, open, string, text};
 static SPEECH: Mutex<Option<Speech>> = Mutex::new(None);
 /// 正在念的那句（Kotlin 的念稿執行緒一次只讀一句）
 static TTS: Mutex<Option<Box<dyn Read + Send>>> = Mutex::new(None);
+/// 對話串在哪一串（[`Seeing::topic`]，#870）：chat、say 記，finish 照它拿回存好的那串
+static TOPIC: Mutex<Option<String>> = Mutex::new(None);
 /// forget 一次加一：讀網路時不拿著鎖（forget 不用等），讀完看這個決定放不放回去（審查 a25f480）
 static TTS_ROUND: AtomicU64 = AtomicU64::new(0);
 
@@ -33,6 +35,7 @@ fn tts_now() -> MutexGuard<'static, Option<Box<dyn Read + Send>>> {
 /// 登出、換人：切句和念到一半的都丟掉
 pub fn forget() {
     *speech() = None;
+    *TOPIC.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // 先清再加：讀到一半的那條讀完看到新的一輪就不放回去（資安審查 bd78532）
     *tts_now() = None;
     TTS_ROUND.fetch_add(1, Ordering::SeqCst);
@@ -53,6 +56,11 @@ fn feed(text: &str, done: bool) -> Vec<String> {
 
 /// Kotlin 說的畫面（`{"screen","media":{"id","ms"},"wiki","tab","report","video","notes","visible"}`）加上開著的書、開著的課 → 送後端的 context
 pub fn seeing(here: &Value) -> Seeing {
+    seeing_of(here, true)
+}
+
+/// `full` false：只算是哪一串用（晶片不讀檔案內容）
+fn seeing_of(here: &Value, full: bool) -> Seeing {
     let s = |k: &str| here.get(k).and_then(Value::as_str).map(str::to_string);
     let screen = match here.get("screen").and_then(Value::as_str) {
         Some("library") => "library",
@@ -124,7 +132,15 @@ pub fn seeing(here: &Value) -> Seeing {
         "chip" => {
             let n = |k: &str| here.get(k).and_then(Value::as_u64).map(|n| n as usize);
             let lines = n("from").zip(n("to")).map(|(a, b)| a..b);
-            out.chip = crate::chip::seen(lines);
+            out.chip = if full {
+                crate::chip::seen(lines)
+            } else {
+                crate::chip::place().map(|(design, file)| natasha::ChipAt {
+                    design,
+                    file,
+                    ..Default::default()
+                })
+            };
             if out.chip.is_none() {
                 out.screen = "natasha";
             }
@@ -146,10 +162,37 @@ pub fn seeing(here: &Value) -> Seeing {
     out
 }
 
-/// 打開時：`{"lines":[{"mine","body"}],"job":還在寫的那輪|null}`
-pub fn chat() -> Value {
-    match api().and_then(|a| a.chat()) {
-        Ok(c) => json!({ "lines": lines(&c.chat), "job": c.live.and_then(|l| l.job) }),
+/// 這一頁歸哪一串（不連網）：`{"topic":鍵|null,"label":"在聊：…" 的那個名字}`
+pub fn topic(here: &str) -> Value {
+    let here: Value = serde_json::from_str(here).unwrap_or(Value::Null);
+    let t = seeing_of(&here, false).fit().topic();
+    json!({ "label": label(t.as_deref()), "topic": t })
+}
+
+fn label(t: Option<&str>) -> String {
+    natasha::topic_label(t, crate::wiki::title_of)
+}
+
+fn set_topic(t: Option<String>) {
+    *TOPIC.lock().unwrap_or_else(|e| e.into_inner()) = t;
+}
+
+fn now_topic() -> Option<String> {
+    TOPIC.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// 打開、換頁時：這一頁那一串（#870）`{"lines":[{"mine","body"}],"job":還在寫的那輪|null,"topic","label"}`
+pub fn chat(here: &str) -> Value {
+    let here: Value = serde_json::from_str(here).unwrap_or(Value::Null);
+    let t = seeing_of(&here, false).fit().topic();
+    set_topic(t.clone());
+    match api().and_then(|a| a.chat(t.as_deref())) {
+        Ok(c) => json!({
+            "lines": lines(&c.chat),
+            "job": c.live.and_then(|l| l.job),
+            "label": label(t.as_deref()),
+            "topic": t,
+        }),
         Err(e) => api_err(e),
     }
 }
@@ -163,6 +206,7 @@ pub fn say(text: &str, here: &str) -> Value {
     let here: Value = serde_json::from_str(here).unwrap_or(Value::Null);
     *speech() = None;
     let seen = seeing(&here);
+    set_topic(seen.clone().fit().topic());
     // 選的字只跟著下一句送一次（審查 1d2dd8c）
     if let Some(b) = open().as_mut() {
         b.selection = None;
@@ -205,7 +249,7 @@ pub fn finish(job: i64) -> Value {
         Ok(l) => l.partial,
         Err(e) => return api_err(e),
     };
-    match api.chat() {
+    match api.chat(now_topic().as_deref()) {
         Ok(c) => {
             let last = c.chat.last().filter(|l| l.hers());
             let say = feed(last.map_or(&tail, |l| &l.body), true);
@@ -313,8 +357,18 @@ pub fn model(path: &str) -> Value {
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaChat<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
+    here: JString<'l>,
 ) -> jstring {
-    call(env, |_| Ok(text(chat())))
+    call(env, |env| Ok(text(chat(&string(env, &here)?))))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaTopic<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    here: JString<'l>,
+) -> jstring {
+    call(env, |env| Ok(text(topic(&string(env, &here)?))))
 }
 
 /// 以前的一則重念：自己切一份，不動正在跟的那輪（`SPEECH`）

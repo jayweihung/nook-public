@@ -460,6 +460,16 @@ fn colored(text: &str) -> Vec<Vec<(String, &'static str)>> {
         .collect()
 }
 
+/// 開著的是哪個範例的哪個檔（只算 Natasha 的對話串用，不讀內容，#870）
+pub(crate) fn place() -> Option<(String, String)> {
+    let g = lock(&STATE);
+    let d = g.doc.as_ref()?;
+    let file = d.path.file_name()?.to_string_lossy().into_owned();
+    let id = d.ex.as_deref()?;
+    let ex = g.full.iter().find(|e| e.id == id)?;
+    Some((ex.seen_name().to_owned(), file))
+}
+
 /// 給 Natasha：開著哪個範例的哪個檔、檔裡的內容（#838，寫法跟電腦版同一份 chip_text）、波形游標停在哪。
 /// `lines` 是原始碼畫面上看得到的行（從 0 起，Kotlin 量的）。電路圖、版圖手機還沒畫，內容照樣讀給她
 pub(crate) fn seen(lines: Option<Range<usize>>) -> Option<ChipAt> {

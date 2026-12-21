@@ -593,6 +593,13 @@ impl Root {
     }
 
     /// 整站的頁（slug、標題）給 ⌘K 比對；索引還沒拿到是空的
+    /// 整站頁裡這個 slug 的標題（還沒拿到整站就是 None）
+    pub(crate) fn wiki_title_of(&self, slug: &str) -> Option<String> {
+        (self.wiki.index.iter())
+            .find_map(|i| i.pages.get(slug))
+            .map(|e| e.title.clone())
+    }
+
     pub(crate) fn wiki_titles(&self) -> impl Iterator<Item = (&str, &str)> {
         self.wiki
             .index

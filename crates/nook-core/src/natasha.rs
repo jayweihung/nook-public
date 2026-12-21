@@ -29,6 +29,10 @@ pub const LISTEN_MAX: usize = 2 * 1024 * 1024;
 pub const RECORD_MAX_S: usize = 60;
 /// 聽寫送的取樣率
 pub const LISTEN_RATE: u32 = 16_000;
+/// 對話串鍵的上限（後端 view.TOPIC_MAX，超過整個 say 會被 422）
+pub const TOPIC_MAX: usize = 80;
+/// 晶片頁開的檔不屬於任何設計、範例時的設計名（電腦版 chip_at）
+pub const LOCAL_DESIGN: &str = "本機檔";
 /// 模型檔下載上限（現在約 17MB）
 pub const MAX_AVATAR_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -186,6 +190,52 @@ impl Seeing {
             .retain(|v| !v.is_empty() && v.chars().count() <= 100);
         self
     }
+
+    /// 這句話歸哪一串對話（#870，後端 say 的 topic）：每個在看的東西一串、前文不混。
+    /// 晶片照範例（同範例的原始碼、波形、電路圖、版圖同一串），本機開的檔照檔名；Wiki 照頁、書照 id、影片照 id；
+    /// 其他（Natasha 自己那頁、書庫列表、熱門列表、上課）是一般那串（None）。先 [`Seeing::fit`] 過再叫
+    pub fn topic(&self) -> Option<String> {
+        let t = if let Some(c) = &self.chip {
+            match c.design.as_str() {
+                LOCAL_DESIGN => format!("chip:{LOCAL_DESIGN}/{}", c.file),
+                d => format!("chip:{d}"),
+            }
+        } else if let Some(w) = &self.wiki {
+            format!("wiki:{}", w.slug)
+        } else if let Some(b) = &self.book {
+            format!("book:{}", b.id)
+        } else if let Some(m) = &self.media {
+            format!("media:{}", m.id)
+        } else {
+            return None;
+        };
+        // 後端鍵 ≤80 字、不收控制字元（超過或帶了整句 422）：拿掉控制字元再截
+        Some(
+            t.chars()
+                .filter(|c| !c.is_control())
+                .take(TOPIC_MAX)
+                .collect(),
+        )
+    }
+}
+
+/// 對話串上方寫在聊哪個（#870）：晶片寫範例名、本機檔寫檔名、Wiki 寫頁名（`wiki_title` 找得到的話）；書、影片寫「這本書」「這支影片」
+pub fn topic_label(topic: Option<&str>, wiki_title: impl Fn(&str) -> Option<String>) -> String {
+    let Some(t) = topic else {
+        return "一般".into();
+    };
+    let (kind, key) = t.split_once(':').unwrap_or(("", t));
+    match kind {
+        "chip" => key
+            .strip_prefix(LOCAL_DESIGN)
+            .and_then(|f| f.strip_prefix('/'))
+            .unwrap_or(key)
+            .into(),
+        "wiki" => wiki_title(key).unwrap_or_else(|| key.into()),
+        "book" => "這本書".into(),
+        "media" => "這支影片".into(),
+        _ => key.into(),
+    }
 }
 
 /// 對話串的一則（chief 頁的 `chat`；只收畫面用得到的）
@@ -282,9 +332,10 @@ impl Live {
 }
 
 impl Client {
-    /// 對話串和還在寫的那一輪（chief 整頁；其他欄位不收）
-    pub fn chat(&self) -> Result<Chat> {
-        self.get_json("/knowledge/agents/chief", &[])
+    /// 對話串和還在寫的那一輪（chief 整頁；其他欄位不收）。`topic` 是 [`Seeing::topic`]：只拿那一串，None 是一般那串
+    pub fn chat(&self, topic: Option<&str>) -> Result<Chat> {
+        let q: Vec<(&str, String)> = topic.map(|t| ("topic", t.to_owned())).into_iter().collect();
+        self.get_json("/knowledge/agents/chief", &q)
     }
 
     /// 說一句；她還在回上一句的話後端先打斷那句
@@ -293,7 +344,12 @@ impl Client {
         if text.is_empty() || text.chars().count() > SAY_MAX {
             return Err(ApiError::Parse(format!("一句要 1–{SAY_MAX} 字")));
         }
-        let body = serde_json::json!({ "text": text, "context": seeing.fit() });
+        let seeing = seeing.fit();
+        let topic = seeing.topic();
+        let mut body = serde_json::json!({ "text": text, "context": seeing });
+        if let Some(t) = topic {
+            body["topic"] = t.into();
+        }
         Ok(check(self.post("/knowledge/agents/chief/say", &body)?)?
             .body_mut()
             .read_json()?)
@@ -614,6 +670,119 @@ pub fn rms(samples: &[i16]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn chip(design: &str, file: &str) -> Seeing {
+        Seeing {
+            screen: "chip",
+            chip: Some(ChipAt {
+                design: design.into(),
+                file: file.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn 對話串鍵_同範例各檔同一串_本機檔照檔名_其他頁一般() {
+        // 同一個範例的 SystemC、RTL、波形、版圖同一串；不同範例分開
+        let a = chip("8 位元加法器", "adder.cpp").fit().topic();
+        assert_eq!(a.as_deref(), Some("chip:8 位元加法器"));
+        assert_eq!(chip("8 位元加法器", "adder.vcd").fit().topic(), a);
+        assert_ne!(chip("ALU", "alu.sv").fit().topic(), a);
+        // 本機開的檔不歸任何範例：各檔一串，不全混成「本機檔」
+        assert_eq!(
+            chip(LOCAL_DESIGN, "x.v").fit().topic().as_deref(),
+            Some("chip:本機檔/x.v")
+        );
+        assert_ne!(
+            chip(LOCAL_DESIGN, "y.v").fit().topic(),
+            chip(LOCAL_DESIGN, "x.v").fit().topic()
+        );
+        let wiki = Seeing {
+            wiki: Some(WikiAt {
+                slug: "dram".into(),
+                selection: Some("選的字".into()),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(wiki.fit().topic().as_deref(), Some("wiki:dram"));
+        let book = Seeing {
+            book: Some(BookAt {
+                id: 42,
+                page: Some(3),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(book.fit().topic().as_deref(), Some("book:42"));
+        let media = Seeing {
+            media: Some(MediaAt {
+                id: "abc".into(),
+                position_ms: Some(5),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(media.fit().topic().as_deref(), Some("media:abc"));
+        // Natasha 自己那頁、書庫列表、上課：一般那串
+        assert_eq!(
+            Seeing {
+                screen: "natasha",
+                ..Default::default()
+            }
+            .topic(),
+            None
+        );
+        assert_eq!(
+            Seeing {
+                book: Some(BookAt::default()),
+                ..Default::default()
+            }
+            .fit()
+            .topic(),
+            None
+        );
+        // 後端鍵最多 80 字，超過整句 422：長的 slug 截掉
+        let long = Seeing {
+            wiki: Some(WikiAt {
+                slug: "字".repeat(300),
+                selection: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(long.fit().topic().unwrap().chars().count(), TOPIC_MAX);
+        // 本機檔長檔名、檔名帶控制字元（\x00-\x1f、\x7f）：截到 80 字、控制字元拿掉
+        let t = chip(
+            LOCAL_DESIGN,
+            &format!("{}\u{7f}\t.v", "很長的檔名".repeat(30)),
+        )
+        .fit()
+        .topic()
+        .unwrap();
+        assert_eq!(t.chars().count(), TOPIC_MAX);
+        assert!(t.starts_with("chip:本機檔/很長的檔名"));
+        let t = chip(LOCAL_DESIGN, "a\u{1}b\n.v").fit().topic().unwrap();
+        assert_eq!(t, "chip:本機檔/ab.v");
+        assert!(!t
+            .chars()
+            .any(|c| ('\0'..='\u{1f}').contains(&c) || c == '\u{7f}'));
+    }
+
+    #[test]
+    fn 對話串標題() {
+        let none = |_: &str| None;
+        assert_eq!(topic_label(None, none), "一般");
+        assert_eq!(topic_label(Some("chip:ALU"), none), "ALU");
+        assert_eq!(topic_label(Some("chip:本機檔/x.v"), none), "x.v");
+        assert_eq!(
+            topic_label(Some("wiki:dram"), |s: &str| (s == "dram")
+                .then(|| "DRAM 是什麼".into())),
+            "DRAM 是什麼"
+        );
+        assert_eq!(topic_label(Some("wiki:zz"), none), "zz");
+        assert_eq!(topic_label(Some("book:3"), none), "這本書");
+    }
 
     #[test]
     fn 暫停中先講() {

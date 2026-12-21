@@ -167,6 +167,11 @@ fn site() -> Result<Arc<Site>, ApiError> {
     })
 }
 
+/// 已經拿到的整站頁裡這個 slug 的標題（不連網）
+pub fn title_of(slug: &str) -> Option<String> {
+    with(|s| (s.site.as_ref()?.index.pages.get(slug)).map(|e| e.title.clone()))
+}
+
 /// 已經拿到的整站頁（slug、標題），給搜尋／跳到比對；還沒拿就是空的，不在這裡連網（畫面開時另外叫 wikiTree 拿）
 pub fn titles() -> Vec<(String, String)> {
     with(|s| s.site.clone()).map_or_else(Vec::new, |s| {
