@@ -1604,6 +1604,10 @@ mod tests {
         assert_eq!(std::fs::read(at.join("inv.sym")).unwrap(), b"abd");
         // 下載過、對得上：不發請求
         assert_eq!(c.eda_example(&ex, &dir).unwrap(), at.join("inv.sch"));
+        // 收進來的範例沒寫 open：照五步開第一個有檔的（這裡是電路圖那步的 inv.sch）
+        ex.open.clear();
+        assert_eq!(c.eda_example(&ex, &dir).unwrap(), at.join("inv.sch"));
+        ex.open = "inv.sch".into();
         std::fs::write(at.join("inv.sch"), b"zzz").unwrap();
         let e = c.eda_example(&ex, &dir).unwrap_err();
         assert_eq!(e, "下載的 inv.sch 對不上（sha256）");
@@ -1619,6 +1623,16 @@ mod tests {
         assert_eq!(
             c.eda_example(&ex, &dir).unwrap_err(),
             "這個範例沒有 other.sch"
+        );
+        // 沒寫 open、五步也都沒有檔（只剩 .sym）：不發請求、說清楚
+        let only_sym = crate::eda::Example {
+            open: String::new(),
+            files: vec![ex.files[1].clone()],
+            ..ex.clone()
+        };
+        assert_eq!(
+            c.eda_example(&only_sym, &dir).unwrap_err(),
+            "這個範例沒有檔可以開"
         );
         ex.open = "inv.sch".into();
         ex.id = "../x".into();

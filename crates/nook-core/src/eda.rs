@@ -1831,9 +1831,14 @@ impl Client {
         if let Some(f) = ex.files.iter().find(|f| !safe_name(&f.name)) {
             return Err(format!("範例的檔名不對：{}", f.name));
         }
-        if !ex.files.iter().any(|f| f.name == ex.open) {
-            return Err(format!("這個範例沒有 {}", ex.open));
-        }
+        // 後端沒說先開哪個（收進來的範例 open 是空的）：照五步開第一個有檔的
+        let open = match ex.open.as_str() {
+            "" => (ex.steps().into_iter().find_map(|s| s.file))
+                .map(|i| ex.files[i].name.as_str())
+                .ok_or("這個範例沒有檔可以開")?,
+            o if ex.files.iter().any(|f| f.name == o) => o,
+            o => return Err(format!("這個範例沒有 {o}")),
+        };
         let dir = dir.join("examples").join(&ex.id);
         for f in &ex.files {
             self.eda_fetch(
@@ -1843,7 +1848,7 @@ impl Client {
                 &f.sha256,
             )?;
         }
-        Ok(dir.join(&ex.open))
+        Ok(dir.join(open))
     }
 
     /// 下載 `url` 到 `dir/<name>`，sha256 跟 `sha` 一樣才交出路徑。

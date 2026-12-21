@@ -353,15 +353,13 @@ pub fn open_example(id: &str, file: i64) -> Value {
             Err(e) => return api_err(e),
         },
     };
-    let name = match usize::try_from(file).ok().and_then(|k| ex.files.get(k)) {
-        Some(f) => f.name.clone(),
-        None => ex.open.clone(),
-    };
+    let pick = usize::try_from(file).ok().and_then(|k| ex.files.get(k));
     let first = match api.eda_example(&ex, &dir) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-    let path = first.with_file_name(&name);
+    // 沒指定第幾個就開 eda_example 挑的（範例說的，或五步第一個有檔的）
+    let path = pick.map_or(first.clone(), |f| first.with_file_name(&f.name));
     let body = load(&path);
     let id = ex.id.clone();
     remember(ex);
