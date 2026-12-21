@@ -55,6 +55,8 @@ pub struct Natasha {
     words: String,
     /// 這次回答交給念稿的句子（念稿控制列：上一句、下一句、點一句跳過去，#775）
     script: Vec<String>,
+    /// 念稿列的句子是換串前那一串的：念完就收起來
+    stray: bool,
     /// 正在念 script 的第幾句
     at: Option<usize>,
     rec: Option<Recorder>,
@@ -267,6 +269,7 @@ impl Root {
         n.topic = topic.clone();
         n.lines.clear();
         n.replay = None;
+        n.stray = true;
         n.note = Some("載入中…".into());
         n.seq += 1;
         let seq = n.seq;
@@ -560,6 +563,7 @@ impl Root {
         self.natasha.notes_for = None;
         self.natasha.speech = Speech::default();
         self.natasha.script.clear();
+        self.natasha.stray = false;
         self.natasha.replay = None;
         self.natasha.at = None;
         // 還在路上的收尾、對話串不要再念
@@ -574,6 +578,7 @@ impl Root {
         n.partial.clear();
         n.speech = Speech::default();
         n.script.clear();
+        n.stray = false;
         n.replay = None;
         n.at = None;
         let seq = n.seq;
@@ -678,6 +683,7 @@ impl Root {
             return;
         };
         n.script = Speech::default().feed(&l.body, true);
+        n.stray = false;
         n.replay = Some(i);
         self.natasha_seek(0, cx);
     }
@@ -700,6 +706,9 @@ impl Root {
         let n = &self.natasha;
         let sp = n.speaker.as_ref()?;
         if n.script.is_empty() || !theme::look().voice || n.notes_for.is_some() {
+            return None;
+        }
+        if n.stray && !sp.speaking() {
             return None;
         }
         let bar = SayBar {

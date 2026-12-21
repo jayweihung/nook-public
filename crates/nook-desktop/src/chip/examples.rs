@@ -338,6 +338,19 @@ impl Root {
         .detach();
     }
 
+    /// 從「開過的」「返回」開回範例的檔：左邊清單點開的範例、選的設計跟著換
+    pub(super) fn ex_follow(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let e = &mut self.chip.ex;
+        let Some(id) = e.shown.get(path).filter(|id| e.pick.as_ref() != Some(id)) else {
+            return;
+        };
+        let x = e.get(id).cloned();
+        e.pick = Some(id.clone());
+        if let Some(x) = x {
+            self.ex_pick_design(&x, cx);
+        }
+    }
+
     /// 有設計的範例：模擬的鈕和紀錄接在範例底下，選這個設計
     fn ex_pick_design(&mut self, ex: &Example, cx: &mut Context<Self>) {
         if let Some(d) = ex.design.clone() {

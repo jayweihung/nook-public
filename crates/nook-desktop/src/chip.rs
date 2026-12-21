@@ -335,6 +335,7 @@ impl Root {
         if self.chip.loading {
             return;
         }
+        self.ex_follow(&path, cx);
         let ext = (path.extension().and_then(|e| e.to_str()))
             .unwrap_or("")
             .to_ascii_lowercase();

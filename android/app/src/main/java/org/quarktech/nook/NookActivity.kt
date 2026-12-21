@@ -273,6 +273,8 @@ class NookActivity : Activity() {
     private var natTalk: TextView? = null
     /** 她這次回答念的句子（念稿控制列：上一句、下一句、點一句跳過去）；插話、新問題清掉 */
     private val natScript = mutableListOf<String>()
+    /** 念稿列的句子是換串前那一串的：念完就收起來 */
+    private var natStray = false
     /** 控制列上一次標的那句（念完後留在最後那句） */
     private var natAt = 0
     private var natBar: LinearLayout? = null
@@ -2068,6 +2070,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val t = JSONObject(NativeNook.natashaTopic(natHere()))
         if (str(t, "topic") == natTopic) return
         natLines = null; natLoad = 0; natEpoch++ // 還在拿的舊那串丟掉
+        natStray = true; natBarTick()
         natOpen()
     }
 
@@ -2186,7 +2189,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun natReplay(body: String) {
         if (natJob >= 0 || natAsking || natNotes != null) return
         val say = runCatching { JSONArray(NativeNook.natashaSentences(body)) }.getOrNull() ?: return
-        natScript.clear()
+        natScript.clear(); natStray = false
         for (i in 0 until say.length()) say.optString(i).takeIf { it.isNotBlank() }?.let { natScript += it }
         natAt = 0
         natSeek(0)
@@ -2219,6 +2222,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun natBarFill() {
         val c = natBar ?: return
         val speaking = speaker.speaking
+        if (natStray && !speaking) natScript.clear()
         if (speaker.now > 0) natAt = speaker.now - 1
         val n = natScript.size
         val at = natAt.coerceIn(0, maxOf(0, n - 1))
@@ -2265,7 +2269,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     /** 插話：停念稿，她還在寫就叫後端停，寫到一半的留在對話串 */
     private fun natHush() {
         speaker.stop()
-        natScript.clear(); natAt = 0; natBarTick()
+        natScript.clear(); natStray = false; natAt = 0; natBarTick()
         val job = natJob
         if (job >= 0 && natPartial.isNotEmpty()) natLines?.put(JSONObject().put("mine", false).put("body", natPartial + "（被你打斷）"))
         natJob = -1; natPartial = ""; natLooking = null; natAsking = false; natSeq++
