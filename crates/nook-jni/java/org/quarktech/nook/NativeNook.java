@@ -263,6 +263,8 @@ public final class NativeNook {
     public static native String natashaRich(String md);
     public static native String spot(String url);
     /** Natasha 對話串（舊的在前）：{"lines":[{"mine","body"}],"job":還在寫的那輪|null} */
+    /** 她以前的一則回答切成念稿的句子（["…"]，跟念新回答同一套切法），不連網、不動正在念的那輪 */
+    public static native String natashaSentences(String body);
     public static native String natashaChat();
     /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補：{"job"|null} */
     public static native String natashaSay(String text, String here);

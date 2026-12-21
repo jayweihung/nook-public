@@ -317,6 +317,20 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaChat<'l>(
     call(env, |_| Ok(text(chat())))
 }
 
+/// 以前的一則重念：自己切一份，不動正在跟的那輪（`SPEECH`）
+fn sentences(body: &str) -> Value {
+    json!(Speech::default().feed(body, true))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaSentences<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    b: JString<'l>,
+) -> jstring {
+    call(env, |env| Ok(text(sentences(&string(env, &b)?))))
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaSay<'l>(
     env: JNIEnv<'l>,
@@ -427,6 +441,13 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaModel<'l>(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn 以前的回答重念_切成句子_沒句號的最後一段也念() {
+        let v = sentences("第一句。第二句？最後沒句號");
+        assert_eq!(v, json!(["第一句。", "第二句？", "最後沒句號"]));
+    }
+
     use super::*;
 
     #[test]

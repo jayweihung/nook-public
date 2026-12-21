@@ -612,7 +612,7 @@ impl Root {
         };
         let text = match doc {
             super::Doc::Src(s) => {
-                at.line = s.hl.map(|i| i as u32 + 1);
+                at.line = s.picked().map(|r| *r.start() as u32 + 1);
                 at.selection = (s.picked_text())
                     .map(|l| l.trim().to_owned())
                     .filter(|l| !l.is_empty());

@@ -2159,6 +2159,16 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         natBarTick()
     }
 
+    /** 她以前的一則從頭再念：念稿列換成那則的句子，上一句、下一句照常 */
+    private fun natReplay(body: String) {
+        if (natJob >= 0 || natAsking || natNotes != null) return
+        val say = runCatching { JSONArray(NativeNook.natashaSentences(body)) }.getOrNull() ?: return
+        natScript.clear()
+        for (i in 0 until say.length()) say.optString(i).takeIf { it.isNotBlank() }?.let { natScript += it }
+        natAt = 0
+        natSeek(0)
+    }
+
     /** 從第 i 句重新念到最後（上一句、下一句、重聽、點一句） */
     private fun natSeek(i: Int) {
         if (i !in natScript.indices) return
@@ -2339,7 +2349,17 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         natTalk?.text = talkLabel()
         val c = natChat ?: return
         c.removeAllViews()
-        natLines?.let { a -> for (i in 0 until a.length()) a.optJSONObject(i)?.let { l -> c.addView(bubble(l.optString("body"), l.optBoolean("mine"))) } }
+        // 她以前的回答下面一個「再念一次」（開著念稿、她沒在回、不是在整理重點）
+        val again = look.getBoolean("voice") && natJob < 0 && !natAsking && natNotes == null
+        natLines?.let { a -> for (i in 0 until a.length()) a.optJSONObject(i)?.let { l ->
+            val mine = l.optBoolean("mine"); val body = l.optString("body")
+            c.addView(bubble(body, mine))
+            if (again && !mine && body.isNotBlank()) c.addView(text("▶ 再念一次", 12f, col(R.color.accent)).apply {
+                contentDescription = "從頭再念這則"
+                setPadding(dp(14), dp(2), dp(14), dp(6))
+                setOnClickListener { natReplay(body) }
+            })
+        } }
         when {
             natPartial.isNotEmpty() -> c.addView(bubble(natPartial, false))
             natAsking || natJob >= 0 -> c.addView(bubble("…", false))

@@ -77,6 +77,8 @@ pub(crate) struct Chip {
     want_sig: Option<(PathBuf, String)>,
     /// 原始碼的捲動（Doc 要在背景執行緒建，捲動把手不能放在 Src 裡）
     src_scroll: gpui_kit::UniformListScrollHandle,
+    /// 原始碼畫面上那幾行排好的字（滑鼠拖選換成第幾個字用；不能送到背景執行緒，跟捲動一樣放這裡）
+    src_shown: src::Shown,
 }
 
 impl Chip {
@@ -1122,9 +1124,9 @@ impl Root {
             Doc::Src(s) => (
                 Some(s.info()),
                 if self.sim_wave_of(&s.path).is_some() {
-                    "點行號選一行、Shift＋點選一段 · 複製或 ⌘C／Ctrl+C 拿走 · 點訊號名到波形加上那條 · 主控台點錯誤那行會跳到這裡 · 左邊換同一個設計的其他檔"
+                    "滑鼠拖選一片字，或點行號選一行、Shift＋點選一段 · 複製或 ⌘C／Ctrl+C 拿走 · 點訊號名到波形加上那條 · 主控台點錯誤那行會跳到這裡 · 左邊換同一個設計的其他檔"
                 } else {
-                    "點行號選一行、Shift＋點選一段 · 複製或 ⌘C／Ctrl+C 拿走 · 主控台點錯誤那行會跳到這裡 · 打開這個設計的波形後，點訊號名就到波形加上那條"
+                    "滑鼠拖選一片字，或點行號選一行、Shift＋點選一段 · 複製或 ⌘C／Ctrl+C 拿走 · 主控台點錯誤那行會跳到這裡 · 打開這個設計的波形後，點訊號名就到波形加上那條"
                 },
                 self.chip_src(s, t, cx),
             ),

@@ -45,6 +45,8 @@ pub struct Natasha {
     /// 她在查什麼
     looking: Option<SharedString>,
     speech: Speech,
+    /// 念稿列在念對話串裡以前的哪一則（按「再念一次」；新的回答一來就清掉）
+    replay: Option<usize>,
     /// 最近交給念稿的一句（人物的嘴型照它）
     words: String,
     /// 這次回答交給念稿的句子（念稿控制列：上一句、下一句、點一句跳過去，#775）
@@ -481,6 +483,7 @@ impl Root {
         self.natasha.notes_for = None;
         self.natasha.speech = Speech::default();
         self.natasha.script.clear();
+        self.natasha.replay = None;
         self.natasha.at = None;
         // 還在路上的收尾、對話串不要再念
         self.natasha.seq += 1;
@@ -494,6 +497,7 @@ impl Root {
         n.partial.clear();
         n.speech = Speech::default();
         n.script.clear();
+        n.replay = None;
         n.at = None;
         let seq = n.seq;
         cx.spawn(async move |this, cx| loop {
@@ -584,6 +588,21 @@ impl Root {
         n.at = Some(i);
         n.words.clone_from(&n.script[i]);
         cx.notify();
+    }
+
+    /// 對話串裡她以前的某一則（第 `i` 則）從頭再念：念稿列換成那則的句子，上一句、下一句照常。
+    /// 她還在回的時候不換（念稿列在跟那則）
+    fn natasha_replay(&mut self, i: usize, cx: &mut Context<Self>) {
+        let n = &mut self.natasha;
+        if n.job.is_some() || n.speaker.is_none() || n.notes_for.is_some() {
+            return;
+        }
+        let Some(l) = n.lines.get(i).filter(|l| l.hers()) else {
+            return;
+        };
+        n.script = Speech::default().feed(&l.body, true);
+        n.replay = Some(i);
+        self.natasha_seek(0, cx);
     }
 
     /// 暫停／繼續；念完了按就從頭再念
@@ -975,7 +994,29 @@ impl Root {
 
     fn natasha_chat(&self, w: f32, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let me = cx.entity().downgrade();
-        let bubble = |i: usize, body: &str, hers: bool| {
+        // 她以前的回答下面一顆「再念一次」（開著念稿、她沒在回的時候）
+        let can_replay = self.natasha.speaker.is_some()
+            && theme::look().voice
+            && self.natasha.job.is_none()
+            && self.natasha.notes_for.is_none();
+        let reading = self.natasha.replay;
+        let bubble = |i: usize, body: &str, hers: bool, replay: bool| {
+            let again = replay.then(|| {
+                let me = me.clone();
+                Button::new(("natasha-replay", i))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Play)
+                    .label(if reading == Some(i) {
+                        "念這則中"
+                    } else {
+                        "再念一次"
+                    })
+                    .tooltip("從頭念這則，念稿列可上一句、下一句")
+                    .on_click(move |_, _, cx| {
+                        let _ = me.update(cx, |r, cx| r.natasha_replay(i, cx));
+                    })
+            });
             let me = me.clone();
             let text = TextView::markdown(("natasha-line", i), body.to_string())
                 .selectable(true)
@@ -984,20 +1025,25 @@ impl Root {
                     let url = url.to_string();
                     let _ = me.update(cx, |r, cx| r.natasha_link(&url, window, cx));
                 });
-            div().flex().when(!hers, |d| d.justify_end()).child(
-                div()
-                    .max_w(px((w * 0.85).min(560.)))
-                    .px(px(14.))
-                    .py(px(9.))
-                    .rounded(px(18.))
-                    .bg(if hers {
-                        ui::tint(mix(t.card, t.fg, 0.05), 0xe6)
-                    } else {
-                        ui::tint(mix(t.card, t.accent, 0.28), 0xf0)
-                    })
-                    .text_size(tx(14.))
-                    .child(text),
-            )
+            div()
+                .flex()
+                .flex_col()
+                .when(!hers, |d| d.items_end())
+                .child(
+                    div()
+                        .max_w(px((w * 0.85).min(560.)))
+                        .px(px(14.))
+                        .py(px(9.))
+                        .rounded(px(18.))
+                        .bg(if hers {
+                            ui::tint(mix(t.card, t.fg, 0.05), 0xe6)
+                        } else {
+                            ui::tint(mix(t.card, t.accent, 0.28), 0xf0)
+                        })
+                        .text_size(tx(14.))
+                        .child(text),
+                )
+                .children(again)
         };
         let n = &self.natasha;
         let mut list = div()
@@ -1024,7 +1070,7 @@ impl Root {
             );
         }
         for (i, l) in n.lines.iter().enumerate() {
-            list = list.child(bubble(i, &l.body, l.hers()));
+            list = list.child(bubble(i, &l.body, l.hers(), can_replay && l.hers()));
         }
         // 寫完到存好的那則拿回來之間，片段先留著，不閃
         if n.job.is_some() || !n.partial.is_empty() {
@@ -1033,7 +1079,7 @@ impl Root {
             } else {
                 n.partial.clone()
             };
-            list = list.child(bubble(n.lines.len(), &body, true));
+            list = list.child(bubble(n.lines.len(), &body, true, false));
         }
         if let Some(l) = &n.looking {
             list = list.child(
