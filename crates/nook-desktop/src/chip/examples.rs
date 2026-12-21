@@ -65,6 +65,13 @@ impl Examples {
 }
 
 impl Root {
+    /// 給 Natasha 的設計名（[`Example::seen_name`]）是 `seen` 的範例標題：「在聊：…」寫範例名不寫代號
+    pub(crate) fn chip_example_title(&self, seen: &str) -> Option<String> {
+        (self.chip.ex.full.values())
+            .find(|e| e.seen_name() == seen)
+            .map(|e| e.title.clone())
+    }
+
     /// 每次畫晶片頁：搜尋框還沒建就建，清單還沒讀就讀
     pub(super) fn ex_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.chip.ex.query.is_none() {

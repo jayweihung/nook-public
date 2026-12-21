@@ -170,7 +170,11 @@ pub fn topic(here: &str) -> Value {
 }
 
 fn label(t: Option<&str>) -> String {
-    natasha::topic_label(t, crate::wiki::title_of)
+    natasha::topic_label(t, |kind, key| match kind {
+        "chip" => crate::chip::title_of(key),
+        "wiki" => crate::wiki::title_of(key),
+        _ => None,
+    })
 }
 
 fn set_topic(t: Option<String>) {

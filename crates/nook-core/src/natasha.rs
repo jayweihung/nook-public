@@ -219,19 +219,22 @@ impl Seeing {
     }
 }
 
-/// 對話串上方寫在聊哪個（#870）：晶片寫範例名、本機檔寫檔名、Wiki 寫頁名（`wiki_title` 找得到的話）；書、影片寫「這本書」「這支影片」
-pub fn topic_label(topic: Option<&str>, wiki_title: impl Fn(&str) -> Option<String>) -> String {
+/// 對話串上方寫在聊哪個（#870）：晶片寫範例名、Wiki 寫頁名（`name_of(種類, 鍵)` 找得到的話，找不到寫鍵）、
+/// 本機檔寫檔名；書、影片寫「這本書」「這支影片」
+pub fn topic_label(topic: Option<&str>, name_of: impl Fn(&str, &str) -> Option<String>) -> String {
     let Some(t) = topic else {
         return "一般".into();
     };
     let (kind, key) = t.split_once(':').unwrap_or(("", t));
     match kind {
-        "chip" => key
+        "chip" => match key
             .strip_prefix(LOCAL_DESIGN)
             .and_then(|f| f.strip_prefix('/'))
-            .unwrap_or(key)
-            .into(),
-        "wiki" => wiki_title(key).unwrap_or_else(|| key.into()),
+        {
+            Some(file) => file.into(),
+            None => name_of(kind, key).unwrap_or_else(|| key.into()),
+        },
+        "wiki" => name_of(kind, key).unwrap_or_else(|| key.into()),
         "book" => "這本書".into(),
         "media" => "這支影片".into(),
         _ => key.into(),
@@ -771,15 +774,20 @@ mod tests {
 
     #[test]
     fn 對話串標題() {
-        let none = |_: &str| None;
+        let none = |_: &str, _: &str| None;
         assert_eq!(topic_label(None, none), "一般");
         assert_eq!(topic_label(Some("chip:ALU"), none), "ALU");
         assert_eq!(topic_label(Some("chip:本機檔/x.v"), none), "x.v");
-        assert_eq!(
-            topic_label(Some("wiki:dram"), |s: &str| (s == "dram")
-                .then(|| "DRAM 是什麼".into())),
-            "DRAM 是什麼"
-        );
+        // 範例名、頁名照種類找，Wiki 的頁名不會套到同名的晶片設計上
+        let names = |k: &str, s: &str| match (k, s) {
+            ("chip", "counter") => Some("4 位元計數器".into()),
+            ("wiki", "dram") => Some("DRAM 是什麼".into()),
+            _ => None,
+        };
+        assert_eq!(topic_label(Some("chip:counter"), names), "4 位元計數器");
+        assert_eq!(topic_label(Some("wiki:dram"), names), "DRAM 是什麼");
+        assert_eq!(topic_label(Some("chip:dram"), names), "dram");
+        assert_eq!(topic_label(Some("wiki:counter"), names), "counter");
         assert_eq!(topic_label(Some("wiki:zz"), none), "zz");
         assert_eq!(topic_label(Some("book:3"), none), "這本書");
     }

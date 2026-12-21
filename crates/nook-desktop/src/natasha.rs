@@ -288,8 +288,10 @@ impl Root {
 
     /// 對話串上方的「在聊：…」
     fn natasha_topic_label(&self) -> String {
-        natasha::topic_label(self.natasha.topic.as_deref(), |slug| {
-            self.wiki_title_of(slug)
+        natasha::topic_label(self.natasha.topic.as_deref(), |kind, key| match kind {
+            "chip" => self.chip_example_title(key),
+            "wiki" => self.wiki_title_of(key),
+            _ => None,
         })
     }
 

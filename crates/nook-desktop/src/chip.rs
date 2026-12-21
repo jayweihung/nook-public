@@ -1298,8 +1298,16 @@ impl Root {
                     .text_color(rgb(t.fg))
                     .children(info),
             )
-            // 快捷鍵說明放得下多少寫多少，不推出畫面
-            .child(div().flex_1().min_w_0().truncate().text_right().child(hint));
+            // 快捷鍵說明放得下多少寫多少，不推出畫面：外層靠右、裡面截尾
+            // （text_right＋truncate 放不下時會把開頭的字裁掉）
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .justify_end()
+                    .child(div().min_w_0().truncate().child(hint)),
+            );
         div()
             .flex_1()
             .min_h_0()

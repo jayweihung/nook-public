@@ -470,6 +470,13 @@ pub(crate) fn place() -> Option<(String, String)> {
     Some((ex.seen_name().to_owned(), file))
 }
 
+/// 給 Natasha 的設計名（`seen_name`）是 `seen` 的範例標題：「在聊：…」寫範例名不寫代號（同電腦版 chip_example_title）
+pub(crate) fn title_of(seen: &str) -> Option<String> {
+    let g = lock(&STATE);
+    let ex = g.full.iter().find(|e| e.seen_name() == seen)?;
+    Some(ex.title.clone())
+}
+
 /// 給 Natasha：開著哪個範例的哪個檔、檔裡的內容（#838，寫法跟電腦版同一份 chip_text）、波形游標停在哪。
 /// `lines` 是原始碼畫面上看得到的行（從 0 起，Kotlin 量的）。電路圖、版圖手機還沒畫，內容照樣讀給她
 pub(crate) fn seen(lines: Option<Range<usize>>) -> Option<ChipAt> {
