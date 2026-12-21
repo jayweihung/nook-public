@@ -1800,7 +1800,7 @@ impl Render for Root {
             };
         self.teacher_prepare(room, window, cx);
         if self.section == Section::Chip {
-            self.chip_prepare(cx);
+            self.chip_prepare(window, cx);
         }
         let open = if self.in_lesson() {
             self.classroom.ask_natasha

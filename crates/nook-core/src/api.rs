@@ -1636,6 +1636,60 @@ mod tests {
         path(3, "get /api/v1/eda/examples/inv/files/inv.sch ");
     }
 
+    /// #854：新後端照它給的；舊後端（沒有 total）在本機篩。帶的參數照順序，搜尋字截 100 字；詳情 id 先核
+    #[test]
+    fn 範例清單_分頁和詳情() {
+        let (base, h) = serve_many(vec![
+            reply(
+                "200 OK",
+                "",
+                r#"{"examples":[{"id":"a","level":"入門","source_set":"tinytapeout","steps":{"rtl":{"state":"ok"}}}],"levels":["入門"],"total":7,"counts":{"level":{"入門":7},"source":{"tinytapeout":7}}}"#.as_bytes(),
+            ),
+            reply(
+                "200 OK",
+                "",
+                r#"{"examples":[{"id":"a","level":"入門","files":[{"name":"a.v"}]},{"id":"b","level":"進階"}],"levels":["入門","基礎","進階"]}"#.as_bytes(),
+            ),
+            reply("200 OK", "", br#"{"id":"a","files":[{"name":"a.v"}],"open":"a.v"}"#),
+        ]);
+        let c = client(&base);
+        let q = crate::eda::ExQuery {
+            q: "x".repeat(120),
+            level: Some("入門".into()),
+            source: Some("tinytapeout".into()),
+        };
+        let p = c.eda_examples_page(&q, 50, 50).unwrap();
+        assert_eq!((p.total, p.examples[0].is_summary()), (Some(7), true));
+        assert_eq!(p.examples[0].source_set, "tinytapeout");
+        let old = crate::eda::ExQuery {
+            level: Some("進階".into()),
+            ..Default::default()
+        };
+        let p = c.eda_examples_page(&old, 0, 50).unwrap();
+        assert_eq!(p.total, Some(1));
+        assert_eq!(p.examples[0].id, "b");
+        assert_eq!(p.counts.level["入門"], 1);
+        assert_eq!(c.eda_example_detail("a").unwrap().open, "a.v");
+        assert!(c.eda_example_detail("../a").is_err());
+        let heads = h.join().unwrap();
+        let x100 = "x".repeat(100);
+        assert!(heads[0].starts_with(&format!(
+            "get /api/v1/eda/examples?fields=summary&offset=50&limit=50&q={x100}&level=%e5%85%a5%e9%96%80&source=tinytapeout "
+        )), "{}", heads[0]);
+        assert!(
+            heads[1]
+                .starts_with("get /api/v1/eda/examples?fields=summary&offset=0&limit=50&level="),
+            "{}",
+            heads[1]
+        );
+        assert!(
+            heads[2].starts_with("get /api/v1/eda/examples/a "),
+            "{}",
+            heads[2]
+        );
+        assert_eq!(heads.len(), 3);
+    }
+
     /// 沒有待核准的：再拿連著的算續期（後端照 status 篩，只拿 pending 永遠看不到要續期的）
     #[test]
     fn 重送_只有暫時性的錯() {

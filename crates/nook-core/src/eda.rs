@@ -395,6 +395,14 @@ pub struct Example {
     pub design: Option<String>,
     /// 後端分好的四步（#782），鍵是 STEPS 的 key；舊後端沒給就照副檔名自己分
     pub steps: std::collections::HashMap<String, StepInfo>,
+    /// 來源集（#854）：builtin（內建）、custom（格自己寫的）、或收進來的設計集（tinytapeout…）；舊後端沒有＝內建
+    pub source_set: String,
+    /// 原作者
+    pub author: String,
+    pub tags: Vec<String>,
+    /// 摘要清單（fields=summary）才有：授權和出處（完整內容在每個檔上）
+    pub license: String,
+    pub source: String,
 }
 
 impl Example {
@@ -554,6 +562,296 @@ impl Examples {
                 .unwrap_or(levels.len())
         });
         list
+    }
+}
+
+/// 範例清單一次拿幾個（後端上限 200）
+pub const EX_PAGE: usize = 50;
+/// 搜尋字最長幾個字（後端上限 100）
+const EX_Q_MAX: usize = 100;
+
+/// 範例清單的篩選（#854）：搜尋字、難度、來源集
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExQuery {
+    pub q: String,
+    pub level: Option<String>,
+    pub source: Option<String>,
+}
+
+/// 各級、各來源集有幾個（照搜尋算；各級的照來源篩、各來源集的照難度篩，不套自己那一項）
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ExCounts {
+    pub level: std::collections::BTreeMap<String, usize>,
+    pub source: std::collections::BTreeMap<String, usize>,
+}
+
+/// 範例清單的一頁（帶了篩選或分頁參數的回應）
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ExPage {
+    pub examples: Vec<Example>,
+    /// 級別順序
+    pub levels: Vec<String>,
+    /// 篩完共幾個；舊後端（#854 前）沒有，[`Client::eda_examples_page`] 在本機篩完補上
+    pub total: Option<usize>,
+    pub counts: ExCounts,
+}
+
+/// 來源集的名字：內建、自訂照中文，收進來的設計集照後端的代號
+pub fn source_label(set: &str) -> &str {
+    match set {
+        "" | "builtin" => "內建",
+        "custom" => "自訂",
+        s => s,
+    }
+}
+
+impl Example {
+    fn set(&self) -> &str {
+        if self.source_set.is_empty() {
+            "builtin"
+        } else {
+            &self.source_set
+        }
+    }
+
+    /// 搜尋字 `q`（小寫）有沒有出現在代號、標題、說明、名詞、標籤（跟後端同一套欄位）
+    fn hit(&self, q: &str) -> bool {
+        if q.is_empty() {
+            return true;
+        }
+        let has = |s: &str| s.to_lowercase().contains(q);
+        has(&self.id)
+            || has(&self.title)
+            || has(&self.story)
+            || has(&self.look_at)
+            || self.tags.iter().any(|t| has(t))
+            || (self.concepts.iter()).any(|c| has(&c.term) || has(&c.text))
+    }
+
+    /// 清單上的是摘要（沒有檔）：打開前要拿完整的
+    pub fn is_summary(&self) -> bool {
+        self.files.is_empty()
+    }
+}
+
+/// 舊後端回整包：照新後端的規則在本機篩、算個數、切一頁
+fn local_page(all: Examples, qr: &ExQuery, offset: usize, limit: usize) -> ExPage {
+    let mut levels = all.levels.clone();
+    let list = all.grouped();
+    for x in &list {
+        if !levels.contains(&x.level) {
+            levels.push(x.level.clone());
+        }
+    }
+    let q = qr.q.trim().to_lowercase();
+    let lv_ok = |x: &Example| qr.level.as_ref().is_none_or(|l| *l == x.level);
+    let src_ok = |x: &Example| qr.source.as_ref().is_none_or(|s| s == x.set());
+    let mut counts = ExCounts::default();
+    let mut hits = Vec::new();
+    for x in list.into_iter().filter(|x| x.hit(&q)) {
+        if src_ok(&x) {
+            *counts.level.entry(x.level.clone()).or_default() += 1;
+        }
+        if lv_ok(&x) {
+            *counts.source.entry(x.set().to_owned()).or_default() += 1;
+        }
+        if lv_ok(&x) && src_ok(&x) {
+            hits.push(x);
+        }
+    }
+    let total = hits.len();
+    ExPage {
+        examples: hits.into_iter().skip(offset).take(limit).collect(),
+        levels,
+        total: Some(total),
+        counts,
+    }
+}
+
+/// 範例清單一段（一個難度）
+#[derive(Debug, Clone, Default)]
+pub struct ExSection {
+    pub level: String,
+    /// 照現在的搜尋、來源算有幾個
+    pub count: usize,
+    /// 拿到的（一次 [`EX_PAGE`] 個）
+    pub items: Vec<Example>,
+    pub open: bool,
+    /// 正在拿下一頁
+    pub loading: bool,
+}
+
+impl ExSection {
+    /// 還有幾個沒拿
+    pub fn more(&self) -> usize {
+        self.count.saturating_sub(self.items.len())
+    }
+}
+
+/// 範例清單（#854，電腦版、手機共用）：上面搜尋和來源篩選，底下各級一段、點標題收合，
+/// 打開才拿那一級的第一頁、按「再載入」拿下一頁。這裡只管狀態；連網由畫面那邊照
+/// [`Self::head`]、[`Self::next`] 發、結果交回 [`Self::got_head`]、[`Self::got_page`]
+#[derive(Debug, Clone, Default)]
+pub struct ExBrowse {
+    pub q: String,
+    pub source: Option<String>,
+    /// None：還沒讀到各級個數
+    pub sections: Option<Vec<ExSection>>,
+    /// 來源集和個數（照搜尋算），多的在前
+    pub sources: Vec<(String, usize)>,
+    /// 換搜尋、來源、重新整理加一：晚回來的舊結果對不上就丟
+    pub gen: u64,
+    /// 按過標題後記住開著哪幾級（沒按過：打開第一個有範例的；搜尋時有結果的全打開）
+    opened: Option<Vec<String>>,
+}
+
+impl ExBrowse {
+    /// 換搜尋字或來源；一樣就回 false（不用重拿）
+    pub fn set(&mut self, q: &str, source: Option<String>) -> bool {
+        let q: String = q.trim().chars().take(EX_Q_MAX).collect();
+        if q == self.q && source == self.source && self.sections.is_some() {
+            return false;
+        }
+        (self.q, self.source) = (q, source);
+        self.reset();
+        true
+    }
+
+    /// 重新整理：同樣的篩選整個重拿
+    pub fn reset(&mut self) {
+        self.gen += 1;
+        self.sections = None;
+    }
+
+    /// 拿各級個數的那一次（只要個數，拿 1 個）
+    pub fn head(&self) -> ExQuery {
+        self.query(None)
+    }
+
+    fn query(&self, level: Option<&str>) -> ExQuery {
+        ExQuery {
+            q: self.q.clone(),
+            level: level.map(str::to_owned),
+            source: self.source.clone(),
+        }
+    }
+
+    /// 讀到各級個數：建各段，回要接著拿第一頁的級別
+    pub fn got_head(&mut self, gen: u64, page: ExPage) -> Vec<String> {
+        if gen != self.gen {
+            return Vec::new();
+        }
+        let search = !self.q.is_empty();
+        let mut first = true;
+        let sections: Vec<ExSection> = (page.levels.iter())
+            .map(|l| {
+                let count = page.counts.level.get(l).copied().unwrap_or(0);
+                let open = count > 0
+                    && match &self.opened {
+                        _ if search => true,
+                        Some(o) => o.contains(l),
+                        None => std::mem::take(&mut first),
+                    };
+                ExSection {
+                    level: l.clone(),
+                    count,
+                    open,
+                    loading: open,
+                    items: Vec::new(),
+                }
+            })
+            .collect();
+        let load = (sections.iter())
+            .filter(|s| s.open)
+            .map(|s| s.level.clone())
+            .collect();
+        let mut sources: Vec<(String, usize)> = page.counts.source.into_iter().collect();
+        sources.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.sources = sources;
+        self.sections = Some(sections);
+        load
+    }
+
+    fn section(&mut self, level: &str) -> Option<&mut ExSection> {
+        (self.sections.as_mut()?)
+            .iter_mut()
+            .find(|s| s.level == level)
+    }
+
+    /// 拿某一級的下一頁要帶什麼：(篩選, offset)。[`Self::got_head`] 回的級別已經標好在拿，直接用這個組
+    pub fn page_query(&self, level: &str) -> (ExQuery, usize) {
+        let n = (self.sections.iter().flatten())
+            .find(|s| s.level == level)
+            .map_or(0, |s| s.items.len());
+        (self.query(Some(level)), n)
+    }
+
+    /// 按「再載入」：標成在拿，回要帶的；正在拿、沒有更多了回 None
+    pub fn next(&mut self, level: &str) -> Option<(ExQuery, usize)> {
+        let s = self.section(level)?;
+        if s.loading || s.more() == 0 {
+            return None;
+        }
+        s.loading = true;
+        Some(self.page_query(level))
+    }
+
+    /// 讀到某一級的一頁（`offset` 是送出時帶的，跟現在拿到的個數對不上就丟）；`Err` 也要交回來放掉「在拿」
+    pub fn got_page(&mut self, gen: u64, level: &str, offset: usize, page: Option<ExPage>) {
+        if gen != self.gen {
+            return;
+        }
+        let Some(s) = self.section(level) else { return };
+        s.loading = false;
+        let Some(p) = page else { return };
+        if s.items.len() != offset {
+            return;
+        }
+        if let Some(t) = p.total {
+            s.count = t;
+        }
+        // 拿到 0 個又說還有：當作沒有了，免得一直按
+        if p.examples.is_empty() {
+            s.count = s.items.len();
+        }
+        s.items.extend(p.examples);
+    }
+
+    /// 按段標題：開或收；回 true 是打開了、還沒拿過（要拿第一頁，已經標好在拿）
+    pub fn toggle(&mut self, level: &str) -> bool {
+        let Some(s) = self.section(level) else {
+            return false;
+        };
+        s.open = !s.open;
+        let load = s.open && s.items.is_empty() && s.count > 0 && !s.loading;
+        if load {
+            s.loading = true;
+        }
+        let open: Vec<String> = (self.sections.iter().flatten())
+            .filter(|s| s.open)
+            .map(|s| s.level.clone())
+            .collect();
+        // 搜尋時全打開是暫時的，不記
+        if self.q.is_empty() {
+            self.opened = Some(open);
+        }
+        load
+    }
+
+    /// 符合現在篩選的總數
+    pub fn total(&self) -> usize {
+        self.sections.iter().flatten().map(|s| s.count).sum()
+    }
+
+    /// 已拿到的範例
+    pub fn all(&self) -> impl Iterator<Item = &Example> {
+        self.sections.iter().flatten().flat_map(|s| &s.items)
+    }
+
+    pub fn find(&self, id: &str) -> Option<&Example> {
+        self.all().find(|x| x.id == id)
     }
 }
 
@@ -1421,6 +1719,41 @@ impl Client {
             .grouped())
     }
 
+    /// 範例清單的一頁（#854）：帶篩選、分頁，只拿清單用的欄位（fields=summary，沒有檔）。
+    /// 舊後端不認這些參數、回整包，就在本機照同樣規則篩、切
+    pub fn eda_examples_page(&self, qr: &ExQuery, offset: usize, limit: usize) -> Result<ExPage> {
+        let mut query = vec![
+            ("fields", "summary".to_owned()),
+            ("offset", offset.to_string()),
+            ("limit", limit.clamp(1, 200).to_string()),
+        ];
+        let q: String = qr.q.trim().chars().take(EX_Q_MAX).collect();
+        if !q.is_empty() {
+            query.push(("q", q));
+        }
+        if let Some(l) = &qr.level {
+            query.push(("level", l.clone()));
+        }
+        if let Some(s) = &qr.source {
+            query.push(("source", s.clone()));
+        }
+        let page: ExPage = self.get_json("/api/v1/eda/examples", &query)?;
+        if page.total.is_some() {
+            return Ok(page);
+        }
+        let all = Examples {
+            examples: page.examples,
+            levels: page.levels,
+        };
+        Ok(local_page(all, qr, offset, limit))
+    }
+
+    /// 一個範例的完整內容（檔、說明、名詞）：摘要清單點開才拿
+    pub fn eda_example_detail(&self, id: &str) -> Result<Example> {
+        safe_id(id)?;
+        self.get_json(&format!("/api/v1/eda/examples/{id}"), &[])
+    }
+
     /// 下載一個範例的全部檔到 `dir/examples/<id>/`（.sch 要找同資料夾的 .sym），交出 `open` 那個檔的路徑。
     /// 名字先全部核過才發請求；網址自己組，不用回應裡的 url
     pub fn eda_example(&self, ex: &Example, dir: &Path) -> std::result::Result<PathBuf, String> {
@@ -1887,6 +2220,176 @@ mod tests {
         assert_eq!(run("done", &both).wave(), Some("wave.fst"));
         assert_eq!(run("running", &both).wave(), None);
         assert_eq!(run("done", &["run.log"]).wave(), None);
+    }
+
+    fn ex(id: &str, level: &str, set: &str) -> Example {
+        Example {
+            id: id.into(),
+            title: id.into(),
+            level: level.into(),
+            source_set: set.into(),
+            ..Default::default()
+        }
+    }
+
+    // mutation：個數套了自己那一項（選了來源後別的來源變 0）、q 沒比標籤或名詞、切頁從 0 起 → 紅
+    #[test]
+    fn 範例清單_舊後端在本機篩() {
+        let mut nand = ex("nand", "入門", "");
+        nand.tags = vec!["CMOS".into()];
+        let mut tt = ex("tt_alu", "進階", "tinytapeout");
+        tt.concepts = vec![Concept {
+            term: "ALU".into(),
+            text: "算術".into(),
+        }];
+        let all = Examples {
+            examples: vec![nand, ex("inv", "入門", ""), tt, ex("odd", "", "")],
+            levels: vec!["入門".into(), "基礎".into(), "進階".into()],
+        };
+        let q = |q: &str, level: Option<&str>, source: Option<&str>| ExQuery {
+            q: q.into(),
+            level: level.map(Into::into),
+            source: source.map(Into::into),
+        };
+        fn ids(p: &ExPage) -> Vec<&str> {
+            p.examples.iter().map(|x| x.id.as_str()).collect()
+        }
+        let p = local_page(all.clone(), &q("", None, None), 0, 50);
+        assert_eq!(p.total, Some(4));
+        assert_eq!(p.levels, ["入門", "基礎", "進階", "其他"]);
+        assert_eq!(ids(&p), ["nand", "inv", "tt_alu", "odd"]);
+        // 選了一個來源：各級個數照它篩，各來源集個數不套來源
+        let p = local_page(all.clone(), &q("", None, Some("tinytapeout")), 0, 50);
+        assert_eq!(ids(&p), ["tt_alu"]);
+        assert_eq!(p.counts.level.get("入門"), None);
+        assert_eq!(p.counts.level["進階"], 1);
+        assert_eq!(p.counts.source["builtin"], 3);
+        assert_eq!(p.counts.source["tinytapeout"], 1);
+        // 選了一級：各來源集照它篩，各級不套難度
+        let p = local_page(all.clone(), &q("", Some("入門"), None), 1, 50);
+        assert_eq!(ids(&p), ["inv"]);
+        assert_eq!(p.total, Some(2));
+        assert_eq!(p.counts.level["進階"], 1);
+        assert_eq!(p.counts.source.get("tinytapeout"), None);
+        // 搜標籤、名詞，不分大小寫
+        assert_eq!(
+            ids(&local_page(all.clone(), &q(" cmos ", None, None), 0, 9)),
+            ["nand"]
+        );
+        assert_eq!(
+            ids(&local_page(all, &q("alu", None, None), 0, 9)),
+            ["tt_alu"]
+        );
+    }
+
+    fn page(levels: &[(&str, usize)], sources: &[(&str, usize)], items: Vec<Example>) -> ExPage {
+        ExPage {
+            examples: items,
+            levels: levels.iter().map(|(l, _)| (*l).into()).collect(),
+            total: Some(levels.iter().map(|(_, n)| n).sum()),
+            counts: ExCounts {
+                level: levels.iter().map(|(l, n)| ((*l).into(), *n)).collect(),
+                source: sources.iter().map(|(s, n)| ((*s).into(), *n)).collect(),
+            },
+        }
+    }
+
+    // mutation：舊的 gen 沒丟、offset 對不上照樣接、拿到 0 個還一直說有更多、搜尋時沒全打開 → 紅
+    #[test]
+    fn 範例清單_分段和再載入() {
+        let mut b = ExBrowse::default();
+        assert!(b.set("", None));
+        let g = b.gen;
+        let head = page(
+            &[("入門", 0), ("基礎", 120), ("進階", 3)],
+            &[("builtin", 9), ("tinytapeout", 114)],
+            vec![],
+        );
+        // 第一次：打開第一個有範例的
+        assert_eq!(b.got_head(g, head.clone()), ["基礎"]);
+        assert_eq!(b.sources[0], ("tinytapeout".to_owned(), 114));
+        assert_eq!(b.total(), 123);
+        assert_eq!(b.page_query("基礎"), (b.query(Some("基礎")), 0));
+        // 在拿第一頁時不能再按再載入
+        assert_eq!(b.next("基礎"), None);
+        let items = |n: usize, from: usize| {
+            (from..from + n)
+                .map(|i| ex(&format!("x{i}"), "基礎", ""))
+                .collect()
+        };
+        b.got_page(
+            g,
+            "基礎",
+            0,
+            Some(ExPage {
+                examples: items(50, 0),
+                total: Some(120),
+                ..Default::default()
+            }),
+        );
+        let s = |b: &ExBrowse, l: &str| {
+            b.sections
+                .as_ref()
+                .unwrap()
+                .iter()
+                .find(|s| s.level == l)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!((s(&b, "基礎").items.len(), s(&b, "基礎").more()), (50, 70));
+        assert_eq!(b.next("基礎").map(|(_, o)| o), Some(50));
+        // 同一頁回來兩次：第二次 offset 對不上，丟掉
+        b.got_page(
+            g,
+            "基礎",
+            50,
+            Some(ExPage {
+                examples: items(50, 50),
+                total: Some(120),
+                ..Default::default()
+            }),
+        );
+        b.got_page(
+            g,
+            "基礎",
+            50,
+            Some(ExPage {
+                examples: items(50, 50),
+                total: Some(120),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(s(&b, "基礎").items.len(), 100);
+        assert!(b.find("x99").is_some());
+        // 說還有、卻拿到 0 個：當作沒有了
+        assert!(b.next("基礎").is_some());
+        b.got_page(
+            g,
+            "基礎",
+            100,
+            Some(ExPage {
+                total: Some(120),
+                ..Default::default()
+            }),
+        );
+        assert_eq!(s(&b, "基礎").more(), 0);
+        assert_eq!(b.next("基礎"), None);
+        // 出錯：放掉在拿，可以再按
+        assert!(b.toggle("進階"));
+        b.got_page(g, "進階", 0, None);
+        assert!(!s(&b, "進階").loading && s(&b, "進階").open);
+        // 換搜尋：舊的晚回來丟掉；有結果的全打開
+        assert!(b.set("alu", None));
+        b.got_head(g, head.clone());
+        assert!(b.sections.is_none());
+        let g2 = b.gen;
+        assert_eq!(b.got_head(g2, head.clone()), ["基礎", "進階"]);
+        // 清掉搜尋：回到按過的那幾段（基礎、進階）
+        let g3 = b.gen;
+        b.set("", Some("tinytapeout".into()));
+        assert_ne!(b.gen, g3);
+        let g4 = b.gen;
+        assert_eq!(b.got_head(g4, head), ["基礎", "進階"]);
     }
 
     // mutation：檔名放過 /、\、.. → 寫到資料夾外面；. 開頭放過 → 寫出隱藏檔

@@ -17,7 +17,9 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.inputmethod.EditorInfo
 import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -36,7 +38,22 @@ internal class Chip(private val act: NookActivity) {
     /** 下載、開檔照順序跑；畫波形另一條（畫的時候拖動照樣收） */
     private val net = Executors.newSingleThreadExecutor { Thread(it, "nook-chip") }
     private val draw = Executors.newSingleThreadExecutor { Thread(it, "nook-chip-draw") }
-    private var examples: JSONArray? = null
+    /** 範例清單（chipExamples 回的）：sections 各級一段，打開才拿、按「再載入」拿下一頁（#854） */
+    private var list: JSONObject? = null
+    /** 搜尋框：重排畫面時搬過去，打的字不掉；按鍵盤的搜尋才搜 */
+    private val box: EditText by lazy {
+        EditText(act).apply {
+            hint = "找範例：名稱、說明、標籤"
+            isSingleLine = true; textSize = 15f; setTextColor(col(R.color.fg)); setHintTextColor(col(R.color.muted))
+            imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setOnEditorActionListener { v, _, _ ->
+                act.getSystemService(android.view.inputmethod.InputMethodManager::class.java).hideSoftInputFromWindow(v.windowToken, 0)
+                val (q, src) = text.toString() to (list?.let { str(it, "source") } ?: "")
+                ask { NativeNook.chipExFind(q, src) }
+                true
+            }
+        }
+    }
     private var note: String? = null
     /** chipView／chipDo 回的；kind 是 none 就是看清單 */
     private var doc: JSONObject? = null
@@ -61,7 +78,8 @@ internal class Chip(private val act: NookActivity) {
     val shown get() = doc?.optString("kind")?.let { it != "none" } == true
 
     fun reset() {
-        epoch++; examples = null; note = null; doc = null; busy = null; wave = null; code = null
+        epoch++; list = null; note = null; doc = null; busy = null; wave = null; code = null
+        box.setText("")
     }
 
     fun back() = got(NativeNook.chipDo("close", 0.0, 0.0))
@@ -70,46 +88,79 @@ internal class Chip(private val act: NookActivity) {
 
     // ---- 範例清單 ----
 
-    private fun load() {
+    private fun load() = ask { NativeNook.chipExamples() }
+
+    /** 清單的操作（連網）：拿到的換掉整個清單 */
+    private fun ask(what: () -> String) {
         if (!act.signedIn) return
         val e = epoch
         note = null; busy = "讀取中…"
+        if (act.tab == TAB) act.render()
         net.execute {
-            val j = JSONObject(NativeNook.chipExamples())
+            val j = JSONObject(what())
             act.ui.post {
                 if (e != epoch || act.isDestroyed) return@post
                 busy = null
                 if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
-                if (j.has("error")) note = "讀不到範例：" + j.optString("error") else examples = j.optJSONArray("examples")
+                if (j.has("error")) note = "讀不到範例：" + j.optString("error") else list = j
                 if (act.tab == TAB) act.render()
             }
         }
     }
 
     private fun list(): View {
-        if (examples == null && note == null && busy == null) load()
-        val box = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(24)) }
-        val head = act.topBar(act.title("晶片"), act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { examples = null; note = null; load(); act.render() })
-        box.addView(text("先從範例開始：每個範例分五步 SystemC 模型 → RTL → 波形 → 電路圖 → 版圖，點了下載到這支手機再打開。", 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) })
-        when {
-            busy != null -> box.addView(line(busy!!))
-            note != null -> {
-                box.addView(line(note!!))
-                box.addView(act.button("再試一次", false) { note = null; load(); act.render() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-            }
-            examples?.length() == 0 -> box.addView(act.blank(R.drawable.ic_cpu, "還沒有範例"))
-            else -> examples?.let { l ->
-                // 依難度分段（入門、基礎、進階），照後端給的順序
-                var level: String? = null
-                for (i in 0 until l.length()) {
-                    val x = l.getJSONObject(i)
-                    val lv = x.optString("level")
-                    if (lv != level) { level = lv; if (lv.isNotEmpty()) box.addView(act.heading(lv)) }
-                    box.addView(card(i, x), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), dp(4), dp(16), dp(4)) })
+        if (list == null && note == null && busy == null) load()
+        val box0 = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(24)) }
+        val head = act.topBar(act.title("晶片"), act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { list = null; note = null; load() })
+        box0.addView(text("先從範例開始：每個範例分五步 SystemC 模型 → RTL → 波形 → 電路圖 → 版圖，點了下載到這支手機再打開。", 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) })
+        (box.parent as? android.view.ViewGroup)?.removeView(box)
+        box0.addView(box, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(4)) })
+        val l = list
+        // 來源篩選：全部、內建、收進來的設計集，後面寫個數；只有一個來源不畫
+        l?.optJSONArray("sources")?.let { ss ->
+            val cur = str(l, "source")
+            if (ss.length() > 1 || cur != null) {
+                val all = (0 until ss.length()).sumOf { ss.getJSONObject(it).optInt("count") }
+                val chips = mutableListOf<View>(act.chip("全部 $all", cur == null) { if (cur != null) ask { NativeNook.chipExFind(box.text.toString(), "") } })
+                for (i in 0 until ss.length()) {
+                    val o = ss.getJSONObject(i)
+                    val id = o.optString("id")
+                    chips += act.chip("${o.optString("label")} ${o.optInt("count")}", id == cur) { if (id != cur) ask { NativeNook.chipExFind(box.text.toString(), id) } }
                 }
+                box0.addView(act.sideRow(chips))
             }
         }
-        return act.keepPage("晶片", head, act.narrow(box, 760))
+        busy?.let { box0.addView(line(it)) }
+        note?.let {
+            box0.addView(line(it))
+            box0.addView(act.button("再試一次", false) { note = null; load() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        }
+        val secs = l?.optJSONArray("sections")
+        str(l ?: JSONObject(), "note")?.let { box0.addView(line(it)) }
+        // 拿新的時舊的留著（按標題、再載入時畫面不跳）
+        if (l != null && secs != null) {
+            if (l.optInt("total") == 0 && busy == null) box0.addView(act.blank(R.drawable.ic_cpu, str(l, "q")?.let { "找不到「$it」" } ?: "還沒有範例"))
+            // 各級一段：標題寫個數、點了收合，沒有的級別不畫
+            for (k in 0 until secs.length()) {
+                val sec = secs.getJSONObject(k)
+                val n = sec.optInt("count")
+                if (n == 0) continue
+                val lv = sec.optString("level")
+                val open = sec.optBoolean("open")
+                box0.addView(act.heading("${if (open) "▾" else "▸"} $lv　$n").apply {
+                    contentDescription = "$lv，$n 個，" + if (open) "點了收起" else "點了展開"
+                    setOnClickListener { ask { NativeNook.chipExLevel(lv) } }
+                })
+                if (!open) continue
+                val items = sec.optJSONArray("items") ?: JSONArray()
+                for (i in 0 until items.length())
+                    box0.addView(card(items.getJSONObject(i)), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), dp(4), dp(16), dp(4)) })
+                val more = sec.optInt("more")
+                if (more > 0) box0.addView(act.button("再載入（還有 $more 個）", false) { ask { NativeNook.chipExMore(lv) } },
+                    LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins(dp(8), dp(4), 0, 0) })
+            }
+        }
+        return act.keepPage("晶片", head, act.narrow(box0, 760))
     }
 
     /** JSON 的字串欄位；null 或空的是 null（org.json 的 optString 會把 null 寫成 "null"） */
@@ -117,34 +168,32 @@ internal class Chip(private val act: NookActivity) {
 
     private fun line(s: String) = text(s, 14f, col(R.color.muted)).apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
 
-    private fun card(i: Int, x: JSONObject) = LinearLayout(act).apply {
+    /** 清單上的一個：標題、來源和作者、有哪幾步（摘要沒有檔，點了才拿完整內容） */
+    private fun card(x: JSONObject) = LinearLayout(act).apply {
         orientation = LinearLayout.VERTICAL
         background = act.ripple(14, act.round(14, act.tone("card")))
         setPadding(dp(16), dp(12), dp(16), dp(12))
-        addView(LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(text(x.optString("title"), 16f, col(R.color.fg), true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(text(KIND[x.optString("kind")] ?: "", 12f, col(R.color.accent)))
-        })
+        addView(text(x.optString("title"), 16f, col(R.color.fg), true))
+        str(x, "meta")?.let { addView(text(it, 12f, col(R.color.accent)).apply { setPadding(0, dp(2), 0, 0) }) }
         str(x, "story")?.let { addView(text(it, 14f, col(R.color.muted)).apply { maxLines = 3; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(4), 0, 0) }) }
-        // 固定五步：點了直接開那一步，缺的說原因
-        x.optJSONArray("steps")?.let { addView(steps(i, it, null, 0)) }
+        str(x, "has")?.let { addView(text("有：$it", 12f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, 0) }) }
         contentDescription = x.optString("title")
-        setOnClickListener { open(i, -1) }
+        val id = x.optString("id")
+        setOnClickListener { open(id, -1) }
     }
 
     /** 五步一排：有檔的點了開（cur 是現在開的檔索引，null 是在清單上），缺的灰掉、點了說原因 */
-    private fun steps(i: Int, st: JSONArray, cur: Int?, x0: Int) = act.sideRow((0 until st.length()).map { k ->
+    private fun steps(id: String, st: JSONArray, cur: Int?, x0: Int) = act.sideRow((0 until st.length()).map { k ->
         val s = st.getJSONObject(k)
         val f = s.optInt("file", -1)
         val label = "${k + 1} ${s.optString("label")}"
-        if (f >= 0) act.chip(label, f == cur) { if (f != cur) open(i, f) }
+        if (f >= 0) act.chip(label, f == cur) { if (f != cur) open(id, f) }
         else act.chip(label, false) { act.toast(s.optString("label") + "：" + s.optString("why")) }.apply {
             alpha = 0.45f; contentDescription = label + "，" + s.optString("why")
         }
     }, x0)
 
-    private fun open(i: Int, file: Int) = open(0) { NativeNook.chipOpen(i, file) }
+    private fun open(id: String, file: Int) = open(0) { NativeNook.chipOpen(id, file) }
 
     /** 從 Natasha 的連結來：哪個設計的哪個檔、亮第幾行（0 是沒說） */
     fun openAt(design: String, file: String, line: Int) = open(line) { NativeNook.chipOpenAt(design, file) }
@@ -188,9 +237,9 @@ internal class Chip(private val act: NookActivity) {
             act.title(str(d, "title") ?: d.optString("file"), true),
         ))
         // 範例的五步 SystemC 模型 → RTL → 波形 → 電路圖 → 版圖：點了換那一步的檔
-        val ex = d.optInt("example", -1)
+        val ex = str(d, "example")
         val fs = d.optJSONArray("files")
-        if (ex >= 0) d.optJSONArray("steps")?.let { st ->
+        if (ex != null) d.optJSONArray("steps")?.let { st ->
             val cur = (0 until (fs?.length() ?: 0)).firstOrNull { fs!!.getJSONObject(it).optString("name") == d.optString("file") } ?: -1
             root.addView(steps(ex, st, cur, 8))
         }

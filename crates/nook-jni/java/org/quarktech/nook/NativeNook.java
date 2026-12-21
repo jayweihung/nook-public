@@ -238,10 +238,17 @@ public final class NativeNook {
     /** 舉手問老師（#643，會連網）：換了張就讀這張問過的、question 不是 null 就送出、正在盯的到時間就問進度。
      *  回的同 lessonView（hand、handIn 欄位）；{"error","login"} */
     public static native String lessonHand(String question);
-    /** 晶片頁（#757）範例清單（會連網）：{"examples":[{title,level,story,look_at,concepts,kind}]}；{"error","login"} */
+    /** 晶片頁（#757、#854）範例清單，重拿（會連網，下面三個也是）：
+     *  {q,source,total,sources:[{id,label,count}],sections:[{level,count,open,loading,more,items:[{id,title,story,meta,has}]}],note}；{"error","login"} */
     public static native String chipExamples();
-    /** 下載第 i 個範例、開第 file 個檔（-1 是範例說先開的；會連網、讀檔）。回的同 chipView；下載時又點了別的是 {"stale":true} */
-    public static native String chipOpen(int i, int file);
+    /** 搜尋、換來源（source 空的是全部）；回的同 chipExamples */
+    public static native String chipExFind(String q, String source);
+    /** 按一級的標題：開或收，打開沒拿過的拿第一頁 */
+    public static native String chipExLevel(String level);
+    /** 一級的「再載入」：拿下一頁 */
+    public static native String chipExMore(String level);
+    /** 下載範例 id（還沒拿過完整內容先拿）、開第 file 個檔（-1 是範例說先開的；會連網、讀檔）。回的同 chipView；下載時又點了別的是 {"stale":true} */
+    public static native String chipOpen(String id, int file);
     public static native String chipOpenAt(String design, String file);
     /** 晶片頁現在的樣子（不連網）：kind 是 none、wave、src、later，欄位見 nook-jni chip.rs 的 view_of */
     public static native String chipView();

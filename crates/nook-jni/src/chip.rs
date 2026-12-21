@@ -1,7 +1,9 @@
 //! 晶片頁（#757）：跟電腦版同一套 core（範例、波形、原始碼上色）和 nook-draw 的波形畫法。
 //! 波形在 Rust 畫成 SVG 再轉 PNG 給 Kotlin（跟上課黑板的圖同一條路）；手勢（點、拖、捏、捲）Kotlin 換成
 //! 像素傳進來，時間怎麼換算、游標值、只算看得到的列都在這裡做，Kotlin 只畫。
-//! 會連網、讀檔的（chipExamples、chipOpen）和出圖（chipWave）不要在 UI 執行緒叫。
+//! 範例清單（#854）：搜尋、來源篩選、各級一段，打開才拿、按「再載入」拿下一頁（nook_core::eda::ExBrowse，跟電腦版同一套）；
+//! 清單只拿摘要，點開才拿完整內容。
+//! 會連網、讀檔的（chipExamples、chipExFind、chipExLevel、chipExMore、chipOpen）和出圖（chipWave）不要在 UI 執行緒叫。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -11,8 +13,9 @@ use std::sync::{Mutex, OnceLock};
 use jni::objects::{JClass, JString};
 use jni::sys::{jbyteArray, jdouble, jint, jstring};
 use jni::JNIEnv;
+use nook_core::api::{ApiError, Client};
 use nook_core::chip_text;
-use nook_core::eda::{self, Example, Tok};
+use nook_core::eda::{self, ExBrowse, ExQuery, Example, Tok, EX_PAGE};
 use nook_core::gds::Layout;
 use nook_core::natasha::ChipAt;
 use nook_core::sch::SchView;
@@ -28,26 +31,32 @@ use crate::{api, api_err, call, fail, guard, lock, string, text};
 /// 範例下載到哪（App 私人資料夾旁邊的 eda/）；init 時設
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 static STATE: Mutex<Chip> = Mutex::new(Chip {
-    examples: Vec::new(),
+    browse: None,
+    full: Vec::new(),
     doc: None,
     note: None,
 });
 /// 開一次檔加 1：下載到一半又點了別的，回來時對不上就丟掉
 static ROUND: AtomicU64 = AtomicU64::new(0);
+/// 登出一次加 1：拿清單到一半登出，回來就丟掉
+static LOGIN: AtomicU64 = AtomicU64::new(0);
 
 /// 一次最多勾幾條（預設勾的）
 const FIRST_PICK: usize = 8;
 
 struct Chip {
-    examples: Vec<Example>,
+    /// 範例清單；None 是還沒拿過
+    browse: Option<ExBrowse>,
+    /// 點開過、拿了完整內容（檔、說明）的範例
+    full: Vec<Example>,
     doc: Option<Doc>,
     /// 最近一次的錯誤或說明，view 裡帶一次
     note: Option<String>,
 }
 
 struct Doc {
-    /// 從哪個範例開的（範例清單的第幾個）
-    ex: Option<usize>,
+    /// 從哪個範例開的（代號，完整內容在 Chip::full）
+    ex: Option<String>,
     path: PathBuf,
     body: Body,
 }
@@ -104,33 +113,123 @@ pub(crate) fn set_dir(books: &str) {
 /// 登出、換金鑰：範例和開著的檔都不留
 pub(crate) fn forget() {
     ROUND.fetch_add(1, Ordering::SeqCst);
+    LOGIN.fetch_add(1, Ordering::SeqCst);
     let mut g = lock(&STATE);
-    g.examples.clear();
+    g.browse = None;
+    g.full.clear();
     g.doc = None;
     g.note = None;
 }
 
-/// 範例清單（連網）：`{"examples":[{title,level,story,look_at,concepts:[{term,text}],kind,steps}]}`，steps 見 steps_json
+/// 範例清單（連網）：重拿各級個數和打開的那幾級（搜尋字、來源照上次的）。回的見 [`list_json`]；{"error","login"}
 pub fn examples() -> Value {
-    match api().and_then(|a| a.eda_examples()) {
-        Ok(list) => {
-            let mut g = lock(&STATE);
-            g.examples = list;
-            json!({ "examples": g.examples.iter().map(example_json).collect::<Vec<_>>() })
-        }
-        Err(e) => api_err(e),
-    }
+    with_browse(|b, a| {
+        b.reset();
+        head(b, a)
+    })
 }
 
-fn example_json(e: &Example) -> Value {
+/// 搜尋、換來源（連網；`source` 空的是全部）：跟上次一樣就不重拿
+pub fn find(q: &str, source: &str) -> Value {
+    let src = Some(source.to_owned()).filter(|s| !s.is_empty());
+    with_browse(|b, a| if b.set(q, src) { head(b, a) } else { Ok(None) })
+}
+
+/// 按一級的標題：開或收，打開沒拿過的拿第一頁（連網）
+pub fn level(level: &str) -> Value {
+    with_browse(|b, a| Ok(b.toggle(level).then(|| page(b, a, level)).flatten()))
+}
+
+/// 一級的「再載入」：拿下一頁（連網）
+pub fn more(level: &str) -> Value {
+    with_browse(|b, a| Ok(b.next(level).and_then(|_| page(b, a, level))))
+}
+
+/// 拿出清單狀態在鎖外連網（連網時別的呼叫照樣讀得到開著的檔），做完放回；中間登出了就丟掉。
+/// `f` 回 Ok(說明)：拿某一頁出錯不算整個錯，寫在 note
+fn with_browse(
+    f: impl FnOnce(&mut ExBrowse, &Client) -> Result<Option<String>, ApiError>,
+) -> Value {
+    let login = LOGIN.load(Ordering::SeqCst);
+    let api = match api() {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    let mut b = lock(&STATE).browse.clone().unwrap_or_default();
+    let note = match f(&mut b, &api) {
+        Ok(n) => n,
+        Err(e) => return api_err(e),
+    };
+    if LOGIN.load(Ordering::SeqCst) != login {
+        return fail("登出了");
+    }
+    let v = list_json(&b, note);
+    lock(&STATE).browse = Some(b);
+    v
+}
+
+/// 拿各級個數，接著拿打開的那幾級的第一頁
+fn head(b: &mut ExBrowse, a: &Client) -> Result<Option<String>, ApiError> {
+    let gen = b.gen;
+    let p = a.eda_examples_page(&b.head(), 0, 1)?;
+    let mut note = None;
+    for l in b.got_head(gen, p) {
+        note = page(b, a, &l).or(note);
+    }
+    Ok(note)
+}
+
+/// 拿一級的下一頁（已經標好在拿）；出錯回說明
+fn page(b: &mut ExBrowse, a: &Client, level: &str) -> Option<String> {
+    let (gen, (q, offset)) = (b.gen, b.page_query(level));
+    let got = a.eda_examples_page(&q, offset, EX_PAGE);
+    let note = got.as_ref().err().map(eda::error_text);
+    b.got_page(gen, level, offset, got.ok());
+    note
+}
+
+/// 清單：`{q,source,total,sources:[{id,label,count}],sections:[{level,count,open,loading,more,items:[見 item_json]}],note}`；
+/// sections 是 null 是還沒讀到
+fn list_json(b: &ExBrowse, note: Option<String>) -> Value {
     json!({
+        "q": b.q,
+        "source": b.source,
+        "total": b.total(),
+        "sources": b.sources.iter().map(|(s, n)| json!({ "id": s, "label": eda::source_label(s), "count": n })).collect::<Vec<_>>(),
+        "sections": b.sections.as_ref().map(|ss| ss.iter().map(|s| json!({
+            "level": s.level,
+            "count": s.count,
+            "open": s.open,
+            "loading": s.loading,
+            "more": s.more(),
+            "items": s.items.iter().map(item_json).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>()),
+        "note": note,
+    })
+}
+
+/// 清單上的一個：`{id,title,story,meta,has}`；meta 是「來源 · 作者 · 標籤」，has 是有哪幾步（摘要照後端的狀態）
+fn item_json(e: &Example) -> Value {
+    let mut meta = vec![eda::source_label(&e.source_set).to_owned()];
+    meta.extend((!e.author.is_empty()).then(|| e.author.clone()));
+    meta.extend(e.tags.iter().take(4).cloned());
+    let has: Vec<&str> = if e.is_summary() {
+        (eda::STEPS.iter())
+            .filter(|(k, ..)| e.steps.get(*k).is_some_and(|s| s.state == "ok"))
+            .map(|(_, l, _)| *l)
+            .collect()
+    } else {
+        (e.steps().into_iter())
+            .filter(|s| s.file.is_some())
+            .map(|s| s.label)
+            .collect()
+    };
+    json!({
+        "id": e.id,
         "title": e.title,
-        "level": e.level,
         "story": e.story,
-        "look_at": e.look_at,
-        "concepts": e.concepts.iter().map(|c| json!({ "term": c.term, "text": c.text })).collect::<Vec<_>>(),
-        "kind": kind_of(&e.open),
-        "steps": steps_json(e),
+        "meta": meta.join(" · "),
+        "has": has.join("、"),
     })
 }
 
@@ -185,41 +284,79 @@ fn kind_of(name: &str) -> &'static str {
     }
 }
 
-/// Natasha 連結的設計、檔（設計名照 [`seen`] 給她的那個）→ 開那個範例的那個檔。範例清單還沒讀過就先讀（連網）
+/// Natasha 連結的設計、檔（設計名照 [`seen`] 給她的那個）→ 開那個範例的那個檔。
+/// 點開過的先找，找不到用設計名搜清單、拿代號或設計名對得上的那個（連網）
 pub fn open_at(design: &str, file: &str) -> Value {
-    if lock(&STATE).examples.is_empty() {
-        let got = examples();
-        if got.get("examples").is_none() {
-            return got;
-        }
+    let hit =
+        (lock(&STATE).full.iter()).find_map(|e| e.file_of(design, file).map(|k| (e.id.clone(), k)));
+    if let Some((id, k)) = hit {
+        return open_example(&id, k as i64);
     }
-    let at = lock(&STATE)
-        .examples
-        .iter()
-        .enumerate()
-        .find_map(|(i, e)| e.file_of(design, file).map(|k| (i, k)));
-    match at {
-        Some((i, k)) => open_example(i, k as i64),
+    let api = match api() {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    let q = ExQuery {
+        q: design.to_owned(),
+        ..ExQuery::default()
+    };
+    let found = (api.eda_examples_page(&q, 0, 20).ok())
+        .and_then(|p| (p.examples.into_iter()).find(|x| x.id == design || x.seen_name() == design))
+        .and_then(|x| {
+            if x.is_summary() {
+                api.eda_example_detail(&x.id).ok()
+            } else {
+                Some(x)
+            }
+        })
+        .and_then(|x| x.file_of(design, file).map(|k| (x, k)));
+    match found {
+        Some((x, k)) => {
+            let id = x.id.clone();
+            remember(x);
+            open_example(&id, k as i64)
+        }
         None => fail(format!("範例裡沒有 {design} 的 {file}，到電腦版看")),
     }
 }
 
-/// 開第 i 個範例的第 `file` 個檔（-1 是範例說先開的那個）：下載全部檔再開（連網、讀檔）
-pub fn open_example(i: usize, file: i64) -> Value {
+/// 記下拿到的完整內容（同一個換新的）
+fn remember(x: Example) {
+    let mut g = lock(&STATE);
+    g.full.retain(|e| e.id != x.id);
+    g.full.push(x);
+}
+
+/// 開範例 `id` 的第 `file` 個檔（-1 是範例說先開的那個）：還沒拿過完整內容就先拿，下載全部檔再開（連網、讀檔）
+pub fn open_example(id: &str, file: i64) -> Value {
     let Some(dir) = DIR.get().cloned() else {
         return fail("還沒初始化（沒有放範例的資料夾）");
-    };
-    let Some(ex) = lock(&STATE).examples.get(i).cloned() else {
-        return fail("沒有這個範例，請重新整理");
-    };
-    let name = match usize::try_from(file).ok().and_then(|k| ex.files.get(k)) {
-        Some(f) => f.name.clone(),
-        None => ex.open.clone(),
     };
     let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
     let api = match api() {
         Ok(a) => a,
         Err(e) => return api_err(e),
+    };
+    let have = {
+        let g = lock(&STATE);
+        (g.full.iter().find(|e| e.id == id).cloned()).or_else(|| {
+            g.browse
+                .as_ref()?
+                .find(id)
+                .filter(|e| !e.is_summary())
+                .cloned()
+        })
+    };
+    let ex = match have {
+        Some(e) => e,
+        None => match api.eda_example_detail(id) {
+            Ok(e) => e,
+            Err(e) => return api_err(e),
+        },
+    };
+    let name = match usize::try_from(file).ok().and_then(|k| ex.files.get(k)) {
+        Some(f) => f.name.clone(),
+        None => ex.open.clone(),
     };
     let first = match api.eda_example(&ex, &dir) {
         Ok(p) => p,
@@ -227,6 +364,8 @@ pub fn open_example(i: usize, file: i64) -> Value {
     };
     let path = first.with_file_name(&name);
     let body = load(&path);
+    let id = ex.id.clone();
+    remember(ex);
     let mut g = lock(&STATE);
     if ROUND.load(Ordering::SeqCst) != round {
         // 下載的時候又點了別的
@@ -235,7 +374,7 @@ pub fn open_example(i: usize, file: i64) -> Value {
     match body {
         Ok(body) => {
             g.doc = Some(Doc {
-                ex: Some(i),
+                ex: Some(id),
                 path,
                 body,
             });
@@ -326,7 +465,7 @@ fn colored(text: &str) -> Vec<Vec<(String, &'static str)>> {
 /// `lines` 是原始碼畫面上看得到的行（從 0 起，Kotlin 量的）。電路圖、版圖手機還沒畫，內容照樣讀給她
 pub(crate) fn seen(lines: Option<Range<usize>>) -> Option<ChipAt> {
     let mut g = lock(&STATE);
-    let Chip { examples, doc, .. } = &mut *g;
+    let Chip { full, doc, .. } = &mut *g;
     let d = doc.as_mut()?;
     let file = d.path.file_name()?.to_string_lossy().into_owned();
     let (mut wave_at, mut text) = (None, None);
@@ -353,7 +492,8 @@ pub(crate) fn seen(lines: Option<Range<usize>>) -> Option<ChipAt> {
             _ => {}
         },
     }
-    let ex = examples.get(d.ex?)?;
+    let id = d.ex.as_deref()?;
+    let ex = full.iter().find(|e| e.id == id)?;
     Some(ChipAt {
         design: ex.seen_name().to_owned(),
         file,
@@ -373,7 +513,7 @@ fn view_of(g: &mut Chip) -> Value {
     let Some(d) = g.doc.as_ref() else {
         return json!({ "kind": "none", "note": note });
     };
-    let ex = d.ex.and_then(|i| g.examples.get(i));
+    let ex = (d.ex.as_deref()).and_then(|id| g.full.iter().find(|e| e.id == id));
     let name = d
         .path
         .file_name()
@@ -611,6 +751,43 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipExamples<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipExFind<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    q: JString<'l>,
+    source: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let (q, s) = (string(env, &q)?, string(env, &source)?);
+        Ok(text(find(&q, &s)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipExLevel<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    lv: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let l = string(env, &lv)?;
+        Ok(text(level(&l)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipExMore<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    lv: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let l = string(env, &lv)?;
+        Ok(text(more(&l)))
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipOpenAt<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -627,14 +804,12 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipOpenAt<'l>(
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipOpen<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
-    i: jint,
+    id: JString<'l>,
     file: jint,
 ) -> jstring {
-    call(env, |_| {
-        Ok(text(open_example(
-            usize::try_from(i).unwrap_or(usize::MAX),
-            i64::from(file),
-        )))
+    call(env, |env| {
+        let id = string(env, &id)?;
+        Ok(text(open_example(&id, i64::from(file))))
     })
 }
 
@@ -691,13 +866,14 @@ mod tests {
         assert_eq!(seen(None), None);
         {
             let mut g = lock(&STATE);
-            g.examples = vec![Example {
+            g.full = vec![Example {
+                id: "counter".into(),
                 title: "計數器".into(),
                 design: Some("counter".into()),
                 ..Default::default()
             }];
             g.doc = Some(Doc {
-                ex: Some(0),
+                ex: Some("counter".into()),
                 path: "/x/eda/1/counter.v".into(),
                 body: Body::Src(colored("module counter;\nendmodule")),
             });
@@ -710,7 +886,7 @@ mod tests {
             Some("共 2 行，畫面上看到第 1–1 行\n1: module counter;\n2: endmodule\n")
         );
         // 沒登記設計的範例：用標題
-        lock(&STATE).examples[0].design = None;
+        lock(&STATE).full[0].design = None;
         assert_eq!(seen(None).unwrap().design, "計數器");
         forget();
     }

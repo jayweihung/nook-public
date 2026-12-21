@@ -804,9 +804,9 @@ impl Root {
     }
 
     /// 每次畫之前：照開的檔看要不要在背景重算畫面
-    pub(crate) fn chip_prepare(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn chip_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sim_prepare(cx);
-        self.ex_prepare(cx);
+        self.ex_prepare(window, cx);
         match self.chip.cur {
             Some(Doc::Wave(_)) => self.chip_prepare_wave(cx),
             Some(Doc::Gds(_)) => self.chip_prepare_gds(cx),

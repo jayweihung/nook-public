@@ -1,4 +1,5 @@
-//! 晶片頁左欄的「範例」（#687，型別和下載在 nook_core::eda）：後端固定的教學案例照入門、基礎、進階分組，
+//! 晶片頁左欄的「範例」（#687，型別和下載在 nook_core::eda）：上面搜尋框和來源篩選，底下照難度一級一段（#854，
+//! 範例收到上千個：打開那一級才拿、一次 50 個、按「再載入」拿下一頁，清單只拿摘要、點開才拿完整內容），
 //! 點一個就把整包檔下載到快取（核過 sha256），用晶片頁同一條 chip_open 打開 `open` 那個檔，底下說比喻、看哪裡、術語；
 //! 點開的範例底下固定五步 SystemC 模型 → RTL → 波形 → 電路圖 → 版圖（nook_core::eda::STEPS，缺的灰掉寫原因），
 //! 有登記設計的接著放模擬的鈕和紀錄（#782：原本另一塊「模擬」列的設計就是這幾個範例的，併進來；
@@ -6,22 +7,39 @@
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable, Icon, Sizable};
-use gpui_kit::{div, prelude::*, rgb, AnyElement, Context, FontWeight, SharedString};
+use gpui_kit::{
+    div, prelude::*, rgb, AnyElement, Context, Entity, FontWeight, SharedString, Subscription,
+    Window,
+};
 use nook_core::api::ApiError;
-use nook_core::eda::{self, Example};
+use nook_core::eda::{self, ExBrowse, ExPage, ExQuery, Example, EX_PAGE};
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::theme::{px, tx, Tokens};
 use crate::{ui, Root};
 
+/// 打字停多久才搜
+const TYPE_MS: u64 = 300;
+
 #[derive(Default)]
 pub(crate) struct Examples {
-    /// None：還沒讀（畫晶片頁時讀一次）
-    list: Option<Vec<Example>>,
+    /// 清單（#854）：搜尋、來源篩選、各級一段，打開才拿、按「再載入」拿下一頁
+    browse: ExBrowse,
+    /// 點開過、拿了完整內容（檔、說明）的範例，照 id
+    full: HashMap<String, Example>,
+    /// 正在拿各級個數
     loading: bool,
+    /// 搜尋框（第一次畫晶片頁時建，要 window）
+    query: Option<Entity<InputState>>,
+    _query_sub: Option<Subscription>,
+    /// 打一個字加一：停下來 TYPE_MS 還是同一個才搜
+    typed: u64,
     /// 點開的那個（左欄標起來）
     pick: Option<String>,
     /// 範例打開的檔和是哪個範例：晶片頁現在開的就是它時，畫面右邊放那個範例的說明（關掉或開別的檔就不放）。
@@ -34,47 +52,115 @@ pub(crate) struct Examples {
     open: Option<bool>,
 }
 
+impl Examples {
+    /// 拿過完整內容的先用，沒有用清單上的摘要
+    fn get(&self, id: &str) -> Option<&Example> {
+        self.full.get(id).or_else(|| self.browse.find(id))
+    }
+
+    /// 知道的範例（點開過的和清單上拿到的；同一個可能出現兩次）
+    fn known(&self) -> impl Iterator<Item = &Example> {
+        self.full.values().chain(self.browse.all())
+    }
+}
+
 impl Root {
-    /// 每次畫晶片頁：還沒讀就讀
-    pub(super) fn ex_prepare(&mut self, cx: &mut Context<Self>) {
+    /// 每次畫晶片頁：搜尋框還沒建就建，清單還沒讀就讀
+    pub(super) fn ex_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chip.ex.query.is_none() {
+            let q =
+                cx.new(|cx| InputState::new(window, cx).placeholder("找範例：名稱、說明、標籤"));
+            let sub = cx.subscribe_in(&q, window, |r, _, ev: &InputEvent, _, cx| {
+                if let InputEvent::Change = ev {
+                    r.ex_typed(cx);
+                }
+            });
+            (self.chip.ex.query, self.chip.ex._query_sub) = (Some(q), Some(sub));
+        }
         let e = &self.chip.ex;
-        if e.list.is_none() && !e.loading && self.api.is_some() {
+        if e.browse.sections.is_none() && !e.loading && e.note.is_none() && self.api.is_some() {
             self.ex_load(cx);
         }
     }
 
+    /// 搜尋框改了：停 TYPE_MS 沒再打才搜
+    fn ex_typed(&mut self, cx: &mut Context<Self>) {
+        self.chip.ex.typed += 1;
+        let n = self.chip.ex.typed;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(TYPE_MS))
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                let e = &mut r.chip.ex;
+                if e.typed != n {
+                    return;
+                }
+                let q = e.query.as_ref().map(|q| q.read(cx).value().to_string());
+                let src = e.browse.source.clone();
+                if e.browse.set(&q.unwrap_or_default(), src) {
+                    r.ex_load_head(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 換來源篩選（None 是全部）
+    fn ex_source(&mut self, source: Option<String>, cx: &mut Context<Self>) {
+        let q = self.chip.ex.browse.q.clone();
+        if self.chip.ex.browse.set(&q, source) {
+            self.ex_load_head(cx);
+        }
+    }
+
+    /// 重新整理：同樣的搜尋、篩選整個重拿
     pub(super) fn ex_load(&mut self, cx: &mut Context<Self>) {
+        self.chip.ex.browse.reset();
+        self.ex_load_head(cx);
+    }
+
+    /// 拿各級個數，再拿打開的那幾級的第一頁
+    fn ex_load_head(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
-        self.chip.ex.loading = true;
-        self.chip.ex.note = None;
+        let e = &mut self.chip.ex;
+        e.loading = true;
+        e.note = None;
+        let (gen, q) = (e.browse.gen, e.browse.head());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let got = cx
                 .background_executor()
-                .spawn(async move { a.eda_examples() })
+                .spawn(async move { a.eda_examples_page(&q, 0, 1) })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || gen != r.chip.ex.browse.gen {
                     return;
                 }
                 let e = &mut r.chip.ex;
                 e.loading = false;
-                // 讀不到也當讀過（不然每次畫都再打一次），按「模擬」的「重新整理」再讀
-                let (list, note): (_, Option<SharedString>) = match got {
-                    Ok(v) => (v, None),
-                    Err(ApiError::Http(404)) => (Vec::new(), Some("後端還沒有範例清單".into())),
-                    Err(err) => (Vec::new(), Some(eda::error_text(&err).into())),
-                };
+                match got {
+                    Ok(p) => {
+                        for l in e.browse.got_head(gen, p) {
+                            r.ex_page(l, cx);
+                        }
+                    }
+                    // 讀不到記在 note（不然每次畫都再打一次），按「重新整理」再讀
+                    Err(ApiError::Http(404)) => e.note = Some("後端還沒有範例清單".into()),
+                    Err(err) => e.note = Some(eda::error_text(&err).into()),
+                }
                 // 測試用：NOOK_OPEN=chip:<範例 id> 讀到清單就打開那個範例
                 #[cfg(debug_assertions)]
-                let auto = std::env::var("NOOK_OPEN").ok().and_then(|s| {
-                    let id = s.strip_prefix("chip:")?.to_owned();
-                    list.iter().find(|x| x.id == id).cloned()
-                });
-                (e.list, e.note) = (Some(list), note);
-                #[cfg(debug_assertions)]
-                if let Some(x) = auto {
+                if let Some(id) = std::env::var("NOOK_OPEN")
+                    .ok()
+                    .and_then(|s| s.strip_prefix("chip:").map(str::to_owned))
+                    .filter(|_| r.chip.ex.pick.is_none())
+                {
+                    let x = Example {
+                        id,
+                        ..Example::default()
+                    };
                     r.ex_open(x, None, cx);
                 }
                 cx.notify();
@@ -83,8 +169,38 @@ impl Root {
         .detach();
     }
 
+    /// 拿某一級的下一頁（got_head、toggle、next 已經標好在拿）
+    fn ex_page(&mut self, level: String, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let b = &self.chip.ex.browse;
+        let (gen, (q, offset)) = (b.gen, b.page_query(&level));
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.eda_examples_page(&q, offset, EX_PAGE) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                let page = match got {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        r.chip.ex.note = Some(eda::error_text(&err).into());
+                        None
+                    }
+                };
+                r.chip.ex.browse.got_page(gen, &level, offset, page);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Natasha 的連結：開那個設計（名字照 [`Root::chip_at`] 給她的）的那個檔、亮那一行。
-    /// 登記過的原始碼照設計名讀；其他（波形、版圖、沒登記的範例）從範例開，清單還沒讀過就先讀
+    /// 登記過的原始碼照設計名讀；其他（波形、版圖、沒登記的範例）從範例開：點開過的先找，
+    /// 找不到用設計名搜清單、拿代號或設計名對得上的那個的完整內容
     pub(crate) fn chip_open_at(
         &mut self,
         design: String,
@@ -94,64 +210,104 @@ impl Root {
     ) {
         let ext = file.rsplit_once('.').map_or("", |(_, e)| e);
         let src = eda::SRC_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e));
-        if let Some(list) = &self.chip.ex.list {
-            let hit = list
-                .iter()
-                .find_map(|x| x.file_of(&design, &file).map(|k| (x, k)));
-            match hit {
-                Some((x, k)) if x.design.is_none() || !src => {
-                    let mut x = x.clone();
-                    x.open = x.files[k].name.clone();
-                    self.ex_open(x, line, cx);
-                }
-                _ if src => self.sim_src(design, file, line, cx),
-                _ => self.chip.note = Some(format!("範例裡沒有 {design} 的 {file}").into()),
+        let hit =
+            (self.chip.ex.full.values()).find_map(|x| x.file_of(&design, &file).map(|k| (x, k)));
+        match hit {
+            Some((x, k)) if x.design.is_none() || !src => {
+                let mut x = x.clone();
+                x.open = x.files[k].name.clone();
+                self.ex_open(x, line, cx);
+                return cx.notify();
             }
-            return cx.notify();
+            _ if src => {
+                self.sim_src(design, file, line, cx);
+                return cx.notify();
+            }
+            _ => {}
         }
         let Some(api) = self.api.clone() else { return };
         cx.spawn(async move |this, cx| {
             let a = api.clone();
+            let (d, f) = (design.clone(), file.clone());
             let got = cx
                 .background_executor()
-                .spawn(async move { a.eda_examples() })
+                .spawn(async move {
+                    let q = ExQuery {
+                        q: d.clone(),
+                        ..ExQuery::default()
+                    };
+                    let page: ExPage = a.eda_examples_page(&q, 0, 20).ok()?;
+                    let x =
+                        (page.examples.into_iter()).find(|x| x.id == d || x.seen_name() == d)?;
+                    let x = if x.is_summary() {
+                        a.eda_example_detail(&x.id).ok()?
+                    } else {
+                        x
+                    };
+                    let k = x.file_of(&d, &f)?;
+                    Some((x, k))
+                })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if !r.same_api(&api) {
                     return;
                 }
-                // 讀不到當空的：登記過的原始碼照樣開得了
-                r.chip.ex.list.get_or_insert(got.unwrap_or_default());
-                r.chip_open_at(design, file, line, cx);
+                match got {
+                    Some((mut x, k)) => {
+                        x.open = x.files[k].name.clone();
+                        r.ex_open(x, line, cx);
+                    }
+                    None => r.chip.note = Some(format!("範例裡沒有 {design} 的 {file}").into()),
+                }
+                cx.notify();
             });
         })
         .detach();
     }
 
-    /// 下載整包到快取，好了用晶片頁開本機檔那條路打開 `open`；`line` 是原始碼要亮的那行
+    /// 下載整包到快取，好了用晶片頁開本機檔那條路打開 `open`；`line` 是原始碼要亮的那行。
+    /// 清單上的是摘要（沒有檔）：先拿完整內容
     fn ex_open(&mut self, ex: Example, line: Option<usize>, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
-        let (title, id) = (SharedString::from(ex.title.clone()), ex.id.clone());
-        // 有設計的範例：模擬的鈕和紀錄接在範例底下，選這個設計
-        if let Some(d) = ex.design.clone() {
-            if self.chip.sim.pick.as_deref() != Some(d.as_str()) {
-                self.sim_pick(d, cx);
-            }
+        let ex = match self.chip.ex.full.get(&ex.id) {
+            // 拿過的完整內容，照這次要開的檔
+            Some(f) if ex.is_summary() => Example {
+                open: if ex.open.is_empty() {
+                    f.open.clone()
+                } else {
+                    ex.open
+                },
+                ..f.clone()
+            },
+            _ => ex,
+        };
+        if !ex.is_summary() {
+            self.ex_pick_design(&ex, cx);
         }
+        let id = ex.id.clone();
         let e = &mut self.chip.ex;
-        e.pick = Some(ex.id.clone());
+        e.pick = Some(id.clone());
         e.note = None;
         let Some(dir) = eda::dir() else {
             e.note = Some("找不到快取資料夾，存不了範例".into());
             return cx.notify();
         };
-        e.fetching = Some(ex.id.clone());
+        e.fetching = Some(id.clone());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let got = cx
                 .background_executor()
-                .spawn(async move { a.eda_example(&ex, &dir) })
+                .spawn(async move {
+                    let ex = if ex.is_summary() {
+                        a.eda_example_detail(&ex.id)
+                            .map_err(|e| eda::error_text(&e))?
+                    } else {
+                        ex
+                    };
+                    let p = a.eda_example(&ex, &dir)?;
+                    Ok::<_, String>((ex, p))
+                })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 r.chip.ex.fetching = None;
@@ -159,8 +315,10 @@ impl Root {
                     return cx.notify();
                 }
                 match got {
-                    Ok(p) => {
-                        r.chip.titles.insert(p.clone(), title);
+                    Ok((ex, p)) => {
+                        r.ex_pick_design(&ex, cx);
+                        r.chip.titles.insert(p.clone(), ex.title.clone().into());
+                        r.chip.ex.full.insert(id.clone(), ex);
                         r.chip.ex.shown = Some((p.clone(), id));
                         r.chip.goto = line.map(|l| (p.clone(), l));
                         r.chip_open(p, cx);
@@ -171,6 +329,15 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// 有設計的範例：模擬的鈕和紀錄接在範例底下，選這個設計
+    fn ex_pick_design(&mut self, ex: &Example, cx: &mut Context<Self>) {
+        if let Some(d) = ex.design.clone() {
+            if self.chip.sim.pick.as_deref() != Some(d.as_str()) {
+                self.sim_pick(d, cx);
+            }
+        }
     }
 
     /// 左欄那一塊
@@ -203,12 +370,11 @@ impl Root {
                 .text_color(rgb(t.muted)),
             )
             .child(div().font_weight(FontWeight::MEDIUM).child("範例"))
-            .children((!open).then(|| {
-                let n = e.list.as_ref().map_or(0, Vec::len);
+            .children((!open && e.browse.sections.is_some()).then(|| {
                 div()
                     .text_size(tx(12.))
                     .text_color(rgb(t.muted))
-                    .child(format!("{n} 個"))
+                    .child(format!("{} 個", e.browse.total()))
             }))
             .on_click(cx.listener(move |r, _, _, cx| {
                 r.chip.ex.open = Some(!open);
@@ -256,6 +422,15 @@ impl Root {
                 .child(small("登入後才能看範例".into()))
                 .into_any_element();
         }
+        if let Some(q) = &e.query {
+            col = col.child(
+                Input::new(q)
+                    .small()
+                    .cleanable(true)
+                    .prefix(Icon::new(Lucide::Search).small()),
+            );
+        }
+        col = col.children(self.ex_sources(t, cx));
         if e.loading {
             col = col.child(small("讀取中…".into()));
         }
@@ -264,27 +439,118 @@ impl Root {
                 .clone()
                 .map(|n| div().text_size(tx(13.)).text_color(rgb(t.warn)).child(n)),
         );
-        let list = e.list.as_deref().unwrap_or_default();
-        // 級別的順序和「其他」core 排好了：換一級就畫一個標題
-        let mut level = "";
-        for (i, x) in list.iter().enumerate() {
-            if x.level != level {
-                level = &x.level;
-                col = col.child(div().pt(px(4.)).child(small(level.to_owned())));
+        let Some(sections) = &e.browse.sections else {
+            return col.into_any_element();
+        };
+        if !e.loading && sections.iter().all(|s| s.count == 0) {
+            col = col.child(small(if e.browse.q.is_empty() {
+                "還沒有範例".into()
+            } else {
+                format!("找不到「{}」", e.browse.q)
+            }));
+        }
+        // 各級一段：標題寫個數、點了收合；沒有的級別不畫
+        for (n, sec) in sections.iter().enumerate().filter(|(_, s)| s.count > 0) {
+            let level = sec.level.clone();
+            col = col.child(
+                div()
+                    .id(("ex-level", n))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .pt(px(4.))
+                    .cursor_pointer()
+                    .text_size(tx(12.))
+                    .text_color(rgb(t.muted))
+                    .child(
+                        Icon::new(if sec.open {
+                            Lucide::ChevronDown
+                        } else {
+                            Lucide::ChevronRight
+                        })
+                        .size(px(12.)),
+                    )
+                    .child(format!("{}　{}", sec.level, sec.count))
+                    .on_click(cx.listener(move |r, _, _, cx| {
+                        if r.chip.ex.browse.toggle(&level) {
+                            r.ex_page(level.clone(), cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+            if !sec.open {
+                continue;
             }
-            col = col.child(self.ex_item(i, x, t, cx));
+            for x in &sec.items {
+                col = col.child(self.ex_item(x, t, cx));
+            }
+            if sec.loading {
+                col = col.child(div().px(px(8.)).child(small("讀取中…".into())));
+            } else if sec.more() > 0 {
+                let level = sec.level.clone();
+                col = col.child(
+                    div().px(px(4.)).child(
+                        Button::new(("ex-more", n))
+                            .ghost()
+                            .xsmall()
+                            .label(format!("再載入（還有 {} 個）", sec.more()))
+                            .on_click(cx.listener(move |r, _, _, cx| {
+                                if r.chip.ex.browse.next(&level).is_some() {
+                                    r.ex_page(level.clone(), cx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+                );
+            }
         }
         col.into_any_element()
     }
 
+    /// 來源篩選：全部、內建、各個收進來的設計集，後面寫個數；只有一個來源時不畫
+    fn ex_sources(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let b = &self.chip.ex.browse;
+        if b.sources.len() < 2 && b.source.is_none() {
+            return None;
+        }
+        let all: usize = b.sources.iter().map(|(_, n)| n).sum();
+        let mut chips = vec![
+            ui::chip("ex-src-all", format!("全部 {all}"), b.source.is_none(), t)
+                .on_click(cx.listener(|r, _, _, cx| r.ex_source(None, cx))),
+        ];
+        for (i, (set, n)) in b.sources.iter().enumerate() {
+            let on = b.source.as_deref() == Some(set.as_str());
+            let set2 = set.clone();
+            chips.push(
+                ui::chip(
+                    ("ex-src", i),
+                    format!("{} {n}", eda::source_label(set)),
+                    on,
+                    t,
+                )
+                .on_click(cx.listener(move |r, _, _, cx| r.ex_source(Some(set2.clone()), cx))),
+            );
+        }
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(2.))
+                .children(chips)
+                .into_any_element(),
+        )
+    }
+
     /// 一個範例：標題一列；下載中底下寫一行（說明在「說明」分頁，見 ex_card）
-    fn ex_item(&self, i: usize, x: &Example, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn ex_item(&self, x: &Example, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let e = &self.chip.ex;
         let on = e.pick.as_deref() == Some(x.id.as_str());
+        // 點開的那個用完整內容（五步要檔名）
+        let x = if on { e.get(&x.id).unwrap_or(x) } else { x };
         let busy = e.fetching.is_some() || self.chip.loading;
         let x0 = x.clone();
         let row = div()
-            .id(("chip-example", i))
+            .id(SharedString::from(format!("chip-example-{}", x.id)))
             .px(px(8.))
             .py(px(4.))
             .rounded(px(6.))
@@ -391,12 +657,11 @@ impl Root {
     /// 設計自己有說明（#698，寫的就是這個設計的波形）先用它，沒寫的那幾段拿同設計的範例補
     pub(super) fn ex_here(&self, path: &Path) -> Option<Cow<'_, Example>> {
         let e = &self.chip.ex;
-        let list = e.list.as_deref().unwrap_or_default();
         if let Some((_, id)) = e.shown.as_ref().filter(|(p, _)| p == path) {
-            return list.iter().find(|x| x.id == *id).map(Cow::Borrowed);
+            return e.get(id).map(Cow::Borrowed);
         }
         let design = self.sim_design_of_wave(path)?;
-        let ex = list.iter().find(|x| x.design.as_deref() == Some(design));
+        let ex = e.known().find(|x| x.design.as_deref() == Some(design));
         let Some(g) = self.sim_design(design) else {
             return ex.map(Cow::Borrowed);
         };
@@ -425,7 +690,7 @@ impl Root {
 
     /// 範例用到的設計名（這些在範例底下跑，不放「我的設計」）
     pub(super) fn ex_designs(&self) -> Vec<&str> {
-        (self.chip.ex.list.iter().flatten())
+        (self.chip.ex.known())
             .filter_map(|x| x.design.as_deref())
             .collect()
     }
