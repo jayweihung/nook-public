@@ -249,6 +249,16 @@ internal class Chip(private val act: NookActivity) {
                 setOnClickListener { maxLines = if (maxLines == 2) 40 else 2 } // 點一下看全文
             })
         }
+        // 出處：來源 · 作者 · 授權；有原網址就點了用瀏覽器開
+        d.optJSONObject("credit")?.let { c ->
+            val url = str(c, "url")
+            str(c, "line")?.let { s ->
+                root.addView(text("出處：$s" + (if (url != null) "　↗" else ""), 12f, col(if (url != null) R.color.accent else R.color.muted)).apply {
+                    maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(16), 0, dp(16), dp(6))
+                    if (url != null) setOnClickListener { act.openLink(url) }
+                })
+            }
+        }
         busy?.let { root.addView(line(it)) }
         val body: View = when (d.optString("kind")) {
             "wave" -> waveView()

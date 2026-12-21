@@ -3,6 +3,7 @@
 //! 型別欄位都 serde(default)：後端多給、少給都不壞。下載的檔核過 sha256 才交出去，名字只收三個。
 //! 範例（#687）：後端固定的教學案例，檔案鏡像在本站；一個案例的檔下載到同一個資料夾，核過 sha256 再打開。
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -598,13 +599,58 @@ pub struct ExPage {
     pub counts: ExCounts,
 }
 
-/// 來源集的名字：內建、自訂照中文，收進來的設計集照後端的代號
-pub fn source_label(set: &str) -> &str {
-    match set {
+/// 來源集的名字：內建、自訂照中文，認得的外部設計集用原專案的名字（Tiny Tapeout 一期一集：tt07、ttsky25a），
+/// 其他照後端的代號
+pub fn source_label(set: &str) -> Cow<'_, str> {
+    Cow::Borrowed(match set {
         "" | "builtin" => "內建",
         "custom" => "自訂",
-        s => s,
+        "verilog-eval" => "VerilogEval",
+        "rtllm" => "RTLLM",
+        "sky130-hd" => "SkyWater sky130",
+        s => {
+            return match s.strip_prefix("tt") {
+                Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric()) => {
+                    let n = n
+                        .strip_prefix("sky")
+                        .map_or(n.to_string(), |r| format!("SKY{r}"));
+                    Cow::Owned(format!("Tiny Tapeout {n}"))
+                }
+                _ => Cow::Borrowed(s),
+            }
+        }
+    })
+}
+
+/// 範例的出處（#854）：從哪個設計集收來、原作者、授權、原網址
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Credit {
+    pub set: String,
+    pub author: String,
+    pub license: String,
+    /// 只收 https 的網址（點了用瀏覽器開）
+    pub url: Option<String>,
+}
+
+impl Credit {
+    /// 一行字：來源 · 作者 · 授權（空的略過）
+    pub fn line(&self) -> String {
+        [&self.set, &self.author, &self.license]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
+}
+
+/// 原網址只放 https、有主機名、沒有空白和控制字元的；其他不給點
+fn web_link(u: &str) -> Option<String> {
+    let u = u.trim();
+    let rest = u.strip_prefix("https://")?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    (!host.is_empty() && u.len() <= 2048 && !u.chars().any(|c| c.is_whitespace() || c.is_control()))
+        .then(|| u.to_string())
 }
 
 impl Example {
@@ -633,6 +679,28 @@ impl Example {
     /// 清單上的是摘要（沒有檔）：打開前要拿完整的
     pub fn is_summary(&self) -> bool {
         self.files.is_empty()
+    }
+
+    /// 出處：摘要直接帶授權和原網址；完整的放在每個檔上，取第一個有值的
+    pub fn credit(&self) -> Credit {
+        let pick = |own: &str, of: fn(&ExampleFile) -> &str| {
+            if own.trim().is_empty() {
+                (self.files.iter())
+                    .map(of)
+                    .find(|s| !s.trim().is_empty())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            } else {
+                own.trim().to_string()
+            }
+        };
+        Credit {
+            set: source_label(self.set()).to_string(),
+            author: self.author.trim().to_string(),
+            license: pick(&self.license, |f| &f.license),
+            url: web_link(&pick(&self.source, |f| &f.source)),
+        }
     }
 }
 
@@ -2701,5 +2769,53 @@ mod tests {
         assert_eq!(pick(3, Tok::Directive), ["$display"]);
         assert_eq!(pick(3, Tok::Str), ["\"x=%d end\""]);
         assert_eq!(pick(3, Tok::Ident), ["q"]);
+    }
+
+    #[test]
+    fn 範例出處_摘要優先_沒有就拿檔上的_網址只收_https() {
+        let ex: Example = serde_json::from_value(serde_json::json!({
+            "id": "rtllm-adder", "source_set": "rtllm", "author": " HKUST ",
+            "license": "MIT", "source": "https://github.com/hkust-zhiyao/RTLLM/tree/main/adder"
+        }))
+        .unwrap();
+        let c = ex.credit();
+        assert_eq!(c.line(), "RTLLM · HKUST · MIT");
+        assert_eq!(
+            c.url.as_deref(),
+            Some("https://github.com/hkust-zhiyao/RTLLM/tree/main/adder")
+        );
+
+        // 完整的範例：授權和網址在檔上
+        let full: Example = serde_json::from_value(serde_json::json!({
+            "id": "x", "source_set": "sky130-hd",
+            "files": [{"name": "a.v", "license": "", "source": ""},
+                      {"name": "b.v", "license": "Apache-2.0", "source": "https://github.com/google/skywater-pdk-libs-sky130_fd_sc_hd"}]
+        }))
+        .unwrap();
+        let c = full.credit();
+        assert_eq!(c.line(), "SkyWater sky130 · Apache-2.0");
+        assert!(c.url.is_some());
+
+        // 內建、沒授權：只寫內建
+        assert_eq!(Example::default().credit().line(), "內建");
+        assert_eq!(source_label("someset"), "someset");
+        assert_eq!(source_label("tt07"), "Tiny Tapeout 07");
+        assert_eq!(source_label("ttsky25a"), "Tiny Tapeout SKY25a");
+        assert_eq!(source_label("tt"), "tt");
+
+        for bad in [
+            "http://a.org/x",
+            "javascript:alert(1)",
+            "https://",
+            "https:///x",
+            "https://a.org/x y",
+            "https://a.org/\nx",
+        ] {
+            assert_eq!(web_link(bad), None, "{bad}");
+        }
+        assert_eq!(
+            web_link("https://a.org/x\n"),
+            Some("https://a.org/x".into())
+        );
     }
 }

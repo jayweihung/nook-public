@@ -586,6 +586,10 @@ impl Root {
         if !on {
             return col.into_any_element();
         }
+        // 外面收來的範例：點開時寫出處（內建的不寫，說明卡有）
+        if !matches!(x.source_set.as_str(), "" | "builtin") {
+            col = col.child(small(format!("出處：{}", x.credit().line())));
+        }
         // 晶片頁現在開的是這個範例的哪個檔
         let here = (e.shown.as_ref())
             .filter(|(p, id)| *id == x.id && self.chip.cur.as_ref().is_some_and(|c| c.path() == p))
@@ -749,9 +753,30 @@ impl Root {
                         })),
                 )
             })
+            .child(credit(&x.id, x.credit(), t, cx))
             .children(run.map(|b| div().child(b))),
         )
     }
+}
+
+/// 說明卡的「出處」：來源 · 作者 · 授權，原網址點了用瀏覽器開
+fn credit(id: &str, c: eda::Credit, t: &Tokens, cx: &mut Context<Root>) -> gpui_kit::Div {
+    let line = c.line();
+    let link = c.url.map(|url| {
+        div()
+            .id(SharedString::from(format!("chip-example-src-{id}")))
+            .text_size(tx(12.))
+            .text_color(rgb(t.accent))
+            .truncate()
+            .cursor_pointer()
+            .hover(|d| d.underline())
+            .on_click(cx.listener({
+                let url = url.clone();
+                move |_, _, _, cx| cx.open_url(&url)
+            }))
+            .child(url)
+    });
+    part("出處", &line, t).children(link)
 }
 
 /// 說明卡裡的一段

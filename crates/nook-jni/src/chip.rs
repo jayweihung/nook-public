@@ -208,10 +208,9 @@ fn list_json(b: &ExBrowse, note: Option<String>) -> Value {
     })
 }
 
-/// 清單上的一個：`{id,title,story,meta,has}`；meta 是「來源 · 作者 · 標籤」，has 是有哪幾步（摘要照後端的狀態）
+/// 清單上的一個：`{id,title,story,meta,has}`；meta 是「來源 · 作者 · 授權 · 標籤」，has 是有哪幾步（摘要照後端的狀態）
 fn item_json(e: &Example) -> Value {
-    let mut meta = vec![eda::source_label(&e.source_set).to_owned()];
-    meta.extend((!e.author.is_empty()).then(|| e.author.clone()));
+    let mut meta = vec![e.credit().line()];
     meta.extend(e.tags.iter().take(4).cloned());
     let has: Vec<&str> = if e.is_summary() {
         (eda::STEPS.iter())
@@ -525,6 +524,8 @@ fn view_of(g: &mut Chip) -> Value {
         "title": ex.map(|e| e.title.clone()),
         "story": ex.map(|e| e.story.clone()),
         "look_at": ex.map(|e| e.look_at.clone()),
+        // 出處（#854）：line 是「來源 · 作者 · 授權」，url 只有 https 的
+        "credit": ex.map(|e| { let c = e.credit(); json!({ "line": c.line(), "url": c.url }) }),
         "files": ex.map(|e| e.files.iter().map(|f| json!({ "name": f.name, "kind": kind_of(&f.name) })).collect::<Vec<_>>()),
         "steps": ex.map(steps_json),
         "note": note,
