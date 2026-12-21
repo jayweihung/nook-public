@@ -57,6 +57,8 @@ pub struct Natasha {
     script: Vec<String>,
     /// 念稿列的句子是換串前那一串的：念完就收起來
     stray: bool,
+    /// 上一次 tick 時有沒有在念（含暫停）：變了要重畫，人物關著時沒有新的一幀會帶到念稿列
+    talking: bool,
     /// 正在念 script 的第幾句
     at: Option<usize>,
     rec: Option<Recorder>,
@@ -851,9 +853,10 @@ impl Root {
     fn natasha_tick(&mut self, cx: &mut Context<Self>) {
         let n = &mut self.natasha;
         let paused = n.speaker.as_ref().is_some_and(Speaker::paused);
-        let speaking = !paused && n.speaker.as_ref().is_some_and(Speaker::speaking);
+        let talking = n.speaker.as_ref().is_some_and(Speaker::speaking);
+        let speaking = talking && !paused;
         let level = n.speaker.as_ref().map_or(0.0, Speaker::level);
-        let mut changed = false;
+        let mut changed = std::mem::replace(&mut n.talking, talking) != talking;
         // 控制列跟著正在播的那句走；人物的嘴型也照這句
         let now = n.speaker.as_ref().and_then(Speaker::now);
         if let Some(i) = now.and_then(|t| (t as usize).checked_sub(1)) {

@@ -2121,8 +2121,10 @@ impl Render for Root {
                                     )),
                             )
                         })
-                        .when_some(shelf_bar, |d, bar| d.w_full().children(bar))
-                        .when_some(catalog_bar, |d, bar| d.w_full().children(bar)),
+                        // 開著 Natasha、視窗窄時放不下：搜尋框那組換到下一行，不要把框壓扁
+                        .when_some(shelf_bar.or(catalog_bar), |d, bar| {
+                            d.w_full().flex_wrap().children(bar)
+                        }),
                 ),
             })
             .when(in_library && self.reading.is_none(), |d| match &self.mine {

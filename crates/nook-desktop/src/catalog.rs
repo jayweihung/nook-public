@@ -236,6 +236,7 @@ impl Root {
             div().flex_1().into_any_element(),
             div()
                 .w(px(240.))
+                .flex_none()
                 .child(
                     Input::new(&q)
                         .small()
