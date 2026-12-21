@@ -793,6 +793,17 @@ const MAX_FIGS: usize = 20;
 const MAX_USE: usize = 64;
 const MAX_SVG: usize = 256 * 1024;
 
+/// 命名空間宣告只准這幾組（屬性名已轉小寫、網址照原樣），其他前綴或網址整張不畫（資安審查 #829）
+const XMLNS_OK: [(&str, &str); 6] = [
+    ("xmlns", "http://www.w3.org/2000/svg"),
+    ("xmlns:xlink", "http://www.w3.org/1999/xlink"),
+    ("xmlns:rdf", "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
+    ("xmlns:dc", "http://purl.org/dc/elements/1.1/"),
+    ("xmlns:dcterms", "http://purl.org/dc/terms/"),
+    ("xmlns:cc", "http://creativecommons.org/ns#"),
+];
+/// 帶冒號的標籤只准這幾種中繼資料前綴（同後端 wiki_figure.unsafe_svg，PR 6365）
+const META_NS: [&str; 4] = ["rdf", "dc", "dcterms", "cc"];
 /// 只准畫圖用的標籤（照 quarktech backend/app/services/tutor/wiki_figure.py 的 _SVG_TAGS，後端存頁時已擋過一次，這裡是第二道關；帶冒號的是 rdf/dc 中繼資料）
 const SVG_TAGS: &[&str] = &[
     "svg",
@@ -930,7 +941,8 @@ pub fn safe_svg(svg: &str) -> bool {
     if svg.len() > MAX_SVG || !svg.starts_with("<svg") || !svg.ends_with("</svg>") {
         return false;
     }
-    let s = unescape(svg).to_ascii_lowercase();
+    let d = unescape(svg);
+    let s = d.to_ascii_lowercase();
     let b = s.as_bytes();
     // 解完還剩參照不畫：具名的（&tab; &colon; &lpar;…，資安審查 #6061）、沒分號的數字（u&#114l(，審查 547e53a）
     // WebView 會再解一次，繞過下面的字樣檢查
@@ -955,7 +967,12 @@ pub fn safe_svg(svg: &str) -> bool {
     }
     // 標籤名，結束標籤也查（</p> 嵌進 HTML 會跳出 SVG，審查 15ac6f5）
     for (i, _) in s.match_indices('<') {
-        let rest = s[i + 1..].trim_start();
+        // < 後面接空白在 HTML 是字、在 XML 不合法，都不是標籤：說明文字的「&lt; MIN_ELEMENTS」解開後不算（布林運算式那張被誤擋）；
+        // </ 後面的空白照跳（</ span> 嵌進 HTML 是假註解，會吃掉後面）
+        let rest = &s[i + 1..];
+        if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+            continue;
+        }
         if rest.starts_with('?') || (rest.starts_with('!') && !rest.starts_with("!--")) {
             return false;
         }
@@ -964,17 +981,55 @@ pub fn safe_svg(svg: &str) -> bool {
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-'))
             .collect();
-        if rest.starts_with(|c: char| c.is_ascii_alphabetic())
-            && !name.contains(':')
-            && !SVG_TAGS.contains(&name.as_str())
-        {
+        // 帶冒號的只放中繼資料 rdf: dc: dcterms: cc:（同後端 PR 6365），去掉前綴是 include 的（XInclude）也不畫，
+        // 不靠下面 href 的規則；換前綴綁 XInclude 命名空間的由下面的 xinclude 字樣擋（資安審查 #829）
+        let bad_name = match name.split_once(':') {
+            Some((pre, local)) => !META_NS.contains(&pre) || local == "include",
+            None => !SVG_TAGS.contains(&name.as_str()),
+        };
+        if rest.starts_with(|c: char| c.is_ascii_alphabetic()) && bad_name {
+            return false;
+        }
+    }
+    // 命名空間釘死（資安審查 #829）：xmlns／xmlns:前綴 只准 XMLNS_OK 那幾組、網址完全相符（分大小寫，從沒轉小寫的 d 拿）。
+    // 不然 rdf 綁到 XHTML，圖被當 XML 檔打開時 rdf:script 就是真的 script。s 只轉 ASCII 大小寫，位置跟 d 一樣
+    for (i, _) in s.match_indices("xmlns") {
+        let after = &s[i + 5..];
+        let pre_len = after.strip_prefix(':').map_or(0, |r| {
+            1 + r
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || b"._-".contains(c))
+                .count()
+        });
+        let rest = after[pre_len..].trim_start();
+        let Some(v) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let v = v.trim_start();
+        let at = s.len() - v.len();
+        let Some(q) = v.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+            return false;
+        };
+        let Some(n) = d[at + 1..].find(q) else {
+            return false;
+        };
+        let pair = (&s[i..i + 5 + pre_len], &d[at + 1..at + 1 + n]);
+        if !XMLNS_OK.contains(&pair) {
             return false;
         }
     }
     // \ 是 CSS 跳脫（u\72l( 繞過下面的 url( 檢查）、image-set 用字串給網址（審查 f6d3ba8）
-    if ["javascript:", "vbscript:", "data:", "\\", "image-set"]
-        .iter()
-        .any(|x| s.contains(x))
+    // xinclude：換前綴宣告 XInclude 命名空間（xmlns:foo=…）就繞得過上面 xi: 那道（審查 c338944）
+    if [
+        "javascript:",
+        "vbscript:",
+        "data:",
+        "\\",
+        "image-set",
+        "xinclude",
+    ]
+    .iter()
+    .any(|x| s.contains(x))
     {
         return false;
     }
@@ -1770,6 +1825,9 @@ mod tests {
             r##"<svg viewBox="0 0 10 10"><defs><marker id="a"/></defs><path d="M0 0" marker-end="url(#a)"/></svg>"##,
             r##"<svg><use xlink:href="#a"/><use href = '#b'/><text>S&amp;P 一個 on 字 button</text></svg>"##,
             r#"<svg><rdf:RDF/><circle r="1" fill="red"/></svg>"#,
+            r#"<svg><metadata><rdf:RDF><cc:Work><dc:title>甲</dc:title><dcterms:created>2026</dcterms:created></cc:Work></rdf:RDF></metadata></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink='http://www.w3.org/1999/xlink'><metadata xmlns:rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:cc="http://creativecommons.org/ns#"><rdf:RDF/></metadata><text>xmlns 這個字</text></svg>"#,
+            r#"<svg><text>i &lt; MIN_ELEMENTS or MAX &lt;	i, MIN &lt;= i</text></svg>"#,
             r##"<svg><filter id="t"><feTurbulence baseFrequency=".9"/><feColorMatrix values="0"/></filter><rect filter="url(#t)"/></svg>"##,
             r##"<svg><rect fill="url( '#g' )" style="mask:url(#m)"/></svg>"##,
         ];
@@ -1798,6 +1856,31 @@ mod tests {
             r#"<svg><a><animate attributeName="href" to="javascript:x"/></a></svg>"#,
             r#"<svg><set attributeName="href" to="java&Tab;script&colon;x"/></svg>"#,
             r#"<svg><style>@import url(//x/a.css);</style></svg>"#,
+            // XInclude：就算 href 是圖內 #id 也不畫（資安審查 6356）
+            r##"<svg><xi:include href="#a"/></svg>"##,
+            r#"<svg><XI:include/></svg>"#,
+            r#"<svg></xi:fallback></svg>"#,
+            r##"<svg xmlns:foo="http://www.w3.org/2001/XInclude"><foo:include href="#a"/></svg>"##,
+            r##"<svg><x:include href="#a"/></svg>"##,
+            r#"<svg><foo:bar/></svg>"#,
+            r#"<svg><rdf:include/></svg>"#,
+            // 命名空間釘死（資安審查 #829）：rdf 綁 XHTML、rdf 綁 SVG、別的前綴、大小寫、entity、同一元素多個、沒引號
+            r#"<svg><rdf:script xmlns:rdf="http://www.w3.org/1999/xhtml">x</rdf:script></svg>"#,
+            r#"<svg xmlns:dc="http://www.w3.org/1999/xhtml"><dc:iframe/></svg>"#,
+            r#"<svg><rdf:script xmlns:rdf="http://www.w3.org/2000/svg">x</rdf:script></svg>"#,
+            r#"<svg xmlns:foo="http://www.w3.org/2000/svg"></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/1999/xhtml"></svg>"#,
+            r#"<svg xmlns:rdf="http://www.w3.org/1999/02/22-RDF-syntax-ns#"></svg>"#,
+            r#"<svg XmLnS:rdf="http://www.w3.org/1999/xhtml"></svg>"#,
+            r#"<svg xmlns:rdf="http://www.w3.org/1999/&#120;html"></svg>"#,
+            r#"<svg xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:rdf="http://www.w3.org/1999/xhtml"></svg>"#,
+            r#"<svg xmlns=http://www.w3.org/2000/svg></svg>"#,
+            r#"<svg xmlns:xlink="http://www.w3.org/1999/xlink"#,
+            r#"<svg xmlns:a="http://www.w3.org/2001/&#88;Include"><a:b/></svg>"#,
+            r#"<svg xmlns:a="http://www.w3.org/2001/&#x58;INCLUDE"><a:b/></svg>"#,
+            r#"<!DOCTYPE svg [<!ENTITY e SYSTEM "file:///etc/passwd">]><svg>&e;</svg>"#,
+            r#"<svg><!DOCTYPE svg></svg>"#,
+            r#"<svg><!ENTITY e SYSTEM "https://x/a"></svg>"#,
             r#"<svg><rect fill="url(//x/a.svg#g)"/></svg>"#,
             r#"<svg><rect style="fill:url('\6a avascript:x')"/></svg>"#,
             r#"<svg><rect fill="u&#114l(https://x)"/></svg>"#,
@@ -1808,6 +1891,8 @@ mod tests {
             r#"<div><svg></svg></div>"#,
             r#"<svg><g></p></g></svg>"#,
             r#"<svg></ span></svg>"#,
+            r#"<svg></ xi:include></svg>"#,
+            r#"<svg>&lt; x &lt;script></svg>"#,
             r#"<svg><!-- 沒收尾</svg>"#,
             r#"<svg><![CDATA[x]]></svg>"#,
             r#"<svg><?xml x?></svg>"#,

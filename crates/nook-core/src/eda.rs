@@ -2389,7 +2389,35 @@ mod tests {
         b.set("", Some("tinytapeout".into()));
         assert_ne!(b.gen, g3);
         let g4 = b.gen;
-        assert_eq!(b.got_head(g4, head), ["基礎", "進階"]);
+        assert_eq!(b.got_head(g4, head.clone()), ["基礎", "進階"]);
+        // 換篩選前發的那頁晚回來：段已經重建、offset 也是 0，還是要丟（看 gen）
+        b.got_page(
+            g3,
+            "基礎",
+            0,
+            Some(ExPage {
+                examples: items(50, 0),
+                total: Some(120),
+                ..Default::default()
+            }),
+        );
+        assert!(s(&b, "基礎").items.is_empty() && s(&b, "基礎").loading);
+    }
+
+    // mutation：搜尋時不全打開（照沒搜尋時只開第一段）→ 紅
+    #[test]
+    fn 範例清單_搜尋時有結果的段全打開() {
+        let head = page(
+            &[("入門", 0), ("基礎", 5), ("進階", 2)],
+            &[("builtin", 7)],
+            vec![],
+        );
+        let mut b = ExBrowse::default();
+        b.set("", None);
+        assert_eq!(b.got_head(b.gen, head.clone()), ["基礎"]);
+        let mut b = ExBrowse::default();
+        b.set("adder", None);
+        assert_eq!(b.got_head(b.gen, head), ["基礎", "進階"]);
     }
 
     // mutation：檔名放過 /、\、.. → 寫到資料夾外面；. 開頭放過 → 寫出隱藏檔
@@ -2492,6 +2520,11 @@ mod tests {
         let e = c.eda_artifact(&run("../r1", art("wave.fst", &sha)), "wave.fst", &dir);
         assert_eq!(e.unwrap_err(), "伺服器回 HTTP 400");
         assert!(c.eda_start("alu", "rm -rf").is_err());
+        // 詳情的 id 拼進網址：帶 /、?、.. 的不發請求（發了會是連不上，不是 400）
+        for id in ["../x", "a/b", "a?b=1", ""] {
+            let e = c.eda_example_detail(id).unwrap_err();
+            assert!(matches!(e, ApiError::Http(400)), "{id}: {e:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
