@@ -1419,9 +1419,50 @@ fn strip_html(s: &str, figs: &mut Vec<String>, audio: &HashMap<String, Option<St
     });
     let s = replace_tag(&s, "<figure", "</figure>", |_, f| figure(f, figs));
     // 只認聽力頁的 data-illustration：內文提到 `<svg>`（沒收尾）時 replace_tag 會丟掉後文（審查 1ee1561）
-    replace_tag(&s, "<svg data-illustration", "</svg>", |_, svg| {
+    let s = replace_tag(&s, "<svg data-illustration", "</svg>", |_, svg| {
         bare_svg(svg, figs)
-    })
+    });
+    line_svgs(&s, figs)
+}
+
+/// 舊頁裡沒包 `<figure>` 的 SVG（wiki runner 直接寫進頁的數線、流程圖，網站照畫）：
+/// 只認自己一行開頭、`</svg>` 收尾前沒有空行的；內文中間提到 `<svg>`、沒收尾的都不動
+fn line_svgs(s: &str, figs: &mut Vec<String>) -> String {
+    let mut out = String::with_capacity(s.len());
+    let (mut from, mut at) = (0, 0);
+    // 下一個 `</svg>` 的結尾：記住重用，很多個 `<svg` 也只掃一遍（同「很多沒收尾的」那條測試）
+    let mut close = 0;
+    while let Some(k) = s[at..].find("<svg") {
+        let i = at + k;
+        at = i + "<svg".len();
+        let head = s[..i].trim_end_matches([' ', '\t']);
+        if !(head.is_empty() || head.ends_with('\n'))
+            || !s[at..].starts_with([' ', '\t', '\r', '\n', '>'])
+        {
+            continue;
+        }
+        if close < at {
+            match s[at..].find("</svg>") {
+                Some(j) => close = at + j + "</svg>".len(),
+                None => break,
+            }
+        }
+        // 收尾前有空行：這段裡別的 `<svg` 也一樣收不到，跳到空行後面
+        let mut line = i;
+        let blank = s[i..close].split_inclusive('\n').find_map(|l| {
+            line += l.len();
+            l.trim().is_empty().then_some(line)
+        });
+        if let Some(b) = blank {
+            at = b;
+            continue;
+        }
+        out.push_str(&s[from..i]);
+        out.push_str(&bare_svg(&s[i..close], figs));
+        (from, at) = (close, close);
+    }
+    out.push_str(&s[from..]);
+    out
 }
 
 /// markdown 連結文字裡要跳脫的字
@@ -1603,6 +1644,18 @@ mod tests {
             );
             assert!(!out.contains("var(--"));
         }
+        // 行首裸 SVG：一長行很多 `<svg `、很多段收不到（空行隔開、最後才有 </svg>），都不能每個掃到結尾
+        let mut s = format!("x{}", "<svg ".repeat(1 << 18));
+        s.push_str(&"<svg \n\n".repeat(1 << 17));
+        s.push_str("</svg>");
+        let t = std::time::Instant::now();
+        let mut figs = vec![];
+        assert_eq!(line_svgs(&s, &mut figs), s);
+        assert!(
+            figs.is_empty() && t.elapsed() < std::time::Duration::from_millis(1500),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     #[test]
@@ -1926,6 +1979,29 @@ mod tests {
         // 內文提到 <svg> 沒收尾，後文要留著（審查 1ee1561）
         let (got, figs) = prepare("用 <svg> 畫圖\n\n後文還在", &t(), &Default::default());
         assert!(figs.is_empty() && got.contains("後文還在"), "{got}");
+        // 舊頁行首的裸 SVG（多行、後面一行斜體圖說）：照畫，圖說用 <title>
+        let svg = "<svg viewBox=\"0 0 9 9\" role=\"img\" aria-labelledby=\"n-title\">\n<title id=\"n-title\">數線</title><g><text>i &lt; MIN</text></g>\n</svg>";
+        let (got, figs) = prepare(
+            &format!("- 在範圍外：`i < MIN`\n\n{svg}\n\n*圖說：上下兩條*\n\n  <svg><g/></svg>\n"),
+            &t(),
+            &Default::default(),
+        );
+        assert_eq!(figs, vec![svg.to_string(), "<svg><g/></svg>".to_string()]);
+        assert!(
+            got.contains("![圖：數線](nook-fig:0)\n\n（圖：數線）\n\n*圖說：上下兩條*")
+                && got.contains("![圖](nook-fig:1)")
+                && !got.contains("<svg"),
+            "{got}"
+        );
+        // 行首但沒收尾、收尾前有空行、<svgx>：都當內文留著
+        for md in [
+            "<svg> 是向量圖\n\n後文",
+            "<svg viewBox=\"0 0 9 9\">\n\n說明</svg>",
+            "<svgx>\n</svg>",
+        ] {
+            let (got, figs) = prepare(md, &t(), &Default::default());
+            assert!(figs.is_empty() && got.contains("svg"), "{md} → {got}");
+        }
     }
 
     #[test]
