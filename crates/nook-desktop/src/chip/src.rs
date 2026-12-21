@@ -385,11 +385,11 @@ pub(super) fn gloss(s: &Src, t: &Tokens) -> AnyElement {
     {
         div()
             .id("chip-src-gloss")
-            .size_full()
+            .w_full()
+            .flex_none()
             .p(px(16.))
             .rounded(px(8.))
             .bg(rgb(t.card))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(10.))

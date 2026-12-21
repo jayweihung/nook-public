@@ -42,9 +42,9 @@ pub(crate) struct Examples {
     typed: u64,
     /// 點開的那個（左欄標起來）
     pick: Option<String>,
-    /// 範例打開的檔和是哪個範例：晶片頁現在開的就是它時，畫面右邊放那個範例的說明（關掉或開別的檔就不放）。
-    /// 照這裡的 id 找說明，不照 pick：點了別的範例下載失敗時，pick 換了但畫面還是原來的檔
-    shown: Option<(PathBuf, String)>,
+    /// 從範例打開過的檔 → 是哪個範例：說明、Natasha 的對話串都照現在開的檔找，從「開過的」、「返回」點回來也認得。
+    /// 不照 pick：點了別的範例下載失敗時，pick 換了但畫面還是原來的檔
+    shown: HashMap<PathBuf, String>,
     /// 正在下載的那個
     fetching: Option<String>,
     note: Option<SharedString>,
@@ -326,7 +326,7 @@ impl Root {
                         r.ex_pick_design(&ex, cx);
                         r.chip.titles.insert(p.clone(), ex.title.clone().into());
                         r.chip.ex.full.insert(id.clone(), ex);
-                        r.chip.ex.shown = Some((p.clone(), id));
+                        r.chip.ex.shown.insert(p.clone(), id);
                         r.chip.goto = line.map(|l| (p.clone(), l));
                         r.chip_open(p, cx);
                     }
@@ -598,9 +598,9 @@ impl Root {
             col = col.child(small(format!("出處：{}", x.credit().line())));
         }
         // 晶片頁現在開的是這個範例的哪個檔
-        let here = (e.shown.as_ref())
-            .filter(|(p, id)| *id == x.id && self.chip.cur.as_ref().is_some_and(|c| c.path() == p))
-            .and_then(|(p, _)| p.file_name())
+        let here = (self.chip.cur.as_ref().map(|c| c.path()))
+            .filter(|p| e.shown.get(*p) == Some(&x.id))
+            .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned());
         let steps = x.steps();
         let buttons = steps.iter().enumerate().map(|(n, st)| {
@@ -668,7 +668,7 @@ impl Root {
     /// 設計自己有說明（#698，寫的就是這個設計的波形）先用它，沒寫的那幾段拿同設計的範例補
     pub(super) fn ex_here(&self, path: &Path) -> Option<Cow<'_, Example>> {
         let e = &self.chip.ex;
-        if let Some((_, id)) = e.shown.as_ref().filter(|(p, _)| p == path) {
+        if let Some(id) = e.shown.get(path) {
             return e.get(id).map(Cow::Borrowed);
         }
         let design = self.sim_design_of_wave(path)?;

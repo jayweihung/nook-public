@@ -50,7 +50,7 @@ impl Root {
                 } else if let Some(run) = self.sim_wave_run_of(&s.path) {
                     v.push(("波形".into(), Tab::Fetch(run.id.clone())));
                 }
-                if s.has_gloss() {
+                if ex || s.has_gloss() {
                     v.push(("說明".into(), Tab::About));
                 }
             }
@@ -166,22 +166,23 @@ impl Root {
 
     /// 「說明」分頁的內容
     pub(super) fn chip_about(&self, d: &Doc, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        match d {
-            Doc::Src(s) => src::gloss(s, t),
-            _ => div()
-                .id("chip-about")
-                .size_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(16.))
-                // 這個設計的範例說明（看哪裡）在前：比每個設計都一樣的操作說明有用
-                .children(
-                    self.ex_card(t, cx)
-                        .map(|c| c.w_full().ml(px(0.)).flex_none()),
-                )
-                .children(matches!(d, Doc::Wave(_)).then(|| self.wave_help(t, cx)))
-                .into_any_element(),
-        }
+        div()
+            .id("chip-about")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            // 這個設計的範例說明（看哪裡、出處）在前：比每個設計都一樣的操作說明、語法說明有用
+            .children(
+                self.ex_card(t, cx)
+                    .map(|c| c.w_full().ml(px(0.)).flex_none()),
+            )
+            .children(match d {
+                Doc::Wave(_) => Some(self.wave_help(t, cx)),
+                Doc::Src(s) => s.has_gloss().then(|| src::gloss(s, t)),
+                Doc::Gds(_) | Doc::Sch(_) => None,
+            })
+            .into_any_element()
     }
 }
