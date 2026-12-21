@@ -1183,7 +1183,11 @@ impl Root {
         let i = self.wiki.scroll.top_item().saturating_sub(1);
         let sec = p.sections.get(i).or(p.sections.last());
         let ask = wiki_read::explain_ask(&p.title, sec.map(|s| s.title.as_str()), false);
-        Some((ask, sec.map(|s| s.md.clone()).unwrap_or_default()))
+        Some((
+            ask,
+            sec.map(|s| wiki_read::explain_text(&s.md))
+                .unwrap_or_default(),
+        ))
     }
 
     /// 「原始碼」「原網頁」：只讀了一個就直接開，多個點了在下面列出來挑

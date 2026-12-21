@@ -716,7 +716,7 @@ fn explain_of(title: &str, md: &str, marks: &[Sec], scroll: f32, height: f32, se
     let sec = secs.get(k);
     json!({
         "ask": wiki_read::explain_ask(title, sec.map(|x| x.title.as_str()), false),
-        "text": sec.map_or("", |x| x.md.as_str()),
+        "text": sec.map_or(String::new(), |x| wiki_read::explain_text(&x.md)),
     })
 }
 

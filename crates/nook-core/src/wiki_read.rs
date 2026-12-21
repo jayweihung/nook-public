@@ -557,6 +557,35 @@ pub fn explain_ask(page: &str, section: Option<&str>, selected: bool) -> String 
     }
 }
 
+/// 沒選字時給 Natasha 看的那段：拿掉圖的內部佔位 `![圖說](nook-fig:N)`（圖說另有一行留著），
+/// 連續空行併成一行（電腦版、Android 同一段）
+pub fn explain_text(md: &str) -> String {
+    let mut s = String::with_capacity(md.len());
+    let mut rest = md;
+    while let Some(i) = rest.find("![") {
+        let tail = &rest[i..];
+        let end = (tail
+            .find("](")
+            .filter(|&j| tail[j + 2..].starts_with(crate::wiki::FIG_URL)))
+        .and_then(|j| tail[j..].find(')').map(|k| j + k + 1))
+        .filter(|&e| !tail[..e].contains('\n'));
+        let take = end.map_or(i + 2, |_| i);
+        s.push_str(&rest[..take]);
+        rest = &rest[end.map_or(take, |e| i + e)..];
+    }
+    s.push_str(rest);
+    let mut out = String::with_capacity(s.len());
+    let mut blank = 0;
+    for l in s.lines() {
+        blank = if l.trim().is_empty() { blank + 1 } else { 0 };
+        if blank < 2 {
+            out.push_str(l.trim_end());
+            out.push('\n');
+        }
+    }
+    out.trim().to_owned()
+}
+
 /// 畫面上第一個露出來的 ↗ 的原句（↗ 在每條主張的結尾，所以就是正在讀的那條）；
 /// 畫面上沒有就用剛捲過去的最後一個。top、bottom 是（第幾段, 那段的幾分之幾）
 /// shortcut: 位置照字數估，一段裡圖或表格很多時會差一兩條；畫面元件給得出每個連結的位置再改
@@ -984,6 +1013,16 @@ mod tests {
             explain_ask("RISC-V", None, false),
             "講解「RISC-V」這頁在講什麼"
         );
+    }
+
+    #[test]
+    fn 請natasha講解_那段拿掉圖的佔位() {
+        let md = "這是 mt76 頁。\n\n\n\n![圖：RC 充電](nook-fig:0)\n\n（圖：RC 充電）\n\n\n\n![外面](https://e.com/a.png) ![圖](nook-fig:1) 後面\n![沒收尾](nook-fig:2\n)";
+        assert_eq!(
+            explain_text(md),
+            "這是 mt76 頁。\n\n（圖：RC 充電）\n\n![外面](https://e.com/a.png)  後面\n![沒收尾](nook-fig:2\n)"
+        );
+        assert_eq!(explain_text("  "), "");
     }
 
     #[test]
