@@ -28,13 +28,13 @@ jay 的書庫、影音、Wiki、熱門和 Natasha 的 App。桌面（Mac、Windo
 
 ### 版本
 
-公司只編這張表裡「自己編過」「用過」都有日期的最新一列：切到那個版本的 tag（`v<版本>`，例如 `v0.1.539`），照它裡面的說明做。還沒有這樣的列，就先不裝。表一律看 [GitHub 上公開版 main 的 README](https://github.com/jayweihung/nook-public#readme)：切到舊版以後，自己電腦裡這份是舊的。
+公司只編這張表裡「自己編過」「用過」都有日期的最新一列：切到那個版本的 tag（`v<版本>`，例如 `v0.1.549`），照它裡面的說明做。還沒有這樣的列，就先不裝。表一律看 [GitHub 上公開版 main 的 README](https://github.com/jayweihung/nook-public#readme)：切到舊版以後，自己電腦裡這份是舊的。
 
-| commit | 版本 | 自己編過 | 用過 |
+| 版本（tag `v<版本>`） | 設定頁加號後面 | 自己編過 | 用過 |
 |---|---|---|---|
-| `97e44ead98d7` | 0.1.547 | 2026-12-21 | 還沒 |
-| `66b13d1742eb` | 0.1.539 | 2026-12-21 | 還沒 |
-| `453cf21207d5` | 0.1.535 | 2026-12-21 | 還沒 |
+| 0.1.549 | `ec2ddee` | 2026-12-21 | 還沒 |
+
+公開版從 0.1.549 起才有 tag；更早的版本（0.1.547、0.1.539、0.1.535 也照這份說明編過）只在私人 repo，公開版切不到。
 
 「自己編過」是在乾淨的 Windows 只照這份說明、從原始碼編出來；「用過」是有人在有桌面的 Windows 開起來登入、每頁實際用一輪。
 
@@ -76,7 +76,7 @@ cargo build --release --locked -p nook-desktop
 
 第一次要幾十分鐘、幾 GB；之後更新只編改到的。
 
-編對了沒：Nook 設定頁的版本號 `0.1.<號碼>+<commit>`，加號後面就是表裡那個 commit 的前幾碼。
+編對了沒：Nook 設定頁的版本號 `0.1.<號碼>+<commit>`，跟表上「設定頁加號後面」那欄、也跟資料夾裡 `VERSION` 檔一樣。那是 CI 測過的原始 commit，公開版 `git log` 看到的 commit 是匯出時另做的，兩個不一樣是對的。
 
 第一次開會停在登入頁：按「用 QuarkTech 帳號登入」，瀏覽器打開 quarktech.org，登入後按同意，回到 Nook 就進去了。5 分鐘內要按完，過了再按一次。金鑰存在 Windows 認證管理員（`org.quarktech.nook.apikey`），網站的金鑰清單上叫「nook・Windows」，可以在那裡停用。
 
@@ -92,6 +92,8 @@ cargo build --release --locked -p nook-desktop
 ```
 
 先關掉開著的 Nook，不然 Windows 不讓換 `nook.exe`。
+
+之前是從別的地方拿原始碼（不是 `nook-public`）的資料夾不能這樣更新：照上面「拿原始碼」另 clone 一份到新資料夾，舊的確定不用了再刪。
 
 ### 出問題時
 
