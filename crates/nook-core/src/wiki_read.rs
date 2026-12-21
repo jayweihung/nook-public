@@ -564,11 +564,12 @@ pub fn explain_text(md: &str) -> String {
     let mut rest = md;
     while let Some(i) = rest.find("![") {
         let tail = &rest[i..];
-        let end = (tail
-            .find("](")
-            .filter(|&j| tail[j + 2..].starts_with(crate::wiki::FIG_URL)))
-        .and_then(|j| tail[j..].find(')').map(|k| j + k + 1))
-        .filter(|&e| !tail[..e].contains('\n'));
+        // 圖說裡沒有 [ ]：前面一個沒收尾的 `![`（程式碼的 `#![allow]`、參照式圖）不會吃到後面的佔位
+        let end = (tail.find("]("))
+            .filter(|&j| !tail[2..j].contains(['[', ']']))
+            .filter(|&j| tail[j + 2..].starts_with(crate::wiki::FIG_URL))
+            .and_then(|j| tail[j..].find(')').map(|k| j + k + 1))
+            .filter(|&e| !tail[..e].contains('\n'));
         let take = end.map_or(i + 2, |_| i);
         s.push_str(&rest[..take]);
         rest = &rest[end.map_or(take, |e| i + e)..];
@@ -1023,6 +1024,10 @@ mod tests {
             "這是 mt76 頁。\n\n（圖：RC 充電）\n\n![外面](https://e.com/a.png)  後面\n![沒收尾](nook-fig:2\n)"
         );
         assert_eq!(explain_text("  "), "");
+        assert_eq!(
+            explain_text("`#![allow(x)]` 和 ![a][ref] 再 ![圖](nook-fig:0)。"),
+            "`#![allow(x)]` 和 ![a][ref] 再 。"
+        );
     }
 
     #[test]
