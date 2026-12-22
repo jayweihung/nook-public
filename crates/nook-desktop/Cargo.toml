@@ -40,6 +40,8 @@ objc2 = "=0.6.5"
 block2 = "=0.6.2"
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSObject", "NSString", "NSURL", "NSURLRequest"] }
 objc2-web-kit = { version = "=0.3.2", default-features = false, features = ["std", "objc2-app-kit", "block2", "WKFrameInfo", "WKNavigationAction", "WKNavigation", "WKNavigationDelegate", "WKWebView"] }
+# 本機 Natasha 用這台自己的聲音念（src/local_say.rs）；cpal 已經帶了這版
+objc2-avf-audio = { version = "=0.3.2", default-features = false, features = ["std", "AVSpeechSynthesis"] }
 # 存圖（NOOK_SHOT、NOOK_INPUT 的 shot:）拿自己視窗的編號給 screencapture；gpui 已經帶了這版
 raw-window-handle = "=0.6.2"
 
@@ -51,3 +53,5 @@ raw-window-handle = "=0.6.2"
 # 子框架導覽另外擋（FrameNavigationStarting，src/web/win.rs）；跟 wry 用同一版
 webview2-com = "=0.39.1"
 windows-core = "=0.62.2"
+# 本機 Natasha 用這台自己的聲音念：SAPI（src/local_say.rs）；wry 已經帶了這版
+windows = { version = "=0.62.2", features = ["Win32_Media_Speech", "Win32_System_Com"] }

@@ -4753,11 +4753,13 @@ dependencies = [
  "nook-herdr",
  "nook-local",
  "objc2 0.6.5",
+ "objc2-avf-audio",
  "objc2-foundation 0.3.2",
  "objc2-web-kit",
  "raw-window-handle",
  "serde_json",
  "webview2-com",
+ "windows 0.62.2",
  "windows-core 0.62.2",
  "wry",
 ]

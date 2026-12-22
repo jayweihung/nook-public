@@ -3,6 +3,7 @@
 
 const LOCAL: &str = include_str!("../../nook-desktop/src/local_wiki.rs");
 const ASK: &str = include_str!("../../nook-desktop/src/local_natasha.rs");
+const SAY: &str = include_str!("../../nook-desktop/src/local_say.rs");
 const SRC: &str = include_str!("../../nook-desktop/src/local_src.rs");
 const PALETTE: &str = include_str!("../../nook-desktop/src/palette.rs");
 const MAIN: &str = include_str!("../../nook-desktop/src/main.rs");
@@ -22,6 +23,7 @@ fn 本機畫面手上沒有連後端的東西() {
     let all = (LOCAL.lines())
         .chain(ASK.lines())
         .chain(SRC.lines())
+        .chain(SAY.lines())
         .map(str::trim);
     for l in all.filter(|l| !l.starts_with("//")) {
         // 只問「登入了沒」的那句可以
@@ -49,6 +51,34 @@ fn 本機畫面手上沒有連後端的東西() {
     // 回答裡的連結也走那條；她的回答裡外站的圖不拿
     assert!(!ASK.contains("open_url") && ASK.contains("w.link(&url, cx)"));
     assert!(ASK.contains("imgs: &Default::default()"));
+}
+
+/// 念回答只用這台的聲音：念不出來就寫一句，不換成家裡的念稿；聲音要是名單裡的，沒有就不念
+#[test]
+fn 念不出來不會改用家裡的念稿() {
+    for src in [ASK, SAY] {
+        for bad in [
+            "crate::voice",
+            "Speaker",
+            "speech(",
+            "Command::new",
+            "File::",
+        ] {
+            assert!(!src.contains(bad), "用了 {bad}");
+        }
+    }
+    let read = body(ASK, "read");
+    assert_eq!(read.matches("Voice::say(").count(), 1);
+    assert!(read.contains(
+        "Err(why) => {\n                self.note = Some(why.into());\n                return;"
+    ));
+    // 系統預設的聲音可能是連網的：一定要指定
+    assert!(!SAY.contains("voiceWithLanguage") && SAY.contains("setVoice(Some("));
+    assert!(SAY.contains("v.SetVoice(token)?"));
+    // 看不到那一欄、換 Wiki、關 App 都停
+    assert!(MAIN.contains("if !(side && self.on_local()) {\n            self.local_hush(cx);"));
+    assert!(body(ASK, "follow").contains("self.reading = None"));
+    assert!(body(ASK, "new").contains("me.reading = None"));
 }
 
 /// 公司版不能「仍然要問」：那幾段整段不編進去

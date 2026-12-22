@@ -545,7 +545,7 @@ fn ends(c: char) -> bool {
 }
 
 /// `[文字](網址)` 從 `](` 的 `(` 起：網址收在哪（byte，含右括號）。括號要成對（epubcfi 裡有）
-enum Dest {
+pub(crate) enum Dest {
     End(usize),
     /// 串流還沒寫到右括號
     Open,
@@ -553,7 +553,11 @@ enum Dest {
     No,
 }
 
-fn dest(s: &str) -> Dest {
+pub(crate) fn dest(s: &str) -> Dest {
+    // `(<網址>)`：網址裡可以有空白
+    if let Some(end) = s.strip_prefix("(<").and_then(|r| r.find(">)")) {
+        return Dest::End(end + 4);
+    }
     let mut deep = 0;
     for (i, c) in s.char_indices() {
         match c {
@@ -568,7 +572,7 @@ fn dest(s: &str) -> Dest {
 }
 
 /// 念的時候不要念出來的：連結的網址（只念連結的字）、markdown 記號
-fn speakable(s: &str) -> String {
+pub(crate) fn speakable(s: &str) -> String {
     let mut text = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find("](") {

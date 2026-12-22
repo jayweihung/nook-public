@@ -14,6 +14,7 @@ mod lesson;
 mod library;
 mod links;
 mod local_natasha;
+mod local_say;
 mod local_src;
 mod local_wiki;
 mod login;
@@ -1934,6 +1935,10 @@ impl Render for Root {
         let natasha_panel = side.then(|| self.natasha_panel(t, window, cx));
         if natasha_page.is_none() && natasha_panel.is_none() {
             self.natasha_hidden();
+        }
+        // 離開本機 Wiki、收起 Natasha 欄：本機在念的也停
+        if !(side && self.on_local()) {
+            self.local_hush(cx);
         }
         let podcasts = self.podcasts_view(t, window, cx);
         let anna = self.anna_view(t, window, cx);

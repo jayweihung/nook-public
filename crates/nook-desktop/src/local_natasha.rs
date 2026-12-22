@@ -20,6 +20,7 @@ use nook_herdr::{ask, Asked, Herdr, Question, Role, Said, Stop, Watch};
 use nook_local::origin::Origins;
 use nook_local::{synced, Index};
 
+use crate::local_say::{self, Now, Voice};
 use crate::local_wiki::LocalWiki;
 use crate::theme::{self, px, tx, Tokens};
 use crate::wiki::{svg_images, Body, Maths};
@@ -51,6 +52,15 @@ struct Shown {
     sections: Vec<wiki::Section>,
     figs: Arc<Vec<Arc<gpui_kit::Image>>>,
     maths: Arc<Maths>,
+    /// 要念的字
+    script: String,
+}
+
+/// 正在念的那則；丟掉就停
+struct Reading {
+    turn: usize,
+    voice: Voice,
+    _watch: Task<()>,
 }
 
 /// 照本機 Wiki 的排法；圖只畫回答裡自己畫的，檔案和外站的都不拿。畫圖會等好幾秒，背景叫
@@ -58,6 +68,7 @@ fn lay_out(text: &str, idx: &Index, from: &Origins, slug: &str) -> Shown {
     let (md, figs, maths) = wiki::prepare(text, &idx.targets(text, ""), &HashMap::new());
     let md = from.mark(slug, &md);
     Shown {
+        script: nook_core::say::script(&md),
         sections: wiki::sections(&md),
         figs: svg_images(figs),
         maths: Maths::new(maths),
@@ -82,6 +93,7 @@ pub(crate) struct LocalNatasha {
     anyway: Option<PathBuf>,
     /// 正在等的那題；丟掉就停，問題檔跟著刪
     job: Option<Task<()>>,
+    reading: Option<Reading>,
     charts: crate::chart::Charts,
     scroll: ScrollHandle,
     _quit: Subscription,
@@ -91,6 +103,7 @@ impl LocalNatasha {
     fn new(wiki: Entity<LocalWiki>, cx: &mut Context<Self>) -> Self {
         let _quit = cx.on_app_quit(|me: &mut Self, _| {
             me.job = None;
+            me.reading = None;
             async {}
         });
         LocalNatasha {
@@ -105,6 +118,7 @@ impl LocalNatasha {
             #[cfg(not(nook_public))]
             anyway: None,
             job: None,
+            reading: None,
             charts: Default::default(),
             scroll: ScrollHandle::new(),
             _quit,
@@ -118,6 +132,7 @@ impl LocalNatasha {
             return;
         }
         self.job = None;
+        self.reading = None;
         self.turns.clear();
         self.note = None;
         self.unsent = None;
@@ -172,6 +187,7 @@ impl LocalNatasha {
             }),
             said: None,
         });
+        self.reading = None;
         self.note = None;
         self.unsent = None;
         self.linked = false;
@@ -325,6 +341,45 @@ impl LocalNatasha {
         cx.notify();
     }
 
+    /// 念這則，或停。念不出來只寫一句，不用別的聲音
+    fn read(&mut self, turn: usize, cx: &mut Context<Self>) {
+        cx.notify();
+        let was = self.reading.take().map(|r| r.turn);
+        let said = self.turns.get(turn).and_then(|t| t.said.as_ref());
+        let Some(said) = said.filter(|_| was != Some(turn)) else {
+            return;
+        };
+        self.note = None;
+        let voice = match Voice::say(&said.script) {
+            Ok(v) => v,
+            Err(why) => {
+                self.note = Some(why.into());
+                return;
+            }
+        };
+        let _watch = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(local_say::EVERY).await;
+            let on = this.update(cx, |me, cx| {
+                match me.reading.as_mut().map(|r| r.voice.now()) {
+                    Some(Now::Talking) => return true,
+                    Some(Now::Failed(why)) => me.note = Some(why.into()),
+                    _ => {}
+                }
+                me.reading = None;
+                cx.notify();
+                false
+            });
+            if !matches!(on, Ok(true)) {
+                return;
+            }
+        });
+        self.reading = Some(Reading {
+            turn,
+            voice,
+            _watch,
+        });
+    }
+
     fn box_for(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         if let Some((q, _)) = &self.input {
             return q.clone();
@@ -342,7 +397,7 @@ impl LocalNatasha {
         q
     }
 
-    fn chat(&self, t: &Tokens) -> gpui_kit::Stateful<gpui_kit::Div> {
+    fn chat(&self, t: &Tokens, cx: &mut Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {
         let small = || div().text_size(tx(12.)).text_color(rgb(t.muted));
         let mut list = div()
             .id("local-ask-chat")
@@ -383,6 +438,19 @@ impl LocalNatasha {
                 .parts(&format!("local-ask-{i}"), &s.sections, t)
             });
             let waiting = i == last && self.job.is_some();
+            let on = self.reading.as_ref().is_some_and(|r| r.turn == i);
+            let can = local_say::HAS
+                && !waiting
+                && (turn.said.as_ref()).is_some_and(|s| !s.script.is_empty());
+            let read = can.then(|| {
+                Button::new(("local-ask-read", i))
+                    .xsmall()
+                    .ghost()
+                    .icon(if on { IconName::Close } else { IconName::Play })
+                    .label(if on { "停" } else { "念這則" })
+                    .tooltip("用這台電腦自己的聲音念，不會送到別的地方")
+                    .on_click(cx.listener(move |me, _, _, cx| me.read(i, cx)))
+            });
             list = list
                 .child(
                     div()
@@ -403,7 +471,8 @@ impl LocalNatasha {
                     div()
                         .flex_none()
                         .children(said.into_iter().flatten())
-                        .when(waiting, |d| d.child(small().child("在寫…"))),
+                        .when(waiting, |d| d.child(small().child("在寫…")))
+                        .children(read.map(|b| div().flex().pt(px(4.)).child(b))),
                 );
         }
         list
@@ -515,7 +584,7 @@ impl Render for LocalNatasha {
                         "Wiki 資料夾在 {w} 裡：頁面和你問的話會跟著傳到網路上"
                     ))
             }))
-            .child(self.chat(t))
+            .child(self.chat(t, cx))
             .children(self.why(t, cx))
             .child(
                 div()
@@ -549,6 +618,13 @@ impl Render for LocalNatasha {
 }
 
 impl Root {
+    /// 看不到本機的 Natasha 欄了：在念的停
+    pub(crate) fn local_hush(&mut self, cx: &mut Context<Self>) {
+        if let Some(v) = &self.local.ask {
+            v.update(cx, |v, _| v.reading = None);
+        }
+    }
+
     /// 看本機 Wiki 時的 Natasha 欄
     pub(crate) fn local_ask(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let wiki = self.local_view(cx);

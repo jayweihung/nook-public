@@ -25,6 +25,7 @@ pub mod podcast;
 pub mod proto;
 pub mod quiz;
 pub mod reader;
+pub mod say;
 pub mod sch;
 pub mod scope;
 pub mod seat;
