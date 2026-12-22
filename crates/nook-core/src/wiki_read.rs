@@ -251,6 +251,17 @@ pub struct ShelfRow {
     pub next: Option<String>,
 }
 
+impl ShelfRow {
+    /// 開 next 的那顆鈕寫什麼
+    pub fn go(&self) -> &'static str {
+        if self.read == 0 {
+            "開始讀"
+        } else {
+            "接著讀"
+        }
+    }
+}
+
 /// 下一頁提醒
 #[derive(Debug, Clone, PartialEq)]
 pub struct NextStep {

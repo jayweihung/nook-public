@@ -607,7 +607,10 @@ class NookActivity : Activity() {
             // 只給模擬器測：只收 http，nook-core 再擋成只准本機（127.0.0.1、localhost、[::1]），金鑰不存進保管
             site = fake
             signedIn = NativeNook.setToken(site, intent.getStringExtra("nook_token") ?: "test") == null
-        } else vault.key(this)?.let { k -> signedIn = NativeNook.setToken(site, k) == null }
+        } else {
+            val k = vault.key(this)
+            signedIn = NativeNook.setToken(site, k) == null && k != null // 沒有金鑰也叫一次：上次過期沒清完的書和讀到哪，這裡清掉
+        }
         natDock = b?.getBoolean("natDock") == true
         b?.getInt("settings", -1)?.takeIf { it >= 0 }?.let { tab = 5; scrolledTo["設定"] = it }
         if (signedIn) b?.getString("lesson")?.let { tab = 6; classroom.lesson.restore(it) } // 摺疊換螢幕：接著上
@@ -2801,7 +2804,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         render()
     }
 
-    /** 登出（why 是 null）：叫後端撤金鑰、清下載的書，跟桌面同一段；金鑰失效（why 有值）：只刪金鑰回登入頁 */
+    /** 登出（why 是 null）：叫後端撤金鑰、清下載的書，跟桌面同一段；金鑰失效（why 有值）：後端不用撤，其他一樣清掉、回登入頁 */
     internal fun signOut(why: String?) {
         vault.save(this, null)
         val had = playing()

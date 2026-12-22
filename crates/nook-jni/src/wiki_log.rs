@@ -22,6 +22,7 @@ fn shelf_row(h: &History, r: &ShelfRow) -> Value {
         // 開始讀了就不用再標想讀
         "want": matches!(r.status, Status::Want | Status::New).then_some(r.status == Status::Want),
         "done": r.status == Status::Done,
+        "go": r.go(),
         "next": r.next.as_ref().map(|p| json!({ "slug": p, "label": h.label(p) })),
     })
 }
@@ -162,6 +163,10 @@ mod tests {
         assert_eq!(a["next"], json!({ "slug": "ai/a/2", "label": "第二章" }));
         assert_eq!(v["shelf"][1]["label"], "想讀 1");
         assert_eq!(v["shelf"][1]["rows"][0]["want"], true);
+        assert_eq!(
+            (&a["go"], &v["shelf"][1]["rows"][0]["go"]),
+            (&json!("接著讀"), &json!("開始讀"))
+        );
         // 地圖：沒有書的程度不列；先讀、之後寫書名
         let lv = &v["map"][0]["levels"];
         assert_eq!(lv.as_array().unwrap().len(), 2);

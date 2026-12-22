@@ -41,6 +41,8 @@ use crate::{now_ms, ui, web, Root, Section};
 
 /// 倍速（同網頁）
 const RATES: [f32; 3] = [0.75, 1., 1.25];
+/// 重拿過網址之後，播超過這麼久才再給一次重試
+const RETRY_AGAIN: Duration = Duration::from_secs(60);
 /// ←→ 跳幾毫秒
 const STEP_MS: i64 = 5_000;
 /// 答錯的紅（主題沒有紅；淺色、深色底都看得清楚）
@@ -349,8 +351,8 @@ struct Player {
     /// 字幕清單上次跟到哪一句；None 是下一句一定捲過去（剛開、跳到別處），見 [`Player::follow`]
     at_line: Option<usize>,
     saver: Saver,
-    /// 網址過期、斷線時重拿過一次網址；播起來就重算
-    retried: bool,
+    /// 網址過期、斷線時重拿過一次網址的時間；播起來而且過了 [`RETRY_AGAIN`] 才重算，免得一播就當掉的一直重來
+    retried: Option<Instant>,
     /// 重拿網址、重開播放器頁時本來就停著：載好先不要播
     hold: bool,
     painted: Instant,
@@ -771,7 +773,7 @@ impl Root {
             shadow: Shadow::default(),
             cur: None,
             saver: Saver::new(now_ms(), 0.),
-            retried: false,
+            retried: None,
             hold: false,
             painted: now,
             scrub: None,
@@ -1012,8 +1014,8 @@ impl Root {
             return;
         };
         p.set(p.now());
-        if p.retried {
-            // 重開過還沒播起來又死了：不要一直重來
+        if p.retried.is_some() {
+            // 剛重開過又死了：不要一直重來
             p.playing = false;
             p.status = Some("播放器當掉了，重新打開這一集再試".into());
             cx.notify();
@@ -1051,7 +1053,7 @@ impl Root {
                 p.dur_ms = dur_ms.or(p.dur_ms);
                 if playing {
                     p.status = None;
-                    p.retried = false;
+                    p.retried = p.retried.filter(|at| at.elapsed() < RETRY_AGAIN);
                     p.hold = false;
                 } else if p.hold && dur_ms.is_some() {
                     p.status = None;
@@ -1077,8 +1079,8 @@ impl Root {
                 cx.notify();
             }
             // 斷線、網址過期：重拿一次簽好的網址，從剛剛的位置接著播
-            PlayerMsg::Error(code @ (2 | 4)) if !p.retried => {
-                p.retried = true;
+            PlayerMsg::Error(code @ (2 | 4)) if p.retried.is_none() => {
+                p.retried = Some(Instant::now());
                 // 狀態是空的又沒在播＝使用者按了暫停；第一次還沒載好的（載入中）照播
                 p.hold = p.hold || (!p.playing && p.status.is_none());
                 p.playing = false;

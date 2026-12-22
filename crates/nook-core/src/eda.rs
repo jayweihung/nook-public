@@ -1981,10 +1981,8 @@ impl Client {
         self.get_json(&format!("/api/v1/eda/examples/{id}"), &[])
     }
 
-    /// 下載一個範例要開的檔到 `dir/examples/<id>/`，交出 `open` 那個檔的路徑。只抓那一個（.sch 連同畫它要的
-    /// .sym）：版圖有到 26MB 的，看幾 KB 的原始碼不必等它，點到了才抓。
-    /// 名字先全部核過才發請求；網址自己組，不用回應裡的 url
-    pub fn eda_example(&self, ex: &Example, dir: &Path) -> std::result::Result<PathBuf, String> {
+    /// [`Self::eda_example`] 會把檔放在哪（不連網）；id 和每個檔名在這裡核過
+    pub fn eda_example_path(ex: &Example, dir: &Path) -> std::result::Result<PathBuf, String> {
         if safe_id(&ex.id).is_err() || win_reserved(&ex.id) {
             return Err(format!("範例的 id 不對：{}", ex.id));
         }
@@ -1999,7 +1997,19 @@ impl Client {
             o if ex.files.iter().any(|f| f.name == o) => o,
             o => return Err(format!("這個範例沒有 {o}")),
         };
+        Ok(dir.join("examples").join(&ex.id).join(open))
+    }
+
+    /// 下載一個範例要開的檔到 `dir/examples/<id>/`，交出 `open` 那個檔的路徑。只抓那一個（.sch 連同畫它要的
+    /// .sym）：版圖有到 26MB 的，看幾 KB 的原始碼不必等它，點到了才抓。
+    /// 名字先全部核過才發請求；網址自己組，不用回應裡的 url
+    pub fn eda_example(&self, ex: &Example, dir: &Path) -> std::result::Result<PathBuf, String> {
+        let path = Self::eda_example_path(ex, dir)?;
         let dir = dir.join("examples").join(&ex.id);
+        let open = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         let ext = |n: &str, e: &str| n.to_ascii_lowercase().ends_with(e);
         let need = |n: &str| n == open || (ext(open, ".sch") && ext(n, ".sym"));
         for f in ex.files.iter().filter(|f| need(&f.name)) {
@@ -2010,7 +2020,7 @@ impl Client {
                 &f.sha256,
             )?;
         }
-        Ok(dir.join(open))
+        Ok(path)
     }
 
     /// 下載 `url` 到 `dir/<name>`，sha256 跟 `sha` 一樣才交出路徑。

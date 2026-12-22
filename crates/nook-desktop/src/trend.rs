@@ -2791,7 +2791,8 @@ impl Root {
             .collect::<Vec<_>>();
         let groups = Self::video_groups(h)
             .into_iter()
-            .map(|(q, all, xs)| {
+            .enumerate()
+            .map(|(g, (q, all, xs))| {
                 let notes = trend::video_notes(&q, all, xs.len(), v, running);
                 let cards = xs
                     .into_iter()
@@ -2809,13 +2810,16 @@ impl Root {
                     .children(
                         notes
                             .into_iter()
-                            .map(|(s, err)| note_row(("video-note", n), s, err, t)),
+                            .enumerate()
+                            .map(|(k, (s, err))| note_row(("video-note", g * 100 + k), s, err, t)),
                     )
                     .when(!cards.is_empty(), |d| d.child(wall(cards)))
             })
             .collect::<Vec<_>>();
         let none =
             h.videos.is_some() && queries.is_empty() && h.vstar.is_none() && h.note.is_none();
+        // 看收藏、一支都沒有（或那一組剛好拿光）：不留一片空白
+        let no_star = h.vstar.is_some() && star_groups.is_empty() && h.note.is_none();
         let add = self.add_box(h, t, cx);
         div()
             .flex_1()
@@ -2862,6 +2866,14 @@ impl Root {
                             Lucide::Play,
                             "還沒有主題",
                             Some("在上面打一個 YouTube 搜尋，按「加主題」".into()),
+                            t,
+                        ))
+                    })
+                    .when(no_star, |d| {
+                        d.child(ui::empty(
+                            Lucide::Star,
+                            "這裡還沒有收藏",
+                            Some("按影片右下的 ☆ 就會收進來".into()),
                             t,
                         ))
                     }),

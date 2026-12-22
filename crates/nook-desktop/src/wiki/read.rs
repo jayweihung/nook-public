@@ -1383,7 +1383,7 @@ fn wiki_shelf(h: &History, t: &Tokens, cx: &mut Context<Root>) -> AnyElement {
                         Button::new(("wiki-go", i))
                             .ghost()
                             .xsmall()
-                            .label("接著讀")
+                            .label(r.go())
                             .text_color(rgb(t.accent))
                             .tooltip(h.label(&next))
                             .on_click(

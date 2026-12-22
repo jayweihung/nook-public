@@ -156,6 +156,10 @@ pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
         lesson::forget(); // 同一把再設一次（Activity 重建）時，上到一半的課留著
     }
     if out {
+        // 過期也清下載的書和讀到哪（同電腦版 login::forget）：換另一個帳號登入時，不能把上一個帳號沒送的位置送過去
+        if let Err(e) = nook_core::sign_out(None, CACHE.get()) {
+            eprintln!("nook: {e}");
+        }
         let _ = trend::forget(); // 金鑰拿掉之後才清；登出（sign_out）那條會回報錯誤
     }
     Ok(())
@@ -1635,7 +1639,12 @@ mod tests {
             (sent["page"].as_u64(), sent["location"].as_str()),
             (Some(6), Some("6"))
         );
+        // 過期（不是按登出）也清掉下載的書
+        let c = CACHE.get().unwrap();
+        c.commit(c.begin(9, BookKind::Pdf).unwrap()).unwrap();
+        assert!(c.get(9).is_some());
         set_token("https://x.org", None).unwrap();
+        assert!(c.get(9).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

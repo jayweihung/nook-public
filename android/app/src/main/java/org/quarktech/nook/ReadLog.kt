@@ -77,7 +77,7 @@ internal class ReadLog(private val act: NookActivity) {
         }
     }
 
-    /** 一本：書名和進度點了開書首頁；下面一排標想讀、讀完、接著讀 */
+    /** 一本：書名和進度點了開書首頁；下面一排標想讀、讀完、開始讀或接著讀 */
     private fun book(r: JSONObject) = LinearLayout(act).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(0, 0, 0, dp(8))
@@ -98,7 +98,7 @@ internal class ReadLog(private val act: NookActivity) {
             addView(act.chip("讀完", done) { mark(id, if (done) "" else "done") })
             addView(View(act), LinearLayout.LayoutParams(0, 1, 1f))
             r.optJSONObject("next")?.let { n ->
-                addView(act.button("接著讀", false) { act.openWiki(n.optString("slug"), true) }.apply { tooltipText = n.optString("label") })
+                addView(act.button(r.optString("go"), false) { act.openWiki(n.optString("slug"), true) }.apply { tooltipText = n.optString("label") })
             }
         })
     }
@@ -185,6 +185,6 @@ internal class ReadLog(private val act: NookActivity) {
             val h = if (part > 0) dp(maxOf(4, 48 * part / 100)) else dp(2)
             addView(View(act).apply { background = act.round(3, if (part > 0) col(R.color.accent) else col(R.color.line)) }, LinearLayout.LayoutParams(MATCH_PARENT, h))
         }, LinearLayout.LayoutParams(MATCH_PARENT, dp(48)).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
-        addView(text(x.optString("day"), 12f, col(R.color.muted)))
+        addView(text(x.optString("day"), 12f, col(R.color.muted)).apply { gravity = Gravity.CENTER_HORIZONTAL })
     }
 }

@@ -277,10 +277,15 @@ fn kind_of(name: &str) -> &'static str {
 /// Natasha 連結的設計、檔（設計名照 [`seen`] 給她的那個）→ 開那個範例的那個檔。
 /// 點開過的先找，找不到用設計名搜清單、拿代號或設計名對得上的那個（連網）
 pub fn open_at(design: &str, file: &str) -> Value {
+    let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
+    unless_stale(round, find_at(design, file, round))
+}
+
+fn find_at(design: &str, file: &str, round: u64) -> Value {
     let hit =
         (lock(&STATE).full.iter()).find_map(|e| e.file_of(design, file).map(|k| (e.id.clone(), k)));
     if let Some((id, k)) = hit {
-        return open_example(&id, k as i64);
+        return open_in(&id, k as i64, round);
     }
     let api = match api() {
         Ok(a) => a,
@@ -304,7 +309,7 @@ pub fn open_at(design: &str, file: &str) -> Value {
         Some((x, k)) => {
             let id = x.id.clone();
             remember(x);
-            open_example(&id, k as i64)
+            open_in(&id, k as i64, round)
         }
         None => fail(format!("範例裡沒有 {design} 的 {file}，到電腦版看")),
     }
@@ -319,10 +324,22 @@ fn remember(x: Example) {
 
 /// 開範例 `id` 的第 `file` 個檔（-1 是範例說先開的那個）：還沒拿過完整內容就先拿，再下載那個檔打開（連網、讀檔）
 pub fn open_example(id: &str, file: i64) -> Value {
+    let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
+    unless_stale(round, open_in(id, file, round))
+}
+
+/// 下載時按了返回、又點了別的：那次失敗也不用說（登入過期照說）
+fn unless_stale(round: u64, v: Value) -> Value {
+    if v.get("error").is_some() && v["login"] != true && ROUND.load(Ordering::SeqCst) != round {
+        return json!({ "stale": true });
+    }
+    v
+}
+
+fn open_in(id: &str, file: i64, round: u64) -> Value {
     let Some(dir) = DIR.get().cloned() else {
         return fail("還沒初始化（沒有放範例的資料夾）");
     };
-    let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
     let api = match api() {
         Ok(a) => a,
         Err(e) => return api_err(e),
@@ -346,8 +363,24 @@ pub fn open_example(id: &str, file: i64) -> Value {
     };
     // 沒指定第幾個就開 eda_example 挑的（範例說的，或五步第一個有檔的）
     let pick = usize::try_from(file).ok().and_then(|k| ex.with_open(k));
-    let path = match api.eda_example(pick.as_ref().unwrap_or(&ex), &dir) {
-        Ok(p) => p,
+    let ask = pick.as_ref().unwrap_or(&ex);
+    let path = match Client::eda_example_path(ask, &dir) {
+        // 手機還不畫的（版圖有到 26MB）不讓人等：先顯示，檔在背後抓，Natasha 要讀
+        Ok(p) if later(&p).is_some() => {
+            let ask = ask.clone();
+            std::thread::spawn(move || {
+                static ONE: Mutex<()> = Mutex::new(()); // 同一個檔不同時抓兩次
+                let _one = lock(&ONE);
+                if let Err(e) = api.eda_example(&ask, &dir) {
+                    eprintln!("nook: {e}");
+                }
+            });
+            p
+        }
+        Ok(_) => match api.eda_example(ask, &dir) {
+            Ok(p) => p,
+            Err(e) => return fail(e),
+        },
         Err(e) => return fail(e),
     };
     let body = load(&path);
@@ -372,8 +405,21 @@ pub fn open_example(id: &str, file: i64) -> Value {
     view_of(&mut g)
 }
 
+/// 手機還不畫的檔：畫面上說什麼
+fn later(path: &Path) -> Option<&'static str> {
+    match kind_of(path.file_name()?.to_str()?) {
+        "wave" | "src" => None,
+        "gds" => Some("版圖這版先在電腦版看"),
+        "sch" => Some("電路圖這版先在電腦版看"),
+        _ => Some("這種檔這版還不能看"),
+    }
+}
+
 /// 照副檔名讀檔
 fn load(path: &Path) -> Result<Body, String> {
+    if let Some(why) = later(path) {
+        return Ok(Body::Later(why));
+    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -399,15 +445,12 @@ fn load(path: &Path) -> Result<Body, String> {
                 shown: None,
             })))
         }
-        "src" => {
+        _ => {
             let raw = std::fs::read(path).map_err(|e| format!("{name}：讀不了（{e}）"))?;
             Ok(Body::Src(colored(&eda::src_text(
                 &String::from_utf8_lossy(&raw),
             ))))
         }
-        "gds" => Ok(Body::Later("版圖這版先在電腦版看")),
-        "sch" => Ok(Body::Later("電路圖這版先在電腦版看")),
-        _ => Ok(Body::Later("這種檔這版還不能看")),
     }
 }
 
@@ -901,6 +944,12 @@ mod tests {
         let round = ROUND.load(Ordering::SeqCst);
         assert_eq!(act("close", 0., 0.)["kind"], "none");
         assert_ne!(ROUND.load(Ordering::SeqCst), round);
+        // 作廢的那次失敗不跳「打不開」；登入過期照說；沒作廢的照樣說
+        assert_eq!(unless_stale(round, fail("斷線"))["stale"], true);
+        let login = api_err(ApiError::Unauthorized);
+        assert_eq!(unless_stale(round, login)["login"], true);
+        let now = ROUND.load(Ordering::SeqCst);
+        assert_eq!(unless_stale(now, fail("斷線"))["error"], "斷線");
     }
 
     #[test]
@@ -1001,6 +1050,9 @@ mod tests {
         assert_eq!(kind_of("inv.gds"), "gds");
         assert_eq!(kind_of("inv.sym"), "sch");
         assert_eq!(kind_of("LICENSE"), "other");
+        // 手機不畫的檔還沒下載也先開得了；要畫的不行
+        assert!(matches!(load(Path::new("/x/inv.gds")), Ok(Body::Later(_))));
+        assert!(load(Path::new("/x/top.sv")).is_err());
     }
 
     #[test]

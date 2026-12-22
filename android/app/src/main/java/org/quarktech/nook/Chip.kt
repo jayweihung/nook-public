@@ -215,7 +215,12 @@ internal class Chip(private val act: NookActivity) {
                 if (e != epoch || act.isDestroyed || j.optBoolean("stale")) return@post
                 busy = null
                 if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
-                if (j.has("error")) { act.toast("打不開：" + j.optString("error")); act.render(); return@post }
+                if (j.has("error")) {
+                    // 開著別步就留在畫面上（下一次點開或返回時收掉），toast 幾秒就不見了
+                    val why = "打不開：" + j.optString("error")
+                    if (shown) busy = why else act.toast(why)
+                    act.render(); return@post
+                }
                 doc = j
                 goto = line
                 picked = null
