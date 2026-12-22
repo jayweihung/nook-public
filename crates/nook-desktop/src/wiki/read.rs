@@ -225,7 +225,10 @@ impl Root {
             return;
         };
         let w = &self.wiki;
-        let seen = self.section == Section::Wiki && w.hits.is_none() && w.panel.is_none();
+        let seen = self.section == Section::Wiki
+            && !self.wiki_local()
+            && w.hits.is_none()
+            && w.panel.is_none();
         let active = seen
             && window.is_window_active()
             && w.read

@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{check_detail, Client, Result};
 use crate::classroom::url_seg;
-use crate::lesson::Slide;
+use crate::lesson::{lecture_lines, Figure, Slide};
 use crate::natasha::Speech;
+use crate::seat::{self, Seat};
 
 /// 盯著一題時多久問一次（同網頁 POLL_MS）
 pub const POLL_MS: u64 = 1000;
@@ -44,6 +45,27 @@ pub struct Forwarded {
     pub reason: Option<String>,
 }
 
+/// 老師回答裡畫的圖：`{"tool","src" 或 "svg"}`，舊回答是一段 `<svg>` 字。結構圖只有 Mermaid 原稿，用 Wiki 頁那套畫；
+/// svg 一律過 [`crate::wiki::safe_svg`]（同黑板的圖），擋掉的、App 不會畫的 svg 是 None（畫面寫 [`Ask::figure_line`]）
+fn drawn<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Figure>, D::Error> {
+    use serde_json::Value;
+    let mut v = Value::deserialize(d)?;
+    if let Value::String(svg) = v {
+        v = serde_json::json!({ "tool": "sketch", "svg": svg });
+    }
+    let src = (v["tool"] == "diagram").then(|| v["src"].as_str().map(str::to_owned));
+    let Ok(mut f) = serde_json::from_value::<Figure>(v) else {
+        return Ok(None);
+    };
+    if let Some(src) = src.flatten().filter(|_| f.svg.is_none()) {
+        let none = Default::default();
+        let (_, figs, _) = crate::wiki::prepare(&format!("```mermaid\n{src}\n```\n"), &none, &none);
+        f.svg = figs.into_iter().next();
+    }
+    f.svg = f.svg.filter(|s| crate::wiki::safe_svg(s));
+    Ok(Some(f))
+}
+
 /// GET／POST settle `.../asks/{id}` 回的進度（只取畫面用得到的）
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct AskStatus {
@@ -68,6 +90,8 @@ pub struct AskStatus {
     pub questions: Vec<String>,
     #[serde(default, deserialize_with = "crate::api::lenient_one")]
     pub forwarded: Option<Forwarded>,
+    #[serde(default, deserialize_with = "drawn")]
+    pub figure: Option<Figure>,
 }
 
 /// 這張問過的一題（GET `.../asks?slide_key=` 的一筆，或剛送出的）
@@ -87,6 +111,9 @@ pub struct Ask {
     pub questions: Vec<String>,
     #[serde(default, deserialize_with = "crate::api::lenient_one")]
     pub forwarded: Option<Forwarded>,
+    /// 老師畫的圖，畫在回答下面
+    #[serde(default, deserialize_with = "drawn")]
+    pub figure: Option<Figure>,
     /// 正在盯：最新的進度
     #[serde(skip)]
     pub live: Option<AskStatus>,
@@ -136,9 +163,33 @@ pub fn slide_key(lesson_id: Option<i64>, s: &Slide) -> String {
     js_slice(&format!("{}:{}", lesson_id.unwrap_or(0), s.head), 64).to_owned()
 }
 
-/// 送給老師的板書全文（同網頁 colonyBoard.slideText：標題、講解每一格、答案、選項、為什麼、要點，最多 2000 字）
-pub fn slide_text(s: &Slide) -> String {
+/// 送給老師、Natasha 的板書全文：網頁 colonyBoard.slideText 那些（標題、講解每一格、答案、選項、為什麼、要點），
+/// 加上他現在看到的：題目、作答了沒、老師講到哪句、圖說。最多 2000 字、從尾巴截，所以加的都放在標題後面。沒有板書是空字串
+pub fn slide_text(seat: &Seat) -> String {
+    let Some(s) = seat.slide() else {
+        return String::new();
+    };
     let mut parts: Vec<String> = vec![s.head.clone()];
+    if let Some(ask) = &s.ask {
+        parts.push(format!("題目：{ask}"));
+        if !seat.opened() {
+            parts.push("（他還沒翻開答案，不要說破答案）".into());
+        }
+    }
+    if let Some(q) = &s.quiz {
+        parts.push(match seat.state.picked.get(&seat.at) {
+            Some(p) => format!("他選 ({})，正解 ({})", p + 1, q.answer + 1),
+            None => "（還沒作答，不要說破答案）".into(),
+        });
+    }
+    parts.extend((lecture_lines(s).get(seat.line)).map(|l| format!("老師正講到這句：{l}")));
+    let caption = |kind: &str, c: &str| (!c.is_empty()).then(|| format!("{kind}：{c}"));
+    parts.extend(
+        (s.figure.as_ref())
+            .and_then(|f| f.what.as_deref())
+            .and_then(|w| caption("圖", w)),
+    );
+    parts.extend(s.anim.as_ref().and_then(|a| caption("動畫", &a.caption)));
     parts.extend(s.blocks.iter().map(|b| format!("{}：{}", b.label, b.text)));
     parts.extend(s.body.clone());
     if let Some(q) = &s.quiz {
@@ -243,6 +294,12 @@ impl Ask {
         Some(format!("轉給{}老師{why}", text(&f.name).unwrap_or("別科")))
     }
 
+    /// 老師畫了圖但 App 畫不出來（只有來源的那幾種、svg 沒過檢查）：回答下面寫這一行
+    pub fn figure_line(&self) -> Option<&'static str> {
+        (self.figure.as_ref()?.svg.is_none())
+            .then_some("（老師畫了一張圖，App 畫不出來，請到網頁上看）")
+    }
+
     /// 還在跑（排隊、想、寫）
     pub fn running(&self) -> bool {
         self.live
@@ -254,6 +311,7 @@ impl Ask {
         self.forwarded = s.forwarded.clone().or(self.forwarded.take());
         if s.phase == Phase::Done {
             self.answer = s.answer.clone().or(self.answer.take());
+            self.figure = s.figure.clone().or(self.figure.take());
             if !s.questions.is_empty() {
                 self.questions = s.questions.clone();
             }
@@ -273,6 +331,8 @@ pub struct Hand {
     pub asks: Vec<Ask>,
     /// 歷史讀回來了沒（還沒讀回來時「這張還沒人問過」先不寫）
     pub loaded: bool,
+    /// 歷史讀不到（沒權限、沒網路）：照樣能舉手
+    pub load_failed: bool,
     /// 送出中或老師在答：送出鈕鎖住（額度暫停時不鎖）
     pub asking: bool,
     /// 送不出去的原因（額度、權限、網路），照後端原話
@@ -315,6 +375,19 @@ impl Hand {
         if let (Some(id), None) = (latest, self.watching) {
             self.watch(id);
         }
+    }
+
+    /// 這張的歷史讀不到
+    pub fn load_failed(&mut self, key: &str) {
+        self.load_failed |= key == self.key;
+    }
+
+    /// 「舉手問老師」旁邊那行小字：讀不到、還沒問過；還在讀、有問過的不寫
+    pub fn past_line(&self) -> Option<&'static str> {
+        if self.load_failed {
+            return Some("問過的題讀取失敗，翻到別張再回來會重讀");
+        }
+        (self.loaded && self.asks.is_empty()).then_some("這張還沒問過")
     }
 
     /// 送出前：沒字、沒板書、老師還在答上一題就不送；回整理好的問題
@@ -447,18 +520,16 @@ impl Client {
         &self,
         tutor: &str,
         key: &str,
-        slide: &Slide,
+        now: &seat::Now,
         question: &str,
-        sentence: Option<u32>,
     ) -> Result<(i64, Option<String>)> {
-        let text = slide_text(slide);
         let body = AskIn {
             slide_key: key,
-            slide_text: if text.is_empty() { key } else { &text },
-            source: slide.source.as_deref().map(|s| js_slice(s, 500)),
+            slide_text: if now.text.is_empty() { key } else { &now.text },
+            source: now.source.as_deref().map(|s| js_slice(s, 500)),
             question,
             // 超過後端的上限整個舉手會 422：不帶就好
-            sentence: sentence.filter(|n| *n <= 10_000),
+            sentence: now.sentence.filter(|n| *n <= 10_000),
         };
         let path = format!("/knowledge/agents/tutor/{}/ask", url_seg(tutor));
         let r: Sent = check_detail(self.post(&path, &body)?)?
@@ -499,7 +570,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lesson::{Block, Quiz};
+    use crate::lesson::{Anim, Block, Kind, Quiz};
 
     fn slide() -> Slide {
         Slide {
@@ -570,9 +641,134 @@ mod tests {
         };
         assert_eq!(slide_key(Some(1), &emo), format!("1:{}", "😀".repeat(31)));
         assert_eq!(
-            slide_text(&s),
-            "火候\n是什麼：控制熱\n答案\n(1) 甲\n(2) 乙\n因為\n要點一"
+            slide_text(&seat(s)),
+            "火候\n（還沒作答，不要說破答案）\n是什麼：控制熱\n答案\n(1) 甲\n(2) 乙\n因為\n要點一"
         );
+        assert_eq!(slide_text(&Seat::default()), "");
+    }
+
+    fn seat(s: Slide) -> Seat {
+        Seat {
+            slides: vec![s],
+            ..Seat::default()
+        }
+    }
+
+    #[test]
+    fn 板書帶作答_題目_圖說_講到哪句() {
+        // 選擇題：選了才寫選哪個、正解
+        let mut q = seat(slide());
+        q.state.picked.insert(0, 1);
+        let t = slide_text(&q);
+        assert!(t.starts_with("火候\n他選 (2)，正解 (1)\n"), "{t}");
+        assert!(!t.contains("不要說破"));
+        // 回顧：題目在 ask，翻開或自評過才算看過答案
+        let mut r = seat(Slide {
+            kind: Kind::Recap,
+            head: "上一節還記得嗎？".into(),
+            ask: Some("三張表？".into()),
+            body: Some("損益".into()),
+            ..Slide::default()
+        });
+        assert_eq!(
+            slide_text(&r),
+            "上一節還記得嗎？\n題目：三張表？\n（他還沒翻開答案，不要說破答案）\n損益"
+        );
+        r.reveal = true;
+        assert_eq!(slide_text(&r), "上一節還記得嗎？\n題目：三張表？\n損益");
+        // 講解很長、講到最後一句：那句、圖說還在，截掉的是後面
+        let mut p = seat(Slide {
+            blocks: vec![Block {
+                label: "是什麼".into(),
+                text: format!("{}。最後一句。", "長".repeat(3000)),
+            }],
+            figure: Some(Figure {
+                tool: "wave".into(),
+                svg: None,
+                what: Some("時脈".into()),
+            }),
+            anim: Some(Anim {
+                id: 1,
+                caption: "水滾".into(),
+                src: "/a.mp4".into(),
+                poster: None,
+            }),
+            quiz: None,
+            ..slide()
+        });
+        p.line = 1;
+        let t = slide_text(&p);
+        assert!(
+            t.starts_with("火候\n老師正講到這句：最後一句。\n圖：時脈\n動畫：水滾\n是什麼：長"),
+            "{}",
+            t.chars().take(60).collect::<String>()
+        );
+        assert_eq!(t.chars().count(), 2000);
+    }
+
+    #[test]
+    fn 回答裡老師畫的圖_過了白名單才畫() {
+        let ask = |fig: serde_json::Value| {
+            serde_json::from_value::<Ask>(
+                serde_json::json!({"id": 1, "answer": "答", "figure": fig}),
+            )
+            .unwrap()
+        };
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/></svg>"#;
+        let has = |a: &Ask| a.figure.as_ref().is_some_and(|f| f.svg.is_some());
+        // 工具畫好的、舊回答直接一段 svg
+        for fig in [
+            serde_json::json!({"tool": "plot", "src": {"kind": "line"}, "svg": svg}),
+            serde_json::json!(svg),
+        ] {
+            let a = ask(fig);
+            assert_eq!(a.figure.as_ref().unwrap().svg.as_deref(), Some(svg));
+            assert_eq!(a.figure_line(), None);
+        }
+        // 結構圖：Mermaid 原稿在 App 畫
+        let a = ask(
+            serde_json::json!({"tool": "diagram", "src": "flowchart TD\n  A[\"取指令\"] --> B[\"解碼\"]"}),
+        );
+        assert!(has(&a), "{a:?}");
+        // 只有來源的、沒過白名單的：不畫，寫一行
+        for fig in [
+            serde_json::json!({"tool": "wave", "src": {"signal": []}}),
+            serde_json::json!({"tool": "diagram", "src": "pie\n \"a\": 1"}),
+            serde_json::json!({"tool": "sketch", "svg": "<svg onload=\"x\"></svg>"}),
+            serde_json::json!("<svg><script>x</script></svg>"),
+        ] {
+            let a = ask(fig);
+            assert!(!has(&a) && a.figure_line().is_some(), "{a:?}");
+        }
+        // 沒畫、看不懂的形狀：什麼都不寫，整題照樣讀得到
+        for fig in [serde_json::json!(null), serde_json::json!(3)] {
+            let a = ask(fig);
+            assert!(a.figure.is_none() && a.figure_line().is_none());
+        }
+        // 盯到答完：圖跟著回答一起接上
+        let mut h = Hand::default();
+        h.open("k".into());
+        h.sent("k", 1, "問".into(), None);
+        h.due(0);
+        let done = serde_json::json!({"phase": "done", "answer": "答", "figure": {"tool": "sketch", "svg": svg}});
+        h.status("k", 1, serde_json::from_value(done).unwrap(), 0);
+        assert!(has(&h.asks[0]));
+    }
+
+    #[test]
+    fn 問過的題讀取失敗_不寫還沒問過() {
+        let mut h = Hand::default();
+        h.open("1:a".into());
+        assert_eq!(h.past_line(), None, "還在讀");
+        h.load_failed("1:b");
+        assert_eq!(h.past_line(), None, "別張的不算");
+        h.load_failed("1:a");
+        assert!(h.past_line().unwrap().contains("讀取失敗"));
+        assert!(h.can_send("問").is_some(), "照樣能舉手");
+        // 翻到別張：重來
+        h.open("1:b".into());
+        h.loaded("1:b", Vec::new());
+        assert_eq!(h.past_line(), Some("這張還沒問過"));
     }
 
     #[test]

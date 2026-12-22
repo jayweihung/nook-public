@@ -28,6 +28,11 @@ fn main() {
             git(&["rev-parse", "--short=7", "HEAD"]).unwrap_or_else(|| "nogit".into()),
         )
     });
+    // 公開版是公司那台自己編的：不給「把這個檔送出去」的按鈕（#921）
+    println!("cargo:rustc-check-cfg=cfg(nook_public)");
+    if file.exists() {
+        println!("cargo:rustc-cfg=nook_public");
+    }
     println!("cargo:rustc-env=NOOK_BUILD={n}");
     println!("cargo:rustc-env=NOOK_VERSION=0.1.{n}+{sha}");
     // Windows 主執行緒預設只有 1MB 堆疊（Mac、Linux 是 8MB），畫複雜的頁會爆（debug 版實測過）

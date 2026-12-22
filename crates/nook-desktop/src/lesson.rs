@@ -61,6 +61,8 @@ pub(crate) struct Seat {
     figs: HashMap<usize, Arc<Image>>,
     /// 舉手問老師（#643）：這張問過的、正在盯的（規則在 nook_core::hand）
     pub(crate) hand: Hand,
+    /// 老師回答裡畫的圖（哪一題 → 圖）
+    pub(crate) hand_figs: HashMap<i64, Arc<Image>>,
     /// 按了「舉手」才有的輸入框（換張也留著）
     pub(crate) hand_q: Option<Entity<InputState>>,
     pub(crate) _hand_sub: Option<Subscription>,
@@ -94,12 +96,44 @@ impl DerefMut for Seat {
     }
 }
 
+impl Seat {
+    /// 舉手讀回來、答完：老師畫的圖先備好（已經有的不重做）
+    pub(crate) fn draw_hand_figs(&mut self) {
+        for a in &self.hand.asks {
+            let svg = a.figure.as_ref().and_then(|f| f.svg.as_ref());
+            if let Some(svg) = svg.filter(|_| !self.hand_figs.contains_key(&a.id)) {
+                self.hand_figs.insert(a.id, svg_image(svg));
+            }
+        }
+    }
+}
+
+fn svg_image(svg: &str) -> Arc<Image> {
+    Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into()))
+}
+
+/// 後端照黑板的粉筆色畫的圖（黑板上的、老師回答裡的）：淺色主題墊一塊深色
+pub(crate) fn fig_view(f: &Arc<Image>, t: &Tokens) -> gpui_kit::Div {
+    div()
+        .when(!t.dark, |d| {
+            d.bg(rgb(CHALKBOARD)).rounded(px(10.)).p(px(16.))
+        })
+        .child(
+            img(ImageSource::Image(f.clone()))
+                .max_h(px(320.))
+                .w_full()
+                // 沒寫高的話 gpui 的框照 SVG 原本的高，圖照寬放大，底下會跑出框
+                .h_full()
+                .mx_auto()
+                .object_fit(ObjectFit::Contain),
+        )
+}
+
 fn figures(slides: &[Slide]) -> HashMap<usize, Arc<Image>> {
     (slides.iter().enumerate())
         .filter_map(|(i, x)| {
-            let svg = x.figure.as_ref()?.svg.clone()?;
-            let img = Image::from_bytes(ImageFormat::Svg, svg.into_bytes());
-            Some((i, Arc::new(img)))
+            let svg = x.figure.as_ref()?.svg.as_ref()?;
+            Some((i, svg_image(svg)))
         })
         .collect()
 }
@@ -1049,21 +1083,7 @@ impl Root {
             }));
         }
         if let Some(f) = s.figs.get(&s.at) {
-            b = b.child(
-                div()
-                    .when(!t.dark, |d| {
-                        d.bg(rgb(CHALKBOARD)).rounded(px(10.)).p(px(16.))
-                    })
-                    .child(
-                        img(ImageSource::Image(f.clone()))
-                            .max_h(px(320.))
-                            .w_full()
-                            // 沒寫高的話 gpui 的框照 SVG 原本的高，圖照寬放大，底下會跑出框
-                            .h_full()
-                            .mx_auto()
-                            .object_fit(ObjectFit::Contain),
-                    ),
-            );
+            b = b.child(fig_view(f, t));
         } else if let Some(w) = slide.figure.as_ref().and_then(|f| f.what.clone()) {
             b = b.child(
                 div()
@@ -1173,7 +1193,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let graded = s.state.answered.get(&s.at).copied();
-        let open = s.reveal || graded.is_some();
+        let open = s.opened();
         let mut d = div()
             .flex()
             .flex_col()
@@ -1271,7 +1291,7 @@ pub(crate) fn styled_text(text: &str, size: f32, color: u32) -> gpui_kit::Div {
 }
 
 /// 講到哪句的底色，跟影音逐字稿正在念的字同一個色系
-const SAID_BG: u32 = 0x2e;
+pub(crate) const SAID_BG: u32 = 0x2e;
 
 /// 同 [`styled_text`]，`mark` 是（第幾行、那行的位元組範圍、強調色）：老師正在講的那句標字色和淡底。
 /// 那行有上下標就整行標（範圍跨不同大小的字塊，切不準）

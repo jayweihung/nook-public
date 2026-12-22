@@ -17,7 +17,7 @@ use nook_core::api::{ApiError, Client};
 use nook_core::chip_text;
 use nook_core::eda::{self, ExBrowse, ExQuery, Example, Tok, EX_PAGE};
 use nook_core::gds::Layout;
-use nook_core::natasha::ChipAt;
+use nook_core::natasha::{design_query, ChipAt};
 use nook_core::sch::SchView;
 use nook_core::wave::{self as cw, Module, Radix, Scale, SigId, Wave};
 use nook_draw::chip_theme;
@@ -237,16 +237,7 @@ fn item_json(e: &Example) -> Value {
 fn steps_json(e: &Example) -> Vec<Value> {
     (e.steps().into_iter())
         .map(|s| {
-            // 手機沒有模擬：要送模擬機跑的、缺波形的，都叫人去電腦版
-            let why = match s.run {
-                Some(flow) => {
-                    let name =
-                        (eda::FLOWS.iter().find(|(f, _)| *f == flow)).map_or(flow, |(_, n)| n);
-                    format!("在電腦版按這一步跑 {name}")
-                }
-                None if s.why == "按跑模擬產生" => "在電腦版按跑模擬產生".to_string(),
-                None => s.why,
-            };
+            let why = s.missing(false); // 手機沒有模擬
             json!({
                 "key": s.key,
                 "label": s.label,
@@ -296,7 +287,7 @@ pub fn open_at(design: &str, file: &str) -> Value {
         Err(e) => return api_err(e),
     };
     let q = ExQuery {
-        q: design.to_owned(),
+        q: design_query(design).to_owned(),
         ..ExQuery::default()
     };
     let found = (api.eda_examples_page(&q, 0, 20).ok())
@@ -464,7 +455,7 @@ pub(crate) fn place() -> Option<(String, String)> {
     let file = d.path.file_name()?.to_string_lossy().into_owned();
     let id = d.ex.as_deref()?;
     let ex = g.full.iter().find(|e| e.id == id)?;
-    Some((ex.seen_name().to_owned(), file))
+    Some((ex.seen_name().into_owned(), file))
 }
 
 /// 給 Natasha 的設計名（`seen_name`）是 `seen` 的範例標題：「在聊：…」寫範例名不寫代號（同電腦版 chip_example_title）
@@ -475,45 +466,72 @@ pub(crate) fn title_of(seen: &str) -> Option<String> {
 }
 
 /// 給 Natasha：開著哪個範例的哪個檔、檔裡的內容（#838，寫法跟電腦版同一份 chip_text）、波形游標停在哪。
-/// `lines` 是原始碼畫面上看得到的行（從 0 起，Kotlin 量的）。電路圖、版圖手機還沒畫，內容照樣讀給她
-pub(crate) fn seen(lines: Option<Range<usize>>) -> Option<ChipAt> {
+/// `lines` 是原始碼畫面上看得到的行（從 0 起，Kotlin 量的），`pick` 是選起來的字（見 [`picked`]）。
+/// 電路圖、版圖手機還沒畫，內容照樣讀給她
+pub(crate) fn seen(lines: Option<Range<usize>>, pick: Option<Range<usize>>) -> Option<ChipAt> {
     let mut g = lock(&STATE);
     let Chip { full, doc, .. } = &mut *g;
     let d = doc.as_mut()?;
     let file = d.path.file_name()?.to_string_lossy().into_owned();
-    let (mut wave_at, mut text) = (None, None);
-    match &mut d.body {
+    let id = d.ex.as_deref()?;
+    let ex = full.iter().find(|e| e.id == id)?;
+    let (mut line, mut selection, mut wave_at) = (None, None, None);
+    let text = chip_text::with_note(Some(ex), false, None, |max| match &mut d.body {
         Body::Wave(o) => {
             wave_at = o.cursor.map(|c| cw::fmt_time(o.scale, c));
-            text = chip_text::wave(&mut o.wave, &o.picked, &[], o.win, o.cursor).ok();
+            let (win, c) = (o.win, o.cursor);
+            chip_text::wave(&mut o.wave, &o.picked, &[], win, c, None, max).ok()
         }
         Body::Src(l) => {
             let l: Vec<String> = (l.iter())
                 .map(|segs| segs.iter().map(|(s, _)| s.as_str()).collect())
                 .collect();
-            text = Some(chip_text::source(&l, lines));
+            (line, selection) = pick.and_then(|p| picked(&l, p)).unzip();
+            Some(chip_text::source(&l, lines, max))
         }
         Body::Later(_) => match kind_of(&file) {
             "sch" => {
-                let v = SchView::open(&d.path).ok();
-                text = v.map(|v| chip_text::schematic(&v, None));
+                let v = SchView::open(&d.path).ok()?;
+                Some(chip_text::schematic(&v, None, max))
             }
             "gds" => {
-                let l = Layout::open(&d.path).ok();
-                text = l.map(|l| chip_text::layout(&l, nook_draw::gds::sky130_name));
+                let l = Layout::open(&d.path).ok()?;
+                let name = nook_draw::gds::sky130_name;
+                Some(chip_text::layout(&l, name, None, max))
             }
-            _ => {}
+            _ => None,
         },
-    }
-    let id = d.ex.as_deref()?;
-    let ex = full.iter().find(|e| e.id == id)?;
+    });
     Some(ChipAt {
-        design: ex.seen_name().to_owned(),
+        design: ex.seen_name().into_owned(),
         file,
+        line,
+        selection: selection.flatten(),
         wave_at,
-        text: chip_text::with_note(Some(ex), text),
+        text,
         ..Default::default()
     })
+}
+
+/// 原始碼選起來的：`at` 是 Kotlin 那塊字裡從哪到哪（UTF-16；每行前面有補齊的行號和兩個空格，見 Chip.kt srcView）
+/// → 從第幾行選起（從 1 起）、選到的原文（不含行號；只選到行號、空白是 None）
+fn picked(lines: &[String], at: Range<usize>) -> Option<(u32, Option<String>)> {
+    let gutter = lines.len().to_string().len() + 2;
+    let (mut pos, mut hit) = (0, Vec::new());
+    for (i, l) in lines.iter().enumerate() {
+        let l: Vec<u16> = l.encode_utf16().collect();
+        let (from, to) = (pos + gutter, pos + gutter + l.len());
+        if at.start < to.max(from) && at.end > pos {
+            let cut = at.start.clamp(from, to) - from..at.end.clamp(from, to) - from;
+            hit.push((i, String::from_utf16_lossy(&l[cut])));
+        }
+        pos = to + 1;
+    }
+    let text = hit.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>();
+    let text = Some(text.join("\n").trim().to_owned()).filter(|s| !s.is_empty());
+    let first = hit.iter().find(|(_, s)| !s.trim().is_empty());
+    let (i, _) = first.or(hit.first())?;
+    Some((*i as u32 + 1, text))
 }
 
 /// 現在的畫面（不連網）
@@ -878,7 +896,7 @@ mod tests {
     fn 給natasha看開著的檔() {
         let _g = crate::test_global();
         forget();
-        assert_eq!(seen(None), None);
+        assert_eq!(seen(None, None), None);
         {
             let mut g = lock(&STATE);
             g.full = vec![Example {
@@ -893,7 +911,8 @@ mod tests {
                 body: Body::Src(colored("module counter;\nendmodule")),
             });
         }
-        let s = seen(Some(0..1)).unwrap();
+        let s = seen(Some(0..1), None).unwrap();
+        assert_eq!((s.line, s.selection), (None, None));
         assert_eq!((&*s.design, &*s.file), ("counter", "counter.v"));
         // 內容跟著送，寫明畫面上看到哪
         assert_eq!(
@@ -902,8 +921,27 @@ mod tests {
         );
         // 沒登記設計的範例：用標題
         lock(&STATE).full[0].design = None;
-        assert_eq!(seen(None).unwrap().design, "計數器");
+        assert_eq!(seen(None, None).unwrap().design, "計數器");
+        // 選了字：「1  module counter;\n2  endmodule」裡的 counter
+        let s = seen(None, Some(10..17)).unwrap();
+        assert_eq!((s.line, s.selection.as_deref()), (Some(1), Some("counter")));
         forget();
+    }
+
+    #[test]
+    fn 選的字換回第幾行_行號不算() {
+        // 10 行：行號補成 2 位，每行前面 4 個字
+        let mut l = vec!["a😀b".to_string(), String::new(), "  c;".into()];
+        l.resize(10, "x".into());
+        let pick = |a, b| picked(&l, a..b);
+        // 「 1  a😀b\n 2  \n 3    c;\n 4  x…」：😀 佔兩個 UTF-16
+        assert_eq!(pick(5, 7), Some((1, Some("😀".into()))));
+        assert_eq!(pick(7, 22), Some((1, Some("b\n\n  c;".into()))));
+        // 從換行、空行、下一行的行號選起：算到有字的那行
+        assert_eq!(pick(8, 22), Some((3, Some("c;".into()))));
+        // 只選到行號：知道是哪行，沒有字
+        assert_eq!(pick(0, 2), Some((1, None)));
+        assert_eq!(pick(500, 510), None);
     }
 
     #[test]

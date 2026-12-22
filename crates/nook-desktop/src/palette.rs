@@ -7,7 +7,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    div, prelude::*, rgb, AnyElement, Context, Entity, FontWeight, KeyDownEvent, ScrollHandle,
+    div, prelude::*, rgb, AnyElement, App, Context, Entity, FontWeight, KeyDownEvent, ScrollHandle,
     SharedString, Subscription, Window,
 };
 use nook_core::api::Book;
@@ -31,6 +31,9 @@ pub(crate) enum Go {
     Wiki(String),
     Episode(Asset),
     WikiSearch(String),
+    /// 這台電腦的 Wiki：頁、全文搜
+    Local(String),
+    LocalSearch(String),
 }
 
 #[derive(Clone)]
@@ -175,9 +178,11 @@ impl Root {
             sel: 0,
             scroll: ScrollHandle::new(),
         });
-        // Wiki 頁索引、影音清單還沒拿的先拿（拿到就重畫，列表跟著多）
-        self.wiki_load_index(cx);
-        self.media_want(cx);
+        // Wiki 頁索引、影音清單還沒拿的先拿（拿到就重畫，列表跟著多）；在看這台電腦的 Wiki 就不連後端
+        if !self.on_local() {
+            self.wiki_load_index(cx);
+            self.media_want(cx);
+        }
         cx.notify();
     }
 
@@ -195,7 +200,7 @@ impl Root {
     }
 
     /// 現在要列的：沒打字是最近開過、繼續讀、各頁和指令；打字就比對全部，最後一列 Wiki 全文搜
-    fn palette_rows(&self, query: &str) -> Vec<Pick> {
+    fn palette_rows(&self, query: &str, cx: &App) -> Vec<Pick> {
         let books: &[Book] = match &self.shelf {
             Shelf::Ready(b) => b,
             _ => &[],
@@ -214,13 +219,30 @@ impl Root {
             rows.extend(pages_and_commands());
             return rows;
         }
+        let q = query.trim().to_owned();
+        if self.on_local() {
+            // 只找這台電腦的：打的字可能是公司的東西，不能變成送去後端的搜尋
+            let mut all = pages_and_commands();
+            all.extend(self.local_titles(cx).into_iter().map(|(s, t)| Pick {
+                extra: s.clone(),
+                ..Pick::new(Go::Local(s), t, "這台電腦", Lucide::BookOpenText)
+            }));
+            let mut rows =
+                nook_core::find::rank(query, all, |p| format!("{} {}", p.title, p.extra), LIMIT);
+            rows.push(Pick::new(
+                Go::LocalSearch(q.clone()),
+                format!("在這台電腦的 Wiki 搜「{q}」"),
+                "Enter",
+                Lucide::Search,
+            ));
+            return rows;
+        }
         let mut all = pages_and_commands();
         all.extend(books.iter().map(Pick::book));
         all.extend(self.wiki_titles().map(|(s, t)| Pick::wiki(s, t)));
         all.extend(self.media_assets().iter().map(Pick::episode));
         let mut rows =
             nook_core::find::rank(query, all, |p| format!("{} {}", p.title, p.extra), LIMIT);
-        let q = query.trim().to_owned();
         rows.push(Pick::new(
             Go::WikiSearch(q.clone()),
             format!("在 Wiki 全文搜「{q}」"),
@@ -234,7 +256,7 @@ impl Root {
     fn palette_pick(&mut self, ix: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.palette else { return };
         let q = p.q.read(cx).value().to_string();
-        let rows = self.palette_rows(&q);
+        let rows = self.palette_rows(&q, cx);
         let Some(pick) = rows.into_iter().nth(ix.unwrap_or(p.sel)) else {
             return;
         };
@@ -258,6 +280,7 @@ impl Root {
                 self.open_book(&b, cx);
             }
             Go::Wiki(slug) => {
+                self.local_switch(false, cx);
                 self.go(Section::Wiki, cx);
                 self.open_wiki(slug, true, cx);
             }
@@ -266,8 +289,17 @@ impl Root {
                 self.open_episode(a, window, cx);
             }
             Go::WikiSearch(q) => {
+                self.local_switch(false, cx);
                 self.go(Section::Wiki, cx);
                 self.wiki_search_for(q, window, cx);
+            }
+            Go::Local(slug) => {
+                let v = self.local_view(cx);
+                v.update(cx, |v, cx| v.show(slug, true, cx));
+            }
+            Go::LocalSearch(q) => {
+                let v = self.local_view(cx);
+                v.update(cx, |v, cx| v.search(q, cx));
             }
         }
     }
@@ -312,7 +344,7 @@ impl Root {
     fn palette_step(&mut self, step: isize, cx: &mut Context<Self>) -> bool {
         let Some(p) = &self.palette else { return false };
         let q = p.q.read(cx).value().to_string();
-        let n = self.palette_rows(&q).len();
+        let n = self.palette_rows(&q, cx).len();
         let Some(p) = self.palette.as_mut() else {
             return false;
         };
@@ -333,10 +365,11 @@ impl Root {
         let p = self.palette.as_ref()?;
         let q = p.q.clone();
         let text = q.read(cx).value().to_string();
-        let rows = self.palette_rows(&text);
+        let rows = self.palette_rows(&text, cx);
         let sel = p.sel.min(rows.len().saturating_sub(1));
         let scroll = p.scroll.clone();
-        let loading = !text.trim().is_empty() && self.wiki_titles().next().is_none();
+        let loading =
+            !text.trim().is_empty() && !self.on_local() && self.wiki_titles().next().is_none();
 
         let list = rows.into_iter().enumerate().map(|(i, r)| {
             let on = i == sel;

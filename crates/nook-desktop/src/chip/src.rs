@@ -182,7 +182,7 @@ impl Src {
     }
 
     /// 給 Natasha 的內容：標行號，`scroll` 現在捲到哪就寫他看到哪幾行
-    pub(super) fn tell(&self, scroll: &UniformListScrollHandle) -> String {
+    pub(super) fn tell(&self, scroll: &UniformListScrollHandle, max: usize) -> String {
         let s = scroll.0.borrow();
         let seen = s.last_item_size.map(|z| {
             let row = f32::from(z.contents.height) / self.lines.len().max(1) as f32;
@@ -190,7 +190,7 @@ impl Src {
             let fit = f32::from(z.item.height) / row.max(1.);
             top as usize..(top + fit).ceil() as usize
         });
-        nook_core::chip_text::source(&self.lines, seen)
+        nook_core::chip_text::source(&self.lines, seen, max)
     }
 
     /// 亮第 `line` 行（從 1 起）、捲到中間

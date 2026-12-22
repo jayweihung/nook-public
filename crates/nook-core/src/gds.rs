@@ -1891,11 +1891,38 @@ mod tests {
         .unwrap();
         assert_eq!(l.used(), [("INV", 12), ("ROW", 2)]);
         assert_eq!(l.labels(), ["VDD"]);
-        let s = crate::chip_text::layout(&l, |a, _| (a == 1).then(|| "nwell".into()));
+        let tell = |v: Option<&LayoutView>| {
+            crate::chip_text::layout(&l, |a, _| (a == 1).then(|| "nwell".into()), v, 9_000)
+        };
+        // 看整張：不寫範圍
+        let all = l.view(Rect::fit(l.bounds().unwrap(), 100, 100), 100, 100, &[]);
+        let s = tell(Some(&all));
+        assert_eq!(s, tell(None));
+        assert!(!s.contains("放大"), "{s}");
         assert!(s.starts_with("版圖，頂層結構：TOP\n大小 "), "{s}");
         assert!(s.contains("INV×12、ROW×2"), "{s}");
         assert!(s.contains("nwell 12 個多邊形、5/0 0 個多邊形"), "{s}");
         assert!(s.contains("線名）：VDD"), "{s}");
+        // 放大一區：寫範圍（換成 user unit）、只列範圍裡標的字
+        let win = |x0: f64, y0: f64| Rect {
+            x0,
+            y0,
+            x1: x0 + 10.0,
+            y1: y0 + 10.0,
+        };
+        let k = l.db_in_user;
+        let near = tell(Some(&l.view(win(2.0, 3.0), 100, 100, &[])));
+        let want = format!(
+            "看的範圍：x {:.3} 到 {:.3}、y {:.3} 到 {:.3} {}；這一區裡標的字：VDD\n",
+            2.0 * k,
+            12.0 * k,
+            3.0 * k,
+            13.0 * k,
+            l.unit()
+        );
+        assert!(near.contains(&want), "{near}");
+        let far = tell(Some(&l.view(win(50.0, 100.0), 100, 100, &[])));
+        assert!(far.contains("；這一區裡沒有標字\n"), "{far}");
     }
 
     #[test]

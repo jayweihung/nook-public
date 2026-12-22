@@ -60,8 +60,8 @@ impl Sch {
 
     /// 「網路 D · 3 條導線 · M1.d、M2.d、R1.P」；標籤元件（lab_pin、ipin…）自己的接腳不列
     /// 給 Natasha 的內容：元件、參數、接線、點著的網路
-    pub(super) fn tell(&self) -> String {
-        nook_core::chip_text::schematic(&self.doc, self.net)
+    pub(super) fn tell(&self, max: usize) -> String {
+        nook_core::chip_text::schematic(&self.doc, self.net, max)
     }
 
     fn net_info(&self) -> Option<String> {

@@ -36,6 +36,8 @@ struct Playing {
     shadow: Shadow,
     /// 聽力教材每個詞的單字圖（過了 safe_svg 的 svg），[`figure`] 畫成 PNG
     figs: Vec<Option<String>>,
+    /// 聽力教材的單字和重點句（[`Lesson::seen`]），教材開著時給 Natasha 看；沒有教材是空的
+    seen: Vec<String>,
 }
 
 fn play() -> MutexGuard<'static, Option<Playing>> {
@@ -51,7 +53,7 @@ fn dur(ms: i64) -> Option<f64> {
 }
 
 /// 清單：`{"items":[{"id","title","sub","frac","source","category","date",
-/// "badge":wiki 徽章|null,"page":整理好的 wiki 頁|null,"web":原網頁|null,"can":能不能排進 wiki,
+/// "badge":wiki 徽章|null,"step":排隊、整理中做到哪那句|null,"page":整理好的 wiki 頁|null,"web":原網頁|null,"can":能不能排進 wiki,
 /// "label":來源名,"dur":長度 m:ss|null,"thumb":封面網址|null（交給 [`thumb`] 拿；同一張出現 3 次以上的預設圖不給，同網頁）}],"resume":第幾筆|null,
 /// "busy":有集在整理中（畫面隔一陣子重拿）,"suggest":[{"id","name"}] 選集員挑的,"picks":[{"i":第幾筆,"reason","page":wiki 頁|null}] 選集員推薦的,"sources":[{"key","label","n"}],"cats":{來源:[分類]}}`（sub 是「來源 · 長度 · 聽到 x%」，date 是 MM/DD；
 /// sources、cats 是 nook_core::media::sources／categories，篩選只比 source、category 相等，同 media::pick）
@@ -114,7 +116,7 @@ fn items(all: &[Asset], played: &HashMap<String, Playback>) -> Vec<Value> {
                 "id": a.video_id, "title": a.title, "sub": sub.join(" · "), "frac": frac,
                 "source": a.source, "category": a.category,
                 "date": a.upload_date.as_deref().and_then(media::date_short),
-                "badge": media::wiki_badge(a), "routed": media::wiki_routed(a), "page": a.wiki_page(), "web": a.webpage(), "can": a.can_ingest(),
+                "badge": media::wiki_badge(a), "step": media::wiki_step(a), "routed": media::wiki_routed(a), "page": a.wiki_page(), "web": a.webpage(), "can": a.can_ingest(),
                 "label": a.source_label(), "dur": dur,
                 "thumb": a.thumbnail_url.as_deref().filter(|u| !dup.contains(u)),
             })
@@ -148,7 +150,7 @@ pub fn wiki(what: &str, id: &str) -> Option<Value> {
 
 /// 開一集（前一集先存）：`{"id","title","source","url","web","start","dur","subs":後端說有字幕,"explain":「講解這句」送的話,
 /// "cues":[[開始 ms,長度 ms,文字,廣告,中譯|null,[[字從哪,到哪,幾時念 ms,第幾個重點詞|-1]]]],
-/// "terms":[[重點詞,詞性,中文]]|null（拿不到就什麼都不說）,"paged":整理進 wiki 了,"study":聽力教材（[`study`]）|null}`
+/// "terms":[[重點詞,詞性,中文]]|null（拿不到就什麼都不說）,"paged":整理進 wiki 了,"page":這集自己的 wiki 頁|null,"study":聽力教材（[`study`]）|null}`
 /// （位置是 Kotlin 字串的，UTF-16）；
 /// start 是要從哪裡播（ms，上次的位置，離結尾 5 秒內從頭）
 pub fn open(vid: &str) -> Value {
@@ -188,6 +190,7 @@ pub fn open(vid: &str) -> Value {
         "cues": cues.iter().enumerate().map(|(i, c)| json!([c.start_ms, c.dur_ms, c.text, c.is_ad, zh.get(i).map(|z| &z.text), words(c, lesson.as_ref())])).collect::<Vec<_>>(),
         "terms": lesson.as_ref().map(|l| l.vocab.iter().map(|t| json!([t.word, t.pos, t.zh])).collect::<Vec<_>>()),
         "paged": lesson.as_ref().is_some_and(|l| l.path.is_some()),
+        "page": lesson.as_ref().and_then(|l| l.path.as_deref()),
         "study": lesson.as_ref().filter(|l| l.path.is_some()).map(study),
     });
     *play() = Some(Playing {
@@ -198,6 +201,7 @@ pub fn open(vid: &str) -> Value {
         playing: false,
         lp: Loop::Off,
         shadow: Shadow::default(),
+        seen: (lesson.as_ref().filter(|l| l.path.is_some())).map_or_else(Vec::new, Lesson::seen),
         figs: lesson.map_or_else(Vec::new, |l| {
             l.vocab
                 .into_iter()
@@ -375,6 +379,14 @@ pub(crate) fn line(vid: &str, ms: i64) -> Option<String> {
     let g = play();
     let p = g.as_ref().filter(|p| p.vid == vid)?;
     media::line_at(&p.cues, ms).map(str::to_owned)
+}
+
+/// 給 Natasha 的 visible：vid 那集的聽力教材
+pub(crate) fn lesson_seen(vid: &str) -> Vec<String> {
+    let g = play();
+    g.as_ref()
+        .filter(|p| p.vid == vid)
+        .map_or_else(Vec::new, |p| p.seen.clone())
 }
 
 /// 正在念第幾句（-1 是沒人講話）
@@ -778,6 +790,7 @@ mod tests {
             playing: false,
             lp: Loop::Off,
             shadow: Shadow::default(),
+            seen: Vec::new(),
             figs: Vec::new(),
         });
         assert_eq!(cue(1500), 1);
@@ -843,6 +856,7 @@ mod tests {
             playing: false,
             lp: Loop::Off,
             shadow: Shadow::default(),
+            seen: Vec::new(),
             figs: Vec::new(),
         });
         let d = dict(-1);
@@ -893,6 +907,7 @@ mod tests {
             playing: false,
             lp: Loop::Off,
             shadow: Shadow::default(),
+            seen: Vec::new(),
             figs: l
                 .vocab
                 .iter()
@@ -902,6 +917,16 @@ mod tests {
         let png = figure(0, 96, 96).unwrap();
         assert_eq!(&png[1..4], b"PNG");
         assert!(figure(1, 96, 96).is_none() && figure(9, 96, 96).is_none());
+        // 教材開著問 Natasha：帶單字和重點句；沒開、不是這集的不帶
+        play().as_mut().unwrap().seen = l.seen();
+        let see =
+            |m: Value| crate::natasha::seeing(&json!({ "screen": "media", "media": m })).visible;
+        assert_eq!(
+            see(json!({"id": "v", "ms": 0, "lesson": true})),
+            ["單字：cat", "單字：dog", "重點句：Hi."]
+        );
+        assert!(see(json!({"id": "v", "ms": 0, "lesson": false})).is_empty());
+        assert!(see(json!({"id": "w", "ms": 0, "lesson": true})).is_empty());
         forget();
     }
 }

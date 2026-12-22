@@ -17,6 +17,7 @@ pub mod items;
 pub mod lesson;
 pub mod links;
 pub mod look;
+pub mod math;
 pub mod media;
 pub mod natasha;
 pub mod podcast;

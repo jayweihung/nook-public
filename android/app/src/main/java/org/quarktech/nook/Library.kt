@@ -133,6 +133,11 @@ internal class Library(private val act: NookActivity) {
         }
     }
 
+    /** 畫面上的書名，照分組的順序（給 Natasha 的 visible） */
+    fun titles() = JSONArray().apply {
+        rows.filterIsInstance<List<*>>().flatten().take(50).forEach { put((it as JSONObject).optString("title")) }
+    }
+
     fun page() = LinearLayout(act).apply {
         orientation = LinearLayout.VERTICAL
         head.removeAllViews()

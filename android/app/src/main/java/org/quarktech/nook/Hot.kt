@@ -59,7 +59,7 @@ internal class Hot(private val act: NookActivity) {
         /** 影片頁掛的來源（nook_core::trend::YT_APP_ORIGIN）：YouTube 要 Referer；不會真的連出去 */
         const val YT = "https://org.quarktech.nook"
         val EMBED = Regex("https://www\\.youtube-nocookie\\.com/embed/[A-Za-z0-9_-]{11}(\\?.*)?")
-        /** 到瀏覽器看時先停這邊的（回來不自動接著播，跟退到背景的 hold 不同） */
+        /** 到瀏覽器看、問 Natasha 時先停這邊的（回來不自動接著播，跟退到背景的 hold 不同） */
         const val PAUSE = """document.getElementById('v')?.contentWindow.postMessage('{"event":"command","func":"pauseVideo","args":[],"id":1,"channel":"widget"}','https://www.youtube-nocookie.com')"""
         val TABS = listOf("hot" to "熱門", "videos" to "影片", "reports" to "報告")
     }
@@ -165,6 +165,9 @@ internal class Hot(private val act: NookActivity) {
         w.evaluateJavascript("window.nookSet && window.nookSet({hold: $on})", null)
         if (on) take(JSONObject(NativeNook.trendDo(op("pause"))))
     }
+
+    /** 問 Natasha 時影片先停，不跟她搶聲音 */
+    fun still() { web?.evaluateJavascript(PAUSE, null) }
 
     /** 登出、金鑰失效：Rust 那邊的狀態和檔由 sign_out、set_token(None) 清 */
     fun reset() {
@@ -752,7 +755,7 @@ internal class Hot(private val act: NookActivity) {
                 when { busy -> act.toast("Natasha 正在整理，好了會放在下面"); why != null -> act.toast(why); else -> askNotes() }
             }.apply { if (!p.isNull("notes_why") || busy) alpha = .55f },
             act.chip("背光", glow) { panel("glow", !glow) },
-            act.iconButton(R.drawable.ic_external_link, "用瀏覽器開", size = 18) { web?.evaluateJavascript(PAUSE, null); act.openLink(player?.optString("url") ?: p.optString("url")) },
+            act.iconButton(R.drawable.ic_external_link, "用瀏覽器開", size = 18) { still(); act.openLink(player?.optString("url") ?: p.optString("url")) },
         )))
         val note = str(p, "note")
         val open = p.optBoolean("notes_open")

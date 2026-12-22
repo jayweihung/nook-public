@@ -12,6 +12,7 @@ use gpui_kit::{
     div, prelude::*, relative, rgb, AnyElement, Context, Entity, SharedString, Subscription, Window,
 };
 use nook_core::wiki_sources::{self as ws, Act, NewSource, WikiSource};
+use nook_local::sources::Kind;
 
 use crate::settings::{card, row};
 use crate::theme::{px, tx, Tokens};
@@ -22,7 +23,7 @@ const PAGES_SHOWN: usize = 6;
 
 #[derive(Default)]
 pub(crate) struct WikiSrc {
-    /// 開著的分頁：Some("repo"|"site")；None 是在別的分頁
+    /// 開著的分頁：Some("repo"|"site"|"doc")；doc 只有這台電腦的資料夾（local_wiki.rs）；None 是在別的分頁
     pub(crate) tab: Option<&'static str>,
     /// None：還沒讀到；Some(None)：看不到（不是站長的帳號）
     list: Option<Option<ws::Listing>>,
@@ -41,7 +42,7 @@ pub(crate) struct WikiSrc {
 }
 
 impl Root {
-    /// 切到「原始碼」或「網站」分頁；每次切過來重讀一次（狀態每小時會變）
+    /// 切到「原始碼」「網站」「文件」分頁；每次切過來重讀一次（狀態每小時會變）
     pub(crate) fn show_wiki_src(&mut self, kind: &'static str, cx: &mut Context<Self>) {
         self.mine = None;
         self.catalog.shown = false;
@@ -50,7 +51,9 @@ impl Root {
             self.wiki_src.removing = None;
         }
         self.wiki_src.tab = Some(kind);
-        self.wiki_src_load(cx);
+        if kind != "doc" {
+            self.wiki_src_load(cx);
+        }
         cx.notify();
     }
 
@@ -117,7 +120,7 @@ impl Root {
         let Some(kind) = self
             .wiki_src
             .tab
-            .filter(|_| self.section == Section::Library)
+            .filter(|k| self.section == Section::Library && *k != "doc")
         else {
             return;
         };
@@ -186,7 +189,7 @@ impl Root {
     }
 
     /// 「還沒整理」「整理中 3/8」「整理完 · 2 頁」那個標記
-    fn wiki_src_badge(b: &ws::Badge, t: &Tokens) -> gpui_kit::Div {
+    pub(crate) fn wiki_src_badge(b: &ws::Badge, t: &Tokens) -> gpui_kit::Div {
         let c = Self::look_color(b.look, t);
         div()
             .flex()
@@ -446,6 +449,11 @@ impl Root {
     pub(crate) fn wiki_src_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.wiki_src;
         let kind = s.tab.unwrap_or("repo");
+        let local = match kind {
+            "repo" => self.local_sources(Kind::Code, self.api.is_some(), t, cx),
+            "doc" => self.local_sources(Kind::Doc, false, t, cx),
+            _ => None,
+        };
         let frame = |inner: gpui_kit::Div| {
             div()
                 .id("wsrc")
@@ -455,10 +463,25 @@ impl Root {
                 .child(inner.flex().flex_col().gap(px(12.)).pb(px(32.)))
                 .into_any_element()
         };
+        // 文件只有這台電腦的（上傳到家裡的在書架）；沒登入也看得到這台的
+        if kind == "doc" || (kind == "repo" && self.api.is_none()) {
+            return frame(div().children(local));
+        }
         let list = match &s.list {
             None => {
                 let line = s.note.clone().unwrap_or_else(|| "讀取中…".into());
-                return frame(div().text_color(rgb(t.muted)).child(line));
+                return frame(
+                    div()
+                        .child(div().text_color(rgb(t.muted)).child(line))
+                        .children(local),
+                );
+            }
+            Some(None) if local.is_some() => {
+                return frame(
+                    div()
+                        .child(div().text_color(rgb(t.muted)).child(ws::HIDDEN))
+                        .children(local),
+                )
             }
             Some(None) => {
                 return ui::empty(Lucide::CloudOff, ws::HIDDEN, None, t).into_any_element()
@@ -547,7 +570,8 @@ impl Root {
                     s.note
                         .clone()
                         .map(|n| div().text_color(rgb(t.muted)).child(n)),
-                ),
+                )
+                .children(local),
         )
     }
 }

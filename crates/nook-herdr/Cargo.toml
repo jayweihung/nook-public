@@ -1,0 +1,13 @@
+[package]
+name = "nook-herdr"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 問同一台 Herdr 裡只讀的格（#921）。問的話和回答不能離開這台：不放會連網的套件（tests/no_network.rs 檢查）
+[dependencies]
+serde_json = "=1.0.157"
+# 看那一格真的在跑的 Claude 帶什麼參數（Windows 的 hc 只看得到外層的 cmd）；不開 network
+sysinfo = { version = "=0.31.4", default-features = false, features = ["system"] }
+uuid = { version = "=1.29.3", features = ["v4"] }

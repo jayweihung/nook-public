@@ -19,8 +19,10 @@ use crate::theme::{self, px, tx, Tokens};
 use crate::ui;
 use crate::{update, Root, Shelf, MOD};
 
-/// 版本：0.1.<commit 數>+<sha 前 7 碼>（build.rs）
-const VERSION: &str = env!("NOOK_VERSION");
+/// 0.1.<commit 數>+<sha 前 7 碼>（build.rs）。畫面不寫（sha 對使用者沒意義）；留在執行檔裡給出版腳本核
+/// 編到的是不是這個 commit（scripts/mac-dmg.sh），`#[used]` 才不會被最佳化拿掉
+#[used]
+static VERSION: &str = env!("NOOK_VERSION");
 /// commit 數，跟網站版號第三段比
 pub(crate) const BUILD: &str = env!("NOOK_BUILD");
 /// 網站上這台的平台；Windows 還沒出安裝檔
@@ -451,7 +453,11 @@ impl Root {
                                                             r.open_whats_new(cx)
                                                         })),
                                                 )
-                                                .child(div().text_color(rgb(t.muted)).child(VERSION)),
+                                                .child(
+                                                    div()
+                                                        .text_color(rgb(t.muted))
+                                                        .child(format!("0.1.{BUILD}")),
+                                                ),
                                         ),
                                 )
                                 .child(self.update_rows(row(t, false), t, cx))

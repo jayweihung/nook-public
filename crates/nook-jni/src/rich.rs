@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use crate::{call, string, text};
 use jni::objects::{JClass, JString};
-use jni::sys::jstring;
+use jni::sys::{jint, jstring};
 use jni::JNIEnv;
 
 /// 一塊字：內容和 `[開始, 結束, 種類(, 網址)]`，位置是 UTF-16（Java 的 String）
@@ -69,14 +69,18 @@ pub(crate) fn script_said(text: &str, said: std::ops::Range<usize>) -> Value {
 
 struct Doc<'a> {
     md: &'a str,
+    /// 正在念的那句在 `md` 的哪裡（byte）：畫出來的字標成 "said"
+    said: std::ops::Range<usize>,
     out: Vec<Value>,
     run: Run,
 }
 
-/// `[{"text","spans":[[a,b,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]`，表格第一列是欄名
-pub fn blocks(md: &str) -> Value {
+/// `[{"text","spans":[[a,b,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]`，表格第一列是欄名。
+/// `said`：正在念的那句（`md` 的 byte 範圍），另外標成 "said"；沒有給空的範圍
+pub fn blocks(md: &str, said: std::ops::Range<usize>) -> Value {
     let mut d = Doc {
         md,
+        said,
         out: Vec::new(),
         run: Run::default(),
     };
@@ -109,10 +113,31 @@ impl Doc<'_> {
         }
     }
 
+    /// 放進 `n` 的字 `s`，落在正在念的那句裡的標成 "said"
+    fn put(&mut self, n: &Node, s: &str) {
+        let a = self.run.len;
+        self.run.push(s);
+        let Some(p) = n.position() else { return };
+        let from = self.said.start.max(p.start.offset);
+        let to = self.said.end.min(p.end.offset);
+        if from >= to {
+            return;
+        }
+        // 跳脫、換行縮排會讓畫出來的字比原文短：照那段字去找，找不到就整塊標
+        let raw = self.md.get(from..to).unwrap_or("");
+        let at = match s.get(from - p.start.offset..to - p.start.offset) {
+            Some(t) if t == raw => Some(from - p.start.offset),
+            _ => s.find(raw).filter(|_| !raw.is_empty()),
+        };
+        let r = at.map_or(0..s.len(), |i| i..i + raw.len());
+        let u = |i: usize| a + s[..i].encode_utf16().count();
+        self.run.spans.push(json!([u(r.start), u(r.end), "said"]));
+    }
+
     /// 沒特別處理的（HTML、註腳、連結定義）：照原文，不漏字
     fn raw(&mut self, n: &Node) {
         if let Some(p) = n.position() {
-            self.run.push(&self.md[p.start.offset..p.end.offset]);
+            self.put(n, &self.md[p.start.offset..p.end.offset]);
         }
     }
 
@@ -204,11 +229,11 @@ impl Doc<'_> {
     fn inline(&mut self, ns: &[Node]) {
         for n in ns {
             match n {
-                Node::Text(t) => self.run.push(&t.value),
+                Node::Text(t) => self.put(n, &t.value),
                 Node::Strong(x) => self.mark("b", None, |d| d.inline(&x.children)),
                 Node::Emphasis(x) => self.mark("i", None, |d| d.inline(&x.children)),
                 Node::Delete(x) => self.mark("s", None, |d| d.inline(&x.children)),
-                Node::InlineCode(c) => self.mark("c", None, |d| d.run.push(&c.value)),
+                Node::InlineCode(c) => self.mark("c", None, |d| d.put(n, &c.value)),
                 Node::Link(l) => self.mark("a", Some(&l.url), |d| d.inline(&l.children)),
                 Node::Image(i) => self.run.push(&i.alt),
                 Node::Break(_) => self.run.push("\n"),
@@ -255,10 +280,13 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaRich<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     md: JString<'l>,
+    from: jint,
+    to: jint,
 ) -> jstring {
     call(env, |env| {
         let md = string(env, &md)?;
-        Ok(text(json!({ "blocks": blocks(&md) })))
+        let said = from.max(0) as usize..to.max(0) as usize;
+        Ok(text(json!({ "blocks": blocks(&md, said) })))
     })
 }
 
@@ -312,8 +340,32 @@ mod tests {
     }
 
     #[test]
+    fn 正在念的那句_照原文位置標在畫出來的字上() {
+        let md = "𠮷先看**均線**。\n\n1. 再看 `ma(20)` 和[頁](wiki:a)。\n   完了。\n2. 甲\\*乙。";
+        let said = |x: &str| {
+            let a = md.find(x).unwrap();
+            let b = blocks(md, a..a + x.len());
+            marked(&b[0])
+                .into_iter()
+                .filter(|(k, _)| k == "said")
+                .map(|(_, t)| t)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(said("𠮷先看**均線**。"), ["𠮷先看", "均線", "。"]);
+        assert_eq!(
+            said("1. 再看 `ma(20)` 和[頁](wiki:a)。"),
+            ["再看 ", "ma(20)", " 和", "頁", "。"]
+        );
+        // 續行的縮排、清單縮格之後位置還是對的
+        assert_eq!(said("完了。"), ["完了。"]);
+        // 跳脫過的字對不上原文長度：整塊標，不會標歪
+        assert_eq!(said("甲\\*乙。"), ["甲*乙。"]);
+        assert!(!blocks(md, 0..0).to_string().contains("said"));
+    }
+
+    #[test]
     fn 標題_程式碼_表格各成一塊_位置照_utf16() {
-        let b = blocks("## 𠮷 重點\n先看**均線**\n再看 `ma(20)`\n\n```py\nx = 1\n\ny\n```\n\n| 股 | 價 |\n|--|--|\n| **甲** | 1 |\n\n完 [頁](wiki:a) <b>");
+        let b = blocks("## 𠮷 重點\n先看**均線**\n再看 `ma(20)`\n\n```py\nx = 1\n\ny\n```\n\n| 股 | 價 |\n|--|--|\n| **甲** | 1 |\n\n完 [頁](wiki:a) <b>", 0..0);
         assert_eq!(b.as_array().unwrap().len(), 4, "{b}");
         assert_eq!(b[0]["text"], "𠮷 重點\n先看均線\n再看 ma(20)");
         assert_eq!(
@@ -329,7 +381,10 @@ mod tests {
 
     #[test]
     fn 清單縮排_樣式跟著移_程式碼不另開一塊() {
-        let b = blocks("1. 甲\n   - **乙**\n   - 丙\n2. 丁\n\n   ```\n   cmd\n   ```\n\n> 引用");
+        let b = blocks(
+            "1. 甲\n   - **乙**\n   - 丙\n2. 丁\n\n   ```\n   cmd\n   ```\n\n> 引用",
+            0..0,
+        );
         assert_eq!(b.as_array().unwrap().len(), 1, "{b}");
         assert_eq!(b[0]["text"], "1. 甲\n　• 乙\n　• 丙\n2. 丁\n　cmd\n\n引用");
         assert_eq!(
@@ -340,9 +395,9 @@ mod tests {
 
     #[test]
     fn 寫到一半的照原文_程式碼先當程式碼() {
-        assert_eq!(blocks("看 **均")[0]["text"], "看 **均");
-        assert_eq!(blocks("```py\nx =")[0]["code"], "x =");
-        assert_eq!(blocks(""), json!([]));
-        assert_eq!(blocks("一行\n兩行")[0]["text"], "一行\n兩行");
+        assert_eq!(blocks("看 **均", 0..0)[0]["text"], "看 **均");
+        assert_eq!(blocks("```py\nx =", 0..0)[0]["code"], "x =");
+        assert_eq!(blocks("", 0..0), json!([]));
+        assert_eq!(blocks("一行\n兩行", 0..0)[0]["text"], "一行\n兩行");
     }
 }

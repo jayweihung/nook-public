@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/nook-core", "crates/nook-draw", "crates/nook-desktop", "crates/nook-jni"]
+members = ["crates/nook-core", "crates/nook-draw", "crates/nook-local", "crates/nook-herdr", "crates/nook-desktop", "crates/nook-jni"]
 # Linux CI 不編桌面版：沒指定 -p 時只編這幾個（nook-jni 的測試在電腦上跑，Android 的 .so 由 android/build-rust.sh 編）
-default-members = ["crates/nook-core", "crates/nook-draw", "crates/nook-jni"]
+default-members = ["crates/nook-core", "crates/nook-draw", "crates/nook-local", "crates/nook-herdr", "crates/nook-jni"]
 exclude = ["vendor/gpui-pre-windows"]
 
 [workspace.package]

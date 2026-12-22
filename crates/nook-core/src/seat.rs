@@ -39,6 +39,16 @@ pub struct Seat {
     pub finishing: bool,
 }
 
+/// 舉手、問 Natasha 那一刻他看到的
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Now {
+    /// 板書全文（[`crate::hand::slide_text`]）
+    pub text: String,
+    pub source: Option<String>,
+    /// 老師正講到第幾句（0 起算）；沒有講稿的張（目標、練習…）是 None
+    pub sentence: Option<u32>,
+}
+
 /// 進教室要拿的：這一堂、上次看到哪、連續天數（拿不到就不畫，不擋上課；備課中輪詢時不拿）
 pub fn fetch(api: &Client, tutor: &str) -> Result<(LessonResp, Option<Progress>, Option<Study>)> {
     let (resp, saved) = (api.tutor_lesson(tutor)?, api.lesson_progress(tutor)?);
@@ -57,14 +67,31 @@ impl Seat {
         self.slides.get(self.at)
     }
 
-    /// 給 Natasha（後端 SeenLesson）：哪位老師、這一張的 key（同舉手）、正在講第幾句；還沒有板書是 None
-    pub fn seen(&self, selection: Option<String>) -> Option<crate::natasha::LessonAt> {
+    /// 回顧、練習的答案他看得到了（翻開、或自評過）
+    pub fn opened(&self) -> bool {
+        self.reveal || self.state.answered.contains_key(&self.at)
+    }
+
+    /// 他現在看到的；還沒有板書是 None
+    pub fn now(&self) -> Option<Now> {
         let slide = self.slide()?;
+        let said = self.line < lecture_lines(slide).len();
+        Some(Now {
+            text: crate::hand::slide_text(self),
+            source: slide.source.clone(),
+            sentence: said.then(|| u32::try_from(self.line).ok()).flatten(),
+        })
+    }
+
+    /// 給 Natasha（後端 SeenLesson）：哪位老師、這一張的 key 和板書（同舉手）、正在講第幾句；還沒有板書是 None
+    pub fn seen(&self, selection: Option<String>) -> Option<crate::natasha::LessonAt> {
+        let (slide, now) = (self.slide()?, self.now()?);
         Some(crate::natasha::LessonAt {
             tutor: self.tutor.clone(),
             slide_key: crate::hand::slide_key(self.lesson_id(), slide),
-            sentence: u32::try_from(self.line).ok(),
+            sentence: now.sentence,
             selection,
+            text: Some(now.text),
         })
     }
 
@@ -259,6 +286,36 @@ mod tests {
             ("fin", key, Some(1))
         );
         assert!(Seat::default().seen(None).is_none());
+    }
+
+    #[test]
+    fn 沒有講稿的張不帶第幾句_板書照樣帶() {
+        let mut s = seat();
+        // 目標、回顧、選擇題、小結、延伸：老師沒在講
+        for n in [0, 1, 3, 4, 5] {
+            assert!(s.go(n));
+            assert_eq!(s.now().unwrap().sentence, None, "第 {n} 張");
+        }
+        assert!(s.go(2));
+        let now = s.now().unwrap();
+        assert_eq!(now.sentence, Some(0));
+        assert!(now.text.contains("老師正講到這句：第一句。"));
+        assert_eq!(s.seen(None).unwrap().text, Some(now.text));
+        // 選擇題：Natasha 也知道他選了哪個
+        s.go(3);
+        assert!(s.now().unwrap().text.contains("還沒作答"));
+        s.pick(0);
+        assert!(s.now().unwrap().text.contains("他選 (1)，正解 (2)"));
+        // 回顧：自評過就算看過答案
+        s.go(1);
+        assert!(s
+            .now()
+            .unwrap()
+            .text
+            .contains("題目：三張表？\n（他還沒翻開"));
+        s.grade(SelfGrade::Know);
+        assert!(!s.now().unwrap().text.contains("還沒翻開"));
+        assert!(Seat::default().now().is_none());
     }
 
     #[test]

@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{check, copy_limited, lenient, ApiError, Client, Hashing, Result};
 use crate::links::{safe_id, tpe_md_hm};
+use crate::natasha::{design_key, NO_FILE};
 use crate::wave::{self, Module, Radix, Scale, SigId};
 
 /// 有在排隊、在跑的時候多久重讀一次
@@ -407,9 +408,17 @@ pub struct Example {
 }
 
 impl Example {
-    /// 給 Natasha 的設計名：有登記的用設計名（後端讀得到原始碼），沒有的用標題，至少講得出在看什麼
-    pub fn seen_name(&self) -> &str {
-        self.design.as_deref().unwrap_or(&self.title)
+    /// 給 Natasha 的設計名：有登記的用設計名（後端讀得到原始碼），沒有的用標題，至少講得出在看什麼；
+    /// 太長的照 [`design_key`] 截（跟送出去的一樣，找回來才對得上）
+    pub fn seen_name(&self) -> Cow<'_, str> {
+        design_key(self.design.as_deref().unwrap_or(&self.title))
+    }
+
+    /// 選了還沒開檔時給 Natasha 的檔名（後端必填）：先開的那個，沒有就第一個檔；摘要沒有檔寫 [`NO_FILE`]
+    pub fn first_name(&self) -> &str {
+        (self.files.iter().find(|f| f.name == self.open))
+            .or(self.files.first())
+            .map_or(NO_FILE, |f| &f.name)
     }
 
     /// [`Self::seen_name`]（或代號）是 `design` 的範例裡，`file` 是第幾個檔（Natasha 的連結點回來）。
@@ -452,6 +461,24 @@ pub struct Step {
     pub file: Option<usize>,
     pub run: Option<&'static str>,
     pub why: String,
+}
+
+impl Step {
+    /// 沒有檔的寫為什麼（有檔的是空的）。`can_run`：這裡有沒有模擬的鈕；手機沒有，要跑的叫人去電腦版
+    pub fn missing(&self, can_run: bool) -> String {
+        match self.run {
+            Some(flow) => {
+                let name = (FLOWS.iter().find(|(f, _)| *f == flow)).map_or(flow, |(_, n)| n);
+                if can_run {
+                    format!("還沒有檔，按這一步送模擬機跑 {name}")
+                } else {
+                    format!("在電腦版按這一步跑 {name}")
+                }
+            }
+            None if !can_run && self.why == "按跑模擬產生" => "在電腦版按跑模擬產生".into(),
+            None => self.why.clone(),
+        }
+    }
 }
 
 fn ext(name: &str) -> String {
@@ -994,6 +1021,12 @@ impl LiveLog {
             self.text = self.text.chars().skip(n - Self::KEEP).collect();
         }
     }
+}
+
+/// log 的這一行是不是錯誤（主控台標警告色；給 Natasha 的一定帶到）
+pub fn log_bad(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    low.contains("error") || low.contains("fatal")
 }
 
 /// log 一行指到哪個原始碼的哪一行（主控台點錯誤跳過去）：Icarus `rtl/a.v:12: syntax error`、

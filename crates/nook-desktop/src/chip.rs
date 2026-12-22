@@ -172,10 +172,11 @@ impl Opened {
     }
 
     /// 給 Natasha 的內容：勾著的訊號在畫面這段怎麼變。只有送出一句話時才算；檔讀壞了就不帶
-    fn tell(&self) -> Option<String> {
+    fn tell(&self, max: usize) -> Option<String> {
         let radix: Vec<Radix> = self.picked.iter().map(|&i| self.rx(i)).collect();
         let mut w = self.wave.lock().ok()?;
-        nook_core::chip_text::wave(&mut w, &self.picked, &radix, self.win, self.cursor).ok()
+        let (win, c, c2) = (self.win, self.cursor, self.cursor2);
+        nook_core::chip_text::wave(&mut w, &self.picked, &radix, win, c, c2, max).ok()
     }
 
     /// 訊號的完整路徑（`Top.dut.count`），對原始碼用

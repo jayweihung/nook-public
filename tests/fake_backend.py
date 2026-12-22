@@ -1,6 +1,7 @@
 """Nook 截圖用的假後端（scripts/shots.sh 開它，#692）：書架 4 本、Wiki 6 頁、影音 3 集、晶片 counter 一筆跑完（帶波形）一筆失敗。
 資料全寫死，不連網、不讀別的檔。沒列的路徑一律 404，絕不回 401（App 看到 401 會清掉存的金鑰）。
-用法：python3 -I tests/fake_backend.py <port>；只聽 127.0.0.1。port 給 0 自己挑空的，第一行印出挑到的埠。"""
+用法：python3 -I tests/fake_backend.py <port> [紀錄檔]；只聽 127.0.0.1。port 給 0 自己挑空的，第一行印出挑到的埠。
+給了紀錄檔，收到的每筆請求（方法、網址、標頭、內文）寫一行 JSON：看本機的資料夾名、檔名、搜尋字有沒有送出來（#921）。"""
 import http.server, hashlib, json, sys, threading, time, urllib.parse
 
 BOOKS = [
@@ -140,8 +141,23 @@ def ask_row(a):
 
 
 class H(http.server.BaseHTTPRequestHandler):
+    record = None
+
     def log_message(self, *a):
         pass
+
+    def parse_request(self):
+        ok = super().parse_request()
+        if ok:
+            n = int(self.headers.get("Content-Length") or 0)
+            self.body = self.rfile.read(n) if n else b""
+            if H.record:
+                row = {"at": time.strftime("%H:%M:%S"), "method": self.command, "path": urllib.parse.unquote(self.path),
+                       "headers": dict(self.headers), "body": self.body.decode("utf-8", "replace")}
+                with LOCK:
+                    H.record.write(json.dumps(row, ensure_ascii=False) + "\n")
+                    H.record.flush()
+        return ok
 
     def send(self, code, obj=None, raw=None, ctype="application/json"):
         b = raw if raw is not None else json.dumps(obj, ensure_ascii=False).encode()
@@ -224,8 +240,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
         p = urllib.parse.unquote(u.path)
-        n = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+        body = json.loads(self.body or b"{}")
         if p == "/knowledge/agents/tutor/cook/ask":
             if not body.get("slide_key") or not body.get("slide_text") or not body.get("question"):
                 return self.send(422, {"detail": "缺欄位"})
@@ -243,6 +258,8 @@ class H(http.server.BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 2:
+        H.record = open(sys.argv[2], "a", encoding="utf-8")
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H)
     print(srv.server_address[1], flush=True)
     srv.serve_forever()

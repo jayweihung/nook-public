@@ -143,6 +143,11 @@ pub fn wiki_badge(b: &Book) -> Option<String> {
     media::wiki_label(b.wiki_status.as_deref(), b.wiki_progress.as_ref())
 }
 
+/// 排隊、整理中做到哪那句（同影音）
+pub fn wiki_step(b: &Book) -> Option<String> {
+    media::step_line(b.wiki_status.as_deref(), b.wiki_progress.as_ref())
+}
+
 /// 這本派給哪一科整理那句（同 Wiki 來源的「照名冊派給科技：…」）；沒派過是 None
 pub fn wiki_routed(b: &Book) -> Option<String> {
     Some(b.wiki_routed.as_ref()?.line(&[]))

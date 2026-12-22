@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 use nook_core::api::ApiError;
 use nook_core::eda::{self, ExBrowse, ExPage, ExQuery, Example, EX_PAGE};
+use nook_core::natasha::design_query;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -67,9 +68,29 @@ impl Examples {
 impl Root {
     /// 給 Natasha 的設計名（[`Example::seen_name`]）是 `seen` 的範例標題：「在聊：…」寫範例名不寫代號
     pub(crate) fn chip_example_title(&self, seen: &str) -> Option<String> {
-        (self.chip.ex.full.values())
+        (self.chip.ex.known())
             .find(|e| e.seen_name() == seen)
             .map(|e| e.title.clone())
+    }
+
+    /// 左欄點開的範例（沒開檔時 Natasha 就當他在看這個）。之後又在「我的設計」選了別的就不算：
+    /// 點有設計的範例會一起換 sim.pick，兩個對不上就是後來另外選的
+    pub(super) fn ex_picked(&self) -> Option<&Example> {
+        let e = &self.chip.ex;
+        let x = e.get(e.pick.as_deref()?)?;
+        let moved = !x.is_summary() && x.design.is_some() && x.design != self.chip.sim.pick;
+        (!moved).then_some(x)
+    }
+
+    /// 左欄點開的範例底下現在畫著這個設計的模擬
+    pub(super) fn ex_shows_sim(&self, design: &str) -> bool {
+        self.chip.ex.open != Some(false)
+            && (self.ex_picked()).is_some_and(|x| x.design.as_deref() == Some(design))
+    }
+
+    /// 範例那塊寫著的錯（讀不到清單、下載失敗）
+    pub(super) fn ex_note(&self) -> Option<&str> {
+        self.chip.ex.note.as_deref()
     }
 
     /// 每次畫晶片頁：搜尋框還沒建就建，清單還沒讀就讀
@@ -240,7 +261,7 @@ impl Root {
                 .background_executor()
                 .spawn(async move {
                     let q = ExQuery {
-                        q: d.clone(),
+                        q: design_query(&d).to_owned(),
                         ..ExQuery::default()
                     };
                     let page: ExPage = a.eda_examples_page(&q, 0, 20).ok()?;

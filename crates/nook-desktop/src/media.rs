@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::{SelectableText, TextSelection};
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
@@ -23,8 +24,8 @@ use gpui_kit::{
     canvas, div, img, list, prelude::*, relative, rgb, rgba, AnyElement, Bounds, Context,
     DispatchPhase, ElementId, Entity, FontWeight, HighlightStyle, Image, ImageFormat, ImageSource,
     KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, SharedString, StyledText, Subscription, Task,
-    Window,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, ScrollHandle, SharedString, Subscription,
+    Task, Window,
 };
 use nook_core::api::ApiError;
 use nook_core::items::{Item, Pick};
@@ -33,6 +34,7 @@ use nook_core::media::{
     self, Asset, ClozeLevel, Cue, Lesson, Loop, Playback, PlayerMsg, SavePlayback, Saver, Sentence,
     Shadow, Suggestion, Word,
 };
+use nook_core::natasha::VISIBLE_MAX;
 
 use crate::theme::{self, px, tx, Tokens};
 use crate::{now_ms, ui, web, Root, Section};
@@ -326,6 +328,8 @@ struct Player {
     /// 沒全開時點那句旁邊的「中」看的那一句
     zh_one: Option<usize>,
     lines: ListState,
+    /// 聽力教材捲到哪
+    study_scroll: ScrollHandle,
     /// 打開中、播不了這類的一行；None 就是好了
     status: Option<SharedString>,
     /// 位置沒存到
@@ -342,6 +346,8 @@ struct Player {
     /// 跟讀記的上次位置（念過句尾才停）
     shadow: Shadow,
     cur: Option<usize>,
+    /// 字幕清單上次跟到哪一句；None 是下一句一定捲過去（剛開、跳到別處），見 [`Player::follow`]
+    at_line: Option<usize>,
     saver: Saver,
     /// 網址過期、斷線時重拿過一次網址
     retried: bool,
@@ -373,8 +379,45 @@ impl Player {
 
     fn set_cues(&mut self, cues: Vec<Cue>) {
         self.words = split_words(&cues, self.lesson.as_ref());
-        self.lines.reset(cues.len());
         self.cues = cues;
+        self.relist();
+    }
+
+    /// 字幕清單從頭量（換一批、換練習方式）；先給每句一行的高度，捲軸一開始就是對的長短
+    fn relist(&mut self) {
+        self.lines
+            .reset_with_uniform_height(self.cues.len(), tx(CUE_LH) + px(CUE_PY * 2.));
+        self.at_line = None;
+    }
+
+    /// 念到第 `i` 句：捲到中間，不是貼在底下（站長 12/19 截圖）。
+    /// 自己捲到別處看（上一句已經不在畫面上）、或正在拉捲軸就不拉回來；捲回念到的地方、點一句、跳上下句才再跟著捲
+    fn follow(&mut self, i: usize) {
+        let view = self.lines.viewport_bounds();
+        if self.at_line == Some(i) || view.size.height <= px(0.) {
+            return;
+        }
+        let seen = |q: usize| {
+            self.lines
+                .bounds_for_item(q)
+                .is_some_and(|b| b.bottom() > view.top() && b.top() < view.bottom())
+        };
+        let go = self.at_line.is_none_or(seen) && !self.lines.is_scrollbar_dragging();
+        self.at_line = Some(i);
+        if !go {
+            return;
+        }
+        // 還沒量過高度的當 0
+        let h = self
+            .lines
+            .bounds_for_item(i)
+            .map_or(px(0.), |b| b.size.height);
+        self.lines.scroll_to(ListOffset {
+            item_ix: i,
+            offset_in_item: px(0.),
+        });
+        self.lines
+            .scroll_by(-((view.size.height - h) / 2.).max(px(0.)));
     }
 
     fn dur_s(&self) -> Option<f64> {
@@ -712,6 +755,8 @@ impl Root {
             zh_all: false,
             zh_one: None,
             lines: ListState::new(0, ListAlignment::Top, px(400.)),
+            study_scroll: ScrollHandle::new(),
+            at_line: None,
             status: Some("打開中…".into()),
             notice: None,
             armed: false,
@@ -851,6 +896,20 @@ impl Root {
         let ms = p.now();
         let line = media::line_at(&p.cues, ms).map(str::to_owned);
         Some((p.asset.video_id.clone(), ms, line))
+    }
+
+    /// 給 Natasha 的 visible：開著聽力教材是單字和重點句，在看清單是篩選後的標題
+    pub(crate) fn media_visible(&self) -> Vec<String> {
+        match &self.media.player {
+            Some(p) if p.study && has_study(p) => {
+                p.lesson.as_ref().map(Lesson::seen).unwrap_or_default()
+            }
+            None if self.on_episodes() => (self.media.shown().into_iter())
+                .take(VISIBLE_MAX)
+                .map(|a| a.title.clone())
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// 登出、過期：停掉播放、清掉這個帳號的清單（不存位置）
@@ -1071,14 +1130,7 @@ impl Root {
         if changed {
             p.cur = cur;
             if let Some(i) = cur {
-                // 念到的那句捲到中間，不是貼在底下（站長 12/19 截圖）；還沒量過高度的當 0
-                let h = p.lines.bounds_for_item(i).map_or(px(0.), |b| b.size.height);
-                p.lines.scroll_to(ListOffset {
-                    item_ix: i,
-                    offset_in_item: px(0.),
-                });
-                p.lines
-                    .scroll_by(-((p.lines.viewport_bounds().size.height - h) / 2.).max(px(0.)));
+                p.follow(i);
             }
         }
         if self.section == Section::Media
@@ -1115,6 +1167,7 @@ impl Root {
         p.set(ms);
         p.shadow.seeked();
         p.cur = media::cue_at(&p.cues, ms);
+        p.at_line = None;
         // 聽寫還沒對答案時跳到別句：換成那句（廣告句不換；同網頁 seeked）
         let d = &mut p.dict;
         if p.mode == Mode::Dictation && d.diff.is_none() && !d.shown {
@@ -1147,7 +1200,7 @@ impl Root {
             return;
         }
         p.mode = mode;
-        p.lines.reset(p.cues.len());
+        p.relist();
         match mode {
             Mode::Normal => {}
             Mode::Cloze => {
@@ -1182,9 +1235,10 @@ impl Root {
             return;
         };
         p.zh_all = !p.zh_all;
-        let top = p.lines.logical_scroll_top();
-        p.lines.reset(p.cues.len());
+        let (top, at) = (p.lines.logical_scroll_top(), p.at_line);
+        p.relist();
         p.lines.scroll_to(top);
+        p.at_line = at;
     }
 
     /// 沒全開時看某一句的中譯，再點一次收起來
@@ -1209,7 +1263,7 @@ impl Root {
         p.cloze_level = level;
         p.cloze = Cloze::default();
         p.cloze.blanks = cloze_blanks(&p.cues, level);
-        p.lines.reset(p.cues.len());
+        p.relist();
     }
 
     /// 聽寫送出：一個字一個字對（空的不送）
@@ -1824,10 +1878,13 @@ impl Root {
         )
     }
 
-    /// 「來源 · 日期」
+    /// 「來源 · 日期」；在排隊、整理中的是「來源 · Wiki：前面還有 3 件」
     fn episode_meta(a: &Asset) -> String {
         let mut meta = vec![a.source_label().to_owned()];
-        meta.extend(a.upload_date.as_deref().and_then(media::date_short));
+        // 排進 Wiki 的那幾集改寫做到哪：這行只有一行高，跟日期擠不下
+        meta.extend(
+            media::wiki_step(a).or_else(|| a.upload_date.as_deref().and_then(media::date_short)),
+        );
         meta.join(" · ")
     }
 
@@ -2170,6 +2227,19 @@ impl Root {
                     .map(|s| div().text_size(tx(13.)).text_color(rgb(t.muted)).child(s)),
             )
             .children(p.notice.clone().map(|s| ui::alert(s, t)))
+            // 這集自己的 Wiki 頁（下面「聽力教材」只有單字、重點句）
+            .children(p.lesson.as_ref().and_then(|l| l.path.clone()).map(|page| {
+                Button::new("media-wiki")
+                    .ghost()
+                    .small()
+                    .icon(Lucide::BookOpenText)
+                    .label("Wiki")
+                    .tooltip("開這集的 Wiki 頁")
+                    .on_click(cx.listener(move |r, _, _, cx| {
+                        r.open_wiki(page.clone(), true, cx);
+                        r.go(Section::Wiki, cx);
+                    }))
+            }))
             .children(p.asset.webpage().map(|u| {
                 let u = u.to_owned();
                 Button::new("media-web")
@@ -2388,11 +2458,15 @@ impl Root {
         } else if p.mode == Mode::Dictation {
             self.dictation_view(p, t, cx)
         } else {
-            list(
-                p.lines.clone(),
-                cx.processor(|r, i: usize, window, cx| r.cue_row(i, window, cx)),
+            ui::with_scrollbar(
+                "media-lines-bar",
+                &p.lines,
+                list(
+                    p.lines.clone(),
+                    cx.processor(|r, i: usize, window, cx| r.cue_row(i, window, cx)),
+                )
+                .size_full(),
             )
-            .flex_1()
             .into_any_element()
         };
         div()
@@ -2430,7 +2504,7 @@ impl Root {
                     .flex_none()
                     .text_size(tx(12.))
                     .text_color(rgb(t.muted))
-                    .child("空白 播放／暫停 · ←→ 上一句／下一句 · R 重聽這句 · L 單句循環 · A／B 區段循環 · P 跟讀（每句停） · 1 2 3 倍速 · N／D／C 一般／聽寫／填空 · T 中譯 · M 聽力教材"),
+                    .child("空白 播放／暫停 · ←→ 上一句／下一句 · R 重聽這句 · L 單句循環 · A／B 區段循環 · P 跟讀（每句停） · 1 2 3 倍速 · N／D／C 一般／聽寫／填空 · T 中譯 · M 聽力教材 · 拖過去選字，⌘C／Ctrl+C 複製"),
             )
             .into_any_element()
     }
@@ -2521,13 +2595,20 @@ impl Root {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(s)
         };
-        let para = |x: String| div().text_size(tx(14.5)).line_height(tx(22.)).child(x);
-        let muted = |x: String| {
+        // 每段字都可以拖選、複製
+        let n = Cell::new(0usize);
+        let text = |x: String| {
+            n.set(n.get() + 1);
             div()
+                .cursor_text()
+                .child(SelectableText::new(("lesson-text", n.get()), x))
+        };
+        let para = |x: String| text(x).text_size(tx(14.5)).line_height(tx(22.));
+        let muted = |x: String| {
+            text(x)
                 .text_size(tx(13.))
                 .line_height(tx(20.))
                 .text_color(rgb(t.muted))
-                .child(x)
         };
         // 播放時 media_tick 每 250ms 重畫一次，正在念的那句上淡底色
         let now = p.now();
@@ -2544,7 +2625,10 @@ impl Root {
                 .when_some(s.start_ms(), |d, ms| {
                     d.cursor_pointer()
                         .hover(|d| d.bg(rgb(t.hover)))
-                        .on_click(cx.listener(move |r, _, _, cx| {
+                        .on_click(cx.listener(move |r, _, window, cx| {
+                            if picked(window, cx) {
+                                return;
+                            }
                             r.play_from(ms);
                             cx.notify();
                         }))
@@ -2574,13 +2658,12 @@ impl Root {
                                 .items_baseline()
                                 .gap(px(8.))
                                 .child(
-                                    div()
+                                    text(v.word.clone())
                                         .text_size(tx(16.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(v.word.clone()),
+                                        .font_weight(FontWeight::SEMIBOLD),
                                 )
                                 .child(muted(v.pos.clone()))
-                                .child(div().text_size(tx(14.)).child(v.zh.clone()))
+                                .child(text(v.zh.clone()).text_size(tx(14.)))
                                 .children(v.sound().map(|link| {
                                     Button::new(("lesson-say", i))
                                         .ghost()
@@ -2624,10 +2707,9 @@ impl Root {
                 .gap(px(4.))
                 .px(px(8.))
                 .child(
-                    div()
+                    text(g.title.clone())
                         .text_size(tx(14.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(g.title.clone()),
+                        .font_weight(FontWeight::SEMIBOLD),
                 )
                 // 不載圖、不開連結：只看字
                 .child(
@@ -2650,11 +2732,11 @@ impl Root {
             && l.grammar.is_empty()
             && l.discussion.is_empty()
             && ask.is_none();
-        div()
+        let body = div()
             .id("media-lesson")
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .overflow_y_scroll()
+            .track_scroll(&p.study_scroll)
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -2678,8 +2760,8 @@ impl Root {
                     None,
                     t,
                 ))
-            })
-            .into_any_element()
+            });
+        ui::with_scrollbar("media-lesson-bar", &p.study_scroll, body).into_any_element()
     }
 
     /// 聽寫（同網頁 DictationMode）：第幾句、正確率、提示或對完的答案、輸入框、四個按鈕
@@ -2998,7 +3080,10 @@ impl Root {
             .group("cue")
             // 廣告句留著但淡掉、斜體、標「廣告」（同網頁：藏起來時間會跳一段說不出為什麼）
             .when(c.is_ad, |d| d.opacity(0.4).italic())
-            .on_click(cx.listener(move |r, _, _, cx| {
+            .on_click(cx.listener(move |r, _, window, cx| {
+                if picked(window, cx) {
+                    return;
+                }
                 if let Some(p) = r.media.player.as_mut() {
                     if matches!(p.lp, Loop::Cue(_)) {
                         p.lp = Loop::Cue(i);
@@ -3018,7 +3103,11 @@ impl Root {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(StyledText::new(c.text.clone()).with_highlights(hl))
+                            .child(
+                                div().cursor_text().child(
+                                    SelectableText::new("en", c.text.clone()).highlights(hl),
+                                ),
+                            )
                             .when_some(zh.filter(|_| show_zh), |d, z| {
                                 d.child(
                                     div()
@@ -3027,7 +3116,8 @@ impl Root {
                                         .line_height(tx(20.))
                                         .font_weight(FontWeight::NORMAL)
                                         .text_color(rgb(t.muted))
-                                        .child(z),
+                                        .cursor_text()
+                                        .child(SelectableText::new("zh", z)),
                                 )
                             }),
                     ),
@@ -3319,6 +3409,8 @@ impl Root {
 
 /// 逐字稿一行多高
 const CUE_LH: f32 = 26.;
+/// 逐字稿一行上下各留多少
+const CUE_PY: f32 = 6.;
 
 /// 逐字稿的一句（一般、填空共用）：時間在左邊；正在念的墊一層淡主色、字最深，念過的退最淡
 fn cue_line(
@@ -3334,7 +3426,7 @@ fn cue_line(
         .flex()
         .gap(px(12.))
         .px(px(12.))
-        .py(px(6.))
+        .py(px(CUE_PY))
         .rounded(px(8.))
         .cursor_pointer()
         .text_size(tx(17.))
@@ -3363,6 +3455,11 @@ fn cue_line(
 
 /// 重點詞底色的透明度（同網頁 bg-accent/25）
 const TERM_BG: u32 = 0x40;
+
+/// 剛拖選了一段字：放開滑鼠不算點那句（不跳過去播）
+fn picked(window: &mut Window, cx: &mut gpui_kit::App) -> bool {
+    !TextSelection::selected_text(window, cx).is_empty()
+}
 
 /// 這集有沒有聽力教材（整理進 wiki 才有）
 fn has_study(p: &Player) -> bool {

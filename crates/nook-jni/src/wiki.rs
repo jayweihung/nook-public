@@ -12,6 +12,7 @@ use jni::JNIEnv;
 use markdown::{CompileOptions, Options, ParseOptions};
 use nook_core::api::{ApiError, Client};
 use nook_core::cache::BookKind;
+use nook_core::math::{Math, MATH_URL};
 use nook_core::reader;
 use nook_core::wiki_read::{self, Chapter, History, Position, Timer, TocEntry};
 use nook_core::{audio, wiki};
@@ -269,7 +270,7 @@ fn draw(s: &mut State) -> Value {
     };
     let site = s.site.as_deref();
     let title = if p.title.is_empty() { "Wiki" } else { &p.title };
-    let (md, figs) = wiki::prepare(&p.markdown, &p.targets, &p.audio);
+    let (md, figs, maths) = wiki::prepare(&p.markdown, &p.targets, &p.audio);
     let imgs = wiki::images(&md, dir(&p.slug, site));
     let marked = wiki::mark_images(&md, &imgs);
     s.md = md;
@@ -278,7 +279,7 @@ fn draw(s: &mut State) -> Value {
     s.head = (crumbs(p, title, site), props(p, site));
     s.marks = marks(&md, &p.headings);
     s.imgs = imgs.into_iter().map(|(u, _)| u).collect();
-    let html = page_html(title, &md, &figs, &p.backlinks)
+    let html = page_html(title, &md, &figs, &maths, &p.backlinks)
         // 頁名跳脫過，第一個 </h1> 就是頁名的
         .replacen("</h1>\n", &format!("</h1>\n{}", s.head.1), 1)
         // 內文的 " 都跳脫過，只有 markdown 轉出來的 <img> 會有這串
@@ -449,27 +450,44 @@ pub fn load_tree() -> Value {
 /// 樹現在看得到的列（不連網）：`[{"slug","title","page":能開,"folder","open","depth"}]`，還沒拿到樹是 null；
 /// toggle 是要收合、展開的資料夾（空的不動）
 pub fn tree_rows(toggle: &str) -> Value {
-    fn walk(ns: &[wiki::Node], depth: usize, open: &HashSet<String>, out: &mut Vec<Value>) {
-        for n in ns {
-            let on = n.folder() && open.contains(&n.slug);
-            out.push(json!({
-                "slug": n.slug, "title": n.title, "page": n.page,
-                "folder": n.folder(), "open": on, "depth": depth,
-            }));
-            if on {
-                walk(&n.children, depth + 1, open, out);
-            }
-        }
-    }
     with(|s| {
         if !toggle.is_empty() && !s.open.remove(toggle) {
             s.open.insert(toggle.to_owned());
         }
         s.site.as_ref().map_or(Value::Null, |site| {
-            let mut out = Vec::new();
-            walk(&site.tree, 0, &s.open, &mut out);
-            Value::Array(out)
+            wiki::tree_rows(&site.tree, &s.open)
+                .into_iter()
+                .map(|(depth, n)| {
+                    json!({
+                        "slug": n.slug, "title": n.title, "page": n.page,
+                        "folder": n.folder(), "open": n.folder() && s.open.contains(&n.slug), "depth": depth,
+                    })
+                })
+                .collect()
         })
+    })
+}
+
+/// 分類樹現在看得到的標題（給 Natasha 的 visible）；樹還沒到是空的
+pub(crate) fn tree_titles() -> Vec<String> {
+    with(|s| {
+        let Some(site) = &s.site else {
+            return Vec::new();
+        };
+        wiki::tree_rows(&site.tree, &s.open)
+            .into_iter()
+            .take(nook_core::natasha::VISIBLE_MAX)
+            .map(|(_, n)| n.title.clone())
+            .collect()
+    })
+}
+
+/// 給 Natasha 的 wiki.anchor：`slug` 那頁捲到 scroll、整頁高 height 時在哪一小節（[`wiki_read::place`]）；開著的不是那頁就不給
+pub(crate) fn place_at(slug: &str, scroll: f32, height: f32) -> Option<String> {
+    with(|s| {
+        s.page.as_ref().filter(|p| p.slug == slug)?;
+        let k = part_at(&s.marks, scroll, height);
+        wiki_read::place(&wiki::sections(&s.md), k)
     })
 }
 
@@ -521,8 +539,15 @@ fn leaf(slug: &str) -> &str {
 
 /// 頁內容的 HTML（標題、內文、連到這頁的）。原始 HTML 一律跳脫；
 /// 要留 wiki: 連結得開 allow_dangerous_protocol（javascript: 也會留下，但頁面沒 JS、CSP 擋腳本，Kotlin 只處理 wiki: 和 https）。
-/// figs 是 prepare 挑出來、過了白名單的 SVG：`<img src="nook-fig:N" …>` 換成第 N 張（換不到的圖 CSP 本來就擋）
-pub fn page_html(title: &str, md: &str, figs: &[String], backlinks: &[String]) -> String {
+/// figs 是 prepare 挑出來、過了白名單的 SVG，maths 是排好的數學式：`<img src="nook-fig:N" …>`、
+/// `<img src="nook-math:N" …>` 換成第 N 張（換不到的圖 CSP 本來就擋）
+pub fn page_html(
+    title: &str,
+    md: &str,
+    figs: &[String],
+    maths: &[Math],
+    backlinks: &[String],
+) -> String {
     let opts = Options {
         parse: ParseOptions::gfm(),
         compile: CompileOptions {
@@ -538,10 +563,10 @@ pub fn page_html(title: &str, md: &str, figs: &[String], backlinks: &[String]) -
         for b in wiki::blocks(&sec.md) {
             match b {
                 // gfm 的 markdown 不會出錯（沒開 mdx）；真的錯了就當純文字
-                wiki::Block::Md(md) => out.push_str(
+                wiki::Block::Md(md) => out.push_str(&cell_widths(
                     &markdown::to_html_with_options(md, &opts)
                         .unwrap_or_else(|_| format!("<pre>{}</pre>", esc(md))),
-                ),
+                )),
                 wiki::Block::Chart { kind, payload } => {
                     out.push_str(&chart_html(n, kind, payload));
                     n += 1;
@@ -550,15 +575,7 @@ pub fn page_html(title: &str, md: &str, figs: &[String], backlinks: &[String]) -
         }
         out.push_str("</div>\n");
     }
-    // 內嵌圖（nook-fig:N）換成過了白名單的 SVG；標題和 K 線圖的字都跳脫過，不會有這種 <img
-    for (n, svg) in figs.iter().enumerate() {
-        let open = format!("<img src=\"{}{n}\"", wiki::FIG_URL);
-        if let Some(i) = out.find(&open) {
-            if let Some(j) = out[i..].find('>') {
-                out.replace_range(i..i + j + 1, &format!("<span class=\"fig\">{svg}</span>"));
-            }
-        }
-    }
+    let mut out = inline_svg(&out, figs, maths);
     if !backlinks.is_empty() {
         out.push_str("\n<h2 class=\"back\">連到這頁的</h2>\n<ul class=\"back\">");
         for s in backlinks {
@@ -574,6 +591,91 @@ pub fn page_html(title: &str, md: &str, figs: &[String], backlinks: &[String]) -
         }
         out.push_str("</ul>");
     }
+    out
+}
+
+/// 表格的每一格照字數給最小寬度，最多 7 個字寬：手機上三、四欄不會擠到一欄剩一兩個字，放不下就左右捲。
+/// 單位用 lh（格子的行高是 1.6 個字），跟著 textZoom 走；內文的 `<` 都跳脫過，`<td`、`<th` 一定是真的格子
+fn cell_widths(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(i) = rest.find("<t") {
+        // `<table>`、`<tr>`、`<thead>` 不是格子
+        let cell =
+            (rest[i + 2..].strip_prefix(['d', 'h'])).is_some_and(|r| r.starts_with(['>', ' ']));
+        let head = i + if cell { 3 } else { 2 };
+        out.push_str(&rest[..head]);
+        rest = &rest[head..];
+        if !cell {
+            continue;
+        }
+        let cell = &rest[..rest.find("</t").unwrap_or(rest.len())];
+        let (mut tag, mut em) = (true, 0.0_f64);
+        for c in cell.chars() {
+            match c {
+                '<' => tag = true,
+                '>' => tag = false,
+                _ if !tag => em += if c.is_ascii() { 0.6 } else { 1.0 },
+                _ => {}
+            }
+        }
+        out.push_str(&format!(" style=\"min-width:{:.1}lh\"", em.min(7.0) / 1.6));
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 圖本來多寬（px）：`width`，沒寫或寫百分比就看 `viewBox`
+fn svg_width(svg: &str) -> Option<f32> {
+    let tag = &svg[..svg.find('>')?];
+    let attr = |name: &str| tag[tag.find(name)? + name.len()..].split('"').next();
+    let px = |v: &str| v.trim_end_matches("px").trim().parse::<f32>().ok();
+    attr(" width=\"")
+        .and_then(px)
+        .or_else(|| {
+            px(attr(" viewBox=\"")?
+                .split([' ', ','])
+                .filter(|x| !x.is_empty())
+                .nth(2)?)
+        })
+        .filter(|w| w.is_finite() && *w > 0.)
+}
+
+/// markdown 轉出來的 `<img src="nook-…:N" alt="…">` 換成內嵌的 SVG，從頭到尾掃一次（有的頁幾百條數學式）。
+/// 標題、內文、alt 的 `<` `"` 都跳脫過，不會有假的 `<img src="`；alt 裡的 `>` 也是 `&gt;`
+fn inline_svg(html: &str, figs: &[String], maths: &[Math]) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(i) = rest.find("<img src=\"nook-") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let end = rest.find('>').map_or(rest.len(), |j| j + 1);
+        let tag = &rest[..end];
+        let attr = |name: &str| {
+            let v = &tag[tag.find(name)? + name.len()..];
+            v.split('"').next()
+        };
+        let url = attr("src=\"").unwrap_or("");
+        let nth = |p: &str| url.strip_prefix(p)?.parse::<usize>().ok();
+        if let Some(svg) = nth(wiki::FIG_URL).and_then(|n| figs.get(n)) {
+            // 寬圖縮到七成五還放不下就在框裡左右捲（CSS 的 --w），字才看得清楚
+            let w = svg_width(svg).map_or(String::new(), |w| {
+                format!(" style=\"--w:{}px\"", (w * 0.75).round())
+            });
+            out.push_str(&format!("<span class=\"fig\"{w}>{svg}</span>"));
+        } else if let Some(m) = nth(MATH_URL).and_then(|n| maths.get(n)) {
+            let class = if m.block { "math block" } else { "math" };
+            out.push_str(&format!(
+                "<span class=\"{class}\" role=\"img\" aria-label=\"{}\">{}</span>",
+                esc(&m.tex),
+                m.svg_em()
+            ));
+        } else {
+            out.push_str(tag);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
     out
 }
 
@@ -703,20 +805,25 @@ pub fn explain(scroll: f32, height: f32, sel: &str) -> Value {
     })
 }
 
-fn explain_of(title: &str, md: &str, marks: &[Sec], scroll: f32, height: f32, sel: &str) -> Value {
-    let sel = sel.trim();
-    if !sel.is_empty() {
-        return json!({ "ask": wiki_read::explain_ask(title, None, true), "text": sel });
-    }
-    // marks 跟 sections 同順序；沒標題的段也算（講解不用錨點）
-    let k = (height > 0.)
+/// 捲到 scroll、整頁高 height 時上緣在第幾段（沒標題的段也算）；還在頁首、沒量到高度是第一段
+fn part_at(marks: &[Sec], scroll: f32, height: f32) -> usize {
+    (height > 0.)
         .then(|| {
             marks
                 .iter()
                 .rposition(|m| m.start * height - scroll <= wiki_read::ANCHOR_TOP)
         })
         .flatten()
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn explain_of(title: &str, md: &str, marks: &[Sec], scroll: f32, height: f32, sel: &str) -> Value {
+    let sel = sel.trim();
+    if !sel.is_empty() {
+        return json!({ "ask": wiki_read::explain_ask(title, None, true), "text": sel });
+    }
+    // marks 跟 sections 同順序（講解不用錨點）
+    let k = part_at(marks, scroll, height);
     let secs = wiki::sections(md);
     let sec = secs.get(k);
     json!({
@@ -992,6 +1099,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn 表格每格照字數給最小寬度() {
+        let h = page_html(
+            "t",
+            "| 欄 | b |\n|---|--:|\n| 四個中文 | **這一格的字很多很多**，要折行 |\n\n`<td>`",
+            &[],
+            &[],
+            &[],
+        );
+        assert!(h.contains("<thead>"), "{h}");
+        assert!(h.contains("<th style=\"min-width:0.6lh\">欄</th>"), "{h}");
+        assert!(
+            h.contains("<td style=\"min-width:2.5lh\">四個中文</td>"),
+            "{h}"
+        );
+        assert!(
+            h.contains("<td style=\"min-width:4.4lh\" align=\"right\"><strong>"),
+            "{h}"
+        );
+        assert_eq!(h.matches("min-width").count(), 4, "{h}");
+    }
+
+    #[test]
     fn 音檔連結_不是站內的回錯_登出或過期後讀不到() {
         let _g = crate::test_global();
         for bad in ["wiki:x", "audio:/api/v1/x.mp3", "say:"] {
@@ -1111,7 +1240,7 @@ mod tests {
     #[test]
     fn 一段一段包_id_目錄對得上() {
         let md = "前言\n\n## 甲 [x](<wiki:a>)\n\n內文\n\n```\n## 不是標題\n```\n\n### 乙\n";
-        let h = page_html("t", md, &[], &[]);
+        let h = page_html("t", md, &[], &[], &[]);
         assert!(h.contains("<div id=\"s0\">\n<p>前言</p>"), "{h}");
         assert!(h.contains("<div id=\"s1\">\n<h2>甲"), "{h}");
         assert!(h.contains("<div id=\"s2\">\n<h3>乙</h3>"), "{h}");
@@ -1135,6 +1264,7 @@ mod tests {
             "<均線>",
             "看 [均線](<wiki:財經/均線>)\n\n<script>alert(1)</script>\n\n[x](javascript:alert(1))",
             &[],
+            &[],
             &["a/b\"c".into(), "財經/rsi".into()],
         );
         assert!(h.starts_with("<h1>&lt;均線&gt;</h1>"));
@@ -1154,13 +1284,36 @@ mod tests {
     }
 
     #[test]
+    fn 圖本來多寬() {
+        assert_eq!(svg_width("<svg width=\"900\" height=\"3\">"), Some(900.));
+        assert_eq!(
+            svg_width("<svg viewBox=\"0 0 720 3\" stroke-width=\"2\">"),
+            Some(720.)
+        );
+        assert_eq!(
+            svg_width("<svg width=\"100%\" viewBox=\"0,0,640,3\">"),
+            Some(640.)
+        );
+        assert_eq!(svg_width("<svg><rect width=\"9\"/></svg>"), None);
+        let h = inline_svg(
+            "<img src=\"nook-fig:0\">",
+            &["<svg width=\"900\"></svg>".into()],
+            &[],
+        );
+        assert_eq!(
+            h,
+            "<span class=\"fig\" style=\"--w:675px\"><svg width=\"900\"></svg></span>"
+        );
+    }
+
+    #[test]
     fn 內嵌圖換成_svg_別的圖照舊() {
-        let (md, figs) = wiki::prepare(
+        let (md, figs, maths) = wiki::prepare(
             "<figure><svg><text>1</text></svg><figcaption>甲</figcaption></figure>\n\n![x](https://e/x.png)",
             &Default::default(),
             &Default::default(),
         );
-        let h = page_html("t", &md, &figs, &[]);
+        let h = page_html("t", &md, &figs, &maths, &[]);
         assert!(
             h.contains("<span class=\"fig\"><svg><text>1</text></svg></span>"),
             "{h}"
@@ -1170,13 +1323,34 @@ mod tests {
     }
 
     #[test]
+    fn 數學式換成跟著字級的_svg() {
+        let (md, figs, maths) = wiki::prepare(
+            "因為 $\\hat y<1$ 和 $\\hat y<1$：\n\n$$\\frac{a}{b}$$\n\n![x](nook-math:9)",
+            &Default::default(),
+            &Default::default(),
+        );
+        let h = page_html("t", &md, &figs, &maths, &[]);
+        let inline = "<span class=\"math\" role=\"img\" aria-label=\"\\hat y&lt;1\"><svg ";
+        assert_eq!(h.matches(inline).count(), 2, "{h}");
+        assert!(
+            h.contains(
+                "<p><span class=\"math block\" role=\"img\" aria-label=\"\\frac{a}{b}\"><svg "
+            ),
+            "{h}"
+        );
+        assert!(h.contains("fill=\"currentColor\""), "{h}");
+        // 沒有的那張留著 <img，CSS 不顯示
+        assert_eq!(h.matches("nook-math:").count(), 1, "{h}");
+    }
+
+    #[test]
     fn k線圖寫成內嵌_svg_字有跳脫() {
         let md = concat!(
             "前面\n\n```wiki-chart kline\n",
             r#"{"title":"<script>x</script>","t":["2024-01-02","2024-01-03"],"o":[1,2],"h":[2,3],"l":[1,2],"c":[2,3],"marks":[{"t":"2024-01-03","kind":"note","short":"<b>"}]}"#,
             "\n```\n\n```wiki-chart kline\n壞掉\n```\n後面\n"
         );
-        let h = page_html("t", md, &[], &[]);
+        let h = page_html("t", md, &[], &[], &[]);
         assert!(
             h.contains("<p>前面</p>") && h.contains("<p>後面</p>"),
             "{h}"
@@ -1328,7 +1502,7 @@ mod tests {
                         r#"{"slug":"fin/ma","title":"均線","modified":"2026-12-01T08:00:00",
                             "frontmatter":{"check":"role","verified_by":"<b>x"},
                             "depth":{"asked":10,"correct":9,"missed":["為什麼 <img onerror=1>"],"state":"writing"},
-                            "markdown":"看圖 ![k](k.png) ![x](https://e.com/x.png) ![h](h.png)"}"#.as_bytes()
+                            "markdown":"看圖 ![k](k.png) ![x](https://e.com/x.png) ![h](h.png)\n\n## 進場\n黃金交叉。"}"#.as_bytes()
                     } else if path.ends_with("/k.png") {
                         b"\x89PNG\r\n\x1a\nabc"
                     } else {
@@ -1402,7 +1576,21 @@ mod tests {
                 .collect()
         };
         assert_eq!(names(tree_rows("")), ["0dev", "0財經", "1均線"]);
+        // 給 Natasha 的：捲到哪一小節、分類樹看得到的；不是開著的那頁不報位置
+        let see = |here: Value| serde_json::to_value(crate::natasha::seeing(&here).fit()).unwrap();
+        assert_eq!(
+            see(json!({"screen":"wiki","wiki":"fin/ma","scroll":0,"height":1000})),
+            json!({"screen":"wiki","wiki":{"slug":"fin/ma","anchor":"（開頭）"}})
+        );
+        assert_eq!(
+            see(
+                json!({"screen":"wiki","wiki":"fin/ma","scroll":999.5,"height":1000,"selection":"黃金","list":"tree"})
+            ),
+            json!({"screen":"wiki","wiki":{"slug":"fin/ma","anchor":"進場","selection":"黃金"},"visible":["dev","財經","均線"]})
+        );
+        assert_eq!(place_at("fin", 999., 1000.), None);
         assert_eq!(names(tree_rows("fin")), ["0dev", "0財經"]);
+        assert_eq!(tree_titles(), ["dev", "財經"]);
         crate::set_token(&site, None).unwrap();
         assert_eq!(tree_rows(""), Value::Null);
         assert!(image(&format!("{seq}/0")).is_none());

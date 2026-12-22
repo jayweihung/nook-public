@@ -2,11 +2,13 @@ package org.quarktech.nook
 
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
 import android.text.method.LinkMovementMethod
 import android.text.style.BackgroundColorSpan
+import android.text.style.CharacterStyle
 import android.text.style.ClickableSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.MetricAffectingSpan
@@ -14,6 +16,7 @@ import android.text.style.RelativeSizeSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
+import android.text.style.UpdateAppearance
 import android.view.View
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.HorizontalScrollView
@@ -29,15 +32,44 @@ internal class Rich(private val act: NookActivity, /** 老師的回答：只開 
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
 
+    /** 排出來的每一塊字（表格是每一格），順序同 blocks；[mark] 照它標 */
+    private val lines = mutableListOf<TextView>()
+
+    private fun blocks(md: String, from: Int = 0, to: Int = 0) = JSONObject(NativeNook.natashaRich(md, from, to)).optJSONArray("blocks") ?: JSONArray()
+
+    /** 正在念的那句（md 的 byte 範圍）在排好的字上換底色，from＝to 是拿掉；回第一個標到的字和位置 */
+    fun mark(md: String, from: Int, to: Int): Pair<TextView, Int>? {
+        for (v in lines) (v.text as? Spannable)?.let { t -> t.getSpans(0, t.length, Said::class.java).forEach(t::removeSpan) }
+        if (from >= to) return null
+        val b = blocks(md, from, to)
+        val texts = (0 until b.length()).map { b.getJSONObject(it) }.flatMap { x ->
+            x.optJSONArray("table")?.let { t -> (0 until t.length()).flatMap { r -> t.getJSONArray(r).let { row -> (0 until row.length()).map(row::getJSONObject) } } }
+                ?: if (x.has("code")) emptyList() else listOf(x)
+        }
+        var first: Pair<TextView, Int>? = null
+        texts.zip(lines).forEach { (x, v) ->
+            val t = v.text as? Spannable ?: return@forEach
+            val spans = x.optJSONArray("spans") ?: return@forEach
+            for (i in 0 until spans.length()) {
+                val p = spans.getJSONArray(i)
+                if (p.getString(2) != "said" || p.getInt(1) > t.length) continue
+                t.setSpan(Said(col(R.color.accent)), p.getInt(0), p.getInt(1), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (first == null) first = v to p.getInt(0)
+            }
+        }
+        return first
+    }
+
     /** 一塊一個 View，上下排 */
     fun fill(box: LinearLayout, md: String, c: Int = col(R.color.fg)) {
-        val b = JSONObject(NativeNook.natashaRich(md)).optJSONArray("blocks") ?: JSONArray()
+        lines.clear()
+        val b = blocks(md)
         for (i in 0 until b.length()) {
             val x = b.getJSONObject(i)
             val v = when {
                 x.has("code") -> wide(plain(x.getString("code"), 13f).apply { typeface = Typeface.MONOSPACE; setPadding(dp(10), dp(8), dp(10), dp(8)) })
                 x.has("table") -> wide(table(x.getJSONArray("table")))
-                else -> line(x, 15f, c).apply { maxWidth = dp(492) }
+                else -> line(x, 15f, c).apply { maxWidth = dp(492); lines += this }
             }
             box.addView(v, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { if (i > 0) topMargin = dp(8) })
         }
@@ -71,7 +103,7 @@ internal class Rich(private val act: NookActivity, /** 老師的回答：只開 
                 "sub" -> { low = true; listOf(Script(.3f)) }
                 "sup" -> listOf(Script(-.32f))
                 // 老師正在講的這句（#762）：強調色字＋淡底，同影音逐字稿正在念的那句
-                "said" -> col(R.color.accent).let { a -> listOf(ForegroundColorSpan(a), BackgroundColorSpan((a and 0xffffff) or 0x2e000000)) }
+                "said" -> listOf(Said(col(R.color.accent)))
                 "h1" -> listOf(StyleSpan(Typeface.BOLD), RelativeSizeSpan(1.3f))
                 "h2" -> listOf(StyleSpan(Typeface.BOLD), RelativeSizeSpan(1.2f))
                 else -> listOf(StyleSpan(Typeface.BOLD), RelativeSizeSpan(1.07f)) // h3 以下
@@ -79,6 +111,11 @@ internal class Rich(private val act: NookActivity, /** 老師的回答：只開 
             on.forEach { s.setSpan(it, p.getInt(0), p.getInt(1), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
         }
         return plain(s, size, c).apply { if (low) setPadding(0, 0, 0, dp(5)) /* 最後一行的下標不被切掉 */; if (link) { movementMethod = LinkMovementMethod.getInstance(); setLinkTextColor(col(R.color.accent)) } }
+    }
+
+    /** 正在念的字：強調色＋淡底 */
+    private class Said(private val c: Int) : CharacterStyle(), UpdateAppearance {
+        override fun updateDrawState(p: TextPaint) { p.color = c; p.bgColor = (c and 0xffffff) or 0x2e000000 }
     }
 
     /** 上下標：縮成 .68、移本文字級的幾成（同 nook_core::lesson 的 SCRIPT_SCALE、SUB_DROP、SUP_RISE） */
@@ -99,7 +136,7 @@ internal class Rich(private val act: NookActivity, /** 老師的回答：只開 
             val r = rows.getJSONArray(i)
             addView(TableRow(act).apply {
                 for (k in 0 until r.length()) addView(line(r.getJSONObject(k), 14f).apply {
-                    setPadding(dp(10), dp(6), dp(10), dp(6)); maxWidth = dp(220)
+                    setPadding(dp(10), dp(6), dp(10), dp(6)); maxWidth = dp(220); lines += this
                     if (i == 0) setTypeface(null, Typeface.BOLD)
                 })
             })

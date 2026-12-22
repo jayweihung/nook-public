@@ -591,50 +591,120 @@ impl Root {
         cx.notify();
     }
 
-    /// 開著的檔是哪個設計（範例）的哪個檔；不屬於任何設計、範例的，設計名寫「本機檔」
+    /// 開著的檔是哪個設計（範例）的哪個檔；不屬於任何設計、範例的，設計名寫「本機檔」。
+    /// 沒開檔就照左欄選的範例、設計（檔名填它先開的那個），都沒選是 None
     pub(crate) fn chip_where(&self) -> Option<(String, String)> {
-        let p = self.chip.cur.as_ref()?.path();
-        Some(match self.chip.sim.src_of.get(p) {
-            Some((d, f)) => (d.clone(), f.clone()),
-            None => {
-                let d = (self.sim_design_of_wave(p).map(str::to_owned))
-                    .or_else(|| self.ex_here(p).map(|x| x.seen_name().to_owned()))
-                    .unwrap_or_else(|| nook_core::natasha::LOCAL_DESIGN.into());
-                (d, super::file_name(p))
+        let Some(p) = self.chip.cur.as_ref().map(|d| d.path()) else {
+            if let Some(x) = self.ex_picked() {
+                return Some((x.seen_name().into_owned(), x.first_name().to_owned()));
             }
+            let d = self.chip.sim.pick.clone()?;
+            let f = (self.sim_first_src(&d))
+                .or_else(|| self.sim_files(&d).first().map(|f| f.path.clone()))
+                .unwrap_or_else(|| nook_core::natasha::NO_FILE.into());
+            return Some((d, f));
+        };
+        Some(match self.chip.sim.src_of.get(p) {
+            Some((_, f)) => (self.chip_design(p)?, f.clone()),
+            None => (
+                (self.chip_design(p)).unwrap_or_else(|| nook_core::natasha::LOCAL_DESIGN.into()),
+                super::file_name(p),
+            ),
         })
     }
 
+    /// 這個檔是後端哪個設計、範例的；None 是使用者自己電腦上的檔（不知道從哪來的也算）
+    fn chip_design(&self, p: &Path) -> Option<String> {
+        (self.chip.sim.src_of.get(p).map(|(d, _)| d.clone()))
+            .or_else(|| self.sim_design_of_wave(p).map(str::to_owned))
+            .or_else(|| self.ex_here(p).map(|x| x.seen_name().into_owned()))
+    }
+
+    /// 晶片頁開著使用者自己電腦上的檔：Natasha 欄這時不連後端（#921）
+    pub(crate) fn chip_local(&self) -> Option<&Path> {
+        let p = self.chip.cur.as_ref()?.path();
+        self.chip_design(p).is_none().then_some(p)
+    }
+
     /// 給 Natasha：開著哪個設計的哪個檔、檔裡的內容（#838）。原始碼帶選的那行（那行的字當 selection），
-    /// 波形帶游標時間，版圖帶勾著的圖層；本機開的檔不屬於任何設計、範例，設計名寫「本機檔」
+    /// 波形帶游標時間，版圖帶勾著的圖層；本機開的檔不屬於任何設計、範例，設計名寫「本機檔」。
+    /// 左欄的模擬狀態、log、合成統計寫在內容前面（#919）；只選了範例沒開檔就寫明沒開
     pub(crate) fn chip_at(&self) -> Option<nook_core::natasha::ChipAt> {
-        let doc = self.chip.cur.as_ref()?;
+        use nook_core::chip_text::{unopened, with_note};
         let (design, file) = self.chip_where()?;
+        let sim = self.sim_tell(&design);
         let mut at = nook_core::natasha::ChipAt {
             design,
             file,
             ..Default::default()
         };
-        let text = match doc {
+        let Some(doc) = self.chip.cur.as_ref() else {
+            let x = self.ex_picked();
+            let files: Vec<String> = match x {
+                Some(x) => x.files.iter().map(|f| f.name.clone()).collect(),
+                None => (self.sim_files(&at.design).iter())
+                    .map(|f| f.path.clone())
+                    .collect(),
+            };
+            at.text = with_note(x, true, sim, |_| Some(unopened(files.into_iter())));
+            return Some(at);
+        };
+        match doc {
             super::Doc::Src(s) => {
                 at.line = s.picked().map(|r| *r.start() as u32 + 1);
                 at.selection = (s.picked_text())
                     .map(|l| l.trim().to_owned())
                     .filter(|l| !l.is_empty());
-                Some(s.tell(&self.chip.src_scroll))
             }
             super::Doc::Wave(o) => {
                 at.wave_at = o.cursor.map(|c| nook_core::wave::fmt_time(o.scale, c));
-                o.tell()
             }
-            super::Doc::Gds(g) => {
-                at.layers = g.shown_layers();
-                Some(g.tell())
-            }
-            super::Doc::Sch(s) => Some(s.tell()),
-        };
-        at.text = nook_core::chip_text::with_note(self.ex_here(doc.path()).as_deref(), text);
+            super::Doc::Gds(g) => at.layers = g.shown_layers(),
+            super::Doc::Sch(_) => {}
+        }
+        // 主控台、「我的設計」點開的原始碼不是從範例開的：左欄點開的就是這個設計的範例，一樣帶它的說明
+        let x = self.ex_here(doc.path()).or_else(|| {
+            (self.ex_picked().filter(|x| x.seen_name() == at.design))
+                .map(std::borrow::Cow::Borrowed)
+        });
+        at.text = with_note(x.as_deref(), true, sim, |max| match doc {
+            super::Doc::Src(s) => Some(s.tell(&self.chip.src_scroll, max)),
+            super::Doc::Wave(o) => o.tell(max),
+            super::Doc::Gds(g) => Some(g.tell(max)),
+            super::Doc::Sch(s) => Some(s.tell(max)),
+        });
         Some(at)
+    }
+
+    /// 給 Natasha 的模擬那塊：狀態、列出來的幾筆、展開的 log 和合成統計、畫面上寫的錯。
+    /// 左欄看得到才帶（窄視窗開了檔就收起來）；正在看的就是這個設計（`design`）時收起來也帶
+    fn sim_tell(&self, design: &str) -> Option<String> {
+        use nook_core::chip_text::{sim, Console, Sim};
+        let c = &self.chip;
+        let s = &c.sim;
+        let side = c.cur.is_none() || self.main_w >= super::SIDE_MIN_W;
+        let pick = s.pick.as_deref().filter(|p| {
+            *p == design || side && (self.ex_shows_sim(p) || !self.ex_designs().contains(p))
+        });
+        let shown = if s.more { usize::MAX } else { RECENT };
+        // `chip.note` 不帶：開自己電腦上的檔失敗時，那行寫著本機的檔名，畫面卻還停在家裡的設計（#921）
+        let notes = [
+            s.note.as_deref().filter(|_| side),
+            self.ex_note().filter(|_| side),
+        ];
+        sim(&Sim {
+            design: pick.unwrap_or_default(),
+            worker: s.worker.as_ref(),
+            starting: pick.is_some() && s.starting,
+            notes: notes.into_iter().flatten().collect(),
+            runs: pick.map_or(&[], |_| &s.runs[..s.runs.len().min(shown)]),
+            log: s.log.as_ref().map(|l| Console {
+                id: &l.id,
+                log: &l.log,
+                err: l.err.as_deref(),
+                synth: l.synth.as_ref(),
+            }),
+        })
     }
 
     /// 這個原始碼檔所屬設計開過的波形（沒有就不能點訊號名）
@@ -1041,9 +1111,8 @@ impl Root {
                 .iter()
                 .enumerate()
                 .map(|(i, l)| {
-                    let low = l.to_ascii_lowercase();
-                    let bad = low.contains("error") || low.contains("fatal");
-                    let warn = !bad && low.contains("warning");
+                    let bad = eda::log_bad(l);
+                    let warn = !bad && l.to_ascii_lowercase().contains("warning");
                     let line = div()
                         .id(SharedString::from(format!("sim-log-{}-{i}", c.id)))
                         .whitespace_normal()

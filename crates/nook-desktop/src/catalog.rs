@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 use nook_core::api::{ApiError, Domains, LibraryBook};
 use nook_core::cache::BookKind;
+use nook_core::natasha::VISIBLE_MAX;
 use nook_core::shelf::{self, Filter, LibraryList};
 
 use crate::shelf::{board, book_title, book_w, columns, cover_h, BOOK_R, GAP, INSET};
@@ -306,6 +307,21 @@ impl Root {
                 }))
                 .into_any_element(),
         ]
+    }
+
+    /// 圖書館畫面上的書名，照分組的順序（給 Natasha 的 visible）
+    pub(crate) fn catalog_titles(&self) -> Vec<String> {
+        let c = &self.catalog;
+        let Some(Books::Ready(list)) = &c.books else {
+            return Vec::new();
+        };
+        let domains = c.domains.as_ref().map_or(&[][..], |d| &d.domains[..]);
+        shelf::library_groups(&list.books, domains, &c.filter)
+            .into_iter()
+            .flat_map(|(_, books)| books)
+            .take(VISIBLE_MAX)
+            .map(|b| b.title().to_owned())
+            .collect()
     }
 
     pub(crate) fn catalog_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {

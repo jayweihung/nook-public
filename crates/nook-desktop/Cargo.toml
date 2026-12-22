@@ -23,6 +23,8 @@ nook-core = { path = "../nook-core" }
 qt-auth = { path = "../../vendor/common/crates/auth", package = "common-auth" }
 # Natasha 人物（wgpu 離屏畫，換成 gpui 的圖）
 nook-draw = { path = "../nook-draw" }
+nook-local = { path = "../nook-local" }
+nook-herdr = { path = "../nook-herdr" }
 # Wiki 關係圖：nook-draw 出的 qt-chart Prim 畫到 gpui（qt-desktop 共用）
 qt-chart-gpui = { path = "../../vendor/common/crates/chart-gpui", package = "common-chart-gpui" }
 # 畫好的一幀包成 gpui 的 RenderImage（gpui 已經帶了這版）

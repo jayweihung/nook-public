@@ -159,7 +159,7 @@ public final class NativeNook {
     public static native byte[] mediaThumb(String url);
     /** 整理進 wiki：what 是 start／cancel（id 是建議的編號）、ingest（id 是 video_id）。錯誤或 null（會連網） */
     public static native String mediaWiki(String what, String id);
-    /** 開一集（前一集忘掉）：{"id","title","source","url","web","start","dur","subs","cues":[[開始 ms,長度 ms,文字,廣告,中譯|null,[[字從哪,到哪,幾時念 ms,第幾個重點詞|-1]]]],"terms":[[重點詞,詞性,中文]]|null,"paged":整理進 wiki 了,"study":聽力教材|null（格式看 nook-jni media.rs 的 study）} */
+    /** 開一集（前一集忘掉）：{"id","title","source","url","web","start","dur","subs","cues":[[開始 ms,長度 ms,文字,廣告,中譯|null,[[字從哪,到哪,幾時念 ms,第幾個重點詞|-1]]]],"terms":[[重點詞,詞性,中文]]|null,"paged":整理進 wiki 了,"page":這集自己的 wiki 頁|null,"study":聽力教材|null（格式看 nook-jni media.rs 的 study）} */
     public static native String mediaOpen(String videoId);
     /** 正在播的那集第 i 個詞的單字圖，等比放進 w×h 像素的 PNG；沒有、畫不出來是 null（不連網，但要一點時間） */
     public static native byte[] mediaFigure(int i, int w, int h);
@@ -260,8 +260,10 @@ public final class NativeNook {
     public static native byte[] chipWave(double w, double h, double dpr);
     /** 第 n 張黑板的圖，等比放進 w×h 像素的 PNG；沒有是 null（不連網，但要一點時間） */
     public static native byte[] lessonFigure(int n, int w, int h);
+    /** 舉手那題（id）的回答裡老師畫的圖，同 lessonFigure */
+    public static native byte[] lessonHandFigure(long id, int w, int h);
     /** 她的回答切成幾塊（不連網，UI 執行緒可叫）：{"blocks":[{"text","spans":[[開始,結束,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]} */
-    public static native String natashaRich(String md);
+    public static native String natashaRich(String md, int from, int to);
     public static native String spot(String url);
     /** 她以前的一則回答切成念稿的句子（["…"]，跟念新回答同一套切法），不連網、不動正在念的那輪 */
     public static native String natashaSentences(String body);

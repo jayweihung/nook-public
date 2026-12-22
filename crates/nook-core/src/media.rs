@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::api::{check, copy_limited, lenient_vec, utc_now, ApiError, Client, Result};
+use crate::natasha::VISIBLE_MAX;
 
 /// 播放中多久存一次位置（同網頁 SAVE_INTERVAL_MS）
 pub const SAVE_EVERY_MS: i64 = 5_000;
@@ -111,13 +112,27 @@ pub fn wiki_routed(a: &Asset) -> Option<String> {
     Some(a.wiki_routed.as_ref()?.line(&[]))
 }
 
-/// 同 [`wiki_badge`]，書也用這個
+/// 排隊、整理中做到哪（後端算好的一句，#906）：「Wiki：前面還有 3 件」「Wiki：已寫 2 頁，1 頁進了 wiki」；沒給就沒有
+pub fn wiki_step(a: &Asset) -> Option<String> {
+    step_line(a.wiki_status.as_deref(), a.wiki_progress.as_ref())
+}
+
+/// 同 [`wiki_step`]，書也用這個
+pub(crate) fn step_line(
+    status: Option<&str>,
+    progress: Option<&serde_json::Value>,
+) -> Option<String> {
+    let label = progress?.get("label")?.as_str()?.trim();
+    (wiki_running(status) && !label.is_empty()).then(|| format!("Wiki：{label}"))
+}
+
 /// 還沒排過、或上次整理失敗（W ✗）的才能再排：後端 /knowledge/wiki/ingest 只把排隊中、整理中、待指定的回原本那筆，
 /// 失敗的會重排一筆新的（不然失敗的書、影片就沒有按鈕能重來，#692 行動 64）
 pub(crate) fn can_queue(status: Option<&str>) -> bool {
     matches!(status, None | Some("failed"))
 }
 
+/// 同 [`wiki_badge`]，書也用這個
 pub(crate) fn wiki_label(
     status: Option<&str>,
     progress: Option<&serde_json::Value>,
@@ -265,6 +280,26 @@ impl Lesson {
                 i.svg = None;
             }
         }
+    }
+
+    /// 教材開著時給 Natasha 的 [`Seeing::visible`](crate::natasha::Seeing)：單字、重點句各一條。
+    /// 放不下時重點句先留 20 條的位置，單字用剩下的
+    pub fn seen(&self) -> Vec<String> {
+        let words = VISIBLE_MAX - self.key_sentences.len().min(20);
+        let words = self.vocab.iter().take(words).map(|t| {
+            let pos = Some(t.pos.trim()).filter(|p| !p.is_empty());
+            let pos = pos.map_or(String::new(), |p| format!("（{p}）"));
+            format!("單字：{}{pos} {}", t.word.trim(), t.zh.trim())
+                .trim_end()
+                .to_owned()
+        });
+        let keys = self.key_sentences.iter().map(|s| {
+            let zh = s.zh.as_deref().unwrap_or("");
+            format!("重點句：{} {}", s.en.trim(), zh.trim())
+                .trim_end()
+                .to_owned()
+        });
+        words.chain(keys).take(VISIBLE_MAX).collect()
     }
 }
 
@@ -1101,6 +1136,32 @@ pub fn cue_replay(cues: &[Cue], ms: i64) -> Option<i64> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn 教材給_natasha_的_單字和重點句都排得進() {
+        let l = |words: usize, keys: usize| -> Lesson {
+            serde_json::from_value(serde_json::json!({
+                "vocab": (0..words).map(|i| serde_json::json!({"word": format!("w{i}"), "pos": "n.", "zh": "字"})).collect::<Vec<_>>(),
+                "key_sentences": (0..keys).map(|i| serde_json::json!({"en": format!("S{i}."), "zh": "句"})).collect::<Vec<_>>(),
+            }))
+            .unwrap()
+        };
+        assert_eq!(l(1, 1).seen(), ["單字：w0（n.） 字", "重點句：S0. 句"]);
+        let count = |v: Vec<String>| {
+            let words = v.iter().filter(|x| x.starts_with("單字")).count();
+            (words, v.len() - words)
+        };
+        assert_eq!(count(l(80, 8).seen()), (42, 8));
+        assert_eq!(count(l(80, 40).seen()), (30, 20));
+        assert_eq!(count(l(5, 60).seen()), (5, 45));
+        assert_eq!(count(l(0, 0).seen()), (0, 0));
+        // 沒有詞性、中文的不留空括號
+        let bare: Lesson = serde_json::from_value(serde_json::json!({
+            "vocab": [{"word": "cat"}], "key_sentences": [{"en": "Hi."}],
+        }))
+        .unwrap();
+        assert_eq!(bare.seen(), ["單字：cat", "重點句：Hi."]);
+    }
+
     // mutation：跳句也停、廣告句也停、循環中也停、念過句尾沒停 → 紅
     #[test]
     fn shadow_stops_after_each_line() {
@@ -1667,6 +1728,14 @@ mod tests {
         ] {
             assert_eq!(badge(Some("processing"), prog).unwrap(), want);
         }
+        let step = |s, l: serde_json::Value| wiki_step(&w(s, serde_json::json!({ "label": l })));
+        let l = || serde_json::json!("前面還有 3 件");
+        assert_eq!(step(Some("pending"), l()).unwrap(), "Wiki：前面還有 3 件");
+        assert!(step(Some("processing"), l()).is_some());
+        assert_eq!(step(Some("done"), l()), None, "做完了不留舊的那句");
+        assert_eq!(step(Some("pending"), serde_json::json!(" ")), None);
+        assert_eq!(step(Some("pending"), serde_json::json!(3)), None);
+        assert_eq!(wiki_step(&w(Some("pending"), null.clone())), None);
         let done = w(Some("done"), null.clone());
         assert_eq!(wiki_badge(&done).unwrap(), "W ✓");
         assert_eq!(done.wiki_page(), Some("media/x"));

@@ -12,6 +12,8 @@ mod icons;
 mod lesson;
 mod library;
 mod links;
+mod local_natasha;
+mod local_wiki;
 mod login;
 mod media;
 mod natasha;
@@ -281,6 +283,7 @@ struct Root {
     _tab: Subscription,
     links: links::Links,
     wiki_src: wiki_src::WikiSrc,
+    local: local_wiki::Local,
     /// 書庫那塊的閱讀器頁面（原生 webview，蓋在 gpui 畫的東西上面）
     web: web::Slot,
     media: media::Media,
@@ -446,6 +449,7 @@ impl Root {
             _tab,
             links: links::Links::default(),
             wiki_src: wiki_src::WikiSrc::default(),
+            local: Default::default(),
         };
         root.load_shelf(cx);
         root.links_check(cx);
@@ -1563,7 +1567,10 @@ impl Root {
         if s == Section::Media && self.media_unloaded() {
             self.load_media(cx);
         }
-        if s == Section::Wiki && self.wiki_unloaded() {
+        if s == Section::Wiki {
+            self.local_default();
+        }
+        if s == Section::Wiki && !self.wiki_local() && self.wiki_unloaded() {
             self.wiki_start(cx);
         }
         if s == Section::Settings {
@@ -1779,7 +1786,9 @@ impl Render for Root {
         }
         let full = self.media_full() || self.read_full(window);
         let in_wiki = self.section == Section::Wiki;
-        let wiki_bar = (in_wiki && self.api.is_some()).then(|| self.wiki_bar(t, window, cx));
+        self.local_moved(window, cx);
+        let wiki_bar = (in_wiki && self.api.is_some() && !self.wiki_local())
+            .then(|| self.wiki_bar(t, window, cx));
         let in_catalog = in_library && self.catalog.shown && self.api.is_some();
         let catalog_bar = (in_catalog && self.mine.is_none() && self.reading.is_none())
             .then(|| self.catalog_bar(window, cx));
@@ -1810,6 +1819,7 @@ impl Render for Root {
         let side = open && self.section != Section::Natasha && !full;
         let natasha_w = self.pane_w(&split::NATASHA);
         self.main_w = room - if side && dock { natasha_w } else { 0. };
+        self.local_prepare(cx);
         let natasha_page = (self.section == Section::Natasha).then(|| {
             let h = theme::unpx(window.viewport_size().height) - TITLE_H;
             self.natasha_body(self.main_w + 64., h, t, window, cx)
@@ -2058,6 +2068,7 @@ impl Render for Root {
                             self.hot.as_ref().filter(|_| in_hot && self.api.is_some()),
                             |d, h| d.w_full().gap(px(8.)).children(self.hot_bar(h, t, cx)),
                         )
+                        .when(in_wiki, |d| d.child(self.local_tabs(t, cx)))
                         .when_some(wiki_bar, |d, bar| d.w_full().gap(px(8.)).children(bar))
                         .when(in_media && self.api.is_some(), |d| {
                             d.w_full()
@@ -2082,9 +2093,10 @@ impl Render for Root {
                                         .on_click(cx.listener(|r, _, _, cx| r.load_media(cx)))
                                 }))
                         })
-                        .when(in_library && self.api.is_some(), |d| {
+                        .when(in_library, |d| {
                             let mine = self.mine.is_some();
                             let src = self.wiki_src.tab;
+                            let signed = self.api.is_some();
                             d.child(
                                 ui::well(t)
                                     .child(
@@ -2098,27 +2110,48 @@ impl Render for Root {
                                             cx.listener(|r, _, _, cx| r.show_mine(false, cx)),
                                         ),
                                     )
-                                    // Wiki 的另外兩種來源（#769）：GitHub repo、網站
-                                    .children(["repo", "site"].into_iter().map(|k| {
-                                        ui::tab(
-                                            ("tab-src", (k == "site") as usize),
-                                            nook_core::wiki_sources::tab_label(k),
-                                            src == Some(k),
-                                            t,
-                                        )
-                                        .on_click(
-                                            cx.listener(move |r, _, _, cx| r.show_wiki_src(k, cx)),
-                                        )
-                                    }))
-                                    .child(
-                                        ui::tab("tab-catalog", "圖書館", !mine && in_catalog, t)
+                                    // Wiki 的另外幾種來源：GitHub repo、網站（#769），這台電腦的文件（#921）。
+                                    // 沒登入只有看得到這台電腦的那兩種
+                                    .children(
+                                        [
+                                            ("repo", nook_core::wiki_sources::tab_label("repo")),
+                                            ("site", nook_core::wiki_sources::tab_label("site")),
+                                            ("doc", "文件"),
+                                        ]
+                                        .into_iter()
+                                        .filter(|(k, _)| signed || *k != "site")
+                                        .map(
+                                            |(k, label)| {
+                                                ui::tab(
+                                                    SharedString::from(k),
+                                                    label,
+                                                    src == Some(k),
+                                                    t,
+                                                )
+                                                .on_click(cx.listener(move |r, _, _, cx| {
+                                                    r.show_wiki_src(k, cx)
+                                                }))
+                                            },
+                                        ),
+                                    )
+                                    .when(signed, |d| {
+                                        d.child(
+                                            ui::tab(
+                                                "tab-catalog",
+                                                "圖書館",
+                                                !mine && in_catalog,
+                                                t,
+                                            )
                                             .on_click(
                                                 cx.listener(|r, _, _, cx| r.show_catalog(cx)),
                                             ),
-                                    )
-                                    .child(ui::tab("tab-mine", "我的劃線", mine, t).on_click(
-                                        cx.listener(|r, _, _, cx| r.show_mine(true, cx)),
-                                    )),
+                                        )
+                                        .child(
+                                            ui::tab("tab-mine", "我的劃線", mine, t).on_click(
+                                                cx.listener(|r, _, _, cx| r.show_mine(true, cx)),
+                                            ),
+                                        )
+                                    }),
                             )
                         })
                         // 開著 Natasha、視窗窄時放不下：搜尋框那組換到下一行，不要把框壓扁

@@ -11,6 +11,7 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::component::{Icon, Selectable, Sizable};
 use gpui_kit::{
     div, hsla, point, prelude::*, rgb, rgba, Anchor, App, BoxShadow, Div, ElementId, FontWeight,
@@ -338,6 +339,30 @@ pub fn sort_menu(
             }
             menu
         })
+}
+
+/// 捲動區右邊加一條一直看得到、可以直接拉的捲軸；`body` 要自己填滿（`size_full`）、自己捲。
+/// 捲軸畫在頁面右邊的留白，不蓋到內容
+pub fn with_scrollbar<H: ScrollbarHandle + Clone>(
+    id: &'static str,
+    handle: &H,
+    body: impl IntoElement,
+) -> Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        .relative()
+        .mr(px(-16.))
+        .pr(px(16.))
+        .child(body)
+        .child(
+            div().absolute().inset_0().child(
+                Scrollbar::vertical(handle)
+                    .id(id)
+                    .mode(ScrollbarMode::Always)
+                    .viewport_from_layout(),
+            ),
+        )
 }
 
 /// 閱讀頁的鍵盤捲動：PageDown／空白往下一頁、PageUp／Shift＋空白往上、Home／End 到頭尾。

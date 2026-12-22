@@ -1,0 +1,1188 @@
+//! 「這台電腦」的 Wiki 和館藏的本機資料夾（#921）：讀寫都只在這台，給不能離開公司電腦的文件和程式碼用。
+//! 這個畫面手上沒有連後端的東西，自己也不連網；站內圖從資料夾讀，外站的圖不拿，外面的連結問過才開。
+//! 讀檔在 nook_local，排版跟家裡的 Wiki 共用（wiki.rs 的 Body、Tree）。整理由本機 Herdr 的編纂格做，
+//! 兩邊靠 Wiki 資料夾裡的 sources.md 接起來。crates/nook-core/tests/local_wiki.rs 檢查這個檔沒有連後端。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::TextSelection;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
+use gpui_kit::{
+    div, prelude::*, rgb, AnyElement, ClipboardItem, Context, Entity, EventEmitter, FontWeight,
+    PathPromptOptions, ScrollHandle, SharedString, Subscription, Task, Window,
+};
+use nook_core::wiki::{self, Node};
+use nook_core::wiki_read;
+use nook_core::wiki_sources::{Badge, Look};
+use nook_local::sources::{self, Kind, Source, State};
+use nook_local::{front::Ref, Found, Index, Vault};
+
+use crate::settings::{card, row};
+use crate::theme::{self, px, tx, Tokens};
+use crate::wiki::{
+    column, image_format, load_scale, save_scale, svg_images, toc, tree_list, Body, Maths, Tree,
+    PAGE_MAX_W, SCALE_MAX, SCALE_MIN, SCALE_STEP, THREE_COLS_W,
+};
+use crate::{ui, Root, Section};
+
+/// 本機編纂隨時會寫檔：看得到的時候隔幾秒看一次有沒有變
+const EVERY: Duration = Duration::from_secs(5);
+
+/// 選的 Wiki 資料夾記在這台（書的快取資料夾旁邊，不漫遊）
+fn place_file() -> Option<PathBuf> {
+    Some(
+        nook_core::cache::default_dir()
+            .ok()?
+            .parent()?
+            .join("local-wiki.txt"),
+    )
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
+}
+
+/// 記過、現在打得開的 Wiki 資料夾
+pub(crate) fn saved() -> Option<Vault> {
+    let p = std::fs::read_to_string(place_file()?).ok()?;
+    Vault::open(Path::new(p.trim())).ok()
+}
+
+struct Shown {
+    slug: String,
+    title: SharedString,
+    sections: Vec<wiki::Section>,
+    figs: Arc<Vec<Arc<gpui_kit::Image>>>,
+    maths: Arc<Maths>,
+    imgs: Arc<HashMap<String, Arc<gpui_kit::Image>>>,
+    backlinks: Vec<(String, String)>,
+    tags: Vec<String>,
+    updated: String,
+    refs: Vec<Ref>,
+}
+
+/// 給 Root：館藏按了「看 Wiki」
+pub(crate) struct Open;
+
+pub(crate) struct LocalWiki {
+    vault: Option<Vault>,
+    index: Arc<Index>,
+    tree: Vec<Node>,
+    list: Vec<Source>,
+    open: HashSet<String>,
+    page: Option<Shown>,
+    trail: Vec<String>,
+    query: Option<(Entity<InputState>, Subscription)>,
+    hits: Option<(SharedString, Vec<Found>)>,
+    note: Option<SharedString>,
+    /// 頁裡的外部連結：問過才用瀏覽器開
+    outside: Option<String>,
+    /// 按了「移除」，等再按一次
+    removing: Option<String>,
+    charts: crate::chart::Charts,
+    scroll: ScrollHandle,
+    scale: u32,
+    /// 換頁、換資料夾、搜尋加一：慢回來的舊結果不蓋新的
+    seq: u64,
+    /// 看得到才看檔案有沒有變；中間內容區多寬。Root 每次畫的時候寫
+    pub(crate) live: bool,
+    pub(crate) main_w: f32,
+    _tick: Task<()>,
+}
+
+impl EventEmitter<Open> for LocalWiki {}
+
+impl Tree for LocalWiki {
+    fn toggle(&mut self, slug: &str) {
+        if !self.open.remove(slug) {
+            self.open.insert(slug.to_owned());
+        }
+    }
+    fn open(&mut self, slug: String, cx: &mut Context<Self>) {
+        self.show(slug, true, cx);
+    }
+    fn jump(&mut self, part: usize) {
+        self.scroll.scroll_to_top_of_item(part);
+    }
+}
+
+impl LocalWiki {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let tick = cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(EVERY).await;
+            let again = this.update(cx, |v: &mut Self, cx| {
+                if v.live {
+                    v.rescan(cx);
+                }
+            });
+            if again.is_err() {
+                break;
+            }
+        });
+        let mut v = LocalWiki {
+            vault: saved(),
+            index: Default::default(),
+            tree: Vec::new(),
+            list: Vec::new(),
+            open: HashSet::new(),
+            page: None,
+            trail: Vec::new(),
+            query: None,
+            hits: None,
+            note: None,
+            outside: None,
+            removing: None,
+            charts: Default::default(),
+            scroll: ScrollHandle::new(),
+            scale: load_scale(),
+            seq: 0,
+            live: false,
+            main_w: 0.,
+            _tick: tick,
+        };
+        v.rescan(cx);
+        v
+    }
+
+    /// 背景走一遍資料夾；有變才換，開著的那頁重讀、留在原來的位置
+    fn rescan(&mut self, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        let old = self.index.clone();
+        cx.spawn(async move |this, cx| {
+            let v = vault.clone();
+            let (idx, list) = cx
+                .background_executor()
+                .spawn(async move { (v.scan(Some(&old)), sources::load(&v)) })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                if me.vault.as_ref().map(Vault::root) != Some(vault.root()) {
+                    return;
+                }
+                match list {
+                    Ok(l) if l != me.list => {
+                        me.list = l;
+                        cx.notify();
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        me.note = Some(e.into());
+                        cx.notify();
+                    }
+                }
+                if *me.index == idx && !me.tree.is_empty() {
+                    return;
+                }
+                let entries: BTreeMap<String, wiki::Entry> = (idx.pages.iter())
+                    .map(|(s, m)| {
+                        let e = wiki::Entry {
+                            title: m.title.clone(),
+                            tags: m.tags.clone(),
+                            file: m.file.clone(),
+                            minutes: 0,
+                        };
+                        (s.clone(), e)
+                    })
+                    .collect();
+                me.tree = wiki::tree(&entries);
+                me.index = Arc::new(idx);
+                match me.page.as_ref().map(|p| p.slug.clone()) {
+                    Some(s) if me.index.pages.contains_key(&s) => me.load(s, true, cx),
+                    Some(_) => me.page = None,
+                    None => {}
+                }
+                if me.page.is_none() {
+                    // 首頁還沒寫就開第一頁
+                    let first = (me.index.pages.contains_key("").then(String::new))
+                        .or_else(|| me.index.pages.keys().next().cloned());
+                    if let Some(s) = first {
+                        me.load(s, false, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 開一頁；push：現在這頁放進返回的清單
+    pub(crate) fn show(&mut self, slug: String, push: bool, cx: &mut Context<Self>) {
+        if push {
+            if let Some(cur) = self.page.as_ref().filter(|p| p.slug != slug) {
+                self.trail.push(cur.slug.clone());
+            }
+        }
+        self.hits = None;
+        self.note = None;
+        self.outside = None;
+        self.load(slug, false, cx);
+    }
+
+    fn load(&mut self, slug: String, stay: bool, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        let idx = self.index.clone();
+        self.seq += 1;
+        let seq = self.seq;
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move {
+                    let p = vault.page(&idx, &slug)?;
+                    let (md, figs, maths) = wiki::prepare(&p.markdown, &p.targets, &HashMap::new());
+                    let mut imgs = HashMap::new();
+                    for (url, path) in wiki::images(&md, &p.dir) {
+                        // images 給的是 `/wiki/<從 Wiki 資料夾算起>`
+                        let b = (path.strip_prefix("/wiki/")).and_then(|r| vault.image(r).ok());
+                        if let Some((f, b)) = b.and_then(|b| Some((image_format(&b)?, b))) {
+                            imgs.insert(url, Arc::new(gpui_kit::Image::from_bytes(f, b)));
+                        }
+                    }
+                    Ok::<_, String>(Shown {
+                        sections: wiki::sections(&md),
+                        maths: Maths::new(maths),
+                        figs: svg_images(figs),
+                        imgs: Arc::new(imgs),
+                        title: p.title.into(),
+                        slug: p.slug,
+                        backlinks: p.backlinks,
+                        tags: p.front.tags,
+                        updated: p.front.updated,
+                        refs: p.front.refs,
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                if me.seq != seq {
+                    return;
+                }
+                match got {
+                    Ok(p) => {
+                        me.charts.clear();
+                        if !stay {
+                            me.open.extend(wiki::ancestors(&p.slug));
+                            me.open.insert(p.slug.clone());
+                            me.scroll.set_offset(Default::default());
+                        }
+                        me.page = Some(p);
+                    }
+                    Err(e) => me.note = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = self.trail.pop() {
+            self.show(s, false, cx);
+        }
+    }
+
+    /// 頁裡的連結：[[頁]] 開那頁；https 先問；其他不理
+    pub(crate) fn link(&mut self, url: &str, cx: &mut Context<Self>) {
+        if let Some(slug) = wiki::link_slug(url) {
+            self.show(slug.to_owned(), true, cx);
+        } else if (url.get(..8)).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+            self.outside = Some(url.to_owned());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn search(&mut self, q: String, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        if q.trim().is_empty() {
+            self.hits = None;
+            return cx.notify();
+        }
+        let idx = self.index.clone();
+        self.seq += 1;
+        let seq = self.seq;
+        cx.spawn(async move |this, cx| {
+            let text = q.clone();
+            let hits = cx
+                .background_executor()
+                .spawn(async move { vault.search(&idx, &text) })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                if me.seq == seq {
+                    me.hits = Some((q.into(), hits));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// ⌘K 比對用：頁名、標題
+    pub(crate) fn titles(&self) -> impl Iterator<Item = (&str, &str)> {
+        (self.index.pages.iter()).map(|(s, m)| (s.as_str(), m.title.as_str()))
+    }
+
+    // ---- 給 Natasha 欄 ----
+
+    pub(crate) fn root(&self) -> Option<PathBuf> {
+        self.vault.as_ref().map(|v| v.root().to_owned())
+    }
+
+    pub(crate) fn shown(&self) -> Option<String> {
+        self.vault.as_ref().map(Vault::shown)
+    }
+
+    pub(crate) fn pages(&self) -> Arc<Index> {
+        self.index.clone()
+    }
+
+    /// 開著哪個檔、捲到哪一小節；在看搜尋結果時沒有
+    pub(crate) fn place_now(&self) -> (Option<String>, Option<String>) {
+        let Some(p) = self.page.as_ref().filter(|_| self.hits.is_none()) else {
+            return (None, None);
+        };
+        let part = self.scroll.top_item().saturating_sub(1);
+        (
+            self.index.pages.get(&p.slug).map(|m| m.file.clone()),
+            wiki_read::place(&p.sections, part),
+        )
+    }
+
+    /// 離開本機 Wiki：搜尋的字和結果清掉
+    fn leave(&mut self) {
+        self.live = false;
+        self.query = None;
+        self.hits = None;
+        self.outside = None;
+        self.note = None;
+    }
+
+    pub(crate) fn key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) -> bool {
+        let took = ui::page_keys(&self.scroll, key, shift);
+        if took {
+            cx.notify();
+        }
+        took
+    }
+
+    // ---- 資料夾和來源 ----
+
+    /// 換一個 Wiki 資料夾（沒有就建），記在這台
+    fn place(&mut self, dir: &Path, cx: &mut Context<Self>) -> Result<Vault, String> {
+        let v = Vault::create(dir)?;
+        if let Some(p) = place_file() {
+            if let Some(d) = p.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            std::fs::write(&p, v.shown()).map_err(|e| format!("記不住這個資料夾：{e}"))?;
+        }
+        self.vault = Some(v.clone());
+        self.index = Default::default();
+        self.tree.clear();
+        self.list.clear();
+        self.open.clear();
+        self.trail.clear();
+        self.page = None;
+        self.hits = None;
+        self.seq += 1;
+        self.rescan(cx);
+        Ok(v)
+    }
+
+    /// 沒選過就用家目錄的 nook-wiki
+    fn vault_or_new(&mut self, cx: &mut Context<Self>) -> Result<Vault, String> {
+        match &self.vault {
+            Some(v) => Ok(v.clone()),
+            None => {
+                let dir = home().ok_or("找不到家目錄，請先選 Wiki 資料夾")?;
+                self.place(&dir.join("nook-wiki"), cx)
+            }
+        }
+    }
+
+    fn pick(
+        &mut self,
+        prompt: &'static str,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) -> Result<(), String> + 'static,
+    ) {
+        let got = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = got.await else {
+                return;
+            };
+            let Some(p) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |me, cx| {
+                me.note = then(me, p, cx).err().map(Into::into);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn pick_place(&mut self, cx: &mut Context<Self>) {
+        self.pick("用這個資料夾放 Wiki", cx, |me, p, cx| {
+            me.place(&p, cx).map(|_| ())
+        });
+    }
+
+    fn pick_source(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        self.pick("加這個資料夾", cx, move |me, p, cx| {
+            let v = me.vault_or_new(cx)?;
+            sources::add(&v, kind, &p, home().as_deref())?;
+            me.reload(&v)
+        });
+    }
+
+    fn reload(&mut self, v: &Vault) -> Result<(), String> {
+        self.list = sources::load(v)?;
+        Ok(())
+    }
+
+    fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&Vault) -> Result<(), String>) {
+        let Some(v) = self.vault.clone() else { return };
+        self.removing = None;
+        self.note = f(&v).and_then(|_| self.reload(&v)).err().map(Into::into);
+        cx.notify();
+    }
+
+    // ---- 畫 ----
+
+    fn muted(t: &Tokens) -> gpui_kit::Div {
+        div().text_size(tx(12.)).text_color(rgb(t.muted))
+    }
+
+    fn badge(s: &Source, t: &Tokens) -> gpui_kit::Div {
+        let look = match s.state {
+            State::Waiting => Look::Waiting,
+            State::Running => Look::Running,
+            State::Done => Look::Done,
+            State::Off => Look::Off,
+        };
+        let text = s.state.label().to_owned();
+        Root::wiki_src_badge(
+            &Badge {
+                text,
+                look,
+                frac: None,
+            },
+            t,
+        )
+    }
+
+    /// 館藏「原始碼」「文件」分頁的本機資料夾；`home` 是同一頁上面還有家裡的清單
+    pub(crate) fn sources_view(
+        &mut self,
+        kind: Kind,
+        home: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mine: Vec<Source> = (self.list.iter())
+            .filter(|s| s.kind == kind)
+            .cloned()
+            .collect();
+        let n = mine.len();
+        let rows: Vec<_> = (mine.into_iter().enumerate())
+            .map(|(i, s)| self.source_row(i, s, t, cx))
+            .collect();
+        let add = row(t, n == 0)
+            .child(Self::muted(t).flex_1().min_w_0().child(match kind {
+                Kind::Code => "選一個放程式碼的資料夾，只讀不改",
+                Kind::Doc => {
+                    "選一個放 PDF、md、txt 的資料夾，只讀不改；Word、PowerPoint 請先另存成 PDF"
+                }
+            }))
+            .child(
+                Button::new(("lsrc-add", kind as usize))
+                    .small()
+                    .icon(Lucide::FolderPlus)
+                    .label("加資料夾")
+                    .on_click(cx.listener(move |me, _, _, cx| me.pick_source(kind, cx))),
+            );
+        let place = self.vault.as_ref().map(Vault::shown);
+        let waiting = (self.list.iter()).any(|s| s.kind == kind && s.state == State::Waiting);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .when(home, |d| d.pt(px(12.)).child(ui::heading("這台電腦的資料夾")))
+            .child(Self::muted(t).child(
+                "只在這台：資料夾、檔名和整理出來的 Wiki 都不會傳出去，別台和手機看不到",
+            ))
+            .child(card(t).children(rows).child(add))
+            .when(waiting, |d| {
+                d.child(Self::muted(t).child(
+                    "等整理的：在 Herdr 的 Agents 面板把「本機 Wiki 編纂」拖進 space，資料夾選下面這個，跟它說「開始整理」",
+                ))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(Self::muted(t).min_w_0().child(match &place {
+                        Some(p) => format!("Wiki 寫在 {p}"),
+                        None => "Wiki 會寫在家目錄的 nook-wiki".into(),
+                    }))
+                    .children(place.map(|p| {
+                        Button::new(("lsrc-copy", kind as usize))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .label("複製路徑")
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(p.clone()))
+                            })
+                    }))
+                    .child(
+                        Button::new(("lsrc-place", kind as usize))
+                            .ghost()
+                            .xsmall()
+                            .label("換地方")
+                            .on_click(cx.listener(|me, _, _, cx| me.pick_place(cx))),
+                    ),
+            )
+            .children((self.note.clone()).map(|n| div().text_color(rgb(t.warn)).child(n)))
+            .into_any_element()
+    }
+
+    fn source_row(&self, i: usize, s: Source, t: &Tokens, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let id = |what: &str| SharedString::from(format!("lsrc-{what}-{}-{i}", s.kind as usize));
+        // 名稱就是 Wiki 裡的資料夾，跟頁名一樣比
+        let dir = format!("{}/", s.name);
+        let pages = (self.index.pages.keys())
+            .filter(|p| **p == s.name || p.starts_with(&dir))
+            .count();
+        let front = (self
+            .index
+            .pages
+            .contains_key(&s.name)
+            .then(|| s.name.clone()))
+        .or_else(|| {
+            (self.index.pages.keys())
+                .find(|p| p.starts_with(&dir))
+                .cloned()
+        });
+        let buttons = div().flex().flex_none().gap(px(8.));
+        let (name, off) = (s.name.clone(), s.state == State::Off);
+        let buttons = if self.removing.as_ref() == Some(&s.name) {
+            buttons
+                .child(
+                    Button::new(id("keep"))
+                        .ghost()
+                        .small()
+                        .label("留著")
+                        .on_click(cx.listener(|me, _, _, cx| {
+                            me.removing = None;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new(id("yes"))
+                        .danger()
+                        .small()
+                        .label("從清單拿掉")
+                        .on_click(cx.listener(move |me, _, _, cx| {
+                            me.edit(cx, |v| sources::remove(v, &name))
+                        })),
+                )
+        } else {
+            let del = name.clone();
+            buttons
+                .children(front.map(|slug| {
+                    Button::new(id("wiki"))
+                        .primary()
+                        .small()
+                        .label("看 Wiki")
+                        .on_click(cx.listener(move |me, _, _, cx| {
+                            me.show(slug.clone(), true, cx);
+                            cx.emit(Open);
+                        }))
+                }))
+                .child(
+                    Button::new(id("off"))
+                        .ghost()
+                        .small()
+                        .label(if off { "再整理" } else { "停用" })
+                        .on_click(cx.listener(move |me, _, _, cx| {
+                            let to = if off { State::Waiting } else { State::Off };
+                            me.edit(cx, |v| sources::set_state(v, &name, to))
+                        })),
+                )
+                .child(
+                    Button::new(id("del"))
+                        .danger()
+                        .small()
+                        .label("移除")
+                        .tooltip("只從清單拿掉：原本的資料夾和寫好的 Wiki 頁都留著")
+                        .on_click(cx.listener(move |me, _, _, cx| {
+                            me.removing = Some(del.clone());
+                            cx.notify();
+                        })),
+                )
+        };
+        let line = [
+            s.path.clone(),
+            s.rev.clone(),
+            if pages > 0 {
+                format!("{pages} 頁")
+            } else {
+                String::new()
+            },
+        ];
+        let line: Vec<String> = line.into_iter().filter(|x| !x.is_empty()).collect();
+        row(t, i == 0)
+            .items_start()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().min_w_0().truncate().child(s.name.clone()))
+                            .child(Self::badge(&s, t)),
+                    )
+                    .child(Self::muted(t).child(line.join(" · ")))
+                    .when(!s.note.is_empty(), |d| {
+                        d.child(Self::muted(t).child(s.note.clone()))
+                    }),
+            )
+            .child(buttons)
+    }
+
+    fn zoom(&mut self, up: bool, cx: &mut Context<Self>) {
+        self.scale = if up {
+            (self.scale + SCALE_STEP).min(SCALE_MAX)
+        } else {
+            self.scale.saturating_sub(SCALE_STEP).max(SCALE_MIN)
+        };
+        save_scale(self.scale);
+        cx.notify();
+    }
+
+    /// 返回、首頁、搜尋框、字級
+    fn bar(&mut self, t: &Tokens, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let q = match &self.query {
+            Some((q, _)) => q.clone(),
+            None => {
+                let q = cx.new(|cx| InputState::new(window, cx).placeholder("搜尋這台電腦的 Wiki"));
+                let sub = cx.subscribe(&q, |me, q, ev: &InputEvent, cx| {
+                    if let InputEvent::PressEnter { .. } = ev {
+                        me.search(q.read(cx).value().to_string(), cx);
+                    }
+                });
+                self.query = Some((q.clone(), sub));
+                q
+            }
+        };
+        let scale = self.scale;
+        let zoom = |id: &'static str, icon, tip: &'static str, up: bool, can: bool| {
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(icon))
+                .tooltip(tip)
+                .accessibility_label(tip)
+                .disabled(!can)
+                .on_click(cx.listener(move |me, _, _, cx| me.zoom(up, cx)))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                Button::new("local-back")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ArrowLeft)
+                    .tooltip("上一頁")
+                    .disabled(self.trail.is_empty())
+                    .on_click(cx.listener(|me, _, _, cx| me.back(cx))),
+            )
+            .child(
+                Button::new("local-home")
+                    .ghost()
+                    .small()
+                    .icon(Lucide::House)
+                    .tooltip("首頁")
+                    .accessibility_label("首頁")
+                    .on_click(cx.listener(|me, _, _, cx| me.show(String::new(), true, cx))),
+            )
+            .child(
+                Self::muted(t)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child("只在這台，不會傳出去"),
+            )
+            .child(
+                div().w(px(240.)).min_w(px(72.)).child(
+                    Input::new(&q)
+                        .small()
+                        .h(px(30.))
+                        .prefix(Icon::new(IconName::Search).small()),
+                ),
+            )
+            .child(
+                ui::well(t)
+                    .child(zoom(
+                        "local-smaller",
+                        IconName::Minus,
+                        "字小一點",
+                        false,
+                        scale > SCALE_MIN,
+                    ))
+                    .child(
+                        Self::muted(t)
+                            .w(px(38.))
+                            .text_center()
+                            .child(format!("{scale}%")),
+                    )
+                    .child(zoom(
+                        "local-bigger",
+                        IconName::Plus,
+                        "字大一點",
+                        true,
+                        scale < SCALE_MAX,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn page_view(&self, p: &Shown, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let me = cx.entity().downgrade();
+        let zoom = self.scale as f32 / 100.;
+        let parts = Body {
+            slug: &p.slug,
+            sections: &p.sections,
+            figs: &p.figs,
+            maths: &p.maths,
+            imgs: &p.imgs,
+            charts: &self.charts,
+        }
+        .parts(zoom, t, move |url, cx| {
+            let _ = me.update(cx, |me, cx| me.link(&url, cx));
+        });
+        let mut meta: Vec<String> = Vec::new();
+        if !p.updated.is_empty() {
+            meta.push(format!("更新 {}", p.updated));
+        }
+        meta.extend(p.tags.iter().map(|x| format!("#{x}")));
+        let list = |title: String| {
+            column(zoom)
+                .mt(px(32.))
+                .child(Self::muted(t).pb(px(8.)).child(title))
+        };
+        div()
+            .id("local-page")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .flex()
+            .flex_col()
+            .items_center()
+            .px(px(8.))
+            .pb(px(48.))
+            // 頁首算一個，目錄的 +1 才對得上
+            .child(
+                column(zoom)
+                    .pb(px(24.))
+                    .child(
+                        div()
+                            .text_size(tx(28.))
+                            .line_height(tx(38.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(p.title.clone()),
+                    )
+                    .when(!meta.is_empty(), |d| {
+                        d.child(Self::muted(t).pt(px(8.)).child(meta.join("  ")))
+                    }),
+            )
+            .children(parts)
+            .when(!p.refs.is_empty(), |d| {
+                d.child(
+                    list("這頁讀的檔".into())
+                        .children((p.refs.iter()).map(|r| Self::muted(t).child(r.label()))),
+                )
+            })
+            .when(!p.backlinks.is_empty(), |d| {
+                d.child(list(format!("連到這頁的 {}", p.backlinks.len())).child(
+                    div().flex().flex_wrap().gap(px(8.)).children(
+                        p.backlinks.iter().enumerate().map(|(i, (slug, title))| {
+                            let slug = slug.clone();
+                            div()
+                                .id(("local-ref", i))
+                                .px(px(12.))
+                                .py(px(4.))
+                                .rounded(px(8.))
+                                .bg(rgb(t.hover))
+                                .text_size(tx(13.))
+                                .cursor_pointer()
+                                .hover(|d| d.bg(rgb(t.sel)))
+                                .child(title.clone())
+                                .on_click(
+                                    cx.listener(move |me, _, _, cx| {
+                                        me.show(slug.clone(), true, cx)
+                                    }),
+                                )
+                        }),
+                    ),
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn hits_view(
+        q: &SharedString,
+        hits: &[Found],
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if hits.is_empty() {
+            return ui::empty(
+                Lucide::Search,
+                format!("找不到「{q}」"),
+                Some("換個字再按 Enter".into()),
+                t,
+            )
+            .into_any_element();
+        }
+        div()
+            .id("local-hits")
+            .size_full()
+            .overflow_y_scroll()
+            .pb(px(32.))
+            .child(
+                Self::muted(t)
+                    .px(px(12.))
+                    .pb(px(8.))
+                    .child(format!("「{q}」{} 筆", hits.len())),
+            )
+            .children(hits.iter().enumerate().map(|(i, h)| {
+                let slug = h.slug.clone();
+                ui::row(("local-hit", i), t)
+                    .max_w(px(PAGE_MAX_W + 24.))
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .text_size(tx(15.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(h.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .pt(px(4.))
+                            .text_size(tx(13.))
+                            .line_height(tx(21.))
+                            .text_color(rgb(t.muted))
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .child(h.snippet.clone()),
+                    )
+                    .on_click(cx.listener(move |me, _, _, cx| me.show(slug.clone(), true, cx)))
+            }))
+            .into_any_element()
+    }
+
+    /// 還沒有資料夾、資料夾裡還沒有頁
+    fn blank(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let (title, hint) = match &self.vault {
+            None => (
+                "這台電腦還沒有 Wiki".to_owned(),
+                "到館藏的「原始碼」或「文件」加一個資料夾，或直接選已經有的 Wiki 資料夾".to_owned(),
+            ),
+            Some(v) => (
+                "還沒有整理好的頁".to_owned(),
+                format!(
+                    "在 Herdr 的 Agents 面板把「本機 Wiki 編纂」拖進 space，資料夾選 {}，跟它說「開始整理」。寫好的頁會自己出現在這裡",
+                    v.shown()
+                ),
+            ),
+        };
+        ui::empty(Lucide::FolderOpen, title, Some(hint.into()), t)
+            .child(
+                Button::new("local-place")
+                    .small()
+                    .mt(px(8.))
+                    .label("選 Wiki 資料夾")
+                    .on_click(cx.listener(|me, _, _, cx| me.pick_place(cx))),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for LocalWiki {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::tokens(window);
+        let note = |s: SharedString| div().flex_none().text_color(rgb(t.warn)).child(s);
+        if self.index.pages.is_empty() {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .children(self.note.clone().map(note))
+                .child(self.blank(t, cx));
+        }
+        let bar = self.bar(t, window, cx);
+        let (body, contents) = match (&self.hits, &self.page) {
+            (Some((q, hits)), _) => (Self::hits_view(q, hits, t, cx), None),
+            (None, Some(p)) => (self.page_view(p, t, cx), toc(&p.sections, t, cx)),
+            (None, None) => (div().into_any_element(), None),
+        };
+        let cur = self.page.as_ref().map(|p| p.slug.as_str());
+        let tree = tree_list(&self.tree, cur, &self.open, None, t, cx);
+        let (left, right) = if self.main_w < THREE_COLS_W {
+            (contents, None)
+        } else {
+            (None, contents)
+        };
+        let ask = self.outside.clone().map(|url| {
+            let go = url.clone();
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .text_size(tx(13.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .child(format!("要用瀏覽器開 {url} 嗎？會連到外面")),
+                )
+                .child(
+                    Button::new("local-out-yes")
+                        .small()
+                        .label("開")
+                        .on_click(cx.listener(move |me, _, _, cx| {
+                            me.outside = None;
+                            cx.open_url(&go);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("local-out-no")
+                        .ghost()
+                        .small()
+                        .label("不要")
+                        .on_click(cx.listener(|me, _, _, cx| {
+                            me.outside = None;
+                            cx.notify();
+                        })),
+                )
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(bar)
+            .children(self.note.clone().map(note))
+            .children(
+                self.index
+                    .cut
+                    .then(|| note("頁太多，後面的沒有列出來".into())),
+            )
+            .children(ask)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .gap(px(28.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px((self.main_w * 0.3).clamp(132., 208.)))
+                            .pb(px(20.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(24.))
+                            .child(tree)
+                            .children(left.map(|c| {
+                                div()
+                                    .flex_none()
+                                    .max_h(gpui_kit::relative(0.45))
+                                    .flex()
+                                    .flex_col()
+                                    .child(c)
+                            })),
+                    )
+                    .child(div().flex_1().min_w_0().child(body))
+                    .children(
+                        right.map(|c| div().flex_none().w(px(200.)).flex().flex_col().child(c)),
+                    ),
+            )
+    }
+}
+
+/// Root 這邊：Wiki 頁現在看家裡的還是這台電腦的
+#[derive(Default)]
+pub(crate) struct Local {
+    /// None：還沒選過，沒登入、這台又有 Wiki 就先看這台的
+    on: Option<bool>,
+    view: Option<(Entity<LocalWiki>, [Subscription; 2])>,
+    /// 上一次畫的時候在看本機 Wiki
+    was: bool,
+    /// 看本機 Wiki 時的 Natasha 欄（local_natasha.rs）
+    pub(crate) ask: Option<Entity<crate::local_natasha::LocalNatasha>>,
+}
+
+impl Local {
+    pub(crate) fn view(&self) -> Option<Entity<LocalWiki>> {
+        self.view.as_ref().map(|(v, _)| v.clone())
+    }
+}
+
+impl Root {
+    /// 第一次要用才建
+    pub(crate) fn local_view(&mut self, cx: &mut Context<Self>) -> Entity<LocalWiki> {
+        if let Some((v, _)) = &self.local.view {
+            return v.clone();
+        }
+        let v = cx.new(LocalWiki::new);
+        let subs = [
+            cx.observe(&v, |_, _, cx| cx.notify()),
+            cx.subscribe(&v, |r, _, _: &Open, cx| {
+                if r.wiki_local() {
+                    r.go(Section::Wiki, cx);
+                } else {
+                    r.local_switch(true, cx);
+                }
+            }),
+        ];
+        self.local.view = Some((v.clone(), subs));
+        v
+    }
+
+    /// Wiki 頁切在「這台電腦」
+    pub(crate) fn wiki_local(&self) -> bool {
+        self.local.on == Some(true)
+    }
+
+    /// 正在看本機的東西：Natasha 欄、⌘K、閱讀進度這時都不連後端
+    pub(crate) fn on_local(&self) -> bool {
+        self.section == Section::Wiki && self.wiki_local()
+    }
+
+    /// 進 Wiki 頁：沒登入、沒選過、這台有 Wiki，就先看這台的
+    pub(crate) fn local_default(&mut self) {
+        if self.local.on.is_none() && self.api.is_none() && saved().is_some() {
+            self.local.on = Some(true);
+        }
+    }
+
+    /// 要開家裡的頁了
+    pub(crate) fn local_off(&mut self) {
+        if self.wiki_local() {
+            self.local.on = Some(false);
+        }
+    }
+
+    pub(crate) fn local_switch(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.wiki_local() == on {
+            return;
+        }
+        if on {
+            self.wiki_drop();
+        }
+        self.local.on = Some(on);
+        // 切回家裡而那頁還沒開過：go 會去開
+        self.go(Section::Wiki, cx);
+    }
+
+    /// Wiki 標題旁的「家裡｜這台電腦」
+    pub(crate) fn local_tabs(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.wiki_local();
+        ui::well(t)
+            .flex_none()
+            .child(
+                ui::tab("wiki-at-home", "家裡", !on, t)
+                    .on_click(cx.listener(|r, _, _, cx| r.local_switch(false, cx))),
+            )
+            .child(
+                ui::tab("wiki-at-local", "這台電腦", on, t)
+                    .on_click(cx.listener(|r, _, _, cx| r.local_switch(true, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// 每次畫的最前面：不管從哪裡離開（切回家裡、換頁、點了家裡的連結），本機的字都不留給下一頁。
+    /// 要在 `wiki_bar` 之前：那裡會讀選的字給 Natasha
+    pub(crate) fn local_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = self.on_local();
+        if self.local.was == on {
+            return;
+        }
+        self.local.was = on;
+        TextSelection::clear(window, cx);
+        self.wiki_unpick();
+        if let Some(v) = self.local.view().filter(|_| !on) {
+            v.update(cx, |v, _| v.leave());
+        }
+    }
+
+    /// 每次畫之前：看得到才去看檔案有沒有變
+    pub(crate) fn local_prepare(&mut self, cx: &mut Context<Self>) {
+        let sources =
+            self.section == Section::Library && matches!(self.wiki_src.tab, Some("repo" | "doc"));
+        let live = self.on_local() || sources;
+        if live {
+            self.local_view(cx);
+        }
+        let w = self.main_w;
+        if let Some((v, _)) = &self.local.view {
+            v.update(cx, |v, _| {
+                v.live = live;
+                v.main_w = w;
+            });
+        }
+    }
+
+    /// 館藏分頁裡本機資料夾那塊
+    pub(crate) fn local_sources(
+        &self,
+        kind: Kind,
+        home: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (v, _) = self.local.view.as_ref()?;
+        Some(
+            v.clone()
+                .update(cx, |v, cx| v.sources_view(kind, home, t, cx)),
+        )
+    }
+
+    /// ⌘K：本機的頁
+    pub(crate) fn local_titles(&self, cx: &gpui_kit::App) -> Vec<(String, String)> {
+        let Some((v, _)) = &self.local.view else {
+            return Vec::new();
+        };
+        (v.read(cx).titles())
+            .map(|(s, t)| (s.to_owned(), t.to_owned()))
+            .collect()
+    }
+}

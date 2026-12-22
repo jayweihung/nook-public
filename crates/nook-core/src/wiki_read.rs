@@ -43,6 +43,41 @@ pub fn pick_anchor<'a>(tops: impl Iterator<Item = (&'a str, f32)>) -> Option<&'a
         .map(|(a, _)| a)
 }
 
+/// 第 i 段（[`crate::wiki::sections`]）在哪一小節，送給 Natasha 的 `wiki.anchor`。名字照後端 split_sections 的 title：
+/// 一、二級標題是標題的字，三級前面帶它的二級（`刷新 › 為什麼要刷新`），四級以下算在外面那節，第一個標題前是「（開頭）」；
+/// 只有標題、沒有內文的併進下一節。標題裡的粗體、連結記號 App 拿掉了，後端的還在
+pub fn place(secs: &[Section], i: usize) -> Option<String> {
+    const INTRO: &str = "（開頭）";
+    let body = |s: &Section| s.md.lines().filter(|l| !l.trim().is_empty()).count();
+    // 一節：從第幾段開始、名字、幾行（空行不算）
+    let mut out: Vec<(usize, String, usize)> = Vec::new();
+    let mut parent = "";
+    for (k, s) in secs.iter().enumerate() {
+        match (s.level, out.last_mut()) {
+            (4.., Some(last)) => {
+                last.2 += body(s);
+                continue;
+            }
+            (1, _) => parent = "",
+            (2, _) => parent = &s.title,
+            _ => {}
+        }
+        let name = match s.level {
+            1 | 2 => s.title.clone(),
+            3 if parent.is_empty() => s.title.clone(),
+            3 => format!("{parent} › {}", s.title),
+            _ => INTRO.to_owned(),
+        };
+        out.push((k, name, body(s)));
+    }
+    let mut at = out.iter().rposition(|(k, ..)| *k <= i)?;
+    while at + 1 < out.len() && out[at].2 <= 1 && out[at].1 != INTRO {
+        at += 1;
+    }
+    let (_, name, lines) = out.swap_remove(at);
+    (lines > 0 && !name.trim().is_empty()).then_some(name)
+}
+
 /// 每一段（[`crate::wiki::sections`]）的標題錨點；對不上的是 None。後端的 headings 是原稿的，
 /// 數目一樣就照順序對，不一樣（少數圍欄寫法兩邊認的不同）才用標題的字找
 pub fn anchors(sections: &[Section], headings: &[Heading]) -> Vec<Option<String>> {
@@ -558,10 +593,11 @@ pub fn explain_ask(page: &str, section: Option<&str>, selected: bool) -> String 
 }
 
 /// 沒選字時給 Natasha 看的那段：拿掉圖的內部佔位 `![圖說](nook-fig:N)`（圖說另有一行留著），
-/// 連續空行併成一行（電腦版、Android 同一段）
+/// 排成圖的數學式換回 LaTeX 原文，連續空行併成一行（電腦版、Android 同一段）
 pub fn explain_text(md: &str) -> String {
+    let md = &crate::math::each_alt(md, |a| format!("${}$", crate::math::unescape(a)));
     let mut s = String::with_capacity(md.len());
-    let mut rest = md;
+    let mut rest = md.as_str();
     while let Some(i) = rest.find("![") {
         let tail = &rest[i..];
         // 圖說裡沒有 [ ]：前面一個沒收尾的 `![`（程式碼的 `#![allow]`、參照式圖）不會吃到後面的佔位
@@ -1168,7 +1204,7 @@ mod tests {
         let q = quotes(&out);
         assert_eq!(q[0].1, "A & “B”) >");
         // 畫面的前處理過了還在，標題、目錄照舊
-        let (md, _) = crate::wiki::prepare(&out, &HashMap::new(), &HashMap::new());
+        let (md, ..) = crate::wiki::prepare(&out, &HashMap::new(), &HashMap::new());
         assert!(
             md.contains(QUOTE_URL) && !md.contains("data-q=\"\""),
             "{md}"
@@ -1267,5 +1303,34 @@ mod tests {
         d.restore(hl);
         assert_eq!(d.cards[0].key, "hl:3");
         assert!(Deck::default().grade(Grade::Good).is_none());
+    }
+
+    #[test]
+    fn 停在哪一節_名字同後端切的() {
+        let md = "前言\n\n## 刷新\n\n### 為什麼\n漏電。\n\n#### 溫度\n越熱越快。\n\n### 多久一次\n64 ms。\n\n\
+                  ## 時序\n說明。\n\n# 附錄\n文。\n\n### 表\n一。\n\n## 最後\n";
+        let secs = crate::wiki::sections(md);
+        let at = |i| place(&secs, i);
+        let names: Vec<_> = (0..secs.len()).map(|i| at(i).unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "（開頭）",
+                "刷新 › 為什麼", // 「## 刷新」只有標題：後端併進下一節
+                "刷新 › 為什麼",
+                "刷新 › 為什麼", // 四級標題不自成一節
+                "刷新 › 多久一次",
+                "時序",
+                "附錄",
+                "表",   // 一級標題底下的三級不帶前面的二級
+                "最後", // 最後剩下的光標題自成一節
+            ]
+        );
+        assert_eq!(at(99).as_deref(), Some("最後"));
+        assert_eq!(place(&crate::wiki::sections(""), 0), None);
+        assert_eq!(place(&[], 0), None);
+        // 開頭就是四級標題：後端也算開頭
+        let secs = crate::wiki::sections("#### 小\n字\n");
+        assert_eq!(place(&secs, 0).as_deref(), Some("（開頭）"));
     }
 }

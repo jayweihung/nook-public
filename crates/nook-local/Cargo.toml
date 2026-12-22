@@ -1,0 +1,10 @@
+[package]
+name = "nook-local"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 讀這台電腦上的 Wiki 和來源清單（#921）。內容不能離開這台，所以這裡不放任何相依套件（只用標準函式庫，
+# 也不碰 std::net）：tests/no_network.rs 檢查。要顯示、排版的在畫面那層用 nook-core 的純函式做
+[dependencies]

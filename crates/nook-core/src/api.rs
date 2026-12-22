@@ -701,6 +701,16 @@ impl AppRelease {
     }
 }
 
+/// 更新說明去掉 CI 附在最後的「commit <40 碼>」那行：是給查問題用的，不是給使用者看的
+fn without_commit(s: &str) -> &str {
+    let s = s.trim_end();
+    let (head, last) = s.rsplit_once('\n').unwrap_or(("", s));
+    match last.trim().strip_prefix("commit ") {
+        Some(h) if h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()) => head.trim_end(),
+        _ => s,
+    }
+}
+
 /// 一份熱門報告（agent 深入查寫的 HTML）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrendReport {
@@ -1141,6 +1151,7 @@ impl Client {
         let mut v: AppRelease = self.get_json(&format!("/api/v1/app/{platform}/latest"), &[])?;
         v.sha256 = v.sha256.to_ascii_lowercase();
         v.check()?;
+        v.changes = v.changes.map(|c| without_commit(&c).to_owned());
         Ok(v)
     }
 
@@ -1382,6 +1393,20 @@ mod tests {
         }
         assert!(r("0.1.180", "abc").check().is_err());
         assert!(r("0.1.180", &"g".repeat(64)).check().is_err());
+    }
+
+    #[test]
+    fn release_notes_drop_the_commit_line() {
+        let c = format!("commit {}", "6a0ae355".repeat(5));
+        assert_eq!(
+            without_commit(&format!("- 改了甲\n- 改了乙\n\n{c}\n")),
+            "- 改了甲\n- 改了乙"
+        );
+        assert_eq!(without_commit(&c), "");
+        assert_eq!(
+            without_commit("- 改了甲\n- commit 說明"),
+            "- 改了甲\n- commit 說明"
+        );
     }
 
     /// 下載安裝檔：走自己組的路徑、帶金鑰；sha256 對得上才算成功，對不上、後端回錯都回 Err

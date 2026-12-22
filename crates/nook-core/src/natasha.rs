@@ -6,7 +6,9 @@
 //! 金鑰要有 natasha scope（而且帳號是管理員）；聽寫、念稿 GPU 掛了回 503，畫面改打字，不送外部語音服務。
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::io::Read;
+use std::ops::Range;
 use std::time::Duration;
 use ureq::http::Response;
 use ureq::Body;
@@ -33,6 +35,10 @@ pub const LISTEN_RATE: u32 = 16_000;
 pub const TOPIC_MAX: usize = 80;
 /// 晶片頁開的檔不屬於任何設計、範例時的設計名（電腦版 chip_at）
 pub const LOCAL_DESIGN: &str = "本機檔";
+/// 設計名的上限（後端 SeenChip.design）
+pub const DESIGN_MAX: usize = 64;
+/// 選了設計但沒開檔、又不知道它有哪些檔時的檔名（後端檔名必填）
+pub const NO_FILE: &str = "（沒開檔）";
 /// 模型檔下載上限（現在約 17MB）
 pub const MAX_AVATAR_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -57,7 +63,7 @@ pub struct Seeing {
     pub visible: Vec<String>,
 }
 
-/// 上課畫面（後端 SeenLesson，#778）：哪位老師、哪一張（同舉手的 slide_key）、正在講第幾句（0 起算）；課的內容由後端照 id 讀
+/// 上課畫面（後端 SeenLesson，#778）：哪位老師、哪一張（同舉手的 slide_key）、正在講第幾句（0 起算）、這張板書的字（同舉手）；課的其他內容由後端照 id 讀
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct LessonAt {
     pub tutor: String,
@@ -66,6 +72,9 @@ pub struct LessonAt {
     pub sentence: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,
+    /// 他現在看到的板書（[`crate::hand::slide_text`]），最多 2000 字
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -94,6 +103,9 @@ pub struct MediaAt {
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
 pub struct WikiAt {
     pub slug: String,
+    /// 捲到哪一小節（[`crate::wiki_read::place`]，名字同後端 split_sections 的 title）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<String>,
 }
@@ -125,17 +137,53 @@ pub struct ChipAt {
     pub text: Option<String>,
 }
 
+/// 送後端的設計名：超過 [`DESIGN_MAX`] 的（沒登記的範例拿標題當設計名）留前面，後面接整個名字的雜湊：
+/// 前面一樣的長標題不會撞成同一串對話。沒超過就原樣
+pub fn design_key(name: &str) -> Cow<'_, str> {
+    if name.chars().count() <= DESIGN_MAX {
+        return Cow::Borrowed(name);
+    }
+    // FNV-1a：同一個名字在哪台、哪一版算都一樣（對話串的鍵存在後端）
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |h, b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    });
+    let head: String = name.chars().take(DESIGN_MAX - 9).collect();
+    Cow::Owned(format!("{head}…{hash:08x}"))
+}
+
+/// [`design_key`] 截過的名字拿去搜範例要用哪些字：只留前面那段原文
+pub fn design_query(design: &str) -> &str {
+    match design.rsplit_once('…') {
+        Some((head, hash))
+            if design.chars().count() == DESIGN_MAX
+                && hash.len() == 8
+                && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            head
+        }
+        _ => design,
+    }
+}
+
+/// [`Seeing::visible`] 最多幾條、一條幾個字（後端的上限）
+pub const VISIBLE_MAX: usize = 50;
+const VISIBLE_CHARS: usize = 100;
+
 fn cut(s: &mut Option<String>, max: usize) {
     if let Some(v) = s {
-        if let Some((i, _)) = v.char_indices().nth(max) {
-            v.truncate(i);
-        }
+        cut_str(v, max);
+    }
+}
+
+fn cut_str(v: &mut String, max: usize) {
+    if let Some((i, _)) = v.char_indices().nth(max) {
+        v.truncate(i);
     }
 }
 
 impl Seeing {
     /// 照後端 Seeing 的上限截（超過整個 say 會被 422）：selection 2000 字、cfi 太長就不帶、頁碼 1..=100000、
-    /// slug 300、晶片設計名 64／檔名 200／行號 1..=1000000／游標時間 40／圖層 64 個各 60 字／內容 24000 字、visible 最多 50 個、每個 100 字；空的 id 拿掉整塊
+    /// slug 300、小節 200、晶片設計名 64（太長照 [`design_key`] 截）／檔名 200／行號 1..=1000000／游標時間 40／圖層 64 個各 60 字／內容 24000 字、visible 最多 50 個、每個截到 100 字（空的拿掉）；空的 id 拿掉整塊
     pub fn fit(mut self) -> Seeing {
         if let Some(b) = &mut self.book {
             cut(&mut b.selection, SAY_MAX);
@@ -155,6 +203,8 @@ impl Seeing {
             .filter(|m| (1..=64).contains(&m.id.chars().count()));
         if let Some(w) = &mut self.wiki {
             cut(&mut w.selection, SAY_MAX);
+            cut(&mut w.anchor, 200);
+            w.anchor = w.anchor.take().filter(|a| !a.trim().is_empty());
         }
         self.wiki = self
             .wiki
@@ -168,26 +218,31 @@ impl Seeing {
         if let Some(c) = &mut self.chip {
             cut(&mut c.selection, SAY_MAX);
             cut(&mut c.text, CHIP_TEXT_MAX);
+            if let Cow::Owned(d) = design_key(&c.design) {
+                c.design = d;
+            }
             c.line = c.line.filter(|l| (1..=1_000_000).contains(l));
             c.wave_at = (c.wave_at.take()).filter(|w| (1..=40).contains(&w.chars().count()));
             c.layers.retain(|l| (1..=60).contains(&l.chars().count()));
             c.layers.truncate(64);
         }
-        self.chip = self.chip.filter(|c| {
-            (1..=64).contains(&c.design.chars().count())
-                && (1..=200).contains(&c.file.chars().count())
-        });
+        self.chip = self
+            .chip
+            .filter(|c| !c.design.is_empty() && (1..=200).contains(&c.file.chars().count()));
         if let Some(l) = &mut self.lesson {
             cut(&mut l.selection, SAY_MAX);
+            cut(&mut l.text, SAY_MAX);
             l.sentence = l.sentence.filter(|n| *n <= 10_000);
         }
         self.lesson = self.lesson.filter(|l| {
             (1..=32).contains(&l.tutor.chars().count())
                 && (1..=64).contains(&l.slide_key.chars().count())
         });
-        self.visible.truncate(50);
-        self.visible
-            .retain(|v| !v.is_empty() && v.chars().count() <= 100);
+        self.visible.retain(|v| !v.trim().is_empty());
+        self.visible.truncate(VISIBLE_MAX);
+        for v in &mut self.visible {
+            cut_str(v, VISIBLE_CHARS);
+        }
         self
     }
 
@@ -570,11 +625,21 @@ pub struct Speech {
 
 impl Speech {
     pub fn feed(&mut self, text: &str, done: bool) -> Vec<String> {
+        self.feed_at(text, done)
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect()
+    }
+
+    /// 同 [`Speech::feed`]，每句帶它在 `text` 裡的位置（byte，去頭尾空白，含 markdown 記號）：
+    /// 念到哪句就在回答裡標出哪句（#917）。一句太長切成幾段念的，每段都是整句的位置
+    pub fn feed_at(&mut self, text: &str, done: bool) -> Vec<(String, Range<usize>)> {
         // 後端只會越寫越長；不是同一段（重新開始、被改寫）就從頭
         if self.taken > text.len() || !text.is_char_boundary(self.taken) {
             self.taken = 0;
         }
-        let rest = &text[self.taken..];
+        let base = self.taken;
+        let rest = &text[base..];
         let mut out = Vec::new();
         let mut start = 0;
         // 連結的網址裡也有 `!` `?`（epubcfi、https），整段跳過不斷句
@@ -600,19 +665,24 @@ impl Speech {
                     && rest[start..i].chars().any(char::is_alphabetic));
             // 連續的結尾符號（「？！」「……」）算同一句
             if stop && !it.peek().is_some_and(|&(_, n)| ends(n)) {
-                out.push(&rest[start..end]);
+                out.push(start..end);
                 start = end;
             }
         }
         if done && start < rest.len() {
-            out.push(&rest[start..]);
+            out.push(start..rest.len());
             start = rest.len();
         }
         self.taken += start;
         out.into_iter()
-            .map(speakable)
-            .filter(|s| s.chars().any(char::is_alphanumeric))
-            .flat_map(|s| chunks(&s))
+            .map(|r| (speakable(&rest[r.clone()]), r))
+            .filter(|(s, _)| s.chars().any(char::is_alphanumeric))
+            .flat_map(|(s, r)| {
+                let raw = &rest[r.clone()];
+                let a = base + r.start + (raw.len() - raw.trim_start().len());
+                let at = a..a + raw.trim().len();
+                chunks(&s).into_iter().map(move |c| (c, at.clone()))
+            })
             .collect()
     }
 }
@@ -707,8 +777,11 @@ mod tests {
         let wiki = Seeing {
             wiki: Some(WikiAt {
                 slug: "dram".into(),
+                anchor: Some("刷新 › 為什麼要刷新".into()),
                 selection: Some("選的字".into()),
             }),
+            // 位置、選的字、畫面上的清單不影響是哪一串
+            visible: vec!["DRAM".into()],
             ..Default::default()
         };
         assert_eq!(wiki.fit().topic().as_deref(), Some("wiki:dram"));
@@ -752,7 +825,7 @@ mod tests {
         let long = Seeing {
             wiki: Some(WikiAt {
                 slug: "字".repeat(300),
-                selection: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -842,6 +915,32 @@ mod tests {
     }
 
     #[test]
+    fn 每句帶原文位置_串流和收尾接得上() {
+        let half = "先看**波形**。\n\n- 再看[這裡](wiki:a)。最後";
+        let all = "先看**波形**。\n\n- 再看[這裡](wiki:a)。最後收尾";
+        let mut s = Speech::default();
+        let mut got = s.feed_at(half, false);
+        got.extend(s.feed_at(all, true));
+        let raw: Vec<_> = got
+            .iter()
+            .map(|(s, r)| (s.as_str(), &all[r.clone()]))
+            .collect();
+        assert_eq!(
+            raw,
+            [
+                ("先看波形。", "先看**波形**。"),
+                ("再看這裡。", "- 再看[這裡](wiki:a)。"),
+                ("最後收尾", "最後收尾")
+            ]
+        );
+        // 太長切成兩段念：兩段都標整句
+        let long = format!("{}，{}。", "字".repeat(150), "字".repeat(150));
+        let got = Speech::default().feed_at(&long, false);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|(_, r)| *r == (0..long.len())));
+    }
+
+    #[test]
     fn 英文句點後面要空白_純符號不念() {
         let mut s = Speech::default();
         assert_eq!(s.feed("3.14 is pi. Next", false), ["3.14 is pi."]);
@@ -910,10 +1009,7 @@ mod tests {
                 cfi: Some("x".repeat(501)),
                 selection: Some("字".repeat(2100)),
             }),
-            wiki: Some(WikiAt {
-                slug: String::new(),
-                selection: None,
-            }),
+            wiki: Some(WikiAt::default()),
             visible: (0..60).map(|i| i.to_string()).collect(),
             ..Default::default()
         }
@@ -928,6 +1024,27 @@ mod tests {
         assert_eq!(j["screen"], "reader");
         assert!(j.get("media").is_none());
         assert!(j["book"].get("cfi").is_none());
+    }
+
+    #[test]
+    fn wiki_小節照上限截_清單長的截短不丟() {
+        let at = |anchor: &str| {
+            let s = Seeing {
+                screen: "wiki",
+                wiki: Some(WikiAt {
+                    slug: "a".into(),
+                    anchor: Some(anchor.into()),
+                    selection: None,
+                }),
+                visible: vec!["長".repeat(120), String::new(), " ".into(), "短".into()],
+                ..Default::default()
+            };
+            serde_json::to_value(s.fit()).unwrap()
+        };
+        let j = at(&"節".repeat(230));
+        assert_eq!(j["wiki"]["anchor"], "節".repeat(200));
+        assert_eq!(j["visible"], serde_json::json!(["長".repeat(100), "短"]));
+        assert_eq!(at(" ")["wiki"], serde_json::json!({ "slug": "a" }));
     }
 
     #[test]
@@ -955,6 +1072,7 @@ mod tests {
                 slide_key: "42:火候".into(),
                 sentence: Some(2),
                 selection: Some("字".repeat(SAY_MAX + 1)),
+                text: Some("板".repeat(SAY_MAX + 1)),
             }),
             ..Default::default()
         }
@@ -964,10 +1082,14 @@ mod tests {
         assert_eq!(j["lesson"]["tutor"], "chef");
         assert_eq!(j["lesson"]["slide_key"], "42:火候");
         assert_eq!(j["lesson"]["sentence"], 2);
+        assert_eq!(j["lesson"]["text"], "板".repeat(SAY_MAX));
+        assert_eq!(s.topic(), None, "板書不影響歸哪一串");
         assert_eq!(
             s.lesson.unwrap().selection.unwrap().chars().count(),
             SAY_MAX
         );
+        let bare = serde_json::to_value(LessonAt::default()).unwrap();
+        assert!(bare.get("text").is_none());
         for (tutor, key) in [
             ("", "1:a"),
             ("chef", ""),
@@ -1021,12 +1143,7 @@ mod tests {
         let j = serde_json::to_value(&s).unwrap();
         assert_eq!(j["chip"]["design"], "counter");
         assert!(j["chip"].get("line").is_none());
-        for (design, file) in [
-            ("", "a.v"),
-            ("d", ""),
-            (&*"x".repeat(65), "a.v"),
-            ("d", &*"x".repeat(201)),
-        ] {
+        for (design, file) in [("", "a.v"), ("d", ""), ("d", &*"x".repeat(201))] {
             let s = Seeing {
                 screen: "chip",
                 chip: Some(ChipAt {
@@ -1040,6 +1157,58 @@ mod tests {
             .fit();
             assert!(s.chip.is_none(), "{design:?} {file:?}");
         }
+    }
+
+    #[test]
+    fn 設計名太長_截短照樣送_前面一樣的不撞同一串() {
+        let long = |tail: &str| format!("{}{tail}", "很長的範例標題".repeat(12));
+        let (a, b) = (
+            chip(&long("甲"), "a.v").fit(),
+            chip(&long("乙"), "a.v").fit(),
+        );
+        let name = |s: &Seeing| s.chip.as_ref().unwrap().design.clone();
+        assert_eq!(name(&a).chars().count(), DESIGN_MAX);
+        assert!(name(&a).starts_with("很長的範例標題"));
+        assert_ne!(a.topic(), b.topic());
+        // 同一個範例的別的檔同一串；再截一次不變；鍵沒有被 80 字的上限切到
+        assert_eq!(chip(&long("甲"), "b.vcd").fit().topic(), a.topic());
+        assert_eq!(a.clone().fit(), a);
+        assert_eq!(a.topic(), Some(format!("chip:{}", name(&a))));
+        // 剛好 64 字的原樣
+        let full = "x".repeat(DESIGN_MAX);
+        assert_eq!(design_key(&full), full);
+        // 拿去搜範例：只用前面的原文，沒截過的整個用
+        assert!(long("甲").starts_with(design_query(&name(&a))));
+        assert_eq!(design_query("a…b"), "a…b");
+        // 範例的設計名截法一樣：對話串標題、連結照它找得回範例
+        let x = crate::eda::Example {
+            title: long("甲"),
+            ..Default::default()
+        };
+        assert_eq!(x.seen_name(), name(&a));
+    }
+
+    #[test]
+    fn 選了範例沒開檔_跟開了檔同一串() {
+        let f = |n: &str| crate::eda::ExampleFile {
+            name: n.into(),
+            ..Default::default()
+        };
+        let mut x = crate::eda::Example {
+            title: "加法器".into(),
+            files: vec![f("adder.cpp"), f("adder.v")],
+            open: "adder.v".into(),
+            ..Default::default()
+        };
+        assert_eq!(x.first_name(), "adder.v");
+        let shut = chip(&x.seen_name(), x.first_name()).fit().topic();
+        assert_eq!(shut, chip("加法器", "adder.vcd").fit().topic());
+        x.open = "沒有這個檔".into();
+        assert_eq!(x.first_name(), "adder.cpp");
+        // 清單上的摘要不知道有哪些檔：後端檔名必填，寫沒開檔
+        x.files.clear();
+        assert!(chip(&x.seen_name(), x.first_name()).fit().chip.is_some());
+        assert_eq!(x.first_name(), NO_FILE);
     }
 
     #[test]

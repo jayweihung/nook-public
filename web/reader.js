@@ -687,7 +687,9 @@ function drawToc() {
 
 // 書內搜尋：不分全半形、大小寫、空白（跟網頁版 pdfFind.squash 一樣）。
 // findIn 回 text 裡每一處的 {before, hit, after}；hit 是原文那段，拿去文字層找得到
-const squash = (s) => s.normalize("NFKC").toLowerCase().replace(/\s+/g, "");
+// 有的 PDF 每個字中間夾一個看不見的 U+0000（書 3403 每一頁都是），當空白一樣不比
+const GAP = /[\s\0]+/g;
+const squash = (s) => s.normalize("NFKC").toLowerCase().replace(GAP, "");
 function findIn(text, query, max) {
   const want = squash(query);
   if (!want) return [];
@@ -1063,7 +1065,7 @@ function textIndex(root) {
   const w = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let t; (t = w.nextNode()); ) {
     for (let i = 0; i < t.data.length; i++) {
-      if (/\s/.test(t.data[i])) continue;
+      if (/[\s\0]/.test(t.data[i])) continue;
       hay += t.data[i];
       at.push([t, i]);
     }
@@ -1072,7 +1074,7 @@ function textIndex(root) {
 }
 // nth：同樣的字第幾個（0 起算）
 function rangeOf({ hay, at, doc }, text, nth = 0) {
-  const want = text.replace(/\s+/g, "");
+  const want = text.replace(GAP, "");
   if (!want) return null;
   let i = hay.indexOf(want);
   while (i >= 0 && nth-- > 0) i = hay.indexOf(want, i + want.length);
@@ -1381,7 +1383,7 @@ async function openPdf(range) {
     const b = boxes.find((x) => x.layer.contains(range.startContainer));
     if (!b) return;
     if (!b.layer.contains(range.endContainer)) range.setEnd(b.layer, b.layer.childNodes.length);
-    const raw = String(sel).trim();
+    const raw = String(sel).replaceAll("\0", "").trim();
     const text = clip(raw, MAX_TEXT);
     if (!text) return;
     send({ kind: "selection", text, page: b.p });
@@ -1465,10 +1467,10 @@ async function openPdf(range) {
   async function findOn(p, query, max) {
     try {
       const c = await (await doc.getPage(p)).getTextContent();
-      const text = c.items.map((it) => ("str" in it ? it.str : "") + (it.hasEOL ? "\n" : "")).join("");
+      const text = c.items.map((it) => ("str" in it ? it.str : "") + (it.hasEOL ? "\n" : "")).join("").replaceAll("\0", "");
       const same = new Map(); // 這一頁同樣的字前面有幾個
       return findIn(text, query, max).map((h) => {
-        const key = h.hit.replace(/\s+/g, "");
+        const key = h.hit.replace(GAP, "");
         const nth = same.get(key) || 0;
         same.set(key, nth + 1);
         return { ...h, nth, page: p, where: "第 " + p + " 頁" };

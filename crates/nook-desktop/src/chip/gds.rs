@@ -73,9 +73,10 @@ impl Gds {
             .collect()
     }
 
-    /// 給 Natasha 的內容：尺寸、標準元件、圖層、標的字
-    pub(super) fn tell(&self) -> String {
-        nook_core::chip_text::layout(&self.lay, dg::sky130_name)
+    /// 給 Natasha 的內容：尺寸、標準元件、圖層、標的字；放大了寫現在畫著的是哪一區、裡面標的字
+    pub(super) fn tell(&self, max: usize) -> String {
+        let shown = self.view.as_ref().map(|s| &s.v);
+        nook_core::chip_text::layout(&self.lay, dg::sky130_name, shown, max)
     }
 
     /// 整張放進 w×h

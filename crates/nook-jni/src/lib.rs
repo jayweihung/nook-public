@@ -181,6 +181,8 @@ fn book_json(b: &Book) -> Value {
         "percent": shelf::percent(b),
         "done": shelf::finished(b),
         "wiki": shelf::wiki_badge(b),
+        // 排隊、整理中做到哪那句
+        "step": shelf::wiki_step(b),
         "page": shelf::wiki_page(b),
         // 派給哪一科整理（照名冊派給科技：…）；長按選單第一行
         "routed": shelf::wiki_routed(b),

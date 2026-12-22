@@ -69,6 +69,8 @@ internal class Lesson(private val act: NookActivity) {
     private var heard = false
     /** 現在這張的圖：哪一張、多寬畫的 */
     private var pic: Pair<String, Bitmap>? = null
+    /** 這張問過的題裡老師畫的圖（第幾題、多寬 → 圖；畫不出來是 null）：老師邊寫邊重畫時不用再畫一次 */
+    private val askPics = HashMap<String, Bitmap?>()
     /** 舉手區（#643）：老師邊寫邊更新只重畫問過的那幾題；輸入列不動（焦點、打到一半的字都留著） */
     private var handBox: LinearLayout? = null
     private var handDrawn = ""
@@ -129,7 +131,7 @@ internal class Lesson(private val act: NookActivity) {
         if (j == null) load()
     }
 
-    private fun begin(id: String?) { epoch++; quiet(save, again, poll, talk, handTick); hush(); rec?.stop(true); rec = null; hearing = false; mute = null; tutor = id; j = null; note = null; pic = null; drawnAt = -1; answer.clear(); handQ?.setText("") }
+    private fun begin(id: String?) { epoch++; quiet(save, again, poll, talk, handTick); hush(); rec?.stop(true); rec = null; hearing = false; mute = null; tutor = id; j = null; note = null; pic = null; askPics.clear(); drawnAt = -1; answer.clear(); handQ?.setText("") }
 
     fun close() {
         begin(null)
@@ -434,7 +436,7 @@ internal class Lesson(private val act: NookActivity) {
         b.addView(LinearLayout(act).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(text("舉手問老師", 15f, col(R.color.fg), true))
-            if (h.optBoolean("loaded") && asks.isEmpty()) addView(text("這張還沒問過", 12f, col(R.color.muted)).apply { setPadding(dp(12), 0, 0, 0) })
+            str(h, "past")?.let { addView(text(it, 12f, col(if (h.optBoolean("lost")) R.color.warn else R.color.muted)).apply { setPadding(dp(12), 0, 0, 0) }) }
         })
         for (a in asks) b.addView(box(6).apply {
             background = act.round(16, act.tone("card"))
@@ -443,6 +445,8 @@ internal class Lesson(private val act: NookActivity) {
             str(a, "quote")?.let { addView(text("指著：$it", 12f, col(R.color.muted))) }
             str(a, "forward")?.let { addView(text(it, 12f, col(R.color.accent))) }
             Rich(act, inApp = true).fill(this, a.optString("words"), col(if (a.optBoolean("dim")) R.color.muted else R.color.fg))
+            if (a.optBoolean("fig")) askFigure(this, a.optLong("id"), v.optInt("at"))
+            str(a, "figLine")?.let { addView(text(it, 12f, col(R.color.muted))) }
         })
         // 最新答完那題的延伸問題：橫著一排，點了直接問
         val more = h.optJSONArray("follow")?.let { f -> (0 until f.length()).map(f::getString) }.orEmpty()
@@ -542,6 +546,7 @@ internal class Lesson(private val act: NookActivity) {
         // 同一張重畫（作答、翻開）捲到哪留著，換張從頭
         val keep = if (at == drawnAt) main?.scrollY ?: 0 else 0
         val fresh = at != drawnAt
+        if (fresh) askPics.clear()
         drawnAt = at; main = null; words = null; ctl = null; handBox = null; answerBox = null; handGo = null; handMic = null
         h.removeAllViews()
         val head = top(v)
@@ -696,28 +701,62 @@ internal class Lesson(private val act: NookActivity) {
     /** 後端算好的圖：Rust 轉成點陣圖（背景做）；沒有圖就寫它畫什麼 */
     private fun figure(b: LinearLayout, v: JSONObject, wide: Boolean) {
         val what = str(v, "what")
-        val told = { b.addView(text("（圖：${what ?: "畫不出來"}）", 13f, ink("faint"))) }
-        if (!v.optBoolean("fig")) { if (what != null) told(); return }
-        val c = act.resources.configuration
-        val w = dp(act.roomW * (if (wide) 60 else 100) / 100)
-        val tall = dp((c.screenHeightDp * 3 / 10).coerceIn(200, 320)) // 矮的螢幕留地方給字幕
-        val key = "${v.optInt("at")}/$w/$tall"
-        val img = ImageView(act).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER; adjustViewBounds = true; maxHeight = tall
-            contentDescription = "圖：${what ?: v.optJSONObject("head")?.optString("text")}"
-            if (!act.look.getBoolean("dark")) { background = act.round(10, CHALKBOARD); setPadding(dp(12), dp(12), dp(12), dp(12)) }
-        }
+        val told = "（圖：${what ?: "畫不出來"}）"
+        if (!v.optBoolean("fig")) { if (what != null) b.addView(text(told, 13f, ink("faint"))); return }
+        val (w, tall) = figSize(wide)
+        val at = v.optInt("at")
+        val key = "$at/$w/$tall"
+        val img = figView("圖：${what ?: v.optJSONObject("head")?.optString("text")}", tall)
         b.addView(img, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         pic?.takeIf { it.first == key }?.let { return img.setImageBitmap(it.second) }
-        val (e, at) = epoch to v.optInt("at")
+        figDraw(img, { NativeNook.lessonFigure(at, w, tall) }) { got ->
+            if (got != null && drawnAt == at) pic = key to got
+            if (got == null) figLost(img, told, ink("faint"))
+        }
+    }
+
+    /** 老師在回答裡畫的圖，畫在那題的字下面（同黑板的圖） */
+    private fun askFigure(b: LinearLayout, id: Long, at: Int) {
+        val (w, tall) = figSize(act.roomW >= 800)
+        val key = "$id/$w/$tall"
+        val lost = "（圖：畫不出來）"
+        val img = figView("老師畫的圖", tall)
+        b.addView(img, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        if (askPics.containsKey(key)) return askPics[key]?.let(img::setImageBitmap) ?: figLost(img, lost, col(R.color.muted))
+        figDraw(img, { NativeNook.lessonHandFigure(id, w, tall) }) { got ->
+            if (drawnAt == at) askPics[key] = got
+            if (got == null) figLost(img, lost, col(R.color.muted))
+        }
+    }
+
+    /** 圖最多多寬、多高（像素）；矮的螢幕留地方給字幕 */
+    private fun figSize(wide: Boolean) = dp(act.roomW * (if (wide) 60 else 100) / 100) to dp((act.resources.configuration.screenHeightDp * 3 / 10).coerceIn(200, 320))
+
+    private fun figView(told: String, tall: Int) = ImageView(act).apply {
+        scaleType = ImageView.ScaleType.FIT_CENTER; adjustViewBounds = true; maxHeight = tall
+        contentDescription = told
+        if (!act.look.getBoolean("dark")) { background = act.round(10, CHALKBOARD); setPadding(dp(12), dp(12), dp(12), dp(12)) }
+    }
+
+    /** 背景畫好放進 img；換課、離開了就丟掉 */
+    private fun figDraw(img: ImageView, load: () -> ByteArray?, done: (Bitmap?) -> Unit) {
+        val e = epoch
         act.pics.execute {
-            val got = NativeNook.lessonFigure(at, w, tall)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            val got = load()?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
             act.ui.post {
                 if (act.isDestroyed || e != epoch) return@post
-                if (got != null) { if (drawnAt == at) pic = key to got; img.setImageBitmap(got) }
-                else (img.parent as? LinearLayout)?.let { p -> val i = p.indexOfChild(img); p.removeView(img); p.addView(text("（圖：${what ?: "畫不出來"}）", 13f, ink("faint")), i) }
+                if (got != null) img.setImageBitmap(got)
+                done(got)
             }
         }
+    }
+
+    /** 畫不出來：圖換成一行字 */
+    private fun figLost(img: ImageView, told: String, c: Int) {
+        val p = img.parent as? LinearLayout ?: return
+        val i = p.indexOfChild(img)
+        p.removeView(img)
+        p.addView(text(told, 13f, c), i)
     }
 
     /** 黑板旁邊的講解：每一格全文、出處；選擇題選了才講 */

@@ -33,3 +33,12 @@ merman = { version = "=0.13.1", default-features = false, features = [
     "diagram-class",
     "diagram-er",
 ] }
+# Wiki 頁的 LaTeX 數學式（math.rs，#889）：MIT、純 Rust、不連網；只用解析＋排版＋KaTeX 字型，
+# 字形自己轉成線條（不用 ratex-svg：它會去掃系統字型）。不開 mhchem（化學式）
+ratex-parser = { version = "=0.1.16", default-features = false }
+ratex-layout = { version = "=0.1.16", default-features = false }
+ratex-types = "=0.1.16"
+ratex-font = "=0.1.16"
+ratex-katex-fonts = "=0.1.16"
+# 讀字型的線條（merman、gpui 本來就帶了這版）
+ttf-parser = "=0.25.1"

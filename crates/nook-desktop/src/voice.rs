@@ -224,7 +224,7 @@ impl Speaker {
             s.error.clone(),
         );
         std::thread::spawn(move || {
-            let mut out: Option<(Stream, u32)> = None;
+            let mut out: Option<(Option<Stream>, u32)> = None;
             // 最近念過的幾句（已換成輸出取樣率）：暫停後繼續、重聽這句不用再叫一次念稿
             let mut said = Said::new();
             // 讀停掉那句時先拿出來看的下一個命令
@@ -420,7 +420,28 @@ impl Speaker {
 }
 
 /// 喇叭：從 queue 拿單聲道 f32，每個聲道放一樣的；這一段的 RMS 放進 level
-fn output_stream(queue: Arc<Mutex<Play>>, level: Arc<AtomicU32>) -> Result<(Stream, u32), String> {
+fn output_stream(
+    queue: Arc<Mutex<Play>>,
+    level: Arc<AtomicU32>,
+) -> Result<(Option<Stream>, u32), String> {
+    // 測試用：debug build 帶 NOOK_SILENT，沒有音效裝置的機器也照樣拿念稿，照時間把聲音丟掉
+    #[cfg(debug_assertions)]
+    if std::env::var_os("NOOK_SILENT").is_some() {
+        let queue = Arc::downgrade(&queue);
+        std::thread::spawn(move || {
+            while let Some(q) = queue.upgrade() {
+                {
+                    let mut q = lock(&q);
+                    for _ in 0..960 {
+                        q.pop();
+                    }
+                }
+                drop(q);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        return Ok((None, 48_000));
+    }
     let dev = cpal::default_host()
         .default_output_device()
         .ok_or("找不到喇叭")?;
@@ -475,7 +496,7 @@ fn output_stream(queue: Arc<Mutex<Play>>, level: Arc<AtomicU32>) -> Result<(Stre
     }
     .map_err(|e| format!("喇叭開不了：{e}"))?;
     stream.play().map_err(|e| format!("喇叭開不了：{e}"))?;
-    Ok((stream, rate))
+    Ok((Some(stream), rate))
 }
 
 #[cfg(test)]

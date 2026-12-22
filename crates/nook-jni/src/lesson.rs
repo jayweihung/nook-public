@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jbyteArray, jint, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 use nook_core::api::{ApiError, Client, Result};
 use nook_core::cache::BookKind;
@@ -140,7 +140,7 @@ impl Sitting {
             v["quiz"] = json!({ "choices": choices, "sure": s.sure, "done": picked.is_some() });
         } else if let Some(ask) = &slide.ask {
             let graded = s.state.answered.get(&s.at);
-            let open = s.reveal || graded.is_some();
+            let open = s.opened();
             let body = slide.body.as_ref().filter(|b| open && !b.is_empty());
             let labels = slide.labels.filter(|_| open);
             let graded = graded.and_then(|g| GRADES.iter().position(|x| x == g));
@@ -185,6 +185,8 @@ impl Sitting {
                     "q": a.question, "quote": a.quote, "words": a.words(now), "running": running, "forward": a.forward_line(),
                     // 還在跑、沒答上來、不盯了：字淡一點
                     "dim": running || a.error.is_some() || (a.live.is_none() && a.answer.is_none()),
+                    // 老師畫的圖：有就拿 id 叫 [`hand_figure`]；畫不出來寫 figLine
+                    "id": a.id, "fig": a.figure.as_ref().is_some_and(|f| f.svg.is_some()), "figLine": a.figure_line(),
                 })
             })
             .collect();
@@ -195,7 +197,9 @@ impl Sitting {
             .unwrap_or_default();
         let key = hand::slide_key(self.seat.lesson_id(), slide);
         v["hand"] = json!({
-            "asks": asks, "follow": follow, "asking": h.asking, "loaded": h.loaded && h.key == key,
+            "asks": asks, "follow": follow, "asking": h.asking,
+            // 標題旁那行小字：還沒問過、讀取失敗（lost）
+            "past": h.past_line().filter(|_| h.key == key), "lost": h.load_failed,
             "note": h.note, "retry": self.hand_retry,
         });
         v["handIn"] = if h.key != key {
@@ -230,22 +234,20 @@ pub fn hand(question: Option<String>) -> Value {
         match got {
             Ok(list) => s.hand.loaded(&key, list),
             Err(ApiError::Unauthorized) => return api_err(ApiError::Unauthorized),
-            // 讀不到（沒權限、沒網路）：照樣能舉手，只是沒有舊的
-            Err(_) => s.hand.loaded(&key, Vec::new()),
+            Err(_) => s.hand.load_failed(&key),
         }
     }
     let ask = question.and_then(|raw| {
         let mut g = sitting(no)?;
         let s = g.as_mut()?;
         let q = s.hand.can_send(&raw).filter(|_| s.hand.key == key)?;
-        let slide = s.seat.slide()?.clone();
-        let line = u32::try_from(s.seat.line).ok();
+        let now = s.seat.now()?;
         s.hand.sending();
         s.hand_retry = None;
-        Some((q, slide, line))
+        Some((q, now))
     });
-    if let Some((q, slide, line)) = ask {
-        let got = api.ask_tutor(&tutor, &key, &slide, &q, line);
+    if let Some((q, now)) = ask {
+        let got = api.ask_tutor(&tutor, &key, &now, &q);
         let Some(mut g) = sitting(no) else {
             return json!({});
         };
@@ -520,8 +522,21 @@ pub(crate) fn raster(svg: &str, w: u32, h: u32) -> Option<Vec<u8>> {
 pub fn figure(n: usize, w: u32, h: u32) -> Option<Vec<u8>> {
     let svg =
         (lock(&SEAT).as_ref()).and_then(|s| s.seat.slides.get(n)?.figure.as_ref()?.svg.clone())?;
+    draw(&svg, w, h)
+}
+
+/// 舉手那題（id）的回答裡老師畫的圖，同 [`figure`]
+pub fn hand_figure(id: i64, w: u32, h: u32) -> Option<Vec<u8>> {
+    let svg = (lock(&SEAT).as_ref()).and_then(|s| {
+        let a = s.hand.asks.iter().find(|a| a.id == id)?;
+        a.figure.as_ref()?.svg.clone()
+    })?;
+    draw(&svg, w, h)
+}
+
+fn draw(svg: &str, w: u32, h: u32) -> Option<Vec<u8>> {
     // 回的是 bytes、沒地方放錯誤：壞的圖讓 resvg panic 時當成畫不出來，不要丟到 Kotlin 的背景執行緒
-    std::panic::catch_unwind(|| raster(&svg, w, h))
+    std::panic::catch_unwind(|| raster(svg, w, h))
         .ok()
         .flatten()
 }
@@ -610,6 +625,23 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonFigure<'l>(
     })
 }
 
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonHandFigure<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+    w: jint,
+    h: jint,
+) -> jbyteArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let u = |x: jint| u32::try_from(x).unwrap_or(0);
+        Ok(match hand_figure(id, u(w), u(h)) {
+            Some(b) => env.byte_array_from_slice(&b)?.into_raw(),
+            None => std::ptr::null_mut(),
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,7 +694,7 @@ mod tests {
                     let out = if line.contains("/ask ") {
                         r#"{"id":5,"error":null}"#
                     } else if line.contains("/asks/5/settle") {
-                        r#"{"phase":"done","answer":"因為熱","more":false,"questions":["那冷呢"],"forwarded":{"to":"ko","name":"韓文","reason":"問的是助詞","at":"x"}}"#
+                        r#"{"phase":"done","answer":"因為熱","more":false,"questions":["那冷呢"],"figure":{"tool":"sketch","svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 4 2\"><rect width=\"4\" height=\"2\"/></svg>"},"forwarded":{"to":"ko","name":"韓文","reason":"問的是助詞","at":"x"}}"#
                     } else {
                         r#"{"pending":true}"#
                     };
@@ -772,18 +804,19 @@ mod tests {
         set_token(&site, Some("a".into())).unwrap();
         let v = load("fin");
         assert_eq!(
-            (&v["handIn"], &v["hand"]["loaded"]),
-            (&json!(0), &json!(false))
+            (&v["handIn"], &v["hand"]["past"]),
+            (&json!(0), &Value::Null)
         );
         let v = hand(None);
         assert_eq!(v["handSay"], json!([]), "以前答過的不念");
         assert_eq!(
             v["hand"]["asks"],
-            json!([{"q": "舊的", "quote": null, "words": "舊答", "running": false, "dim": false, "forward": null}])
+            json!([{"q": "舊的", "quote": null, "words": "舊答", "running": false, "dim": false, "forward": null,
+                "id": 3, "fig": false, "figLine": null}])
         );
         assert_eq!(
-            (&v["hand"]["loaded"], &v["handIn"]),
-            (&json!(true), &Value::Null)
+            (&v["hand"]["lost"], &v["handIn"]),
+            (&json!(false), &Value::Null)
         );
         assert_eq!(
             hand(Some("  ".into()))["hand"]["asks"]
@@ -798,6 +831,9 @@ mod tests {
         assert_eq!(v["hand"]["asks"][1]["q"], "為什麼要大火");
         assert_eq!(v["hand"]["asks"][1]["words"], "因為熱");
         assert_eq!(v["hand"]["asks"][1]["forward"], "轉給韓文老師：問的是助詞");
+        assert_eq!(v["hand"]["asks"][1]["fig"], true);
+        assert!(hand_figure(5, 40, 40).unwrap().starts_with(b"\x89PNG"));
+        assert!(hand_figure(3, 40, 40).is_none(), "那題沒有圖");
         assert_eq!(v["hand"]["follow"], json!(["那冷呢"]));
         assert_eq!(v["handSay"], json!(["因為熱"]), "剛答完的念");
         assert_eq!(

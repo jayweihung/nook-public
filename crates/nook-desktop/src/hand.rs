@@ -11,7 +11,7 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{
-    div, prelude::*, rgb, AnyElement, Context, FontWeight, ImageSource, MouseButton, Window,
+    div, prelude::*, rgb, AnyElement, Context, FontWeight, Image, ImageSource, MouseButton, Window,
 };
 use nook_core::api::ApiError;
 use nook_core::hand::{self, Ask};
@@ -48,6 +48,7 @@ impl Root {
         }
         s.hand_retry = None;
         s.answer.clear();
+        s.hand_figs.clear();
         // 換了張從頭看
         (s.page, s.follow) = Default::default();
         let tutor = s.tutor.clone();
@@ -67,9 +68,9 @@ impl Root {
                 match got {
                     Ok(list) => s.hand.loaded(&key, list),
                     Err(ApiError::Unauthorized) => return r.expired(),
-                    // 讀不到（沒權限、沒網路）：照樣能舉手，只是沒有舊的
-                    Err(_) => s.hand.loaded(&key, Vec::new()),
+                    Err(_) => s.hand.load_failed(&key),
                 }
+                s.draw_hand_figs();
                 r.hand_tick(cx);
                 cx.notify();
             });
@@ -117,10 +118,9 @@ impl Root {
         let Some(q) = s.hand.can_send(&raw) else {
             return false;
         };
-        let Some(slide) = s.slide().cloned() else {
+        let Some(now) = s.now() else {
             return false;
         };
-        let line = u32::try_from(s.line).ok();
         let (key, tutor) = (s.hand.key.clone(), s.tutor.clone());
         s.hand.sending();
         s.hand_retry = None;
@@ -134,7 +134,7 @@ impl Root {
             let (a, t, k, qq) = (api.clone(), tutor.clone(), key.clone(), q.clone());
             let got = cx
                 .background_executor()
-                .spawn(async move { a.ask_tutor(&t, &k, &slide, &qq, line) })
+                .spawn(async move { a.ask_tutor(&t, &k, &now, &qq) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if !r.same_api(&api) {
@@ -219,6 +219,7 @@ impl Root {
                     Ok(st) => s.hand.status(&key, id, st, now_ms()),
                     Err(_) => s.hand.status_failed(&key, id, now_ms()),
                 }
+                s.draw_hand_figs();
                 let say = s.hand.take_say();
                 r.hand_say(say, cx);
                 cx.notify();
@@ -406,12 +407,13 @@ impl Root {
                     .items_center()
                     .gap(px(12.))
                     .child(ui::heading("舉手問老師"))
-                    .when(h.loaded && h.asks.is_empty(), |d| {
-                        d.child(small("這張還沒問過", t.muted))
-                    }),
+                    .children(h.past_line().map(|w| {
+                        let color = if h.load_failed { t.warn } else { t.muted };
+                        small(w, color)
+                    })),
             );
         for (i, a) in h.asks.iter().enumerate() {
-            d = d.child(ask_card(i, a, now, t, cx));
+            d = d.child(ask_card(i, a, s.hand_figs.get(&a.id), now, t, cx));
         }
         d = d.children(self.answer_bar(s, t, cx));
         // 最新答完的那題有延伸問題：點了直接問
@@ -519,6 +521,7 @@ fn small(s: impl Into<gpui_kit::SharedString>, c: u32) -> gpui_kit::Div {
 fn ask_card(
     i: usize,
     a: &Ask,
+    fig: Option<&Arc<Image>>,
     now: i64,
     t: &Tokens,
     cx: &mut Context<Root>,
@@ -561,4 +564,6 @@ fn ask_card(
                         }),
                 ),
         )
+        .children(fig.map(|f| crate::lesson::fig_view(f, t)))
+        .children(a.figure_line().map(|w| small(w, t.muted)))
 }

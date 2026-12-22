@@ -47,19 +47,28 @@ fn lines(chat: &[Line]) -> Value {
         .collect()
 }
 
-/// 新寫完的句子（`done` 時連最後沒句號的）
-fn feed(text: &str, done: bool) -> Vec<String> {
-    speech()
-        .get_or_insert_with(Speech::default)
-        .feed(text, done)
+/// 新寫完的句子（`done` 時連最後沒句號的）：`[[句子, 原文從哪, 到哪]]`，位置是 byte，
+/// Kotlin 原樣交給 natashaRich 標出正在念的那句（#917）
+fn feed(text: &str, done: bool) -> Value {
+    said_json(
+        speech()
+            .get_or_insert_with(Speech::default)
+            .feed_at(text, done),
+    )
 }
 
-/// Kotlin 說的畫面（`{"screen","media":{"id","ms"},"wiki","tab","report","video","notes","visible"}`）加上開著的書、開著的課 → 送後端的 context
+fn said_json(v: Vec<(String, std::ops::Range<usize>)>) -> Value {
+    v.into_iter()
+        .map(|(s, r)| json!([s, r.start, r.end]))
+        .collect()
+}
+
+/// Kotlin 說的畫面（`{"screen","media":{"id","ms","lesson":聽力教材開著},"wiki","scroll","height"（頁在畫面上才給）,"selection","list":"tree"（分類樹在畫面上）,"tab","report","video","notes","visible"}`）加上開著的書、開著的課 → 送後端的 context
 pub fn seeing(here: &Value) -> Seeing {
     seeing_of(here, true)
 }
 
-/// `full` false：只算是哪一串用（晶片不讀檔案內容）
+/// `full` false：只算是哪一串用（晶片不讀檔案內容、不列畫面上的清單）
 fn seeing_of(here: &Value, full: bool) -> Seeing {
     let s = |k: &str| here.get(k).and_then(Value::as_str).map(str::to_string);
     let screen = match here.get("screen").and_then(Value::as_str) {
@@ -107,14 +116,26 @@ fn seeing_of(here: &Value, full: bool) -> Seeing {
                     transcript: None,
                 })
             });
+            // 聽力教材開著：單字、重點句
+            let lesson = here.pointer("/media/lesson").and_then(Value::as_bool);
+            if let Some(m) = (out.media.as_ref()).filter(|_| full && lesson == Some(true)) {
+                out.visible = crate::media::lesson_seen(&m.id);
+            }
         }
         "wiki" => {
-            // selection：「請 Natasha 講解」選的字或畫面上那段（wikiExplain 給的 text）
+            // 捲到哪（頁的 CSS px）換成小節的名字
+            let n = |k: &str| here.get(k).and_then(Value::as_f64).map(|n| n as f32);
+            let at = n("scroll").zip(n("height")).filter(|_| full);
+            // selection：頁上選著的字，或「請 Natasha 講解」那段（wikiExplain 給的 text）
             // 首頁的路徑是空的，後端認 index
             out.wiki = s("wiki").map(|w| WikiAt {
+                anchor: at.and_then(|(y, h)| crate::wiki::place_at(&w, y, h)),
                 slug: if w.is_empty() { "index".into() } else { w },
                 selection: s("selection").filter(|x| !x.trim().is_empty()),
             });
+            if full && here.get("list").and_then(Value::as_str) == Some("tree") {
+                out.visible = crate::wiki::tree_titles();
+            }
         }
         "trend" => {
             out.trend = Some(TrendAt {
@@ -128,12 +149,12 @@ fn seeing_of(here: &Value, full: bool) -> Seeing {
                 out.visible = about;
             }
         }
-        // 晶片頁開著哪個範例的哪個檔、內容、波形游標由 Rust 照開著的檔補；Kotlin 只給原始碼看得到哪幾行
+        // 晶片頁開著哪個範例的哪個檔、內容、波形游標由 Rust 照開著的檔補；Kotlin 只給原始碼看得到哪幾行、選了哪些字
         "chip" => {
             let n = |k: &str| here.get(k).and_then(Value::as_u64).map(|n| n as usize);
             let lines = n("from").zip(n("to")).map(|(a, b)| a..b);
             out.chip = if full {
-                crate::chip::seen(lines)
+                crate::chip::seen(lines, n("pick_from").zip(n("pick_to")).map(|(a, b)| a..b))
             } else {
                 crate::chip::place().map(|(design, file)| natasha::ChipAt {
                     design,
@@ -221,7 +242,7 @@ pub fn say(text: &str, here: &str) -> Value {
     }
 }
 
-fn live_view(l: &Live, say: Vec<String>) -> Value {
+fn live_view(l: &Live, say: Value) -> Value {
     json!({
         "writing": l.writing(),
         "partial": l.partial,
@@ -231,7 +252,7 @@ fn live_view(l: &Live, say: Vec<String>) -> Value {
     })
 }
 
-/// 寫到哪：`{"writing","partial","mood","looking","say":[新寫完、可以念的句子]}`；
+/// 寫到哪：`{"writing","partial","mood","looking","say":[新寫完、可以念的句子（[`feed`]）]}`；
 /// writing 是 false 就叫 finish 收尾（最後幾個字等 finish 拿存好的那則再念）
 pub fn live(job: i64) -> Value {
     match api().and_then(|a| a.live(job)) {
@@ -377,7 +398,7 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaTopic<'l>(
 
 /// 以前的一則重念：自己切一份，不動正在跟的那輪（`SPEECH`）
 fn sentences(body: &str) -> Value {
-    json!(Speech::default().feed(body, true))
+    said_json(Speech::default().feed_at(body, true))
 }
 
 #[no_mangle]
@@ -503,7 +524,14 @@ mod tests {
     #[test]
     fn 以前的回答重念_切成句子_沒句號的最後一段也念() {
         let v = sentences("第一句。第二句？最後沒句號");
-        assert_eq!(v, json!(["第一句。", "第二句？", "最後沒句號"]));
+        assert_eq!(
+            v,
+            json!([
+                ["第一句。", 0, 12],
+                ["第二句？", 12, 24],
+                ["最後沒句號", 24, 39]
+            ])
+        );
     }
 
     use super::*;
@@ -544,6 +572,24 @@ mod tests {
         assert_eq!(
             c(json!({"screen":"wiki","wiki":""})),
             json!({"screen":"wiki","wiki":{"slug":"index"}})
+        );
+        // 頁還沒開（或不是那頁）：不亂報停在哪；分類樹還沒到：不列
+        assert_eq!(
+            c(json!({"screen":"wiki","wiki":"","scroll":900.0,"height":4000,"list":"tree"})),
+            json!({"screen":"wiki","wiki":{"slug":"index"}})
+        );
+        // 書架、影音清單：Kotlin 給畫面上的標題，太長的截短
+        assert_eq!(
+            c(json!({"screen":"library","visible":["書一","長".repeat(120)]})),
+            json!({"screen":"library","visible":["書一","長".repeat(100)]})
+        );
+        // 位置、選的字、清單都不影響是哪一串
+        let topic = |v: Value| seeing(&v).fit().topic();
+        assert_eq!(
+            topic(
+                json!({"screen":"wiki","wiki":"a/b","scroll":9,"height":99,"selection":"字","visible":["x"]})
+            ),
+            topic(json!({"screen":"wiki","wiki":"a/b"}))
         );
         // 「請 Natasha 講解」：那段的字放 selection；空白的不帶
         assert_eq!(

@@ -13,11 +13,12 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::{
     canvas, div, hsla, img, linear_color_stop, linear_gradient, prelude::*, relative, rgb,
-    AnyElement, Context, Entity, FontWeight, ObjectFit, Subscription, Window,
+    AnyElement, App, Context, Entity, FontWeight, ObjectFit, SharedString, Subscription, Window,
 };
 use nook_core::api::{ApiError, Book, Domains, Progress, ProgressSummary};
 use nook_core::look;
 use nook_core::media::WIKI_POLL_MS;
+use nook_core::natasha::VISIBLE_MAX;
 use nook_core::shelf::{self, Filter, Sort};
 
 use crate::theme::{px, tx, Tokens};
@@ -332,6 +333,32 @@ impl Root {
         ]
     }
 
+    /// 給 Natasha 的 visible：書架（圖書館開著就是圖書館）篩選、排序後的書名；劃線、原始碼、網站那幾頁沒有書單
+    pub(crate) fn library_titles(&self, cx: &App) -> Vec<String> {
+        if self.api.is_none() || self.mine.is_some() || self.wiki_src.tab.is_some() {
+            return Vec::new();
+        }
+        if self.catalog.shown {
+            return self.catalog_titles();
+        }
+        let Shelf::Ready(books) = &self.shelf else {
+            return Vec::new();
+        };
+        let st = &self.shelf_ui;
+        shelf::pick(books, &self.shelf_words(cx), &st.filter, st.sort)
+            .into_iter()
+            .take(VISIBLE_MAX)
+            .map(|b| b.title().to_owned())
+            .collect()
+    }
+
+    /// 搜尋框裡的字
+    fn shelf_words(&self, cx: &App) -> SharedString {
+        (self.shelf_ui.query.as_ref())
+            .map(|q| q.read(cx).value())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn shelf_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let books = match &self.shelf {
             Shelf::NoLogin(note) => return self.sign_in_view(note.clone(), t, cx),
@@ -354,11 +381,7 @@ impl Root {
             Shelf::Ready(b) => b,
         };
         let st = &self.shelf_ui;
-        let query = st
-            .query
-            .as_ref()
-            .map(|q| q.read(cx).value())
-            .unwrap_or_default();
+        let query = self.shelf_words(cx);
         let picked = shelf::pick(books, &query, &st.filter, st.sort);
         let filtering = !query.trim().is_empty() || !st.filter.is_empty();
         let resume = if filtering {
@@ -775,6 +798,10 @@ impl Root {
                             .child(book_title(b.title()))
                             .child(meta_line(b, t))
                             .children(progress_bar(b, t))
+                            // 排進 Wiki 的：前面還有幾件、已寫幾頁
+                            .children(shelf::wiki_step(b).map(|s| {
+                                div().text_size(tx(12.)).text_color(rgb(t.muted)).child(s)
+                            }))
                             .children(self.shelf_ui.notes.get(&b.id).map(|(e, bad)| {
                                 div()
                                     .text_size(tx(12.))

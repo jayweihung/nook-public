@@ -3,7 +3,9 @@ package org.quarktech.nook
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Rect
 import android.graphics.Typeface
+import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextUtils
@@ -65,6 +67,8 @@ internal class Chip(private val act: NookActivity) {
     private var wave: WaveImg? = null
     /** 原始碼那塊字（seenLines 量看到哪） */
     private var code: TextView? = null
+    /** 原始碼選起來的字：在那塊字裡從哪到哪（含行號欄，Rust 換算成第幾行、原文），給 Natasha；換檔就沒了 */
+    private var picked: Pair<Int, Int>? = null
     private var info: LinearLayout? = null
     private var side: LinearLayout? = null
     /** 畫的時候又動了：畫完再畫一次 */
@@ -78,7 +82,7 @@ internal class Chip(private val act: NookActivity) {
     val shown get() = doc?.optString("kind")?.let { it != "none" } == true
 
     fun reset() {
-        epoch++; list = null; note = null; doc = null; busy = null; wave = null; code = null
+        epoch++; list = null; note = null; doc = null; busy = null; wave = null; code = null; picked = null
         box.setText("")
     }
 
@@ -210,6 +214,7 @@ internal class Chip(private val act: NookActivity) {
                 if (j.has("error")) { act.toast("打不開：" + j.optString("error")); act.render(); return@post }
                 doc = j
                 goto = line
+                picked = null
                 act.render()
                 act.syncBack()
             }
@@ -221,6 +226,7 @@ internal class Chip(private val act: NookActivity) {
         val j = JSONObject(s)
         val was = doc?.optString("kind")
         doc = j
+        if (j.optString("kind") != "src") picked = null
         str(j, "note")?.let(act::toast)
         // 勾選框自己已經變了，清單不用重排
         if (j.optString("kind") == "wave" && was == "wave" && wave != null) { fillInfo(); redraw() }
@@ -352,6 +358,35 @@ internal class Chip(private val act: NookActivity) {
         return l.getLineForVertical(top.coerceAtLeast(0)) to l.getLineForVertical((top + sv.height).coerceAtLeast(0)) + 1
     }
 
+    /** 原始碼選起來的字從哪到哪，給 Natasha；沒選、開著的不是原始碼是 null */
+    fun picked(): Pair<Int, Int>? = picked.takeIf { shown && doc?.optString("kind") == "src" }
+
+    /** 原始碼那塊字：記住選了哪裡。點到別處（打字問 Natasha）系統會把選取收掉，選的字改用底色標著，問的時候照樣算選著 */
+    @SuppressLint("ViewConstructor")
+    private inner class Code : TextView(act) {
+        private val tint = BackgroundColorSpan((col(R.color.accent) and 0xffffff) or 0x4d000000)
+
+        override fun onSelectionChanged(a: Int, b: Int) {
+            super.onSelectionChanged(a, b)
+            if (a != b && minOf(a, b) >= 0) picked = minOf(a, b) to maxOf(a, b)
+            else if (isFocused) picked = null // 沒焦點時收成一點是系統收的，不是他取消
+        }
+
+        override fun onFocusChanged(on: Boolean, direction: Int, from: Rect?) {
+            super.onFocusChanged(on, direction, from)
+            if (on && !hasSelection()) picked = null
+            mark(!on)
+        }
+
+        /** 選的字標上底色；有焦點時系統自己畫選取，不用標 */
+        fun mark(show: Boolean) {
+            val s = text as? Spannable ?: return
+            s.removeSpan(tint)
+            val (a, b) = picked?.takeIf { show && it.second <= s.length } ?: return
+            s.setSpan(tint, a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+    }
+
     private fun srcView(lines: JSONArray): View {
         val sb = SpannableStringBuilder()
         val tone = mapOf("kw" to col(R.color.accent), "dir" to col(R.color.accent), "cmt" to col(R.color.muted),
@@ -374,9 +409,11 @@ internal class Chip(private val act: NookActivity) {
             if (i + 1 == goto) sb.setSpan(BackgroundColorSpan((col(R.color.accent) and 0xffffff) or 0x2e000000), n, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             if (i + 1 < lines.length()) sb.append('\n')
         }
-        val tv = text("", 13f, col(R.color.fg)).apply {
+        val tv = Code().apply {
+            textSize = 13f; setTextColor(col(R.color.fg))
             typeface = Typeface.MONOSPACE; setText(sb); setTextIsSelectable(true)
             setPadding(dp(12), dp(8), dp(16), dp(24))
+            mark(true) // 重排畫面：原本選著的照樣標
         }
         // 長行不折：左右捲（原始碼折行對不齊）
         code = tv

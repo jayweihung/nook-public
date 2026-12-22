@@ -1,5 +1,5 @@
 //! README「在 Windows 自己編」的版本表：公司照它切 commit，寫錯就編錯版（#822 行動 9）。
-//! 每一列「設定頁加號後面」的 commit 要在這個 repo 的歷史裡、是現在這版的祖先，版號 0.1.<N> 的 N 要等於那個 commit 的 commit 數，
+//! 每一列的 commit 要在這個 repo 的歷史裡、是現在這版的祖先，版號 0.1.<N> 的 N 要等於那個 commit 的 commit 數，
 //! 兩欄日期是 YYYY-MM-DD 或「還沒」。要 git 和完整歷史（CI 的 src/nook 帶 .git）。
 //! 公開版（nook-public，#763）是匯出的，沒有私人 repo 的歷史：有 VERSION 檔就只核格式，和 VERSION 寫的那版對不對得上
 
@@ -32,7 +32,7 @@ fn day_ok(s: &str) -> bool {
 fn 版本表的_commit_和版號對得起來() {
     let md = include_str!("../../../README.md");
     let at = md
-        .find("| 版本（tag `v<版本>`） | 設定頁加號後面 | 自己編過 | 用過 |")
+        .find("| 版本（tag `v<版本>`） | commit | 自己編過 | 用過 |")
         .expect("README 找不到版本表");
     let rows: Vec<_> = md[at..]
         .lines()
@@ -51,7 +51,7 @@ fn 版本表的_commit_和版號對得起來() {
         let commit = commit.trim_matches('`');
         assert!(
             commit.len() >= 7 && commit.chars().all(|c| c.is_ascii_hexdigit()),
-            "設定頁加號後面要 7 碼以上的 hex：{row}"
+            "commit 要 7 碼以上的 hex：{row}"
         );
         assert!(
             ver.strip_prefix("0.1.")

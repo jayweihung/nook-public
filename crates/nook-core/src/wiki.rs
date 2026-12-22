@@ -7,11 +7,12 @@
 //! [`prepare`] 把 `[[連結]]` 換成 `wiki:` 連結、拿掉 App 畫不了的內嵌 HTML，畫的那邊不執行任何 HTML。
 
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufReader, Read};
 use std::path::Path;
 
 use crate::api::{check, copy_limited, lenient, lenient_one, ApiError, Client, Result};
+use crate::math::{Math, Maths};
 use crate::wiki_read::{or_none, Prereq, Source};
 
 /// 一頁（GET /knowledge/wiki/page/{slug}）
@@ -683,6 +684,26 @@ fn natural(a: &str, b: &str) -> std::cmp::Ordering {
     x.len().cmp(&y.len())
 }
 
+/// 樹上看得到的列（深度、那個節點）：`open` 裡的資料夾才往下展開
+pub fn tree_rows<'a>(ns: &'a [Node], open: &HashSet<String>) -> Vec<(usize, &'a Node)> {
+    fn walk<'a>(
+        ns: &'a [Node],
+        depth: usize,
+        open: &HashSet<String>,
+        out: &mut Vec<(usize, &'a Node)>,
+    ) {
+        for n in ns {
+            out.push((depth, n));
+            if n.folder() && open.contains(&n.slug) {
+                walk(&n.children, depth + 1, open, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(ns, 0, open, &mut out);
+    out
+}
+
 /// 開著 `slug` 時，樹上要展開的資料夾（每一層的前綴，不含自己）
 pub fn ancestors(slug: &str) -> Vec<String> {
     let segs: Vec<&str> = slug.split('/').filter(|s| !s.is_empty()).collect();
@@ -702,12 +723,13 @@ pub fn link_slug(url: &str) -> Option<&str> {
 /// - K 線圖 `<div class="wiki-chart">` 換成 ```` ```wiki-chart <種類> ```` 區塊（裡面一行 payload JSON），畫面用 [`blocks`] 切出來畫
 /// - 老師畫的圖 `<figure><svg>…</svg><figcaption>…</figcaption></figure>`：SVG 過了 [`safe_svg`] 的放進第二個回傳值，
 ///   原處換成 `![圖說](nook-fig:N)` 加一行圖說（N 是第幾張）；沒過的只留圖說。沒包 figure 的 `<svg>`（聽力頁單字圖）一樣，圖說用 `<title>`
+/// - 數學式 `$…$`、`$$…$$`：簡單的換成 Unicode，其他的排好放進第三個回傳值，原處換成 `![原文](nook-math:N)`（[`crate::math`]）
 /// - 程式碼區塊（``` 圍起來的）原樣不動
 pub fn prepare(
     md: &str,
     targets: &HashMap<String, Option<String>>,
     audio: &HashMap<String, Option<String>>,
-) -> (String, Vec<String>) {
+) -> (String, Vec<String>, Vec<Math>) {
     // 先換 K 線圖：換出來的是程式碼區塊，後面的連結、HTML 處理就不會動到 JSON
     let md: String = split_fences(md)
         .into_iter()
@@ -716,6 +738,7 @@ pub fn prepare(
         .collect();
     let mut res = String::with_capacity(md.len());
     let mut figs = Vec::new();
+    let mut maths = Maths::default();
     // 整頁畫 mermaid 的總時間：用完了後面的都留原始碼
     let mut left = MERMAID_PAGE;
     for (i, part) in split_fences(&md).into_iter().enumerate() {
@@ -734,10 +757,11 @@ pub fn prepare(
                 None => res.push_str(part),
             }
         } else {
-            res.push_str(&links(&strip_html(part, &mut figs, audio), targets));
+            let part = maths.replace(&strip_html(part, &mut figs, audio));
+            res.push_str(&links(&part, targets));
         }
     }
-    (res, figs)
+    (res, figs, maths.list)
 }
 
 /// 後端存頁收的 mermaid 圖（同 quarktech backend/app/services/wiki_agent_page.py 的 MERMAID_KINDS）和畫面上的名字
@@ -796,7 +820,7 @@ fn mermaid(fence: &str, n: usize, limit: std::time::Duration) -> Option<(String,
         .map(|o| o.svg().to_owned())
     };
     let svg = if alt == "流程圖" {
-        let src = wrap_labels(src);
+        let src = wrap_labels(&unloop(src));
         let svg = draw(&src)?;
         // 橫排太寬，縮進欄寬字就看不到：改直排，真的變窄才用
         let down = ["LR", "RL"].iter().find_map(|d| {
@@ -807,10 +831,18 @@ fn mermaid(fence: &str, n: usize, limit: std::time::Duration) -> Option<(String,
             .and_then(|s| draw(&s))
             .filter(|s| svg_width(s) < svg_width(&svg))
             .unwrap_or(svg)
+    } else if alt == "狀態圖" {
+        // 線上的字（`S --> T: x > 0`）有 `>` 也不收；`S:::樣式` 的 : 不是字的開頭
+        let rows = src.split_inclusive('\n').map(|l| {
+            let from = l.replace(":::", "   ").find(':').unwrap_or(l.len());
+            let (a, b) = l.split_at(from);
+            a.to_owned() + &b.replace('>', GT.encode_utf8(&mut [0; 4]))
+        });
+        draw(&rows.collect::<String>())?
     } else {
         draw(src)?
     };
-    let svg = svg.replace(
+    let svg = svg.replace(AMP, "&amp;").replace(GT, "&gt;").replace(
         "&quot;trebuchet ms&quot;, &quot;verdana&quot;, &quot;arial&quot;, sans-serif",
         FIG_FONTS,
     );
@@ -829,7 +861,7 @@ fn svg_width(svg: &str) -> f64 {
 }
 
 /// 圖裡的字型：第一個就要有中文。電腦版缺字時隨便抓一個有那個字的（Windows 會抓到手寫體），不看清單後面的
-const FIG_FONTS: &str =
+pub(crate) const FIG_FONTS: &str =
     "Microsoft JhengHei, PingFang TC, Noto Sans CJK TC, Noto Sans TC, Arial, sans-serif";
 
 /// 一個字大約幾個字寬（中文 1）
@@ -844,18 +876,83 @@ fn em(c: char) -> f64 {
 /// 流程圖一格的字一行最多幾個字寬（一個中文字算 1）
 const LABEL_EM: f64 = 12.0;
 
+/// 流程圖連回自己的線（`S --> S`）merman 0.13.1 不收、整張不畫：拆成經過一格「回到自己」再連回來。
+/// 一行只有一條線、兩頭各一格的才拆（`S --> S & T` 不動）
+fn unloop(src: &str) -> String {
+    // 代號可以有 `-`、`.`（read-file、a.b），到空白、格子的括號、`:::`、`;` 或線（`--`、`-.`、`==`）為止
+    fn id(s: &str) -> &str {
+        let s = s.trim();
+        let end = s.find(|c: char| c.is_whitespace() || "[({<>|;:\"".contains(c));
+        let s = &s[..end.unwrap_or(s.len())];
+        let line = ["--", "-.", "=="].iter().filter_map(|l| s.find(l)).min();
+        &s[..line.unwrap_or(s.len())]
+    }
+    // 線畫到哪為止（`-->|字|` 的字算線的）；不是連回自己的回 None
+    let cut = |line: &str| {
+        let at = line.rfind("->").max(line.rfind("=>"))?;
+        let (from, to) = (&line[..at], &line[at + 2..]);
+        if from.contains("->") || from.contains("=>") || from.matches('"').count() % 2 == 1 {
+            return None;
+        }
+        if line.split('"').step_by(2).any(|s| s.contains(" & ")) {
+            return None;
+        }
+        let label = match to.trim_start().strip_prefix('|') {
+            Some(t) => to.len() - t.len() + t.find('|')? + 1,
+            None => 0,
+        };
+        let me = id(line);
+        (!me.is_empty() && me == id(&to[label..])).then_some(at + 2 + label)
+    };
+    let mut out = String::with_capacity(src.len());
+    for (n, line) in src.split_inclusive('\n').enumerate() {
+        match cut(line) {
+            Some(at) => out.push_str(&format!(
+                "{} nookloop{n}([\"回到自己\"])\nnookloop{n} -->{}",
+                &line[..at],
+                &line[at..]
+            )),
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
+/// 流程圖的字裡有 `&`、`>`，merman 0.13.1 整張不畫（`p->next`、`x > 0`）：先換成這兩個沒人用的字，畫好再換回來
+const AMP: char = '\u{e0f1}';
+const GT: char = '\u{e0f2}';
+
+/// `<`、`\` 畫好了 [`safe_svg`] 也不收，換成全形
+fn soften(text: &str) -> String {
+    (text.replace("&lt;", "<").replace("&gt;", ">"))
+        .replace("&amp;", "&")
+        .replace('&', AMP.encode_utf8(&mut [0; 4]))
+        .replace('>', GT.encode_utf8(&mut [0; 4]))
+        .replace('<', "＜")
+        .replace('\\', "＼")
+}
+
+/// 線上的字：只換不能畫的，不斷行
+fn soften_rows(text: &str) -> String {
+    let text = text.replace("<br />", "<br/>").replace("<br>", "<br/>");
+    let rows: Vec<String> = text.split("<br/>").map(soften).collect();
+    rows.join("<br/>")
+}
+
 /// 流程圖每一格太長的字先斷好行（`<br/>`），理由見 [`mermaid`]。merman 0.13.1 也不收全形空白，換成一般空白。
-/// 格子的字在 `[…]`、`(…)`、`{…}` 裡，有引號就到下一個引號；`|線上的字|` 不動
+/// 格子的字在 `[…]`、`(…)`、`{…}` 裡，有引號就到下一個引號；線上的字（`|字|`、`-- "字" -->`）不斷行
 fn wrap_labels(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
     for line in src.split_inclusive('\n') {
         let mut rest = line;
-        while let Some(i) = rest.find(['[', '(', '{', '|']) {
-            if rest[i..].starts_with('|') {
-                let Some(n) = rest[i + 1..].find('|') else {
+        while let Some(i) = rest.find(['[', '(', '{', '|', '"']) {
+            if let Some(q @ ('|' | '"')) = rest[i..].chars().next() {
+                let Some(n) = rest[i + 1..].find(q) else {
                     break;
                 };
-                out.push_str(&rest[..i + n + 2]);
+                out.push_str(&rest[..=i]);
+                out.push_str(&soften_rows(&rest[i + 1..i + 1 + n]));
+                out.push(q);
                 rest = &rest[i + n + 2..];
                 continue;
             }
@@ -864,7 +961,9 @@ fn wrap_labels(src: &str) -> String {
             let text = quoted.unwrap_or(open);
             let end = match quoted {
                 Some(t) => t.find('"'),
-                None => text.find([']', ')', '}']),
+                // 梯形 `[\字\]`、`[/字/]` 的斜線是框，不是字
+                None => (text.find([']', ')', '}']))
+                    .map(|e| text[..e].trim_end_matches(['/', '\\']).len()),
             };
             let Some(end) = end else {
                 break;
@@ -918,6 +1017,7 @@ fn wrap_label(text: &str) -> String {
         }
         rows.push(line.trim().to_owned());
     }
+    let rows: Vec<String> = rows.iter().map(|r| soften(r)).collect();
     rows.join("<br/>")
 }
 
@@ -1321,7 +1421,9 @@ fn heading(line: &str) -> Option<(u8, String)> {
         return None;
     }
     let text = l[hashes..].trim().trim_end_matches('#').trim();
-    Some((hashes as u8, plain(text)))
+    // 標題裡排成圖的數學式，目錄上放原文
+    let text = crate::math::each_alt(text, str::to_owned);
+    Some((hashes as u8, plain(&text)))
 }
 
 /// 目錄上顯示的字（手機版影音的語法重點也用）：`[字](網址)` 只留字，拿掉 `*` `_` `` ` `` 和跳脫的 \
@@ -1606,7 +1708,7 @@ fn line_svgs(s: &str, figs: &mut Vec<String>) -> String {
 }
 
 /// markdown 連結文字裡要跳脫的字
-fn escape_text(s: &str) -> String {
+pub(crate) fn escape_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if matches!(c, '[' | ']' | '\\' | '*' | '_' | '`' | '<' | '>') {
@@ -1808,7 +1910,7 @@ mod tests {
             "<text style=\"fill:var(--darkgray);stroke:var(--other)\">x</text></svg>",
             "<figcaption>閘</figcaption></figure>"
         );
-        let (_, figs) = prepare(md, &HashMap::new(), &HashMap::new());
+        let (_, figs, _) = prepare(md, &HashMap::new(), &HashMap::new());
         let f = &figs[0];
         assert!(f.contains("stroke:#2b2b2b;fill:none"), "{f}");
         assert!(f.contains("fill:#f1eded"), "{f}");
@@ -1843,7 +1945,8 @@ mod tests {
             "erDiagram\n  讀者 ||--o{ 劃線 : 寫",
         ];
         for (n, src) in srcs.iter().enumerate() {
-            let (md, figs) = prepare(&format!("前\n\n```mermaid\n{src}\n```\n\n後"), &none, &none);
+            let (md, figs, _) =
+                prepare(&format!("前\n\n```mermaid\n{src}\n```\n\n後"), &none, &none);
             assert_eq!(figs.len(), 1, "{src}\n{md}");
             assert!(
                 md.contains("](nook-fig:0)") && md.contains("前") && md.contains("後"),
@@ -1868,8 +1971,86 @@ mod tests {
             "```mermaid\nflowchart LR\n  A --> B\n",
             "```rust\nflowchart LR\n```\n",
         ] {
-            let (got, figs) = prepare(md, &none, &none);
+            let (got, figs, _) = prepare(md, &none, &none);
             assert!(figs.is_empty() && got == md, "{md:?} → {got:?}");
+        }
+    }
+
+    // mutation：拿掉 unloop、只收沒字的線 → 畫不出來，紅；動到引號裡的箭頭、好幾段的線 → 紅
+    #[test]
+    fn mermaid_流程圖連回自己的線畫得出來() {
+        for line in [
+            "S --> S",
+            "S[\"更新\"] -- \"狀態變了，對下一列再呼叫\" --> S;",
+            "S -->|再試| S",
+            "S -.-> S",
+            "S ==> S",
+            "S --> S[\"更新\"]",
+            "S-->S",
+            "S-.->S;",
+            "read-file --> read-file",
+            "a.b[\"讀 & 寫\"] --> a.b:::x",
+        ] {
+            let src = format!("flowchart TD\n  A --> S\n  {line}\n  S --> B");
+            let got = mermaid(&format!("```mermaid\n{src}\n```"), 0, MERMAID_ONE);
+            assert!(
+                got.is_some_and(|(svg, _)| svg.contains("回到自己")),
+                "{line}"
+            );
+        }
+        for same in [
+            "A --> B\n",
+            "  S --> B --> S\n",
+            "S1 --> S\n",
+            "S[\"a --> S\"]\n",
+            "%% S --> S\n",
+            // 代號前半段一樣，不是同一格
+            "read-file --> read-buf\n",
+            "read --> read-file\n",
+            "a.b --> a.c\n",
+            "主-1 --> 主-2\n",
+            "S & T --> S\n",
+            "S --> S & T\n",
+        ] {
+            assert_eq!(unloop(same), same);
+        }
+    }
+
+    // mutation：拿掉 soften → 畫不出來，紅；不換回來 → 圖上看不到原本的字，紅
+    #[test]
+    fn mermaid_流程圖的字有程式符號也畫得出來() {
+        for (label, seen) in [
+            ("p->next", "p-&gt;next"),
+            ("a && b", "a &amp;&amp; b"),
+            ("a &lt; b", "a ＜ b"),
+            ("b &amp;&amp; c", "b &amp;&amp; c"),
+            ("x<<1", "x＜＜1"),
+            ("printf(\\n)", "printf(＼n)"),
+        ] {
+            for line in [
+                format!("S[\"{label}\"] --> B"),
+                format!("S -->|\"{label}\"| B"),
+                format!("S -- \"{label}\" --> B"),
+            ] {
+                let got = mermaid(
+                    &format!("```mermaid\nflowchart TD\n  {line}\n```"),
+                    0,
+                    MERMAID_ONE,
+                );
+                let svg = got.unwrap_or_else(|| panic!("{line}")).0;
+                assert!(svg.contains(seen) && safe_svg(&svg), "{line}");
+            }
+        }
+        assert_eq!(
+            wrap_labels("A[\\字\\] --> B[/x>0/]\n")
+                .matches('\\')
+                .count(),
+            2
+        );
+        for from in ["S", "S:::hot"] {
+            let src = format!("stateDiagram-v2\n  {from} --> T: cnt > 0\n  T --> S");
+            let got = mermaid(&format!("```mermaid\n{src}\n```"), 0, MERMAID_ONE);
+            assert!(got.is_some_and(|(svg, _)| svg.contains("cnt &gt; 0") && safe_svg(&svg)));
         }
     }
 
@@ -1929,7 +2110,7 @@ mod tests {
             "flowchart LR\n  A[認出霍納氏綜合徵了] --> B[MODEL-DRIVEN DESIGN]",
             "flowchart TD\n  A1[\"Phase A ①　PS 初步支撐<br/>第一次嘗試　必然失敗\"] --> B[乙]",
         ] {
-            let (_, figs) = prepare(&format!("```mermaid\n{src}\n```\n"), &none, &none);
+            let (_, figs, _) = prepare(&format!("```mermaid\n{src}\n```\n"), &none, &none);
             assert_eq!(figs.len(), 1, "{src}");
         }
     }
@@ -2000,7 +2181,7 @@ mod tests {
             for (name, src) in &cases {
                 assert!(src.len() <= MAX_MERMAID, "{name} {}", src.len());
                 let t = std::time::Instant::now();
-                let (_, figs) = prepare(&fence(src), &none, &none);
+                let (_, figs, _) = prepare(&fence(src), &none, &none);
                 let ms = t.elapsed().as_millis();
                 eprintln!(
                     "{name}：{} byte，{ms} ms，{}",
@@ -2017,7 +2198,7 @@ mod tests {
             // 一頁 30 張大圖：最多 MAX_FIGS 張，總時間有上限（5 秒＋最後一張的 2 秒）
             let page: String = (0..30).map(|_| fence(&cases[1].1)).collect();
             let t = std::time::Instant::now();
-            let (_, figs) = prepare(&page, &none, &none);
+            let (_, figs, _) = prepare(&page, &none, &none);
             let ms = t.elapsed().as_millis();
             eprintln!("一頁 30 張千節點鏈：畫了 {} 張，{ms} ms", figs.len());
             assert!(
@@ -2062,7 +2243,7 @@ mod tests {
             "<details class=\"imgzoom\"><summary>放大</summary><img src=\"x\"></details>\n",
             "<figure>沒有收尾"
         );
-        let (got, figs) = prepare(md, &t(), &Default::default());
+        let (got, figs, _) = prepare(md, &t(), &Default::default());
         assert_eq!(
             got,
             "一句話。\n\n\n\n![圖：均線 交叉](nook-fig:0)\n\n（圖：均線 交叉）\n\n"
@@ -2196,11 +2377,11 @@ mod tests {
         let md = r#"<figure><svg onload="x"></svg><figcaption>甲</figcaption></figure>"#;
         assert_eq!(
             prepare(md, &t(), &Default::default()),
-            ("（圖：甲）".to_string(), vec![])
+            ("（圖：甲）".to_string(), vec![], vec![])
         );
         // 沒包 figure 的單字圖（英語聽力頁）：圖說用 <title>；不安全的一樣只留圖說
         let ok = r#"<svg data-illustration viewBox="0 0 480 300" role="img"><title id="a">intriguing：吊起好奇心 &amp; 興趣</title><desc>兩人</desc><rect width="480" height="300"/></svg>"#;
-        let (got, figs) = prepare(
+        let (got, figs, _) = prepare(
             &format!("詞\n\n{ok}\n\n<svg data-illustration><image href=\"https://x\"/></svg>"),
             &t(),
             &Default::default(),
@@ -2211,11 +2392,11 @@ mod tests {
             "詞\n\n\n\n![圖：intriguing：吊起好奇心 & 興趣](nook-fig:0)\n\n（圖：intriguing：吊起好奇心 & 興趣）\n\n（圖）"
         );
         // 內文提到 <svg> 沒收尾，後文要留著（審查 1ee1561）
-        let (got, figs) = prepare("用 <svg> 畫圖\n\n後文還在", &t(), &Default::default());
+        let (got, figs, _) = prepare("用 <svg> 畫圖\n\n後文還在", &t(), &Default::default());
         assert!(figs.is_empty() && got.contains("後文還在"), "{got}");
         // 舊頁行首的裸 SVG（多行、後面一行斜體圖說）：照畫，圖說用 <title>
         let svg = "<svg viewBox=\"0 0 9 9\" role=\"img\" aria-labelledby=\"n-title\">\n<title id=\"n-title\">數線</title><g><text>i &lt; MIN</text></g>\n</svg>";
-        let (got, figs) = prepare(
+        let (got, figs, _) = prepare(
             &format!("- 在範圍外：`i < MIN`\n\n{svg}\n\n*圖說：上下兩條*\n\n<svg><g/></svg>\n"),
             &t(),
             &Default::default(),
@@ -2237,7 +2418,7 @@ mod tests {
             "<svg><svg><g/></svg></svg>",
             "<svgx>\n</svg>",
         ] {
-            let (got, figs) = prepare(md, &t(), &Default::default());
+            let (got, figs, _) = prepare(md, &t(), &Default::default());
             assert!(figs.is_empty() && got.contains("svg"), "{md} → {got}");
         }
     }
@@ -2252,7 +2433,7 @@ mod tests {
             "<div class=\"wiki-chart\" data-chart=\"kline\" data-payload=\"{&quot;title&quot;:&quot;```&quot;}\"></div>\n",
             "```\n<div class=\"wiki-chart\" data-chart=\"kline\" data-payload=\"{}\"></div>\n```\n",
         );
-        let (out, _) = prepare(md, &t(), &Default::default());
+        let (out, ..) = prepare(md, &t(), &Default::default());
         // payload 裡的 [[x]] 不被當連結換掉
         assert!(out.contains("\n```wiki-chart kline\n{\"title\":\"A&B [[x]]\"}\n```\n"));
         // 種類不對、payload 有 ```（會把區塊提前關掉）都只留一行說明

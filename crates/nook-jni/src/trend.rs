@@ -1032,7 +1032,7 @@ pub fn video_at(notes: bool) -> Option<(MediaAt, Vec<String>)> {
     ]
     .into_iter()
     .flatten()
-    // 一段超過 100 字，送出時會整段拿掉（Seeing::fit）
+    // 一段最多 100 字（Seeing::fit 也會截）
     .map(|s| s.chars().take(100).collect())
     .collect();
     let media = MediaAt {
