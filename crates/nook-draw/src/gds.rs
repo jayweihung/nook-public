@@ -857,4 +857,53 @@ mod tests {
         assert!(got.iter().any(|t| t == "below"));
         assert!(!got.iter().any(|t| t == "covered"));
     }
+
+    /// 回傳畫出來的文字（格線座標不在 `prims` 裡）
+    fn drawn(texts: &[Label]) -> Vec<String> {
+        let f = Frame {
+            x0: 0.0,
+            y0: 0.0,
+            db_per_px: 1.0,
+            db_in_user: 0.001,
+            unit: "µm",
+            layers: &[(68, 20)],
+            visible: &[true],
+            points: &[],
+            polygons: &[],
+            dots: &[],
+            texts,
+            truncated: false,
+            crowded: false,
+        };
+        f.prims(4000.0, 4000.0, &C, &FixedWidthMeasurer)
+            .into_iter()
+            .filter_map(|p| match p {
+                Prim::Text { text, .. } if !text.ends_with("µm") => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn side_by_side_labels_both_drawn() {
+        let at = |x, text| Label {
+            layer: 0,
+            at: [x, 100],
+            text,
+        };
+        // 同一列、左右分開：上下重疊也要兩個都畫
+        assert_eq!(drawn(&[at(10, "aa"), at(200, "bb")]), ["aa", "bb"]);
+    }
+
+    #[test]
+    fn labels_stop_at_the_limit() {
+        let texts: Vec<Label> = (0..MAX_LABELS as i32 + 20)
+            .map(|i| Label {
+                layer: 0,
+                at: [10 + (i % 20) * 100, 20 + (i / 20) * 40],
+                text: "n",
+            })
+            .collect();
+        assert_eq!(drawn(&texts).len(), MAX_LABELS);
+    }
 }
