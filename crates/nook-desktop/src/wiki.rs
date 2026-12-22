@@ -457,9 +457,7 @@ impl Root {
             return;
         }
         if crate::ui::page_keys(&self.wiki.scroll, &k.key, m.shift) {
-            if k.key == "end" {
-                self.wiki.tall.go_end();
-            }
+            self.wiki.tall.key(&k.key);
             self.wiki_touched();
             cx.notify();
             cx.stop_propagation();

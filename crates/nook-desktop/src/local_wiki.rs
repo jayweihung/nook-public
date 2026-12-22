@@ -496,9 +496,7 @@ impl LocalWiki {
     pub(crate) fn key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) -> bool {
         let took = ui::page_keys(&self.scroll, key, shift);
         if took {
-            if key == "end" {
-                self.tall.go_end();
-            }
+            self.tall.key(key);
             cx.notify();
         }
         took

@@ -1373,16 +1373,37 @@ pub fn blocks(md: &str) -> Vec<Block<'_>> {
 /// 一塊字最多大約幾個 byte：排得快，而且小於 TextView 當場排版的上限（4 KB），第一次量就準
 const CUT: usize = 2500;
 
-/// 很長的一段字切成幾塊，畫面只排附近的。只切在空行後面、下一行是一般段落的地方：清單、表格、引用、程式碼都不切開
+/// 很長的一段字切成幾塊，畫面只排附近的。只切在兩個地方：空行後面、下一行是一般段落；
+/// 同一個清單的兩條之間（最外層的、編號接得上的，見 [`in_list`]）。表格、引用、程式碼不切開
 pub fn cut(md: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let (mut start, mut pos, mut fenced, mut blank) = (0, 0, false, false);
+    // 現在這個清單的符號、下一條會編成幾號
+    let mut list: Option<(char, u32)> = None;
     for line in md.split_inclusive('\n') {
         let plain = line.starts_with("**")
             || line.starts_with(|c: char| {
                 !c.is_whitespace() && !c.is_ascii_digit() && !"-*+>|<#`~[=_:$\\".contains(c)
             });
-        if pos - start >= CUT && !fenced && blank && plain {
+        let item = item(line).filter(|_| !fenced);
+        let next = match (item, list) {
+            (Some((a, n)), Some((b, m))) if a == b => {
+                list = Some((b, m + 1));
+                matches!(a, '-' | '*' | '+') || n == m
+            }
+            (Some((a, n)), _) => {
+                list = Some((a, n + 1));
+                false
+            }
+            // 縮排的、接著上一行寫的還在同一條裡
+            (None, _) => {
+                if !fenced && !line.starts_with([' ', '\t', '\n', '\r']) && (blank || !plain) {
+                    list = None;
+                }
+                blank && plain
+            }
+        };
+        if pos - start >= CUT && !fenced && next {
             out.push(&md[start..pos]);
             start = pos;
         }
@@ -1394,6 +1415,28 @@ pub fn cut(md: &str) -> Vec<&str> {
     }
     out.push(&md[start..]);
     out
+}
+
+/// 一行是不是最外層清單的一條：符號（`-*+` 或編號後面的 `.`、`)`）和編號
+fn item(line: &str) -> Option<(char, u32)> {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    let mut rest = line[digits..].chars();
+    let mark = rest.next()?;
+    let ok = match digits {
+        // `- - -`、`* * *` 是分隔線
+        0 => {
+            matches!(mark, '-' | '*' | '+')
+                && line.chars().any(|c| c != mark && c != ' ' && c != '\n')
+        }
+        1..=9 => matches!(mark, '.' | ')'),
+        _ => false,
+    };
+    (ok && rest.next() == Some(' ')).then(|| (mark, line[..digits].parse().unwrap_or(0)))
+}
+
+/// [`cut`] 切出來的這塊是接著上一塊的清單（中間只空清單兩條之間那麼多）
+pub fn in_list(md: &str) -> bool {
+    item(md.lines().next().unwrap_or("")).is_some()
 }
 
 /// 還沒排版的字估高度用：字寬（一個中文字算 1、英文數字算半個）和行數；連結只算看得到的字
@@ -2545,17 +2588,42 @@ mod tests {
     #[test]
     fn 很長的字切成小塊_接回去一字不差() {
         let para = "這是一段很長的內文。".repeat(40) + "\n\n"; // 約 1.2 KB
-                                                               // 清單中間的空行、表格、程式碼裡的空行不切
+                                                               // 表格、程式碼裡的空行不切；清單只切在兩條之間
         let list = "- 甲\n\n- 乙\n\n1. 丙\n\n| a |\n|---|\n\n";
         let code = "```\nfn a() {}\n\nfn b() {}\n```\n\n";
         let md = [&para, &para, &para, list, code, &para, &para, &para].concat();
         let got = cut(&md);
         assert_eq!(got.concat(), md);
-        assert_eq!(got.len(), 2);
-        assert!(got.iter().all(|c| c.starts_with("這是")));
-        let long = format!("{}{code}", list.repeat(100));
-        assert_eq!(cut(&long), [long.as_str()]);
+        let heads: Vec<_> = got
+            .iter()
+            .map(|c| c.chars().take(3).collect::<String>())
+            .collect();
+        assert_eq!(heads, ["這是一", "- 乙"]);
+        let table = format!("{}{code}", "| a |\n|---|\n\n> 引用\n\n".repeat(200));
+        assert_eq!(cut(&table), [table.as_str()]);
         assert_eq!(cut(""), [""]);
+    }
+
+    #[test]
+    fn 長清單切在兩條之間_編號接得上才切() {
+        let many = |f: &dyn Fn(usize) -> String| (1..=60).map(f).collect::<String>();
+        let text = "這是清單裡的一條，寫得比較長。".repeat(5);
+        let numbered = many(&|n| format!("{n}. {text}\n   - 裡面的\n"));
+        let got = cut(&numbered);
+        assert_eq!(got.concat(), numbered);
+        assert!(got.len() > 3);
+        assert!(got.iter().all(|c| in_list(c) && c.contains("。\n   - ")));
+        let dots = many(&|_| format!("- {text}\n\n"));
+        assert!(cut(&dots).len() > 3);
+        // 全寫 1. 的畫出來是 1、2、3…，切開會從 1 重來
+        let ones = many(&|_| format!("1. {text}\n"));
+        assert_eq!(cut(&ones), [ones.as_str()]);
+        // 換成另一個清單、分隔線、程式碼裡的不算同一個清單
+        let mixed = many(&|n| format!("{} {text}\n", ["-", "*"][n % 2]));
+        assert_eq!(cut(&mixed), [mixed.as_str()]);
+        let code = format!("- 甲\n\n```\n{}```\n", many(&|_| format!("- {text}\n")));
+        assert_eq!(cut(&code), [code.as_str()]);
+        assert!(!in_list("* * *\n") && !in_list("**粗體** 開頭") && !in_list("2026 年"));
     }
 
     #[test]

@@ -22,6 +22,8 @@ pub(crate) use os::Voice;
 
 #[cfg(target_os = "macos")]
 mod os {
+    use std::time::{Duration, Instant};
+
     use nook_core::say::pick;
     use objc2::rc::Retained;
     use objc2_avf_audio::{
@@ -31,10 +33,14 @@ mod os {
 
     use super::{Now, NONE};
 
+    /// 第一次念要載入聲音，慢的電腦這麼久還沒開始才算念不出來
+    const START: Duration = Duration::from_secs(5);
+
     /// 念一段字；丟掉就停
     pub(crate) struct Voice {
         s: Retained<AVSpeechSynthesizer>,
         began: bool,
+        since: Instant,
     }
 
     impl Voice {
@@ -50,7 +56,11 @@ mod os {
                 u.setVoice(Some(&all[i]));
                 let s = AVSpeechSynthesizer::new();
                 s.speakUtterance(&u);
-                Ok(Voice { s, began: false })
+                Ok(Voice {
+                    s,
+                    began: false,
+                    since: Instant::now(),
+                })
             }
         }
 
@@ -61,6 +71,8 @@ mod os {
                 Now::Talking
             } else if self.began {
                 Now::Done
+            } else if self.since.elapsed() < START {
+                Now::Talking
             } else {
                 Now::Failed("這台電腦念不出來".into())
             }

@@ -7,20 +7,22 @@ use crate::natasha::{dest, speakable, Dest};
 pub const MAX: usize = 4000;
 const MORE: &str = "後面太長，先念到這裡。";
 
-/// 回答（[`crate::wiki::prepare`] 之後的 markdown）變成要念的字：不念程式碼、表格、圖和連結的網址，算式只說「算式」。
+/// 回答（[`crate::wiki::prepare`] 之後的 markdown）變成要念的字：不念程式碼、表格、圖和連結的網址，算式只說「算式」，直接寫的網址只說「連結」。
 /// 沒有字可以念就是空的
 pub fn script(md: &str) -> String {
     let md = each_alt(md, |_| "算式".into());
     let mut out = String::new();
-    let mut fence: Option<&str> = None;
+    let mut code: Option<(char, usize)> = None;
     for line in md.lines() {
         let l = line.trim_start().trim_start_matches(['>', ' ']);
-        let mark = ["```", "~~~"].into_iter().find(|f| l.starts_with(f));
-        match (fence, mark) {
-            (None, Some(f)) => fence = Some(f),
-            (Some(a), Some(b)) if a == b => fence = None,
-            (None, None) if !l.starts_with('|') => {
-                let s = speakable(&no_images(l));
+        match (code, fence(l)) {
+            // 開頭那行後面可以寫語言，但不能再有 `（一行寫完的 ```x``` 不是區塊）
+            (None, Some((c, n, rest))) if c != '`' || !rest.contains('`') => code = Some((c, n)),
+            (Some((a, m)), Some((b, n, rest))) if a == b && n >= m && rest.trim().is_empty() => {
+                code = None
+            }
+            (None, _) if !l.starts_with('|') => {
+                let s = no_urls(&speakable(&no_images(l)));
                 // 只有符號的一行（分隔線）不念
                 if s.chars().any(char::is_alphanumeric) {
                     out.push_str(&s);
@@ -35,6 +37,32 @@ pub fn script(md: &str) -> String {
         out.push('\n');
         out.push_str(MORE);
     }
+    out
+}
+
+/// 一行是不是程式碼區塊的開頭或結尾：符號、幾個、後面的字
+fn fence(l: &str) -> Option<(char, usize, &str)> {
+    let c = l.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let rest = l.trim_start_matches(c);
+    let n = l.len() - rest.len();
+    (n >= 3).then_some((c, n, rest))
+}
+
+fn no_urls(l: &str) -> String {
+    let mut out = String::with_capacity(l.len());
+    let mut rest = l;
+    while let Some(i) = ["https://", "http://"]
+        .iter()
+        .filter_map(|h| rest.find(h))
+        .min()
+    {
+        out.push_str(&rest[..i]);
+        out.push_str("連結");
+        let url = &rest[i..];
+        let end = url.find(|c: char| !c.is_ascii_graphic() || c == ')');
+        rest = &url[end.unwrap_or(url.len())..];
+    }
+    out.push_str(rest);
     out
 }
 
@@ -97,6 +125,12 @@ mod tests {
         let s = script("[[volm 0.1]] 念 [[rate 500]]\n[[");
         assert!(!s.contains('[') && !s.contains(']'), "{s}");
         assert_eq!(script("```\nx\n```\n"), "");
+        assert_eq!(script("```一行```\n後面\n"), "一行\n後面\n");
+        assert_eq!(script("````\n```\nx\n```\ny\n````\n後面\n"), "後面\n");
+        assert_eq!(
+            script("看 https://a.b/c_d?e=1，還有（http://x.y）"),
+            "看 連結，還有（連結）\n"
+        );
     }
 
     #[test]

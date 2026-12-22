@@ -1,15 +1,17 @@
 //! 內文只排畫面附近的。書摘一頁可以到 2.5 MB、一百多萬字，每次重畫（打一個字、捲一下）都整頁排會卡住。
 //! 一段切成幾 KB 的小塊；離畫面遠的只留一塊一樣高的空白，高度是上次量的，沒量過的照字數估。
 //! 捲到附近才第一次量到的，跟估的差多少，捲動位置同一次重畫就補多少，畫面上的字不會跳。
-//! 有選字的塊一直畫著：TextView 不在畫面上，選的字就沒了（複製、給 Natasha 都會少）。
+//! 有選字的、剛點過的塊一直畫著：TextView 不在畫面上，選的字就沒了（複製、給 Natasha 都會少），
+//! 鍵盤也沒有地方收（PageDown、End 都沒反應）。
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use gpui_kit::base::ElementExt as _;
+use gpui_kit::base::{input::SelectAll, ElementExt as _};
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::{
     div, point, prelude::*, rgb, size, AnyElement, App, AvailableSpace, Entity, ImageSource,
@@ -25,6 +27,14 @@ use crate::theme::{px, tx, Tokens};
 /// 還沒畫過的圖先當這麼高
 const CHART_H: f32 = 320.;
 
+/// TextView 超過這麼多 byte 就在背景解析，解析好會把選的字清掉
+const BIG: usize = 4 * 1024;
+/// 全選時最多等大塊解析這麼久（整塊沒有字的，等不到）
+const PARSE: Duration = Duration::from_secs(5);
+
+/// 按 End 之後多久內還會跟著捲到底
+const SETTLE: Duration = Duration::from_secs(1);
+
 enum What {
     Md(SharedString),
     Chart(String, String),
@@ -36,8 +46,8 @@ struct Chunk {
     /// 第幾段
     part: usize,
     what: What,
-    /// 下一塊是同一篇字切開的：補一個段距
-    gap: bool,
+    /// 下一塊是同一篇字切開的：補中間那段空白
+    gap: Gap,
     /// 估高度用：字寬（一個中文字算 1）、行數
     ems: f32,
     lines: f32,
@@ -48,9 +58,23 @@ struct Chunk {
     text: Option<WeakEntity<TextViewState>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Gap {
+    None,
+    Paragraph,
+    /// 清單的兩條之間，跟 TextView 自己排的一樣（字級的 1/4）
+    Item,
+}
+
 impl Chunk {
     fn height(&self) -> Pixels {
         self.h.unwrap_or(self.guess)
+    }
+
+    /// 剛點過這塊字：鍵盤（捲動、複製）都從它送出去
+    fn focused(&self, window: &Window, cx: &App) -> bool {
+        let text = self.text.as_ref().and_then(|t| t.upgrade());
+        text.is_some_and(|t| t.read(cx).focus_handle().is_focused(window))
     }
 }
 
@@ -69,6 +93,11 @@ struct Inner {
     /// 寬、字級、行高、站內圖幾張：變了就重量
     key: Option<(Pixels, Pixels, Pixels, usize)>,
     goto: Option<Goto>,
+    /// 剛按了 End：這時圖才載好、頁面變長的話再捲一次（見 [`SETTLE`]）
+    end: Option<Instant>,
+    /// 按了全選：這一段整段選起來，不是只選切開的那一小塊。
+    /// 時間：什麼時候按的，見 [`PARSE`]
+    all: Option<(usize, Instant)>,
     /// 畫面上面的塊晚一步才變高（圖載好了）：下次重畫補回來
     late: Pixels,
     ids: usize,
@@ -90,6 +119,8 @@ impl Tall {
             .collect();
         s.key = None;
         s.goto = None;
+        s.end = None;
+        s.all = None;
         s.late = Pixels::ZERO;
         s.gaps = sections.iter().map(gap_above).collect();
         for (part, sec) in sections.iter().enumerate() {
@@ -117,15 +148,19 @@ impl Tall {
                 match b {
                     wiki::Block::Chart { kind, payload } => {
                         let what = What::Chart(kind.into(), payload.into());
-                        add(what, false, (0., 0.), None);
+                        add(what, Gap::None, (0., 0.), None);
                     }
                     wiki::Block::Md(md) => {
                         let cuts = wiki::cut(md);
-                        let last = cuts.len() - 1;
-                        for (i, md) in cuts.into_iter().enumerate() {
+                        for (i, md) in cuts.iter().enumerate() {
+                            let gap = match cuts.get(i + 1) {
+                                Some(next) if wiki::in_list(next) => Gap::Item,
+                                Some(_) => Gap::Paragraph,
+                                None => Gap::None,
+                            };
                             let t = SharedString::from(wiki::fig_links(md).into_owned());
                             let was = old.remove(&t);
-                            add(What::Md(t), i < last, wiki::extent(md), was);
+                            add(What::Md(t), gap, wiki::extent(md), was);
                         }
                     }
                 }
@@ -135,12 +170,17 @@ impl Tall {
 
     /// 捲到捲動區的第幾個（0 是頁首）
     pub(crate) fn go(&self, part: usize) {
-        self.0.borrow_mut().goto = Some(Goto::Part(part));
+        let s = &mut *self.0.borrow_mut();
+        (s.goto, s.end) = (Some(Goto::Part(part)), None);
     }
 
-    /// 捲到最後（End 鍵）：底下的還沒量過，量了才知道多高
-    pub(crate) fn go_end(&self) {
-        self.0.borrow_mut().goto = Some(Goto::End);
+    /// 按了翻頁鍵。End：底下的還沒量過，量了才知道多高；別的鍵就不再跟著捲到底
+    pub(crate) fn key(&self, key: &str) {
+        let s = &mut *self.0.borrow_mut();
+        s.end = (key == "end").then(Instant::now);
+        if s.end.is_some() {
+            s.goto = Some(Goto::End);
+        }
     }
 }
 
@@ -200,7 +240,7 @@ impl Body<'_> {
                 wiki::Block::Md(md) => {
                     let md = SharedString::from(wiki::fig_links(md).into_owned());
                     let id = SharedString::from(format!("{id}-{i}-{j}"));
-                    (text.view(TextView::markdown(id, md), false)).into_any_element()
+                    (text.view(TextView::markdown(id, md), Gap::None)).into_any_element()
                 }
                 wiki::Block::Chart { kind, payload } => self.charts.view((i, j), kind, payload, t),
             });
@@ -243,7 +283,7 @@ struct Text {
 }
 
 impl Text {
-    fn view(&self, text: TextView, gap: bool) -> gpui_kit::Div {
+    fn view(&self, text: TextView, gap: Gap) -> gpui_kit::Div {
         let (size, color) = (f32::from(tx(16. * self.zoom)), format!("#{:06x}", self.fg));
         let (figs, maths, imgs) = (self.figs.clone(), self.maths.clone(), self.imgs.clone());
         let (big, link) = (self.figs.clone(), self.link.clone());
@@ -273,10 +313,12 @@ impl Text {
                     None => link(url.to_string(), cx),
                 }
             });
-        div()
-            .w_full()
-            .when(gap, |d| d.pb(PARAGRAPH_GAP))
-            .child(text)
+        let d = div().w_full().child(text);
+        match gap {
+            Gap::None => d,
+            Gap::Paragraph => d.pb(PARAGRAPH_GAP),
+            Gap::Item => d.pb(tx(16. * self.zoom) * 0.25),
+        }
     }
 
     /// 一段的外框
@@ -338,6 +380,7 @@ impl RenderOnce for Page {
         }
 
         let goto = s.goto.take();
+        let all = s.all.map(|(part, _)| part);
         let late = std::mem::take(&mut s.late);
         let was = -self.scroll.offset().y;
         let mut y = was + late;
@@ -359,6 +402,8 @@ impl RenderOnce for Page {
             let shown: Vec<bool> = (s.chunks.iter().enumerate())
                 .map(|(i, c)| {
                     picked.contains(&i)
+                        || all == Some(c.part)
+                        || c.focused(window, cx)
                         || matches!(c.what, What::Chart(..))
                         || (tops[i] < to && tops[i] + c.height() > from)
                 })
@@ -396,6 +441,22 @@ impl RenderOnce for Page {
                 break shown;
             }
         };
+        if let Some((part, at)) = s.all {
+            let mut wait = false;
+            for (i, state) in &states {
+                let c = &s.chunks[*i];
+                if c.part == part {
+                    state.update(cx, |t, cx| t.select_all(cx));
+                    wait |= matches!(&c.what, What::Md(t) if t.len() > BIG)
+                        && state.read(cx).selected_text().is_empty();
+                }
+            }
+            if wait && at.elapsed() < PARSE {
+                window.request_animation_frame();
+            } else {
+                s.all = None;
+            }
+        }
         match goto {
             // 位置是用估的高度算的，對準交給 gpui（照這次排好的）
             Some(Goto::Part(i)) => {
@@ -430,6 +491,11 @@ impl RenderOnce for Page {
                 let Some(c) = s.chunks.get_mut(i) else { return };
                 let more = b.size.height - c.height();
                 (c.h, c.real) = (Some(b.size.height), true);
+                if more.abs() > px(0.5) && s.end.is_some_and(|at| at.elapsed() < SETTLE) {
+                    s.goto = Some(Goto::End);
+                    window.request_animation_frame();
+                    return;
+                }
                 // 用變高之前的下緣看：剛好貼著畫面上緣的那塊長高時，下面也要補
                 if more.abs() > px(0.5) && b.bottom() - more <= scroll.bounds().top() + px(0.5) {
                     s.late += more;
@@ -438,8 +504,16 @@ impl RenderOnce for Page {
             }));
         }
         // 每段是捲動區的直接子元素，ScrollHandle::scroll_to_item 才捲得到（第 0 個是頁首）
+        let (tall, again) = (self.tall.clone(), self.tall.clone());
         div()
             .id(self.id)
+            .capture_any_mouse_down(move |_, _, _| again.0.borrow_mut().all = None)
+            .capture_action(move |_: &SelectAll, window, cx| {
+                let s = &mut *tall.0.borrow_mut();
+                let on = s.chunks.iter().find(|c| c.focused(window, cx));
+                s.all = on.map(|c| (c.part, Instant::now()));
+                window.refresh();
+            })
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
