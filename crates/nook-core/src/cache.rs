@@ -13,6 +13,7 @@ use std::sync::Mutex;
 
 /// 一本書的上限跟下載同一個（api.rs），寫入器自己也擋
 pub use crate::api::MAX_BOOK_BYTES;
+use crate::place::Places;
 
 /// id 最大值（12 位數）
 const MAX_ID: u64 = 999_999_999_999;
@@ -97,6 +98,8 @@ pub struct BookCache {
     index: Mutex<BTreeMap<u64, BookKind>>,
     /// 每次 `clear` 加一；登出前開始的下載不准在登出後存進來
     round: AtomicU64,
+    /// 每本讀到哪（這台記的那份）
+    places: Places,
 }
 
 /// 下載中的暫存檔；`commit` 之前掉了（下載失敗、超過上限）就刪掉
@@ -132,6 +135,7 @@ impl BookCache {
             Err(e) => return Err(e),
         };
         Ok(BookCache {
+            places: Places::open(&dir),
             dir,
             index: Mutex::new(index),
             round: AtomicU64::new(0),
@@ -140,6 +144,10 @@ impl BookCache {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn places(&self) -> &Places {
+        &self.places
     }
 
     /// 開一個暫存檔給下載寫；寫完交給 `commit`
@@ -199,11 +207,12 @@ impl BookCache {
         path.is_file().then_some((path, kind))
     }
 
-    /// 登出：刪掉所有下載過的書（資料夾留著）
+    /// 登出：刪掉所有下載過的書和讀到哪（資料夾留著）
     pub fn clear(&self) -> io::Result<()> {
         // 先加：刪檔中途出錯，下載中的那本也不准再存進來
         self.round.fetch_add(1, Ordering::SeqCst);
-        self.clear_but(None)
+        let places = self.places.clear();
+        self.clear_but(None).and(places)
     }
 
     /// 設定頁「清掉」：開著（或正在下載）的那本留著，其他都刪；要看時再下載
@@ -232,23 +241,38 @@ impl BookCache {
         self.dir.join(format!("{id}.{}", kind.ext()))
     }
 
-    /// 對照表：先寫暫存檔再改名，寫到一半掛掉也不會留下壞的
     fn write_index(&self, index: &BTreeMap<u64, BookKind>) -> io::Result<()> {
         let map: serde_json::Map<String, serde_json::Value> = index
             .iter()
             .map(|(id, k)| (id.to_string(), k.ext().into()))
             .collect();
-        let tmp = self.dir.join(format!(
-            "{INDEX}.{}-{}.part",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut f = create_private(&tmp)?;
-        f.write_all(serde_json::Value::Object(map).to_string().as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, self.dir.join(INDEX))
+        replace(&self.dir.join(INDEX), |f| {
+            f.write_all(serde_json::Value::Object(map).to_string().as_bytes())?;
+            f.sync_all()
+        })
     }
+}
+
+/// 先寫暫存檔（600）再改名，寫到一半掛掉也不會留下壞的
+pub(crate) fn replace(
+    dest: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut tmp = dest.as_os_str().to_owned();
+    tmp.push(format!(
+        ".{}-{}.part",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let tmp = PathBuf::from(tmp);
+    let mut f = create_private(&tmp)?;
+    let done = write(&mut f);
+    drop(f);
+    let done = done.and_then(|()| fs::rename(&tmp, dest));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
 }
 
 /// `{"<id>":"pdf"|"epub", …}`；壞掉的整份當空的（快取，再下載就好），不對的項目跳過

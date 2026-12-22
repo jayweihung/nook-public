@@ -15,17 +15,28 @@ pub struct Ref {
     pub path: String,
     pub lines: String,
     pub commit: String,
+    /// 文件的頁碼
+    pub pages: String,
+    /// 網頁存下來的：原本的網址、哪天存的
+    pub url: String,
+    pub saved: String,
 }
 
 impl Ref {
-    /// `src/eval.c:120-188 @1a2b3c4`
+    /// `src/eval.c:120-188 @1a2b3c4`、`手冊.pdf 第 12 頁`
     pub fn label(&self) -> String {
         let mut s = self.path.clone();
         if !self.lines.is_empty() {
             s = format!("{s}:{}", self.lines);
         }
+        if !self.pages.is_empty() {
+            s = format!("{s} 第 {} 頁", self.pages);
+        }
         if !self.commit.is_empty() {
             s = format!("{s} @{}", self.commit);
+        }
+        if !self.saved.is_empty() {
+            s = format!("{s}，{} 存的", self.saved);
         }
         s
     }
@@ -87,6 +98,9 @@ fn parse(s: &str) -> Front {
                     Some(("path", v)) => r.path = unquote(v),
                     Some(("lines", v)) => r.lines = unquote(v),
                     Some(("commit", v)) => r.commit = unquote(v),
+                    Some(("pages" | "page", v)) => r.pages = unquote(v),
+                    Some(("url", v)) => r.url = unquote(v),
+                    Some(("saved", v)) => r.saved = unquote(v),
                     // 只寫一個路徑的（`- src/eval.c`）
                     None if item => r.path = unquote(l),
                     _ => {}

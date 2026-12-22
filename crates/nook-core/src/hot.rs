@@ -6,7 +6,9 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::api::{ApiError, Client, TrendList, TrendRow, TrendStatus, TrendTopics, TrendVideos};
+use crate::api::{
+    ApiError, Client, SyncItem, TrendList, TrendRow, TrendStatus, TrendTopics, TrendVideos,
+};
 use crate::trend::{self, Sort};
 
 const OTHER: &str = "其他";
@@ -165,6 +167,19 @@ impl Saved {
         self.snaps.insert(name.to_owned(), v);
     }
 
+    /// 收藏、主題、播到哪送成了：離線這份也改，不然下次重新整理沒拿到時會退回舊的
+    pub fn sent(&mut self, items: &[SyncItem]) {
+        let Some(mut favs) = self.get::<Vec<SyncItem>>("favs") else {
+            return;
+        };
+        for it in items {
+            crate::trend::merge(&mut favs, it.clone());
+        }
+        if let Ok(v) = serde_json::to_value(favs) {
+            self.snaps.insert("favs".into(), v);
+        }
+    }
+
     /// 那一份的原樣；沒有是 null
     pub fn raw(&self, name: &str) -> &Value {
         self.snaps.get(name).unwrap_or(&Value::Null)
@@ -215,6 +230,24 @@ mod tests {
             },
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn 收藏送成了_離線那份也是新的() {
+        let it = |key: &str, at: i64, deleted: bool| -> SyncItem {
+            serde_json::from_value(
+                json!({"kind": "fav_video", "key": key, "at": at, "deleted": deleted}),
+            )
+            .unwrap()
+        };
+        let mut s = Saved::default();
+        // 還沒拿過清單：不生出只有一筆的假清單
+        s.sent(&[it("a", 1, false)]);
+        assert!(s.raw("favs").is_null());
+        s.set("favs", json!([it("a", 1, false)]), 0);
+        s.sent(&[it("a", 2, true), it("b", 3, false)]);
+        let favs: Vec<SyncItem> = s.get("favs").unwrap();
+        assert_eq!(trend::keys_of(&favs, "fav_video"), ["b"]);
     }
 
     fn show(list: &TrendList, p: &str, site: &str) -> Vec<(String, Vec<String>)> {

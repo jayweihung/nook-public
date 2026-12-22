@@ -15,8 +15,8 @@ use nook_core::api::{ApiError, Client};
 use nook_core::cache::BookKind;
 use nook_core::reader::{self, At};
 use nook_core::wiki_read::{
-    self as core, Card, Chapter, Deck, Grade, History, LevelNode, Mark, Position, ShelfRow, Source,
-    Status, TocEntry,
+    self as core, Card, Chapter, Deck, Grade, History, LevelNode, Mark, Position, Quote, ShelfRow,
+    Source, Status, TocEntry,
 };
 
 use super::{leaf, Shown, PAGE_MAX_W};
@@ -329,6 +329,32 @@ impl Root {
         Some((b.source.as_ref()?, &b.title))
     }
 
+    /// 這句的原書：寫明別本的就是那本（歷史沒有就查書架），不然是這頁所屬的書；影音沒有原句可翻
+    fn wiki_quote_source(&self, q: &Quote) -> Option<(Source, String)> {
+        let own = self.wiki_source().filter(|(s, _)| !s.is_video());
+        let own = own.map(|(s, t)| (s.clone(), t.to_owned()));
+        let Some(id) = &q.book else { return own };
+        if own.as_ref().is_some_and(|(s, _)| s.id == *id) {
+            return own;
+        }
+        let h = self.wiki.read.history.as_ref();
+        if let Some((s, t)) = h.and_then(|h| h.source_of(id)) {
+            return Some((s.clone(), t.to_owned()));
+        }
+        let crate::Shelf::Ready(l) = &self.shelf else {
+            return None;
+        };
+        let b = l.iter().find(|b| b.id.to_string() == *id)?;
+        let s = Source {
+            kind: "book".into(),
+            id: id.clone(),
+            page: String::new(),
+            name: None,
+            file_type: b.file_type.clone(),
+        };
+        Some((s, b.title().to_owned()))
+    }
+
     /// 書摘頁才比對章名（概念頁的小標題不是原書的章）：先拿原書目錄
     fn wiki_load_toc(&mut self, cx: &mut Context<Self>) {
         let Some((s, _)) = self.wiki_source() else {
@@ -386,6 +412,15 @@ impl Root {
         let top = at(h.top_item(), top - h.offset().y);
         let bottom = at(h.bottom_item(), bottom - h.offset().y);
         let quote = core::quote_in_view(&p.sections, top, bottom);
+        // 那句是別本書的：開那本，不帶這本的章
+        if let Some(q) = quote
+            .as_ref()
+            .filter(|q| q.book.as_ref().is_some_and(|b| *b != s.id))
+        {
+            self.wiki_open_quote(q.clone(), cx);
+            return;
+        }
+        let quote = quote.map(|q| q.text);
         let (page, href) = match self.wiki_chapter(p, &s) {
             Some(Chapter::Page(n)) => (Some(At::Page(n)), None),
             Some(Chapter::Href(h)) => (None, Some(h)),
@@ -395,17 +430,16 @@ impl Root {
     }
 
     /// 點了句子旁的 ↗
-    pub(super) fn wiki_open_quote(&mut self, quote: String, cx: &mut Context<Self>) {
-        match self.wiki_source() {
-            Some((s, title)) if !s.is_video() => {
-                let (s, title) = (s.clone(), title.to_owned());
+    pub(super) fn wiki_open_quote(&mut self, quote: Quote, cx: &mut Context<Self>) {
+        match self.wiki_quote_source(&quote) {
+            Some((s, title)) => {
                 let seek = Seek {
-                    quote: Some(quote),
+                    quote: Some(quote.text),
                     href: None,
                 };
                 self.wiki_open_book(&s, &title, None, seek, cx);
             }
-            _ => {
+            None => {
                 self.wiki.note = Some("找不到這句的原書，可能已經不在書庫裡".into());
                 cx.notify();
             }
@@ -1412,7 +1446,6 @@ fn wiki_books(h: &History, t: &Tokens, cx: &mut Context<Root>) -> AnyElement {
 
 /// 閱讀歷史：近 7 天每天多久、最近讀過的 40 筆
 fn wiki_days(h: &History, week: &[u32; 7], t: &Tokens, cx: &mut Context<Root>) -> AnyElement {
-    const NAMES: [&str; 7] = ["四", "五", "六", "日", "一", "二", "三"]; // 1970-01-01 是星期四
     let max = week.iter().copied().max().unwrap_or(0).max(1) as f32;
     let first = today() - 6;
     let bars = div()
@@ -1438,7 +1471,7 @@ fn wiki_days(h: &History, week: &[u32; 7], t: &Tokens, cx: &mut Context<Root>) -
                         }
                     }),
                 ))
-                .child(NAMES[(first + i as i64).rem_euclid(7) as usize])
+                .child(core::weekday(first + i as i64))
         }));
     let rows = h.entries.iter().take(40).enumerate().map(|(i, e)| {
         let path = e.path.clone();

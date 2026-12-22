@@ -2,8 +2,8 @@
 //!
 //! - wry 等 WebView2 建好時會自己跑這條執行緒的訊息迴圈，在畫面流程（或 `cx.update`）裡建會讓
 //!   gpui 在忙的時候又跑它的 task（panic）。所以交給一個 task，在外面只用 HWND 建，建好再 refresh。
-//! - `nook://app/` 在 WebView2 是 `https://nook.app/`（wry 的變通，`with_https_scheme`）；
-//!   協定 handler 收到的網址 wry 會換回 `nook://app/`，導覽和訊息看到的是 https 那個（`super::PAGE`）。
+//! - 頁面在 WebView2 是 `https://nook.localhost/`（wry 的變通，`with_https_scheme`；為什麼是 localhost 見 `super::PAGE`）；
+//!   協定 handler 收到的網址 wry 會換回 `nook://localhost/`，導覽和訊息看到的是 https 那個（`super::PAGE`）。
 //! - gpui-pre-windows 0.3.12 的 DirectComposition 不是 topmost（`CreateTargetForHwnd(hwnd, false)`），
 //!   子視窗會蓋在 gpui 畫的東西上面，頁面看得到。
 //! - wry 的 navigation handler 只管主框架（NavigationStarting）；子框架另外掛 FrameNavigationStarting，
@@ -11,15 +11,16 @@
 //! - 資料（WebView2 的 user data）放 `%LOCALAPPDATA%\Nook\WebView2`，不放執行檔旁邊（安裝時會被換掉）。
 //!   播放器頁放 `WebView2-player`：它多了自動播放的瀏覽器參數，同一個資料夾的 WebView2 參數要一樣，不然建不起來。
 //!   熱門影片頁放 `WebView2-video`，而且是 InPrivate：YouTube 的 storage 不寫磁碟，跟閱讀器分開（#534 資安審查意見 ⑤）。
-//!
-//! 還沒在 Windows 上跑過（第 0 步只在 Mac 驗證）。
 
 use std::num::NonZeroIsize;
 use std::path::PathBuf;
 
 use gpui_kit::{App, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
-use webview2_com::{take_pwstr, NavigationStartingEventHandler};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+};
+use webview2_com::{take_pwstr, NavigationStartingEventHandler, ProcessFailedEventHandler};
 use windows_core::{BOOL, PWSTR};
 use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
@@ -78,6 +79,26 @@ fn build(hwnd: NonZeroIsize, kind: super::Kind) -> Result<super::Page, String> {
         )
     }
     .map_err(|e| format!("掛不上子框架的導覽檢查：{e}"))?;
+    // 只管畫頁面的那個程序；整個瀏覽器程序死了要重建 WebView2，這裡不處理。掛不上只是當掉時沒有提示
+    let mut token = 0i64;
+    let hung = unsafe {
+        web.webview().add_ProcessFailed(
+            &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                let mut what = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                if let Some(args) = args {
+                    args.ProcessFailedKind(&mut what)?;
+                }
+                if what == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                    super::gone(kind);
+                }
+                Ok(())
+            })),
+            &mut token,
+        )
+    };
+    if let Err(e) = hung {
+        eprintln!("nook: 頁面當掉時不會知道：{e}");
+    }
     // 主框架的導覽 wry 已經擋；這裡只看是不是使用者按的連結（報告的交給系統瀏覽器）。掛不上只是連結按了沒反應
     if kind == super::Kind::Reader {
         let mut token = 0i64;

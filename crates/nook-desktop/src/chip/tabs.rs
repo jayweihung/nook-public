@@ -43,6 +43,10 @@ impl Root {
                 v.push(("波形".into(), Tab::Main));
                 v.push(("說明".into(), Tab::About));
             }
+            Doc::Scope(_) => {
+                v.push(("示波器".into(), Tab::Main));
+                v.push(("說明".into(), Tab::About));
+            }
             Doc::Src(s) => {
                 v.push(("原始碼".into(), Tab::Main));
                 if let Some(w) = self.sim_wave_of(&s.path) {
@@ -180,6 +184,7 @@ impl Root {
             )
             .children(match d {
                 Doc::Wave(_) => Some(self.wave_help(t, cx)),
+                Doc::Scope(_) => Some(self.scope_help(t, cx)),
                 Doc::Src(s) => s.has_gloss().then(|| src::gloss(s, t)),
                 Doc::Gds(_) | Doc::Sch(_) => None,
             })

@@ -3,6 +3,7 @@
 
 const LOCAL: &str = include_str!("../../nook-desktop/src/local_wiki.rs");
 const ASK: &str = include_str!("../../nook-desktop/src/local_natasha.rs");
+const SRC: &str = include_str!("../../nook-desktop/src/local_src.rs");
 const PALETTE: &str = include_str!("../../nook-desktop/src/palette.rs");
 const MAIN: &str = include_str!("../../nook-desktop/src/main.rs");
 const WIKI: &str = include_str!("../../nook-desktop/src/wiki.rs");
@@ -18,7 +19,10 @@ fn body<'a>(src: &'a str, name: &str) -> &'a str {
 
 #[test]
 fn 本機畫面手上沒有連後端的東西() {
-    let all = LOCAL.lines().chain(ASK.lines()).map(str::trim);
+    let all = (LOCAL.lines())
+        .chain(ASK.lines())
+        .chain(SRC.lines())
+        .map(str::trim);
     for l in all.filter(|l| !l.starts_with("//")) {
         // 只問「登入了沒」的那句可以
         let l = l.replace("self.api.is_none()", "");
@@ -37,6 +41,10 @@ fn 本機畫面手上沒有連後端的東西() {
     }
     // 外面的連結只有按了「開」才開
     assert_eq!(LOCAL.matches("open_url").count(), 1);
+    // 交給系統開的只有 PDF，而且只有這一處
+    assert_eq!(LOCAL.matches("open_with_system").count(), 1);
+    assert!(body(LOCAL, "open_src").contains("if s.pdf()"));
+    assert!(!ASK.contains("open_with_system") && !SRC.contains("open_with_system"));
     assert!(!body(LOCAL, "link").contains("open_url"));
     // 回答裡的連結也走那條；她的回答裡外站的圖不拿
     assert!(!ASK.contains("open_url") && ASK.contains("w.link(&url, cx)"));
@@ -86,7 +94,26 @@ fn 離開本機就清掉選的字和搜尋() {
     );
     assert!(moved < bar);
     let l = body(LOCAL, "leave");
-    assert!(l.contains("self.query = None") && l.contains("self.hits = None"));
+    assert!(
+        l.contains("self.query = None")
+            && l.contains("self.hits = None")
+            && l.contains("self.src = None")
+    );
     // 開家裡的頁一定切回家裡，不會把家裡的頁疊在本機上
     assert!(body(WIKI, "open_wiki").contains("self.local_off()"));
+}
+
+/// 放行只有一條路：使用者在選資料夾的視窗選了它。清單（sources.md）編纂寫得到，不能照清單的路徑放行
+#[test]
+fn 停用收回_再整理不放行_打開就先擋好() {
+    assert_eq!(LOCAL.matches("access::allow(").count(), 1);
+    assert!(body(LOCAL, "pick_source").contains("access::allow("));
+    let row = body(LOCAL, "source_row");
+    // 停用、移除都收回
+    assert_eq!(row.matches("access::shut(").count(), 2);
+    // 選好、建立（place）和打開記過的（new）都先寫限制
+    assert!(body(LOCAL, "guard").contains("access::prepare("));
+    for f in ["new", "place"] {
+        assert!(body(LOCAL, f).contains(".guard();"), "{f}");
+    }
 }

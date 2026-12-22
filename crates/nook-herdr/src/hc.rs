@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::ask::Asked;
 use crate::cell::{self, Cell, Proc};
+use crate::said::Watch;
 
 const WAIT: Duration = Duration::from_secs(10);
 /// 這些會讓 hc 連到別的 Herdr，或把話標成別格說的
@@ -19,6 +20,9 @@ const DROP_ENV: [&str; 5] = [
     "HC_PEER",
     "HC_TERMINAL_ID",
 ];
+
+const REFUSED: &str =
+    "那一格現在收不了話，可能還在開，或停在別的畫面。到 Herdr 那一格看一下，再送一次";
 
 /// 為什麼沒送
 #[derive(Debug, Clone, PartialEq)]
@@ -52,6 +56,9 @@ pub struct Herdr {
     /// kit 的 office.conf
     office: PathBuf,
     procs: fn() -> Vec<Proc>,
+    /// 上一題被中斷的那一格和那一題：Herdr 之後可能一直說它在忙（Windows，2.1.355 實測）。
+    /// 送之前再看一次紀錄，之後沒有再做別的才照送
+    pub cut: Option<(String, Watch)>,
 }
 
 impl Herdr {
@@ -75,6 +82,7 @@ impl Herdr {
             root: root.to_owned(),
             office,
             procs,
+            cut: None,
         }
     }
 
@@ -149,6 +157,8 @@ impl Herdr {
         match self.status(&c)?.as_str() {
             "idle" | "done" => {}
             "blocked" => return other("它停下來在問你，先到 Herdr 那一格按"),
+            "working"
+                if (self.cut.as_ref()).is_some_and(|(a, w)| *a == c.address && w.still_cut()) => {}
             "working" => return Err(Stop::Busy),
             _ => return other("那一格還沒準備好，先到 Herdr 看一下"),
         }
@@ -203,7 +213,11 @@ impl Herdr {
             }
         };
         if !code.success() {
-            return Err(fail());
+            // hc 叫得動、Herdr 不收：那一格還在開，或停在別的畫面
+            return match args.first() {
+                Some(&"send") => other(REFUSED),
+                _ => Err(fail()),
+            };
         }
         read.join().ok().and_then(Result::ok).ok_or_else(fail)
     }

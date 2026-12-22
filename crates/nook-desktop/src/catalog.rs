@@ -1,6 +1,7 @@
 //! 圖書館分頁（桌面）：策展收進來的書，照網頁 /engine/books 的 Library 分頁：分類篩選、排序、搜尋、照分類分組的書卡。
 //! 搜尋、篩選和排序在後端（換一次重拿一次），一次一頁、按「再載入」拿下一頁；接頁和分組在 nook_core::shelf；點了有書檔的書用書架同一個閱讀器開。
 //! 書卡下面有「加入書架」（同網頁），加好了改成「已在書架」並重拿書架。
+//! 不用先加進書架，也能整理到 Wiki、看徽章、開 Wiki 頁、下載：跟書架用同一組（shelf.rs 的 book_marks）。
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -15,12 +16,13 @@ use gpui_kit::{
 };
 use nook_core::api::{ApiError, Domains, LibraryBook};
 use nook_core::cache::BookKind;
+use nook_core::media::WIKI_POLL_MS;
 use nook_core::natasha::VISIBLE_MAX;
 use nook_core::shelf::{self, Filter, LibraryList};
 
 use crate::shelf::{board, book_title, book_w, columns, cover_h, BOOK_R, GAP, INSET};
 use crate::theme::{px, tx, Tokens};
-use crate::{library, ui, Root};
+use crate::{library, ui, Root, Section};
 
 enum Books {
     Loading,
@@ -50,6 +52,8 @@ pub(crate) struct Catalog {
     more_error: Option<SharedString>,
     /// 每拿一次書單加一；回來的不是最新那次就丟掉（篩選連點時舊的晚回來）
     seq: u64,
+    /// 正在等圖書館的書整理進 Wiki（只留一個）
+    polling: bool,
     /// 正在加入書架的書（還沒回來前再按不送第二次）
     adding: HashSet<i64>,
     /// 加入書架失敗的原因，寫在那本書卡下面
@@ -164,6 +168,7 @@ impl Root {
                         Err(e) if page > 1 => c.more_error = Some(format!("載入失敗：{e}").into()),
                         Err(e) => c.books = Some(Books::Failed(e.to_string())),
                     }
+                    r.poll_catalog_wiki(cx);
                     cx.notify();
                     ids
                 })
@@ -190,6 +195,70 @@ impl Root {
                 if !go_on {
                     return;
                 }
+            }
+        })
+        .detach();
+    }
+
+    /// 剛排進 Wiki 的那本（書架或圖書館按的）：圖書館也有這本就換徽章、開始等
+    pub(crate) fn catalog_queued(&mut self, id: i64, status: &str, cx: &mut Context<Self>) {
+        if let Some(Books::Ready(l)) = &mut self.catalog.books {
+            l.queued(id, status);
+        }
+        self.poll_catalog_wiki(cx);
+    }
+
+    /// 圖書館有書在排隊、整理中：隔一陣子只重拿有那些書的那幾頁，徽章才會動（同書架）；沒在看圖書館就先不拿
+    fn poll_catalog_wiki(&mut self, cx: &mut Context<Self>) {
+        let busy = |r: &Self| match &r.catalog.books {
+            Some(Books::Ready(l)) => l.busy_pages(),
+            _ => Vec::new(),
+        };
+        let Some(api) = self.api.clone() else { return };
+        if self.catalog.polling || busy(self).is_empty() {
+            return;
+        }
+        self.catalog.polling = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(WIKI_POLL_MS))
+                .await;
+            // None：不用再等；空的：這次先不拿
+            let next = this.update(cx, |r, _| {
+                if !r.same_api(&api) {
+                    return None;
+                }
+                let pages = busy(r);
+                r.catalog.polling = !pages.is_empty();
+                let c = &r.catalog;
+                let show = c.shown && r.section == Section::Library && r.reading.is_none();
+                c.polling.then(|| {
+                    let sort = shelf::library_sorts(c.domains.as_ref())
+                        .get(c.sort)
+                        .map_or(String::new(), |s| s.0.to_owned());
+                    let pages = if show { pages } else { Vec::new() };
+                    (c.seq, c.filter.clone(), sort, c.asked.clone(), pages)
+                })
+            });
+            let Ok(Some((seq, f, sort, q, pages))) = next else {
+                break;
+            };
+            for page in pages {
+                let (a, f, sort, q) = (api.clone(), f.clone(), sort.clone(), q.clone());
+                let got = cx
+                    .background_executor()
+                    .spawn(async move { a.library_books(&f, &sort, &q, page) })
+                    .await;
+                let _ = this.update(cx, |r, cx| {
+                    // 途中換了帳號、篩選或又拿了一頁：這次不算，下一輪照新的拿
+                    if !r.same_api(&api) || r.catalog.seq != seq {
+                        return;
+                    }
+                    if let (Ok(p), Some(Books::Ready(l))) = (got, &mut r.catalog.books) {
+                        l.refresh(p);
+                        cx.notify();
+                    }
+                });
             }
         })
         .detach();
@@ -522,6 +591,7 @@ impl Root {
                     .children(row.iter().map(|b| {
                         let card = div()
                             .id(("lib-book", b.id as usize))
+                            .group("book")
                             .relative()
                             .rounded(px(BOOK_R))
                             .shadow_md()
@@ -541,7 +611,8 @@ impl Root {
                                     .text_size(tx(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(format!("{} 分", s.round()))
-                            }));
+                            }))
+                            .children(self.book_marks(&b.as_book(), b.has_file(), t, cx));
                         click(card, b, cx)
                     })),
             )
@@ -565,13 +636,7 @@ impl Root {
                                     .text_size(tx(12.))
                                     .text_color(rgb(t.muted))
                                     .truncate()
-                                    .child(
-                                        b.domains
-                                            .iter()
-                                            .map(|d| d.name.as_str())
-                                            .collect::<Vec<_>>()
-                                            .join("、"),
-                                    ),
+                                    .child(shelf::library_sub(b, self.catalog.domains.as_ref())),
                             );
                         // 按鈕放在可點開書的那塊外面，按了才不會順便開書
                         div()
@@ -582,6 +647,7 @@ impl Root {
                             .gap(px(8.))
                             .child(click(meta, b, cx))
                             .child(self.shelf_state(b, t, cx))
+                            .children(self.book_lines(&b.as_book(), t))
                             .children(self.catalog.add_errors.get(&b.id).map(|e| {
                                 div()
                                     .text_size(tx(12.))

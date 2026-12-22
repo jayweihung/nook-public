@@ -13,6 +13,7 @@ mod lesson;
 mod library;
 mod links;
 mod local_natasha;
+mod local_src;
 mod local_wiki;
 mod login;
 mod media;
@@ -33,6 +34,7 @@ mod voice;
 mod web;
 mod whatsnew;
 mod wiki;
+mod wiki_queue;
 mod wiki_src;
 
 use std::collections::{HashMap, HashSet};
@@ -51,6 +53,7 @@ use gpui_kit::{
 use nook_core::api::{Annotation, ApiError, Book, Client};
 use nook_core::cache::BookKind;
 use nook_core::look::Look;
+use nook_core::place::{self, Keep};
 use nook_core::reader::{self, At, Msg, NoteChange};
 
 use theme::{px, tx, Tokens};
@@ -194,6 +197,8 @@ struct Reading {
     title: SharedString,
     /// 下載中、打開失敗這類的一行字；None 就是開好了
     status: Option<SharedString>,
+    /// status 是閱讀器當掉：給「再試一次」
+    gone: bool,
     /// 書開著時要提醒的一行（劃線沒存到）；跟 status 分開，status 有值時整個頁面會藏起來
     notice: Option<SharedString>,
     notes: Vec<nook_core::api::Annotation>,
@@ -202,8 +207,10 @@ struct Reading {
     full: bool,
     /// 還沒送出的位置（停 1.5 秒才送，翻很快時只送最後一頁）
     unsent: Option<(At, Option<u8>)>,
-    /// 開書時拿不到進度：頁面第一次回報的位置（從頭開的那頁）不存
-    hold: bool,
+    /// 頁面回報的位置怎麼存
+    keep: Keep,
+    /// 開書時劃線或書籤沒拿到的那句；匯出會少，先不給匯出
+    missing: Option<SharedString>,
     /// 讀到哪（給 Natasha 的 context）
     at: Option<At>,
     /// 每換一次位置加一，計時到了還是同一號才送
@@ -253,6 +260,8 @@ struct Root {
     /// 影音頁齒輪開的播客來源設定；None 是沒開
     podcasts: Option<podcast::Podcasts>,
     anna: Option<anna::Anna>,
+    /// 書庫、影音標題列的「整理名單」；None 是沒開
+    wiki_queue: Option<wiki_queue::WikiQueue>,
     /// ⌘K 快速跳到；開著才有
     palette: Option<palette::Palette>,
     /// 「這版改了什麼」浮層要列的版本（#758）；空的就沒開
@@ -281,6 +290,8 @@ struct Root {
     _active: Subscription,
     /// 晶片頁的 Tab 換分頁：在按鍵綁定之前攔（一般的 key_down 輪不到 Tab）
     _tab: Subscription,
+    /// 直接關 App：還沒存的位置先寫在這台
+    _quit: Subscription,
     links: links::Links,
     wiki_src: wiki_src::WikiSrc,
     local: local_wiki::Local,
@@ -293,6 +304,7 @@ struct Root {
     _player_inbox: Task<()>,
     _video_inbox: Task<()>,
     _link_inbox: Task<()>,
+    _gone_inbox: Task<()>,
     /// 熱門每分鐘看一次要不要重拿（側欄的數字、報告寫好的提示）
     _hot_tick: Task<()>,
 }
@@ -345,6 +357,12 @@ impl Root {
                 r.links_check(cx);
             }
         });
+        // 只寫這台的檔，不等網路；下次開 App 再送（影音教材的位置平常每 5 秒就送，不在這裡補）
+        let _quit = cx.on_app_quit(|r: &mut Self, cx| {
+            r.keep_place();
+            r.close_video(cx);
+            async {}
+        });
         let web = web::Slot::default();
         web::open(&web, web::Kind::Reader, window, cx);
         // 頁面送來的訊息（已照白名單檢查過）
@@ -394,6 +412,15 @@ impl Root {
                 }
             }
         });
+        // 網頁程序死了：書、報告說一聲，播放器自己接回去
+        let gone = web::gone_inbox();
+        let _gone_inbox = cx.spawn(async move |this, cx| {
+            while let Ok(kind) = gone.recv().await {
+                if this.update(cx, |r, cx| r.page_gone(kind, cx)).is_err() {
+                    break;
+                }
+            }
+        });
         let _hot_tick = cx.spawn(async move |this, cx| loop {
             let on = this.update(cx, |r, cx| {
                 r.hot_tick(cx);
@@ -417,6 +444,7 @@ impl Root {
             catalog: catalog::Catalog::default(),
             podcasts: None,
             anna: None,
+            wiki_queue: None,
             palette: None,
             recent: Vec::new(),
             hot: None,
@@ -435,6 +463,7 @@ impl Root {
             _player_inbox,
             _video_inbox,
             _link_inbox,
+            _gone_inbox,
             _hot_tick,
             section: Section::Library,
             book_from: None,
@@ -447,6 +476,7 @@ impl Root {
             _appearance,
             _active,
             _tab,
+            _quit,
             links: links::Links::default(),
             wiki_src: wiki_src::WikiSrc::default(),
             local: Default::default(),
@@ -536,11 +566,18 @@ impl Root {
         let Some(api) = self.api.clone() else { return };
         self.shelf = Shelf::Loading;
         self.load_domains(cx);
+        let open = self.reading.as_ref().map(|b| b.id);
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let got = cx
                 .background_executor()
-                .spawn(async move { a.list_books() })
+                .spawn(async move {
+                    // 上次沒送成的讀到哪先補送，拿回來的書架才是新的
+                    if let Some(c) = web::books() {
+                        place::catch_up(&a, c, open);
+                    }
+                    a.list_books()
+                })
                 .await;
             let ids: Vec<i64> = got.iter().flatten().map(|b| b.id).collect();
             let ok = this.update(cx, |r, cx| {
@@ -732,7 +769,7 @@ impl Root {
 
     /// 同 open，多要閱讀器找的地方（Wiki 的「原書」、↗）：原句找到就跳過去標亮；EPUB 的章先於
     /// jump、上次讀到的地方，書裡沒有那章才照它們
-    fn open_at(
+    pub(crate) fn open_at(
         &mut self,
         id: u64,
         kind: BookKind,
@@ -751,12 +788,14 @@ impl Root {
             linked: HashSet::new(),
             title,
             status: Some("打開中…".into()),
+            gone: false,
             notice: None,
             notes: Vec::new(),
             marks: Vec::new(),
             full: false,
             unsent: None,
-            hold: false,
+            keep: Keep::Yes,
+            missing: None,
             at: None,
             seq: 0,
         });
@@ -787,13 +826,24 @@ impl Root {
                     Ok(o) => {
                         book.status = None;
                         book.at = jump.clone().or(o.at.clone());
-                        // 指定跳到某處、某章是自己要去的，照常存
-                        book.hold = o.hold && jump.is_none() && seek.href.is_none();
+                        let peek = jump.is_some() || seek.href.is_some() || seek.quote.is_some();
+                        let (keep, lost) = if peek {
+                            place::peek(o.at.as_ref(), o.keep)
+                        } else {
+                            (o.keep, o.lost)
+                        };
+                        book.keep = keep;
+                        book.missing = o.missing.map(Into::into);
+                        book.notice = match (lost, &book.missing) {
+                            (Some(a), Some(b)) => Some(format!("{a}。{b}").into()),
+                            (a, b) => a.map(Into::into).or(b.clone()),
+                        };
                         book.notes = o.notes;
                         book.marks = o.marks;
                         if let Some(page) = r.web.borrow().as_ref() {
                             let at = jump.as_ref().or(o.at.as_ref());
                             let mut url = reader::reader_url(web::START, id, kind, at);
+                            url += &reader::title_arg(&book.title);
                             url += &seek
                                 .quote
                                 .as_deref()
@@ -813,6 +863,41 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// 網頁程序死了（多半是記憶體不夠）。書不自動重開：太大的書會一直死；按「再試一次」從最後讀到的地方開
+    fn page_gone(&mut self, kind: web::Kind, cx: &mut Context<Self>) {
+        const GONE: &str = "當掉了，可能是記憶體不夠";
+        match kind {
+            web::Kind::Player => return self.player_gone(cx),
+            web::Kind::Video => self.video_gone(cx),
+            web::Kind::Reader => {
+                if let Some(book) = self.reading.as_mut().filter(|b| b.status.is_none()) {
+                    book.gone = true;
+                    book.status = Some(format!("閱讀器{GONE}").into());
+                    self.flush_progress(cx);
+                } else if let Some(rep) = self.hot.as_mut().and_then(|h| h.report.as_mut()) {
+                    rep.status = Some(format!("報告{GONE}，按「重新載入」").into());
+                } else if let Some(page) = self.web.borrow().as_ref() {
+                    page.load(web::START);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// 閱讀器當掉後再開一次：檔案和劃線都還在，只重載頁面
+    fn reopen_page(&mut self, cx: &mut Context<Self>) {
+        let Some(book) = self.reading.as_mut().filter(|b| b.gone) else {
+            return;
+        };
+        book.gone = false;
+        book.status = None;
+        if let Some(page) = self.web.borrow().as_ref() {
+            let url = reader::reader_url(web::START, book.id, book.kind, book.at.as_ref());
+            page.load(&(url + &reader::title_arg(&book.title)));
+        }
+        cx.notify();
     }
 
     /// 回書架（還沒送的位置先送）
@@ -848,6 +933,10 @@ impl Root {
             return;
         };
         cx.notify();
+        if book.missing.is_some() {
+            book.notice = book.missing.clone();
+            return;
+        }
         if book.notes.is_empty() {
             book.notice = Some("這本還沒有劃線或筆記可以匯出".into());
             return;
@@ -916,7 +1005,7 @@ impl Root {
                     return;
                 };
                 book.at = Some(at.clone());
-                if !std::mem::take(&mut book.hold) {
+                if book.keep.take() {
                     book.unsent = Some((at, pct));
                 }
                 book.seq += 1;
@@ -941,9 +1030,13 @@ impl Root {
                 note,
                 text,
                 at,
+                nth,
             } => {
                 let Some(api) = self.api.clone() else { return };
-                let (id, new) = (book.id, reader::annotation_of(color, &text, &note, &at));
+                let (id, new) = (
+                    book.id,
+                    reader::annotation_of(color, &text, &note, &at, nth),
+                );
                 cx.spawn(async move |this, cx| {
                     let got = cx
                         .background_executor()
@@ -1136,42 +1229,47 @@ impl Root {
         .detach();
     }
 
-    /// 送出還沒送的位置
+    /// 翻到的位置先記在這台（回要送的那筆）：斷網、直接關 App 也不會丟
+    fn keep_place(&mut self) -> Option<place::Due> {
+        let (book, cache) = (self.reading.as_mut()?, web::books()?);
+        let id = book.id;
+        if let Some((at, pct)) = book.unsent.take() {
+            let unsure = book.keep == Keep::Unsure;
+            let p = reader::progress_of(&at, pct);
+            cache.places().put(id, &p, unsure);
+            if !unsure {
+                self.note_progress(id as i64, &p);
+            }
+        }
+        cache.places().due(id)
+    }
+
+    /// 送出還沒送的位置；沒送成的留在這台，下次翻頁、開這本、開 App 再送
     fn flush_progress(&mut self, cx: &mut Context<Self>) {
-        let (Some(api), Some(book)) = (self.api.clone(), self.reading.as_mut()) else {
+        let (Some(api), Some(cache)) = (self.api.clone(), web::books()) else {
             return;
         };
-        let Some((at, pct)) = book.unsent.take() else {
+        let (Some(id), Some(due)) = (self.reading.as_ref().map(|b| b.id), self.keep_place()) else {
             return;
         };
-        let (book_id, p) = (book.id, reader::progress_of(&at, pct));
-        let id = book_id as i64;
-        self.note_progress(id, &p);
-        let a = api.clone();
         cx.spawn(async move |this, cx| {
             let sent = cx
                 .background_executor()
-                .spawn(async move { api.save_progress(id, &p) })
+                .spawn(async move { place::send(&api, cache, &due) })
                 .await;
-            if let Err(e) = sent {
-                eprintln!("nook: 進度沒存到：{e}");
-                if !e.retryable() {
-                    return;
+            let there = match sent {
+                Ok(there) => there,
+                Err(e) => return eprintln!("nook: 進度沒存到：{e}"),
+            };
+            let Some(there) = there else { return };
+            let _ = this.update(cx, |r, cx| {
+                if let Some(b) = r.reading.as_mut().filter(|b| b.id == id) {
+                    b.keep = Keep::No;
+                    b.unsent = None;
+                    b.notice = Some(there.into());
+                    cx.notify();
                 }
-                // 斷線、5xx：同一本、還沒有新位置就放回去，下次再送（手機的 flush 一樣）；書關了、換帳號就算了
-                let _ = this.update(cx, |r, _| {
-                    if !r.same_api(&a) {
-                        return;
-                    }
-                    if let Some(b) = r
-                        .reading
-                        .as_mut()
-                        .filter(|b| b.id == book_id && b.unsent.is_none())
-                    {
-                        b.unsent = Some((at, pct));
-                    }
-                });
-            }
+            });
         })
         .detach();
     }
@@ -1202,6 +1300,7 @@ impl Root {
         self.catalog = catalog::Catalog::default();
         self.podcasts = None;
         self.anna = None;
+        self.wiki_queue = None;
         self.palette = None;
         self.recent.clear();
         self.natasha_reset();
@@ -1830,6 +1929,7 @@ impl Render for Root {
         }
         let podcasts = self.podcasts_view(t, window, cx);
         let anna = self.anna_view(t, window, cx);
+        let wiki_queue = self.wiki_queue_view(t, window, cx);
         let palette = self.palette_view(t, window, cx);
         let whats_new = self.whats_new_view(t, window, cx);
         let report = self
@@ -1842,6 +1942,7 @@ impl Render for Root {
         let covered = (lay == Layout::Narrow && self.drawer_open)
             || podcasts.is_some()
             || anna.is_some()
+            || wiki_queue.is_some()
             || palette.is_some()
             || whats_new.is_some();
         let show_video = in_hot && video.is_some_and(|v| !v.blocked) && !covered;
@@ -1923,6 +2024,14 @@ impl Render for Root {
                                 .clone()
                                 .map(|s| div().text_color(rgb(t.muted)).child(s)),
                         )
+                        .when(book.gone, |d| {
+                            d.child(
+                                Button::new("reader-again")
+                                    .small()
+                                    .label("再試一次")
+                                    .on_click(cx.listener(|r, _, _, cx| r.reopen_page(cx))),
+                            )
+                        })
                         .children(
                             book.notice
                                 .clone()
@@ -2083,6 +2192,7 @@ impl Render for Root {
                                         .accessibility_label("播客來源")
                                         .on_click(cx.listener(|r, _, _, cx| r.open_podcasts(cx))),
                                 )
+                                .children(self.on_episodes().then(|| wiki_queue::button(true, cx)))
                                 .children(self.on_episodes().then(|| {
                                     Button::new("media-refresh")
                                         .ghost()
@@ -2284,6 +2394,7 @@ impl Render for Root {
                     .children(self.split_watch(cx))
                     .children(podcasts)
                     .children(anna)
+                    .children(wiki_queue)
                     .children(palette)
                     .children(whats_new),
             )

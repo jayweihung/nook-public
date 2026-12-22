@@ -129,7 +129,20 @@ pub fn thumb(url: &str) -> Option<Vec<u8>> {
     api().ok()?.media_thumb(url).ok().filter(|b| raster(b))
 }
 
-/// wiki 的三個動作：start／cancel（id 是建議的編號）、ingest（id 是 video_id）。
+/// 整理進 Wiki 的名單（video 是影音那份，不然是書那份）：[`nook_core::wiki_queue::Queue`] 的
+/// `{"line","running","waiting","finished"}`，加 `"poll"`：開著時幾毫秒後再拿一次
+fn queue(video: bool) -> Value {
+    match api().and_then(|a| a.wiki_queue(video)) {
+        Ok(q) => {
+            let mut v = json!(q);
+            v["poll"] = json!(q.poll_ms());
+            v
+        }
+        Err(e) => api_err(e),
+    }
+}
+
+/// wiki 的四個動作：start／cancel（id 是建議的編號）、unqueue（名單上取消還沒開始的，id 是佇列編號）、ingest（id 是 video_id）。
 /// None 或 `{"error","login"}`
 pub fn wiki(what: &str, id: &str) -> Option<Value> {
     let api = match api() {
@@ -139,11 +152,17 @@ pub fn wiki(what: &str, id: &str) -> Option<Value> {
     let r = match (what, id.parse()) {
         ("ingest", _) => api.ingest_video(id),
         ("start" | "cancel", Ok(n)) => api.answer_suggestion(n, what == "start"),
+        ("unqueue", Ok(n)) => api.wiki_cancel(n),
         _ => return Some(fail("不認得的動作")),
+    };
+    let say = if what == "unqueue" {
+        nook_core::wiki_queue::cancel_error
+    } else {
+        media::act_error
     };
     r.err().map(|e| {
         json!({
-            "error": media::act_error(&e), "login": matches!(e, ApiError::Unauthorized),
+            "error": say(&e), "login": matches!(e, ApiError::Unauthorized),
         })
     })
 }
@@ -521,6 +540,15 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_mediaThumb<'l>(
             None => Ok(std::ptr::null_mut()),
         }
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_wikiQueue<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    video: jboolean,
+) -> jstring {
+    call(env, |_| Ok(text(queue(video != 0))))
 }
 
 #[no_mangle]

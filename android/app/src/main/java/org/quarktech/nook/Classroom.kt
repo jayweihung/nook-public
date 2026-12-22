@@ -635,7 +635,7 @@ internal class Classroom(private val act: NookActivity) {
         note?.let {
             b.addView(line(it))
             b.addView(act.button("再試一次", false) { load() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-            return
+            if (o == null) return // 重新整理時斷線：原本的內容留著，只在上面多這一句
         }
         if (o == null) return b.addView(line("讀取中…"))
         val mine = objs(o.optJSONArray("mine"))

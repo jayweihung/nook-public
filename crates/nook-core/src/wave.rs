@@ -130,6 +130,90 @@ impl Radix {
     }
 }
 
+impl Scale {
+    /// 一個時間單位是幾 ns
+    pub fn ns(self) -> f64 {
+        f64::from(self.factor) * 10f64.powi(i32::from(self.exp) + 9)
+    }
+}
+
+/// 幾條一位元訊號的全部變化（時間 ns，不是 0／1 的是 None），給協定翻譯送後端用
+#[derive(Clone, Debug, PartialEq)]
+pub struct Changes {
+    pub sigs: Vec<Vec<(f64, Option<u8>)>>,
+    /// 算到哪個時間（ns）；太多、只拿前面一段時是截斷的那刻
+    pub end: f64,
+    pub cut: bool,
+}
+
+/// 觸發：一條訊號要等什麼（#936）
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cond {
+    /// 等於這個值；字已照那條的進位整理過（[`cond`]），一個位元是 "0"／"1"，也可以是 "x"、"z"
+    Is(String),
+    /// 0 變 1
+    Rise,
+    /// 1 變 0
+    Fall,
+}
+
+/// 觸發的一條：`radix` 是打字當下那條的進位，之後換進位不影響
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trig {
+    pub sig: SigId,
+    pub radix: Radix,
+    pub cond: Cond,
+}
+
+/// 整理成好比的樣子：小寫、去掉底線和前面的 0（「0F」跟「f」一樣；負號留著）
+fn plain(s: &str) -> String {
+    let s = s.replace('_', "").to_ascii_lowercase();
+    let (neg, d) = s.strip_prefix('-').map_or(("", &s[..]), |d| ("-", d));
+    match d.trim_start_matches('0') {
+        "" if !d.is_empty() => "0".into(),
+        d => format!("{neg}{d}"),
+    }
+}
+
+/// 使用者打的值 → 條件。`width` 是 0（實數、字串）就照原樣比
+pub fn cond(text: &str, radix: Radix, width: u32) -> Result<Cond, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("先打要等的值".into());
+    }
+    if width == 0 {
+        return Ok(Cond::Is(text.into()));
+    }
+    let s = plain(text);
+    if s == "x" || s == "z" {
+        return Ok(Cond::Is(s));
+    }
+    // 超過 128 位元的，畫面一律寫 16 進位（見 `val`）
+    let radix = match radix {
+        Radix::Dec | Radix::Signed if width > 128 => Radix::Hex,
+        r => r,
+    };
+    // 「0x1F」「0b101」的 0 已經被當成前面的 0 去掉
+    let s = match radix {
+        Radix::Hex => plain(s.strip_prefix('x').unwrap_or(&s)),
+        Radix::Bin => plain(s.strip_prefix('b').unwrap_or(&s)),
+        _ => s,
+    };
+    let d = match radix {
+        Radix::Signed => s.strip_prefix('-').unwrap_or(&s),
+        _ => &s,
+    };
+    let (base, say) = match radix {
+        Radix::Hex => (16, "0–9、A–F"),
+        Radix::Bin => (2, "0、1"),
+        Radix::Dec | Radix::Signed => (10, "數字"),
+    };
+    if d.is_empty() || !d.chars().all(|c| c.is_digit(base)) {
+        return Err(format!("{}只能打{say}，或 x、z", radix.label()));
+    }
+    Ok(Cond::Is(s))
+}
+
 /// 檔案一個時間單位＝factor × 10^exp 秒
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scale {
@@ -317,6 +401,135 @@ impl Wave {
             });
         Ok(if fwd { at.min() } else { at.max() })
     }
+
+    /// 這幾條訊號從檔頭到檔尾的變化，合計最多 `max` 筆：超過就截在放得下的那一刻，每條都到同一個時間
+    pub fn changes(&mut self, ids: &[SigId], max: usize) -> Result<Changes, String> {
+        let ns = self.scale.ok_or("波形檔沒寫時間單位，不能翻譯")?.ns();
+        self.load(ids)?;
+        let tt = &self.tt;
+        let sigs: Vec<&Signal> = (ids.iter())
+            .filter_map(|&i| self.loaded.get(&self.sigs.get(i)?.0))
+            .collect();
+        // 時間表前 n 個時間點以內，每條有幾個變化
+        let upto = |s: &Signal, n: usize| s.time_indices().partition_point(|&i| (i as usize) < n);
+        let total = |n: usize| sigs.iter().map(|s| upto(s, n)).sum::<usize>();
+        let (mut lo, mut hi) = (0, tt.len());
+        if total(hi) <= max {
+            lo = hi;
+        }
+        while lo < hi {
+            let m = lo + (hi - lo).div_ceil(2);
+            if total(m) <= max {
+                lo = m;
+            } else {
+                hi = m - 1;
+            }
+        }
+        let time = |i: usize| tt[i] as f64 * ns;
+        Ok(Changes {
+            sigs: (sigs.iter())
+                .map(|s| {
+                    (0..upto(s, lo))
+                        .map(|i| {
+                            let v = match val(s.data().get_value_at(i), Radix::Hex) {
+                                Val::Bit(b) => Some(b),
+                                _ => None,
+                            };
+                            (time(s.time_indices()[i] as usize), v)
+                        })
+                        .collect()
+                })
+                .collect(),
+            end: lo.checked_sub(1).map_or(0., time),
+            cut: lo < tt.len(),
+        })
+    }
+
+    /// 觸發：從 `from` 往後（`fwd`）或往前，下一個「全部條件都成立」的那一刻（嚴格大於／小於 `from`；
+    /// None 是從檔頭／檔尾找）。值看那一刻變完之後的，跟游標停在那裡時名字欄寫的一樣。
+    /// 只有「等於」的條件時，要剛變成成立才算，一直成立的那段只停開頭
+    pub fn find(
+        &mut self,
+        trigs: &[Trig],
+        from: Option<u64>,
+        fwd: bool,
+    ) -> Result<Option<u64>, String> {
+        let ids: Vec<SigId> = trigs.iter().map(|t| t.sig).collect();
+        self.load(&ids)?;
+        let tt = &self.tt;
+        let mut lines = Vec::new();
+        for t in trigs {
+            let Some(s) = (self.sigs.get(t.sig)).and_then(|s| self.loaded.get(&s.0)) else {
+                return Ok(None);
+            };
+            let ix = s.time_indices();
+            let time = |i: usize| tt[ix[i] as usize];
+            // 往後：前面有幾個轉換 ≤ from；往前：有幾個 < from
+            let at = match (from, fwd) {
+                (None, true) => 0,
+                (None, false) => ix.len(),
+                (Some(f), true) => match f.checked_add(1) {
+                    Some(f) => first_ge(0, ix.len(), f, &time),
+                    None => ix.len(),
+                },
+                (Some(f), false) => first_ge(0, ix.len(), f, &time),
+            };
+            lines.push((t, s, ix, at));
+        }
+        // 第 n 個轉換之後（n = 0 是還沒有值）的值合不合
+        let is = |t: &Trig, s: &Signal, n: usize, want: &str| {
+            n.checked_sub(1).is_some_and(|i| {
+                let v = val(s.data().get_value_at(i), t.radix).text();
+                v == want || (self.sigs[t.sig].2 != 0 && plain(&v) == want)
+            })
+        };
+        let edge = trigs.iter().any(|t| !matches!(t.cond, Cond::Is(_)));
+        loop {
+            // 下一個有人變的時間
+            let next = lines.iter().filter_map(|(_, _, ix, at)| {
+                let i = if fwd { *at } else { at.checked_sub(1)? };
+                Some(tt[*ix.get(i)? as usize])
+            });
+            let Some(t) = (if fwd { next.min() } else { next.max() }) else {
+                return Ok(None);
+            };
+            // 每條在這一刻之前、之後各有幾個轉換（同一刻可以變好幾次）
+            let steps: Vec<(usize, usize)> = lines
+                .iter_mut()
+                .map(|(_, _, ix, at)| {
+                    let old = *at;
+                    if fwd {
+                        while *at < ix.len() && tt[ix[*at] as usize] == t {
+                            *at += 1;
+                        }
+                        (old, *at)
+                    } else {
+                        while *at > 0 && tt[ix[*at - 1] as usize] == t {
+                            *at -= 1;
+                        }
+                        (*at, old)
+                    }
+                })
+                .collect();
+            let hit = lines
+                .iter()
+                .zip(&steps)
+                .all(|((tr, s, ..), &(a, b))| match &tr.cond {
+                    Cond::Is(v) => is(tr, s, b, v),
+                    Cond::Rise => a != b && is(tr, s, a, "0") && is(tr, s, b, "1"),
+                    Cond::Fall => a != b && is(tr, s, a, "1") && is(tr, s, b, "0"),
+                });
+            let fresh = || {
+                edge || !(lines.iter().zip(&steps)).all(|((tr, s, ..), &(a, _))| match &tr.cond {
+                    Cond::Is(v) => is(tr, s, a, v),
+                    _ => true,
+                })
+            };
+            if hit && fresh() {
+                return Ok(Some(t));
+            }
+        }
+    }
 }
 
 /// 一個模組直接底下的訊號，編號接著 `sigs` 往下排；沒有訊號就不列
@@ -422,6 +635,17 @@ fn first_ge(mut lo: usize, mut hi: usize, x: u64, time: &impl Fn(usize) -> u64) 
         }
     }
     lo
+}
+
+/// [`segs`] 給協定翻譯的列用（crate::proto）
+pub(crate) fn segs_of(
+    n: usize,
+    time: impl Fn(usize) -> u64,
+    val: impl Fn(usize) -> Val,
+    win: (u64, u64),
+    px: u32,
+) -> Vec<Seg> {
+    segs(n, &time, &val, win.0, win.1, px)
 }
 
 /// 一個訊號 n 個轉換（第 i 個在 time(i)、值 val(i)）在 [t0, t1) 畫成 w 像素時的段。
@@ -759,6 +983,104 @@ bzzzzzzzz \"
         assert_eq!(w.edge(&[], 5, true).unwrap(), None);
         assert_eq!(w.edge(&[clk], u64::MAX, true).unwrap(), None);
         let _ = std::fs::remove_file(p);
+    }
+
+    // mutation：一直成立也停、沒看變化前的值、往前往後弄反、只看一條、同一刻只走一步 → 紅
+    #[test]
+    fn 觸發_全部條件都成立才停() {
+        let (mut w, p) = open("trig");
+        let all = ids(&w);
+        // clk 0 10 20 30 40 變成 0 1 0 1 0；data 00 0F x z；en x z 1（20 起一直是 1）
+        let (clk, data, en) = (all[0], all[1], all[2]);
+        let t = |sig, cond| Trig {
+            sig,
+            radix: Radix::Hex,
+            cond,
+        };
+        let is = |sig, v: &str| t(sig, Cond::Is(v.into()));
+        // 沒游標從檔頭找，一開始就成立的也算
+        assert_eq!(w.find(&[is(clk, "0")], None, true).unwrap(), Some(0));
+        assert_eq!(w.find(&[is(clk, "0")], Some(0), true).unwrap(), Some(20));
+        // 上升、下降；第一個值不算「變」
+        assert_eq!(w.find(&[t(clk, Cond::Fall)], None, true).unwrap(), Some(20));
+        assert_eq!(
+            w.find(&[t(clk, Cond::Rise)], Some(10), true).unwrap(),
+            Some(30)
+        );
+        assert_eq!(
+            w.find(&[t(clk, Cond::Rise)], None, false).unwrap(),
+            Some(30)
+        );
+        assert_eq!(
+            w.find(&[t(clk, Cond::Rise)], Some(30), false).unwrap(),
+            Some(10)
+        );
+        assert_eq!(w.find(&[t(clk, Cond::Rise)], Some(30), true).unwrap(), None);
+        // z 變 1 不算上升
+        assert_eq!(w.find(&[t(en, Cond::Rise)], None, true).unwrap(), None);
+        // 兩條一起：clk 上升而且 en 是 1 → 30（10 那次 en 還是 z）
+        let both = [t(clk, Cond::Rise), is(en, "1")];
+        assert_eq!(w.find(&both, None, true).unwrap(), Some(30));
+        assert_eq!(w.find(&both, None, false).unwrap(), Some(30));
+        assert_eq!(w.find(&both, Some(30), false).unwrap(), None);
+        // en 從 20 一直是 1：只停開頭那一刻
+        assert_eq!(w.find(&[is(en, "1")], None, true).unwrap(), Some(20));
+        assert_eq!(w.find(&[is(en, "1")], Some(20), true).unwrap(), None);
+        assert_eq!(w.find(&[is(en, "1")], None, false).unwrap(), Some(20));
+        // 匯流排：打 f 跟畫面的 0F 一樣；x、z 也等得到
+        let f = cond(" 0xf ", Radix::Hex, 8).unwrap();
+        assert_eq!(w.find(&[t(data, f)], None, true).unwrap(), Some(10));
+        assert_eq!(w.find(&[is(data, "x")], None, true).unwrap(), Some(20));
+        assert_eq!(w.find(&[is(data, "z")], None, true).unwrap(), Some(30));
+        assert_eq!(w.find(&[is(data, "0")], None, true).unwrap(), Some(0));
+        assert_eq!(w.find(&[], None, true).unwrap(), None);
+        assert_eq!(w.find(&[is(clk, "1")], Some(u64::MAX), true).unwrap(), None);
+        let _ = std::fs::remove_file(p);
+    }
+
+    // mutation：截斷時每條到不同時間、多一筆、單位沒換、x 當 0 → 紅
+    #[test]
+    fn 變化_太多就截在同一刻() {
+        let (mut w, p) = open("changes");
+        let all = ids(&w);
+        // clk 在 0 10 20 30 40；en 在 0（x）10（z）20（1）
+        let two = [all[0], all[2]];
+        let c = w.changes(&two, 100).unwrap();
+        assert_eq!((c.sigs[0].len(), c.end, c.cut), (5, 40., false));
+        assert_eq!(c.sigs[1], [(0., None), (10., None), (20., Some(1))]);
+        let c = w.changes(&two, 5).unwrap();
+        assert_eq!((c.end, c.cut), (10., true));
+        assert_eq!(c.sigs[0], [(0., Some(0)), (10., Some(1))]);
+        assert_eq!(c.sigs[1].len(), 2);
+        assert_eq!(w.changes(&two, 0).unwrap().end, 0.);
+        let ps = Scale {
+            factor: 10,
+            exp: -12,
+        };
+        assert!((ps.ns() - 0.01).abs() < 1e-12);
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn 觸發_打的值整理() {
+        let is = |s: &str| Ok(Cond::Is(s.into()));
+        assert_eq!(cond("0x00_1F", Radix::Hex, 16), is("1f"));
+        assert_eq!(cond("00", Radix::Hex, 8), is("0"));
+        assert_eq!(cond("X", Radix::Dec, 8), is("x"));
+        assert_eq!(cond("0b0101", Radix::Bin, 4), is("101"));
+        assert_eq!(cond("-015", Radix::Signed, 8), is("-15"));
+        assert_eq!(cond("1f", Radix::Dec, 200), is("1f"));
+        assert_eq!(cond("0.5", Radix::Hex, 0), is("0.5"));
+        for (s, r) in [
+            ("", Radix::Hex),
+            ("1g", Radix::Hex),
+            ("12", Radix::Bin),
+            ("1f", Radix::Dec),
+            ("-1", Radix::Dec),
+            ("-", Radix::Signed),
+        ] {
+            assert!(cond(s, r, 8).is_err(), "{s}");
+        }
     }
 
     // mutation：在畫面裡也移、沒置中、超出檔案尾 → 紅

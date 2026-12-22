@@ -658,6 +658,8 @@ pub fn wave_png(w: f64, h: f64, dpr: f64) -> Option<Vec<u8>> {
 pub fn act(what: &str, a: f64, b: f64) -> Value {
     let mut g = lock(&STATE);
     if what == "close" {
+        // 還在下載別步的也不要了：回清單後不會又被拉回去
+        ROUND.fetch_add(1, Ordering::SeqCst);
         g.doc = None;
         return view_of(&mut g);
     }
@@ -891,6 +893,15 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipWave<'l>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 按返回_還在下載的那次作廢() {
+        let _g = crate::test_global();
+        forget();
+        let round = ROUND.load(Ordering::SeqCst);
+        assert_eq!(act("close", 0., 0.)["kind"], "none");
+        assert_ne!(ROUND.load(Ordering::SeqCst), round);
+    }
 
     #[test]
     fn 給natasha看開著的檔() {

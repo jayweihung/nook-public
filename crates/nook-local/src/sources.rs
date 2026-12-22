@@ -131,26 +131,13 @@ pub fn add(v: &Vault, kind: Kind, dir: &Path, home: Option<&Path>) -> Result<Sou
     if real.starts_with(v.root()) || v.root().starts_with(&real) {
         return Err("Wiki 就放在這裡面，來源和 Wiki 要分開放".into());
     }
-    // 清單裡一律用 `/`，Windows 也認得
-    let shown = shown(&real);
-    let path = if cfg!(windows) {
-        shown.replace('\\', "/")
-    } else {
-        shown
-    };
+    let path = slashed(&real);
     if path.contains(['|', '\n', '\r']) {
         return Err("資料夾的路徑裡有清單放不下的字（|），請改名再加".into());
     }
     let md = text(v)?;
     let had = parse(&md);
-    let same = |a: &str| {
-        if cfg!(any(windows, target_os = "macos")) {
-            a.to_lowercase() == path.to_lowercase()
-        } else {
-            a == path
-        }
-    };
-    if let Some(s) = had.iter().find(|s| same(&s.path)) {
+    if let Some(s) = had.iter().find(|s| same(&s.path, &path)) {
         return Err(format!("這個資料夾加過了，叫「{}」", s.name));
     }
     let leaf = real
@@ -167,6 +154,31 @@ pub fn add(v: &Vault, kind: Kind, dir: &Path, home: Option<&Path>) -> Result<Sou
     };
     write(v, &insert(&md, &s.row()))?;
     Ok(s)
+}
+
+/// 清單裡已經有這個資料夾：回清單寫的路徑
+pub fn listed(had: &[Source], dir: &Path) -> Option<String> {
+    let real = slashed(&fs::canonicalize(dir).ok()?);
+    (had.iter().find(|s| same(&s.path, &real))).map(|s| s.path.clone())
+}
+
+/// 清單裡一律用 `/`，Windows 也認得
+fn slashed(p: &Path) -> String {
+    let s = shown(p);
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s
+    }
+}
+
+/// 這兩個系統的資料夾名不分大小寫
+fn same(a: &str, b: &str) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        a == b
+    }
 }
 
 /// 停用、再開（回到等整理）

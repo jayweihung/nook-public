@@ -52,6 +52,14 @@ jay 的書庫、影音、Wiki、熱門和 Natasha 的 App。桌面（Mac、Windo
 
 會從這些網站下載，被擋就把清單給 IT：`github.com`、`codeload.github.com`（原始碼）、`win.rustup.rs`、`static.rust-lang.org`（Rust）、`index.crates.io`、`static.crates.io`（套件）。App 用的時候連 `www.quarktech.org`，影片另外要 `www.youtube-nocookie.com`。
 
+給網管看的：閱讀器和影片用 Windows 的 WebView2，它自己會連 `edge.microsoft.com` 查元件更新，不是 Nook 送的，擋掉也不影響使用。
+
+### 公司的文件和原始碼
+
+- 在 Nook 的館藏加「這台電腦的資料夾」、Wiki 切到「這台電腦」：檔案、檔名、整理出來的 Wiki 都留在這台，不送到 quarktech.org。
+- 整理和回答的是這台 Herdr 裡的 Claude，它讀到的內容會送到 Claude 的服務；先確認公司准用。
+- 不要在別台的 Herdr 用 `hc machine add` 加這台：加了那台就看得到這裡的對話，Nook 查不出來。
+
 ### 拿原始碼
 
 從公開的 [`jayweihung/nook-public`](https://github.com/jayweihung/nook-public) 拿，不用登入 GitHub。它是 CI 測過的版本匯出來的：每一版一個 commit、一個 tag `v<版本>`，共用元件 common 已經放在 `vendor/common` 裡（不是子模組）。

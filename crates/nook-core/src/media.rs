@@ -1035,9 +1035,9 @@ pub fn parse_player_msg(body: &str) -> Option<PlayerMsg> {
 }
 
 /// 叫播放器頁從 `start_ms` 開始播 `url`（網址先經過 [`Client::media_url`]，用 JSON 轉義，不拼字串）
-pub fn play_js(url: &str, start_ms: i64, rate: f32) -> String {
+pub fn play_js(url: &str, start_ms: i64, rate: f32, hold: bool) -> String {
     format!(
-        "window.nook && window.nook.play({}, {}, {})",
+        "window.nook && window.nook.play({}, {}, {}, {hold})",
         serde_json::Value::from(url),
         start_ms.max(0),
         rate
@@ -1620,10 +1620,10 @@ mod tests {
     #[test]
     fn 播放的_js_用_json_轉義() {
         assert_eq!(
-            play_js("https://q/a.mp3?x=1&y=\"'</script>", 1500, 1.25),
-            r#"window.nook && window.nook.play("https://q/a.mp3?x=1&y=\"'</script>", 1500, 1.25)"#
+            play_js("https://q/a.mp3?x=1&y=\"'</script>", 1500, 1.25, false),
+            r#"window.nook && window.nook.play("https://q/a.mp3?x=1&y=\"'</script>", 1500, 1.25, false)"#
         );
-        assert!(play_js("u", -5, 1.).contains(", 0, 1)"));
+        assert!(play_js("u", -5, 1., true).contains(", 0, 1, true)"));
         assert!(volume_js(1.5).ends_with("volume(1)") && volume_js(-1.).ends_with("volume(0)"));
         assert!(!PLAYER_CSP.contains("unsafe"));
     }

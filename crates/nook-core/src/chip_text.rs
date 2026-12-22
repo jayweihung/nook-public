@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
-use crate::eda::{log_bad, Example, LiveLog, Run, Synth, Worker};
+use crate::eda::{log_bad, Compare, Example, LiveLog, Run, Synth, Worker};
 use crate::gds::{Layout, LayoutView};
 use crate::natasha::CHIP_TEXT_MAX;
 use crate::sch::SchView;
@@ -104,6 +104,8 @@ pub struct Console<'a> {
     pub err: Option<&'a str>,
     /// Yosys 的元件統計
     pub synth: Option<&'a Synth>,
+    /// SystemC 和 Verilog 比出來的
+    pub compare: Option<&'a Compare>,
 }
 
 /// 模擬、合成跑到哪、成不成功、展開的 log 和合成統計；畫面上什麼都還沒有是 None
@@ -150,6 +152,28 @@ pub fn sim(s: &Sim) -> Option<String> {
                 clip(&y.summary(), 200),
                 list(kinds.collect::<Vec<_>>().into_iter(), 1_000)
             ));
+        }
+        if let Some(v) = c.compare {
+            out.push_str(&format!(
+                "{} 和 {} 跑同一組輸入比對，{}\n",
+                clip(&v.left, 40),
+                clip(&v.right, 40),
+                clip(&v.summary(), 300)
+            ));
+            // 對不上的先給，再照時間
+            let mut rows: Vec<_> = v.rows.iter().collect();
+            rows.sort_by_key(|r| r.bad.is_empty());
+            let rows = rows.into_iter().map(|r| {
+                let cells =
+                    (v.head().into_iter().zip(v.cells(r)))
+                        .enumerate()
+                        .map(|(i, (h, (x, _)))| match i {
+                            0 => format!("{x} {h}"),
+                            _ => format!("{h}={x}"),
+                        });
+                clip(&cells.collect::<Vec<_>>().join(" "), LOG_LINE).into_owned()
+            });
+            out.push_str(&format!("對照表：{}\n", list(rows, 1_500)));
         }
         if let Some(e) = c.err {
             out.push_str(&format!("{}\n", clip(e, LOG_LINE)));
@@ -663,6 +687,7 @@ mod tests {
                 log: &log,
                 err: None,
                 synth: None,
+                compare: None,
             }),
             ..Default::default()
         })
@@ -710,6 +735,7 @@ mod tests {
                     log,
                     err: None,
                     synth: y,
+                    compare: None,
                 }),
                 ..Default::default()
             })
@@ -727,6 +753,30 @@ mod tests {
         assert!(tell(&runs, &log, None).ends_with("log 還在讀\n"));
         log.len = Some(0);
         assert!(tell(&runs, &log, None).ends_with("log 還沒有輸出\n"));
+        // 比對兩邊：結論和表都給，對不上的排前面
+        let v: Compare = serde_json::from_value(serde_json::json!({
+            "ok": false, "left": "SystemC", "right": "Verilog", "unit": "ns", "total": 2, "bad": 1, "first_bad": 10,
+            "signals": [{"name": "a"}, {"name": "y"}],
+            "rows": [{"t": 5, "left": ["0", "1"], "right": ["0", "1"]},
+                     {"t": 10, "left": ["1", "0"], "right": ["1", "1"], "bad": [1]}]
+        }))
+        .unwrap();
+        let s = sim(&Sim {
+            runs: &runs,
+            log: Some(Console {
+                id: "1",
+                log: &log,
+                err: None,
+                synth: None,
+                compare: Some(&v),
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            s.contains("比對，兩邊不一樣：2 段有 1 段對不上，從 10 ns 的 y 開始\n對照表：10 ns a=1 y=0≠1、5 ns a=0 y=1\n"),
+            "{s}"
+        );
         // 畫面上沒有模擬的東西就不寫
         assert_eq!(sim(&Sim::default()), None);
         let s = unopened(["a.v".to_string(), "b.gds".into()].into_iter());

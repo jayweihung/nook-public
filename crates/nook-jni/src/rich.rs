@@ -3,6 +3,7 @@
 
 use markdown::{mdast::Node, to_mdast, ParseOptions};
 use nook_core::lesson::{runs, RunKind};
+use nook_core::spot::{opens, Source};
 use serde_json::{json, Value};
 
 use crate::{call, string, text};
@@ -71,16 +72,19 @@ struct Doc<'a> {
     md: &'a str,
     /// 正在念的那句在 `md` 的哪裡（byte）：畫出來的字標成 "said"
     said: std::ops::Range<usize>,
+    /// 出處：外面的網址只有這些做成連結，其他是一般字
+    sources: &'a [Source],
     out: Vec<Value>,
     run: Run,
 }
 
 /// `[{"text","spans":[[a,b,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]`，表格第一列是欄名。
 /// `said`：正在念的那句（`md` 的 byte 範圍），另外標成 "said"；沒有給空的範圍
-pub fn blocks(md: &str, said: std::ops::Range<usize>) -> Value {
+pub fn blocks(md: &str, said: std::ops::Range<usize>, sources: &[Source]) -> Value {
     let mut d = Doc {
         md,
         said,
+        sources,
         out: Vec::new(),
         run: Run::default(),
     };
@@ -234,7 +238,10 @@ impl Doc<'_> {
                 Node::Emphasis(x) => self.mark("i", None, |d| d.inline(&x.children)),
                 Node::Delete(x) => self.mark("s", None, |d| d.inline(&x.children)),
                 Node::InlineCode(c) => self.mark("c", None, |d| d.put(n, &c.value)),
-                Node::Link(l) => self.mark("a", Some(&l.url), |d| d.inline(&l.children)),
+                Node::Link(l) if opens(&l.url, self.sources) => {
+                    self.mark("a", Some(&l.url), |d| d.inline(&l.children))
+                }
+                Node::Link(l) => self.inline(&l.children),
                 Node::Image(i) => self.run.push(&i.alt),
                 Node::Break(_) => self.run.push("\n"),
                 _ => self.raw(n),
@@ -250,11 +257,12 @@ fn spot_json(url: &str) -> Value {
     use nook_core::spot::{parse, Spot};
     match parse(url) {
         Some(Spot::Wiki(slug)) => json!({ "wiki": slug }),
-        Some(Spot::Book { id, at }) => {
+        Some(Spot::Book { id, at, quote }) => {
             let (kind, from) = match at {
                 Some(At::Page(p)) => (Some("pdf"), Some(p.to_string())),
                 Some(At::Cfi(c)) => (Some("epub"), Some(c)),
-                None => (None, None),
+                // 原句：書是哪種格式都能找，照書架上的格式開
+                None => (None, quote.map(|q| nook_core::reader::quote_from(&q))),
             };
             json!({ "book": id, "kind": kind, "from": from })
         }
@@ -282,11 +290,15 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaRich<'l>(
     md: JString<'l>,
     from: jint,
     to: jint,
+    sources: JString<'l>,
 ) -> jstring {
     call(env, |env| {
         let md = string(env, &md)?;
+        // 讀不懂就當沒有出處：外面的網址都不做成連結
+        let sources: Vec<Source> =
+            serde_json::from_str(&string(env, &sources)?).unwrap_or_default();
         let said = from.max(0) as usize..to.max(0) as usize;
-        Ok(text(json!({ "blocks": blocks(&md, said) })))
+        Ok(text(json!({ "blocks": blocks(&md, said, &sources) })))
     })
 }
 
@@ -312,6 +324,16 @@ mod tests {
         );
         // 範圍不在字界上就不標，不會 panic
         assert_eq!(script_said("甲乙", 1..3)["spans"], json!([]));
+    }
+
+    // mutation：q= 的 from 給 null → 手機點了只開到上次讀的地方，不跳到那句
+    #[test]
+    fn 書的原句交給_openbook() {
+        let v = spot_json("book:12#q=%E5%8E%9F%E5%8F%A5");
+        assert_eq!((&v["book"], &v["kind"]), (&json!(12), &Value::Null));
+        let from = v["from"].as_str().unwrap();
+        assert_eq!(nook_core::reader::quote_in(from).as_deref(), Some("原句"));
+        assert_eq!(spot_json("book:12#p=3")["from"], "3");
     }
 
     /// 每個樣式蓋到的字（照 UTF-16 切，跟 Kotlin 一樣）
@@ -344,7 +366,7 @@ mod tests {
         let md = "𠮷先看**均線**。\n\n1. 再看 `ma(20)` 和[頁](wiki:a)。\n   完了。\n2. 甲\\*乙。";
         let said = |x: &str| {
             let a = md.find(x).unwrap();
-            let b = blocks(md, a..a + x.len());
+            let b = blocks(md, a..a + x.len(), &[]);
             marked(&b[0])
                 .into_iter()
                 .filter(|(k, _)| k == "said")
@@ -360,12 +382,12 @@ mod tests {
         assert_eq!(said("完了。"), ["完了。"]);
         // 跳脫過的字對不上原文長度：整塊標，不會標歪
         assert_eq!(said("甲\\*乙。"), ["甲*乙。"]);
-        assert!(!blocks(md, 0..0).to_string().contains("said"));
+        assert!(!blocks(md, 0..0, &[]).to_string().contains("said"));
     }
 
     #[test]
     fn 標題_程式碼_表格各成一塊_位置照_utf16() {
-        let b = blocks("## 𠮷 重點\n先看**均線**\n再看 `ma(20)`\n\n```py\nx = 1\n\ny\n```\n\n| 股 | 價 |\n|--|--|\n| **甲** | 1 |\n\n完 [頁](wiki:a) <b>", 0..0);
+        let b = blocks("## 𠮷 重點\n先看**均線**\n再看 `ma(20)`\n\n```py\nx = 1\n\ny\n```\n\n| 股 | 價 |\n|--|--|\n| **甲** | 1 |\n\n完 [頁](wiki:a) <b>", 0..0, &[]);
         assert_eq!(b.as_array().unwrap().len(), 4, "{b}");
         assert_eq!(b[0]["text"], "𠮷 重點\n先看均線\n再看 ma(20)");
         assert_eq!(
@@ -384,6 +406,7 @@ mod tests {
         let b = blocks(
             "1. 甲\n   - **乙**\n   - 丙\n2. 丁\n\n   ```\n   cmd\n   ```\n\n> 引用",
             0..0,
+            &[],
         );
         assert_eq!(b.as_array().unwrap().len(), 1, "{b}");
         assert_eq!(b[0]["text"], "1. 甲\n　• 乙\n　• 丙\n2. 丁\n　cmd\n\n引用");
@@ -393,11 +416,26 @@ mod tests {
         );
     }
 
+    // mutation：不看出處 → 模型寫的網址在手機點得出去
+    #[test]
+    fn 外面的網址不在出處裡是一般字() {
+        let s = [Source {
+            url: "https://a.com/x".into(),
+        }];
+        let b = blocks(
+            "[甲](https://a.com/x) [乙](https://b.com) https://c.com",
+            0..0,
+            &s,
+        );
+        assert_eq!(b[0]["text"], "甲 乙 https://c.com");
+        assert_eq!(b[0]["spans"], json!([[0, 1, "a", "https://a.com/x"]]));
+    }
+
     #[test]
     fn 寫到一半的照原文_程式碼先當程式碼() {
-        assert_eq!(blocks("看 **均", 0..0)[0]["text"], "看 **均");
-        assert_eq!(blocks("```py\nx =", 0..0)[0]["code"], "x =");
-        assert_eq!(blocks("", 0..0), json!([]));
-        assert_eq!(blocks("一行\n兩行", 0..0)[0]["text"], "一行\n兩行");
+        assert_eq!(blocks("看 **均", 0..0, &[])[0]["text"], "看 **均");
+        assert_eq!(blocks("```py\nx =", 0..0, &[])[0]["code"], "x =");
+        assert_eq!(blocks("", 0..0, &[]), json!([]));
+        assert_eq!(blocks("一行\n兩行", 0..0, &[])[0]["text"], "一行\n兩行");
     }
 }

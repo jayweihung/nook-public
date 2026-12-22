@@ -20,9 +20,12 @@ use gpui_kit::{
 use nook_core::wiki::{self, Node};
 use nook_core::wiki_read;
 use nook_core::wiki_sources::{Badge, Look};
+use nook_herdr::access::{self, Grant};
+use nook_local::origin::Origins;
 use nook_local::sources::{self, Kind, Source, State};
-use nook_local::{front::Ref, Found, Index, Vault};
+use nook_local::{Found, Index, Vault};
 
+use crate::local_src::Src;
 use crate::settings::{card, row};
 use crate::theme::{self, px, tx, Tokens};
 use crate::wiki::{
@@ -64,7 +67,8 @@ struct Shown {
     backlinks: Vec<(String, String)>,
     tags: Vec<String>,
     updated: String,
-    refs: Vec<Ref>,
+    /// 照哪些檔寫的：給人看的字、點了開哪個檔、原本的網址
+    refs: Vec<(String, Option<String>, String)>,
 }
 
 /// 給 Root：館藏按了「看 Wiki」
@@ -75,6 +79,10 @@ pub(crate) struct LocalWiki {
     index: Arc<Index>,
     tree: Vec<Node>,
     list: Vec<Source>,
+    /// 使用者放行過、本機的角色讀得到的資料夾（照設定檔）
+    grants: Vec<Grant>,
+    /// 開著的原檔，蓋在頁上
+    src: Option<Src>,
     open: HashSet<String>,
     page: Option<Shown>,
     trail: Vec<String>,
@@ -90,6 +98,8 @@ pub(crate) struct LocalWiki {
     scale: u32,
     /// 換頁、換資料夾、搜尋加一：慢回來的舊結果不蓋新的
     seq: u64,
+    /// 使用者換了要看的東西加一（背景重讀不算）：慢開好的原檔不蓋上來
+    nav: u64,
     /// 看得到才看檔案有沒有變；中間內容區多寬。Root 每次畫的時候寫
     pub(crate) live: bool,
     pub(crate) main_w: f32,
@@ -130,6 +140,8 @@ impl LocalWiki {
             index: Default::default(),
             tree: Vec::new(),
             list: Vec::new(),
+            grants: Vec::new(),
+            src: None,
             open: HashSet::new(),
             page: None,
             trail: Vec::new(),
@@ -142,12 +154,27 @@ impl LocalWiki {
             scroll: ScrollHandle::new(),
             scale: load_scale(),
             seq: 0,
+            nav: 0,
             live: false,
             main_w: 0.,
             _tick: tick,
         };
+        v.guard();
         v.rescan(cx);
         v
+    }
+
+    /// 讀檔的限制在有人開格之前就寫好，不等加第一個來源
+    fn guard(&mut self) {
+        let Some(v) = &self.vault else { return };
+        self.note = match access::prepare(v.root()) {
+            Ok(false) => None,
+            Ok(true) => Some(
+                "這個 Wiki 資料夾的讀檔限制寫好了。之前就開在這裡的角色請關掉重開，才會照著做"
+                    .into(),
+            ),
+            Err(e) => Some(e.into()),
+        };
     }
 
     /// 背景走一遍資料夾；有變才換，開著的那頁重讀、留在原來的位置
@@ -158,17 +185,29 @@ impl LocalWiki {
         let old = self.index.clone();
         cx.spawn(async move |this, cx| {
             let v = vault.clone();
-            let (idx, list) = cx
+            let (idx, list, grants) = cx
                 .background_executor()
-                .spawn(async move { (v.scan(Some(&old)), sources::load(&v)) })
+                .spawn(async move {
+                    (
+                        v.scan(Some(&old)),
+                        sources::load(&v),
+                        access::granted(v.root()),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |me, cx| {
                 if me.vault.as_ref().map(Vault::root) != Some(vault.root()) {
                     return;
                 }
+                let was = me.grants.len();
+                me.grants = grants;
                 match list {
-                    Ok(l) if l != me.list => {
+                    Ok(l) if l != me.list || me.grants.len() != was => {
                         me.list = l;
+                        // 「這頁讀的檔」點不點得開跟著變
+                        if let Some(s) = me.page.as_ref().map(|p| p.slug.clone()) {
+                            me.load(s, true, cx);
+                        }
                         cx.notify();
                     }
                     Ok(_) => {}
@@ -220,6 +259,8 @@ impl LocalWiki {
             }
         }
         self.hits = None;
+        self.src = None;
+        self.nav += 1;
         self.note = None;
         self.outside = None;
         self.load(slug, false, cx);
@@ -230,6 +271,7 @@ impl LocalWiki {
             return;
         };
         let idx = self.index.clone();
+        let list = self.readable();
         self.seq += 1;
         let seq = self.seq;
         cx.spawn(async move |this, cx| {
@@ -237,7 +279,26 @@ impl LocalWiki {
                 .background_executor()
                 .spawn(async move {
                     let p = vault.page(&idx, &slug)?;
+                    let from = Origins::new(&list);
                     let (md, figs, maths) = wiki::prepare(&p.markdown, &p.targets, &HashMap::new());
+                    let md = from.mark(&slug, &md);
+                    let refs = (p.front.refs.iter())
+                        .map(|r| {
+                            let at = if r.pages.is_empty() {
+                                &r.lines
+                            } else {
+                                &r.pages
+                            };
+                            let url = from.link(&slug, &r.path, at);
+                            let gone = url.is_none() && from.has(&slug);
+                            let mark = if gone {
+                                "（找不到這個檔，請編纂補）"
+                            } else {
+                                ""
+                            };
+                            (r.label() + mark, url, r.url.clone())
+                        })
+                        .collect();
                     let mut imgs = HashMap::new();
                     for (url, path) in wiki::images(&md, &p.dir) {
                         // images 給的是 `/wiki/<從 Wiki 資料夾算起>`
@@ -256,7 +317,7 @@ impl LocalWiki {
                         backlinks: p.backlinks,
                         tags: p.front.tags,
                         updated: p.front.updated,
-                        refs: p.front.refs,
+                        refs,
                     })
                 })
                 .await;
@@ -288,10 +349,69 @@ impl LocalWiki {
         }
     }
 
-    /// 頁裡的連結：[[頁]] 開那頁；https 先問；其他不理
+    /// 放行過的來源。照設定檔，不照清單：清單編纂寫得到
+    pub(crate) fn readable(&self) -> Vec<Source> {
+        (self.list.iter())
+            .filter(|s| self.grants.iter().any(|g| g.is(&s.path)))
+            .cloned()
+            .collect()
+    }
+
+    /// 開原檔。PDF 交給系統看 PDF 的程式，其他當文字畫在這裡
+    fn open_src(&mut self, url: String, cx: &mut Context<Self>) {
+        let list = self.readable();
+        self.nav += 1;
+        let nav = self.nav;
+        cx.spawn(async move |this, cx| {
+            let got = cx
+                .background_executor()
+                .spawn(async move {
+                    let s = (Origins::new(&list).open(&url))
+                        .ok_or("這個檔現在開不了：可能搬走或改名了")?;
+                    if s.pdf() {
+                        return Ok((s, None));
+                    }
+                    let lines = Origins::read(&s)?;
+                    Ok::<_, String>((s, Some(lines)))
+                })
+                .await;
+            let _ = this.update(cx, |me, cx| {
+                if me.nav != nav {
+                    return;
+                }
+                me.note = None;
+                match got {
+                    Ok((s, Some(lines))) => me.src = Some(Src::new(&s, lines)),
+                    Ok((s, None)) => {
+                        // canonicalize 過的路徑在 Windows 是 `\\?\` 開頭，很多程式不認；開不成系統不會告訴我們
+                        let file = nook_local::shown(&s.file);
+                        cx.open_with_system(Path::new(&file));
+                        let n = format!(
+                            "交給看 PDF 的程式開了，請翻到第 {} 頁。沒跳出來就自己開：{file}",
+                            s.from
+                        );
+                        me.note = Some(n.into());
+                    }
+                    Err(e) => me.note = Some(e.into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn close_src(&mut self, cx: &mut Context<Self>) {
+        self.src = None;
+        self.nav += 1;
+        cx.notify();
+    }
+
+    /// 頁裡的連結：[[頁]] 開那頁；檔案:行號 開原檔；https 先問；其他不理
     pub(crate) fn link(&mut self, url: &str, cx: &mut Context<Self>) {
         if let Some(slug) = wiki::link_slug(url) {
             self.show(slug.to_owned(), true, cx);
+        } else if url.starts_with("src:") {
+            self.open_src(url.to_owned(), cx);
         } else if (url.get(..8)).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
             self.outside = Some(url.to_owned());
             cx.notify();
@@ -317,6 +437,8 @@ impl LocalWiki {
                 .await;
             let _ = this.update(cx, |me, cx| {
                 if me.seq == seq {
+                    me.src = None;
+                    me.nav += 1;
                     me.hits = Some((q.into(), hits));
                     cx.notify();
                 }
@@ -361,6 +483,8 @@ impl LocalWiki {
         self.live = false;
         self.query = None;
         self.hits = None;
+        self.src = None;
+        self.nav += 1;
         self.outside = None;
         self.note = None;
     }
@@ -385,9 +509,13 @@ impl LocalWiki {
             std::fs::write(&p, v.shown()).map_err(|e| format!("記不住這個資料夾：{e}"))?;
         }
         self.vault = Some(v.clone());
+        self.guard();
         self.index = Default::default();
         self.tree.clear();
         self.list.clear();
+        self.grants.clear();
+        self.src = None;
+        self.nav += 1;
         self.open.clear();
         self.trail.clear();
         self.page = None;
@@ -428,7 +556,11 @@ impl LocalWiki {
                 return;
             };
             let _ = this.update(cx, |me, cx| {
-                me.note = then(me, p, cx).err().map(Into::into);
+                // 換了 Wiki 資料夾時 guard 會自己寫一句，沒出錯就留著
+                me.note = None;
+                if let Err(e) = then(me, p, cx) {
+                    me.note = Some(e.into());
+                }
                 cx.notify();
             });
         })
@@ -444,20 +576,41 @@ impl LocalWiki {
     fn pick_source(&mut self, kind: Kind, cx: &mut Context<Self>) {
         self.pick("加這個資料夾", cx, move |me, p, cx| {
             let v = me.vault_or_new(cx)?;
-            sources::add(&v, kind, &p, home().as_deref())?;
-            me.reload(&v)
+            let had = sources::load(&v)?;
+            // 加過的再選一次：補放行；停用的一起開回來
+            let path = match sources::add(&v, kind, &p, home().as_deref()) {
+                Ok(s) => s.path,
+                Err(e) => {
+                    let path = sources::listed(&had, &p).ok_or(e)?;
+                    let off = |s: &&Source| s.path == path && s.state == State::Off;
+                    if let Some(s) = had.iter().find(off) {
+                        sources::set_state(&v, &s.name, State::Waiting)?;
+                    }
+                    path
+                }
+            };
+            let let_in = access::allow(v.root(), &path);
+            me.reload(&v, cx)?;
+            let_in
         });
     }
 
-    fn reload(&mut self, v: &Vault) -> Result<(), String> {
+    fn reload(&mut self, v: &Vault, cx: &mut Context<Self>) -> Result<(), String> {
         self.list = sources::load(v)?;
+        self.grants = access::granted(v.root());
+        if let Some(s) = self.page.as_ref().map(|p| p.slug.clone()) {
+            self.load(s, true, cx);
+        }
         Ok(())
     }
 
     fn edit(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&Vault) -> Result<(), String>) {
         let Some(v) = self.vault.clone() else { return };
         self.removing = None;
-        self.note = f(&v).and_then(|_| self.reload(&v)).err().map(Into::into);
+        // 做到一半出錯也重讀：畫面要是檔案現在的樣子
+        let done = f(&v);
+        let read = self.reload(&v, cx);
+        self.note = done.and(read).err().map(Into::into);
         cx.notify();
     }
 
@@ -526,6 +679,13 @@ impl LocalWiki {
                 "只在這台：資料夾、檔名和整理出來的 Wiki 都不會傳出去，別台和手機看不到",
             ))
             .child(card(t).children(rows).child(add))
+            .child(Self::muted(t).child(
+                "加了就是放行：開在這個 Wiki 資料夾的本機角色（編纂、核稿、Natasha、老師）都讀得到裡面的檔，讀到的內容會送給 Claude 處理；金鑰、.env 不讀",
+            ))
+            .child(Self::muted(t).child(
+                "在這個 Wiki 資料夾開的 Claude，改裡面的檔不會再問你。已經開著的角色要關掉重開，加資料夾、停用、收回才算數",
+            ))
+            .children(self.strays(t, cx))
             .when(waiting, |d| {
                 d.child(Self::muted(t).child(
                     "等整理的：在 Herdr 的 Agents 面板把「本機 Wiki 編纂」拖進 space，資料夾選下面這個，跟它說「開始整理」",
@@ -563,6 +723,33 @@ impl LocalWiki {
             .into_any_element()
     }
 
+    /// 設定檔裡還放行、清單上已經沒有的：編纂改過清單的路徑就會這樣，讓使用者看得到、收得回
+    fn strays(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        let left: Vec<Grant> = (self.grants.iter())
+            .filter(|g| !self.list.iter().any(|s| g.is(&s.path)))
+            .cloned()
+            .collect();
+        (!left.is_empty()).then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(Self::muted(t).child("不在清單上，但本機角色還讀得到的："))
+                .child(card(t).children(left.into_iter().enumerate().map(|(i, g)| {
+                    row(t, i == 0)
+                        .child(div().flex_1().min_w_0().truncate().child(g.dir))
+                        .child(
+                            Button::new(("lsrc-stray", i))
+                                .small()
+                                .label("收回")
+                                .on_click(cx.listener(move |me, _, _, cx| {
+                                    me.edit(cx, |v| access::revoke(v.root(), &g.rule))
+                                })),
+                        )
+                })))
+        })
+    }
+
     fn source_row(&self, i: usize, s: Source, t: &Tokens, cx: &mut Context<Self>) -> gpui_kit::Div {
         let id = |what: &str| SharedString::from(format!("lsrc-{what}-{}-{i}", s.kind as usize));
         // 名稱就是 Wiki 裡的資料夾，跟頁名一樣比
@@ -582,6 +769,8 @@ impl LocalWiki {
         });
         let buttons = div().flex().flex_none().gap(px(8.));
         let (name, off) = (s.name.clone(), s.state == State::Off);
+        let path = s.path.clone();
+        let let_in = self.grants.iter().any(|g| g.is(&s.path));
         let buttons = if self.removing.as_ref() == Some(&s.name) {
             buttons
                 .child(
@@ -600,7 +789,10 @@ impl LocalWiki {
                         .small()
                         .label("從清單拿掉")
                         .on_click(cx.listener(move |me, _, _, cx| {
-                            me.edit(cx, |v| sources::remove(v, &name))
+                            me.edit(cx, |v| {
+                                let gone = sources::remove(v, &name);
+                                access::shut(v.root(), &path).and(gone)
+                            })
                         })),
                 )
         } else {
@@ -622,8 +814,14 @@ impl LocalWiki {
                         .small()
                         .label(if off { "再整理" } else { "停用" })
                         .on_click(cx.listener(move |me, _, _, cx| {
-                            let to = if off { State::Waiting } else { State::Off };
-                            me.edit(cx, |v| sources::set_state(v, &name, to))
+                            me.edit(cx, |v| {
+                                if off {
+                                    // 不在這裡放行：路徑是清單寫的，編纂改得到
+                                    return sources::set_state(v, &name, State::Waiting);
+                                }
+                                let set = sources::set_state(v, &name, State::Off);
+                                access::shut(v.root(), &path).and(set)
+                            })
                         })),
                 )
                 .child(
@@ -666,6 +864,16 @@ impl LocalWiki {
                             .child(Self::badge(&s, t)),
                     )
                     .child(Self::muted(t).child(line.join(" · ")))
+                    .when(off && let_in, |d| {
+                        d.child(Self::muted(t).child(
+                            "停用了，但本機角色還讀得到它。按「移除」收回",
+                        ))
+                    })
+                    .when(!off && !let_in, |d| {
+                        d.child(Self::muted(t).child(
+                            "還沒放行：Natasha 讀它會停下來問、頁裡的檔案:行號點不開。按「加資料夾」再選一次它就好",
+                        ))
+                    })
                     .when(!s.note.is_empty(), |d| {
                         d.child(Self::muted(t).child(s.note.clone()))
                     }),
@@ -824,8 +1032,33 @@ impl LocalWiki {
             .children(parts)
             .when(!p.refs.is_empty(), |d| {
                 d.child(
-                    list("這頁讀的檔".into())
-                        .children((p.refs.iter()).map(|r| Self::muted(t).child(r.label()))),
+                    list("這頁讀的檔".into()).children(p.refs.iter().enumerate().map(
+                        |(i, (label, src, web))| {
+                            let go = |id: &'static str, text: String, url: String| {
+                                div()
+                                    .id((id, i))
+                                    .cursor_pointer()
+                                    .text_color(rgb(t.accent))
+                                    .hover(|d| d.underline())
+                                    .child(text)
+                                    .on_click(cx.listener(move |me, _, _, cx| me.link(&url, cx)))
+                            };
+                            Self::muted(t)
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(12.))
+                                .child(match src {
+                                    Some(u) => {
+                                        go("local-src", label.clone(), u.clone()).into_any_element()
+                                    }
+                                    None => div().child(label.clone()).into_any_element(),
+                                })
+                                .children(
+                                    (!web.is_empty())
+                                        .then(|| go("local-web", "原本的網頁".into(), web.clone())),
+                                )
+                        },
+                    )),
                 )
             })
             .when(!p.backlinks.is_empty(), |d| {
@@ -948,6 +1181,12 @@ impl Render for LocalWiki {
         }
         let bar = self.bar(t, window, cx);
         let (body, contents) = match (&self.hits, &self.page) {
+            _ if self.src.is_some() => (
+                self.src
+                    .as_ref()
+                    .map_or_else(|| div().into_any_element(), |s| s.view(t, cx)),
+                None,
+            ),
             (Some((q, hits)), _) => (Self::hits_view(q, hits, t, cx), None),
             (None, Some(p)) => (self.page_view(p, t, cx), toc(&p.sections, t, cx)),
             (None, None) => (div().into_any_element(), None),

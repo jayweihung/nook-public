@@ -20,19 +20,47 @@ use serde_json::{json, Value};
 
 use crate::{api, api_err, call, fail, guard, lock, string, text};
 
-/// 解好等 Kotlin 讀的朗讀（s16le 單聲道）；登出清掉
-static CLIP: Mutex<Option<Cursor<Vec<u8>>>> = Mutex::new(None);
+/// 解好等 Kotlin 讀的朗讀（取樣率、s16le 單聲道）；登出清掉
+static CLIP: Mutex<Option<(u32, Cursor<Vec<u8>>)>> = Mutex::new(None);
 /// 每登出一次加一：拿到一半登出的不放進 CLIP
 static CLIP_ROUND: AtomicU64 = AtomicU64::new(0);
 
-/// 點到的音檔連結（`audio:`、`say:`，nook_core::audio::fetch）：拿檔、解碼、切段，`{"rate"}`，接著 wikiAudioRead 讀；錯誤 `{"error"}`
+/// 點到的音檔連結（`audio:`、`say:`，nook_core::audio::fetch）：拿檔、解碼、切段，`{"rate"}`，接著 wikiAudioRead 讀；錯誤 `{"error"}`。
+/// 逐句的小檔多 `"wave":[0–1…],"secs"`，畫聲波圖用
 pub fn clip(link: &str) -> Value {
     if !audio::playable(link) {
         return fail("不是能播的音檔連結");
     }
-    keep_clip(|a| {
-        audio::fetch(a, link).unwrap_or_else(|| Err(ApiError::Parse("不是能播的音檔連結".into())))
-    })
+    let mut wave = None;
+    let mut v = keep_clip(|a| {
+        let got = audio::fetch(a, link)
+            .unwrap_or_else(|| Err(ApiError::Parse("不是能播的音檔連結".into())))?;
+        if audio::is_line(link) && !got.1.is_empty() {
+            wave = Some(line_wave(got.0, &got.1));
+        }
+        Ok(got)
+    });
+    if let (Some((bars, secs)), true) = (wave, v["rate"].is_number()) {
+        v["wave"] = json!(bars);
+        v["secs"] = json!(secs);
+    }
+    v
+}
+
+fn line_wave(rate: u32, pcm: &[u8]) -> (Vec<f32>, f64) {
+    let secs = (pcm.len() / 2) as f64 / rate.max(1) as f64;
+    (audio::bars(pcm, audio::BARS), secs)
+}
+
+/// 剛才那段從 `at`（0–1）再讀一次：`{"rate"}`；已經換掉、登出了是錯誤
+pub fn clip_seek(at: f32) -> Value {
+    match lock(&CLIP).as_mut() {
+        Some((rate, c)) => {
+            c.set_position(audio::byte_at(c.get_ref().len(), at) as u64);
+            json!({ "rate": rate })
+        }
+        None => fail("這段聲音已經收掉了，再點一次播放"),
+    }
 }
 
 /// 拿一段聲音（取樣率, s16le 單聲道）放好等 wikiAudioRead 讀：`{"rate"}` 或錯誤。測驗音檔也走這裡
@@ -49,7 +77,7 @@ pub fn keep_clip(get: impl FnOnce(&Client) -> Result<(u32, Vec<u8>), ApiError>) 
             if CLIP_ROUND.load(Ordering::SeqCst) != round {
                 return fail("播到一半登出了");
             }
-            *g = Some(Cursor::new(pcm));
+            *g = Some((rate, Cursor::new(pcm)));
             json!({ "rate": rate })
         }
         Err(e) => api_err(e),
@@ -58,7 +86,9 @@ pub fn keep_clip(get: impl FnOnce(&Client) -> Result<(u32, Vec<u8>), ApiError>) 
 
 /// 讀進 buf：讀到幾個 byte，0 是播完（或登出清掉了）
 pub fn clip_read(buf: &mut [u8]) -> usize {
-    lock(&CLIP).as_mut().map_or(0, |c| c.read(buf).unwrap_or(0))
+    lock(&CLIP)
+        .as_mut()
+        .map_or(0, |(_, c)| c.read(buf).unwrap_or(0))
 }
 
 /// 登出：清掉、還在拿的不放進來
@@ -742,6 +772,45 @@ fn get_page(slug: &str) -> Result<Value, ApiError> {
     })
 }
 
+/// 閱讀紀錄（連網，每次打開重拿）：格式看 [`crate::wiki_log::view`]
+pub fn log() -> Value {
+    let round = with(|s| s.round);
+    match api().and_then(|a| a.wiki_history()) {
+        Ok(h) => keep_history(round, |s| s.history = Some(h)),
+        Err(e) => api_err(e),
+    }
+}
+
+/// 標想讀、讀完，None 是取消（連網）；存到了才改這裡的，回同 [`log`]
+pub fn mark(book: &str, mark: Option<wiki_read::Mark>) -> Value {
+    let round = with(|s| s.round);
+    match api().and_then(|a| a.wiki_mark(book, mark)) {
+        Ok(()) => keep_history(round, |s| {
+            if let Some(h) = s.history.as_mut() {
+                match mark {
+                    Some(m) => h.shelf.insert(book.into(), m),
+                    None => h.shelf.remove(book),
+                };
+            }
+        }),
+        Err(e) => api_err(e),
+    }
+}
+
+/// 還是同一個帳號才改，改完畫出來
+fn keep_history(round: u64, f: impl FnOnce(&mut State)) -> Value {
+    with(|s| {
+        if s.round != round {
+            return api_err(ApiError::Unauthorized);
+        }
+        f(s);
+        match &s.history {
+            Some(h) => crate::wiki_log::view(h, wiki_read::taipei_day(crate::now_ms())),
+            None => json!({ "error": "閱讀紀錄還沒拿到，重新打開再試" }),
+        }
+    })
+}
+
 /// 每段的字數權重：圖、內嵌 SVG 算固定這麼多字（大約一張圖的高度）
 const FIG_CHARS: usize = 400;
 /// 頁名、麵包屑、日期那塊
@@ -1027,6 +1096,15 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_wikiAudio<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_wikiAudioSeek<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    at: jfloat,
+) -> jstring {
+    call(env, |_| Ok(text(clip_seek(at))))
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_wikiAudioRead<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -1126,10 +1204,16 @@ mod tests {
         for bad in ["wiki:x", "audio:/api/v1/x.mp3", "say:"] {
             assert_eq!(clip(bad)["error"], "不是能播的音檔連結", "{bad}"); // 沒登入也先認連結
         }
-        *lock(&CLIP) = Some(Cursor::new(vec![1, 2, 3]));
-        assert_eq!(clip_read(&mut [0u8; 2]), 2);
+        *lock(&CLIP) = Some((8000, Cursor::new(vec![1, 2, 3, 4])));
+        assert_eq!(clip_read(&mut [0u8; 8]), 4);
+        // 聲波圖點一半：從第二個樣本再讀
+        assert_eq!(clip_seek(0.5)["rate"], 8000);
+        let mut b = [0u8; 8];
+        assert_eq!((clip_read(&mut b), &b[..2]), (2, &[3u8, 4][..]));
         crate::set_token("https://x.org", None).unwrap(); // 過期走這條（按登出也會叫 forget）
         assert_eq!(clip_read(&mut [0u8; 8]), 0);
+        assert!(clip_seek(0.)["error"].is_string());
+        assert_eq!(line_wave(4, &[0; 16]).1, 2.);
     }
 
     #[test]

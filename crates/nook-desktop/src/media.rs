@@ -349,8 +349,10 @@ struct Player {
     /// 字幕清單上次跟到哪一句；None 是下一句一定捲過去（剛開、跳到別處），見 [`Player::follow`]
     at_line: Option<usize>,
     saver: Saver,
-    /// 網址過期、斷線時重拿過一次網址
+    /// 網址過期、斷線時重拿過一次網址；播起來就重算
     retried: bool,
+    /// 重拿網址、重開播放器頁時本來就停著：載好先不要播
+    hold: bool,
     painted: Instant,
     /// 正在拖進度條：拖到的位置（放開才跳）
     scrub: Option<i64>,
@@ -509,7 +511,7 @@ impl Root {
     }
 
     /// 重拿清單，換掉徽章（畫面不閃、拿不到就留著舊的）
-    fn refresh_list(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_list(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         cx.spawn(async move |this, cx| {
             let a = api.clone();
@@ -770,6 +772,7 @@ impl Root {
             cur: None,
             saver: Saver::new(now_ms(), 0.),
             retried: false,
+            hold: false,
             painted: now,
             scrub: None,
             mode: Mode::Normal,
@@ -870,7 +873,7 @@ impl Root {
         };
         p.armed = true;
         p.status = Some("載入中…".into());
-        let js = media::play_js(&url, p.pos_ms, p.rate);
+        let js = media::play_js(&url, p.pos_ms, p.rate, p.hold);
         self.sound_js(js);
         cx.notify();
     }
@@ -998,6 +1001,27 @@ impl Root {
         .detach();
     }
 
+    /// 播放器頁的程序死了：重開那一頁，從剛剛的位置接著播；本來停著就載好停在那裡
+    pub(crate) fn player_gone(&mut self, cx: &mut Context<Self>) {
+        self.media.ready = false;
+        if let Some(page) = self.media.sound.borrow().as_ref() {
+            page.load(web::PLAYER);
+        }
+        self.send_volume(cx);
+        let Some(p) = self.media.player.as_mut().filter(|p| p.armed) else {
+            return;
+        };
+        p.set(p.now());
+        if p.retried {
+            // 重開過還沒播起來又死了：不要一直重來
+            p.playing = false;
+            p.status = Some("播放器當掉了，重新打開這一集再試".into());
+            cx.notify();
+            return;
+        }
+        self.on_player(PlayerMsg::Error(2), cx);
+    }
+
     /// 播放器頁的回報
     pub(crate) fn on_player(&mut self, m: PlayerMsg, cx: &mut Context<Self>) {
         if m == PlayerMsg::Ready {
@@ -1027,6 +1051,10 @@ impl Root {
                 p.dur_ms = dur_ms.or(p.dur_ms);
                 if playing {
                     p.status = None;
+                    p.retried = false;
+                    p.hold = false;
+                } else if p.hold && dur_ms.is_some() {
+                    p.status = None;
                 }
                 let (now, pos, dur) = (now_ms(), ms as f64 / 1000., p.dur_s());
                 let save = if was && !playing {
@@ -1051,6 +1079,8 @@ impl Root {
             // 斷線、網址過期：重拿一次簽好的網址，從剛剛的位置接著播
             PlayerMsg::Error(code @ (2 | 4)) if !p.retried => {
                 p.retried = true;
+                // 狀態是空的又沒在播＝使用者按了暫停；第一次還沒載好的（載入中）照播
+                p.hold = p.hold || (!p.playing && p.status.is_none());
                 p.playing = false;
                 p.status = Some("重新載入中…".into());
                 let (seq, vid) = (p.seq, p.asset.video_id.clone());

@@ -87,11 +87,11 @@ const COLOR_NAMES = { yellow: "黃", green: "綠", red: "紅", blue: "藍" };
 const isColor = (c) => typeof c === "string" && Object.hasOwn(COLORS, c);
 for (const b of document.querySelectorAll("#hlbar [data-color]")) b.style.background = COLORS[b.dataset.color];
 
-// 要畫的劃線：同一處（PDF 同頁同字、EPUB 同 cfi）只留一筆。repaint 由打開的書換成真的
+// 要畫的劃線：同一處（PDF 同頁、同字、同第幾個；EPUB 同 cfi）只留一筆。repaint 由打開的書換成真的
 const marks = new Map();
 let repaint = () => {};
 function addMark(h) {
-  marks.set(h.cfi || h.page + "\n" + h.text, h);
+  marks.set(h.cfi || h.page + "\n" + (h.nth || 0) + "\n" + h.text, h);
   drawSide();
 }
 
@@ -110,7 +110,8 @@ function paint(list) {
     if (kind === "epub") {
       if (okCfi(h.cfi)) addMark({ id: h.id, color: h.color, cfi: h.cfi, ...words });
     } else if (Number.isSafeInteger(h.page) && h.page >= 1 && typeof h.text === "string" && h.text.trim()) {
-      addMark({ id: h.id, color: h.color, page: h.page, text: clip(h.text, MAX_TEXT), ...words });
+      const nth = Number.isSafeInteger(h.nth) && h.nth > 0 ? h.nth : 0;
+      addMark({ id: h.id, color: h.color, page: h.page, nth, text: clip(h.text, MAX_TEXT), ...words });
     }
   }
   repaint();
@@ -898,13 +899,19 @@ function placeBar() {
   const bar = $("hlbar");
   const m = document.querySelector("main").getBoundingClientRect();
   let top = pickRect.bottom - m.top + 8;
-  if (top + bar.offsetHeight > m.height) top = Math.max(4, pickRect.top - m.top - bar.offsetHeight - 8);
-  bar.style.top = top + "px";
+  if (top + bar.offsetHeight > m.height) top = pickRect.top - m.top - bar.offsetHeight - 8;
+  // 手機鍵盤出來畫面變矮，選的那段可能已經在鍵盤下面：工具列照樣留在看得到的地方
+  bar.style.top = Math.max(4, Math.min(top, m.height - bar.offsetHeight - 4)) + "px";
   bar.style.left = Math.max(4, Math.min(pickRect.left - m.left, m.width - bar.offsetWidth - 4)) + "px";
 }
 function hideBar() {
   pick = null;
   $("hlbar").hidden = true;
+}
+// 畫面自己動了（換大小、重排）：正在寫筆記就留著，手機一叫出鍵盤書頁就會變矮
+function moveBar() {
+  if (pick && document.activeElement === $("hltext")) placeBar();
+  else hideBar();
 }
 // 送出，並先在畫面上標起來（樂觀顯示）
 function save(color) {
@@ -932,6 +939,7 @@ $("hlbar").addEventListener("click", (e) => {
   if (b.dataset.color) save(b.dataset.color);
   else if (b.id === "hlsave") saveNote();
   else if (b.id === "hlcopy") copy(pick.raw);
+  else if (b.id === "hlquote") copy(quoted(pick), "已複製成引用");
   else if (b.id === "hlask") {
     const text = clip(pick.raw.trim(), MAX_TEXT);
     if (text) send({ kind: "explain", text });
@@ -957,8 +965,19 @@ $("hltext").addEventListener("keydown", (e) => {
   }
 });
 const saveNote = () => save(pick && pick.edit ? pick.edit.color : "yellow");
+// 引用的 Markdown，格式同網頁的 QuoteCard；PDF 寫頁碼，EPUB 沒有頁碼就寫現在這章
+function quoted({ raw, at, edit }) {
+  const title = clip(q.get("title") || "", 300);
+  const { page } = at || edit;
+  const chap = kind === "epub" && (toc || [])[tocAt()];
+  const where = page ? "p." + page : chap ? chap.label : "";
+  const lines = raw.trim().split("\n").map((l) => "> " + l);
+  if (title) lines.unshift("> **" + title + "**", ">");
+  if (where) lines.push("> — " + where);
+  return lines.join("\n");
+}
 // nook:// 的頁面沒有 navigator.clipboard，用舊的做法；唯讀的框不會叫出手機鍵盤
-function copy(text) {
+function copy(text, done = "已複製") {
   const t = document.createElement("textarea");
   t.value = text;
   t.readOnly = true;
@@ -969,7 +988,7 @@ function copy(text) {
   t.remove();
   pick.clear();
   hideBar();
-  status(ok ? "已複製" : "複製不了，請用系統的複製", !ok);
+  status(ok ? done : "複製不了，請用系統的複製", !ok);
 }
 document.addEventListener("mousedown", (e) => {
   if (!(e.target.closest && e.target.closest("#hlbar"))) hideBar();
@@ -1084,6 +1103,16 @@ function rangeOf({ hay, at, doc }, text, nth = 0) {
   const [end, off] = at[i + want.length - 1];
   r.setEnd(end, off + 1);
   return r;
+}
+
+// 選的那段是這頁同樣的字的第幾個（0 起算，數法同 rangeOf）；數不出來當第一個
+function nthOf({ hay, at }, text, range) {
+  const want = text.replace(GAP, "");
+  const start = at.findIndex(([t, i]) => range.comparePoint(t, i) >= 0);
+  let n = 0;
+  let i = want && start >= 0 ? hay.indexOf(want) : -1;
+  for (; i >= 0 && i < start; n++) i = hay.indexOf(want, i + want.length);
+  return i >= 0 ? n : 0;
 }
 
 async function main() {
@@ -1256,7 +1285,7 @@ async function openPdf(range) {
       }
       return top;
     };
-    for (const h of marks.values()) if (h.page === b.p) mark(h.text, "", COLORS[h.color], 0, h);
+    for (const h of marks.values()) if (h.page === b.p) mark(h.text, "", COLORS[h.color], h.nth, h);
     // 搜尋點到的那處：外框
     const hit = findHit && findHit.page === b.p && mark(findHit.text, "find", "", findHit.nth);
     if (hit && findHit.scroll) {
@@ -1387,7 +1416,8 @@ async function openPdf(range) {
     const text = clip(raw, MAX_TEXT);
     if (!text) return;
     send({ kind: "selection", text, page: b.p });
-    showBar({ text, raw, at: { page: b.p }, clear: () => sel.removeAllRanges() }, range.getBoundingClientRect());
+    const nth = b.idx ? nthOf(b.idx, text, range) : 0;
+    showBar({ text, raw, at: { page: b.p, nth }, clear: () => sel.removeAllRanges() }, range.getBoundingClientRect());
   };
   stage.addEventListener("mouseup", sendSelection);
   stage.addEventListener("keyup", sendSelection);
@@ -1424,7 +1454,7 @@ async function openPdf(range) {
     if (moving) return;
     moving = requestAnimationFrame(() => {
       moving = 0;
-      hideBar();
+      moveBar();
       hideCard();
       relink();
       if (scrolled) setPage(pageAt());
@@ -1913,7 +1943,7 @@ async function openEpub(buf) {
   }
   function onMoved(loc) {
     fixPage(loc);
-    hideBar();
+    moveBar();
     hideCard();
     setTimeout(relink, 0);
     curHref = (loc && loc.start && loc.start.href) || "";
@@ -1946,7 +1976,7 @@ async function openEpub(buf) {
   el.addEventListener(
     "scroll",
     () => {
-      hideBar();
+      moveBar();
       hideCard();
       $("lk").replaceChildren();
       clearTimeout(still);

@@ -257,6 +257,15 @@ pub struct LibraryBook {
     /// 已經在本人的書架上（網頁的「已在書架」）
     #[serde(default)]
     pub in_shelf: Option<bool>,
+    /// 整理進 wiki 的狀態，跟 [`Book`] 同樣四欄（有書檔的不用先加進書架就能整理）
+    #[serde(default)]
+    pub wiki_status: Option<String>,
+    #[serde(default)]
+    pub wiki_slug: Option<String>,
+    #[serde(default)]
+    pub wiki_progress: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    pub wiki_routed: Option<crate::wiki_sources::Routed>,
 }
 
 impl LibraryBook {
@@ -267,6 +276,33 @@ impl LibraryBook {
     /// 有書檔才開得了
     pub fn has_file(&self) -> bool {
         self.file_path.as_deref().is_some_and(|p| !p.is_empty())
+    }
+
+    /// 當成書架的書：Wiki 徽章、整理、下載的檔名跟書架用同一套
+    pub fn as_book(&self) -> Book {
+        Book {
+            id: self.id,
+            // 後端這支沒給檔名，只拿副檔名來取下載的檔名
+            filename: match self.file_type.as_deref() {
+                Some(x) if !x.is_empty() => format!("{}.{x}", self.title()),
+                _ => self.title().to_owned(),
+            },
+            display_name: Some(self.title().to_owned()),
+            file_type: self.file_type.clone(),
+            thumbnail_path: self.thumbnail_path.clone(),
+            category: None,
+            upload_date: None,
+            last_indexed_at: None,
+            wiki_status: self.wiki_status.clone(),
+            wiki_slug: self.wiki_slug.clone(),
+            wiki_progress: self.wiki_progress.clone(),
+            wiki_routed: self.wiki_routed.clone(),
+            author: None,
+            progress: None,
+            domains: self.domains.clone(),
+            level: self.level.clone(),
+            nature: self.nature.clone(),
+        }
     }
 }
 
@@ -1368,7 +1404,7 @@ pub(crate) fn copy_limited(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// 新版：版號只收 x.y.z 數字、sha256 64 碼，下載路徑用核過的版號自己組
@@ -1467,7 +1503,7 @@ mod tests {
     }
 
     /// 照順序收幾個請求（一個連線一個），各回一份
-    fn serve_many(resps: Vec<Vec<u8>>) -> (String, thread::JoinHandle<Vec<String>>) {
+    pub(crate) fn serve_many(resps: Vec<Vec<u8>>) -> (String, thread::JoinHandle<Vec<String>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         let h = thread::spawn(move || {
@@ -1506,7 +1542,7 @@ mod tests {
         (base, h)
     }
 
-    fn reply(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    pub(crate) fn reply(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
         let mut v = format!(
             "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
             body.len()
@@ -1525,7 +1561,7 @@ mod tests {
         assert_eq!((&*p.markdown, p.headings.len()), ("前言", 0));
     }
 
-    fn client(base: &str) -> Client {
+    pub(crate) fn client(base: &str) -> Client {
         Client::new(base, Some(Token("tok-123".into()))).unwrap()
     }
 

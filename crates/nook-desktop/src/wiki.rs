@@ -3,6 +3,7 @@
 //! 這裡用 gpui 的 markdown（原生畫，不跑 HTML、不跑腳本）。站內的圖（`/wiki/…`）用 Nook 金鑰拿（#5901），外站的圖不拿。
 
 mod read;
+mod wave;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -77,6 +78,8 @@ pub struct Wiki {
     speaker: Option<crate::voice::Speaker>,
     /// 每點一次加一，慢回來的舊音檔不播
     play_seq: u64,
+    /// 正在聽的那一句的聲波圖
+    wave: Option<wave::Wave>,
     /// 整站的頁（/knowledge/wiki/tree）和照資料夾分好的樹；None 是還沒拿到
     index: Option<Arc<wiki::Index>>,
     tree: Arc<Vec<Node>>,
@@ -936,11 +939,11 @@ impl Root {
         w.play_seq += 1;
         let seq = w.play_seq;
         cx.spawn(async move |this, cx| {
-            let a = api.clone();
+            let (a, l) = (api.clone(), link.clone());
             let got = cx
                 .background_executor()
                 .spawn(async move {
-                    audio::fetch(&a, &link)
+                    audio::fetch(&a, &l)
                         .unwrap_or_else(|| Err(ApiError::Parse("不是能播的連結".into())))
                 })
                 .await;
@@ -950,12 +953,16 @@ impl Root {
                 }
                 match got {
                     Ok((rate, pcm)) => {
+                        r.wiki_wave_set(&link, rate, &pcm, cx);
                         if let Some(s) = &r.wiki.speaker {
                             s.play(rate, pcm);
                         }
                     }
                     Err(ApiError::Unauthorized) => r.expired(),
-                    Err(e) => r.wiki.note = Some(format!("播不了：{e}").into()),
+                    Err(e) => {
+                        r.wiki.wave = None;
+                        r.wiki.note = Some(format!("播不了：{e}").into());
+                    }
                 }
                 cx.notify();
             });
@@ -966,6 +973,7 @@ impl Root {
     /// 換頁、登出：停朗讀，還沒回來的也不播
     fn wiki_hush(&mut self) {
         self.wiki.play_seq += 1;
+        self.wiki.wave = None;
         if let Some(s) = &self.wiki.speaker {
             s.stop();
         }
@@ -1190,7 +1198,8 @@ impl Root {
                             .flex()
                             .flex_col()
                             .children(strip)
-                            .child(body),
+                            .child(body)
+                            .children(self.wiki_wave_view(t, cx)),
                     )
                     .children(
                         right_toc.map(|c| div().flex_none().w(px(200.)).flex().flex_col().child(c)),

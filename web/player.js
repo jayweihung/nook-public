@@ -27,12 +27,13 @@
   const start = () => a.play().catch(() => send({ kind: 'error', code: 0 }));
 
   window.nook = {
-    play(url, startMs, r) {
+    // hold：載好停在那裡，等使用者按播放
+    play(url, startMs, r, hold) {
       rate = r;
       a.addEventListener('loadedmetadata', () => {
         a.currentTime = startMs / 1000;
         a.playbackRate = rate;
-        start();
+        if (!hold) start();
       }, { once: true });
       a.src = url;
       a.load();

@@ -86,7 +86,11 @@ internal class Chip(private val act: NookActivity) {
         box.setText("")
     }
 
-    fun back() = got(NativeNook.chipDo("close", 0.0, 0.0))
+    /** 回清單；還在下載別步的作廢（Rust 會回 stale），「下載、打開中…」也收掉 */
+    fun back() {
+        busy = null
+        got(NativeNook.chipDo("close", 0.0, 0.0))
+    }
 
     fun page(): View = if (shown) docView() else list()
 

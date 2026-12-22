@@ -78,10 +78,14 @@ public final class NativeNook {
     public static native String library(String query, long domain, long sub, String level, String nature, String sort);
     /** 照上次 library() 的搜尋、篩選、排序拿下一頁接在後面（連網），回同 library()（前面拿過的也在） */
     public static native String libraryMore();
+    /** 有書在排進 Wiki（library() 回的 poll 大於 0）：只重拿那幾頁的 Wiki 狀態（連網），回同 library() */
+    public static native String libraryPoll();
     /** 圖書館的一本加入書架（連網）：{} 或 {"error"} */
     public static native String libraryAdd(long id);
     /** 封面（PNG、JPEG、WebP、GIF）；沒有是 null */
     public static native byte[] cover(long id);
+    /** 先把書檔抓到這支手機（有了就馬上回）：{} 或 {"error"}；會跑很久，不要放在 openBook 那條執行緒 */
+    public static native String fetchBook(long id, String kind);
     /** 下載（快取沒有的話）、拿位置和劃線：{"url":閱讀器網址}；from 是我的劃線那筆的 location（null 從上次位置開） */
     public static native String openBook(long id, String kind, String from);
     /** 我的劃線：{"items":[{"book","title","kind","location","text","note","rgb"}],"more"} */
@@ -114,8 +118,10 @@ public final class NativeNook {
     public static native String wikiExplain(float scroll, float height, String sel);
     /** Wiki 搜尋：{"hits":[{"slug","label","snippet"}]} */
     public static native String wikiSearch(String q);
-    /** Wiki 的 audio: 連結：拿檔解碼切段，{"rate"}，接著 wikiAudioRead 讀 s16le 單聲道；{"error","login"}。會連網 */
+    /** Wiki 的 audio: 連結：拿檔解碼切段，{"rate"}，接著 wikiAudioRead 讀 s16le 單聲道；{"error","login"}。逐句的小檔多 "wave":[0–1…]、"secs"（聲波圖）。會連網 */
     public static native String wikiAudio(String link);
+    /** 剛才那段從 at（0–1）再讀一次：{"rate"} 或 {"error"}，不連網 */
+    public static native String wikiAudioSeek(float at);
     /** 讀進 buf，回幾個 byte；0 是播完 */
     public static native int wikiAudioRead(byte[] buf);
     /** Wiki 書目：{"books":[{"title","pages":[{"slug","name"}]}]} */
@@ -126,6 +132,10 @@ public final class NativeNook {
     public static native String wikiGrade(String grade);
     /** 復原剛才的「不再出」（連網）；回同 wikiReview */
     public static native String wikiUndo();
+    /** 閱讀紀錄（連網，每次打開重拿）：{"head":"連續 N 天 · 近 7 天 …","shelf":[{"label","rows":[{"book","title","sub","pct","want":bool|null 不用標,"done","next":{"slug","label"}|null}]}],"map":[{"domain","levels":[{"label","books":[{"book","title","started","pre":[book],"post":[book],"note"}]}]}],"days":[{"day","time"|null,"part":0–100}],"log":[{"slug","label","day","time"}]} 或 {"error","login"} */
+    public static native String wikiLog();
+    /** 一本標 want 想讀、done 讀完，空的是取消（連網）；回同 wikiLog */
+    public static native String wikiMark(String book, String mark);
     /** 搜尋／跳到（同桌面 ⌘K）：extra 是 Kotlin 有的各頁和影音 [{kind:page|media,title,note,key}]（影音的 key 是那集的 id），Rust 補書架和已拿到的 Wiki 頁、照 nook_core::find 排；
      *  回 {rows:[{kind:page|media|book|wiki|search,title,note,key,book?}]}，沒打字是繼續讀和各頁，打字最後一列是「在 Wiki 全文搜」 */
     public static native String find(String query, String extra);
@@ -159,6 +169,9 @@ public final class NativeNook {
     public static native byte[] mediaThumb(String url);
     /** 整理進 wiki：what 是 start／cancel（id 是建議的編號）、ingest（id 是 video_id）。錯誤或 null（會連網） */
     public static native String mediaWiki(String what, String id);
+
+    /** 整理進 Wiki 的名單：{"line","running","waiting","finished":[{"id","name","sub","pct","bad","page"}],"poll"}（會連網）；取消用 mediaWiki("unqueue", id) */
+    public static native String wikiQueue(boolean video);
     /** 開一集（前一集忘掉）：{"id","title","source","url","web","start","dur","subs","cues":[[開始 ms,長度 ms,文字,廣告,中譯|null,[[字從哪,到哪,幾時念 ms,第幾個重點詞|-1]]]],"terms":[[重點詞,詞性,中文]]|null,"paged":整理進 wiki 了,"page":這集自己的 wiki 頁|null,"study":聽力教材|null（格式看 nook-jni media.rs 的 study）} */
     public static native String mediaOpen(String videoId);
     /** 正在播的那集第 i 個詞的單字圖，等比放進 w×h 像素的 PNG；沒有、畫不出來是 null（不連網，但要一點時間） */
@@ -263,7 +276,7 @@ public final class NativeNook {
     /** 舉手那題（id）的回答裡老師畫的圖，同 lessonFigure */
     public static native byte[] lessonHandFigure(long id, int w, int h);
     /** 她的回答切成幾塊（不連網，UI 執行緒可叫）：{"blocks":[{"text","spans":[[開始,結束,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]} */
-    public static native String natashaRich(String md, int from, int to);
+    public static native String natashaRich(String md, int from, int to, String sources);
     public static native String spot(String url);
     /** 她以前的一則回答切成念稿的句子（["…"]，跟念新回答同一套切法），不連網、不動正在念的那輪 */
     public static native String natashaSentences(String body);

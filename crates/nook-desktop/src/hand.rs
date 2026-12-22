@@ -16,6 +16,7 @@ use gpui_kit::{
 use nook_core::api::ApiError;
 use nook_core::hand::{self, Ask};
 use nook_core::lesson::lecture_lines;
+use nook_core::spot::opens;
 
 use crate::lesson::Seat;
 use crate::natasha::{hear, talk_pill, SayBar};
@@ -517,7 +518,7 @@ fn small(s: impl Into<gpui_kit::SharedString>, c: u32) -> gpui_kit::Div {
 }
 
 /// 一題：問的、老師答的（還在跑就寫進度，字淡一點）。回答是 markdown，跟 Natasha 的一樣畫；
-/// 連結只認 App 裡的（Wiki 頁、書、影音、晶片），同網頁
+/// 連結只認 App 裡的（Wiki 頁、書、影音、晶片）和出處裡有的網址，同網頁
 fn ask_card(
     i: usize,
     a: &Ask,
@@ -529,6 +530,7 @@ fn ask_card(
     let me = cx.entity().downgrade();
     let running = a.running();
     let words = a.words(now);
+    let sources = a.sources.clone();
     let failed = a.error.is_some() || (a.live.is_none() && a.answer.is_none());
     ui::card(t)
         .id(("hand-ask", i))
@@ -556,11 +558,10 @@ fn ask_card(
                     TextView::markdown(("hand-answer", i), words)
                         .selectable(true)
                         .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
+                        .link(move |l, _| opens(&l.url, &sources).then(|| l.clone()))
                         .on_link_click(move |url, _, window, cx| {
                             let url = url.to_string();
-                            if nook_core::spot::parse(&url).is_some() {
-                                let _ = me.update(cx, |r, cx| r.natasha_link(&url, window, cx));
-                            }
+                            let _ = me.update(cx, |r, cx| r.natasha_link(&url, window, cx));
                         }),
                 ),
         )

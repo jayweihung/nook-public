@@ -17,6 +17,7 @@ use gpui_kit::{
 };
 use nook_core::wiki;
 use nook_herdr::{ask, Asked, Herdr, Question, Role, Said, Stop, Watch};
+use nook_local::origin::Origins;
 use nook_local::{synced, Index};
 
 use crate::local_wiki::LocalWiki;
@@ -33,6 +34,9 @@ const LONGEST: Duration = Duration::from_secs(15 * 60);
 const LOST: &str = "讀不到它的回答，到 Herdr 那一格看";
 const LONG: &str = "等太久先不等了，到 Herdr 那一格看";
 const ASKS: &str = "它停下來在問你，到 Herdr 那一格按";
+/// 從紀錄猜的：Herdr 沒說它停下來
+const MAYBE: &str = "它可能停下來在問你（要不要讓它讀一個檔），到 Herdr 那一格看一下";
+const CUT: &str = "這題在 Herdr 那一格被中斷了，沒有寫完";
 
 /// 一次問答
 struct Turn {
@@ -50,8 +54,9 @@ struct Shown {
 }
 
 /// 照本機 Wiki 的排法；圖只畫回答裡自己畫的，檔案和外站的都不拿。畫圖會等好幾秒，背景叫
-fn lay_out(text: &str, idx: &Index) -> Shown {
+fn lay_out(text: &str, idx: &Index, from: &Origins, slug: &str) -> Shown {
     let (md, figs, maths) = wiki::prepare(text, &idx.targets(text, ""), &HashMap::new());
+    let md = from.mark(slug, &md);
     Shown {
         sections: wiki::sections(&md),
         figs: svg_images(figs),
@@ -72,6 +77,8 @@ pub(crate) struct LocalNatasha {
     unsent: Option<Unsent>,
     /// 沒送是因為這台接著別台
     linked: bool,
+    /// 上一題被中斷的那一格和那一題（[`Herdr::cut`]）
+    cut: Option<(String, Watch)>,
     /// 使用者說這個 Wiki 資料夾接著別台也要問；關 App 就要再按
     #[cfg(not(nook_public))]
     anyway: Option<PathBuf>,
@@ -97,6 +104,7 @@ impl LocalNatasha {
             note: None,
             unsent: None,
             linked: false,
+            cut: None,
             #[cfg(not(nook_public))]
             anyway: None,
             job: None,
@@ -117,6 +125,7 @@ impl LocalNatasha {
         self.note = None;
         self.unsent = None;
         self.linked = false;
+        self.cut = None;
         self.who = None;
         self.root = root.clone();
         if let Some(r) = root {
@@ -157,6 +166,7 @@ impl LocalNatasha {
         };
         let (page, section) = self.wiki.read(cx).place_now();
         let anyway = self.anyway();
+        let was_cut = self.cut.clone();
         let short = picked.split_whitespace().collect::<Vec<_>>().join(" ");
         self.turns.push(Turn {
             ask: text.clone().into(),
@@ -172,6 +182,10 @@ impl LocalNatasha {
         self.linked = false;
         self.scroll.scroll_to_bottom();
         let back = (text.clone(), picked.clone());
+        // 她寫 `src/a.c:12` 時先當這一頁的來源找
+        let slug = (page.as_deref())
+            .map(|p| p.strip_suffix(".md").unwrap_or(p).to_owned())
+            .unwrap_or_default();
         let q = Question {
             page,
             section,
@@ -181,7 +195,8 @@ impl LocalNatasha {
         self.job = Some(cx.spawn(async move |this, cx| {
             let sent = (cx.background_executor())
                 .spawn(async move {
-                    let h = Herdr::find(&root)?;
+                    let mut h = Herdr::find(&root)?;
+                    h.cut = was_cut;
                     let mut a = Asked::write(&root, &q).map_err(Stop::Other)?;
                     let c = h.send(&mut a, anyway)?;
                     let w = Watch::new(&root, &c, &a).ok_or_else(|| Stop::Other(LOST.into()))?;
@@ -197,7 +212,10 @@ impl LocalNatasha {
                 }
             };
             let role = c.role;
-            let _ = this.update(cx, |me, _| me.who = Some(role));
+            let _ = this.update(cx, |me, _| {
+                me.who = Some(role);
+                me.cut = None;
+            });
             let start = Instant::now();
             let (mut had, mut moved, mut still) = (String::new(), start, 0);
             loop {
@@ -205,15 +223,22 @@ impl LocalNatasha {
                 let said;
                 let state;
                 let mut shown;
-                let Ok(idx) = this.update(cx, |me, cx| me.wiki.read(cx).pages()) else {
+                let got = this.update(cx, |me, cx| {
+                    let w = me.wiki.read(cx);
+                    (w.pages(), w.readable())
+                });
+                let Ok((idx, list)) = got else {
                     return;
                 };
+                let slug = slug.clone();
                 (h, c, w, had, said, state, shown) = (cx.background_executor())
                     .spawn(async move {
                         let said = w.poll();
                         let state = h.status(&c).unwrap_or_default();
                         let shown = match &said {
-                            Said::Done(t) | Said::Part(t) if *t != had => Some(lay_out(t, &idx)),
+                            Said::Done(t) | Said::Part(t) | Said::Cut(t) if *t != had => {
+                                Some(lay_out(t, &idx, &Origins::new(&list), &slug))
+                            }
                             _ => None,
                         };
                         (h, c, w, had, said, state, shown)
@@ -221,8 +246,9 @@ impl LocalNatasha {
                     .await;
                 // 那一格關掉了會問不到狀態，不能算還在寫
                 let busy = matches!(state.as_str(), "working" | "blocked");
+                let cut = matches!(said, Said::Cut(_));
                 let (text, mut end) = match said {
-                    Said::Done(t) => (t, true),
+                    Said::Done(t) | Said::Cut(t) => (t, true),
                     Said::Part(t) => (t, false),
                     Said::Nothing => (String::new(), false),
                     Said::Lost => {
@@ -248,13 +274,30 @@ impl LocalNatasha {
                         t.said = Some(s);
                         cx.notify();
                     }
-                    let (asks, was) = (state == "blocked", me.note.as_deref() == Some(ASKS));
+                    let asks = if state == "blocked" {
+                        Some(ASKS)
+                    } else {
+                        w.stuck().then_some(MAYBE)
+                    };
+                    let was = [ASKS, MAYBE]
+                        .into_iter()
+                        .find(|s| me.note.as_deref() == Some(*s));
                     if asks != was {
-                        me.note = asks.then(|| ASKS.into());
+                        me.note = asks.map(Into::into);
                         cx.notify();
                     }
+                    if cut {
+                        me.cut = Some((c.address.clone(), w.clone()));
+                    }
                     if end || stop.is_some() {
-                        me.end(stop.filter(|_| !end), cx);
+                        me.end(
+                            if cut {
+                                Some(CUT)
+                            } else {
+                                stop.filter(|_| !end)
+                            },
+                            cx,
+                        );
                     }
                     end || stop.is_some()
                 });
@@ -273,6 +316,9 @@ impl LocalNatasha {
         self.note = Some(match why {
             Stop::NoCell => {
                 "這台還沒開本機 Natasha。在 Herdr 的 Agents 面板把「本機 Natasha」拖進 space，資料夾選這個 Wiki，開好再送一次".into()
+            }
+            Stop::Busy if self.cut.is_some() => {
+                "Herdr 說那一格還在忙，先不送。到 Herdr 那一格看一下；她其實閒著的話，在那裡打一句給她就好".into()
             }
             Stop::Busy => "它還在回答上一題".into(),
             Stop::Linked => "沒有送：這台的 Herdr 接著別台機器，或有別台接進來，那邊看得到這一格。把別台從這台的機器清單移除，也請別台把這台移除，再送一次".into(),
@@ -387,7 +433,8 @@ impl LocalNatasha {
             .pb(px(8.))
             .text_size(tx(13.))
             .text_color(rgb(t.warn))
-            .child(note);
+            // 整行寬才會換行，不然右半被切掉
+            .child(div().w_full().child(note));
         if self.unsent.is_some() {
             d = d.child(
                 Button::new("local-ask-again")

@@ -13,7 +13,7 @@ use gpui_kit::component::{ActiveTheme, Disableable, Sizable};
 use gpui_kit::{div, prelude::*, rgb, AnyElement, Context, FontWeight, ScrollHandle, SharedString};
 use nook_core::api::ApiError;
 use nook_core::eda::{
-    self, Design, DesignFile, LiveLog, Rtl, Run, Synth, ViewTime, WaveSave, Worker,
+    self, Compare, Design, DesignFile, LiveLog, Rtl, Run, Synth, ViewTime, WaveSave, Worker,
 };
 
 use crate::theme::{px, tx, Tokens};
@@ -32,7 +32,7 @@ pub(crate) struct Sim {
     armed: bool,
     /// 展開主控台的那筆
     log: Option<Console>,
-    /// 原始碼快取檔 → (設計, 檔案路徑)：原始碼頁左邊列同設計的檔、標題用
+    /// 原始碼、示波器的快取檔 → (設計, 檔案路徑)：原始碼頁左邊列同設計的檔、標題用
     src_of: HashMap<PathBuf, (String, String)>,
     /// 正在讀原始碼（連點不重送）
     opening: bool,
@@ -79,6 +79,8 @@ struct Console {
     scroll: ScrollHandle,
     /// Yosys 跑完的元件統計（詳情才有）
     synth: Option<Synth>,
+    /// SystemC 和 Verilog 比出來的（詳情才有）
+    compare: Option<Compare>,
 }
 
 impl Root {
@@ -289,6 +291,8 @@ impl Root {
         self.chip.sim.follow = None;
         if run.wave().is_some() && self.chip.sim.fetching.is_none() && !self.chip.loading {
             self.sim_wave(run, cx);
+        } else if run.scope() && self.chip.sim.fetching.is_none() && !self.chip.loading {
+            self.sim_scope(run, cx);
         } else if (run.broken() || run.flow == "yosys") && self.chip.sim.log.is_none() {
             self.sim_log(run.id, cx);
         }
@@ -332,6 +336,7 @@ impl Root {
             err: None,
             scroll: ScrollHandle::new(),
             synth: None,
+            compare: None,
         });
         self.sim_log_more(cx);
         cx.notify();
@@ -367,6 +372,9 @@ impl Root {
                         c.err = None;
                         if run.synth.is_some() {
                             c.synth = run.synth.clone();
+                        }
+                        if run.compare.is_some() {
+                            c.compare = run.compare.clone();
                         }
                         let before = c.log.text.len();
                         c.log.apply(&run);
@@ -660,7 +668,7 @@ impl Root {
                 at.wave_at = o.cursor.map(|c| nook_core::wave::fmt_time(o.scale, c));
             }
             super::Doc::Gds(g) => at.layers = g.shown_layers(),
-            super::Doc::Sch(_) => {}
+            super::Doc::Sch(_) | super::Doc::Scope(_) => {}
         }
         // 主控台、「我的設計」點開的原始碼不是從範例開的：左欄點開的就是這個設計的範例，一樣帶它的說明
         let x = self.ex_here(doc.path()).or_else(|| {
@@ -672,6 +680,7 @@ impl Root {
             super::Doc::Wave(o) => o.tell(max),
             super::Doc::Gds(g) => Some(g.tell(max)),
             super::Doc::Sch(s) => Some(s.tell(max)),
+            super::Doc::Scope(s) => Some(s.tell(max)),
         });
         Some(at)
     }
@@ -703,6 +712,7 @@ impl Root {
                 log: &l.log,
                 err: l.err.as_deref(),
                 synth: l.synth.as_ref(),
+                compare: l.compare.as_ref(),
             }),
         })
     }
@@ -897,6 +907,41 @@ impl Root {
                     Ok(p) => {
                         r.chip.titles.insert(p.clone(), title);
                         r.chip.sim.waves.insert(design, p.clone());
+                        r.chip_open(p, cx);
+                    }
+                    Err(e) => r.sim_note(e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 讀示波器的曲線存到快取，好了用同一條路打開
+    fn sim_scope(&mut self, run: Run, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let Some(dir) = eda::dir() else {
+            return self.sim_note("找不到快取資料夾，存不了曲線".into(), cx);
+        };
+        self.chip.sim.fetching = Some(run.id.clone());
+        self.chip.sim.note = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (a, id) = (api.clone(), run.id.clone());
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.eda_scope(&id, &dir) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                r.chip.sim.fetching = None;
+                if !r.same_api(&api) {
+                    return cx.notify();
+                }
+                match got {
+                    Ok(p) => {
+                        r.chip.titles.insert(p.clone(), run.title().into());
+                        // 記是哪個設計的：不然會被當成使用者自己電腦上的檔
+                        (r.chip.sim.src_of).insert(p.clone(), (run.design, "示波器".into()));
                         r.chip_open(p, cx);
                     }
                     Err(e) => r.sim_note(e, cx),
@@ -1203,6 +1248,22 @@ impl Root {
                     .on_click(cx.listener(move |r, _, _, cx| r.sim_wave(r0.clone(), cx))),
             );
         }
+        if run.scope() {
+            let mine = s.fetching.as_deref() == Some(id.as_str());
+            let r0 = run.clone();
+            btns = btns.child(
+                Button::new(tag("scope"))
+                    .ghost()
+                    .xsmall()
+                    .label(if mine {
+                        "下載中…"
+                    } else {
+                        "打開示波器"
+                    })
+                    .disabled(s.fetching.is_some() || self.chip.loading)
+                    .on_click(cx.listener(move |r, _, _, cx| r.sim_scope(r0.clone(), cx))),
+            );
+        }
         let open = s.log.as_ref().filter(|c| c.id == id);
         {
             let i = id.clone();
@@ -1219,7 +1280,17 @@ impl Root {
             );
         }
         b = b.child(btns);
+        // 只寫「排隊中」像是沒反應：說要等多久，或模擬機為什麼還沒接
+        if run.status == "queued" {
+            let why = (s.worker.as_ref())
+                .filter(|w| w.busy || !w.online)
+                .map_or("通常十幾秒內就開始，不用再按".into(), |w| {
+                    w.text()
+                });
+            b = b.child(div().text_size(tx(12.)).text_color(rgb(t.muted)).child(why));
+        }
         if let Some(c) = open {
+            b = b.children(c.compare.as_ref().map(|v| sim_compare(&run.id, v, t)));
             b = b.children(c.synth.as_ref().map(|y| sim_synth(y, t)));
             b = b.child(self.sim_console(c, &run.design, t, cx));
         }
@@ -1273,13 +1344,71 @@ fn sim_synth(y: &Synth, t: &Tokens) -> AnyElement {
         .into_any_element()
 }
 
+/// 比對的結果：一句結論，底下一段一列；對不上的那格標紅寫 `SystemC≠Verilog`。
+/// 訊號多時左右捲
+fn sim_compare(id: &str, v: &Compare, t: &Tokens) -> AnyElement {
+    let bad = !v.ok || v.bad > 0 || v.total == 0;
+    let row = |cells: Vec<(String, bool)>, head: bool| {
+        div()
+            .flex()
+            .flex_none()
+            .gap(px(8.))
+            .children(cells.into_iter().map(move |(x, bad)| {
+                div()
+                    .w(px(64.))
+                    .flex_none()
+                    .truncate()
+                    .when(head, |d| d.text_color(rgb(t.muted)))
+                    .when(bad, |d| {
+                        d.text_color(rgb(t.warn)).font_weight(FontWeight::MEDIUM)
+                    })
+                    .child(x)
+            }))
+    };
+    let head = v.head().into_iter().map(|h| (h, false)).collect();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .p(px(6.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(t.line))
+        .text_size(tx(12.))
+        .child(
+            div()
+                .font_weight(FontWeight::MEDIUM)
+                .when(bad, |d| d.text_color(rgb(t.warn)))
+                .child(v.summary()),
+        )
+        .children((v.bad > 0).then(|| {
+            div()
+                .text_color(rgb(t.muted))
+                .child(format!("標紅的：左邊是 {}，右邊是 {}", v.left, v.right))
+        }))
+        .children((!v.rows.is_empty()).then(|| {
+            div()
+                .id(SharedString::from(format!("sim-compare-{id}")))
+                .max_h(px(220.))
+                .overflow_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(row(head, true))
+                .children(v.rows.iter().map(|r| row(v.cells(r), false)))
+        }))
+        .into_any_element()
+}
+
 /// 各流程差在哪（滑鼠停在鈕上看）
 fn flow_tip(flow: &str) -> &'static str {
     match flow {
+        "compare" => "SystemC 模型和 Verilog 跑同一組輸入，自動對答案，不一樣的標出來",
         "systemc" => "SystemC：把 C++ 寫的行為模型編起來跑，看它的波形，再跟 RTL 的比",
         "icarus" => "Icarus：幾乎不用等就開跑，小設計、先試用這個",
         "verilator" => "Verilator：先編成程式再跑，第一次要等編譯，大設計、長時間模擬比較快",
         "yosys" => "Yosys：不跑模擬，把設計合成成電路，看用了幾個加法器、多工器、正反器",
+        "spice" => "ngspice：算電晶體真正的電壓怎麼爬上去、掉下來，量上升、下降和延遲",
         _ => "送這個設計去跑",
     }
 }

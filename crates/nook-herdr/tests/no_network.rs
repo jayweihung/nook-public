@@ -2,12 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-const SRC: [(&str, &str); 5] = [
+const SRC: [(&str, &str); 6] = [
     ("lib.rs", include_str!("../src/lib.rs")),
     ("ask.rs", include_str!("../src/ask.rs")),
     ("cell.rs", include_str!("../src/cell.rs")),
     ("hc.rs", include_str!("../src/hc.rs")),
     ("said.rs", include_str!("../src/said.rs")),
+    ("access.rs", include_str!("../src/access.rs")),
 ];
 
 /// 從 Cargo.lock 一路往下的套件，沒有會連網的

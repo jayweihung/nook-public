@@ -123,7 +123,7 @@ internal class Hot(private val act: NookActivity) {
     private fun load() {
         if (loading) return
         loading = true; fill()
-        online("load", "here" to (act.tab == 3 && tab == "hot")) { loading = false }
+        online("load", "here" to (act.tab == 3 && tab == "hot")) { loading = false; asked.removeAll(noPic); noPic.clear() }
     }
 
     /** 打開熱門頁：之前看過的畫淡、側欄數字歸零；太久沒拿就重拿 */
@@ -175,7 +175,7 @@ internal class Hot(private val act: NookActivity) {
         act.ui.removeCallbacks(flushSoon)
         dropWeb()
         reportWeb?.loadUrl("about:blank")
-        thumbs.evictAll(); asked.clear()
+        thumbs.evictAll(); asked.clear(); noPic.clear()
         lists.clear(); askBox = null
     }
 
@@ -568,6 +568,8 @@ internal class Hot(private val act: NookActivity) {
     }
     /** 拿過或正在拿的縮圖 */
     private val asked = HashSet<String>()
+    /** 拿不到的縮圖：重新整理後再試（捲動時不一直打） */
+    private val noPic = HashSet<String>()
 
     private fun thumb(id: String): Bitmap? {
         thumbs.get(id)?.let { return it }
@@ -575,7 +577,10 @@ internal class Hot(private val act: NookActivity) {
         val e = epoch
         act.pics.execute {
             val b = NativeNook.ytThumb(id)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
-            act.ui.post { if (!act.isDestroyed && e == epoch && b != null) { thumbs.put(id, b); lists["videos"]?.second?.notifyDataSetChanged() } }
+            act.ui.post {
+                if (act.isDestroyed || e != epoch) return@post
+                if (b == null) noPic.add(id) else { thumbs.put(id, b); lists["videos"]?.second?.notifyDataSetChanged() }
+            }
         }
         return null
     }
@@ -645,6 +650,12 @@ internal class Hot(private val act: NookActivity) {
                     }
                     // 圖照 CSP 的 img-src 讓 WebView 自己拿；其他都不給
                     return if (!req.isForMainFrame && u.scheme == "https") null else act.notFound()
+                }
+                // 網頁程序死了（記憶體不夠）：沒接的話整個 App 跟著閃退。重開這份報告
+                override fun onRenderProcessGone(v: WebView, d: android.webkit.RenderProcessGoneDetail): Boolean {
+                    if (reportWeb === v) { reportWeb = null; rep = null; act.render() }
+                    act.drop(v)
+                    return true
                 }
                 override fun shouldOverrideUrlLoading(v: WebView, req: WebResourceRequest): Boolean {
                     if (req.isForMainFrame && req.hasGesture()) act.openLink(req.url.toString())

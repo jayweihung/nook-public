@@ -152,9 +152,20 @@ struct Play {
     parts: VecDeque<(u64, VecDeque<f32>)>,
     /// 暫停：喇叭放靜音、不往下拿，後面的照樣收進來
     paused: bool,
+    /// 上次停掉之後放出去幾個樣本、喇叭的取樣率：聲波圖要知道播到哪
+    played: usize,
+    rate: u32,
 }
 
 impl Play {
+    /// 排著的都不要（喇叭還是同一個，取樣率留著）
+    fn clear(&mut self) {
+        *self = Play {
+            rate: self.rate,
+            ..Play::default()
+        };
+    }
+
     fn push(&mut self, tag: u64, s: &[f32]) {
         match self.parts.back_mut() {
             Some((t, b)) if *t == tag => b.extend(s.iter().copied()),
@@ -169,6 +180,7 @@ impl Play {
         loop {
             let (_, b) = self.parts.front_mut()?;
             if let Some(s) = b.pop_front() {
+                self.played += 1;
                 return Some(s);
             }
             self.parts.pop_front();
@@ -245,6 +257,7 @@ impl Speaker {
                         out = Some(output_stream(queue.clone(), level.clone()).map_err(Some)?);
                     }
                     let rate_out = out.as_ref().map_or(48_000, |o| o.1);
+                    lock(&queue).rate = rate_out;
                     let key = match &cmd {
                         Cmd::Say(_, who, text, _) => Some((who.clone(), text.clone())),
                         Cmd::Pcm(..) => None,
@@ -384,7 +397,7 @@ impl Speaker {
     /// 插話、登出：排著的不念，正在播的馬上停
     pub fn stop(&self) {
         self.round.fetch_add(1, Ordering::SeqCst);
-        *lock(&self.queue) = Play::default();
+        lock(&self.queue).clear();
         self.level.store(0, Ordering::Relaxed);
     }
 
@@ -403,6 +416,12 @@ impl Speaker {
     /// 正在播（或暫停停在）哪個 tag；還在等聲音、播完了是 None
     pub fn now(&self) -> Option<u64> {
         lock(&self.queue).now()
+    }
+
+    /// 上次 [`Speaker::stop`] 之後放了幾秒
+    pub fn played(&self) -> f32 {
+        let q = lock(&self.queue);
+        q.played as f32 / q.rate.max(1) as f32
     }
 
     /// 還有要念的（排著、正在拿、正在播）
@@ -536,5 +555,11 @@ mod tests {
         assert_eq!(p.pop(), Some(0.4));
         assert!(p.is_empty());
         assert_eq!((p.pop(), p.now()), (None, None));
+        // 放出去的才算；停掉重算，喇叭的取樣率留著
+        assert_eq!(p.played, 4);
+        p.rate = 48_000;
+        p.paused = true;
+        p.clear();
+        assert_eq!((p.played, p.rate, p.paused), (0, 48_000, false));
     }
 }

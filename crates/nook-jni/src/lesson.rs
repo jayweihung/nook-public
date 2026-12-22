@@ -182,7 +182,7 @@ impl Sitting {
             .map(|a| {
                 let running = a.running();
                 json!({
-                    "q": a.question, "quote": a.quote, "words": a.words(now), "running": running, "forward": a.forward_line(),
+                    "q": a.question, "quote": a.quote, "words": a.words(now), "sources": a.sources, "running": running, "forward": a.forward_line(),
                     // 還在跑、沒答上來、不盯了：字淡一點
                     "dim": running || a.error.is_some() || (a.live.is_none() && a.answer.is_none()),
                     // 老師畫的圖：有就拿 id 叫 [`hand_figure`]；畫不出來寫 figLine
@@ -811,7 +811,7 @@ mod tests {
         assert_eq!(v["handSay"], json!([]), "以前答過的不念");
         assert_eq!(
             v["hand"]["asks"],
-            json!([{"q": "舊的", "quote": null, "words": "舊答", "running": false, "dim": false, "forward": null,
+            json!([{"q": "舊的", "quote": null, "words": "舊答", "sources": [], "running": false, "dim": false, "forward": null,
                 "id": 3, "fig": false, "figLine": null}])
         );
         assert_eq!(

@@ -63,13 +63,15 @@ pub enum Msg {
     /// 工具列的「講解」：`{"kind":"explain","text":"…"}`，叫 Natasha 講選的（或點到的劃線）那段。text 跟 Selection 一樣
     /// 不可信，只放 `context.book.selection`；送的話是固定的 [`EXPLAIN_ASK`]
     Explain { text: String },
-    /// 劃線：`{"kind":"highlight","color":"yellow"|"green"|"red"|"blue","text":"…","note":"…","page"|"cfi":…}`。
-    /// text 是劃的那段原文（必填，不可信，跟 Selection 的 text 一樣處理）；note 可以省略
+    /// 劃線：`{"kind":"highlight","color":"yellow"|"green"|"red"|"blue","text":"…","note":"…","page"|"cfi":…,"nth":0}`。
+    /// text 是劃的那段原文（必填，不可信，跟 Selection 的 text 一樣處理）；note 可以省略；
+    /// nth 是 PDF 那頁同樣的字的第幾個（0 起算），可以省略
     Highlight {
         color: Color,
         text: String,
         note: String,
         at: At,
+        nth: u32,
     },
     /// 頁邊標記的小卡點了某頁 Wiki：`{"kind":"wiki","slug":"…"}`。slug 是後端給的（經頁面轉手，不可信）：
     /// 1..=200 字、沒有控制字元；之後組網址一律當路徑的一段編碼
@@ -164,7 +166,7 @@ pub fn parse_msg(body: &str) -> Option<Msg> {
         "explain" if only(&["text"]) => Some(Msg::Explain {
             text: text(o.get("text")?)?,
         }),
-        "highlight" if only(&["color", "text", "note", "page", "cfi"]) => {
+        "highlight" if only(&["color", "text", "note", "page", "cfi", "nth"]) => {
             let color = color(o.get("color")?)?;
             let note = match o.get("note") {
                 None => String::new(),
@@ -176,6 +178,10 @@ pub fn parse_msg(body: &str) -> Option<Msg> {
                 text: text(o.get("text")?)?,
                 note,
                 at: at(o)?,
+                nth: match o.get("nth") {
+                    None => 0,
+                    Some(n) => u32::try_from(n.as_u64()?).ok()?,
+                },
             })
         }
         "wiki" if only(&["slug"]) => {
@@ -253,6 +259,16 @@ pub fn quote_arg(q: &str) -> String {
     format!("&quote={}", encode(&q))
 }
 
+fn one_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 書名，接在 [`reader_url`] 後面：選字的「引用」要寫（最多 300 字）
+pub fn title_arg(t: &str) -> String {
+    let t: String = one_line(t).chars().take(300).collect();
+    format!("&title={}", encode(&t))
+}
+
 /// EPUB 開書要跳到的那章（書裡的檔，`ch03.xhtml#s1`），接在 [`reader_url`] 後面：閱讀器先跳這章，
 /// 書裡沒有這個檔才照 cfi。超過 500 字（跟閱讀器一樣）不帶
 pub fn href_arg(h: &str) -> String {
@@ -275,6 +291,21 @@ pub fn href_in(from: &str) -> Option<String> {
     (!h.is_empty()).then(|| h.to_owned())
 }
 
+/// 「開書後找這句」寫成開書的 from（同 [`chapter_from`]）
+pub fn quote_from(q: &str) -> String {
+    serde_json::json!({ "quote": q }).to_string()
+}
+
+/// [`quote_from`] 寫的那句；劃線的 location（可能也有字，但一定有頁碼）不是
+pub fn quote_in(from: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(from).ok()?;
+    if v.get("page").is_some() {
+        return None;
+    }
+    let q = v.get("quote")?.as_str()?.trim();
+    (!q.is_empty()).then(|| q.to_owned())
+}
+
 /// 跟 encodeURIComponent 一樣只留英數和 -_.!~*'()
 fn encode(s: &str) -> String {
     let mut u = String::new();
@@ -288,14 +319,20 @@ fn encode(s: &str) -> String {
     u
 }
 
-/// 開書時拿進度的結果 → （起始位置, 頁面第一次回報的位置先不存）。拿不到（斷網、逾時、5xx）只好從頭開，
-/// 但頁面一打開就回報「第 1 頁」，存回去會蓋掉真正讀到的地方；沒有進度（404）、拿到了都照常存
-pub fn opening(got: crate::api::Result<Progress>, kind: BookKind) -> (Option<At>, bool) {
-    match got {
-        Ok(p) => (at_of(&p, kind), false),
-        Err(crate::api::ApiError::Http(404)) => (None, false),
-        Err(_) => (None, true),
-    }
+/// 開書時劃線、書籤拿不到：畫面上少了，要說一聲（不然看起來像沒劃過）
+pub fn missing(
+    notes: Option<&crate::api::ApiError>,
+    marks: Option<&crate::api::ApiError>,
+) -> Option<String> {
+    let what = match (notes, marks) {
+        (Some(_), Some(_)) => "劃線和書籤",
+        (Some(_), None) => "劃線",
+        _ => "書籤",
+    };
+    let e = notes.or(marks)?;
+    Some(format!(
+        "這本的{what}沒拿到，關掉再打開會再拿一次（都還在）：{e}"
+    ))
 }
 
 /// 後端存的進度 → 頁面的起始位置：PDF 用 page（location 也是頁碼字串），EPUB 用 location 的 CFI
@@ -332,8 +369,12 @@ pub fn progress_of(at: &At, pct: Option<u8>) -> Progress {
 }
 
 /// 頁面的劃線 → 送後端的新劃線。位置照網頁版：EPUB 是 CFI range，PDF 是 `{"page":N,"text":原句}`；有筆記的是 note
-pub fn annotation_of(color: Color, text: &str, note: &str, at: &At) -> NewAnnotation {
+/// PDF 同一頁有好幾處一樣的字：第二處起多寫 `nth`（網頁只讀 page，舊的沒有就是第一處）
+pub fn annotation_of(color: Color, text: &str, note: &str, at: &At, nth: u32) -> NewAnnotation {
     let location = match at {
+        At::Page(n) if nth > 0 => {
+            serde_json::json!({ "page": n, "text": text, "nth": nth }).to_string()
+        }
         At::Page(n) => serde_json::json!({ "page": n, "text": text }).to_string(),
         At::Cfi(c) => c.clone(),
     };
@@ -363,6 +404,9 @@ pub fn paint_js(notes: &[Annotation]) -> String {
                 let loc: serde_json::Value = serde_json::from_str(&a.location).ok()?;
                 v["page"] = loc.get("page")?.as_u64()?.into();
                 v["text"] = loc.get("text")?.as_str()?.into();
+                if let Some(n) = loc.get("nth").and_then(serde_json::Value::as_u64) {
+                    v["nth"] = n.into();
+                }
             }
             Some(v)
         })
@@ -461,7 +505,6 @@ fn place(a: &Annotation) -> Vec<u64> {
 
 /// 這本的劃線、筆記 → Markdown（格式同網頁版 annotationsToMarkdown），照書裡的先後排；now 是印在最後的匯出時間
 pub fn notes_md(title: &str, notes: &[Annotation], now: &str) -> String {
-    let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut list: Vec<&Annotation> = notes.iter().collect();
     list.sort_by_cached_key(|a| (place(a), a.created_at.clone()));
     let mut md = format!("# {} — 閱讀筆記\n\n", one_line(title));
@@ -667,23 +710,6 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn 拿不到進度_頁面第一次回報先不存() {
-        let p = Progress {
-            page: Some(200),
-            ..Default::default()
-        };
-        assert_eq!(opening(Ok(p), BookKind::Pdf), (Some(At::Page(200)), false));
-        assert_eq!(
-            opening(Err(crate::api::ApiError::Http(404)), BookKind::Pdf),
-            (None, false)
-        );
-        assert_eq!(
-            opening(Err(crate::api::ApiError::Http(502)), BookKind::Pdf),
-            (None, true)
-        );
-    }
-
-    #[test]
     fn 原句接在開書網址後面() {
         assert_eq!(quote_arg(" a&b 甲 "), "&quote=a%26b%20%E7%94%B2");
         assert_eq!(quote_arg("  "), "");
@@ -706,6 +732,12 @@ mod tests {
         assert_eq!(href_in("12"), None);
         assert_eq!(href_in(r#"{"page":3}"#), None);
         assert_eq!(href_in(r#"{"href":" "}"#), None);
+        // 原句也走 from：跟章、跟劃線的 location 都不會認錯
+        let from = quote_from("第一句 \"x\"");
+        assert_eq!(quote_in(&from).as_deref(), Some("第一句 \"x\""));
+        assert_eq!((href_in(&from), location_at(&from)), (None, None));
+        assert_eq!(quote_in(r#"{"page":3,"text":"a","quote":"a"}"#), None);
+        assert_eq!(quote_in("12"), None);
     }
 
     #[test]
@@ -739,6 +771,7 @@ mod tests {
             ),
             "nook://app/reader.html?book=7&kind=pdf&page=3"
         );
+        assert_eq!(title_arg("A&B\n#1"), "&title=A%26B%20%231");
     }
 
     fn mark(id: i64, loc: &str) -> Bookmark {
@@ -874,15 +907,17 @@ mod tests {
                     text: "一段".into(),
                     note: "好".into(),
                     at: At::Cfi("epubcfi(/6/4)".into()),
+                    nth: 0,
                 },
             ),
             (
-                r#"{"kind":"highlight","color":"yellow","text":"a","page":2}"#.into(),
+                r#"{"kind":"highlight","color":"yellow","text":"a","page":2,"nth":3}"#.into(),
                 Msg::Highlight {
                     color: Color::Yellow,
                     text: "a".into(),
                     note: String::new(),
                     at: At::Page(2),
+                    nth: 3,
                 },
             ),
             // text、note 都到上限（4 byte 的字）也還在整則上限內
@@ -896,6 +931,7 @@ mod tests {
                     text: "😀".repeat(MAX_TEXT),
                     note: "😀".repeat(MAX_TEXT),
                     at: At::Page(1),
+                    nth: 0,
                 },
             ),
             (
@@ -1074,13 +1110,19 @@ mod tests {
 
     #[test]
     fn highlight_location_like_web() {
-        let a = annotation_of(Color::Green, "一句 \"話\"", "", &At::Page(4));
+        let a = annotation_of(Color::Green, "一句 \"話\"", "", &At::Page(4), 0);
         assert_eq!(a.kind, "highlight");
         assert_eq!(a.color, "green");
         assert_eq!(a.note, None);
         let loc: serde_json::Value = serde_json::from_str(&a.location).unwrap();
         assert_eq!(loc, serde_json::json!({"page": 4, "text": "一句 \"話\""}));
-        let n = annotation_of(Color::Blue, "x", "筆記", &At::Cfi("epubcfi(/6/2)".into()));
+        let n = annotation_of(
+            Color::Blue,
+            "x",
+            "筆記",
+            &At::Cfi("epubcfi(/6/2)".into()),
+            0,
+        );
         assert_eq!(
             (n.kind.as_str(), n.location.as_str(), n.note.as_deref()),
             ("note", "epubcfi(/6/2)", Some("筆記"))
@@ -1091,6 +1133,14 @@ mod tests {
         let saved = |x: &NewAnnotation| note(1, &x.location);
         let js = paint_js(&[saved(&a), saved(&n)]);
         assert!(js.contains(r#""page":4"#) && js.contains(r#""cfi":"epubcfi(/6/2)""#));
+        assert!(!js.contains("nth"));
+        // 同一頁第三個一樣的字：存得下、畫得回同一處，頁碼照樣讀得到
+        let third = annotation_of(Color::Red, "x", "", &At::Page(4), 2);
+        assert_eq!(
+            location_at(&third.location),
+            Some((BookKind::Pdf, At::Page(4)))
+        );
+        assert!(paint_js(&[saved(&third)]).contains(r#""nth":2"#));
     }
 
     #[test]

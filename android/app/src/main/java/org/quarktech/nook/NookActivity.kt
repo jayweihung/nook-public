@@ -130,6 +130,9 @@ class NookActivity : Activity() {
     // 書架、開書、頁面訊息、存進度照順序跑（nook-jni 的規定）；封面另外兩條
     internal val net = Executors.newSingleThreadExecutor()
     internal val pics = Executors.newFixedThreadPool(2)
+    /** 抓整本書檔（打開、下載原檔）：大本的要好一陣子，不能佔著 [net] 讓別頁跟著等 */
+    private val fetch = Executors.newFixedThreadPool(2)
+    private val fetching = HashSet<Long>()
     internal val ui = Handler(Looper.getMainLooper())
 
     /** 後端網址；debug 版可用 intent 的 nook_api 換成假後端（同桌面的 NOOK_API） */
@@ -165,6 +168,7 @@ class NookActivity : Activity() {
     /** 熱門（清單、影片、報告、播放器）：狀態在 Rust，畫面在 Hot.kt */
     private val hot by lazy { Hot(this) }
     private val anna by lazy { Anna(this) }
+    private val wikiQueue by lazy { WikiQueue(this) }
     private val classroom by lazy { Classroom(this) }
     private val links by lazy { Links(this) }
     private val wikiSrc by lazy { WikiSrc(this) }
@@ -309,6 +313,10 @@ class NookActivity : Activity() {
     private val speaker by natSpeaker
     /** Wiki 朗讀（第一次點音檔連結才開）；換頁、登出停 */
     private var wikiSpeaker: Speaker? = null
+    /** 最後點的音檔連結、它的聲波圖（逐句的小檔才有）、聲波圖放在哪個框 */
+    private var wikiClip: String? = null
+    private var wikiWave: WaveBar? = null
+    private var wikiBoxOut: ViewGroup? = null
 
     private var media: JSONObject? = null
     private var mediaNote: String? = null
@@ -545,7 +553,7 @@ class NookActivity : Activity() {
         if (tab == 5) out.putInt("settings", scrolledTo["設定"] ?: 0)
         if (tab == 6) out.putString("lesson", classroom.lesson.tutor)
         out.putInt("tab", tab); out.putBoolean("natDock", natDock)
-        reading?.let { out.putString("book", it.toString()); out.putString("bookFrom", readFrom); out.putBoolean("readFull", readFull) }
+        reading?.let { out.putString("book", it.toString()); out.putString("bookFrom", readFrom); out.putBoolean("readFull", readFull); out.putInt("bookTab", bookTab) }
         saveBookOf?.let { out.putString("saveBookOf", it.toString()) }
         wiki?.optString("slug")?.let { out.putString("wiki", it) }
     }
@@ -616,6 +624,7 @@ class NookActivity : Activity() {
                 b.getString("wiki")?.let { openWiki(it, false) }
                 b.getString("book")?.let { readFull = b.getBoolean("readFull"); openBook(JSONObject(it), b.getString("bookFrom")) }
                 b.getInt("tab", -1).takeIf { it in ORDER && it != 5 && it != 6 && it != tab }?.let(::goTab)
+                if (reading != null) bookTab = b.getInt("bookTab", -1)
             }
             if (fake != null && intent.hasExtra("anna")) anna.open()
             if (b == null && look.getBoolean("reopen")) look.getString("last").toIntOrNull()?.takeIf { it in ORDER && it != 5 }?.let(::goTab)
@@ -667,9 +676,9 @@ class NookActivity : Activity() {
         shown = false; ui.removeCallbacks(frame); hot.pause(); classroom.lesson.pause()
         ui.removeCallbacks(wikiTicker); wikiTick(false)
         ui.removeCallbacks(flushLater)
-        net.execute { NativeNook.flush()?.let { Log.w(TAG, "進度沒存到：$it") } }
+        flushRead()
         if (rec != null) talkUp(true) // 按著說話時切走：不送
-        wikiSpeaker?.stop()
+        hushWiki()
         if (natSpeaker.isInitialized()) speaker.stop() // 切走就不念了（回來不補念）；沒用過就不建
     }
 
@@ -679,7 +688,7 @@ class NookActivity : Activity() {
         wikiWeb?.destroy() // 重建（換外觀、深淺色）時舊的才不會連同舊 Activity 留在記憶體
         hot.destroy(); classroom.destroy(); links.destroy(); wikiSrc.destroy()
         net.shutdown() // 排著的（存進度）跑完才停
-        pics.shutdownNow()
+        pics.shutdownNow(); fetch.shutdown()
         if (natSpeaker.isInitialized()) speaker.close()
         wikiSpeaker?.close()
         talkNet.shutdownNow()
@@ -1205,6 +1214,7 @@ class NookActivity : Activity() {
         head.addView(topBar(
             title("館藏"),
             iconButton(R.drawable.ic_download, "找書") { anna.open() },
+            iconButton(R.drawable.ic_list_checks, "整理名單") { wikiQueue.open(false) { loadShelf(quiet = true) } },
             iconButton(R.drawable.ic_highlighter, "我的劃線") { mine = JSONArray(); scrolledTo.remove("劃線"); loadMine() },
             iconButton(R.drawable.ic_refresh_cw, "重新整理") { loadShelf() },
         ))
@@ -1409,23 +1419,60 @@ class NookActivity : Activity() {
         }
     }
 
-    /** 開一頁（空的是首頁）；push：現在這頁放進返回的清單 */
     /** 朗讀、單字發音（nook-core audio）：Rust 拿檔解碼切段，跟念稿同一套播；再點別的就換那個 */
     /** link 空的是聽力測驗現在這題的音檔：兩個共用一個喇叭，Rust 那邊的聲音才不會被兩條執行緒一起讀 */
     internal fun playWiki(link: String) {
-        val s = wikiSpeaker ?: Speaker(audio, {}, { if (it.isEmpty()) NativeNook.quizAudio() else NativeNook.wikiAudio(it) }, NativeNook::wikiAudioRead, shared = false) { j ->
-            ui.post {
-                if (!signedIn) return@post
-                if (j.optBoolean("login")) signOut("登入過期了，請重新登入") else toast("播不了：" + j.optString("error"))
-            }
-        }.also { wikiSpeaker = it }
         if (natSpeaker.isInitialized()) speaker.stop() // 點了發音就換念這個，不疊在 Natasha 上
-        s.stop(); s.say(link)
+        hushWiki()
+        wikiClip = link
+        wikiPlayer().say(link)
     }
 
+    private fun wikiPlayer() = wikiSpeaker ?: Speaker(audio, {}, ::wikiSound, NativeNook::wikiAudioRead, shared = false) { j ->
+        ui.post {
+            if (!signedIn) return@post
+            if (j.optBoolean("login")) signOut("登入過期了，請重新登入") else toast("播不了：" + j.optString("error"))
+        }
+    }.also { wikiSpeaker = it }
+
+    /** 念稿執行緒叫：拿 what 的聲音。空的是測驗這題，at:0.4 是聲波圖點的地方，其他是頁上的連結（逐句的小檔順便畫聲波圖） */
+    private fun wikiSound(what: String): String {
+        if (what.isEmpty()) return NativeNook.quizAudio()
+        if (what.startsWith("at:")) return NativeNook.wikiAudioSeek(what.drop(3).toFloat())
+        val got = NativeNook.wikiAudio(what)
+        val j = JSONObject(got)
+        if (j.has("wave")) ui.post {
+            // 等的時候換頁、點了別句、去別的分頁：不畫
+            if (wikiClip != what || tab != 2 || wikiReview) return@post
+            wikiWave = WaveBar(this, j, { at ->
+                if (natSpeaker.isInitialized()) speaker.stop()
+                wikiSpeaker?.let { it.stop(); it.say("at:$at") }
+            }, { wikiSpeaker?.pause(it) }, ::hushWiki)
+            wikiWaveIn(wikiBoxOut)
+        }
+        return got
+    }
+
+    /** 聲波圖浮在 Wiki 頁最下面；頁重畫時搬到新的那個 */
+    private fun wikiWaveIn(box: ViewGroup?) {
+        wikiBoxOut = box
+        val w = wikiWave ?: return
+        (w.parent as? ViewGroup)?.removeView(w)
+        box?.addView(narrow(w), FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply { setMargins(dp(12), 0, dp(12), dp(12)) })
+    }
+
+    /** 停掉朗讀，聲波圖收起來 */
+    private fun hushWiki() {
+        wikiSpeaker?.stop()
+        wikiClip = null
+        wikiWave?.let { w -> (w.parent as? View)?.let { (it.parent as? ViewGroup)?.removeView(it) } }
+        wikiWave = null
+    }
+
+    /** 開一頁（空的是首頁）；push：現在這頁放進返回的清單 */
     /** start：第一次進 Wiki，接回上次讀到的頁和段落（slug 不用）；back：從返回的清單拿出來的，開不了就放回去 */
     internal fun openWiki(slug: String, push: Boolean, start: Boolean = false, back: Boolean = false) {
-        wikiSpeaker?.stop()
+        hushWiki()
         // 還沒開好又點別的：現在這頁已經在清單最後，不放兩次
         if (push) wiki?.optString("slug")?.takeIf { it != slug && it != wikiTrail.lastOrNull() }?.let { wikiTrail.add(it) }
         wikiListSeq++
@@ -1571,7 +1618,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     /** 頁首那幾個（標題列、搜尋、分頁）放進下面捲動的那塊裡 */
     private fun wikiView(): View {
         val title = when {
-            wikiReview -> "每日複習"
+            wikiReview -> if (review.log) "閱讀紀錄" else "每日複習"
             wikiHits != null -> "搜尋「$wikiQ」"
             wikiShowBooks -> "分類"
             else -> wiki?.optString("title") ?: "Wiki"
@@ -1589,7 +1636,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 if (wide || wikiShowBooks || wikiHits != null) showWikiList(wikiByBook) else wikiTreePop()
             },
             // 同電腦版標題列那顆：再按一次收起來
-            iconButton(R.drawable.ic_layers, "每日複習卡", if (wikiReview) col(R.color.accent) else col(R.color.muted)) {
+            iconButton(R.drawable.ic_layers, "每日複習、閱讀紀錄", if (wikiReview) col(R.color.accent) else col(R.color.muted)) {
                 wikiListSeq++; wikiReview = !wikiReview; wikiNote = null
                 if (wikiReview) review.open() else render()
             },
@@ -1675,6 +1722,12 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                             val b = NativeNook.wikiImage(img.removePrefix("$WIKI_URL/img/")) ?: return notFound()
                             return WebResourceResponse("image/*", null, 200, "OK", mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(b))
                         }
+                        // 網頁程序死了（記憶體不夠）：沒接的話整個 App 跟著閃退。換一個，重開這頁
+                        override fun onRenderProcessGone(v: WebView, d: android.webkit.RenderProcessGoneDetail): Boolean {
+                            if (wikiWeb === v) { wikiWeb = null; render(); wikiWeb?.loadUrl(WIKI_URL) }
+                            drop(v)
+                            return true
+                        }
                         // wiki: 換頁（schemeSpecificPart 已經解開百分比編碼）；https 交給系統瀏覽器；其他不理
                         override fun shouldOverrideUrlLoading(v: WebView, req: WebResourceRequest): Boolean {
                             if (!req.isForMainFrame) return true
@@ -1689,7 +1742,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 }.also { wikiWeb = it }
                 if (wikiTopIn.isNotEmpty() && wikiTopIn != wikiTop) w.reload()
                 wikiHead = head
-                if (!wide) webPage(w, head)
+                if (!wide) webPage(w, head).also(::wikiWaveIn)
                 // 內螢幕：左欄常駐分類樹（同桌面的「探索」），右邊是這頁；點分類就換頁、樹跟著標出來
                 else LinearLayout(this).apply {
                     val side = LinearLayout(context).apply {
@@ -1699,7 +1752,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     }
                     addView(wikiTree.view(wiki?.optString("slug") ?: "", side).apply { setBackgroundColor(col(R.color.panel)) },
                         LinearLayout.LayoutParams(dp(280), MATCH_PARENT))
-                    addView(webPage(w, head), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                    addView(webPage(w, head).also(::wikiWaveIn), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
                 }
             }
         }
@@ -1941,6 +1994,19 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             .show()
     }
 
+    /** 網頁程序死掉的 WebView：拿下來丟掉 */
+    internal fun drop(w: WebView) { (w.parent as? ViewGroup)?.removeView(w); w.destroy() }
+
+    /** 閱讀器當掉：說一聲，「再試一次」從最後讀到的地方開；去看出處的回到那句 */
+    private fun readerGone(w: WebView) {
+        if (web === w) {
+            web = null
+            if (reading != null) { readNote = "閱讀器當掉了，可能是記憶體不夠" }
+            render()
+        }
+        drop(w)
+    }
+
     private fun readerView() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         if (!readFull) addView(topBar(*listOfNotNull(
@@ -1954,7 +2020,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 else blank(R.drawable.ic_book_open_text, "這本書打不開", n, button("再試一次", false) { reading?.let { openBook(it, readFrom) } }))
             return@apply
         }
-        val w = web ?: Reader.create(this@NookActivity, look.getString("js")) { onPage(it) }.also { web = it }
+        val w = web ?: Reader.create(this@NookActivity, look.getString("js"), ::readerGone) { onPage(it) }.also { web = it }
         (w.parent as? ViewGroup)?.removeView(w)
         addView(w, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
     }
@@ -2119,7 +2185,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         if (natJob >= 0 || natAsking || natNotes != null || rec != null || natHearing) return
         val t = JSONObject(NativeNook.natashaTopic(natHere()))
         if (str(t, "topic") == natTopic) return
-        natLines = null; natLoad = 0; natEpoch++ // 還在拿的舊那串丟掉
+        natLines = null; natUnsent = null; natLoad = 0; natEpoch++ // 還在拿的舊那串、沒送出的那句丟掉（同電腦版）
         natStray = true; natBarTick()
         natOpen()
     }
@@ -2460,9 +2526,9 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     internal fun tone(k: String) = look.getJSONObject("c").getInt(if (k == "card" && !look.getBoolean("dark")) "panel" else k) or (0xFF shl 24)
     private fun blend(a: Int, b: Int, k: Float) = ArgbEvaluator().evaluate(k, a, b) as Int
 
-    private fun bubble(s: String, mine: Boolean, line: Int = -1) = LinearLayout(this).apply {
+    private fun bubble(s: String, mine: Boolean, line: Int = -1, sources: JSONArray? = null) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        if (mine) addView(text(s, 15f, col(R.color.fg)).apply { setTextIsSelectable(true); maxWidth = dp(492) }) else natHers(this, line, s)
+        if (mine) addView(text(s, 15f, col(R.color.fg)).apply { setTextIsSelectable(true); maxWidth = dp(492) }) else natHers(this, line, s, sources)
         setPadding(dp(14), dp(9), dp(14), dp(9))
         val card = tone("card")
         background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(if (mine) blend(card, col(R.color.accent), 0.28f) else blend(card, col(R.color.fg), 0.05f)) }
@@ -2473,8 +2539,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     }
 
     /** 她說的一則：排進泡泡，記下來給 [natMark] 標 */
-    private fun natHers(box: LinearLayout, line: Int, s: String) {
-        natRich[line] = s to Rich(this).apply { fill(box, s) }
+    private fun natHers(box: LinearLayout, line: Int, s: String, sources: JSONArray? = null) {
+        natRich[line] = s to Rich(this, sources).apply { fill(box, s) }
         if (natMarked?.first == line) natMarked = null
     }
 
@@ -2521,7 +2587,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val again = look.getBoolean("voice") && natJob < 0 && !natAsking && natNotes == null
         natLines?.let { a -> for (i in 0 until a.length()) a.optJSONObject(i)?.let { l ->
             val mine = l.optBoolean("mine"); val body = l.optString("body")
-            c.addView(bubble(body, mine, i))
+            c.addView(bubble(body, mine, i, l.optJSONArray("sources")))
             if (again && !mine && body.isNotBlank()) c.addView(text("▶ 再念一次", 12f, col(R.color.accent)).apply {
                 contentDescription = "從頭再念這則"
                 setPadding(dp(14), dp(2), dp(14), dp(6))
@@ -2765,11 +2831,11 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         library.reset(); links.reset(); wikiSrc.reset(); scrolledTo.clear()
         signedIn = false; reading = null; bookTab = -1; books = JSONArray(); resume = JSONArray(); domains = null; shelfTotal = 0; shelfPick.clear(); shelfPick.sort = null; shelfBox?.setText(""); mine = null; hot.reset(); classroom.reset(); chip.reset(); covers.clear(); note = say
         media = null; ep = null; epNote = null; mediaNote = null; mediaSrc = null; mediaCat = null; sugAll = false; thumbs.evictAll(); thumbBad.clear(); epShown = JSONArray(); epAdapter.notifyDataSetChanged()
-        podDlg?.dismiss(); podDlg = null; anna.close(); find.close()
+        podDlg?.dismiss(); podDlg = null; anna.close(); wikiQueue.close(); find.close()
         setMode(0); study = 0; quiz = null; quizNote = null; voc = null; vocNote = null; vocSrc = null; vocBox.setText("")
         wiki = null; wikiSel = null; wikiNote = null; wikiTrail.clear(); wikiFrom = -1; wikiHits = null; wikiBooks = null; wikiShowBooks = false; wikiByBook = false; wikiTree.reset(); wikiReview = false; review.reset(); wikiSeq++; wikiListSeq++; wikiQ = ""; wikiBox?.setText("")
         wikiWeb?.loadUrl("about:blank")
-        wikiSpeaker?.stop()
+        hushWiki()
         natReset()
     }
 
@@ -2778,7 +2844,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     /** quiet：背景重拿，畫面不閃、拿不到就留著舊的 */
     internal fun loadShelf(quiet: Boolean = false) {
         ui.removeCallbacks(pollShelf)
-        if (!quiet) { note = "載入中…"; render() }
+        // 上次沒拿到的封面（斷線）再試一次
+        if (!quiet) { covers.values.removeAll { it == null }; note = "載入中…"; render() }
         net.execute {
             val j = JSONObject(NativeNook.books())
             ui.post {
@@ -2837,7 +2904,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private class Cell(val cover: Cover, val title: TextView, val sub: TextView, val step: TextView, val wiki: TextView, val wikiTap: View)
 
     /** 徽章的字（同電腦版）：「W ✓」寫 Wiki、「W 33%」寫 Wiki 33% */
-    private fun wikiWords(s: String) = "Wiki" + when (val x = s.removePrefix("W ")) { "✓" -> ""; "✗" -> " 沒整理成"; else -> " $x" }
+    internal fun wikiWords(s: String) = "Wiki" + when (val x = s.removePrefix("W ")) { "✓" -> ""; "✗" -> " 沒整理成"; else -> " $x" }
 
     /** 一排 cols 本；最後一排不滿的格子藏起來（INVISIBLE 才會佔位、寬度跟上一排一樣） */
     private inner class ShelfAdapter : BaseAdapter() {
@@ -2932,6 +2999,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     /** 從別的分頁（教室、Wiki、搜尋、熱門）開書：切到館藏開，關書回原來那一頁 */
     internal fun openBookTab(b: JSONObject, from: String? = null) {
         val t = tab
+        if (b.optString("kind") !in listOf("pdf", "epub")) return openBook(b, from) // 開不了：說一聲，留在原來那一頁
         goTab(0)
         openBook(b, from)
         if (reading != null && t != 0) bookTab = t
@@ -2942,12 +3010,31 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val id = b.getLong("id")
         reading = b; readFrom = from; readNote = OPENING
         render()
+        if (!fetching.add(id)) return // 退出去又點同一本：那次抓完會接著開
+        fetch.execute {
+            val j = JSONObject(NativeNook.fetchBook(id, kind))
+            ui.post {
+                fetching -= id
+                if (isDestroyed || reading?.optLong("id") != id) return@post
+                when {
+                    j.optBoolean("login") -> signOut("登入過期了，請重新登入")
+                    j.has("error") -> { readNote = j.optString("error"); render() }
+                    else -> openFetched(id, kind)
+                }
+            }
+        }
+    }
+
+    /** 書檔在這支手機上了：拿位置、劃線，載進閱讀器 */
+    private fun openFetched(id: Long, kind: String) {
+        val from = readFrom
+        val b = reading ?: return
         net.execute {
             val j = JSONObject(NativeNook.openBook(id, kind, from))
             ui.post {
                 if (isDestroyed || reading?.optLong("id") != id) return@post
                 when {
-                    j.has("url") -> { readNote = null; render(); web?.loadUrl(j.getString("url")) }
+                    j.has("url") -> { readNote = null; render(); web?.loadUrl(j.getString("url") + "&title=" + Uri.encode(b.optString("title").take(300))); if (!j.isNull("note")) toast(j.getString("note")) }
                     j.optBoolean("login") -> signOut("登入過期了，請重新登入")
                     else -> { readNote = j.optString("error"); render() }
                 }
@@ -2996,10 +3083,14 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         }
     }
 
-    private fun bookMenu(at: View, b: JSONObject) = android.widget.PopupMenu(this, at).run {
+    /** 正在看圖書館（沒開書、App 在前面） */
+    internal fun libraryVisible() = shown && tab == 0 && reading == null
+
+    /** 書架長按、圖書館「⋯」：b 是 book_json 那幾欄；沒有 save 就是沒有書檔 */
+    internal fun bookMenu(at: View, b: JSONObject) = android.widget.PopupMenu(this, at).run {
         // 派給哪一科整理（同館藏 › 原始碼那一行）：只看，不能按
         str(b, "routed")?.let { menu.add(it).isEnabled = false }
-        menu.add("下載原檔").setOnMenuItemClickListener { saveBook(b); true }
+        if (str(b, "save") != null) menu.add("下載原檔").setOnMenuItemClickListener { saveBook(b); true }
         if (b.optBoolean("ingest")) menu.add("整理到 Wiki").setOnMenuItemClickListener { ingestBook(b.getLong("id")); true }
         str(b, "page")?.let { p -> menu.add("開 Wiki 那一頁").setOnMenuItemClickListener { openWikiTab(p); true } }
         show()
@@ -3015,6 +3106,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
                 if (j.has("error")) return@post toast(j.getString("error"))
                 loadShelf(true)
+                library.poll() // 圖書館也有這本：徽章一起換
             }
         }
     }
@@ -3036,8 +3128,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun saveBookTo(b: JSONObject, uri: android.net.Uri) {
         val id = b.getLong("id")
         toast("下載中…")
-        net.execute {
-            val tmp = java.io.File(cacheDir, "save-$id")
+        fetch.execute {
+            val tmp = java.io.File(cacheDir, "save-$id-${System.nanoTime()}") // 同一本存兩次也不會撞
             val why = try {
                 val j = JSONObject(NativeNook.saveBook(id, tmp.path))
                 if (j.has("error")) j.optString("error")
@@ -3085,7 +3177,14 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     }
 
     /** 等 1.5 秒沒再翻頁才送位置（跟桌面一樣） */
-    private val flushLater = Runnable { net.execute { NativeNook.flush()?.let { Log.w(TAG, "進度沒存到：$it") } } }
+    private val flushLater = Runnable { flushRead() }
+
+    /** 送出讀到哪；後端有更前一次的位置、這次的不存時說一聲。沒送成的 Rust 記在這台，之後補送 */
+    private fun flushRead() = net.execute {
+        val j = JSONObject(NativeNook.flush() ?: return@execute)
+        if (j.has("note")) ui.post { if (!isDestroyed && reading != null) toast(j.getString("note")) }
+        else Log.w(TAG, "進度沒存到：$j")
+    }
 
     /** 閱讀器主頁送來的訊息（Reader 已確認來源）；白名單檢查、存回後端都在 Rust */
     private fun onPage(body: String) {
@@ -3284,8 +3383,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 val b = shelfBook(id)
                 val kind = str(j, "kind")
                 if (b == null && kind == null) { toast("書架上沒有這本書"); return true }
-                // 書架上的格式跟連結的位置對不上（頁碼給了 EPUB）：開在上次讀到的地方
-                val from = str(j, "from")?.takeIf { b == null || b.optString("kind") == kind }
+                // 書架上的格式跟連結的位置對不上（頁碼給了 EPUB）：開在上次讀到的地方。原句沒有格式，哪種書都找
+                val from = str(j, "from")?.takeIf { b == null || kind == null || b.optString("kind") == kind }
                 openBookTab(b ?: JSONObject().put("id", id).put("title", "").put("kind", kind), from)
             }
             j.has("media") -> {
@@ -3745,6 +3844,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         top.addView(topBar(
             title("影音"),
             iconButton(R.drawable.ic_rss, "播客來源") { openPodcasts() }.apply { visibility = if (study == 0) View.VISIBLE else View.GONE },
+            iconButton(R.drawable.ic_list_checks, "整理名單") { wikiQueue.open(true) { loadMedia(quiet = true) } }.apply { visibility = if (study == 0) View.VISIBLE else View.GONE },
             iconButton(R.drawable.ic_refresh_cw, "重新整理") { when (study) { 0 -> loadMedia(); 1 -> loadQuiz(); else -> loadVocab() } },
         ))
         top.addView(segments(listOf("0" to "影音資料", "1" to "聽力測驗", "2" to "單字庫"), "$study") { setStudy(it.toInt()) }.apply {
@@ -3954,7 +4054,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun setStudy(i: Int) {
         study = i
         epList.setSelection(0); vocList.setSelection(0) // 分頁在最上面，換過去也從最上面看
-        wikiSpeaker?.stop()
+        hushWiki()
         when {
             i == 1 && quiz == null -> loadQuiz()
             i == 2 && voc == null -> loadVocab()
@@ -4063,7 +4163,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun quizAct(what: String, i: Int = 0) {
         val j = JSONObject(NativeNook.quizDo(what, i))
         if (j.has("stage")) { quiz = j; quizNote = null } else quizNote = j.optString("error")
-        if (what != "answer" || j.optString("stage") == "done") wikiSpeaker?.stop()
+        if (what != "answer" || j.optString("stage") == "done") hushWiki()
         render()
     }
 

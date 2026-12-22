@@ -96,6 +96,39 @@ pub fn parse(link: &str) -> Option<Clip> {
     Some(Clip { path, from, to })
 }
 
+/// 聲波圖畫幾條：手機窄的那條也分得開
+pub const BARS: usize = 120;
+
+/// 逐句剪好的小檔（`…/say/….mp3`，幾秒鐘）：播的時候畫聲波圖。整集的原檔幾十分鐘，不畫（同網頁 wikiWave）
+pub fn is_line(link: &str) -> bool {
+    parse(link).is_some_and(|c| {
+        let mut p = c.path.rsplit('/');
+        p.next().is_some_and(|f| f.len() > 4 && f.ends_with(".mp3")) && p.next() == Some("say")
+    })
+}
+
+/// s16le 單聲道 → `n` 條聲波的高度（0–1，最大聲的那條是 1；整段沒聲音全是 0）
+pub fn bars(pcm: &[u8], n: usize) -> Vec<f32> {
+    let s = pcm.as_chunks::<2>().0;
+    let mut out: Vec<f32> = (0..n)
+        .map(|i| {
+            let part = &s[i * s.len() / n..(i + 1) * s.len() / n];
+            let top = part.iter().map(|&b| i16::from_le_bytes(b).unsigned_abs());
+            top.max().unwrap_or(0) as f32
+        })
+        .collect();
+    let top = out.iter().copied().fold(0., f32::max);
+    if top > 0. {
+        out.iter_mut().for_each(|b| *b /= top);
+    }
+    out
+}
+
+/// 從 `at`（0–1）開始播要從第幾個 byte 起：對齊 s16，不會切在一個樣本中間
+pub fn byte_at(len: usize, at: f32) -> usize {
+    ((len / 2) as f64 * at.clamp(0., 1.) as f64) as usize * 2
+}
+
 /// 拿檔、解碼、切段：（取樣率, 單聲道 s16le 位元組，直接能播不用再複製）。背景執行緒叫
 pub fn clip(api: &Client, c: &Clip) -> Result<(u32, Vec<u8>)> {
     let resp = api.get(&c.path, &[])?;
@@ -245,6 +278,34 @@ mod tests {
         assert!(linkable("/wiki/a b.mp3#t=1,2"));
         assert!(!linkable("https://e.com/a.mp3"));
         assert!(!linkable("/wiki/a>.mp3"));
+    }
+
+    #[test]
+    fn 聲波圖_只畫逐句小檔() {
+        assert!(is_line("audio:/wiki/英語/say/t-1-2.mp3"));
+        assert!(is_line("audio:/static/say/a.mp3#t=1,2"));
+        for no in [
+            "audio:/wiki/英語/ep1.mp3",
+            "audio:/wiki/say/英語/ep1.mp3",
+            "audio:/wiki/英語/say/.mp3",
+            "say:go",
+        ] {
+            assert!(!is_line(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn 聲波圖_直條照最大聲的算_樣本比條數少也行() {
+        let pcm = |v: &[i16]| -> Vec<u8> { v.iter().flat_map(|s| s.to_le_bytes()).collect() };
+        assert_eq!(
+            bars(&pcm(&[0, 100, -200, 50, i16::MIN, 0]), 3),
+            [100. / 32768., 200. / 32768., 1.]
+        );
+        assert_eq!(bars(&pcm(&[0, 0]), 2), [0., 0.]);
+        assert_eq!(bars(&pcm(&[7]), 3).len(), 3);
+        assert_eq!(bars(&[], 2), [0., 0.]);
+        assert_eq!(byte_at(10, 0.5), 4);
+        assert_eq!((byte_at(10, -1.), byte_at(10, 2.)), (0, 10));
     }
 
     #[test]

@@ -22,6 +22,7 @@ use nook_core::api::{ApiError, Client};
 use nook_core::look::{mix, Figure};
 use nook_core::natasha::{self, BookAt, Line, Live, MediaAt, Seeing, Speech, TrendAt, WikiAt};
 use nook_core::reader::{self, At};
+use nook_core::spot::{opens, Source};
 use nook_core::{api::TrendRow, media, trend};
 use nook_draw::avatar::{AvatarState, Mood};
 
@@ -621,6 +622,7 @@ impl Root {
             from: ME.into(),
             body: text.clone(),
             at: None,
+            sources: Vec::new(),
         });
         n.scroll.scroll_to_bottom();
         let again = (mine, text.clone(), seeing.clone());
@@ -689,6 +691,7 @@ impl Root {
                     from: natasha::NATASHA.into(),
                     body,
                     at: None,
+                    sources: Vec::new(),
                 });
             }
         }
@@ -1260,7 +1263,7 @@ impl Root {
         use nook_core::cache::BookKind;
         use nook_core::spot::{parse, Spot};
         match parse(url) {
-            Some(Spot::Book { id, at }) => {
+            Some(Spot::Book { id, at, quote }) => {
                 let book = match &self.shelf {
                     crate::Shelf::Ready(l) => {
                         l.iter().find(|b| u64::try_from(b.id) == Ok(id)).cloned()
@@ -1283,7 +1286,8 @@ impl Root {
                 let title = book.map_or(String::new(), |b| b.title().to_owned());
                 // 頁碼給了 EPUB 這種對不上的：開在上次讀到的地方
                 let at = at.filter(|_| wants == Some(kind));
-                self.open(id, kind, title.into(), at, cx);
+                let seek = crate::Seek { quote, href: None };
+                self.open_at(id, kind, title.into(), at, seek, cx);
             }
             Some(Spot::Media { id, ms }) => self.open_media_at(id, ms, window, cx),
             Some(Spot::Chip { design, file, line }) => {
@@ -1323,8 +1327,10 @@ impl Root {
         let unpick = cx.listener(|r, _, _, _| r.wiki_unpick());
         let said = self.natasha_reading();
         let (follow, scroll) = (!self.natasha.away, &self.natasha.scroll);
-        let mut bubble = |i: usize, body: &str, hers: bool, replay: bool| {
-            let again = replay.then(|| {
+        // src 是 None：你自己打的，網址照樣點得開；其他誰寫的都只開出處裡有的
+        let mut bubble = |i: usize, body: &str, hers: bool, src: Option<&[Source]>, redo: bool| {
+            let sources = src.map(<[Source]>::to_vec);
+            let again = redo.then(|| {
                 let me = me.clone();
                 Button::new(("natasha-replay", i))
                     .xsmall()
@@ -1360,6 +1366,11 @@ impl Root {
                     window.refresh();
                 })
                 .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
+                // 模型寫的網址，不在出處裡的畫成一般字
+                .link(move |l, _| {
+                    let ok = sources.as_ref().is_none_or(|s| opens(&l.url, s));
+                    ok.then(|| l.clone())
+                })
                 .on_link_click(move |url, _, window, cx| {
                     let url = url.to_string();
                     let _ = me.update(cx, |r, cx| r.natasha_link(&url, window, cx));
@@ -1411,7 +1422,13 @@ impl Root {
             );
         }
         for (i, l) in n.lines.iter().enumerate() {
-            list = list.child(bubble(i, &l.body, l.hers(), can_replay && l.hers()));
+            list = list.child(bubble(
+                i,
+                &l.body,
+                l.hers(),
+                (l.from != ME).then_some(&l.sources[..]),
+                can_replay && l.hers(),
+            ));
         }
         // 寫完到存好的那則拿回來之間，片段先留著，不閃
         if n.sending || n.job.is_some() || !n.partial.is_empty() {
@@ -1420,7 +1437,7 @@ impl Root {
             } else {
                 n.partial.clone()
             };
-            list = list.child(bubble(n.lines.len(), &body, true, false));
+            list = list.child(bubble(n.lines.len(), &body, true, Some(&[]), false));
         }
         if let Some(l) = &n.looking {
             list = list.child(

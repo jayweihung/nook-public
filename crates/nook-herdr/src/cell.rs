@@ -117,7 +117,8 @@ pub fn claude(pid: u32, top: &[String], procs: &[Proc]) -> Option<Vec<String>> {
 }
 
 /// 有別台從 ssh 接進這台的 Herdr：`hc connect` 的上面有 sshd。機器清單只寫這台加了誰，看不到誰加了這台。
-/// 參數讀不到的（Windows 用管理員帳號接進來）也算。只認系統的 sshd；VPN 軟體自己帶的 ssh 服務（Linux 才有）認不出來。
+/// 參數讀不到的（Windows 用管理員帳號接進來）也算。只認系統的 sshd；VPN 軟體自己帶的 ssh 服務認不出來
+/// （Windows 沒有；Linux 和 Mac 獨立安裝的那種有）。
 /// `session` 是測試版指定的那個（別的 session 有人接不算）
 pub fn visited(procs: &[Proc], session: Option<&str>) -> bool {
     let from_ssh = |p: &Proc| {

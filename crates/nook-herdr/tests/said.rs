@@ -1,6 +1,6 @@
 //! 從對話紀錄找回答
 
-use nook_herdr::said::{answer, folder_name};
+use nook_herdr::said::{answer, cut_last, folder_name};
 use nook_herdr::Said;
 use serde_json::{json, Value};
 
@@ -13,9 +13,77 @@ fn says(kind: &str, text: &str, stop: Value) -> Value {
     json!({"type": "assistant", "isSidechain": false, "cwd": "/w",
         "message": {"stop_reason": stop, "content": [{"type": kind, "text": text, "thinking": text}]}})
 }
-fn read(rows: &[Value]) -> Option<Said> {
+fn both(rows: &[Value]) -> Option<(Said, Option<String>)> {
     let s: String = rows.iter().map(|r| format!("{r}\n")).collect();
     answer(s.as_bytes(), LINE, &|c| c == "/w")
+}
+fn read(rows: &[Value]) -> Option<Said> {
+    both(rows).map(|x| x.0)
+}
+
+/// Windows 上停在「可以讀嗎」時 Herdr 還說它在忙：看紀錄裡哪個工具沒有結果
+#[test]
+fn 等工具和被中斷看得出來() {
+    let tool = |id: &str| {
+        json!({"type": "assistant", "isSidechain": false, "cwd": "/w", "message":
+            {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": id, "name": "Read"}]}})
+    };
+    let got = |id: &str| {
+        json!({"type": "user", "isSidechain": false, "cwd": "/w", "message":
+            {"content": [{"type": "tool_result", "tool_use_id": id, "content": "x"}]}})
+    };
+    let wait = |rows: &[Value]| both(rows).unwrap().1;
+    let mut rows = vec![user(LINE), says("text", "先看", json!("tool_use"))];
+    assert_eq!(wait(&rows), None);
+    rows.extend([tool("a"), tool("b")]);
+    assert_eq!(wait(&rows).as_deref(), Some("a"));
+    rows.push(got("a"));
+    assert_eq!(wait(&rows).as_deref(), Some("b"));
+    rows.push(got("b"));
+    assert_eq!(both(&rows), Some((Said::Part("先看".into()), None)));
+    // 按 Esc 記的字（2.1.352–2.1.355 都是這樣）
+    for s in [
+        "[Request interrupted by user]",
+        "[Request interrupted by user for tool use]",
+    ] {
+        let mut stop = user("");
+        stop["message"]["content"] = json!([{"type": "text", "text": s}]);
+        assert_eq!(
+            both(&[user(LINE), tool("c"), stop.clone()]),
+            Some((Said::Cut("".into()), None))
+        );
+        rows.push(stop);
+        assert_eq!(read(&rows), Some(Said::Cut("先看".into())));
+        rows.pop();
+    }
+}
+
+/// 中斷之後又有新的一句，就不能當成閒著：她可能正停在「可以讀嗎」
+#[test]
+fn 中斷後面沒有別的才算閒著() {
+    let last = |rows: &[Value], more: &str| {
+        let s: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        cut_last((s + more).as_bytes(), LINE, &|c| c == "/w")
+    };
+    let cut = user("[Request interrupted by user]");
+    let mut rows = vec![user(LINE), says("text", "先看", json!("tool_use"))];
+    assert!(!last(&rows, ""));
+    // Claude 自己補的幾行、子代理的不算
+    let mut side = says("text", "子代理", json!("end_turn"));
+    side["isSidechain"] = json!(true);
+    rows.extend([cut, json!({"type": "last-prompt"}), side]);
+    assert!(last(&rows, "\n"));
+    let mut meta = user("別的程式送的");
+    meta["isMeta"] = json!(true);
+    for new in [
+        user("別的題目"),
+        meta,
+        says("text", "在讀", json!("tool_use")),
+        json!({"type": "queue-operation", "operation": "enqueue"}),
+    ] {
+        assert!(!last(&rows, &format!("{new}\n")), "{new}");
+    }
+    assert!(!last(&rows, "看不懂\n"));
 }
 
 #[test]

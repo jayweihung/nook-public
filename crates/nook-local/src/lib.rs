@@ -4,6 +4,7 @@
 //! 只讀選的資料夾裡的 `.md` 和圖：不跟捷徑、連結（Windows 的 junction 也算）跑出去，`.` 開頭的（.git、.env、.obsidian）不看。
 
 pub mod front;
+pub mod origin;
 pub mod sources;
 
 use std::collections::{BTreeMap, HashMap};

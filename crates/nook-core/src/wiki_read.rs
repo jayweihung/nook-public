@@ -315,6 +315,11 @@ fn day_num(day: &str) -> Option<i64> {
     Some(crate::trend::iso_ms(&format!("{day}T00:00"))?.div_euclid(DAY_MS))
 }
 
+/// 第幾天（[`taipei_day`]）是星期幾：日、一…六
+pub fn weekday(day: i64) -> &'static str {
+    ["四", "五", "六", "日", "一", "二", "三"][day.rem_euclid(7) as usize] // 1970-01-01 是星期四
+}
+
 /// 0 分、不到 1 分、18 分、3 小時 12 分
 pub fn duration(secs: u32) -> String {
     if secs == 0 {
@@ -376,6 +381,14 @@ impl History {
         self.books
             .iter()
             .find(|b| b.pages.iter().any(|x| x == p) || owns(b, p))
+    }
+
+    /// 書號是這個的原書（書庫的，不算影音）和它的書名
+    pub fn source_of(&self, id: &str) -> Option<(&Source, &str)> {
+        self.books.iter().find_map(|b| {
+            let s = b.source.as_ref()?;
+            (!s.is_video() && s.id == id).then_some((s, b.title.as_str()))
+        })
     }
 
     /// 照建議順序下一頁該讀哪頁；不在書裡、整本讀完是 None。人在的這頁當讀過
@@ -541,14 +554,31 @@ impl History {
 
 // ---- 回原書 ----
 
-/// 句子旁的 ↗ 換成的連結開頭（後面是百分比編碼的原句）
+/// 句子旁的 ↗ 換成的連結開頭（後面是 [`Quote`]：`書號:` 可有可無，再來是百分比編碼的原句）
 pub const QUOTE_URL: &str = "nook-quote:";
 
-/// 主張結尾的原句錨點 `<a class="src-anchor" data-q="原句">↗</a>` 換成 `[↗](<nook-quote:…>)`，
+/// 一個 ↗ 指的原句
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quote {
+    pub text: String,
+    /// 寫明是哪一本（別本書的主張併進這頁）的書號；沒有就是這頁所屬的書
+    pub book: Option<String>,
+}
+
+fn book_no(s: &str) -> bool {
+    (1..=9).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// 主張結尾的原句錨點 `<a class="src-anchor" data-q="原句" data-book="書號">↗</a>`（data-book 可有可無）
+/// 換成 `[↗](<nook-quote:…>)`，
 /// 再交給 [`crate::wiki::prepare`]（它會拿掉沒換的）；程式碼區塊不動
 pub fn quote_links(md: &str) -> String {
     let link = |a: &str| match attr(a, "data-q").map(unescape) {
-        Some(q) if !q.trim().is_empty() => format!("[↗](<{QUOTE_URL}{}>)", pct(q.trim())),
+        Some(q) if !q.trim().is_empty() => {
+            let book = attr(a, "data-book").filter(|b| book_no(b));
+            let book = book.map_or(String::new(), |b| format!("{b}:"));
+            format!("[↗](<{QUOTE_URL}{book}{}>)", pct(q.trim()))
+        }
         _ => String::new(),
     };
     split_fences(md)
@@ -562,12 +592,19 @@ pub fn quote_links(md: &str) -> String {
 }
 
 /// 點到的 ↗ → 原句
-pub fn link_quote(url: &str) -> Option<String> {
-    audio::percent_decode(url.strip_prefix(QUOTE_URL)?).filter(|q| !q.is_empty())
+pub fn link_quote(url: &str) -> Option<Quote> {
+    let rest = url.strip_prefix(QUOTE_URL)?;
+    // 原句裡的冒號編碼過，露在外面的只有書號後面那個
+    let (book, q) = match rest.split_once(':') {
+        Some((b, q)) if book_no(b) => (Some(b.to_owned()), q),
+        _ => (None, rest),
+    };
+    let text = audio::percent_decode(q).filter(|q| !q.is_empty())?;
+    Some(Quote { text, book })
 }
 
 /// 一段裡的每個 ↗：（在這段的幾分之幾, 原句）
-fn quotes(md: &str) -> Vec<(f32, String)> {
+fn quotes(md: &str) -> Vec<(f32, Quote)> {
     let mut out = Vec::new();
     let mut at = 0;
     while let Some(i) = md[at..].find(QUOTE_URL) {
@@ -626,7 +663,7 @@ pub fn explain_text(md: &str) -> String {
 /// 畫面上第一個露出來的 ↗ 的原句（↗ 在每條主張的結尾，所以就是正在讀的那條）；
 /// 畫面上沒有就用剛捲過去的最後一個。top、bottom 是（第幾段, 那段的幾分之幾）
 /// shortcut: 位置照字數估，一段裡圖或表格很多時會差一兩條；畫面元件給得出每個連結的位置再改
-pub fn quote_in_view(secs: &[Section], top: (usize, f32), bottom: (usize, f32)) -> Option<String> {
+pub fn quote_in_view(secs: &[Section], top: (usize, f32), bottom: (usize, f32)) -> Option<Quote> {
     let mut above = None;
     for (i, s) in secs.iter().enumerate().take(bottom.0 + 1) {
         for (f, q) in quotes(&s.md) {
@@ -1202,7 +1239,8 @@ mod tests {
         );
         assert_eq!(out.matches("[↗](<nook-quote:").count(), 1, "{out}");
         let q = quotes(&out);
-        assert_eq!(q[0].1, "A & “B”) >");
+        assert_eq!(q[0].1.text, "A & “B”) >");
+        assert_eq!(q[0].1.book, None);
         // 畫面的前處理過了還在，標題、目錄照舊
         let (md, ..) = crate::wiki::prepare(&out, &HashMap::new(), &HashMap::new());
         assert!(
@@ -1221,7 +1259,7 @@ mod tests {
             sec("沒有".into()),
             sec(l("3")),
         ];
-        let at = |t, b| quote_in_view(&s, t, b);
+        let at = |t, b| quote_in_view(&s, t, b).map(|q| q.text);
         assert_eq!(at((0, 0.), (1, 1.)).as_deref(), Some("1"));
         assert_eq!(at((0, 0.3), (1, 1.)).as_deref(), Some("2"));
         assert_eq!(
@@ -1231,6 +1269,36 @@ mod tests {
         );
         assert_eq!(at((1, 0.), (2, 1.)).as_deref(), Some("3"));
         assert_eq!(quote_in_view(&s[1..2], (0, 0.), (0, 1.)), None);
+    }
+
+    #[test]
+    fn 原句寫明別本書_帶著書號() {
+        let a = |book: &str| {
+            quote_links(&format!(
+                r#"一 <a class="src-anchor" data-q="12:30 開始"{book}>↗</a>"#
+            ))
+        };
+        let q = |md: String| quotes(&md).remove(0).1;
+        let want = |book: Option<&str>| Quote {
+            text: "12:30 開始".into(),
+            book: book.map(Into::into),
+        };
+        assert_eq!(q(a(r#" data-book="3403""#)), want(Some("3403")));
+        // 沒寫：這頁所屬的書；原句裡的「12:」不會看成書號
+        assert_eq!(q(a("")), want(None));
+        // 不像書號的不理
+        for bad in ["", "3403x", "1234567890", "../1"] {
+            assert_eq!(q(a(&format!(r#" data-book="{bad}""#))), want(None), "{bad}");
+        }
+
+        let h: History = serde_json::from_value(serde_json::json!({ "books": [
+            {"book": "a", "title": "影音", "source": {"kind": "video", "id": "7"}},
+            {"book": "b", "title": "乙", "source": {"kind": "book", "id": "7", "file_type": "pdf"}},
+        ]}))
+        .unwrap();
+        let (s, title) = h.source_of("7").unwrap();
+        assert_eq!((s.kind.as_str(), title), ("book", "乙"), "影音同號不算");
+        assert_eq!(h.source_of("8"), None);
     }
 
     #[test]

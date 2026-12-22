@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.AssetManager
 import android.util.Log
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -32,9 +33,10 @@ object Reader {
     const val ORIGIN = "https://$HOST"
     private const val TAG = "nook"
 
-    /** [look] 是頁面載好後換成 App 主題顏色的那句（nook-core 組的）；[onMessage] 在 UI 執行緒叫，收到的是閱讀器主頁送的訊息本文（白名單檢查在 Rust 的 NativeNook.message） */
+    /** [onGone]：網頁程序死了（記憶體不夠、書太大），這個 WebView 不能再用。沒接的話整個 App 跟著閃退。
+     * [look] 是頁面載好後換成 App 主題顏色的那句（nook-core 組的）；[onMessage] 在 UI 執行緒叫，收到的是閱讀器主頁送的訊息本文（白名單檢查在 Rust 的 NativeNook.message） */
     @SuppressLint("SetJavaScriptEnabled")
-    fun create(ctx: Context, look: String, onMessage: (String) -> Unit): WebView {
+    fun create(ctx: Context, look: String, onGone: (WebView) -> Unit, onMessage: (String) -> Unit): WebView {
         val assets = ctx.assets
         val loader = WebViewAssetLoader.Builder()
             .addPathHandler("/", WebViewAssetLoader.PathHandler { path -> asset(assets, path) })
@@ -56,6 +58,8 @@ object Reader {
                     Log.w(TAG, "擋下導覽 ${r.url.toString().take(200)}")
                     return true
                 }
+
+                override fun onRenderProcessGone(v: WebView, d: RenderProcessGoneDetail): Boolean { onGone(v); return true }
 
                 override fun onPageFinished(v: WebView, url: String) {
                     if (url.startsWith("$ORIGIN/reader.html")) v.evaluateJavascript(look, null)

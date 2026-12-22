@@ -6,12 +6,15 @@
 //! 底下的「範例」（chip/examples.rs）：教學案例整包下載到快取，同一條 chip_open 打開，有設計的可以直接送模擬。
 //! 原始碼（chip/src.rs）：模擬的設計的 .v／.sv 存到快取一樣走 chip_open；主控台點錯誤那行跳過去。
 
+mod decode;
 mod examples;
 mod gds;
 mod sch;
+mod scope;
 mod sim;
 mod src;
 mod tabs;
+mod trig;
 
 use examples::{explain, para, part};
 
@@ -23,7 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Disableable, Icon, Sizable};
+use gpui_kit::component::{Disableable, Icon, Selectable, Sizable};
 use gpui_kit::{
     canvas, div, prelude::*, rgb, AnyElement, App, Bounds, Context, FontWeight, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, RenderImage,
@@ -69,6 +72,8 @@ pub(crate) struct Chip {
     acc: f32,
     sim: sim::Sim,
     ex: examples::Examples,
+    trig: trig::Panel,
+    dec: decode::Panel,
     /// 模擬結果、範例的檔在快取裡叫 wave.fst 這種名字：記下好認的標題（adder · Icarus · 12/19 21:43）
     titles: HashMap<PathBuf, SharedString>,
     /// 打開原始碼時要亮哪一行（主控台點錯誤）：讀好的是這個檔才亮
@@ -94,10 +99,11 @@ impl Chip {
 
 /// 開著的檔
 enum Doc {
-    Wave(Opened),
+    Wave(Box<Opened>),
     Gds(gds::Gds),
     Sch(sch::Sch),
     Src(src::Src),
+    Scope(Box<scope::Scope>),
 }
 
 impl Doc {
@@ -107,6 +113,7 @@ impl Doc {
             Doc::Gds(g) => &g.path,
             Doc::Sch(s) => &s.path,
             Doc::Src(s) => &s.path,
+            Doc::Scope(s) => &s.path,
         }
     }
 }
@@ -136,6 +143,7 @@ enum Start {
     Ruler((f64, f64)),
     Gds(nook_core::gds::Rect),
     Sch(nook_core::sch::Camera),
+    Scope((f64, f64)),
 }
 
 /// 收的副檔名（.gds.gz core 不收）
@@ -158,7 +166,13 @@ struct Opened {
     sel: Option<SigId>,
     /// 書籤（按 M 在游標那裡加），照時間排
     marks: Vec<u64>,
+    /// 觸發的條件，全部成立才停；一條訊號一個（chip/trig.rs）
+    trigs: Vec<cw::Trig>,
+    /// 協定翻譯（chip/decode.rs）
+    dec: decode::Decode,
     view: Option<dw::WaveView>,
+    /// view 最下面幾列是翻譯出來的，不是勾的訊號
+    extra: usize,
     /// 波形那塊最上面是第幾個勾選的訊號（只算看得到的列）
     top: usize,
     /// view 是照多寬、多高（CSS 像素）算的
@@ -214,9 +228,17 @@ impl Opened {
         }
     }
 
+    /// 選起來那條在畫面上是第幾列（捲出畫面就 None）
+    fn sel_row(&self) -> Option<usize> {
+        let i = self.picked.iter().position(|&p| Some(p) == self.sel)?;
+        let r = i.checked_sub(self.top)?;
+        (r + self.extra < self.view.as_ref()?.rows.len()).then_some(r)
+    }
+
     /// 名字欄第 y 像素是哪個訊號
     fn row_sig(&self, y: f64) -> Option<SigId> {
-        let r = self.view.as_ref()?.row_at(y)?;
+        let v = self.view.as_ref()?;
+        let r = v.row_at(y).filter(|r| r + self.extra < v.rows.len())?;
         self.picked.get(self.top + r).copied()
     }
 }
@@ -345,6 +367,8 @@ impl Root {
         match ext.as_str() {
             "gds" => return self.chip_open_gds(path, cx),
             "sch" => return self.chip_open_sch(path, cx),
+            // 模擬機跑的示波器存在快取裡的（sim_scope）
+            "scope" => return self.chip_open_scope(path, cx),
             e if nook_core::eda::SRC_EXTS.contains(&e)
                 || nook_core::eda::MODEL_EXTS.contains(&e) =>
             {
@@ -404,7 +428,7 @@ impl Root {
                             None
                         }
                     });
-                    Doc::Wave(Opened {
+                    Doc::Wave(Box::new(Opened {
                         path,
                         wave: Arc::new(Mutex::new(w)),
                         tree,
@@ -419,11 +443,14 @@ impl Root {
                         radix,
                         sel,
                         marks: time.map(|t| t.marks).unwrap_or_default(),
+                        trigs: Vec::new(),
+                        dec: decode::Decode::default(),
                         view: None,
+                        extra: 0,
                         top: 0,
                         view_w: 0.,
                         view_h: 0.,
-                    })
+                    }))
                 });
                 r.chip_loaded(got, cx);
             });
@@ -551,11 +578,14 @@ impl Root {
     /// 波形那塊放得下幾列
     fn chip_fit(&self) -> usize {
         let h = f64::from(unpx(self.chip.area.get().size.height));
-        ((h - dw::AXIS_H) / dw::ROW_H).floor().max(0.) as usize
+        let extra = match &self.chip.cur {
+            Some(Doc::Wave(o)) => o.dec.count(),
+            _ => 0,
+        };
+        (((h - dw::AXIS_H) / dw::ROW_H).floor().max(0.) as usize).saturating_sub(extra)
     }
 
-    /// 跳到上／下一個變化（選起來的那條；沒選就勾的全部），游標移過去，跑出畫面就捲過去。
-    /// 在背景找：算畫面的那份可能正鎖著波形檔
+    /// 跳到上／下一個變化（選起來的那條；沒選就勾的全部）
     fn chip_edge(&mut self, fwd: bool, cx: &mut Context<Self>) {
         let Some(o) = self.chip.wave_mut() else {
             return;
@@ -566,6 +596,25 @@ impl Root {
         };
         // 沒游標：往後從畫面開頭找、往前從畫面尾巴找
         let from = o.cursor.unwrap_or(if fwd { o.win.0 } else { o.win.1 });
+        let none = if fwd {
+            "後面沒有變化了"
+        } else {
+            "前面沒有變化了"
+        };
+        self.chip_jump(move |w| w.edge(&ids, from, fwd), none, cx);
+    }
+
+    /// 在背景找一個時間（算畫面的那份可能正鎖著波形檔），找到就把游標移過去、跑出畫面就捲過去；
+    /// 沒有就寫 `none`
+    fn chip_jump(
+        &mut self,
+        find: impl FnOnce(&mut Wave) -> Result<Option<u64>, String> + Send + 'static,
+        none: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(o) = self.chip.wave_mut() else {
+            return;
+        };
         let wave = o.wave.clone();
         let mine = wave.clone();
         cx.spawn(async move |this, cx| {
@@ -575,7 +624,7 @@ impl Root {
                     let mut w = wave
                         .lock()
                         .map_err(|_| "波形檔壞了，請再開一次".to_string())?;
-                    w.edge(&ids, from, fwd)
+                    find(&mut w)
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
@@ -589,14 +638,7 @@ impl Root {
                         o.win = cw::show(o.win, t, o.range);
                         None
                     }
-                    Ok(None) => Some(
-                        if fwd {
-                            "後面沒有變化了"
-                        } else {
-                            "前面沒有變化了"
-                        }
-                        .into(),
-                    ),
+                    Ok(None) => Some(none.into()),
                     Err(e) => Some(e.into()),
                 };
                 c.note = note;
@@ -693,6 +735,7 @@ impl Root {
                 let Some(cam) = s.cam.as_mut() else { return };
                 cam.zoom_at(up, w / 2., h / 2.);
             }
+            Some(Doc::Scope(s)) => s.zoom(up, None),
             Some(Doc::Src(_)) | None => return,
         }
         self.chip_changed(cx);
@@ -706,13 +749,14 @@ impl Root {
             Some(Doc::Wave(o)) => o.win = cw::full_window(o.range),
             Some(Doc::Gds(g)) => g.fit(w, h),
             Some(Doc::Sch(s)) => s.fit(w, h),
+            Some(Doc::Scope(s)) => s.fit(),
             Some(Doc::Src(_)) | None => return,
         }
         self.chip_changed(cx);
     }
 
     /// 晶片頁的快捷鍵（同 GTKWave／Surfer 的習慣）：F 全部、+ − 縮放、← → 跳變化、↑ ↓ 選列、
-    /// Shift＋↑ ↓ 搬列、R 換進位、M 書籤、S 存視圖（#719 ⑤）、G 宣告、D 驅動（#719 ③）、Delete 拿掉這列、Esc 收第二條游標／取消選取
+    /// Shift＋↑ ↓ 搬列、R 換進位、M 書籤、T 觸發、N／Shift＋N 找下一次／上一次、S 存視圖（#719 ⑤）、G 宣告、D 驅動（#719 ③）、Delete 拿掉這列、Esc 收第二條游標／取消選取
     /// Tab／Shift＋Tab 換分頁；輸入框裡的 Tab 不動。攔下了回 true
     pub(crate) fn chip_tab_key(
         &mut self,
@@ -800,6 +844,8 @@ impl Root {
             "down" if wave => self.chip_sel_step(true, m.shift, cx),
             "r" if wave => self.chip_radix(cx),
             "m" if wave => self.chip_mark(cx),
+            "t" if wave => self.trig_toggle(cx),
+            "n" if wave => self.trig_find(!m.shift, cx),
             "s" if wave => self.sim_save_view(cx),
             "g" if wave => self.sim_trace(false, cx),
             "d" if wave => self.sim_trace(true, cx),
@@ -811,11 +857,12 @@ impl Root {
                 o.picked.retain(|&p| p != s);
                 self.chip_changed(cx);
             }
-            // 版圖收尺規、電路圖取消選的網路
+            // 版圖收尺規、電路圖取消選的網路、示波器收游標
             "escape" if !wave => {
                 let had = match self.chip.cur.as_mut() {
                     Some(Doc::Gds(g)) => g.ruler.take().is_some(),
                     Some(Doc::Sch(s)) => s.net.take().is_some(),
+                    Some(Doc::Scope(s)) => s.clear(),
                     _ => false,
                 };
                 if !had {
@@ -841,12 +888,14 @@ impl Root {
     pub(crate) fn chip_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sim_prepare(cx);
         self.ex_prepare(window, cx);
+        self.trig_prepare(window, cx);
+        self.dec_prepare(window, cx);
         self.chip_swap_gds(window);
         match self.chip.cur {
             Some(Doc::Wave(_)) => self.chip_prepare_wave(cx),
             Some(Doc::Gds(_)) => self.chip_prepare_gds(window, cx),
             Some(Doc::Sch(_)) => self.chip_prepare_sch(),
-            Some(Doc::Src(_)) | None => {}
+            Some(Doc::Src(_) | Doc::Scope(_)) | None => {}
         }
     }
 
@@ -864,8 +913,10 @@ impl Root {
         }
         c.busy = true;
         c.dirty = false;
-        // 只算放得下的那幾列
+        // 只算放得下的那幾列；翻譯的列固定在最下面
+        let (dec, scale) = (o.dec.done(), o.scale);
         let fit = ((f64::from(h) - dw::AXIS_H) / dw::ROW_H).floor().max(0.) as usize;
+        let fit = fit.saturating_sub(o.dec.count());
         let rows = cw::visible(o.picked.len(), o.top, fit);
         o.top = rows.start;
         let ids = o.picked[rows].to_vec();
@@ -879,11 +930,18 @@ impl Root {
                 .spawn(async move {
                     let mut wave =
                         (wave.lock()).map_err(|_| "波形檔壞了，請再開一次".to_string())?;
-                    let v = wave.view(&ids, &radix, win, plot, cursor);
-                    v.map(|v| dw::WaveView {
+                    let mut v = wave.view(&ids, &radix, win, plot, cursor)?;
+                    let extra = match (dec, scale) {
+                        (Some((d, p)), Some(s)) => d.view(p, s, win, plot, cursor),
+                        _ => Vec::new(),
+                    };
+                    let n = extra.len();
+                    v.rows.extend(extra);
+                    let v = dw::WaveView {
                         cursor2,
                         ..to_draw(v)
-                    })
+                    };
+                    Ok::<_, String>((v, n))
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
@@ -892,8 +950,9 @@ impl Root {
                 // 算的時候換了檔：丟掉
                 if let Some(o) = c.wave_mut().filter(|o| Arc::ptr_eq(&o.wave, &mine)) {
                     match got {
-                        Ok(v) => {
+                        Ok((v, extra)) => {
                             o.view = Some(v);
+                            o.extra = extra;
                             (o.view_w, o.view_h) = (w, h);
                         }
                         Err(e) => c.note = Some(e.into()),
@@ -1096,9 +1155,8 @@ impl Root {
                         (None, None) => vec![],
                     };
                     if let Some(name) = o.sel.and_then(|s| o.name(s)) {
-                        let i = o.sel.and_then(|s| o.picked.iter().position(|&p| p == s));
-                        let v = i
-                            .and_then(|i| i.checked_sub(o.top))
+                        let v = o
+                            .sel_row()
                             .and_then(|i| o.view.as_ref()?.rows.get(i)?.value.clone());
                         parts.push(match v {
                             Some(v) => format!("{name} = {v}"),
@@ -1108,7 +1166,7 @@ impl Root {
                     parts.push(format!("畫面 {} – {}", f(o.win.0), f(o.win.1)));
                     Some(parts.join("　｜　"))
                 },
-                "←→ 跳變化 · ↑↓ 選列 · Shift＋↑↓ 搬 · R 進位 · M 書籤 · F 全部 · ＋− 縮放 · Shift＋點第二條",
+                "←→ 跳變化 · ↑↓ 選列 · Shift＋↑↓ 搬 · R 進位 · M 書籤 · T 觸發 · F 全部 · ＋− 縮放 · Shift＋點第二條",
                 if o.picked.is_empty() {
                     ui::empty(Lucide::AudioLines, "勾左邊的訊號，這裡就畫出波形", None, t)
                         .into_any_element()
@@ -1125,6 +1183,11 @@ impl Root {
                 s.info(),
                 "滾輪縮放、拖曳平移、滑鼠停在元件上看參數、點導線看整個網路（Esc 取消） · F 全部 · ＋− 縮放",
                 self.chip_sch(s, cx),
+            ),
+            Doc::Scope(s) => (
+                Some(s.info()),
+                "滾輪縮放、拖曳平移、點一下放游標看電壓、Shift＋點第二條（Esc 收） · 左邊點一格放大到量的那段 · F 全部 · ＋− 縮放",
+                self.chip_scope(s, cx),
             ),
             Doc::Src(s) => (
                 Some(s.info()),
@@ -1145,7 +1208,7 @@ impl Root {
         // 波形畫滿勾的訊號要多高（多一列的空，放得下就不用捲）
         let wave_h = match d {
             Doc::Wave(o) if !o.picked.is_empty() => {
-                Some((dw::AXIS_H + (o.picked.len() + 1) as f64 * dw::ROW_H) as f32)
+                Some((dw::AXIS_H + (o.picked.len() + o.dec.count() + 1) as f64 * dw::ROW_H) as f32)
             }
             _ => None,
         };
@@ -1153,6 +1216,7 @@ impl Root {
             _ if about && !matches!(d, Doc::Src(_)) => None,
             Doc::Wave(o) => Some(self.chip_tree(o, t, cx)),
             Doc::Gds(g) => Some(self.chip_layers(g, t, cx)),
+            Doc::Scope(s) => Some(self.chip_measures(s, t, cx)),
             Doc::Sch(_) => None,
             Doc::Src(s) => self.sim_src_files(&s.path, t, cx),
         };
@@ -1161,6 +1225,7 @@ impl Root {
         let left_label = match d {
             Doc::Wave(_) => "訊號",
             Doc::Gds(_) => "圖層",
+            Doc::Scope(_) => "量測",
             _ => "檔案",
         };
         let has_left = left.is_some();
@@ -1320,6 +1385,14 @@ impl Root {
             .flex_col()
             .child(bar)
             .children(tabs)
+            .children(match d {
+                Doc::Wave(o) if !about && self.chip.trig.open => Some(self.trig_bar(o, t, cx)),
+                _ => None,
+            })
+            .children(match d {
+                Doc::Wave(o) if !about && self.chip.dec.open => Some(self.dec_bar(o, t, cx)),
+                _ => None,
+            })
             .child(
                 div()
                     .flex_1()
@@ -1407,8 +1480,16 @@ impl Root {
                         "左邊勾要看的訊號；模組那行的「全選」一次勾整組。點名字選起來，按住上下拖換順序。",
                     ))
                     .child(item(
+                        "觸發",
+                        "像邏輯分析儀那樣，等到某個條件才停。按上面的「觸發」，點一條訊號的名字，選它要等什麼（0、1、↑ 變 1 的那一刻、↓ 變 0 的那一刻，匯流排打一個值）；可以設好幾條，全部成立的那一刻游標才停。",
+                    ))
+                    .child(item(
+                        "翻譯",
+                        "晶片之間常用 UART、SPI、I2C 一個位元一個位元傳字。按上面的「翻譯」選哪一種，會照名字先猜哪條訊號是哪條線（不對就點訊號名字，再按那條線），翻出來的字畫在波形下面，有錯的是紅的。",
+                    ))
+                    .child(item(
                         "鍵盤",
-                        "← → 跳到上／下一個變化（選起來那條，沒選就全部），↑ ↓ 換選的列，R 換進位，M 在游標加書籤，S 存成這個設計的視圖（下次照這樣打開），G 跳到選的訊號在原始碼的宣告、D 跳到寫它的那行，F 看整段，＋ − 縮放。",
+                        "← → 跳到上／下一個變化（選起來那條，沒選就全部），↑ ↓ 換選的列，R 換進位，M 在游標加書籤，T 開觸發、N 找下一次（Shift＋N 上一次），S 存成這個設計的視圖（下次照這樣打開），G 跳到選的訊號在原始碼的宣告、D 跳到寫它的那行，F 看整段，＋ − 縮放。",
                     )),
             )
             .into_any_element()
@@ -1462,6 +1543,24 @@ impl Root {
                     .label(if marked { "拿掉書籤" } else { "書籤" })
                     .tooltip("在游標那裡加書籤，再按一次拿掉（M）")
                     .on_click(cx.listener(|r, _, _, cx| r.chip_mark(cx))),
+            )
+            .child(
+                Button::new("chip-trig")
+                    .ghost()
+                    .small()
+                    .label("觸發")
+                    .selected(self.chip.trig.open)
+                    .tooltip("等到某個條件才停：設好每條訊號要等什麼，游標跳到全部成立的那一刻（T）")
+                    .on_click(cx.listener(|r, _, _, cx| r.trig_toggle(cx))),
+            )
+            .child(
+                Button::new("chip-decode")
+                    .ghost()
+                    .small()
+                    .label("翻譯")
+                    .selected(self.chip.dec.open)
+                    .tooltip("UART、SPI、I2C 的線翻成字，畫在波形下面")
+                    .on_click(cx.listener(|r, _, _, cx| r.dec_toggle(cx))),
             )
             .children(self.sim_design_of_wave(&o.path).map(|d| {
                 Button::new("chip-save-view")
@@ -1521,9 +1620,7 @@ impl Root {
             rows: Vec::new(),
         });
         // 選取、書籤不用重算段，畫的時候才放進去
-        view.sel = (o.sel)
-            .and_then(|s| o.picked.iter().position(|&p| p == s))
-            .and_then(|i| i.checked_sub(o.top));
+        view.sel = o.sel_row();
         view.marks = (o.marks.iter().enumerate())
             .map(|(i, &m)| (m, format!("M{}", i + 1)))
             .collect();
@@ -1576,6 +1673,7 @@ impl Root {
                             Some(c) => Start::Sch(c),
                             None => return,
                         },
+                        Some(Doc::Scope(s)) => Start::Scope(s.win),
                         Some(Doc::Src(_)) => return,
                         None => return,
                     };
@@ -1617,6 +1715,9 @@ impl Root {
                     if let (false, Some(Doc::Sch(_))) = (d.moved, r.chip.cur.as_ref()) {
                         r.chip_pick_net(ev.position, cx);
                         return;
+                    }
+                    if let (false, Some(Doc::Scope(_))) = (d.moved, r.chip.cur.as_ref()) {
+                        return r.chip_scope_click(ev.position, ev.modifiers.shift, cx);
                     }
                     let Some(o) = r.chip.wave_mut() else { return };
                     if let Start::Row(s) = d.from {
@@ -1681,6 +1782,7 @@ impl Root {
                 let Some(cam) = s.cam.as_mut() else { return };
                 cam.zoom_at(up, x, y);
             }
+            Some(Doc::Scope(s)) if dy != 0. => s.zoom(up, Some((w, x))),
             _ => return,
         }
         self.chip_changed(cx);
@@ -1735,6 +1837,7 @@ impl Root {
                 cam.pan(dx, dy);
                 s.cam = Some(cam);
             }
+            (Doc::Scope(s), Start::Scope(win)) => s.drag(*win, dx, w),
             _ => return,
         }
         self.chip_changed(cx);

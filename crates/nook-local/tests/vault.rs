@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use nook_local::origin::{Origins, Spot};
 use nook_local::sources::{self, Kind, State};
 use nook_local::Vault;
 
@@ -238,4 +239,92 @@ fn 沒有表的清單自己開一張() {
     let s = fs::read_to_string(t.0.join("wiki/sources.md")).unwrap();
     assert!(s.starts_with("x\n\n| 名稱 |"), "{s}");
     assert_eq!(sources::load(&v).unwrap().len(), 1);
+}
+
+#[test]
+fn 檔案行號_找得到檔才變連結_只在清單的資料夾裡() {
+    let t = Tmp::new("origin");
+    t.put("src/calc/src/eval.c", "int a;\n\tint b;\u{202e}\n");
+    t.put("src/calc/手冊 1.pdf", "%PDF");
+    t.put("src/other/src/eval.c", "x");
+    t.put("src/other/only.c", "x");
+    t.put("src/calc/假的.pdf", "MZ");
+    t.put("src/calc/a.key", "x");
+    t.put("src/calc/.env.c", "x");
+    t.put("secret/key.c", "x");
+    let v = Vault::create(&t.0.join("wiki")).unwrap();
+    for d in ["calc", "other"] {
+        sources::add(&v, Kind::Code, &t.0.join("src").join(d), None).unwrap();
+    }
+    let o = Origins::new(&sources::load(&v).unwrap());
+    let m = |s: &str| o.mark("calc/eval", s);
+    let l = "[`src/eval.c:1-2`](<src:calc/src/eval.c#1-2>)";
+    assert_eq!(m("見src/eval.c:1-2。"), format!("見{l}。"));
+    assert_eq!(m("（`src/eval.c:1-2`）\n"), format!("（{l}）\n"));
+    assert_eq!(
+        m("`手冊 1.pdf 第 3 頁`"),
+        "[`手冊 1.pdf 第 3 頁`](<src:calc/手冊 1.pdf#3-3>)"
+    );
+    // 別的來源：只有一個有才算；寫了來源名的照寫的
+    assert!(m("only.c:1").contains("src:other/only.c#1-1"));
+    assert!(m("other/src/eval.c:1").contains("src:other/src/eval.c#1-1"));
+    assert_eq!(o.mark("index", "src/eval.c:1"), "src/eval.c:1");
+    let full = fs::canonicalize(t.0.join("src/calc/src/eval.c")).unwrap();
+    // 整條路徑：照清單裡寫的開頭
+    let whole = format!("`{}/src/eval.c:2`", sources::load(&v).unwrap()[0].path);
+    assert!(m(&whole).contains("src:calc/src/eval.c#2-2"));
+    assert!(m(r"src\eval.c:2").contains("src:calc/src/eval.c#2-2"));
+    // 不動的
+    for s in [
+        "```c\nsrc/eval.c:1\n```\n",
+        "[a](src/eval.c:1)",
+        "沒有這檔 src/no.c:1",
+        "../../secret/key.c:1",
+        "https://a.b:80 12:30",
+        "`src/eval.c`",
+        "src/eval.c:0",
+        "a.key:1",
+        ".env.c:1",
+        r"`\\\\host\\a\\b.c:1`",
+        "`C:/x/b.c:1`",
+        "/etc/hosts:1",
+    ] {
+        assert_eq!(m(s), s);
+    }
+    let s = o.open("src:calc/src/eval.c#2-9").unwrap();
+    assert_eq!((s.file.clone(), s.from, s.to, s.pdf()), (full, 2, 9, false));
+    assert_eq!(Origins::read(&s).unwrap(), ["int a;", "    int b;"]);
+    let long = Spot {
+        file: t.0.join("long.js"),
+        ..s
+    };
+    fs::write(&long.file, format!("短\n{}", "字".repeat(5000))).unwrap();
+    let got = Origins::read(&long).unwrap();
+    assert_eq!((got[0].as_str(), got[1].chars().count()), ("短", 2001));
+    assert!(got[1].ends_with('…'));
+    assert!(o.open("src:calc/手冊 1.pdf#3-3").unwrap().pdf());
+    assert!(!o.open("src:calc/假的.pdf#1-1").unwrap().pdf());
+    for s in [
+        "src:calc/../../secret/key.c#1-1",
+        "src:no/a.c#1-1",
+        "src:calc/src#1-1",
+        "wiki:calc",
+    ] {
+        assert_eq!(o.open(s), None, "{s}");
+    }
+    assert_eq!(
+        o.link("calc/eval", "src/eval.c", "").as_deref(),
+        Some("src:calc/src/eval.c#1-1")
+    );
+    assert_eq!(o.link("calc/eval", "src/gone.c", "3"), None);
+    assert!(o.has("calc/eval") && !o.has("別的"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(t.0.join("secret/key.c"), t.0.join("src/calc/k.c")).unwrap();
+        assert_eq!(o.open("src:calc/k.c#1-1"), None);
+        // 指到自己裡面的也不跟；資料夾是捷徑一樣
+        std::os::unix::fs::symlink(t.0.join("src/calc/src"), t.0.join("src/calc/s2")).unwrap();
+        assert_eq!(o.open("src:calc/s2/eval.c#1-1"), None);
+        assert_eq!(m("s2/eval.c:1"), "s2/eval.c:1");
+    }
 }

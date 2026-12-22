@@ -112,6 +112,31 @@ impl Desk {
         };
         Asked::write(&self.root, &q).unwrap()
     }
+    fn row(&self, text: &str) -> serde_json::Value {
+        json!({"type": "user", "isSidechain": false, "cwd": &self.root, "message": {"content": text}})
+    }
+    /// 問過一題、在那一格被中斷：等那題的，和它的紀錄檔
+    fn cut(&self) -> (Watch, PathBuf) {
+        let mut a = self.ask();
+        // 送之前那一格是閒著的
+        let now = fs::read_to_string(self.dir.join("out-get")).unwrap();
+        let idle = ["working", "blocked", "unknown"]
+            .iter()
+            .fold(now.clone(), |s, x| s.replace(x, "idle"));
+        self.put("get", &idle);
+        let c = self.herdr().send(&mut a, false).unwrap();
+        self.put("get", &now);
+        fs::remove_file(self.dir.join("log")).unwrap();
+        let logs = self.dir.join("projects");
+        let to = logs.join(nook_herdr::said::folder_name(&self.root.to_string_lossy()));
+        fs::create_dir_all(&to).unwrap();
+        let f = to.join("a.jsonl");
+        let stop = "[Request interrupted by user for tool use]";
+        fs::write(&f, format!("{}\n{}\n", self.row(&a.line()), self.row(stop))).unwrap();
+        let mut w = Watch::at(&logs, &self.root, &c, &a);
+        assert_eq!(w.poll(), Said::Cut("".into()));
+        (w, f)
+    }
     fn try_send(&self, anyway: bool) -> Result<nook_herdr::Cell, Stop> {
         self.herdr().send(&mut self.ask(), anyway)
     }
@@ -212,6 +237,10 @@ fn 一項不對就不送() {
         fs::write(d.dir.join(format!("fail-{cmd}")), "").unwrap();
         no(&d, true);
     }
+    // Herdr 不收那一句：不說成 hc 叫不動
+    let d = Desk::new();
+    fs::write(d.dir.join("fail-send"), "").unwrap();
+    assert!(matches!(d.try_send(false), Err(Stop::Other(s)) if s.contains("收不了話")));
     // office.conf 在但讀不到（是資料夾）
     let d = Desk::new();
     fs::create_dir(d.dir.join("office.conf")).unwrap();
@@ -226,7 +255,61 @@ fn 一項不對就不送() {
                 .replace("idle", state),
         );
         assert_eq!(no(&d2, true) == Stop::Busy, want, "{state}");
+        // 看過它被中斷、之後沒再做別的：一直說在忙也送；停下來問、別格的不算
+        let (w, _) = d2.cut();
+        let mut h = d2.herdr();
+        h.cut = Some(("t6".into(), w.clone()));
+        assert!(h.send(&mut d2.ask(), false).is_err());
+        h.cut = Some(("t5".into(), w));
+        assert_eq!(h.send(&mut d2.ask(), false).is_ok(), want, "{state}");
     }
+}
+
+/// 中斷後使用者在那一格問了別的，可能正停在「可以讀嗎」：送過去的 Enter 會替他按同意
+#[test]
+fn 中斷後又有動靜就不送() {
+    use std::io::Write;
+    let busy = |d: &Desk, w: &Watch| {
+        let got = fs::read_to_string(d.dir.join("out-get")).unwrap();
+        d.put("get", &got.replace("idle", "working"));
+        let mut h = d.herdr();
+        h.cut = Some(("t5".into(), w.clone()));
+        let got = h.send(&mut d.ask(), false).err();
+        (got, d.sent())
+    };
+    let (yes, no) = ((None, 1), (Some(Stop::Busy), 0));
+    // Claude 自己補的一行、更早的對話檔：照送
+    let d = Desk::new();
+    let (w, f) = d.cut();
+    let mut add = fs::OpenOptions::new().append(true).open(&f).unwrap();
+    writeln!(add, "{}", json!({"type": "last-prompt"})).unwrap();
+    let old = fs::File::create(f.with_file_name("old.jsonl")).unwrap();
+    let hour = std::time::Duration::from_secs(3600);
+    old.set_modified(std::time::SystemTime::now() - hour)
+        .unwrap();
+    assert_eq!(busy(&d, &w), yes);
+    // 同一個對話又有新的一句
+    let d = Desk::new();
+    let (w, f) = d.cut();
+    let mut add = fs::OpenOptions::new().append(true).open(&f).unwrap();
+    writeln!(add, "{}", d.row("別的題目")).unwrap();
+    assert_eq!(busy(&d, &w), no);
+    // 最後一行還在寫
+    let d = Desk::new();
+    let (w, f) = d.cut();
+    let mut add = fs::OpenOptions::new().append(true).open(&f).unwrap();
+    write!(add, "{{\"type\":\"us").unwrap();
+    assert_eq!(busy(&d, &w), no);
+    // 換了新對話
+    let d = Desk::new();
+    let (w, f) = d.cut();
+    fs::write(f.with_file_name("new.jsonl"), "").unwrap();
+    assert_eq!(busy(&d, &w), no);
+    // 紀錄檔不見了
+    let d = Desk::new();
+    let (w, f) = d.cut();
+    fs::remove_file(f).unwrap();
+    assert_eq!(busy(&d, &w), no);
 }
 
 #[test]

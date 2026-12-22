@@ -2,6 +2,7 @@
 //! 家裡一筆都不連：這個 crate 沒有連網的套件，只跑 `hc` 的 ls、get、send、machine ls 四種。
 //! 內容可能是公司的文件，錯誤訊息只給畫面看，不寫 log。
 
+pub mod access;
 pub mod ask;
 pub mod cell;
 pub mod hc;

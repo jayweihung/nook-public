@@ -305,6 +305,9 @@ pub struct Line {
     pub body: String,
     #[serde(default)]
     pub at: Option<String>,
+    /// 出處：回答裡的 https 只有這些點得開（[`crate::spot::opens`]）
+    #[serde(default, deserialize_with = "crate::api::lenient")]
+    pub sources: Vec<crate::spot::Source>,
 }
 
 impl Line {
@@ -889,6 +892,7 @@ mod tests {
             from: from.into(),
             body: "x".into(),
             at: None,
+            sources: Vec::new(),
         };
         assert!(no_reply(&[l("jay")], ""));
         assert!(no_reply(&[], " "));

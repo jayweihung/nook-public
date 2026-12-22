@@ -288,8 +288,13 @@ impl Hot {
             self.prefs.mark_all(&self.list.rows);
         }
         self.save();
-        if let Some(p) = file(Saved::FILE) {
-            let _ = self.saved.save(&p); // 存不進去只是離線時看不到
+        self.keep();
+    }
+
+    /// 離線時先看的那份存起來；存不進去只是離線時看不到。登出後不寫（同 [`Hot::save`]）
+    fn keep(&self) {
+        if let Some(p) = file(Saved::FILE).filter(|_| api().is_ok()) {
+            let _ = self.saved.save(&p);
         }
     }
 
@@ -925,6 +930,10 @@ fn flush() -> Result<(), ApiError> {
                 .outbox
                 .retain(|x| !got.sent.contains(x) && !got.refused.iter().any(|(y, _)| y == x));
             h.save();
+            if !got.sent.is_empty() {
+                h.saved.sent(&got.sent);
+                h.keep();
+            }
             let left = h.prefs.outbox.len();
             h.sync_note = match (&got.failed, got.refused.first()) {
                 (Some(e), _) => Some(format!("還有 {left} 筆改動沒存上，下次重新整理再送：{e}")),

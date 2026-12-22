@@ -1,16 +1,21 @@
 //! Natasha 回答裡點回原處的連結（#778；寫法定在她的角色檔，跟 `wiki:` 連結一起用）：
-//! `book:<書 id>#p=<頁>`、`book:<書 id>#cfi=<epubcfi(…)>`、`media:<影片 id>@<毫秒>`、`chip:<設計>/<檔>#L<行>`。
+//! `book:<書 id>#p=<頁>`、`book:<書 id>#cfi=<epubcfi(…)>`、`book:<書 id>#q=<原句>`、`media:<影片 id>@<毫秒>`、`chip:<設計>/<檔>#L<行>`。
 //! 這裡只拆字，開哪一頁由桌面和手機自己接。字是模型寫的：格式不對的一律不認，點了不動。
 
 use crate::audio::percent_decode;
 use crate::reader::{location_at, At};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Spot {
     /// Wiki 頁：`wiki:<slug>`，或老師回答裡寫的網頁網址 `/engine/wiki?path=<slug>`
     Wiki(String),
-    /// `at` 沒有就開在上次讀到的地方
-    Book { id: u64, at: Option<At> },
+    /// `at` 沒有就開在上次讀到的地方；`quote` 是書裡的一句原文，開書後由閱讀器找
+    Book {
+        id: u64,
+        at: Option<At>,
+        quote: Option<String>,
+    },
     /// `ms` 沒有就從上次聽到的地方
     Media { id: String, ms: Option<i64> },
     /// `file` 是設計裡的路徑；行從 1 起
@@ -23,7 +28,7 @@ pub enum Spot {
 
 const WEB_WIKI: &str = "/engine/wiki?path=";
 
-/// 連結 → App 裡的哪裡；不是這幾種、格式不對是 None。老師的回答只開這裡認得的，模型寫的網址不帶人出去（同網頁）
+/// 連結 → App 裡的哪裡；不是這幾種、格式不對是 None。外面的網址開不開看 [`opens`]
 pub fn parse(url: &str) -> Option<Spot> {
     let url = percent_decode(url)?;
     if let Some(slug) = crate::wiki::link_slug(&url).or_else(|| url.strip_prefix(WEB_WIKI)) {
@@ -31,7 +36,11 @@ pub fn parse(url: &str) -> Option<Spot> {
     }
     if let Some(rest) = url.strip_prefix("book:") {
         let (id, at) = cut(rest, '#');
-        let at = match at {
+        let quote = at.and_then(|a| a.strip_prefix("q=")).map(str::trim);
+        if quote == Some("") {
+            return None;
+        }
+        let at = match at.filter(|_| quote.is_none()) {
             None => None,
             Some(a) => {
                 let loc = match a.strip_prefix("cfi=") {
@@ -44,7 +53,11 @@ pub fn parse(url: &str) -> Option<Spot> {
         return digits(id)
             .then(|| id.parse().ok())
             .flatten()
-            .map(|id| Spot::Book { id, at });
+            .map(|id| Spot::Book {
+                id,
+                at,
+                quote: quote.map(Into::into),
+            });
     }
     if let Some(rest) = url.strip_prefix("media:") {
         let (id, ms) = cut(rest, '@');
@@ -84,6 +97,25 @@ pub fn parse(url: &str) -> Option<Spot> {
     })
 }
 
+/// 回答的出處（後端只放那一輪工具真的讀過、回答裡也寫到的 https）；標題畫面用不到不收
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct Source {
+    pub url: String,
+}
+
+/// 回答裡的這個連結做不做成可點的：外面的網址要在 `sources` 裡（整串一樣）而且是 https，不然畫成一般字；
+/// App 裡的（`wiki:`、`book:` 這些）照舊
+pub fn opens(url: &str, sources: &[Source]) -> bool {
+    let is = |p: &str| {
+        url.get(..p.len())
+            .is_some_and(|u| u.eq_ignore_ascii_case(p))
+    };
+    if is("https://") {
+        return sources.iter().any(|s| s.url == url);
+    }
+    !is("http://")
+}
+
 fn cut(s: &str, at: char) -> (&str, Option<&str>) {
     s.split_once(at).map_or((s, None), |(a, b)| (a, Some(b)))
 }
@@ -98,7 +130,13 @@ mod tests {
 
     #[test]
     fn 四種連結() {
-        let book = |id, at| Some(Spot::Book { id, at });
+        let book = |id, at| {
+            Some(Spot::Book {
+                id,
+                at,
+                quote: None,
+            })
+        };
         assert_eq!(parse("book:12#p=34"), book(12, Some(At::Page(34))));
         assert_eq!(parse("book:12"), book(12, None));
         let cfi = "epubcfi(/6/4[id/9]!/4/2[x],/3:7,/3:9)";
@@ -136,6 +174,25 @@ mod tests {
         );
     }
 
+    // mutation：q= 當成不認得的位置 → 點書的原句沒反應
+    #[test]
+    fn 書裡的原句() {
+        let q = |s: &str| {
+            Some(Spot::Book {
+                id: 12,
+                at: None,
+                quote: Some(s.into()),
+            })
+        };
+        assert_eq!(
+            parse("book:12#q=%E5%8E%9F%E5%8F%A5%20100%25%20%23%E4%B8%80"),
+            q("原句 100% #一")
+        );
+        assert_eq!(parse("book:12#q=  a = b "), q("a = b"));
+        assert_eq!(parse("book:12#q=%20"), None);
+        assert_eq!(parse("book:x#q=a"), None);
+    }
+
     // mutation：拿掉網頁網址那半 → 老師回答裡的 Wiki 連結點了沒反應
     #[test]
     fn wiki_頁() {
@@ -146,6 +203,28 @@ mod tests {
             wiki("科技/a")
         );
         assert_eq!(parse("/engine/wiki?path="), None);
+    }
+
+    // mutation：不看清單 → 模型寫的網址點得出去
+    #[test]
+    fn 外面的網址只開出處裡有的() {
+        let s: Vec<Source> = serde_json::from_str(
+            r#"[{"title":"甲","url":"https://a.com/x?p=1&q=2"},{"title":"乙","url":"http://b.com"}]"#,
+        )
+        .unwrap();
+        assert!(opens("https://a.com/x?p=1&q=2", &s));
+        for bad in [
+            "https://a.com/x",
+            "https://a.com/x?p=1&q=2#y",
+            "HTTPS://evil.com",
+            "http://b.com",
+        ] {
+            assert!(!opens(bad, &s), "{bad}");
+        }
+        assert!(!opens("https://a.com/x?p=1&q=2", &[]), "沒有出處：都不開");
+        for own in ["wiki:科技/a", "book:12#p=3", "/engine/wiki?path=a"] {
+            assert!(opens(own, &[]), "{own}");
+        }
     }
 
     #[test]
@@ -161,7 +240,7 @@ mod tests {
             "book:1#p=0",
             "book:1#p=abc",
             "book:1#cfi=/6/4",
-            "book:1#q=2",
+            "book:1#x=2",
             "book:1#cfi=12",
             "media:",
             "media:a b@1",

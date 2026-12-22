@@ -83,8 +83,16 @@ fn store() -> KeyStore {
     }
 }
 
+/// 正式版也認：測「沒有登入」時不讀系統保管裡的金鑰，也不能登入（不會蓋掉它）
+fn no_login() -> bool {
+    std::env::var_os("NOOK_NO_LOGIN").is_some()
+}
+
 /// 存著的金鑰。debug build 可以用 `NOOK_TOKEN` 直接給（測假後端用）
 pub fn saved() -> Option<Token> {
+    if no_login() {
+        return None;
+    }
     #[cfg(debug_assertions)]
     if let Ok(t) = std::env::var("NOOK_TOKEN") {
         return Some(Token(t));
@@ -153,6 +161,9 @@ pub fn retire(old: &nook_core::api::Client) -> Result<(), String> {
 
 /// 綁回呼的埠、組瀏覽器要開的網址
 pub fn start() -> Result<(Pkce, TcpListener, String), String> {
+    if no_login() {
+        return Err("這次是用 NOOK_NO_LOGIN 開的，不能登入".into());
+    }
     let p = Pkce::new();
     let l = qt_auth::listen_on(PORT).map_err(|e| e.to_string())?;
     let url = qt_auth::authorize_url_for(CLIENT, &site(), &p, DEVICE);

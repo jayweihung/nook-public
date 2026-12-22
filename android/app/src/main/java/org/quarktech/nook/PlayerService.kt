@@ -101,9 +101,9 @@ class PlayerService : MediaSessionService() {
             val u = runCatching { JSONObject(NativeNook.mediaUrl()).optString("url") }.getOrDefault("")
             ui.post {
                 if (u.isEmpty() || p.currentMediaItem?.mediaId != item.mediaId) return@post
+                // 不叫 play()：本來在播的會自己接著播，暫停時斷線的就照樣停著
                 p.setMediaItem(item.buildUpon().setUri(u).build(), pos)
                 p.prepare()
-                p.play()
             }
         }
     }

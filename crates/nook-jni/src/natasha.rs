@@ -43,7 +43,7 @@ pub fn forget() {
 
 fn lines(chat: &[Line]) -> Value {
     chat.iter()
-        .map(|l| json!({ "mine": !l.hers(), "body": l.body }))
+        .map(|l| json!({ "mine": !l.hers(), "body": l.body, "sources": l.sources }))
         .collect()
 }
 
@@ -617,7 +617,8 @@ mod tests {
             notes: vec![],
             marks: vec![],
             unsent: None,
-            hold: false,
+            keep: Default::default(),
+            missing: None,
             kind: nook_core::cache::BookKind::Epub,
             linked: Default::default(),
             at: Some(At::Cfi("epubcfi(/6/4)".into())),

@@ -11,6 +11,7 @@ import org.json.JSONObject
 /**
  * Wiki 每日複習卡（#757，同電腦版 wiki/read.rs 的複習）：牌堆、評分、復原在 nook-jni review.rs（規則 nook_core::wiki_read），
  * 這裡只畫一張卡和評分鈕、記翻面。章卡、單字卡先想再翻面；劃線卡直接看原句。
+ * 同一塊上面切到「閱讀紀錄」，那邊在 ReadLog.kt。
  */
 internal class Review(private val act: NookActivity) {
     /** wikiReview／wikiGrade／wikiUndo 回的；null 是還沒拿 */
@@ -28,10 +29,15 @@ internal class Review(private val act: NookActivity) {
     /** 今天還剩幾張（頁首那顆鈕旁邊寫）；還沒拿是 0 */
     val left get() = doc?.optInt("left") ?: 0
 
-    fun reset() { epoch++; doc = null; busy = false; flipped = false; note = null }
+    /** 切在「閱讀紀錄」 */
+    var log = false
+        private set
+    private val readLog = ReadLog(act)
+
+    fun reset() { log = false; readLog.reset(); epoch++; doc = null; busy = false; flipped = false; note = null }
 
     /** 打開：每次重拿今天的（隔天就是新的一輪） */
-    fun open() = ask { NativeNook.wikiReview() }
+    fun open() = if (log) readLog.open() else ask { NativeNook.wikiReview() }
 
     private fun ask(call: () -> String) {
         if (busy || !act.signedIn) return
@@ -53,6 +59,9 @@ internal class Review(private val act: NookActivity) {
 
     /** 頁首（Wiki 的標題列、搜尋框）放最上面，跟著一起捲 */
     fun view(head: LinearLayout): View {
+        head.addView(act.segments(listOf("review" to "每日複習", "log" to "閱讀紀錄"), if (log) "log" else "review") { log = it == "log"; open(); act.render() },
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(12)) })
+        if (log) return readLog.view(head)
         val d = doc
         note?.let { head.addView(text(it, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }) }
         if (d == null) {

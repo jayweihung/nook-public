@@ -268,6 +268,53 @@ impl LibraryList {
     pub fn left(&self) -> usize {
         self.total.saturating_sub(self.page * LIBRARY_PAGE)
     }
+
+    /// 剛排進 Wiki 的那本：徽章先換上後端回的狀態
+    pub fn queued(&mut self, id: i64, status: &str) {
+        for b in self.books.iter_mut().filter(|b| b.id == id) {
+            b.wiki_status = Some(status.to_owned());
+        }
+    }
+
+    /// 有書在排隊、整理中的是哪幾頁（隔 [`media::WIKI_POLL_MS`] 只重拿這幾頁，不用整份重來）；空的就不用等
+    pub fn busy_pages(&self) -> Vec<usize> {
+        let mut v: Vec<usize> = (self.books.iter().enumerate())
+            .filter(|(_, b)| media::wiki_running(b.wiki_status.as_deref()))
+            .map(|(i, _)| i / LIBRARY_PAGE + 1)
+            .collect();
+        v.dedup();
+        v
+    }
+
+    /// 重拿的那頁：只換手上有的書的 Wiki 狀態，書的順序和本數不動
+    pub fn refresh(&mut self, p: LibraryPage) {
+        for n in p.items {
+            if let Some(b) = self.books.iter_mut().find(|b| b.id == n.id) {
+                b.wiki_status = n.wiki_status;
+                b.wiki_slug = n.wiki_slug;
+                b.wiki_progress = n.wiki_progress;
+                b.wiki_routed = n.wiki_routed;
+            }
+        }
+    }
+}
+
+/// 圖書館書卡第二行：「中階 · 技術分析、數學」。難度的字照後端的選單，不認得的寫原字
+pub fn library_sub(b: &LibraryBook, d: Option<&Domains>) -> String {
+    let level = b.level.as_deref().filter(|l| !l.is_empty()).map(|l| {
+        d.map_or_else(|| LEVELS.to_vec(), Domains::levels)
+            .iter()
+            .find(|(k, _)| *k == l)
+            .map_or(l, |(_, name)| name)
+            .to_owned()
+    });
+    let names: Vec<_> = b.domains.iter().map(|d| d.name.as_str()).collect();
+    let names = Some(names.join("、")).filter(|s| !s.is_empty());
+    level
+        .into_iter()
+        .chain(names)
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// 照分類分組（照網頁 groupBooksByDomain）：一本放進第一個分類，篩選選了某個分類時優先放進對得上的那個；
@@ -577,7 +624,52 @@ mod tests {
             ai_summary: Some(summary.to_owned()),
             domains: doms.iter().map(|d| dom(*d)).collect(),
             in_shelf: None,
+            wiki_status: None,
+            wiki_slug: None,
+            wiki_progress: None,
+            wiki_routed: None,
         }
+    }
+
+    #[test]
+    fn 圖書館的書_整理到_wiki_只重拿在排的那頁() {
+        let page = |ids: std::ops::Range<i64>| LibraryPage {
+            items: ids.map(|i| lib(i, "x", &[], "")).collect(),
+            total: 100,
+        };
+        let mut l = LibraryList::default();
+        l.add(page(0..50));
+        l.add(page(50..100));
+        assert!(l.busy_pages().is_empty());
+        l.queued(70, "pending");
+        assert_eq!(l.busy_pages(), [2]);
+        l.queued(3, "processing");
+        assert_eq!(l.busy_pages(), [1, 2]);
+        l.queued(3, "failed");
+        // 後端整理好了；那頁多一本新的，手上的不多不少
+        let mut p = page(50..101);
+        p.items[20].wiki_status = Some("done".into());
+        p.items[20].wiki_slug = Some("書摘/x.md".into());
+        l.refresh(p);
+        assert_eq!((l.books.len(), l.busy_pages().len()), (100, 0));
+        let b = l.books[70].as_book();
+        assert_eq!(wiki_badge(&b).as_deref(), Some("W ✓"));
+        assert_eq!(wiki_page(&b), Some("書摘/x"));
+        assert!(!can_ingest(&b) && can_ingest(&l.books[3].as_book()));
+        assert_eq!(b.save_name(), "x.pdf");
+    }
+
+    #[test]
+    fn 圖書館書卡寫難度和分類() {
+        let mut b = lib(1, "x", &[], "");
+        assert_eq!(library_sub(&b, None), "");
+        b.level = Some("intermediate".into());
+        assert_eq!(library_sub(&b, None), "中階");
+        b.domains = vec![dom(11), dom(2)];
+        let names = format!("{}、{}", b.domains[0].name, b.domains[1].name);
+        assert_eq!(library_sub(&b, None), format!("中階 · {names}"));
+        b.level = Some("guru".into());
+        assert_eq!(library_sub(&b, None), format!("guru · {names}"));
     }
 
     #[test]

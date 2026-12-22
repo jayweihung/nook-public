@@ -174,6 +174,15 @@ impl Root {
             if !show {
                 continue;
             }
+            let _ = this.update(cx, |r, cx| r.refresh_shelf(cx));
+        })
+        .detach();
+    }
+
+    /// 重拿書單，換掉徽章（畫面不閃、拿不到就留著舊的）
+    pub(crate) fn refresh_shelf(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        cx.spawn(async move |this, cx| {
             let a = api.clone();
             let got = cx
                 .background_executor()
@@ -217,10 +226,11 @@ impl Root {
                     Ok(status) => {
                         if let Shelf::Ready(books) = &mut r.shelf {
                             if let Some(b) = books.iter_mut().find(|b| b.id == id) {
-                                b.wiki_status = Some(status);
+                                b.wiki_status = Some(status.clone());
                             }
                         }
                         r.poll_shelf_wiki(cx);
+                        r.catalog_queued(id, &status, cx);
                     }
                     Err(ApiError::Unauthorized) => r.expired(),
                     Err(e) => r.book_note(id, nook_core::media::act_error(&e), true, cx),
@@ -322,6 +332,7 @@ impl Root {
                 .tooltip("到 Anna 找書、匯入書庫")
                 .on_click(cx.listener(|r, _, window, cx| r.open_anna(window, cx)))
                 .into_any_element(),
+            crate::wiki_queue::button(false, cx).into_any_element(),
             Button::new("shelf-refresh")
                 .ghost()
                 .small()
@@ -683,6 +694,98 @@ impl Root {
             .into_any_element()
     }
 
+    /// 疊在封面上的：左上角 Wiki 徽章或「整理到 Wiki」、右下角下載。`file`：沒有書檔的不能整理、也沒得下載。
+    /// 書架和圖書館都用；封面那塊要設 `.group("book")`，按鈕滑過去才出來
+    pub(crate) fn book_marks(
+        &self,
+        b: &Book,
+        file: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let id = b.id;
+        let chip = self
+            .wiki_chip(
+                format!("book-wiki-{id}"),
+                shelf::wiki_badge(b),
+                shelf::wiki_page(b),
+                b.wiki_status.as_deref() == Some("done"),
+                shelf::wiki_routed(b),
+                t,
+                cx,
+            )
+            .map(|c| div().absolute().top(px(8.)).left(px(8.)).child(c));
+        // 還沒排進 Wiki 的書：左上角（排過的那裡是 W 徽章）滑過去出「整理到 Wiki」，送出中一直看得到
+        let ingest = (file && shelf::can_ingest(b)).then(|| {
+            let busy = self.shelf_ui.ingesting.contains(&id);
+            let btn = Button::new(("book-ingest", id as usize))
+                .xsmall()
+                .secondary()
+                .bg(rgb(t.card))
+                .icon(Lucide::NotebookPen)
+                .label(if busy {
+                    "排進去中…"
+                } else {
+                    "整理到 Wiki"
+                })
+                .loading(busy)
+                .accessibility_label(format!("把 {} 整理到 Wiki", b.title()))
+                .on_click(cx.listener(move |r, _, _, cx| {
+                    cx.stop_propagation();
+                    r.ingest_book(id, cx);
+                }));
+            div().absolute().top(px(8.)).left(px(8.)).child(if busy {
+                btn.into_any_element()
+            } else {
+                ui::reveal(btn, "book").into_any_element()
+            })
+        });
+        let save = file.then(|| {
+            let book = b.clone();
+            div()
+                .absolute()
+                .bottom(px(8.))
+                .right(px(8.))
+                .child(ui::reveal(
+                    Button::new(("book-save", id as usize))
+                        .small()
+                        .secondary()
+                        .bg(rgb(t.card))
+                        .icon(Lucide::Download)
+                        .tooltip("下載原檔")
+                        .accessibility_label(format!("下載 {}", b.title()))
+                        .on_click(cx.listener(move |r, _, _, cx| {
+                            // 在封面上面，按了不要順便開書
+                            cx.stop_propagation();
+                            r.save_book(&book, cx)
+                        })),
+                    "book",
+                ))
+        });
+        [chip, ingest, save]
+            .into_iter()
+            .flatten()
+            .map(IntoElement::into_any_element)
+            .collect()
+    }
+
+    /// 封面下面：排進 Wiki 的做到哪（前面還有幾件、已寫幾頁）、整理或下載的一句話
+    pub(crate) fn book_lines(&self, b: &Book, t: &Tokens) -> Vec<AnyElement> {
+        let line = |s: String, bad: bool| {
+            div()
+                .text_size(tx(12.))
+                .text_color(rgb(if bad { t.warn } else { t.muted }))
+                .child(s)
+                .into_any_element()
+        };
+        let note = self.shelf_ui.notes.get(&b.id);
+        shelf::wiki_step(b)
+            .map(|s| line(s, false))
+            .into_iter()
+            .chain(note.map(|(s, bad)| line(s.clone(), *bad)))
+            .collect()
+    }
+
     /// 一排書：封面站在層板上，書名和進度在層板下面
     fn shelf_row(&self, row: &[&Book], w: f32, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         div()
@@ -697,33 +800,6 @@ impl Root {
                     .gap(px(GAP))
                     .children(row.iter().map(|b| {
                         let book = (*b).clone();
-                        let file = book.clone();
-                        let id = b.id;
-                        // 還沒排進 Wiki 的書：左上角（排過的那裡是 W 徽章）滑過去出「整理到 Wiki」，送出中一直看得到
-                        let ingest = shelf::can_ingest(b).then(|| {
-                            let busy = self.shelf_ui.ingesting.contains(&id);
-                            let btn = Button::new(("book-ingest", id as usize))
-                                .xsmall()
-                                .secondary()
-                                .bg(rgb(t.card))
-                                .icon(Lucide::NotebookPen)
-                                .label(if busy {
-                                    "排進去中…"
-                                } else {
-                                    "整理到 Wiki"
-                                })
-                                .loading(busy)
-                                .accessibility_label(format!("把 {} 整理到 Wiki", b.title()))
-                                .on_click(cx.listener(move |r, _, _, cx| {
-                                    cx.stop_propagation();
-                                    r.ingest_book(id, cx);
-                                }));
-                            div().absolute().top(px(8.)).left(px(8.)).child(if busy {
-                                btn
-                            } else {
-                                ui::reveal(btn, "book")
-                            })
-                        });
                         div()
                             .id(("book", b.id as usize))
                             .group("book")
@@ -741,40 +817,7 @@ impl Root {
                                 cover_h(w),
                                 t,
                             ))
-                            .children(
-                                self.wiki_chip(
-                                    format!("book-wiki-{}", b.id),
-                                    shelf::wiki_badge(b),
-                                    shelf::wiki_page(b),
-                                    b.wiki_status.as_deref() == Some("done"),
-                                    shelf::wiki_routed(b),
-                                    t,
-                                    cx,
-                                )
-                                .map(|c| div().absolute().top(px(8.)).left(px(8.)).child(c)),
-                            )
-                            .children(ingest)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom(px(8.))
-                                    .right(px(8.))
-                                    .child(ui::reveal(
-                                        Button::new(("book-save", b.id as usize))
-                                            .small()
-                                            .secondary()
-                                            .bg(rgb(t.card))
-                                            .icon(Lucide::Download)
-                                            .tooltip("下載原檔")
-                                            .accessibility_label(format!("下載 {}", b.title()))
-                                            .on_click(cx.listener(move |r, _, _, cx| {
-                                                // 在封面上面，按了不要順便開書
-                                                cx.stop_propagation();
-                                                r.save_book(&file, cx)
-                                            })),
-                                        "book",
-                                    )),
-                            )
+                            .children(self.book_marks(b, true, t, cx))
                     })),
             )
             .child(board(t))
@@ -798,16 +841,7 @@ impl Root {
                             .child(book_title(b.title()))
                             .child(meta_line(b, t))
                             .children(progress_bar(b, t))
-                            // 排進 Wiki 的：前面還有幾件、已寫幾頁
-                            .children(shelf::wiki_step(b).map(|s| {
-                                div().text_size(tx(12.)).text_color(rgb(t.muted)).child(s)
-                            }))
-                            .children(self.shelf_ui.notes.get(&b.id).map(|(e, bad)| {
-                                div()
-                                    .text_size(tx(12.))
-                                    .text_color(rgb(if *bad { t.warn } else { t.muted }))
-                                    .child(e.clone())
-                            }))
+                            .children(self.book_lines(b, t))
                     })),
             )
             .into_any_element()

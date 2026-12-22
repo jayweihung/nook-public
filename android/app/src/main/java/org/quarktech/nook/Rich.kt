@@ -28,14 +28,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Natasha、老師的回答：nook-jni 的 rich.rs 切好一塊一塊（字、程式碼、表格），這裡照位置套字型，不經過 HTML */
-internal class Rich(private val act: NookActivity, /** 老師的回答：只開 App 裡的連結，不帶到外面（同網頁） */ private val inApp: Boolean = false) {
+internal class Rich(private val act: NookActivity, /** 回答的出處（lines、asks 帶的 sources）：外面的網址只有這些做成連結 */ private val sources: JSONArray? = null) {
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
 
     /** 排出來的每一塊字（表格是每一格），順序同 blocks；[mark] 照它標 */
     private val lines = mutableListOf<TextView>()
 
-    private fun blocks(md: String, from: Int = 0, to: Int = 0) = JSONObject(NativeNook.natashaRich(md, from, to)).optJSONArray("blocks") ?: JSONArray()
+    private fun blocks(md: String, from: Int = 0, to: Int = 0) = JSONObject(NativeNook.natashaRich(md, from, to, (sources ?: JSONArray()).toString())).optJSONArray("blocks") ?: JSONArray()
 
     /** 正在念的那句（md 的 byte 範圍）在排好的字上換底色，from＝to 是拿掉；回第一個標到的字和位置 */
     fun mark(md: String, from: Int, to: Int): Pair<TextView, Int>? {
@@ -124,9 +124,9 @@ internal class Rich(private val act: NookActivity, /** 老師的回答：只開 
         override fun updateDrawState(p: TextPaint) = updateMeasureState(p)
     }
 
-    /** wiki: 開那一頁，book:／media:／chip: 回那頁、那秒、那行，https 交給瀏覽器，其他不理（同桌面 natasha_link） */
+    /** wiki: 開那一頁，book:／media:／chip: 回那頁、那秒、那行，出處裡的 https 交給瀏覽器，其他不理（同桌面 natasha_link） */
     private inner class Link(private val url: String) : ClickableSpan() {
-        override fun onClick(v: View) { if (!act.openSpot(url) && !inApp) act.openLink(url) }
+        override fun onClick(v: View) { if (!act.openSpot(url)) act.openLink(url) }
     }
 
     private fun table(rows: JSONArray) = TableLayout(act).apply {

@@ -444,7 +444,7 @@ internal class Lesson(private val act: NookActivity) {
             addView(text("你問：${a.optString("q")}", 14f, col(R.color.fg), true))
             str(a, "quote")?.let { addView(text("指著：$it", 12f, col(R.color.muted))) }
             str(a, "forward")?.let { addView(text(it, 12f, col(R.color.accent))) }
-            Rich(act, inApp = true).fill(this, a.optString("words"), col(if (a.optBoolean("dim")) R.color.muted else R.color.fg))
+            Rich(act, a.optJSONArray("sources")).fill(this, a.optString("words"), col(if (a.optBoolean("dim")) R.color.muted else R.color.fg))
             if (a.optBoolean("fig")) askFigure(this, a.optLong("id"), v.optInt("at"))
             str(a, "figLine")?.let { addView(text(it, 12f, col(R.color.muted))) }
         })

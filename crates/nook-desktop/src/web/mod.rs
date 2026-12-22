@@ -79,6 +79,24 @@ pub fn video_inbox() -> async_channel::Receiver<VideoMsg> {
     video_chan().1.clone()
 }
 
+/// 網頁程序死了（多半是記憶體不夠被系統收掉）的是哪一頁
+fn gone_chan() -> &'static (async_channel::Sender<Kind>, async_channel::Receiver<Kind>) {
+    static C: OnceLock<(async_channel::Sender<Kind>, async_channel::Receiver<Kind>)> =
+        OnceLock::new();
+    C.get_or_init(async_channel::unbounded)
+}
+
+pub fn gone_inbox() -> async_channel::Receiver<Kind> {
+    gone_chan().1.clone()
+}
+
+/// 兩個平台共用：記一筆、告訴 App。頁面本身還能用，`load` 會開新的程序
+#[cfg(any(target_os = "macos", windows))]
+fn gone(kind: Kind) {
+    eprintln!("nook: {kind:?} 頁的網頁程序死了");
+    let _ = gone_chan().0.try_send(kind);
+}
+
 /// 視窗裡的哪一頁：閱讀器（書、報告，顯示出來）、播放器（影音的聲音，一直藏著）、熱門影片
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -161,14 +179,16 @@ const DEBUG_FILES: &[(&str, &[u8], &str)] = &[
 #[cfg(not(debug_assertions))]
 const DEBUG_FILES: &[(&str, &[u8], &str)] = &[];
 
-/// 頁面網址開頭（只認這裡來的導覽和訊息）。Windows 的 wry 把 `nook://app/` 換成 `https://nook.app/` 才攔得到。
+/// 頁面網址開頭（只認這裡來的導覽和訊息）。Windows 的 wry 把 `nook://<主機>/` 換成 `https://nook.<主機>/` 才攔得到；
+/// WebView2 攔到之前就會查網域、先連線，所以主機一定要是 localhost：`*.localhost` 不出這台。
+/// 原本的 `nook://app/` 會變成別人的網域，每次開 App 都連過去（#921）
 #[cfg(not(windows))]
 const PAGE: &str = "nook://app/";
 #[cfg(windows)]
-const PAGE: &str = "https://nook.app/";
+const PAGE: &str = "https://nook.localhost/";
 
 /// `nook://app/…` 換成這台網頁元件認的開頭（[`PAGE`]）；別的網址原樣留著，交給導覽檢查擋。
-/// wry 只在建立時幫第一個網址換，之後的 `load_url` 不換：Windows 上沒換就被 [`nav_allowed`] 擋下，書和報告整片空白
+/// 第一個網址和之後的 `load_url` 都要先換：Windows 上沒換就被 [`nav_allowed`] 擋下，書和報告整片空白
 #[cfg(any(target_os = "macos", windows, test))]
 fn page_url(url: &str, page: &str) -> String {
     match url.strip_prefix("nook://app/") {
@@ -176,6 +196,18 @@ fn page_url(url: &str, page: &str) -> String {
         None => url.into(),
     }
 }
+
+/// 協定 handler 收到的網址 → 裡面共用的 `nook://app/…`。Windows 的 wry 把 [`PAGE`] 換回 `nook://localhost/…` 才給
+/// （`host` 是這台該有的開頭）；別的主機一律 None（404）
+#[cfg(any(target_os = "macos", windows, test))]
+fn asked(uri: &str, host: &str) -> Option<String> {
+    Some(format!("nook://app/{}", uri.strip_prefix(host)?))
+}
+
+#[cfg(target_os = "macos")]
+const ASKED: &str = "nook://app/";
+#[cfg(windows)]
+const ASKED: &str = "nook://localhost/";
 
 /// 網址的路徑部分（去掉 `?`、`#`）
 fn path_of<'a>(uri: &'a str, prefix: &str) -> Option<&'a str> {
@@ -274,7 +306,7 @@ pub const VIDEO: &str = "nook://app/yt.html";
 
 /// 影片頁在導覽、訊息裡看到的網址；頁面的來源（嵌入網址的 origin）；CSP；頁面裡放的腳本。
 /// Mac：loadHTMLString 掛在 https 的 base URL（YouTube 要 Referer 認得出 App，`nook://` 送不出來，錯誤 153），
-/// 只准這個網址本身，它底下其他網址都不准（不是真的網站）。Windows 的頁面本來就是 https://nook.app/yt.html
+/// 只准這個網址本身，它底下其他網址都不准（不是真的網站）。Windows 的頁面本來就是 https://nook.localhost/yt.html
 #[cfg(target_os = "macos")]
 const VIDEO_PAGE: (&str, &str, &str, &str) = (
     "https://org.quarktech.nook/",
@@ -285,8 +317,8 @@ const VIDEO_PAGE: (&str, &str, &str, &str) = (
 );
 #[cfg(windows)]
 const VIDEO_PAGE: (&str, &str, &str, &str) = (
-    "https://nook.app/yt.html",
-    "https://nook.app",
+    "https://nook.localhost/yt.html",
+    "https://nook.localhost",
     YT_CSP,
     YT_SCRIPT,
 );
@@ -336,7 +368,7 @@ pub(crate) fn books() -> Option<&'static BookCache> {
         .as_ref()
 }
 
-/// 閱讀器的主框架只准 `nook://app/`（Windows 是 `https://nook.app/`）底下的頁面（reader.html、report/<名字>，debug 多 test-csp.html），
+/// 閱讀器的主框架只准 `nook://app/`（Windows 是 `https://nook.localhost/`）底下的頁面（reader.html、report/<名字>，debug 多 test-csp.html），
 /// 子框架只准 EPUB 書頁的 srcdoc（`about:srcdoc`）；播放器只准 player.html、沒有子框架（審查和資安審查 a4510b4）；
 /// 影片頁只准 yt.html、子框架只准 nocookie 的 `/embed/<id>`（[`trend::embed_allowed`]，#534）。其他全擋：外部網址、`/book/`（書檔不能當頁面開，審查意見 ①）、
 /// JS 檔、書裡的相對連結（書頁的連結會直接導覽書頁 iframe）。
@@ -509,7 +541,8 @@ fn configure(b: wry::WebViewBuilder, kind: Kind) -> wry::WebViewBuilder {
     // 書檔在別的執行緒讀（Mac 的協定 handler 在主執行緒，整本讀會卡畫面）；其他檔是編進去的，直接回
     let b = b
         .with_asynchronous_custom_protocol("nook".into(), |_, req, out| {
-            let uri = req.uri().to_string();
+            // 不是這台的開頭：空字串，下面每一種都對不到，回 404
+            let uri = asked(&req.uri().to_string(), ASKED).unwrap_or_default();
             let range = req
                 .headers()
                 .get("range")
@@ -536,15 +569,15 @@ fn configure(b: wry::WebViewBuilder, kind: Kind) -> wry::WebViewBuilder {
         // 播放器 App 叫它播就播（沒有使用者在頁面上按）；影片是在清單按了才開的，打開就播；閱讀器照預設
         .with_autoplay(kind != Kind::Reader);
     match kind {
-        Kind::Reader => b.with_url(start_url()),
-        Kind::Player => b.with_url(PLAYER),
+        Kind::Reader => b.with_url(page_url(&start_url(), PAGE)),
+        Kind::Player => b.with_url(page_url(PLAYER, PAGE)),
         // Mac 建好後由 macos.rs 用 loadHTMLString 掛到 https 的 base URL，這裡不載
         // yt.js 只注入主框架（YouTube 的子框架沒有），頁面的 CSP 管不到注入的腳本
         Kind::Video if cfg!(target_os = "macos") => b.with_initialization_script_for_main_only(
             String::from_utf8_lossy(include_bytes!("../../../../web/yt.js")),
             true,
         ),
-        Kind::Video => b.with_url(VIDEO),
+        Kind::Video => b.with_url(page_url(VIDEO, PAGE)),
     }
 }
 
@@ -779,13 +812,13 @@ fn on_message(kind: Kind, from: &str, body: &str) {
 mod tests {
     use super::*;
 
-    /// 換頁用的網址要過得了自己的導覽檢查（Windows 的 PAGE 是 https://nook.app/，少換這步每本書都空白）
+    /// 換頁用的網址要過得了自己的導覽檢查（Windows 的 PAGE 是 https://nook.localhost/，少換這步每本書都空白）
     #[test]
     fn loaded_pages_pass_the_nav_check() {
-        let win = "https://nook.app/";
+        let win = "https://nook.localhost/";
         assert_eq!(
             page_url("nook://app/reader.html?book=1", win),
-            "https://nook.app/reader.html?book=1"
+            "https://nook.localhost/reader.html?book=1"
         );
         assert_eq!(page_url("nook://app.evil/x", win), "nook://app.evil/x");
         for url in [
@@ -799,6 +832,11 @@ mod tests {
         }
         for bad in [
             "https://example.com/reader.html",
+            "https://nook.app/reader.html",
+            "https://evil.localhost/reader.html",
+            "https://nook.localhost.evil.com/reader.html",
+            "http://nook.localhost/reader.html",
+            "https://nook.localhost:8443/reader.html",
             "nook://app.evil/reader.html",
             "nook://app/book/3403",
             "file:///etc/passwd",
@@ -807,6 +845,36 @@ mod tests {
                 !nav_allowed(&page_url(bad, PAGE), true, Kind::Reader),
                 "{bad}"
             );
+        }
+    }
+
+    /// Windows 的協定 handler 收到 `nook://localhost/…`；別的主機（含舊的 app）不給檔
+    #[test]
+    fn asked_only_from_this_host() {
+        let win = "nook://localhost/";
+        assert_eq!(
+            asked("nook://localhost/book/3403?x=1", win).as_deref(),
+            Some("nook://app/book/3403?x=1")
+        );
+        for bad in [
+            "nook://app/reader.html",
+            "nook://localhost.evil/reader.html",
+            "nook://localhost:1/reader.html",
+            "https://nook.localhost/reader.html",
+        ] {
+            assert!(asked(bad, win).is_none(), "{bad}");
+        }
+    }
+
+    /// Windows 的頁面來源不能是真的網域：WebView2 會先查、先連（#921）
+    #[test]
+    fn windows_page_never_leaves_this_machine() {
+        let me = include_str!("mod.rs");
+        let real = concat!("= \"https://nook", ".app");
+        assert!(!me.contains(real));
+        assert!(me.contains("const PAGE: &str = \"https://nook.localhost/\";"));
+        for url in [START, PLAYER, VIDEO] {
+            assert!(!page_url(url, "https://nook.localhost/").contains("nook://"));
         }
     }
 
@@ -835,7 +903,8 @@ mod tests {
             "nook://app/VENDOR.md",
             "nook://other/reader.html",
             "nook://app.evil/reader.html",
-            "https://nook.app/reader.html",
+            "https://nook.localhost/reader.html",
+            "",
             "file:///etc/passwd",
         ] {
             assert!(asset(bad).is_none(), "{bad} 應該 404");
@@ -967,7 +1036,7 @@ mod tests {
             (here.as_str(), "http://example.com/", Kind::Reader),
             (&here, "javascript:alert(1)", Kind::Reader),
             (&here, "file:///etc/passwd", Kind::Reader),
-            (&here, "https://nook.app/reader.html", Kind::Player),
+            (&here, "https://nook.localhost/reader.html", Kind::Player),
             (&here, to, Kind::Video),
             (&format!("{PAGE}report/other.html"), to, Kind::Reader),
             (&format!("{PAGE}reader.html"), to, Kind::Reader),

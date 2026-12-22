@@ -20,6 +20,7 @@ use nook_core::api::{
 };
 use nook_core::cache::{BookCache, BookKind};
 use nook_core::look::{self, Look};
+use nook_core::place::{self, Keep};
 use nook_core::reader::{self, At, BookReply, Msg, NoteChange};
 use nook_core::shelf::{self, Filter, Sort};
 use serde_json::{json, Value};
@@ -40,6 +41,7 @@ mod rich;
 mod study;
 mod trend;
 mod wiki;
+mod wiki_log;
 mod wiki_src;
 
 /// 閱讀器頁面（Google 保留給 App 的網域，WebViewAssetLoader 供應，不往外連）
@@ -84,8 +86,10 @@ struct Open {
     marks: Vec<Bookmark>,
     /// 頁面報的最新位置，flush 才送（Kotlin 等 1.5 秒沒再翻頁才叫）
     unsent: Option<(At, Option<u8>)>,
-    /// 開書時拿不到進度：頁面第一次回報的位置（從頭開的那頁）不存（reader::opening）
-    hold: bool,
+    /// 頁面回報的位置怎麼存
+    keep: Keep,
+    /// 開書時劃線或書籤沒拿到的那句；匯出會少，先不給匯出
+    missing: Option<String>,
     kind: BookKind,
     /// 拿過頁邊標記的頁（EPUB 記 0 = 全本）
     linked: HashSet<u32>,
@@ -229,6 +233,11 @@ pub fn books() -> Value {
         Ok(a) => a,
         Err(e) => return api_err(e),
     };
+    // 上次沒送成的讀到哪先補送，拿回來的書架才是新的
+    if let Some(c) = CACHE.get() {
+        let reading = open().as_ref().map(|b| b.id);
+        place::catch_up(&api, c, reading);
+    }
     let list = match api.list_books() {
         Ok(l) => l,
         Err(e) => return api_err(e),
@@ -305,6 +314,48 @@ fn kind_of(f: BookFormat) -> BookKind {
     }
 }
 
+/// 書檔不在這支手機上就下載（大本的要好一陣子）
+fn fetch(
+    api: &Client,
+    cache: &BookCache,
+    id: u64,
+    kind: BookKind,
+) -> std::result::Result<(), Value> {
+    if cache.get(id).is_some() {
+        return Ok(());
+    }
+    let mut part = cache
+        .begin(id, kind)
+        .map_err(|e| fail(format!("存不了書：{e}")))?;
+    match api.download_book(id as i64, &mut part, MAX_BOOK_BYTES) {
+        Ok(got) if kind_of(got) == kind => {}
+        Ok(_) => return Err(fail("書檔的格式跟書庫寫的不一樣")),
+        Err(ApiError::Unauthorized) => return Err(api_err(ApiError::Unauthorized)),
+        Err(e) => return Err(fail(format!("下載失敗：{e}"))),
+    }
+    cache
+        .commit(part)
+        .map(|_| ())
+        .map_err(|e| fail(format!("存不了書：{e}")))
+}
+
+/// 打開之前先把書檔抓好：不動開著的那本，可以跟別的呼叫同時跑。`{}` 或錯誤
+pub fn fetch_book(id: i64, kind: &str) -> Value {
+    let (Some(kind), Ok(id)) = (BookKind::from_ext(kind), u64::try_from(id)) else {
+        return fail("只開得了 PDF、EPUB");
+    };
+    let api = match api() {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    let Some(cache) = CACHE.get() else {
+        return fail("開不了書的快取");
+    };
+    fetch(&api, cache, id, kind)
+        .err()
+        .unwrap_or_else(|| json!({}))
+}
+
 /// 打開一本：快取沒有就下載，再拿上次位置和劃線（這兩個拿不到不擋開書）。回 `{"url":閱讀器網址}`。
 /// `from` 是從我的劃線點進來的那筆的 location，有就從那裡開、不用上次位置；Wiki「原書 · 本章」的
 /// EPUB 章是 [`reader::chapter_from`]，閱讀器先跳那章，書裡沒有才開在上次位置
@@ -321,41 +372,35 @@ pub fn open_book(id: i64, kind: &str, from: Option<&str>) -> Value {
     let Some(cache) = CACHE.get() else {
         return fail("開不了書的快取");
     };
-    if cache.get(id).is_none() {
-        let mut part = match cache.begin(id, kind) {
-            Ok(p) => p,
-            Err(e) => return fail(format!("存不了書：{e}")),
-        };
-        match api.download_book(id as i64, &mut part, MAX_BOOK_BYTES) {
-            Ok(got) if kind_of(got) == kind => {}
-            Ok(_) => return fail("書檔的格式跟書庫寫的不一樣"),
-            Err(ApiError::Unauthorized) => return api_err(ApiError::Unauthorized),
-            Err(e) => return fail(format!("下載失敗：{e}")),
-        }
-        if let Err(e) = cache.commit(part) {
-            return fail(format!("存不了書：{e}"));
-        }
+    if let Err(e) = fetch(&api, cache, id, kind) {
+        return e;
     }
-    let (at, hold) = match from
+    let (at, keep, lost) = place::open(&api, cache, id, kind);
+    let jump = from
         .and_then(reader::location_at)
         .filter(|(k, _)| *k == kind)
-    {
-        Some((_, at)) => (Some(at), false),
-        None => reader::opening(api.get_progress(id as i64), kind),
-    };
-    // 指定的章是自己要去的，照常存
+        .map(|(_, at)| at);
     let href = from
         .and_then(reader::href_in)
         .filter(|_| kind == BookKind::Epub);
-    let hold = hold && href.is_none();
-    let notes = api.annotations(id as i64).unwrap_or_default();
-    let marks = api.bookmarks(id as i64).unwrap_or_default();
+    let quote = from.and_then(reader::quote_in);
+    let (keep, lost) = if jump.is_some() || href.is_some() || quote.is_some() {
+        place::peek(at.as_ref(), keep)
+    } else {
+        (keep, lost)
+    };
+    let at = jump.or(at);
+    let notes = api.annotations(id as i64);
+    let marks = api.bookmarks(id as i64);
+    let missing = reader::missing(notes.as_ref().err(), marks.as_ref().err());
+    let said: Vec<String> = lost.into_iter().chain(missing.clone()).collect();
     *open() = Some(Open {
         id,
-        notes,
-        marks,
+        notes: notes.unwrap_or_default(),
+        marks: marks.unwrap_or_default(),
         unsent: None,
-        hold,
+        keep,
+        missing,
         kind,
         linked: HashSet::new(),
         at: at.clone(),
@@ -363,7 +408,10 @@ pub fn open_book(id: i64, kind: &str, from: Option<&str>) -> Value {
     });
     let page = format!("{ORIGIN}/reader.html");
     let url = reader::reader_url(&page, id, kind, at.as_ref());
-    json!({ "url": url + &href.as_deref().map(reader::href_arg).unwrap_or_default() })
+    let url = url + &href.as_deref().map(reader::href_arg).unwrap_or_default();
+    let url = url + &quote.as_deref().map(reader::quote_arg).unwrap_or_default();
+    // note：進度、劃線沒拿到，開好之後說一聲
+    json!({ "url": url, "note": (!said.is_empty()).then(|| said.join("。")) })
 }
 
 /// 頁面送來的一則訊息（Kotlin 已確認是 appassets 來源、主框架）。不認得的、沒有開著的書回 None（丟掉）。
@@ -388,7 +436,7 @@ pub fn message(body: &str) -> Option<Value> {
                 _ => None,
             };
             book.at = Some(at.clone());
-            if !std::mem::take(&mut book.hold) {
+            if book.keep.take() {
                 book.unsent = Some((at, pct));
             }
             drop(g);
@@ -414,10 +462,11 @@ pub fn message(body: &str) -> Option<Value> {
             text,
             note,
             at,
+            nth,
         } => {
             let id = book.id;
             drop(g);
-            let a = reader::annotation_of(color, &text, &note, &at);
+            let a = reader::annotation_of(color, &text, &note, &at, nth);
             match api().and_then(|api| api.create_annotation(id as i64, &a)) {
                 Ok(saved) => {
                     // 再畫一次：頁面拿到 id 和筆記，側欄才列得完整
@@ -466,9 +515,15 @@ pub fn save_book(id: i64, path: &str) -> Value {
 /// 開著這本的劃線、筆記 → `{"name":"書名-筆記.md","md"}`（格式同電腦版、網頁版）；沒有可匯出的、沒開書回 error。
 /// title 是 App 手上的書名，now 是手機的當地時間（印在最後）
 pub fn notes_export(title: &str, now: &str) -> Value {
-    let Some(notes) = open().as_ref().map(|b| b.notes.clone()) else {
+    let Some((notes, missing)) = open()
+        .as_ref()
+        .map(|b| (b.notes.clone(), b.missing.clone()))
+    else {
         return json!({ "error": "沒有開著的書" });
     };
+    if let Some(e) = missing {
+        return json!({ "error": e });
+    }
     if notes.is_empty() {
         return json!({ "error": "這本還沒有劃線或筆記可以匯出" });
     }
@@ -659,22 +714,29 @@ fn app_json(v: &AppRelease, me: i64) -> Value {
     })
 }
 
-/// 送出還沒送的位置；沒事回 None
+/// 送出還沒送的位置（先記在這台，沒送成的下次翻頁、開這本、拿書架再送）；沒事回 None。
+/// `{"note"}`：後端有更前一次的位置，這次翻的不存，跟使用者說一聲
 pub fn flush() -> Option<Value> {
-    let (id, (at, pct)) = {
+    let cache = CACHE.get()?;
+    let (id, due) = {
         let mut g = open();
         let b = g.as_mut()?;
-        (b.id, b.unsent.take()?)
-    };
-    let p = reader::progress_of(&at, pct);
-    let r = api().and_then(|api| api.save_progress(id as i64, &p));
-    if r.as_ref().is_err_and(|e| e.retryable()) {
-        // 斷線、5xx 沒送成放回去，下次翻頁、回書架再送；送的時候又翻了頁就留新的
-        if let Some(b) = open().as_mut().filter(|b| b.id == id && b.unsent.is_none()) {
-            b.unsent = Some((at, pct));
+        if let Some((at, pct)) = b.unsent.take() {
+            let p = reader::progress_of(&at, pct);
+            cache.places().put(b.id, &p, b.keep == Keep::Unsure);
         }
+        (b.id, cache.places().due(b.id)?)
+    };
+    match api().and_then(|api| place::send(&api, cache, &due)) {
+        Ok(None) => None,
+        Ok(Some(there)) => {
+            if let Some(b) = open().as_mut().filter(|b| b.id == id) {
+                (b.keep, b.unsent) = (Keep::No, None);
+            }
+            Some(json!({ "note": there }))
+        }
+        Err(e) => Some(api_err(e)),
     }
-    r.err().map(api_err)
 }
 
 /// 回書架：先送位置，再忘掉這本
@@ -914,6 +976,16 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_shelfPick<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_fetchBook<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+    kind: JString<'l>,
+) -> jstring {
+    call(env, |env| Ok(text(fetch_book(id, &string(env, &kind)?))))
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_openBook<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -990,7 +1062,10 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_saveBook<'l>(
 /// 書架的「整理到 Wiki」（#769，同桌面）：`{"status"}`（pending、unassigned）或 `{"error","login"}`
 fn book_ingest(id: i64) -> Value {
     match api().and_then(|a| a.ingest_book(id)) {
-        Ok(st) => json!({ "status": st }),
+        Ok(st) => {
+            catalog::queued(id, &st);
+            json!({ "status": st })
+        }
         Err(e) => json!({
             "error": nook_core::media::act_error(&e),
             "login": matches!(e, ApiError::Unauthorized),
@@ -1272,6 +1347,8 @@ mod tests {
         assert_eq!(open_book(3, "pdf", None)["login"], true);
         assert!(set_token("http://x.org", Some("k".into())).is_err());
         assert_eq!(open_book(3, "docx", None)["error"], "只開得了 PDF、EPUB");
+        assert_eq!(fetch_book(3, "docx")["error"], "只開得了 PDF、EPUB");
+        assert_eq!(fetch_book(3, "pdf")["login"], true);
 
         // 假後端：下載、進度、劃線清單、書籤、頁邊標記（第 5 頁有、第 6 頁先壞再空）、新增劃線、存進度，照順序各回一次
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1377,6 +1454,10 @@ mod tests {
             seen
         });
         set_token(&base, Some("qtk_test".into())).unwrap();
+        // 先抓好書檔（不開書），再抓一次是現成的
+        assert_eq!(fetch_book(3, "pdf"), json!({}));
+        assert!(message(r#"{"kind":"ready"}"#).is_none());
+        assert_eq!(fetch_book(3, "pdf"), json!({}));
         let o = open_book(3, "pdf", None);
         assert_eq!(
             o["url"],

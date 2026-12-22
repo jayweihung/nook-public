@@ -92,6 +92,9 @@ pub struct AskStatus {
     pub forwarded: Option<Forwarded>,
     #[serde(default, deserialize_with = "drawn")]
     pub figure: Option<Figure>,
+    /// 出處：回答裡的 https 只有這些點得開（[`crate::spot::opens`]）
+    #[serde(default, deserialize_with = "crate::api::lenient")]
+    pub sources: Vec<crate::spot::Source>,
 }
 
 /// 這張問過的一題（GET `.../asks?slide_key=` 的一筆，或剛送出的）
@@ -114,6 +117,9 @@ pub struct Ask {
     /// 老師畫的圖，畫在回答下面
     #[serde(default, deserialize_with = "drawn")]
     pub figure: Option<Figure>,
+    /// 出處：回答裡的 https 只有這些點得開（[`crate::spot::opens`]）
+    #[serde(default, deserialize_with = "crate::api::lenient")]
+    pub sources: Vec<crate::spot::Source>,
     /// 正在盯：最新的進度
     #[serde(skip)]
     pub live: Option<AskStatus>,
@@ -312,6 +318,9 @@ impl Ask {
         if s.phase == Phase::Done {
             self.answer = s.answer.clone().or(self.answer.take());
             self.figure = s.figure.clone().or(self.figure.take());
+            if !s.sources.is_empty() {
+                self.sources = s.sources.clone();
+            }
             if !s.questions.is_empty() {
                 self.questions = s.questions.clone();
             }
@@ -853,9 +862,11 @@ mod tests {
         let done = AskStatus {
             phase: Phase::Done,
             answer: Some("好了".into()),
+            sources: serde_json::from_str(r#"[{"title":"甲","url":"https://a.com"}]"#).unwrap(),
             ..AskStatus::default()
         };
         h.status("1:a", 9, done, 1300);
+        assert_eq!(h.asks[2].sources[0].url, "https://a.com");
         assert!(!h.asking && !h.watching());
         assert_eq!(h.asks[2].words(0), "好了");
         assert_eq!(h.take_say(), ["好了"]);

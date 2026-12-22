@@ -15,6 +15,7 @@ fn 程式不碰網路也不開別的程式() {
     for (f, s) in [
         ("lib.rs", include_str!("../src/lib.rs")),
         ("front.rs", include_str!("../src/front.rs")),
+        ("origin.rs", include_str!("../src/origin.rs")),
         ("sources.rs", include_str!("../src/sources.rs")),
     ] {
         for line in s.lines().filter(|l| !l.trim_start().starts_with("//")) {

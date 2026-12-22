@@ -6,6 +6,7 @@ use std::sync::Arc;
 use gpui_kit::{Image, ImageFormat};
 use nook_core::api::{Annotation, BookFormat, Bookmark, Client, Token, MAX_BOOK_BYTES};
 use nook_core::cache::BookKind;
+use nook_core::place::{self, Keep};
 use nook_core::reader::{self, At};
 
 use crate::web;
@@ -24,10 +25,14 @@ pub fn client(token: Token) -> Option<Arc<Client>> {
 /// 打開一本書要的東西：上次讀到哪、這本的劃線和書籤
 pub struct Opened {
     pub at: Option<At>,
-    /// 進度拿不到：頁面第一次回報的位置不存（[`reader::opening`]）
-    pub hold: bool,
+    /// 頁面回報的位置怎麼存
+    pub keep: Keep,
+    /// 拿不到上次讀到哪：要說的那句
+    pub lost: Option<String>,
     pub notes: Vec<Annotation>,
     pub marks: Vec<Bookmark>,
+    /// 劃線或書籤拿不到：要說的那句
+    pub missing: Option<String>,
 }
 
 /// 背景跑：快取沒有就下載，再拿進度、劃線、書籤（這幾個拿不到不擋開書）
@@ -45,24 +50,17 @@ pub fn fetch(api: &Client, id: u64, kind: BookKind) -> Result<Opened, String> {
         }
         cache.commit(part).map_err(|e| format!("存不了書：{e}"))?;
     }
-    let got = api.get_progress(id as i64);
-    if let Err(e) = &got {
-        eprintln!("nook: 拿不到進度：{e}");
-    }
-    let (at, hold) = reader::opening(got, kind);
-    let notes = api.annotations(id as i64).unwrap_or_else(|e| {
-        eprintln!("nook: 拿不到劃線：{e}");
-        Vec::new()
-    });
-    let marks = api.bookmarks(id as i64).unwrap_or_else(|e| {
-        eprintln!("nook: 拿不到書籤：{e}");
-        Vec::new()
-    });
+    let (at, keep, lost) = place::open(api, cache, id, kind);
+    let notes = api.annotations(id as i64);
+    let marks = api.bookmarks(id as i64);
+    let missing = reader::missing(notes.as_ref().err(), marks.as_ref().err());
     Ok(Opened {
         at,
-        hold,
-        notes,
-        marks,
+        keep,
+        lost,
+        notes: notes.unwrap_or_default(),
+        marks: marks.unwrap_or_default(),
+        missing,
     })
 }
 

@@ -44,6 +44,14 @@ internal class Library(private val act: NookActivity) {
     /** 正在拿下一頁 */
     private var more = false
     private var moreError: String? = null
+    /** 有書在整理進 Wiki：隔一陣子安靜重拿那幾頁，徽章才會動；沒在看圖書館就再等（同書架） */
+    private var pollMs = 0L
+    private val pollLater = object : Runnable {
+        override fun run() {
+            if (!act.signedIn) return
+            if (shown && act.libraryVisible()) poll() else act.ui.postDelayed(this, pollMs)
+        }
+    }
     /** 打字停一下、字真的不一樣才搜（毫秒同 nook_core::shelf::LIBRARY_TYPE_MS） */
     private val typed = Runnable { if (j != null && act.signedIn && q.trim() != asked) load(true) }
 
@@ -92,6 +100,7 @@ internal class Library(private val act: NookActivity) {
     fun reset() {
         seq++; epoch++; shown = false; j = null; note = null; pick.clear(); pick.sort = null; adding.clear(); errors.clear(); rows = emptyList()
         asked = null; more = false; moreError = null
+        act.ui.removeCallbacks(pollLater)
         box.setText("")
     }
 
@@ -109,6 +118,7 @@ internal class Library(private val act: NookActivity) {
                 val quiet = typing && note == null && got.has("groups")
                 if (got.has("groups")) { j = got; note = null }
                 else note = "圖書館載入失敗：" + got.optString("error")
+                pollNext()
                 if (quiet) fill() else act.render()
             }
         }
@@ -128,9 +138,33 @@ internal class Library(private val act: NookActivity) {
                 if (got.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
                 more = false
                 if (got.has("groups")) j = got else moreError = "載入失敗：" + got.optString("error")
+                pollNext()
                 fill()
             }
         }
+    }
+
+    /** 手上的圖書館重拿有書在排的那幾頁；還沒拿過就不用 */
+    fun poll() {
+        act.ui.removeCallbacks(pollLater)
+        if (j == null) return
+        val n = seq
+        act.net.execute {
+            if (n != seq) return@execute // 又搜了別的，那次會帶新的回來
+            val got = JSONObject(NativeNook.libraryPoll())
+            act.ui.post {
+                if (act.isDestroyed || !act.signedIn || n != seq) return@post
+                if (got.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
+                if (got.has("groups")) { j = got; fill() }
+                pollNext()
+            }
+        }
+    }
+
+    private fun pollNext() {
+        act.ui.removeCallbacks(pollLater)
+        pollMs = j?.optLong("poll") ?: 0L
+        if (pollMs > 0) act.ui.postDelayed(pollLater, pollMs)
     }
 
     /** 畫面上的書名，照分組的順序（給 Natasha 的 visible） */
@@ -199,7 +233,7 @@ internal class Library(private val act: NookActivity) {
         }
     }
 
-    private class Cell(val cover: Cover, val score: TextView, val title: TextView, val sub: TextView, val add: TextView, val error: TextView)
+    private class Cell(val cover: Cover, val score: TextView, val title: TextView, val sub: TextView, val step: TextView, val wiki: TextView, val wikiTap: View, val add: TextView, val more: View, val error: TextView)
 
     val books = object : BaseAdapter() {
         override fun getCount() = rows.size
@@ -228,15 +262,26 @@ internal class Library(private val act: NookActivity) {
         val score = act.coverTag()
         val title = act.text("", 14f, col(R.color.fg), true).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(8), 0, 0) }
         val sub = act.text("", 12f, col(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        val step = act.text("", 12f, col(R.color.muted)).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
+        val wiki = act.coverTag()
+        // 徽章很小：外面多包一圈才點得到（同書架）
+        val tap = FrameLayout(act).apply { setPadding(dp(6), dp(16), dp(16), dp(6)); addView(wiki) }
+        val more = act.iconButton(R.drawable.ic_ellipsis, "更多", size = 20) {}
         val add = act.text("", 13f, col(R.color.accent), true).apply { gravity = Gravity.CENTER_VERTICAL; minHeight = dp(48) }
         val error = act.text("", 12f, col(R.color.warn))
         addView(FrameLayout(context).apply {
             addView(cover)
             addView(score, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.END or Gravity.BOTTOM).apply { setMargins(0, 0, dp(6), dp(6)) }) // 字封面的書名在上面
+            addView(tap, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.START or Gravity.BOTTOM))
         })
-        addView(title); addView(sub); addView(add, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)); addView(error)
+        addView(title); addView(sub); addView(step)
+        addView(LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(add, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(more)
+        })
+        addView(error)
         foreground = act.ripple(8)
-        tag = Cell(cover, score, title, sub, add, error)
+        tag = Cell(cover, score, title, sub, step, wiki, tap, add, more, error)
     }
 
     private fun bind(v: View, b: JSONObject?) {
@@ -250,6 +295,18 @@ internal class Library(private val act: NookActivity) {
         val score = act.str(b, "score")
         c.score.visibility = if (score == null) View.GONE else View.VISIBLE
         c.score.text = score
+        c.step.text = act.str(b, "step") ?: ""; c.step.visibility = if (c.step.text.isEmpty()) View.GONE else View.VISIBLE
+        // Wiki 徽章：整理好的點了開 wiki 那一頁（同書架）
+        val badge = act.str(b, "wiki"); val page = act.str(b, "page")
+        c.wikiTap.visibility = if (badge == null) View.GONE else View.VISIBLE
+        c.wiki.text = badge?.let(act::wikiWords)
+        c.wiki.alpha = if (page != null) 1f else .75f
+        c.wikiTap.setOnClickListener(page?.let { p -> View.OnClickListener { act.openWikiTab(p) } })
+        c.wikiTap.isClickable = page != null
+        c.wikiTap.contentDescription = if (page != null) "開 Wiki 頁" else badge
+        // 不用先加進書架：整理到 Wiki、下載、開 Wiki 頁都在這
+        c.more.visibility = if (act.str(b, "save") != null || b.optBoolean("ingest") || page != null || act.str(b, "routed") != null) View.VISIBLE else View.GONE
+        c.more.setOnClickListener { act.bookMenu(it, b) }
         val on = b.optBoolean("shelf")
         c.add.text = if (on) "已在書架" else if (id in adding) "加入中…" else "加入書架"
         c.add.setTextColor(col(if (on) R.color.muted else R.color.accent))

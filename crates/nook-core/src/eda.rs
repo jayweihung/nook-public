@@ -12,18 +12,23 @@ use sha2::{Digest, Sha256};
 use crate::api::{check, copy_limited, lenient, ApiError, Client, Hashing, Result};
 use crate::links::{safe_id, tpe_md_hm};
 use crate::natasha::{design_key, NO_FILE};
+use crate::scope::Spice;
 use crate::wave::{self, Module, Radix, Scale, SigId};
 
 /// 有在排隊、在跑的時候多久重讀一次
 pub const POLL_SECS: u64 = 4;
 /// 送跑的鈕：(flow, 鈕上的字)；yosys 是合成（不出波形，出元件統計）；systemc 編設計裡的 .cpp 模型來跑（出波形），
 /// 沒有 .cpp 的設計不給（見 [`Design::flows`]）
-pub const FLOWS: [(&str, &str); 4] = [
+pub const FLOWS: [(&str, &str); 6] = [
+    ("compare", "比對兩邊"),
     ("systemc", "SystemC"),
     ("icarus", "Icarus"),
     ("verilator", "Verilator"),
     ("yosys", "Yosys 合成"),
+    ("spice", "示波器"),
 ];
+/// 示波器只有這兩顆閘有電晶體的電路圖可以算
+const SPICE: [&str; 2] = ["inv", "nand2"];
 /// 後端只給這三個檔，下載也只收這三個
 pub const ARTIFACTS: [&str; 3] = ["wave.fst", "wave.vcd", "run.log"];
 
@@ -76,10 +81,14 @@ pub struct Design {
 }
 
 impl Design {
-    /// 這個設計能送哪幾種：SystemC 要有 .cpp 才編得起來，其他都給
+    /// 這個設計能送哪幾種：SystemC、比對兩邊要有 .cpp 才編得起來，示波器只有 [`SPICE`] 那幾個，其他都給
     pub fn flows(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
         let model = self.files.iter().any(|f| ext(&f.path) == "cpp");
-        (FLOWS.iter().copied()).filter(move |(f, _)| *f != "systemc" || model)
+        (FLOWS.iter().copied()).filter(move |(f, _)| match *f {
+            "systemc" | "compare" => model,
+            "spice" => SPICE.contains(&self.name.as_str()),
+            _ => true,
+        })
     }
 }
 
@@ -213,6 +222,106 @@ pub struct Run {
     pub worker: Option<Worker>,
     /// 只有 GET /runs/{id}、yosys 跑完才有（#719 ④）；網表讀不了是 null
     pub synth: Option<Synth>,
+    /// 只有 GET /runs/{id}、compare 跑完才有（#935）
+    pub compare: Option<Compare>,
+    /// 只有 GET /runs/{id}、spice 跑完才有（#936）
+    pub spice: Option<Spice>,
+}
+
+/// SystemC 模型和 Verilog 跑同一組輸入，輸入不變的每一段比一次最後穩定的值（後端比的）
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Compare {
+    pub ok: bool,
+    pub left: String,
+    pub right: String,
+    pub unit: String,
+    pub signals: Vec<CmpSignal>,
+    /// 最多 200 列，超過時不一樣的優先留；全部幾段、幾段不一樣看 `total`、`bad`
+    pub rows: Vec<CmpRow>,
+    pub total: u64,
+    pub bad: u64,
+    /// 有訊號還沒有值（x，重置前）的段數，算在 `total` 裡；沒有值的不算對也不算錯
+    pub unknown: u64,
+    pub first_bad: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CmpSignal {
+    pub name: String,
+    pub width: u32,
+    pub input: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CmpRow {
+    pub t: f64,
+    /// 16 進位，照 `signals` 的順序
+    pub left: Vec<String>,
+    pub right: Vec<String>,
+    /// 不一樣的是第幾個訊號
+    pub bad: Vec<usize>,
+}
+
+impl Compare {
+    /// 一句結論：`兩邊一樣：4 段都對得上`；`兩邊不一樣：4 段有 1 段對不上，從 15 ns 的 y 開始`
+    pub fn summary(&self) -> String {
+        let mut s = if self.total == 0 {
+            return "沒有比到任何一段".into();
+        } else if self.ok && self.bad == 0 {
+            let got = if self.unknown > 0 {
+                "裡比得到的"
+            } else {
+                ""
+            };
+            format!("兩邊一樣：{} 段{got}都對得上", self.total)
+        } else {
+            let mut s = format!("兩邊不一樣：{} 段有 {} 段對不上", self.total, self.bad);
+            if let Some(t) = self.first_bad {
+                s += &format!("，從 {t} {} 的 {} 開始", self.unit, self.bad_names(t));
+            }
+            s
+        };
+        if self.unknown > 0 {
+            s += &format!("（其中 {} 段有訊號還沒有值，沒有值的不算）", self.unknown);
+        }
+        s
+    }
+
+    fn bad_names(&self, t: f64) -> String {
+        let row = self.rows.iter().find(|r| r.t == t);
+        let names: Vec<&str> = (row.into_iter().flat_map(|r| &r.bad))
+            .filter_map(|&i| self.signals.get(i))
+            .map(|s| s.name.as_str())
+            .collect();
+        if names.is_empty() {
+            return "輸出".into();
+        }
+        names.join("、")
+    }
+
+    /// 表頭：時間，再來每個訊號（輸入在後端就排在前面）
+    pub fn head(&self) -> Vec<String> {
+        std::iter::once(self.unit.clone())
+            .chain(self.signals.iter().map(|s| s.name.clone()))
+            .collect()
+    }
+
+    /// 一列的格子：`(字, 對不上)`；對不上寫 `左≠右`
+    pub fn cells(&self, r: &CmpRow) -> Vec<(String, bool)> {
+        let get = |v: &[String], i: usize| v.get(i).map_or("?", String::as_str).to_owned();
+        std::iter::once((r.t.to_string(), false))
+            .chain((0..self.signals.len()).map(|i| {
+                let (a, b) = (get(&r.left, i), get(&r.right, i));
+                match r.bad.contains(&i) {
+                    true => (format!("{a}≠{b}"), true),
+                    false => (b, false),
+                }
+            }))
+            .collect()
+    }
 }
 
 /// Yosys 合成後頂層模組的統計：proc; opt_clean 之後、沒 techmap，元件是 $add、$mux、$dff 這類
@@ -338,6 +447,11 @@ impl Run {
             s += &format!(" · {t}");
         }
         s
+    }
+
+    /// 示波器跑完了，可以打開
+    pub fn scope(&self) -> bool {
+        self.flow == "spice" && self.status == "done"
     }
 
     /// 完成的才有：先拿 wave.fst，沒有再 wave.vcd
@@ -1813,6 +1927,18 @@ impl Client {
         )
     }
 
+    /// 示波器：曲線在那筆 run 裡（不是 artifact），存成 `<dir>/<run id>/spice.scope`，走晶片頁開檔那條路
+    pub fn eda_scope(&self, id: &str, dir: &Path) -> std::result::Result<PathBuf, String> {
+        let run = self.eda_run(id).map_err(|e| error_text(&e))?;
+        let s = run.spice.unwrap_or_default().checked()?;
+        let dir = dir.join(id);
+        let path = dir.join("spice.scope");
+        std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&path, serde_json::to_vec(&s)?))
+            .map_err(|e| format!("存不了曲線：{e}"))?;
+        Ok(path)
+    }
+
     /// 範例清單（#687）：後端固定的 12 個，照 level 分組畫
     pub fn eda_examples(&self) -> Result<Vec<Example>> {
         Ok(self
@@ -2191,6 +2317,53 @@ mod tests {
         assert_eq!(d.designs[1].concepts.len(), 1);
         assert_eq!(d.designs[1].concepts[0].term, "正反器");
         assert_eq!(d.designs[2].story.as_deref(), Some("像計數器"));
+    }
+
+    #[test]
+    fn 比對兩邊() {
+        let mut v = json!({
+            "id": "a", "flow": "compare", "status": "done",
+            "compare": {"ok": false, "left": "SystemC", "right": "Verilog", "unit": "ns",
+                "signals": [{"name": "a", "width": 1, "input": true}, {"name": "y", "width": 1, "input": false}],
+                "rows": [{"t": 5, "left": ["0", "1"], "right": ["0", "1"], "bad": []},
+                         {"t": 15.5, "left": ["1", "0"], "right": ["1", "1"], "bad": [1]}],
+                "total": 4, "bad": 1, "unknown": 0, "first_bad": 15.5, "only_left": [], "only_right": ["errors"]}
+        });
+        let get = |v: &serde_json::Value| -> Compare {
+            serde_json::from_value::<Run>(v.clone())
+                .unwrap()
+                .compare
+                .unwrap()
+        };
+        let c = get(&v);
+        assert_eq!(
+            c.summary(),
+            "兩邊不一樣：4 段有 1 段對不上，從 15.5 ns 的 y 開始"
+        );
+        assert_eq!(c.head(), ["ns", "a", "y"]);
+        assert_eq!(c.cells(&c.rows[0])[0], ("5".into(), false));
+        assert_eq!(c.cells(&c.rows[1])[2], ("0≠1".into(), true));
+        v["compare"]["ok"] = json!(true);
+        // 說一樣、卻有對不上的：照對不上的講
+        assert!(get(&v).summary().starts_with("兩邊不一樣"));
+        v["compare"]["bad"] = json!(0);
+        v["compare"]["unknown"] = json!(2);
+        assert_eq!(
+            get(&v).summary(),
+            "兩邊一樣：4 段裡比得到的都對得上（其中 2 段有訊號還沒有值，沒有值的不算）"
+        );
+        v["compare"]["total"] = json!(0);
+        assert_eq!(get(&v).summary(), "沒有比到任何一段");
+        // 索引超出、少給值：不當掉
+        let c = Compare {
+            signals: vec![CmpSignal::default()],
+            ..Default::default()
+        };
+        let row = CmpRow {
+            bad: vec![0, 9],
+            ..Default::default()
+        };
+        assert_eq!(c.cells(&row)[1], ("?≠?".into(), true));
     }
 
     #[test]
@@ -2779,12 +2952,16 @@ mod tests {
         let keys = |d: &Design| d.flows().map(|(f, _)| f).collect::<Vec<_>>();
         assert_eq!(
             keys(&d(&["counter.v", "counter_model.cpp"])),
-            ["systemc", "icarus", "verilator", "yosys"]
+            ["compare", "systemc", "icarus", "verilator", "yosys"]
         );
         assert_eq!(
             keys(&d(&["counter.v", "cpp"])),
             ["icarus", "verilator", "yosys"]
         );
+        // 示波器只給有電晶體電路圖的
+        let mut inv = d(&["inv.v"]);
+        inv.name = "inv".into();
+        assert_eq!(keys(&inv), ["icarus", "verilator", "yosys", "spice"]);
     }
 
     #[test]

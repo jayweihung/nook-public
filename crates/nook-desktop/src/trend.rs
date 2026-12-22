@@ -93,7 +93,9 @@ pub(crate) struct Hot {
     videos: Option<TrendVideos>,
     /// /sync/items：收藏、主題、不想看的詞、播到哪（電腦、手機同步的）
     favs: Vec<SyncItem>,
-    /// 影片縮圖：None 是正在拿或拿不到
+    /// 正在重新拿的途中送成的
+    late: Vec<SyncItem>,
+    /// 影片縮圖：None 是正在拿；拿不到的拿掉，下次重新整理、換分頁再試
     thumbs: HashMap<String, Option<Arc<Image>>>,
     /// 影片牆量到的寬（決定一排放幾張）
     width: Rc<Cell<f32>>,
@@ -397,6 +399,13 @@ impl Hot {
     fn video_queries(&self) -> Vec<String> {
         let none = TrendVideos::default();
         trend::video_topics(self.videos.as_ref().unwrap_or(&none), self.synced_items())
+    }
+
+    /// 離線時先看的那份存起來
+    fn keep(&self) {
+        if let Some(Err(e)) = login::trend_saved().map(|p| self.saved.save(&p)) {
+            eprintln!("nook: 熱門的離線清單存不進去：{e}");
+        }
     }
 
     // 存不進去只是下次不記得，不擋畫面（待送的也在裡面：存不進去就只在記憶體，關掉前送到就沒事）
@@ -709,7 +718,7 @@ impl Root {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
-            let got = cx
+            let mut got = cx
                 .background_executor()
                 .spawn(async move { Got::fetch(&a, saved) })
                 .await;
@@ -730,13 +739,19 @@ impl Root {
                 h.failed = !got.bad.is_empty();
                 h.note = got.note(now_ms()).map(Into::into);
                 let before = h.alerts();
+                // 拿的途中按的收藏已經送成、不在待送裡了：拿回來的可能是按之前的
+                let late = std::mem::take(&mut h.late);
+                got.saved.sent(&late);
+                for it in late {
+                    if let Some(f) = &mut got.snap.favs {
+                        trend::merge(f, it);
+                    }
+                }
                 h.take(got.snap);
                 // 在這裡才存檔：登出時已經刪掉的不會又寫回去（上面 same_api 擋掉了）
                 if got.bad.len() < SNAPS.len() {
                     h.saved = got.saved;
-                    if let Some(Err(e)) = login::trend_saved().map(|p| h.saved.save(&p)) {
-                        eprintln!("nook: 熱門的離線清單存不進去：{e}");
-                    }
+                    h.keep();
                 }
                 // 第一次拿到報告：全部當看過，之後新寫好的才提示
                 if h.prefs.reports.is_none() && !h.saved.raw("reports").is_null() {
@@ -809,6 +824,13 @@ impl Root {
                     .outbox
                     .retain(|x| !got.sent.contains(x) && !got.refused.iter().any(|(y, _)| y == x));
                 h.save();
+                if !got.sent.is_empty() {
+                    h.saved.sent(&got.sent);
+                    if h.loading {
+                        h.late.extend(got.sent);
+                    }
+                    h.keep();
+                }
                 let left = h.prefs.outbox.len();
                 h.sync_note = match (&got.failed, got.refused.first()) {
                     (Some(e), _) => {
@@ -1134,8 +1156,11 @@ impl Root {
                     if !r.same_api(&api) {
                         return false;
                     }
-                    if let (Some(h), Some(p)) = (r.hot.as_mut(), pic) {
-                        h.thumbs.insert(id, Some(p));
+                    if let Some(h) = r.hot.as_mut() {
+                        match pic {
+                            Some(p) => h.thumbs.insert(id, Some(p)),
+                            None => h.thumbs.remove(&id),
+                        };
                         cx.notify();
                     }
                     true
@@ -1534,6 +1559,17 @@ impl Root {
             self.sync_change(trend::progress_change(&v.item.id, t, now), cx);
         }
         cx.notify();
+    }
+
+    /// 影片頁的程序死了：位置照存、關掉，說一聲（同手機）
+    pub(crate) fn video_gone(&mut self, cx: &mut Context<Self>) {
+        if self.hot.as_ref().is_none_or(|h| h.video.is_none()) {
+            return;
+        }
+        self.close_video(cx);
+        if let Some(h) = self.hot.as_mut() {
+            h.sync_note = Some("影片播放器當掉了，再點一次".into());
+        }
     }
 
     /// 收藏連續播：換到清單的上一支、下一支，從頭播
@@ -2491,13 +2527,16 @@ impl Root {
         let empty = (cards.is_empty() && h.note.is_none() && topic_notes.is_empty()).then(|| {
             if h.list.rows.is_empty() && h.pick == Pick::All {
                 hot::empty_why(h.saved.raw("trends"))
-            } else if h.site.is_empty() {
+            } else if h.site.is_empty() || matches!(h.pick, Pick::Starred(_)) {
+                // 收藏不照站篩，沒有站可以再按
                 "這裡還沒有東西".to_owned()
             } else {
-                format!(
-                    "{} 這裡還沒有東西；再按一次「{}」看全部的站",
-                    h.site, h.site
-                )
+                let name = lists
+                    .feeds
+                    .iter()
+                    .find(|f| f.id == h.site)
+                    .map_or(h.site.as_str(), |f| f.name.as_str());
+                format!("{name} 這裡還沒有東西；再按一次「{name}」看全部的站")
             }
         });
         div()

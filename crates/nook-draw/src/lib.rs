@@ -13,4 +13,6 @@ pub mod gds_image;
 
 pub mod sch;
 
+pub mod scope;
+
 pub mod chip_theme;
