@@ -1063,6 +1063,9 @@ const within = (r, x, y) => x >= r.left && x <= r.right && y >= r.top && y <= r.
 // 先找 page／cfi 那一處再找整本，回 findGo 要的那種 h，沒有就 null ----
 const quote = clip(q.get("quote") || "", 300);
 let findQuote = async () => null;
+// 自己跳到那句時回報的位置帶 jump：不是使用者翻的，App 不記（沒讀過的書看一眼，不排進「繼續閱讀」）
+let jumping = false;
+const sendPlace = (at) => send({ kind: "progress", ...at, ...(jumping && { jump: true }) });
 async function goQuote() {
   if (!squash(quote)) return;
   const run = findRun;
@@ -1073,8 +1076,15 @@ async function goQuote() {
   if (run !== findRun || busy) return status("");
   if (!h) return status("書裡找不到那句原文，先停在這裡");
   status("");
+  jumping = true;
+  for (const t of ["pointerdown", "keydown", "wheel"]) document.addEventListener(t, () => (jumping = false), { capture: true, once: true, passive: true });
+  const was = turn; // 書頁 iframe 裡的點、滑主頁收不到，但都從 turn 翻頁
+  turn = (d) => ((jumping = false), was(d));
   findGo(h);
-  setTimeout(() => run === findRun && clearFind(), 8000);
+  setTimeout(() => {
+    jumping = false;
+    if (run === findRun) clearFind();
+  }, 8000);
 }
 
 // 在 root（PDF 文字層、EPUB 章節的 body）裡找那段字，不管空白、換行（選取範圍的字串跟文字層的空白不一定一樣），回 Range 或 null。
@@ -1332,7 +1342,7 @@ async function openPdf(range) {
     const pct = (100 * p) / doc.numPages;
     showPct(pct);
     sawSpot(p, true);
-    send({ kind: "progress", page: p, pct: Math.floor(pct) });
+    sendPlace({ page: p, pct: Math.floor(pct) });
     setHere({ page: p });
     drawToc();
   }
@@ -1964,7 +1974,7 @@ async function openEpub(buf) {
       const v = loc.atEnd ? 100 : (100 * (before[i] + frac * weight[i])) / whole;
       const pct = Math.floor(v);
       showPct(v);
-      send({ kind: "progress", cfi, pct });
+      sendPlace({ cfi, pct });
       setHere({ cfi, pct });
     }
     $("where").textContent = p ? p.page + " / " + p.total : "";

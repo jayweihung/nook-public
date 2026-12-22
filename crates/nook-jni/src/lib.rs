@@ -434,13 +434,13 @@ pub fn message(body: &str) -> Option<Value> {
             // 幾段是各自的運算式，中間要 ;（沒有標記時多一個 ; 無妨）
             json!({ "eval": format!("{paint};{marks};{}", links.unwrap_or_default()) })
         }
-        Msg::Progress(at, pct) => {
+        Msg::Progress(at, pct, jump) => {
             let page = match at {
                 At::Page(p) => Some(p),
                 _ => None,
             };
             book.at = Some(at.clone());
-            if book.keep.take() {
+            if book.keep.take(jump) {
                 book.unsent = Some((at, pct));
             }
             drop(g);

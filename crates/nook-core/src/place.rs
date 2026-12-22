@@ -59,9 +59,13 @@ pub enum Keep {
 }
 
 impl Keep {
-    /// 頁面回報了位置，要不要記
-    pub fn take(&mut self) -> bool {
+    /// 頁面回報了位置，要不要記。`jump`：頁面自己跳到那句原文，不記；開書那次已經過了，之後都是使用者翻的
+    pub fn take(&mut self, jump: bool) -> bool {
         match self {
+            Keep::SkipFirst | Keep::Yes if jump => {
+                *self = Keep::Yes;
+                false
+            }
             Keep::SkipFirst => {
                 *self = Keep::Yes;
                 false
@@ -331,12 +335,21 @@ mod tests {
     #[test]
     fn 來看某一段的_不換掉原本讀到哪() {
         let (mut keep, say) = peek(Some(&At::Page(46)), Keep::Yes);
-        assert!(!keep.take() && say.is_some());
+        assert!(!keep.take(false) && say.is_some());
         // 問不到原本讀到哪也不記；沒讀過的，跳到的那頁不記、往下翻才記
         assert_eq!(peek(None, Keep::Unsure).0, Keep::No);
         assert_eq!(peek(Some(&At::Page(1)), Keep::Yes), (Keep::SkipFirst, None));
         let (mut keep, say) = peek(None, Keep::Yes);
-        assert_eq!((keep.take(), keep.take(), say), (false, true, None));
+        assert_eq!(
+            (keep.take(false), keep.take(false), say),
+            (false, true, None)
+        );
+        // 只帶原句的連結：開書報一次、自己跳到那句再報一次，中間沒人翻，都不記；翻了才記
+        let (mut keep, _) = peek(None, Keep::Yes);
+        assert!(!keep.take(false) && !keep.take(true) && keep.take(false));
+        // EPUB 開書那次晚到，跟跳過去的一起算
+        let (mut keep, _) = peek(None, Keep::Yes);
+        assert!(!keep.take(true) && !keep.take(true) && keep.take(false));
     }
 
     #[test]
@@ -408,7 +421,7 @@ mod tests {
         let (at, mut keep, note) = open(&offline(), &c, 7, BookKind::Pdf);
         assert_eq!((at, keep), (None, Keep::Unsure));
         assert!(note.unwrap().contains("拿不到上次讀到哪"));
-        assert!(keep.take());
+        assert!(keep.take(false));
         c.places().put(7, &page(2, "a"), true);
         // 連上了，後端有第 200 頁：不送，說一聲
         let (base, h) = serve_many(vec![ok(P200)]);

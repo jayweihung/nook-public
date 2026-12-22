@@ -1001,7 +1001,7 @@ impl Root {
                     self.fetch_links(None, cx);
                 }
             }
-            Msg::Progress(at, pct) => {
+            Msg::Progress(at, pct, jump) => {
                 if let At::Page(p) = at {
                     self.fetch_links(Some(p), cx);
                 }
@@ -1009,7 +1009,7 @@ impl Root {
                     return;
                 };
                 book.at = Some(at.clone());
-                if book.keep.take() {
+                if book.keep.take(jump) {
                     book.unsent = Some((at, pct));
                 }
                 book.seq += 1;

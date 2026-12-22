@@ -780,7 +780,7 @@ fn on_message(kind: Kind, from: &str, body: &str) {
     match &msg {
         Msg::Ready => eprintln!("nook: 閱讀器頁面 ready"),
         // 原文不印，只印長度
-        Msg::Progress(at, pct) => eprintln!("nook: 讀到 {at:?}（{pct:?}%）"),
+        Msg::Progress(at, pct, _) => eprintln!("nook: 讀到 {at:?}（{pct:?}%）"),
         Msg::Selection { text, at } => {
             eprintln!("nook: 選了 {} 字（{at:?}）", text.chars().count())
         }

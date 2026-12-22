@@ -54,8 +54,9 @@ pub enum Msg {
     /// 頁面的 JS 跑起來了：`{"kind":"ready"}`
     Ready,
     /// 讀到哪：`{"kind":"progress","page":3,"pct":12}` 或 `{"kind":"progress","cfi":"epubcfi(…)","pct":40}`。
-    /// pct 是讀到幾 %（0–100 整數，可省略），存進度時一起送，書架的百分比和「繼續閱讀」靠它
-    Progress(At, Option<u8>),
+    /// pct 是讀到幾 %（0–100 整數，可省略），存進度時一起送，書架的百分比和「繼續閱讀」靠它。
+    /// 最後一個：`"jump":true`，頁面自己跳到連結帶的那句原文，不是使用者翻的（給 [`crate::place::Keep::take`]）
+    Progress(At, Option<u8>, bool),
     /// 選了一段字：`{"kind":"selection","text":"…","page"|"cfi":…}`。
     /// text 是書的原文（不可信）：之後送 Natasha 一律放在 `context.book.selection`，不拼進對話本文，
     /// 後端看到 context 就會標成 outside（審查意見 ②）。
@@ -152,12 +153,13 @@ pub fn parse_msg(body: &str) -> Option<Msg> {
     let only = |keys: &[&str]| o.keys().all(|k| k == "kind" || keys.contains(&k.as_str()));
     match o.get("kind")?.as_str()? {
         "ready" if o.len() == 1 => Some(Msg::Ready),
-        "progress" if only(&["page", "cfi", "pct"]) => {
+        "progress" if only(&["page", "cfi", "pct", "jump"]) => {
             let pct = match o.get("pct") {
                 None => None,
                 Some(v) => Some(v.as_u64().filter(|p| *p <= 100)? as u8),
             };
-            Some(Msg::Progress(at(o)?, pct))
+            let jump = o.get("jump").map_or(Some(false), |v| v.as_bool())?;
+            Some(Msg::Progress(at(o)?, pct, jump))
         }
         "selection" if only(&["text", "page", "cfi"]) => Some(Msg::Selection {
             text: text(o.get("text")?)?,
@@ -875,15 +877,19 @@ mod tests {
             (r#"{"kind":"ready"}"#.to_string(), Msg::Ready),
             (
                 r#"{"kind":"progress","page":3}"#.into(),
-                Msg::Progress(At::Page(3), None),
+                Msg::Progress(At::Page(3), None, false),
             ),
             (
                 r#"{"kind":"progress","page":3,"pct":100}"#.into(),
-                Msg::Progress(At::Page(3), Some(100)),
+                Msg::Progress(At::Page(3), Some(100), false),
+            ),
+            (
+                r#"{"kind":"progress","page":3,"jump":true}"#.into(),
+                Msg::Progress(At::Page(3), None, true),
             ),
             (
                 format!(r#"{{"kind":"progress","cfi":"{}"}}"#, cfi(MAX_CFI)),
-                Msg::Progress(At::Cfi(cfi(MAX_CFI)), None),
+                Msg::Progress(At::Cfi(cfi(MAX_CFI)), None, false),
             ),
             (
                 r#"{"kind":"selection","text":"a","page":1}"#.into(),
@@ -1047,6 +1053,7 @@ mod tests {
             r#"{"kind":"progress","cfi":"/6/4"}"#.into(),
             format!(r#"{{"kind":"progress","cfi":"{}"}}"#, cfi(MAX_CFI + 1)),
             r#"{"kind":"progress","page":1,"x":1}"#.into(),
+            r#"{"kind":"progress","page":1,"jump":1}"#.into(),
             // pct：0–100 的整數
             r#"{"kind":"progress","page":1,"pct":101}"#.into(),
             r#"{"kind":"progress","page":1,"pct":-1}"#.into(),
