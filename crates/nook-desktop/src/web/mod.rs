@@ -167,6 +167,16 @@ const PAGE: &str = "nook://app/";
 #[cfg(windows)]
 const PAGE: &str = "https://nook.app/";
 
+/// `nook://app/…` 換成這台網頁元件認的開頭（[`PAGE`]）；別的網址原樣留著，交給導覽檢查擋。
+/// wry 只在建立時幫第一個網址換，之後的 `load_url` 不換：Windows 上沒換就被 [`nav_allowed`] 擋下，書和報告整片空白
+#[cfg(any(target_os = "macos", windows, test))]
+fn page_url(url: &str, page: &str) -> String {
+    match url.strip_prefix("nook://app/") {
+        Some(rest) => format!("{page}{rest}"),
+        None => url.into(),
+    }
+}
+
 /// 網址的路徑部分（去掉 `?`、`#`）
 fn path_of<'a>(uri: &'a str, prefix: &str) -> Option<&'a str> {
     uri.strip_prefix(prefix)?.split(['?', '#']).next()
@@ -444,10 +454,10 @@ impl Page {
         match *self {}
     }
 
-    /// 換頁面（只會是 [`reader::reader_url`]；導覽檢查照樣擋別的）
+    /// 換頁面（閱讀器 [`reader::reader_url`]、報告 [`REPORT`]；導覽檢查照樣擋別的）
     pub fn load(&self, url: &str) {
         #[cfg(any(target_os = "macos", windows))]
-        if let Err(e) = self.web.load_url(url) {
+        if let Err(e) = self.web.load_url(&page_url(url, PAGE)) {
             eprintln!("nook: 開不了 {url}：{e}");
         }
         #[cfg(not(any(target_os = "macos", windows)))]
@@ -768,6 +778,37 @@ fn on_message(kind: Kind, from: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 換頁用的網址要過得了自己的導覽檢查（Windows 的 PAGE 是 https://nook.app/，少換這步每本書都空白）
+    #[test]
+    fn loaded_pages_pass_the_nav_check() {
+        let win = "https://nook.app/";
+        assert_eq!(
+            page_url("nook://app/reader.html?book=1", win),
+            "https://nook.app/reader.html?book=1"
+        );
+        assert_eq!(page_url("nook://app.evil/x", win), "nook://app.evil/x");
+        for url in [
+            format!("{START}?book=3403&kind=pdf&quote=a%20b"),
+            format!("{REPORT}2026-12-22"),
+        ] {
+            assert!(
+                nav_allowed(&page_url(&url, PAGE), true, Kind::Reader),
+                "{url}"
+            );
+        }
+        for bad in [
+            "https://example.com/reader.html",
+            "nook://app.evil/reader.html",
+            "nook://app/book/3403",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                !nav_allowed(&page_url(bad, PAGE), true, Kind::Reader),
+                "{bad}"
+            );
+        }
+    }
 
     #[test]
     fn serves_only_files_under_app() {
