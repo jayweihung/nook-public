@@ -30,9 +30,7 @@ plutil -replace CFBundleVersion -string "$n" "$app/Contents/Info.plist"
 codesign --force -s - --identifier org.quarktech.nook "$app"
 codesign --verify --strict "$app"
 ln -s /Applications "$t/src/Applications"
-mk() { hdiutil create -quiet -volname "Nook $v" -srcfolder "$t/src" -fs HFS+ -format UDZO -ov "$t/a.dmg"; }
-mk || { sleep 5; mk; }   # hdiutil 偶爾說 Resource busy
-hdiutil verify -quiet "$t/a.dmg"
+/usr/bin/python3 -I scripts/mkdmg.py "Nook $v" "$t/src" "$t/a.dmg"
 mv "$t/a.dmg" "$out/Nook-$v.dmg"
 [ -z "${APP_TAR:-}" ] || COPYFILE_DISABLE=1 tar --no-mac-metadata -cf "$out/Nook.app.tar" -C "$t/src" Nook.app
 # 這台的「應用程式」裡有 Nook 就一起換成這版（點 Dock 圖示就是最新）；只換新的，正在跑的那支不動，它自己會說要重開。
