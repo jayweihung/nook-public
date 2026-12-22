@@ -241,6 +241,36 @@ mod tests {
         }
     }
 
+    // mutation：倒著走時少走一個頂點、起點算錯 → 紅
+    #[test]
+    fn 反向的_l_形跟正向一樣() {
+        let l = [
+            [120, 240],
+            [180, 240],
+            [180, 260],
+            [140, 260],
+            [140, 300],
+            [120, 300],
+        ];
+        let one = [Poly {
+            len: 6,
+            ..square(0, 0)
+        }];
+        let draw = |pts: &[[i32; 2]]| {
+            frame(pts, &one, &[])
+                .image(50.0, 100.0, 1.0, BG)
+                .unwrap()
+                .bgra
+        };
+        let want = draw(&l);
+        let mut back = l;
+        back.reverse();
+        for _ in 0..6 {
+            back.rotate_left(1);
+            assert_eq!(draw(&back), want, "{back:?}");
+        }
+    }
+
     // mutation：太擠時還畫外框、不擠時沒畫 → 紅
     #[test]
     fn 外框只在不擠時畫_點照圖層色() {

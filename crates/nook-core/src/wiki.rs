@@ -771,18 +771,154 @@ fn mermaid(fence: &str, n: usize, limit: std::time::Duration) -> Option<(String,
     let head = src.lines().map(str::trim).find(|l| !l.is_empty())?;
     let word = head.split_whitespace().next()?;
     let &(_, alt) = MERMAID_KINDS.iter().find(|(k, _)| *k == word)?;
-    let r = merman::Renderer::new();
-    let mut req = r
-        .default_svg_request()
-        .with_background(merman::theme::Color::rgb(255, 255, 255));
-    req.options.diagram_id = Some(format!("nook-mermaid-{n}"));
-    let ctl = merman::OperationControl::new().with_deadline(limit);
-    // 套件出錯不能拖垮整頁：panic 也當畫不出來
-    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        r.render_svg_with(src, req, ctl)
-    }))
-    .ok()?;
-    Some((out.ok()?.svg().to_owned(), alt))
+    // 流程圖一格到 120 像素它就自己折行，折了中文（沒有空格的字）又認為字對不上、整張不畫，
+    // 所以不讓它折，由 wrap_labels 先斷好
+    let r = merman::Renderer::builder()
+        .with_site_config(merman::MermaidConfig::from_value(serde_json::json!({
+            "flowchart": { "wrappingWidth": 100_000 }
+        })))
+        .build()
+        .ok()?;
+    let start = std::time::Instant::now();
+    let draw = |src: &str| {
+        let mut req = r
+            .default_svg_request()
+            .with_background(merman::theme::Color::rgb(255, 255, 255));
+        req.options.diagram_id = Some(format!("nook-mermaid-{n}"));
+        let ctl =
+            merman::OperationControl::new().with_deadline(limit.checked_sub(start.elapsed())?);
+        // 套件出錯不能拖垮整頁：panic 也當畫不出來
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            r.render_svg_with(src, req, ctl)
+        }))
+        .ok()?
+        .ok()
+        .map(|o| o.svg().to_owned())
+    };
+    let svg = if alt == "流程圖" {
+        let src = wrap_labels(src);
+        let svg = draw(&src)?;
+        // 橫排太寬，縮進欄寬字就看不到：改直排，真的變窄才用
+        let down = ["LR", "RL"].iter().find_map(|d| {
+            let to = head.strip_suffix(d).filter(|w| w.trim() == word)?;
+            Some(src.replacen(head, &format!("{to}TD"), 1))
+        });
+        down.filter(|_| svg_width(&svg) > WIDE)
+            .and_then(|s| draw(&s))
+            .filter(|s| svg_width(s) < svg_width(&svg))
+            .unwrap_or(svg)
+    } else {
+        draw(src)?
+    };
+    let svg = svg.replace(
+        "&quot;trebuchet ms&quot;, &quot;verdana&quot;, &quot;arial&quot;, sans-serif",
+        FIG_FONTS,
+    );
+    Some((svg, alt))
+}
+
+/// 圖超過這麼寬（像素），縮進內文一欄字就不到六成大
+const WIDE: f64 = 1100.0;
+
+/// merman 畫的 SVG 有多寬（第一個 `width="…"`）
+fn svg_width(svg: &str) -> f64 {
+    let w = svg
+        .split_once(" width=\"")
+        .and_then(|(_, r)| r.split('"').next());
+    w.and_then(|w| w.parse().ok()).unwrap_or(0.0)
+}
+
+/// 圖裡的字型：第一個就要有中文。電腦版缺字時隨便抓一個有那個字的（Windows 會抓到手寫體），不看清單後面的
+const FIG_FONTS: &str =
+    "Microsoft JhengHei, PingFang TC, Noto Sans CJK TC, Noto Sans TC, Arial, sans-serif";
+
+/// 一個字大約幾個字寬（中文 1）
+fn em(c: char) -> f64 {
+    match c {
+        'A'..='Z' | 'm' | 'w' | '@' | '%' | '&' => 0.72,
+        c if c.is_ascii() => 0.56,
+        _ => 1.0,
+    }
+}
+
+/// 流程圖一格的字一行最多幾個字寬（一個中文字算 1）
+const LABEL_EM: f64 = 12.0;
+
+/// 流程圖每一格太長的字先斷好行（`<br/>`），理由見 [`mermaid`]。merman 0.13.1 也不收全形空白，換成一般空白。
+/// 格子的字在 `[…]`、`(…)`、`{…}` 裡，有引號就到下一個引號；`|線上的字|` 不動
+fn wrap_labels(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.split_inclusive('\n') {
+        let mut rest = line;
+        while let Some(i) = rest.find(['[', '(', '{', '|']) {
+            if rest[i..].starts_with('|') {
+                let Some(n) = rest[i + 1..].find('|') else {
+                    break;
+                };
+                out.push_str(&rest[..i + n + 2]);
+                rest = &rest[i + n + 2..];
+                continue;
+            }
+            let open = rest[i..].trim_start_matches(['[', '(', '{', '/', '\\']);
+            let quoted = open.strip_prefix('"');
+            let text = quoted.unwrap_or(open);
+            let end = match quoted {
+                Some(t) => t.find('"'),
+                None => text.find([']', ')', '}']),
+            };
+            let Some(end) = end else {
+                break;
+            };
+            out.push_str(&rest[..rest.len() - text.len()]);
+            out.push_str(&wrap_label(&text[..end]));
+            rest = &text[end..];
+            // 收尾的括號、引號照抄，下一輪從後面找
+            let tail = rest.len() - rest.trim_start_matches(['"', ']', ')', '}']).len();
+            out.push_str(&rest[..tail]);
+            rest = &rest[tail..];
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
+/// 一格的字照 [`LABEL_EM`] 斷行：英文字不從中間斷，句讀、收尾括號不放行首，開頭括號不放行尾
+fn wrap_label(text: &str) -> String {
+    let text = text.replace('\u{3000}', " ");
+    let text = text.replace("<br />", "<br/>").replace("<br>", "<br/>");
+    let close = |c: char| "，。、；：！？）」』】〕〉》％…,.;:!?%/\\".contains(c);
+    let open = |c: char| "（「『【〔〈《".contains(c);
+    // 英文、數字和上下標（Aᵀb）
+    let west = |c: char| c < '\u{2190}';
+    let mut rows = Vec::new();
+    for row in text.split("<br/>") {
+        // 不能拆開的小段：一個中文字，或一串英文數字；句讀黏前一段、開頭括號黏後一段
+        let mut parts: Vec<String> = Vec::new();
+        for c in row.chars() {
+            let glue = parts
+                .last()
+                .and_then(|p| p.chars().last())
+                .is_some_and(|l| {
+                    l != ' ' && c != ' ' && (close(c) || open(l) || (west(l) && west(c)))
+                });
+            match parts.last_mut() {
+                Some(p) if glue => p.push(c),
+                _ => parts.push(c.into()),
+            }
+        }
+        let (mut line, mut used) = (String::new(), 0.0);
+        for p in parts {
+            let w: f64 = p.chars().map(em).sum();
+            if used + w > LABEL_EM && !line.trim().is_empty() && p != " " {
+                rows.push(line.trim().to_owned());
+                (line, used) = (String::new(), 0.0);
+            }
+            line.push_str(&p);
+            used += w;
+        }
+        rows.push(line.trim().to_owned());
+    }
+    rows.join("<br/>")
 }
 
 /// [`prepare`] 換上的圖的網址開頭（後面接第幾張）
@@ -1719,6 +1855,11 @@ mod tests {
                 figs[0].contains("fill=\"#FFFFFF\"") && figs[0].contains("id=\"nook-mermaid-0\""),
                 "{n}"
             );
+            // 每段字的字型第一個都要有中文（Windows 缺字會抓到手寫體）
+            assert!(
+                figs[0].contains(FIG_FONTS) && !figs[0].contains("trebuchet"),
+                "{src}"
+            );
         }
         // 後端不收的種類、壞掉的語法、沒收尾：照原樣留原始碼
         for md in [
@@ -1730,6 +1871,95 @@ mod tests {
             let (got, figs) = prepare(md, &none, &none);
             assert!(figs.is_empty() && got == md, "{md:?} → {got:?}");
         }
+    }
+
+    // mutation：少算一個字、句讀放行首、拆英文字、動到線上的字 → 紅
+    #[test]
+    fn mermaid_一格的字先斷行() {
+        for (src, want) in [
+            // 剛好 12 個字不動，13 個字才斷
+            ("A[一二三四五六七八九十甲乙]", "A[一二三四五六七八九十甲乙]"),
+            (
+                "A[一二三四五六七八九十甲乙丙]",
+                "A[一二三四五六七八九十甲乙<br/>丙]",
+            ),
+            // 句讀不放行首、開頭括號不放行尾、英文字不拆
+            (
+                "A[\"一二三四五六七八九十甲乙，丙\"]",
+                "A[\"一二三四五六七八九十甲<br/>乙，丙\"]",
+            ),
+            (
+                "A(一二三四五六七八九十甲（丙）)",
+                "A(一二三四五六七八九十甲<br/>（丙）)",
+            ),
+            (
+                "A{一二三四五六七 Kubernetes 部署}",
+                "A{一二三四五六七<br/>Kubernetes 部署}",
+            ),
+            (
+                "A[一二三四五六七八九十 AᵀAx]",
+                "A[一二三四五六七八九十<br/>AᵀAx]",
+            ),
+            // 本來就有的 <br> 留著、全形空白換掉
+            ("A[\"甲<br>乙　丙<br />丁\"]", "A[\"甲<br/>乙 丙<br/>丁\"]"),
+            // 線上的字不動；引號裡的括號是字；同一行好幾格
+            (
+                "A -->|一二三四五六七八九十甲乙丙丁（[戊]| B([\"甲[1]\"]) --> C[(乙)]",
+                "A -->|一二三四五六七八九十甲乙丙丁（[戊]| B([\"甲[1]\"]) --> C[(乙)]",
+            ),
+            (
+                "A -->|[一二三四五六七八九十甲乙丙丁]| B",
+                "A -->|[一二三四五六七八九十甲乙丙丁]| B",
+            ),
+            // 沒收尾的照抄
+            ("A[甲\nB|乙\nC[\"丙", "A[甲\nB|乙\nC[\"丙"),
+        ] {
+            assert_eq!(wrap_labels(src), want);
+        }
+    }
+
+    // mutation：沒先斷行、只斷有引號的、全形空白沒換 → 留原始碼，紅
+    #[test]
+    fn mermaid_中文長字的流程圖畫得出來() {
+        let none = HashMap::new();
+        for src in [
+            "flowchart LR\n  S[內部文件／API／外部來源與各種資料] --> A[資料攝取]",
+            "flowchart TD\n  A[\"① 查帳：每樣都有秤、有記？作弊有沒有做錯？\"] -->|過門檻| B{\"超過哪一級門檻？要不要通知值班的人來看\"}",
+            "flowchart LR\n  subgraph H[host：你用的 AI 應用（Claude Code、桌面 app、Cowork）]\n    M[模型]\n  end\n  M --> R[(專案資料夾)]",
+            "flowchart LR\n  A[認出霍納氏綜合徵了] --> B[MODEL-DRIVEN DESIGN]",
+            "flowchart TD\n  A1[\"Phase A ①　PS 初步支撐<br/>第一次嘗試　必然失敗\"] --> B[乙]",
+        ] {
+            let (_, figs) = prepare(&format!("```mermaid\n{src}\n```\n"), &none, &none);
+            assert_eq!(figs.len(), 1, "{src}");
+        }
+    }
+
+    // mutation：不改直排、短的也改、直排更寬還換 → 紅
+    #[test]
+    fn mermaid_橫排太寬改直排() {
+        let chain = |dir: &str, n: usize| {
+            let mut s = format!("flowchart {dir}\n");
+            for i in 0..n {
+                s += &format!("  a{i}[第幾步要做什麼] --> a{}[下一步]\n", i + 1);
+            }
+            let (svg, _) = mermaid(&format!("```mermaid\n{s}```"), 0, MERMAID_ONE).unwrap();
+            svg
+        };
+        let lr = chain("LR", 3);
+        assert!(svg_width(&lr) > svg_width(&chain("TD", 3)), "三格還是橫的");
+        for dir in ["LR", "RL"] {
+            assert_eq!(chain(dir, 10), chain("TD", 10), "{dir} 十格改直排");
+        }
+        // 一格接很多格：直排更寬，照原樣
+        let fan = |dir: &str| {
+            let mut s = format!("flowchart {dir}\n");
+            for i in 0..12 {
+                s += &format!("  a[起點] -->|一二三四五六七八九十甲乙| b{i}[終] --> c{i}[終終終終終終終終終終終終] --> d{i}[終終終終終終終終終終終終] --> e{i}[終終終終終終終終終終終終]\n");
+            }
+            let (svg, _) = mermaid(&format!("```mermaid\n{s}```"), 0, MERMAID_ONE).unwrap();
+            svg_width(&svg)
+        };
+        assert!(fan("LR") > WIDE && fan("LR") < fan("TD"));
     }
 
     /// 對抗輸入（資安審查 4d6fc0a）：在 2MB 堆疊的執行緒上畫，不能爆堆疊、不能 panic、要在時間內回來；

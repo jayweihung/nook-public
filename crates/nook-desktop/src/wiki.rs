@@ -1265,6 +1265,7 @@ impl Root {
                 .gap(px(2.))
                 .child(
                     div()
+                        .flex_none()
                         .pl(px(8.))
                         .pb(px(8.))
                         .text_size(tx(12.))
@@ -1274,6 +1275,8 @@ impl Root {
                 .children(items.into_iter().map(|(i, s)| {
                     div()
                         .id(("wiki-toc", i))
+                        // 不縮：標題多的時候捲，不是每一列壓扁（字被切掉）
+                        .flex_none()
                         .pl(px(if s.level == 3 { 20. } else { 8. }))
                         .py(px(4.))
                         .rounded(px(7.))
