@@ -9,6 +9,7 @@ pub mod wiki_chart;
 pub mod wave;
 
 pub mod gds;
+pub mod gds_image;
 
 pub mod sch;
 

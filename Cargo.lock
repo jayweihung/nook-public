@@ -4765,6 +4765,7 @@ dependencies = [
  "image",
  "pollster",
  "serde_json",
+ "tiny-skia",
  "wgpu",
 ]
 

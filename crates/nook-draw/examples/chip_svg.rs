@@ -1,5 +1,6 @@
 //! 把波形、GDS 版圖畫成 SVG 看樣子：cargo run --release -p nook-draw --example chip_svg -- <輸出.svg>
-//! 假資料：8 列波形（時脈、重置、匯流排、x、太密）加一張有圖例的小版圖，上下疊成一張。
+//! 假資料：8 列波形（時脈、重置、匯流排、x、太密）加一張有圖例的小版圖，上下疊成一張；
+//! 版圖的圖層是點陣圖，存成同名的 .png，SVG 引用它。
 use nook_draw::chip_theme;
 use nook_draw::gds::{Dot, Frame, Label, Poly};
 use nook_draw::stats::Colors;
@@ -215,7 +216,7 @@ fn main() {
     };
     let gh = 300.0;
     let mut gp = f.grid(w, gh, &C);
-    gp.extend(f.prims(w, gh, &C, &Cjk));
+    gp.extend(f.marks(w, gh, &C, &Cjk));
     gp.extend(f.ruler((60.0, 120.0), (330.0, 160.0), &C, &Cjk));
     gp.extend(f.legend(w, &C));
 
@@ -238,5 +239,20 @@ fn main() {
             },
         ],
     );
-    std::fs::write(out, s).unwrap();
+    let png = std::path::Path::new(&out).with_extension("png");
+    let mut i = f.image(w, gh, 2.0, C.bg).unwrap();
+    for p in i.bgra.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+    }
+    image::RgbaImage::from_raw(i.w, i.h, i.bgra)
+        .unwrap()
+        .save(&png)
+        .unwrap();
+    // 墊在底色上、所有線和字的下面
+    let tag = format!(
+        r#"/><image href="{}" x="0" y="{}" width="{w}" height="{gh}"/>"#,
+        png.file_name().unwrap().to_string_lossy(),
+        wh + 12.0
+    );
+    std::fs::write(out, s.replacen("/>", &tag, 1)).unwrap();
 }

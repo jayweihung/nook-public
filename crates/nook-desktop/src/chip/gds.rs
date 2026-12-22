@@ -1,10 +1,14 @@
-//! 晶片 7d：GDS 版圖。core 的 Layout 讀檔、照視窗算要畫的（背景執行緒），nook-draw 的 gds::Frame 畫。
+//! 晶片 7d：GDS 版圖。core 的 Layout 讀檔、照視窗算要畫的（背景執行緒），nook-draw 的 gds::Frame 畫；
+//! 圖層在背景先畫成一張圖，拖動、縮放時先移動、拉伸舊的那張，新的好了再換。
 //! 左欄是圖層清單，可以勾；顏色用 nook_draw::gds::layer_color，跟畫面一致。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::{div, prelude::*, rgb, AnyElement, Context};
+use gpui_kit::{
+    div, point, prelude::*, rgb, size, AnyElement, Bounds, Context, Corners, Pixels, RenderImage,
+    Window,
+};
 use nook_core::gds::{LayerInfo, Layout, LayoutView, Rect};
 use nook_draw::chip_theme;
 use nook_draw::gds as dg;
@@ -26,6 +30,8 @@ pub(super) struct Gds {
     /// view 是照多寬、多高（CSS 像素）算的
     view_w: f32,
     view_h: f32,
+    /// 圖是照一個 CSS 像素幾個螢幕像素畫的（換到別的螢幕要重畫）
+    view_k: f32,
     /// Shift＋拖拉量的尺規：量的時候的視窗、兩端（畫面座標）；視窗動了就不畫
     pub(super) ruler: Option<Ruler>,
 }
@@ -33,11 +39,26 @@ pub(super) struct Gds {
 /// 量尺規時的視窗、起點、終點
 type Ruler = (Rect, (f64, f64), (f64, f64));
 
-/// 背景算好的一次畫面：core 的 LayoutView，加上換成 nook-draw 型別的多邊形和點
+/// 背景算好的一次畫面：文字、哪一塊（core 的 LayoutView，多邊形和點畫完就清掉），和圖層畫成的圖
 struct Shown {
     v: LayoutView,
-    polys: Vec<dg::Poly>,
-    dots: Vec<dg::Dot>,
+    img: Option<Arc<RenderImage>>,
+    /// 圖蓋住的寬、高（CSS 像素，照 v 的比例）
+    w: f64,
+    h: f64,
+}
+
+/// 一個像素幾個資料庫單位：跟 core 的 `LayoutView::db_per_px` 同一個算法
+fn db_per_px(win: Rect, w: f64, h: f64) -> f64 {
+    (win.width() / w.floor().max(1.)).max(win.height() / h.floor().max(1.))
+}
+
+/// 照 (x0, y0, 比例) `from` 畫的 `w`×`h` 圖，畫面現在是 `to`、高 `h_now`：該貼在哪（x、y、寬、高，CSS 像素）。
+/// 兩邊都是左下角對資料庫座標、y 朝上
+fn place(from: [f64; 3], (w, h): (f64, f64), to: [f64; 3], h_now: f64) -> [f64; 4] {
+    let k = from[2] / to[2];
+    let bottom = h_now - (from[1] - to[1]) / to[2];
+    [(from[0] - to[0]) / to[2], bottom - h * k, w * k, h * k]
 }
 
 impl Gds {
@@ -98,6 +119,7 @@ impl Root {
                         view: None,
                         view_w: 0.,
                         view_h: 0.,
+                        view_k: 0.,
                     }))
                 })
                 .await;
@@ -106,8 +128,23 @@ impl Root {
         .detach();
     }
 
-    /// 視窗、勾的圖層動過，或畫面大小變了，就在背景重算一次 LayoutView
-    pub(super) fn chip_prepare_gds(&mut self, cx: &mut Context<Self>) {
+    /// 換了一張圖（或換檔、關檔）：舊的從顯示卡放掉
+    pub(super) fn chip_swap_gds(&mut self, window: &mut Window) {
+        let now = match self.chip.cur.as_ref() {
+            Some(Doc::Gds(g)) => g.view.as_ref().and_then(|s| s.img.clone()),
+            _ => None,
+        };
+        if self.chip.gds_img.as_ref().map(|i| i.id) == now.as_ref().map(|i| i.id) {
+            return;
+        }
+        if let Some(old) = std::mem::replace(&mut self.chip.gds_img, now) {
+            let _ = window.drop_image(old);
+        }
+    }
+
+    /// 視窗、勾的圖層動過，或畫面大小變了，就在背景重算一次 LayoutView、重畫圖層
+    pub(super) fn chip_prepare_gds(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let k = zoom() * window.scale_factor();
         let size = self.chip.area.get().size;
         let (w, h) = (unpx(size.width), unpx(size.height));
         let c = &mut self.chip;
@@ -115,7 +152,7 @@ impl Root {
             return;
         };
         let resized = (g.view_w - w).abs() > 0.5 || (g.view_h - h).abs() > 0.5;
-        if c.busy || w < 1. || h < 1. || !(c.dirty || resized) {
+        if c.busy || w < 1. || h < 1. || !(c.dirty || resized || g.view_k != k) {
             return;
         }
         let (pw, ph) = (w as u32, h as u32);
@@ -146,27 +183,50 @@ impl Root {
         let Some(win) = g.win else { return };
         c.busy = true;
         c.dirty = false;
-        let (lay, visible) = (g.lay.clone(), g.visible.clone());
+        let (lay, layers, visible) = (g.lay.clone(), g.layers.clone(), g.visible.clone());
         let mine = lay.clone();
         cx.spawn(async move |this, cx| {
             let shown = cx
                 .background_executor()
                 .spawn(async move {
-                    let v = lay.view(win, pw, ph, &visible);
-                    let polys = (v.polygons.iter())
+                    let mut v = lay.view(win, pw, ph, &visible);
+                    let polys: Vec<_> = (v.polygons.iter())
                         .map(|p| dg::Poly {
                             layer: p.layer,
                             start: p.start,
                             len: p.len,
                         })
                         .collect();
-                    let dots = (v.dots.iter())
+                    let dots: Vec<_> = (v.dots.iter())
                         .map(|d| dg::Dot {
                             layer: d.layer,
                             at: d.at,
                         })
                         .collect();
-                    Shown { v, polys, dots }
+                    let (w, h) = (f64::from(w), f64::from(h));
+                    let img = dg::Frame {
+                        x0: v.window.x0,
+                        y0: v.window.y0,
+                        db_per_px: v.db_per_px,
+                        db_in_user: v.db_in_user,
+                        unit: "",
+                        layers: &layers,
+                        visible: &visible,
+                        points: &v.points,
+                        polygons: &polys,
+                        dots: &dots,
+                        texts: &[],
+                        truncated: false,
+                        crowded: v.crowded,
+                    }
+                    .image(w, h, f64::from(k), chip_theme::COLORS.bg)
+                    .and_then(|i| image::RgbaImage::from_raw(i.w, i.h, i.bgra))
+                    .map(|b| Arc::new(RenderImage::new([image::Frame::new(b)])));
+                    // 已經在圖裡了，不留著占記憶體
+                    v.points = vec![];
+                    v.polygons = vec![];
+                    v.dots = vec![];
+                    Shown { v, img, w, h }
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
@@ -175,7 +235,7 @@ impl Root {
                 if let Some(Doc::Gds(g)) = r.chip.cur.as_mut() {
                     if Arc::ptr_eq(&g.lay, &mine) {
                         g.view = Some(Arc::new(shown));
-                        (g.view_w, g.view_h) = (w, h);
+                        (g.view_w, g.view_h, g.view_k) = (w, h, k);
                     }
                 }
                 cx.notify();
@@ -257,10 +317,27 @@ impl Root {
         let ruler = g.ruler.filter(|r| Some(r.0) == g.win).map(|r| (r.1, r.2));
         let (shown, layers, visible) = (g.view.clone(), g.layers.clone(), g.visible.clone());
         let (truncated, unit, db_in_user) = (g.lay.truncated, g.lay.unit(), g.lay.db_in_user);
+        let win = g.win;
         self.chip_surface(
             cx,
             surface(self.chip.area.clone(), move |b, window, cx| {
-                let Some(s) = shown else { return };
+                let (Some(s), Some(win)) = (shown, win) else {
+                    return;
+                };
+                let (w, h) = (
+                    f64::from(unpx(b.size.width)),
+                    f64::from(unpx(b.size.height)),
+                );
+                let now = db_per_px(win, w, h);
+                if let Some(img) = &s.img {
+                    let from = [s.v.window.x0, s.v.window.y0, s.v.db_per_px];
+                    let [x, y, iw, ih] = place(from, (s.w, s.h), [win.x0, win.y0, now], h);
+                    let at: Bounds<Pixels> = Bounds::new(
+                        b.origin + point(px(x as f32), px(y as f32)),
+                        size(px(iw as f32), px(ih as f32)),
+                    );
+                    let _ = window.paint_image(b, at, Corners::default(), img.clone(), 0, false);
+                }
                 let texts: Vec<dg::Label> = (s.v.texts.iter())
                     .map(|x| dg::Label {
                         layer: x.layer,
@@ -269,32 +346,27 @@ impl Root {
                     })
                     .collect();
                 let f = dg::Frame {
-                    x0: s.v.window.x0,
-                    y0: s.v.window.y0,
-                    db_per_px: s.v.db_per_px,
+                    x0: win.x0,
+                    y0: win.y0,
+                    db_per_px: now,
                     db_in_user,
                     unit,
                     layers: &layers,
                     visible: &visible,
-                    points: &s.v.points,
-                    polygons: &s.polys,
-                    dots: &s.dots,
+                    points: &[],
+                    polygons: &[],
+                    dots: &[],
                     texts: &texts,
                     truncated,
                     crowded: s.v.crowded,
                 };
                 let m = qt_chart_gpui::GpuiMeasurer::new(window, cx, zoom);
                 let font = window.text_style().font();
-                let (w, h) = (
-                    f64::from(unpx(b.size.width)),
-                    f64::from(unpx(b.size.height)),
-                );
-                // shortcut: 每一幀都重出 Prim（最多 20 萬個多邊形併成每層一條路徑）；拖起來卡再改成算好存著
                 // 座標格線（KLayout 的 grid）在圖層上面淡淡一層，尺規在最上面；
                 // 不畫圖例：左邊的圖層清單就是（同 KLayout 的圖層面板），畫在圖上只會蓋住版圖
                 let ruler = ruler.map(|(a, b)| f.ruler(a, b, &colors, &m));
                 for p in f
-                    .prims(w, h, &colors, &m)
+                    .marks(w, h, &colors, &m)
                     .into_iter()
                     .chain(f.grid(w, h, &colors))
                     .chain(ruler.into_iter().flatten())
@@ -303,5 +375,43 @@ impl Root {
                 }
             }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // mutation：y 沒從下面算、比例乘反 → 紅
+    #[test]
+    fn 舊圖跟著視窗移動縮放() {
+        let old = [100., 200., 2.];
+        assert_eq!(
+            place(old, (400., 300.), old, 300.),
+            [0., 0., 400., 300.],
+            "沒動就剛好蓋滿"
+        );
+        // 視窗往右、往上移 20 db（10 像素）：圖往左、往下
+        assert_eq!(
+            place(old, (400., 300.), [120., 220., 2.], 300.),
+            [-10., 10., 400., 300.]
+        );
+        // 左下角不動、放大一倍：圖變兩倍大，底邊還貼著畫面底
+        assert_eq!(
+            place(old, (400., 300.), [100., 200., 1.], 300.),
+            [0., -300., 800., 600.]
+        );
+    }
+
+    #[test]
+    fn 比例跟_core_算的一樣() {
+        let win = Rect {
+            x0: 0.,
+            y0: 0.,
+            x1: 1000.,
+            y1: 300.,
+        };
+        assert_eq!(db_per_px(win, 100.7, 50.2), 10.);
+        assert_eq!(db_per_px(win, 100.7, 10.2), 30.);
     }
 }

@@ -1,5 +1,5 @@
-//! GDS 版圖（#680 7d）：把 core 照視窗裁好的多邊形、點、文字畫成 qt-chart 的 Prim（CSS 像素、pr=1）。
-//! 一個圖層一個半透明填色＋一條外框（多邊形合成一條路徑，不是一個一個 Prim）；比一個像素小的 core 已經合成點。
+//! GDS 版圖（#680 7d）：把 core 照視窗裁好的文字、比例尺、格線、尺規畫成 qt-chart 的 Prim（CSS 像素、pr=1）。
+//! 多邊形和點由 gds_image 先畫成一張圖；比一個像素小的多邊形 core 已經合成點。
 //! 座標是資料庫單位、y 朝上：畫的時候先減視窗左下角、除 `db_per_px`，再把 y 翻成朝下。
 //! 型別跟 core 的 gds.rs 欄位一樣（core 不依賴這個 crate、這邊也不依賴 core），桌面那邊一行對一行 map；
 //! `points` 直接借 core 的，不複製。
@@ -355,11 +355,11 @@ impl Frame<'_> {
         ]
     }
 
-    fn on(&self, layer: usize) -> bool {
+    pub(crate) fn on(&self, layer: usize) -> bool {
         self.visible.get(layer).copied().unwrap_or(true)
     }
 
-    fn px(&self, h: f64, p: [i32; 2]) -> (f64, f64) {
+    pub(crate) fn px(&self, h: f64, p: [i32; 2]) -> (f64, f64) {
         let s = self.db_per_px.max(f64::MIN_POSITIVE);
         (
             (f64::from(p[0]) - self.x0) / s,
@@ -367,74 +367,9 @@ impl Frame<'_> {
         )
     }
 
-    /// 畫 w×h 的版圖；先畫圖層（編號小的在下），再點、標籤、比例尺
-    pub fn prims(&self, w: f64, h: f64, c: &Colors, m: &dyn TextMeasurer) -> Vec<Prim> {
-        self.prims_alpha(w, h, c, m, 0.4)
-    }
-
-    /// 同 `prims`，圖層填色的不透明度自己給（0～1，圖層面板的滑桿）
-    pub fn prims_alpha(
-        &self,
-        w: f64,
-        h: f64,
-        c: &Colors,
-        m: &dyn TextMeasurer,
-        alpha: f64,
-    ) -> Vec<Prim> {
+    /// 疊在圖層（`image`）上面的：標籤、比例尺、提示字
+    pub fn marks(&self, w: f64, h: f64, c: &Colors, m: &dyn TextMeasurer) -> Vec<Prim> {
         let mut out = vec![];
-        let color = |layer: usize| {
-            let (l, d) = self.layers.get(layer).copied().unwrap_or((0, 0));
-            layer_color(l, d)
-        };
-        let mut paths: Vec<Vec<PathOp>> = vec![vec![]; self.layers.len().max(1)];
-        for p in self.polygons.iter().filter(|p| self.on(p.layer)) {
-            let Some(pts) = self.points.get(p.start..p.start.saturating_add(p.len)) else {
-                continue;
-            };
-            let Some(path) = paths.get_mut(p.layer) else {
-                continue;
-            };
-            for (i, q) in pts.iter().enumerate() {
-                let (x, y) = self.px(h, *q);
-                path.push(if i == 0 {
-                    PathOp::MoveTo(x, y)
-                } else {
-                    PathOp::LineTo(x, y)
-                });
-            }
-            if !pts.is_empty() {
-                path.push(PathOp::Close);
-            }
-        }
-        for (layer, path) in paths.into_iter().enumerate() {
-            if path.is_empty() {
-                continue;
-            }
-            out.push(Prim::Fill {
-                path: path.clone(),
-                color: rgba(color(layer), alpha.clamp(0.05, 1.0)),
-            });
-            if self.crowded {
-                continue;
-            }
-            out.push(Prim::Stroke {
-                path,
-                color: rgba(color(layer), 0.95),
-                width: 1.0,
-                dash: vec![],
-                cap: LineCap::Butt,
-            });
-        }
-        for d in self.dots.iter().filter(|d| self.on(d.layer)) {
-            let (x, y) = self.px(h, d.at);
-            out.push(Prim::Rect {
-                x: x - 0.75,
-                y: y - 0.75,
-                w: 1.5,
-                h: 1.5,
-                color: rgba(color(d.layer), 0.95),
-            });
-        }
         let f = font();
         // 已畫標籤占的框（左、上、右、下）；疊到的就不畫，先到的留著
         let mut used: Vec<[f64; 4]> = vec![];
@@ -598,80 +533,6 @@ mod tests {
         }
     }
 
-    fn fills(ps: &[Prim]) -> Vec<&Vec<PathOp>> {
-        ps.iter()
-            .filter_map(|p| match p {
-                Prim::Fill { path, .. } => Some(path),
-                _ => None,
-            })
-            .collect()
-    }
-
-    // mutation：y 沒翻（y 朝上畫成朝下）、沒減視窗原點、圖層關了還畫、兩個圖層混成一條路徑 → 紅
-    #[test]
-    fn polygon_maps_to_pixels_and_respects_visibility() {
-        let layers = [(66, 20), (67, 20)];
-        let points = [
-            [100, 200],
-            [140, 200],
-            [140, 240],
-            [300, 300],
-            [320, 300],
-            [320, 320],
-        ];
-        let polys = [
-            Poly {
-                layer: 0,
-                start: 0,
-                len: 3,
-            },
-            Poly {
-                layer: 1,
-                start: 3,
-                len: 3,
-            },
-        ];
-        let f = frame(&layers, &[true, true], &points, &polys);
-        let ps = f.prims(400.0, 300.0, &C, &FixedWidthMeasurer);
-        let fl = fills(&ps);
-        assert_eq!(fl.len(), 2, "一個圖層一條路徑");
-        // 視窗左下角 (100,200) → 畫面 (0, 300)；(140,240) → (20, 280)
-        assert_eq!(fl[0][0], PathOp::MoveTo(0.0, 300.0));
-        assert_eq!(fl[0][2], PathOp::LineTo(20.0, 280.0));
-        assert_eq!(fl[0][3], PathOp::Close);
-        let f = frame(&layers, &[false, true], &points, &polys);
-        assert_eq!(
-            fills(&f.prims(400.0, 300.0, &C, &FixedWidthMeasurer)).len(),
-            1
-        );
-    }
-
-    // mutation：壞的範圍（start+len 超過 points）沒擋 → panic
-    #[test]
-    fn bad_ranges_are_skipped() {
-        let layers = [(1, 0)];
-        let points = [[0, 0], [1, 1]];
-        let polys = [
-            Poly {
-                layer: 0,
-                start: 1,
-                len: 50,
-            },
-            Poly {
-                layer: 9,
-                start: 0,
-                len: 2,
-            },
-            Poly {
-                layer: 0,
-                start: usize::MAX,
-                len: 5,
-            },
-        ];
-        let f = frame(&layers, &[], &points, &polys);
-        assert!(fills(&f.prims(100.0, 100.0, &C, &FixedWidthMeasurer)).is_empty());
-    }
-
     // mutation：比例尺長度不是 1／2／5、已截斷沒寫 → 紅
     #[test]
     fn scale_bar_and_truncated() {
@@ -680,7 +541,7 @@ mod tests {
         assert_eq!(nice_len(0.05), 5.0);
         let mut f = frame(&[], &[], &[], &[]);
         f.truncated = true;
-        let ps = f.prims(400.0, 300.0, &C, &FixedWidthMeasurer);
+        let ps = f.marks(400.0, 300.0, &C, &FixedWidthMeasurer);
         let t: Vec<_> = ps
             .iter()
             .filter_map(|p| match p {
@@ -693,27 +554,16 @@ mod tests {
         assert!(t.iter().any(|s| s.contains("已截斷")));
     }
 
-    // mutation：太擠時沒寫「放大看細節」、還畫外框 → 紅
+    // mutation：太擠時沒寫「放大看細節」、不擠也寫 → 紅
     #[test]
-    fn crowded_hint_and_no_outline() {
-        let layers = [(1, 0)];
-        let points = [[0, 0], [10, 0], [10, 10]];
-        let polys = [Poly {
-            layer: 0,
-            start: 0,
-            len: 3,
-        }];
-        let mut f = frame(&layers, &[], &points, &polys);
-        f.crowded = true;
-        let ps = f.prims(100.0, 100.0, &C, &FixedWidthMeasurer);
-        assert!(ps
-            .iter()
-            .any(|p| matches!(p, Prim::Text { text, .. } if text == "放大看細節")));
-        assert!(!ps.iter().any(|p| matches!(p, Prim::Stroke { .. })));
-        assert_eq!(fills(&ps).len(), 1);
-        f.crowded = false;
-        let ps = f.prims(100.0, 100.0, &C, &FixedWidthMeasurer);
-        assert!(ps.iter().any(|p| matches!(p, Prim::Stroke { .. })));
+    fn crowded_hint() {
+        let mut f = frame(&[], &[], &[], &[]);
+        for on in [true, false] {
+            f.crowded = on;
+            let hint = (f.marks(100.0, 100.0, &C, &FixedWidthMeasurer).iter())
+                .any(|p| matches!(p, Prim::Text { text, .. } if text == "放大看細節"));
+            assert_eq!(hint, on);
+        }
     }
 
     // mutation：格線位置沒減視窗原點、標籤沒照使用者單位、尺規距離算成資料庫單位 → 紅
@@ -853,7 +703,7 @@ mod tests {
             crowded: false,
         };
         let got: Vec<String> = f
-            .prims(400.0, 300.0, &C, &FixedWidthMeasurer)
+            .marks(400.0, 300.0, &C, &FixedWidthMeasurer)
             .into_iter()
             .filter_map(|p| match p {
                 Prim::Text { text, .. } => Some(text),
@@ -865,7 +715,7 @@ mod tests {
         assert!(!got.iter().any(|t| t == "covered"));
     }
 
-    /// 回傳畫出來的文字（格線座標不在 `prims` 裡）
+    /// 回傳畫出來的文字（格線座標不在 `marks` 裡）
     fn drawn(texts: &[Label]) -> Vec<String> {
         let f = Frame {
             x0: 0.0,
@@ -882,7 +732,7 @@ mod tests {
             truncated: false,
             crowded: false,
         };
-        f.prims(4000.0, 4000.0, &C, &FixedWidthMeasurer)
+        f.marks(4000.0, 4000.0, &C, &FixedWidthMeasurer)
             .into_iter()
             .filter_map(|p| match p {
                 Prim::Text { text, .. } if !text.ends_with("µm") => Some(text),
@@ -931,7 +781,7 @@ mod tests {
             truncated: false,
             crowded: false,
         };
-        let ps = f.prims(400.0, 300.0, &C, &FixedWidthMeasurer);
+        let ps = f.marks(400.0, 300.0, &C, &FixedWidthMeasurer);
         let (tx, ty) = ps
             .iter()
             .find_map(|p| match p {

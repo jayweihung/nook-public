@@ -26,8 +26,8 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::{
     canvas, div, prelude::*, rgb, AnyElement, App, Bounds, Context, FontWeight, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, ScrollEvent,
-    SharedString, Window,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, RenderImage,
+    ScrollEvent, SharedString, Window,
 };
 use nook_core::wave::{self as cw, Module, Radix, Scale, SigId, Wave};
 use nook_draw::chip_theme;
@@ -79,6 +79,8 @@ pub(crate) struct Chip {
     src_scroll: gpui_kit::UniformListScrollHandle,
     /// 原始碼畫面上那幾行排好的字（滑鼠拖選換成第幾個字用；不能送到背景執行緒，跟捲動一樣放這裡）
     src_shown: src::Shown,
+    /// 版圖正貼在畫面上的那張圖：換新的、換檔、關檔時從顯示卡放掉舊的
+    gds_img: Option<Arc<RenderImage>>,
 }
 
 impl Chip {
@@ -838,9 +840,10 @@ impl Root {
     pub(crate) fn chip_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sim_prepare(cx);
         self.ex_prepare(window, cx);
+        self.chip_swap_gds(window);
         match self.chip.cur {
             Some(Doc::Wave(_)) => self.chip_prepare_wave(cx),
-            Some(Doc::Gds(_)) => self.chip_prepare_gds(cx),
+            Some(Doc::Gds(_)) => self.chip_prepare_gds(window, cx),
             Some(Doc::Sch(_)) => self.chip_prepare_sch(),
             Some(Doc::Src(_)) | None => {}
         }
