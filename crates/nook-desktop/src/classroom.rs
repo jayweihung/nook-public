@@ -1572,6 +1572,9 @@ impl Root {
     }
 
     pub(crate) fn classroom_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        if self.api.is_none() {
+            return self.shelf_view(t, cx);
+        }
         let c = &self.classroom;
         if c.seat.is_some() {
             return div()

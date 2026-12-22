@@ -291,18 +291,18 @@ pub fn href_in(from: &str) -> Option<String> {
     (!h.is_empty()).then(|| h.to_owned())
 }
 
-/// 「開書後找這句」寫成開書的 from（同 [`chapter_from`]）
-pub fn quote_from(q: &str) -> String {
-    serde_json::json!({ "quote": q }).to_string()
+/// 「開書後找這句」寫成開書的 from（同 [`chapter_from`]）；有頁碼就從那頁找起，那頁由 [`location_at`] 認
+pub fn quote_from(q: &str, page: Option<u32>) -> String {
+    match page {
+        Some(p) => serde_json::json!({ "find": q, "page": p }).to_string(),
+        None => serde_json::json!({ "find": q }).to_string(),
+    }
 }
 
-/// [`quote_from`] 寫的那句；劃線的 location（可能也有字，但一定有頁碼）不是
+/// [`quote_from`] 寫的那句；劃線的 location 沒有 find 這個欄位
 pub fn quote_in(from: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(from).ok()?;
-    if v.get("page").is_some() {
-        return None;
-    }
-    let q = v.get("quote")?.as_str()?.trim();
+    let q = v.get("find")?.as_str()?.trim();
     (!q.is_empty()).then(|| q.to_owned())
 }
 
@@ -733,11 +733,14 @@ mod tests {
         assert_eq!(href_in(r#"{"page":3}"#), None);
         assert_eq!(href_in(r#"{"href":" "}"#), None);
         // 原句也走 from：跟章、跟劃線的 location 都不會認錯
-        let from = quote_from("第一句 \"x\"");
+        let from = quote_from("第一句 \"x\"", None);
         assert_eq!(quote_in(&from).as_deref(), Some("第一句 \"x\""));
         assert_eq!((href_in(&from), location_at(&from)), (None, None));
         assert_eq!(quote_in(r#"{"page":3,"text":"a","quote":"a"}"#), None);
         assert_eq!(quote_in("12"), None);
+        let from = quote_from("甲", Some(260));
+        assert_eq!(quote_in(&from).as_deref(), Some("甲"));
+        assert_eq!(location_at(&from), Some((BookKind::Pdf, At::Page(260))));
     }
 
     #[test]

@@ -1024,6 +1024,29 @@ fn wrap_label(text: &str) -> String {
 /// [`prepare`] 換上的圖的網址開頭（後面接第幾張）
 pub const FIG_URL: &str = "nook-fig:";
 
+/// 頁裡的圖（[`prepare`] 寫成自己一行的 `![圖說](nook-fig:N)`）包成連到自己的連結：點了放大看
+pub fn fig_links(md: &str) -> std::borrow::Cow<'_, str> {
+    if !md.contains(FIG_URL) {
+        return md.into();
+    }
+    let line = |l: &str| {
+        let n = l
+            .strip_suffix(')')
+            .filter(|l| l.starts_with("!["))
+            .and_then(|l| l.rsplit_once("](")?.1.strip_prefix(FIG_URL))
+            .filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+        match n {
+            Some(n) => format!("[{l}]({FIG_URL}{n})"),
+            None => l.to_owned(),
+        }
+    };
+    md.split('\n')
+        .map(line)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into()
+}
+
 /// 一頁最多畫幾張圖、一張 SVG 最多幾個 byte（超過的只留圖說）
 const MAX_FIGS: usize = 20;
 const MAX_USE: usize = 64;
@@ -2691,5 +2714,16 @@ mod tests {
         assert_eq!((h.target(), h.label()), ("財經投資/均線", "財經投資/均線"));
         let h: Hit = serde_json::from_str(r#"{"path":"a.md","slug":"a-1","title":"甲"}"#).unwrap();
         assert_eq!((h.target(), h.label()), ("a-1", "甲"));
+    }
+
+    // mutation：整頁都換 → 站內圖、句子裡提到的也變成點了沒反應的連結
+    #[test]
+    fn 頁裡的圖包成連結_別的圖不動() {
+        let md = "前\n\n![圖：a](b)](nook-fig:0)\n\n（圖說）\n![站內](/x.png)\n字 ![圖](nook-fig:1)\n![圖](nook-fig:x)";
+        assert_eq!(
+            fig_links(md),
+            "前\n\n[![圖：a](b)](nook-fig:0)](nook-fig:0)\n\n（圖說）\n![站內](/x.png)\n字 ![圖](nook-fig:1)\n![圖](nook-fig:x)"
+        );
+        assert_eq!(fig_links("沒有圖"), "沒有圖");
     }
 }

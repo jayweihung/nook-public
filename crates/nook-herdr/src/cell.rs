@@ -31,6 +31,9 @@ pub struct Cell {
     pub role: Role,
     /// Claude 開在哪個資料夾（紀錄檔的資料夾名從這裡來）
     pub cwd: PathBuf,
+    /// 那支 Claude 的號碼，和它開始的時間（秒；讀不到是 0）
+    pub pid: u32,
+    pub start: u64,
 }
 
 /// 一支程式：`start` 是開始的時間（秒），別的帳號的可能讀不到，是 0
@@ -76,7 +79,7 @@ pub fn pick(address: &str, get: &Value, root: &Path, procs: &[Proc]) -> Option<C
         .map(|a| a.as_str().map(str::to_owned))
         .collect::<Option<_>>()?;
     let pid = u32::try_from(f["pid"].as_u64()?).ok()?;
-    let argv = claude(pid, &top, procs)?;
+    let (pid, argv) = claude(pid, &top, procs)?;
     let configs = read_only(&argv)?;
     if !configs.iter().all(|c| no_servers(c)) {
         return None;
@@ -85,14 +88,29 @@ pub fn pick(address: &str, get: &Value, root: &Path, procs: &[Proc]) -> Option<C
         address: address.to_owned(),
         role: configs.iter().find_map(|c| role(Path::new(c)))?,
         cwd,
+        pid,
+        start: procs.iter().find(|p| p.pid == pid).map_or(0, |p| p.start),
     })
 }
 
-/// 從最外層那支往下找第一個 Claude 的參數。Windows 是 cmd → kit → claude，Mac 最外層就是。
+/// Claude 自己記的狀態（`<設定資料夾>/sessions/<號碼>.json`）：idle、busy、waiting（停在「可以讀嗎」）…
+/// Windows 上 Herdr 在使用者按 Esc 之後會一直說它在忙，這個檔 1 秒內就對（#921 實測）。
+/// 強制關掉的 Claude 檔會留著：號碼、資料夾要對，也不能比現在這支開始得早。看不出來是 None
+pub fn says(conf: &Path, c: &Cell) -> Option<String> {
+    let text = std::fs::read(conf.join("sessions").join(format!("{}.json", c.pid))).ok()?;
+    let v: Value = serde_json::from_slice(&text).ok()?;
+    let same = v["pid"].as_u64() == Some(c.pid.into())
+        && c.start != 0
+        && v["statusUpdatedAt"].as_u64()? / 1000 >= c.start
+        && std::fs::canonicalize(v["cwd"].as_str()?).ok()? == std::fs::canonicalize(&c.cwd).ok()?;
+    same.then(|| v["status"].as_str().map(str::to_owned))?
+}
+
+/// 從最外層那支往下找第一個 Claude：號碼和參數。Windows 是 cmd → kit → claude，Mac 最外層就是。
 /// 找到就不再往下：Claude 自己會再開沒有這些參數的 claude。同一層有兩個就不猜
-pub fn claude(pid: u32, top: &[String], procs: &[Proc]) -> Option<Vec<String>> {
+pub fn claude(pid: u32, top: &[String], procs: &[Proc]) -> Option<(u32, Vec<String>)> {
     if is_claude(top) {
-        return Some(top.to_vec());
+        return Some((pid, top.to_vec()));
     }
     let mut seen = HashSet::from([pid]);
     // 最外層那支讀不到開始時間就不能比，當找不到
@@ -109,7 +127,7 @@ pub fn claude(pid: u32, top: &[String], procs: &[Proc]) -> Option<Vec<String>> {
             .collect();
         let mut found = kids.iter().filter(|p| is_claude(&p.argv));
         if let Some(p) = found.next() {
-            return found.next().is_none().then(|| p.argv.clone());
+            return found.next().is_none().then(|| (p.pid, p.argv.clone()));
         }
         level = kids.iter().map(|p| (p.pid, p.start)).collect();
     }

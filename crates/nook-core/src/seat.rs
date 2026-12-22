@@ -63,6 +63,12 @@ impl Seat {
         self.resp.as_ref()?.lesson.as_ref().map(|l| l.id)
     }
 
+    /// 這一堂的課名；`id` 不是現在這堂、沒有課名是 None
+    pub fn title_of(&self, id: &str) -> Option<String> {
+        let l = self.resp.as_ref()?.lesson.as_ref()?;
+        (l.id.to_string() == id && !l.title.is_empty()).then(|| l.title.clone())
+    }
+
     pub fn slide(&self) -> Option<&Slide> {
         self.slides.get(self.at)
     }

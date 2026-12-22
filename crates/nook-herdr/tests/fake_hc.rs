@@ -90,6 +90,7 @@ impl Desk {
             self.dir.join("hc"),
             &self.root,
             self.dir.join("office.conf"),
+            self.dir.join("claude"),
             procs,
         )
     }
@@ -111,31 +112,6 @@ impl Desk {
             ..Default::default()
         };
         Asked::write(&self.root, &q).unwrap()
-    }
-    fn row(&self, text: &str) -> serde_json::Value {
-        json!({"type": "user", "isSidechain": false, "cwd": &self.root, "message": {"content": text}})
-    }
-    /// 問過一題、在那一格被中斷：等那題的，和它的紀錄檔
-    fn cut(&self) -> (Watch, PathBuf) {
-        let mut a = self.ask();
-        // 送之前那一格是閒著的
-        let now = fs::read_to_string(self.dir.join("out-get")).unwrap();
-        let idle = ["working", "blocked", "unknown"]
-            .iter()
-            .fold(now.clone(), |s, x| s.replace(x, "idle"));
-        self.put("get", &idle);
-        let c = self.herdr().send(&mut a, false).unwrap();
-        self.put("get", &now);
-        fs::remove_file(self.dir.join("log")).unwrap();
-        let logs = self.dir.join("projects");
-        let to = logs.join(nook_herdr::said::folder_name(&self.root.to_string_lossy()));
-        fs::create_dir_all(&to).unwrap();
-        let f = to.join("a.jsonl");
-        let stop = "[Request interrupted by user for tool use]";
-        fs::write(&f, format!("{}\n{}\n", self.row(&a.line()), self.row(stop))).unwrap();
-        let mut w = Watch::at(&logs, &self.root, &c, &a);
-        assert_eq!(w.poll(), Said::Cut("".into()));
-        (w, f)
     }
     fn try_send(&self, anyway: bool) -> Result<nook_herdr::Cell, Stop> {
         self.herdr().send(&mut self.ask(), anyway)
@@ -255,61 +231,47 @@ fn 一項不對就不送() {
                 .replace("idle", state),
         );
         assert_eq!(no(&d2, true) == Stop::Busy, want, "{state}");
-        // 看過它被中斷、之後沒再做別的：一直說在忙也送；停下來問、別格的不算
-        let (w, _) = d2.cut();
-        let mut h = d2.herdr();
-        h.cut = Some(("t6".into(), w.clone()));
-        assert!(h.send(&mut d2.ask(), false).is_err());
-        h.cut = Some(("t5".into(), w));
-        assert_eq!(h.send(&mut d2.ask(), false).is_ok(), want, "{state}");
     }
 }
 
-/// 中斷後使用者在那一格問了別的，可能正停在「可以讀嗎」：送過去的 Enter 會替他按同意
+/// Windows 上按 Esc 之後 Herdr 一直說在忙；停在「可以讀嗎」時 Herdr 也說在忙。看 Claude 自己記的
 #[test]
-fn 中斷後又有動靜就不送() {
-    use std::io::Write;
-    let busy = |d: &Desk, w: &Watch| {
-        let got = fs::read_to_string(d.dir.join("out-get")).unwrap();
-        d.put("get", &got.replace("idle", "working"));
-        let mut h = d.herdr();
-        h.cut = Some(("t5".into(), w.clone()));
-        let got = h.send(&mut d.ask(), false).err();
-        (got, d.sent())
+fn 狀態看_claude_自己記的() {
+    // 那支 Claude：1000 秒開始
+    let procs = || {
+        let her = Proc {
+            pid: 4194000,
+            start: 1000,
+            ..me()
+        };
+        vec![me(), her]
     };
-    let (yes, no) = ((None, 1), (Some(Stop::Busy), 0));
-    // Claude 自己補的一行、更早的對話檔：照送
-    let d = Desk::new();
-    let (w, f) = d.cut();
-    let mut add = fs::OpenOptions::new().append(true).open(&f).unwrap();
-    writeln!(add, "{}", json!({"type": "last-prompt"})).unwrap();
-    let old = fs::File::create(f.with_file_name("old.jsonl")).unwrap();
-    let hour = std::time::Duration::from_secs(3600);
-    old.set_modified(std::time::SystemTime::now() - hour)
-        .unwrap();
-    assert_eq!(busy(&d, &w), yes);
-    // 同一個對話又有新的一句
-    let d = Desk::new();
-    let (w, f) = d.cut();
-    let mut add = fs::OpenOptions::new().append(true).open(&f).unwrap();
-    writeln!(add, "{}", d.row("別的題目")).unwrap();
-    assert_eq!(busy(&d, &w), no);
-    // 最後一行還在寫
-    let d = Desk::new();
-    let (w, f) = d.cut();
-    let mut add = fs::OpenOptions::new().append(true).open(&f).unwrap();
-    write!(add, "{{\"type\":\"us").unwrap();
-    assert_eq!(busy(&d, &w), no);
-    // 換了新對話
-    let d = Desk::new();
-    let (w, f) = d.cut();
-    fs::write(f.with_file_name("new.jsonl"), "").unwrap();
-    assert_eq!(busy(&d, &w), no);
-    // 紀錄檔不見了
-    let d = Desk::new();
-    let (w, f) = d.cut();
-    fs::remove_file(f).unwrap();
-    assert_eq!(busy(&d, &w), no);
+    let ok = |s: &str| json!({"pid": 4194000, "statusUpdatedAt": 1_000_500, "status": s});
+    let asks = || Err(Stop::Other("它停下來在問你，先到 Herdr 那一格按".into()));
+    let busy = || Err(Stop::Busy);
+    for (hc, file, want) in [
+        ("working", ok("idle"), Ok(())),
+        ("idle", ok("idle"), Ok(())),
+        ("working", ok("busy"), busy()),
+        ("working", ok("waiting"), asks()),
+        // Herdr 說閒著、她自己說沒有：不送
+        ("idle", ok("waiting"), asks()),
+        ("done", ok("busy"), busy()),
+        ("idle", ok("沒看過的"), busy()),
+        // Herdr 說停下來問、還沒準備好：照它的
+        ("blocked", ok("idle"), asks()),
+    ] {
+        let d = Desk::new();
+        let get = fs::read_to_string(d.dir.join("out-get")).unwrap();
+        d.put("get", &get.replace("idle", hc));
+        let mut j = file.clone();
+        j["cwd"] = json!(&d.root);
+        fs::create_dir_all(d.dir.join("claude/sessions")).unwrap();
+        fs::write(d.dir.join("claude/sessions/4194000.json"), j.to_string()).unwrap();
+        let got = d.herdr_in(procs).send(&mut d.ask(), false).map(|_| ());
+        assert_eq!(got, want, "{hc} {file}");
+        assert_eq!(d.sent(), usize::from(want.is_ok()), "{hc} {file}");
+    }
 }
 
 #[test]

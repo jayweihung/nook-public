@@ -5,6 +5,12 @@ set -euo pipefail
 l30=${1:?用法：trend/install-mac.sh <last30days.py 的完整路徑>}
 [ -f "$l30" ] || { echo "找不到 $l30" >&2; exit 1; }
 node=$(command -v node) || { echo "找不到 node" >&2; exit 1; }
+# last30days 要 Python 3.12 以上；排程的 PATH 先找到的常是系統的 3.9，所以把找到的完整路徑寫進排程
+python=
+for p in "${PYTHON:-}" python3 python3.14 python3.13 python3.12 /opt/homebrew/bin/python3.1[2-9]; do
+  p=$(command -v "$p" 2>/dev/null) && "$p" -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null && { python=$p; break; }
+done
+[ -n "$python" ] || { echo "找不到 Python 3.12 以上（brew install python@3.13，或設 PYTHON）" >&2; exit 1; }
 src=$(cd "$(dirname "$0")" && pwd)
 nook="$HOME/Library/Application Support/Nook"
 bin="$nook/trend-bin"
@@ -23,6 +29,7 @@ job() { # 名字 間隔秒數 fetch.js 的參數
   for a in "$node" "$bin/fetch.js" "$arg"; do plutil -insert ProgramArguments -string "$a" -append "$plist.new"; done
   plutil -insert EnvironmentVariables -dictionary "$plist.new"
   plutil -insert EnvironmentVariables.PATH -string "$(dirname "$node"):$HOME/.local/bin:/usr/bin:/bin" "$plist.new"
+  plutil -insert EnvironmentVariables.PYTHON -string "$python" "$plist.new"
   plutil -insert StartInterval -integer "$every" "$plist.new"
   plutil -insert RunAtLoad -bool true "$plist.new"
   [ "$arg" != --run-poll ] || plutil -insert ProcessType -string Background "$plist.new"

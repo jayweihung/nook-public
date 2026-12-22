@@ -50,7 +50,7 @@ pub enum Keep {
     /// 照常存
     #[default]
     Yes,
-    /// 用這台記的位置開的：頁面第一次回報的只是開書的那頁，不存（別台可能讀得更後面）；之後翻的照常存
+    /// 用這台記的位置開的、沒讀過的書從出處打開的（[`peek`]）：頁面第一次回報的只是開書的那頁，不存；之後翻的照常存
     SkipFirst,
     /// 不知道上次讀到哪、從頭開的
     Unsure,
@@ -260,11 +260,11 @@ pub fn open(
 }
 
 /// 不是從書架接著讀，是去看某一段（出處、自己的劃線）：給 [`open`] 回的，回這次怎麼存、要說的一句。
-/// 已經讀到別處就不記，不然看一下出處，讀到哪就被換掉；還沒讀過的照常記。
+/// 已經讀到別處就不記，不然看一下出處，讀到哪就被換掉；還沒讀過的，跳到的那頁不記（只看一眼不會排進「繼續閱讀」），接著往下翻才記。
 /// `keep` 是 [`open`] 回的那個：不是 [`Keep::Yes`] 就是這次沒問到後端（用這台記的、或不知道），別台可能讀得更後面，也不記
 pub fn peek(at: Option<&At>, keep: Keep) -> (Keep, Option<String>) {
     if keep == Keep::Yes && at.is_none_or(|a| *a == At::Page(1)) {
-        return (Keep::Yes, None);
+        return (Keep::SkipFirst, None);
     }
     let say = "這次是來看這一段的，不會改掉你原本讀到哪；從書架打開會回到原本那裡";
     (Keep::No, Some(say.into()))
@@ -332,10 +332,11 @@ mod tests {
     fn 來看某一段的_不換掉原本讀到哪() {
         let (mut keep, say) = peek(Some(&At::Page(46)), Keep::Yes);
         assert!(!keep.take() && say.is_some());
-        // 問不到原本讀到哪也不記；沒讀過的照常記
+        // 問不到原本讀到哪也不記；沒讀過的，跳到的那頁不記、往下翻才記
         assert_eq!(peek(None, Keep::Unsure).0, Keep::No);
-        assert_eq!(peek(None, Keep::Yes), (Keep::Yes, None));
-        assert_eq!(peek(Some(&At::Page(1)), Keep::Yes), (Keep::Yes, None));
+        assert_eq!(peek(Some(&At::Page(1)), Keep::Yes), (Keep::SkipFirst, None));
+        let (mut keep, say) = peek(None, Keep::Yes);
+        assert_eq!((keep.take(), keep.take(), say), (false, true, None));
     }
 
     #[test]

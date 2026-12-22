@@ -94,15 +94,14 @@ impl Root {
         let sel = o.sel.filter(|&s| o.width(s) == 1);
         let now = o.dec.lines.get(l).copied().flatten();
         if sel.is_none() && now.is_none() {
-            self.chip.note = Some("先點一條一個位元的訊號名字，再按這裡接上去".into());
-            cx.notify();
-            return;
+            // 寫在按的這排旁邊：寫在頁頂的說明列，按的人看不到
+            o.dec.say = Some("先在波形點一條一個位元的訊號名字，再按這裡接上去".into());
+            return self.chip_changed(cx);
         }
         if let Some(x) = o.dec.lines.get_mut(l) {
             *x = sel.filter(|&s| now != Some(s));
         }
         o.dec.reset();
-        self.chip.note = None;
         self.chip_changed(cx);
     }
 

@@ -34,7 +34,6 @@ pub enum Said {
 }
 
 /// 等一題的回答
-#[derive(Clone)]
 pub struct Watch {
     dirs: Vec<PathBuf>,
     root: PathBuf,
@@ -48,10 +47,8 @@ pub struct Watch {
 
 impl Watch {
     pub fn new(root: &Path, cell: &Cell, asked: &Asked) -> Option<Watch> {
-        let conf = (std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()))
-            .map(PathBuf::from)
-            .or_else(|| Some(crate::hc::home()?.join(".claude")))?;
-        Some(Watch::at(&conf.join("projects"), root, cell, asked))
+        let projects = crate::hc::claude_dir()?.join("projects");
+        Some(Watch::at(&projects, root, cell, asked))
     }
 
     pub fn at(projects: &Path, root: &Path, cell: &Cell, asked: &Asked) -> Watch {
@@ -122,42 +119,11 @@ impl Watch {
     }
 
     fn read(&self, f: &Path) -> Option<(Said, Option<String>)> {
-        answer(&tail(f).ok()?.0, &self.line, &|cwd| self.here(cwd))
+        answer(&tail(f).ok()?, &self.line, &|cwd| self.here(cwd))
     }
 
     fn here(&self, cwd: &str) -> bool {
         Path::new(cwd) == self.root || fs::canonicalize(cwd).is_ok_and(|p| p == self.root)
-    }
-
-    /// 這題被中斷之後，那一格沒有再做別的。看不出來的都算有：
-    /// 她可能正停在「可以讀嗎」，這時送一句加 Enter 等於替使用者按同意
-    pub fn still_cut(&self) -> bool {
-        let Some(f) = &self.file else {
-            return false;
-        };
-        // 換了新對話就記在別的檔。中斷後 Claude 還會在原檔補幾行，所以跟送出的時間比，不跟原檔比
-        for d in &self.dirs {
-            let list = match fs::read_dir(d) {
-                Ok(l) => l,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return false,
-            };
-            for e in list {
-                let Ok(p) = e.map(|e| e.path()) else {
-                    return false;
-                };
-                if p == *f || p.extension().is_none_or(|x| x != "jsonl") {
-                    continue;
-                }
-                // Windows 資料夾清單裡的時間可能是舊的，直接問那個檔
-                let old = fs::metadata(&p).and_then(|m| m.modified());
-                if !old.is_ok_and(|t| t < self.since) {
-                    return false;
-                }
-            }
-        }
-        // 最後一行還沒寫完：她正在記東西
-        matches!(tail(f), Ok((b, true)) if cut_last(&b, &self.line, &|cwd| self.here(cwd)))
     }
 }
 
@@ -172,14 +138,13 @@ pub fn folder_name(cwd: &str) -> String {
         .collect()
 }
 
-/// 檔尾完整的幾行：從中間開始的第一行、還沒寫完的最後一行不要。後面那個是最後一行寫完了沒
-fn tail(f: &Path) -> std::io::Result<(Vec<u8>, bool)> {
+/// 檔尾完整的幾行：從中間開始的第一行、還沒寫完的最後一行不要
+fn tail(f: &Path) -> std::io::Result<Vec<u8>> {
     let mut f = fs::File::open(f)?;
     let from = f.metadata()?.len().saturating_sub(TAIL);
     f.seek(SeekFrom::Start(from))?;
     let mut b = Vec::new();
     f.take(TAIL).read_to_end(&mut b)?;
-    let whole = b.ends_with(b"\n");
     b.truncate(b.iter().rposition(|c| *c == b'\n').map_or(0, |i| i + 1));
     if from > 0 {
         let i = b
@@ -188,7 +153,7 @@ fn tail(f: &Path) -> std::io::Result<(Vec<u8>, bool)> {
             .map_or(b.len(), |i| i + 1);
         b.drain(..i);
     }
-    Ok((b, whole))
+    Ok(b)
 }
 
 /// 找到 `line` 那一句，後面的回答到那一輪結束；還在寫時也回最早一個沒有結果的工具。沒有這一句是 None
@@ -197,33 +162,10 @@ pub fn answer(
     line: &str,
     here: &dyn Fn(&str) -> bool,
 ) -> Option<(Said, Option<String>)> {
-    reply(&mut rows(jsonl), line, here)
-}
-
-/// `line` 那一題被中斷，後面沒有新的一句。看不懂的行也算有
-pub fn cut_last(jsonl: &[u8], line: &str, here: &dyn Fn(&str) -> bool) -> bool {
-    let mut rows = rows(jsonl);
-    matches!(reply(&mut rows, line, here), Some((Said::Cut(_), _)))
-        && rows.all(|v| {
-            v["isSidechain"] == true
-                || (v["type"].as_str())
-                    .is_some_and(|t| !matches!(t, "user" | "assistant" | "queue-operation"))
-        })
-}
-
-/// 一行一筆；看不懂的是 Null
-fn rows(jsonl: &[u8]) -> impl Iterator<Item = Value> + '_ {
-    (jsonl.split(|c| *c == b'\n'))
+    // 一行一筆；看不懂的是 Null
+    let mut rows = (jsonl.split(|c| *c == b'\n'))
         .filter(|l| !l.trim_ascii().is_empty())
-        .map(|l| serde_json::from_slice(l).unwrap_or_default())
-}
-
-/// 讀到這題的結尾就停，後面的留在 `rows`
-fn reply(
-    rows: &mut impl Iterator<Item = Value>,
-    line: &str,
-    here: &dyn Fn(&str) -> bool,
-) -> Option<(Said, Option<String>)> {
+        .map(|l| serde_json::from_slice::<Value>(l).unwrap_or_default());
     rows.find(|v| asked(v, line) && v["cwd"].as_str().is_some_and(here))?;
     let mut out: Vec<String> = Vec::new();
     let mut tools: Vec<String> = Vec::new();

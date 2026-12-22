@@ -18,7 +18,7 @@ jay 的書庫、影音、Wiki、熱門和 Natasha 的 App。桌面（Mac、Windo
 
 ## 打包 Mac 版
 
-全綠後 CI 在 Mac Studio 跑 `scripts/mac-dmg.sh <sha> <commit 數> <資料夾>`（`.ci/mac/dmg.sh`），編好 Nook.app、包成 `Nook-0.1.<commit 數>.dmg`，放進網站的 `nook-mac/`。手動包也用它：要在沒有未 commit 檔案的工作樹跑，子模組 `vendor/common`（跟 qt-app 共用的登入、圖表） 要先拿好。
+全綠後 CI 在 Mac Studio 跑 `scripts/mac-dmg.sh <sha> <commit 數> <資料夾>`，編好 Nook.app、包成 `Nook-0.1.<commit 數>.dmg`，放進網站的 `nook-mac/`。手動包也用它：要在沒有未 commit 檔案的工作樹跑，子模組 `vendor/common`（跟 qt-app 共用的登入、圖表） 要先拿好。
 
 只做 ad-hoc 簽章（沒有 Developer ID、沒公證）。`assets/macos/Info.plist` 的 `NSMicrophoneUsageDescription` 不能少：沒有它，按住說話時系統不給麥克風。
 

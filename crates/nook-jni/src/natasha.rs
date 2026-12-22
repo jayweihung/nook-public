@@ -194,6 +194,7 @@ fn label(t: Option<&str>) -> String {
     natasha::topic_label(t, |kind, key| match kind {
         "chip" => crate::chip::title_of(key),
         "wiki" => crate::wiki::title_of(key),
+        "class" => crate::lesson::title_of(key),
         _ => None,
     })
 }

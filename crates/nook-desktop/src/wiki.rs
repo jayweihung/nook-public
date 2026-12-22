@@ -26,6 +26,7 @@ use nook_core::natasha::VISIBLE_MAX;
 use nook_core::wiki::{self, Hit, Node};
 use nook_core::wiki_read;
 
+use crate::bigfig::BigFig;
 use crate::theme::{px, tx, Tokens};
 use crate::{ui, Root};
 
@@ -443,9 +444,10 @@ impl Body<'_> {
                 .map(|(j, b)| match b {
                     wiki::Block::Md(md) => {
                         let (figs, maths) = (self.figs.clone(), self.maths.clone());
+                        let big = self.figs.clone();
                         let (color, imgs, link) = (color.clone(), self.imgs.clone(), link.clone());
                         let id = SharedString::from(format!("wiki-{}-{i}-{j}", self.slug));
-                        TextView::markdown(id, SharedString::from(md.to_string()))
+                        TextView::markdown(id, SharedString::from(wiki::fig_links(md).into_owned()))
                             .selectable(true)
                             .style(style.clone())
                             // 頁裡內嵌的圖（nook-fig:N）和拿到的站內圖；外站的、還沒回來的一直當作還在載（只留位置）
@@ -463,7 +465,14 @@ impl Body<'_> {
                                     None => ImageSource::Custom(Arc::new(|_, _| None)),
                                 }
                             })
-                            .on_link_click(move |url, _, _, cx| link(url.to_string(), cx))
+                            .on_link_click(move |url, _, _, cx| {
+                                // 點圖：放大看
+                                let n = url.strip_prefix(wiki::FIG_URL);
+                                match n.and_then(|n| big.get(n.parse::<usize>().ok()?)) {
+                                    Some(f) => cx.set_global(BigFig(Some(f.clone()))),
+                                    None => link(url.to_string(), cx),
+                                }
+                            })
                             .into_any_element()
                     }
                     wiki::Block::Chart { kind, payload } => {
@@ -1059,7 +1068,35 @@ impl Root {
                 .disabled(!can)
                 .on_click(cx.listener(move |r, _, _, cx| r.wiki_zoom(up, cx)))
         };
-        vec![
+        // 很窄時不放字級：不然複習、閱讀紀錄兩顆被擠出右邊
+        let sizes = (self.view_w >= 560.).then(|| {
+            // 三個是一組，放同一個凹槽
+            ui::well(t)
+                .child(zoom(
+                    "wiki-smaller",
+                    IconName::Minus,
+                    "字小一點",
+                    false,
+                    scale > SCALE_MIN,
+                ))
+                .child(
+                    div()
+                        .w(px(38.))
+                        .text_size(tx(12.))
+                        .text_color(rgb(t.muted))
+                        .text_center()
+                        .child(format!("{scale}%")),
+                )
+                .child(zoom(
+                    "wiki-bigger",
+                    IconName::Plus,
+                    "字大一點",
+                    true,
+                    scale < SCALE_MAX,
+                ))
+                .into_any_element()
+        });
+        let mut bar = vec![
             Button::new("wiki-back")
                 .ghost()
                 .small()
@@ -1088,34 +1125,10 @@ impl Root {
                         .prefix(Icon::new(IconName::Search).small()),
                 )
                 .into_any_element(),
-            // 字級三個是一組，放同一個凹槽
-            ui::well(t)
-                .child(zoom(
-                    "wiki-smaller",
-                    IconName::Minus,
-                    "字小一點",
-                    false,
-                    scale > SCALE_MIN,
-                ))
-                .child(
-                    div()
-                        .w(px(38.))
-                        .text_size(tx(12.))
-                        .text_color(rgb(t.muted))
-                        .text_center()
-                        .child(format!("{scale}%")),
-                )
-                .child(zoom(
-                    "wiki-bigger",
-                    IconName::Plus,
-                    "字大一點",
-                    true,
-                    scale < SCALE_MAX,
-                ))
-                .into_any_element(),
-            review,
-            reading,
-        ]
+        ];
+        bar.extend(sizes);
+        bar.extend([review, reading]);
+        bar
     }
 
     pub(crate) fn wiki_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {

@@ -104,6 +104,9 @@ import kotlin.math.roundToInt
 class NookActivity : Activity() {
     internal companion object {
         const val TAG = "nook"
+        const val KEY_PREFS = "nook-key"
+        /** 按了登出、後端的金鑰還沒撤完：整個 App 一個，畫面重建也看得到 */
+        @Volatile private var leaving = false
         const val OPENING = "打開中…"
         const val REQ_EXPORT = 41
         const val REQ_SAVE_BOOK = 42
@@ -126,7 +129,7 @@ class NookActivity : Activity() {
             R.drawable.ic_message_circle, R.drawable.ic_settings, R.drawable.ic_graduation_cap, R.drawable.ic_cpu)
     }
 
-    private val vault = KeyVault("nook-key", "nook-key")
+    private val vault = KeyVault("nook-key", KEY_PREFS)
     // 書架、開書、頁面訊息、存進度照順序跑（nook-jni 的規定）；封面另外兩條
     internal val net = Executors.newSingleThreadExecutor()
     internal val pics = Executors.newFixedThreadPool(2)
@@ -485,6 +488,8 @@ class NookActivity : Activity() {
     /** 重建回來的：分頁照存的，不因為服務還在播就跳到影音 */
     private var keepTab = false
     private var web: WebView? = null
+    /** 開著的書在閱讀器裡的網址 */
+    private var bookUrl = ""
     private val adapter = ShelfAdapter()
     /** 書架上方（搜尋、篩選、繼續閱讀）：放在清單的頁首，跟書一起捲（站長 12/17：下面能捲的太少） */
     private val shelfHead by lazy { LinearLayout(this).apply { orientation = LinearLayout.VERTICAL } }
@@ -609,7 +614,9 @@ class NookActivity : Activity() {
             signedIn = NativeNook.setToken(site, intent.getStringExtra("nook_token") ?: "test") == null
         } else {
             val k = vault.key(this)
-            signedIn = NativeNook.setToken(site, k) == null && k != null // 沒有金鑰也叫一次：上次過期沒清完的書和讀到哪，這裡清掉
+            // 真的沒存金鑰才叫 null：清掉上次過期沒清完的書和讀到哪。存著但 Keystore 一時打不開不清；登出還沒做完也不叫，它要用原本那把叫後端撤
+            if (k != null || !leaving && !getSharedPreferences(KEY_PREFS, MODE_PRIVATE).contains("ct"))
+                signedIn = NativeNook.setToken(site, k) == null && k != null
         }
         natDock = b?.getBoolean("natDock") == true
         b?.getInt("settings", -1)?.takeIf { it >= 0 }?.let { tab = 5; scrolledTo["設定"] = it }
@@ -1493,13 +1500,16 @@ class NookActivity : Activity() {
                     if (back) wikiTrail.add(slug)
                     if (wikiTrail.isNotEmpty() && wikiTrail.last() == wiki?.optString("slug")) wikiTrail.removeAt(wikiTrail.size - 1)
                 }
+                wikiHold = j.optString("jump").isNotEmpty(); wikiTouched = SystemClock.uptimeMillis(); wikiReadY = 0
+                val w = wikiWeb
                 render()
-                val jump = j.optString("jump")
-                wikiHold = jump.isNotEmpty(); wikiTouched = SystemClock.uptimeMillis(); wikiReadY = 0
-                if (j.has("html")) { wikiWeb?.loadUrl(if (wikiHold) "$WIKI_URL#$jump" else WIKI_URL); loadWikiTree() }
+                if (j.has("html")) { w?.loadUrl(wikiAt()); loadWikiTree() }
             }
         }
     }
+
+    /** 現在這頁的網址：接回上次讀到的那段，自己動過就不跳了 */
+    private fun wikiAt() = if (wikiHold) "$WIKI_URL#${wiki?.optString("jump") ?: ""}" else WIKI_URL
 
     /** shown：App 在前面（切走時最後叫一次 false，累計的先送） */
     private fun wikiTick(shown: Boolean) {
@@ -1727,7 +1737,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                         }
                         // 網頁程序死了（記憶體不夠）：沒接的話整個 App 跟著閃退。換一個，重開這頁
                         override fun onRenderProcessGone(v: WebView, d: android.webkit.RenderProcessGoneDetail): Boolean {
-                            if (wikiWeb === v) { wikiWeb = null; render(); wikiWeb?.loadUrl(WIKI_URL) }
+                            if (wikiWeb === v) { wikiWeb = null; render() }
                             drop(v)
                             return true
                         }
@@ -1742,7 +1752,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                             return true
                         }
                     }
-                }.also { wikiWeb = it }
+                // 頁面到的時候人在別頁（換外觀重建停在設定、還在載入就切走），那時還沒有這個 WebView：現在補載
+                }.also { wikiWeb = it; if (wiki != null) it.loadUrl(wikiAt()) }
                 if (wikiTopIn.isNotEmpty() && wikiTopIn != wikiTop) w.reload()
                 wikiHead = head
                 if (!wide) webPage(w, head).also(::wikiWaveIn)
@@ -2023,7 +2034,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 else blank(R.drawable.ic_book_open_text, "這本書打不開", n, button("再試一次", false) { reading?.let { openBook(it, readFrom) } }))
             return@apply
         }
-        val w = web ?: Reader.create(this@NookActivity, look.getString("js"), ::readerGone) { onPage(it) }.also { web = it }
+        val w = web ?: Reader.create(this@NookActivity, look.getString("js"), ::readerGone) { onPage(it) }.also { web = it; it.loadUrl(bookUrl) } // 書開好時人在 Wiki、Natasha：這時才建，現在載
         (w.parent as? ViewGroup)?.removeView(w)
         addView(w, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
     }
@@ -2778,7 +2789,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 if (isDestroyed) return@post
                 val key = r.optString("key")
                 if (key.isEmpty() || !vault.save(this, key)) return@post linkFailed(r.optString("error").ifEmpty { "金鑰存不進這支手機，再試一次" })
-                if (signedIn) relink(key) else useKey(key)
+                if (signedIn) relink(key) else { NativeNook.setToken(site, null); useKey(key) } // 上一個帳號沒清到的先清
             }
         }
     }
@@ -2809,9 +2820,11 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         vault.save(this, null)
         val had = playing()
         leave(why ?: "登出中…")
+        leaving = why == null
         net.execute {
             if (why != null) { NativeNook.closeBook(); NativeNook.setToken(site, null); return@execute }
             val err = NativeNook.signOut()
+            leaving = false
             ui.post { if (!isDestroyed && !signedIn) { note = if (err == null) "已登出" else "已登出這支手機；$err"; render() } }
         }
         stopPlaying(had)
@@ -3037,7 +3050,14 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             ui.post {
                 if (isDestroyed || reading?.optLong("id") != id) return@post
                 when {
-                    j.has("url") -> { readNote = null; render(); web?.loadUrl(j.getString("url") + "&title=" + Uri.encode(b.optString("title").take(300))); if (!j.isNull("note")) toast(j.getString("note")) }
+                    j.has("url") -> {
+                        readNote = null
+                        bookUrl = j.getString("url") + "&title=" + Uri.encode(b.optString("title").take(300))
+                        val w = web
+                        render()
+                        w?.loadUrl(bookUrl)
+                        if (!j.isNull("note")) toast(j.getString("note"))
+                    }
                     j.optBoolean("login") -> signOut("登入過期了，請重新登入")
                     else -> { readNote = j.optString("error"); render() }
                 }

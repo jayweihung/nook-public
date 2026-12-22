@@ -383,6 +383,7 @@ impl Root {
         natasha::topic_label(self.natasha.topic.as_deref(), |kind, key| match kind {
             "chip" => self.chip_example_title(key),
             "wiki" => self.wiki_title_of(key),
+            "class" => self.classroom.seat.as_ref()?.title_of(key),
             _ => None,
         })
     }

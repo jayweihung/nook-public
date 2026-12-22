@@ -12,7 +12,7 @@
 
 ## 安裝、更新（Mac）
 
-需要 node 24 以上（代理用得到）、Python 3.12 以上、Google Chrome（Reddit、Dcard、Threads 用它開頁），和 kit 收的 last30days：
+需要 node 24 以上（代理用得到）、Python 3.12 以上（安裝腳本自己找，路徑寫進排程；要指定就設 `PYTHON`）、Google Chrome（Reddit、Dcard、Threads 用它開頁），和 kit 收的 last30days：
 
 ```sh
 trend/install-mac.sh ~/src/<kit 來源>/skills/last30days/scripts/last30days.py

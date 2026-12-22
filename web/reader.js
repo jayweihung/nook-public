@@ -696,16 +696,17 @@ function findIn(text, query, max) {
   if (!want) return [];
   let flat = "";
   const owner = []; // flat 每個字來自 text 的哪個位置
-  for (const ch of text.matchAll(/[\s\S]/gu)) {
+  const ends = []; // 那個字在 text 的結尾
+  // 字連同後面的組合符號一起比：有的 PDF 把 é 拆成 e 加一個重音
+  for (const ch of text.matchAll(/\P{M}\p{M}*|\p{M}/gu)) {
     const t = squash(ch[0]);
-    for (let k = 0; k < t.length; k++) owner.push(ch.index);
+    for (let k = 0; k < t.length; k++) owner.push(ch.index), ends.push(ch.index + ch[0].length);
     flat += t;
   }
   const out = [];
   for (let at = flat.indexOf(want); at >= 0 && out.length < max; at = flat.indexOf(want, at + want.length)) {
     const s = owner[at];
-    const last = owner[at + want.length - 1];
-    const e = last + String.fromCodePoint(text.codePointAt(last)).length;
+    const e = ends[at + want.length - 1];
     out.push({
       before: Array.from(text.slice(Math.max(0, s - 60), s)).slice(-30).join(""),
       hit: text.slice(s, e),

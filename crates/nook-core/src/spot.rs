@@ -1,5 +1,5 @@
 //! Natasha 回答裡點回原處的連結（#778；寫法定在她的角色檔，跟 `wiki:` 連結一起用）：
-//! `book:<書 id>#p=<頁>`、`book:<書 id>#cfi=<epubcfi(…)>`、`book:<書 id>#q=<原句>`、`media:<影片 id>@<毫秒>`、`chip:<設計>/<檔>#L<行>`。
+//! `book:<書 id>#p=<頁>`（PDF 可再接 `&q=<原句>`：從那頁找起，找不到停在那頁）、`book:<書 id>#cfi=<epubcfi(…)>`、`book:<書 id>#q=<原句>`、`media:<影片 id>@<毫秒>`、`chip:<設計>/<檔>#L<行>`。
 //! 這裡只拆字，開哪一頁由桌面和手機自己接。字是模型寫的：格式不對的一律不認，點了不動。
 
 use crate::audio::percent_decode;
@@ -36,11 +36,19 @@ pub fn parse(url: &str) -> Option<Spot> {
     }
     if let Some(rest) = url.strip_prefix("book:") {
         let (id, at) = cut(rest, '#');
-        let quote = at.and_then(|a| a.strip_prefix("q=")).map(str::trim);
+        let (at, quote) = match at {
+            Some(a) if a.starts_with("q=") => (None, Some(&a[2..])),
+            Some(a) if a.starts_with("p=") => match a.split_once("&q=") {
+                Some((p, q)) => (Some(p), Some(q)),
+                None => (at, None),
+            },
+            _ => (at, None),
+        };
+        let quote = quote.map(str::trim);
         if quote == Some("") {
             return None;
         }
-        let at = match at.filter(|_| quote.is_none()) {
+        let at = match at {
             None => None,
             Some(a) => {
                 let loc = match a.strip_prefix("cfi=") {
@@ -191,6 +199,16 @@ mod tests {
         assert_eq!(parse("book:12#q=  a = b "), q("a = b"));
         assert_eq!(parse("book:12#q=%20"), None);
         assert_eq!(parse("book:x#q=a"), None);
+        // mutation：&q= 併進頁碼 → 整個連結點了沒反應
+        assert_eq!(
+            parse("book:12#p=260&q=P%20%26q=%20x"),
+            Some(Spot::Book {
+                id: 12,
+                at: Some(At::Page(260)),
+                quote: Some("P &q= x".into()),
+            })
+        );
+        assert_eq!(parse("book:12#p=0&q=a"), None);
     }
 
     // mutation：拿掉網頁網址那半 → 老師回答裡的 Wiki 連結點了沒反應

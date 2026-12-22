@@ -9,18 +9,8 @@ use serde_json::Value;
 
 use crate::ask::Asked;
 use crate::cell::{self, Cell, Proc};
-use crate::said::Watch;
 
 const WAIT: Duration = Duration::from_secs(10);
-/// 這些會讓 hc 連到別的 Herdr，或把話標成別格說的
-const DROP_ENV: [&str; 5] = [
-    "HC_SOCKET",
-    "HC_SESSION",
-    "HC_SSH",
-    "HC_PEER",
-    "HC_TERMINAL_ID",
-];
-
 const REFUSED: &str =
     "那一格現在收不了話，可能還在開，或停在別的畫面。到 Herdr 那一格看一下，再送一次";
 
@@ -55,10 +45,9 @@ pub struct Herdr {
     root: PathBuf,
     /// kit 的 office.conf
     office: PathBuf,
+    /// Claude 的設定資料夾
+    claude: PathBuf,
     procs: fn() -> Vec<Proc>,
-    /// 上一題被中斷的那一格和那一題：Herdr 之後可能一直說它在忙（Windows，2.1.355 實測）。
-    /// 送之前再看一次紀錄，之後沒有再做別的才照送
-    pub cut: Option<(String, Watch)>,
 }
 
 impl Herdr {
@@ -70,19 +59,31 @@ impl Herdr {
         let conf = (std::env::var_os("AGENTKIT_CONFIG").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
             .or_else(|| Some(home()?.join(".config").join("agentkit")));
-        match conf {
-            Some(c) => Ok(Herdr::with(hc, root, c.join("office.conf"), cell::procs)),
-            None => other("找不到家目錄"),
+        match (conf, claude_dir()) {
+            (Some(c), Some(claude)) => Ok(Herdr::with(
+                hc,
+                root,
+                c.join("office.conf"),
+                claude,
+                cell::procs,
+            )),
+            _ => other("找不到家目錄"),
         }
     }
 
-    pub fn with(hc: PathBuf, root: &Path, office: PathBuf, procs: fn() -> Vec<Proc>) -> Herdr {
+    pub fn with(
+        hc: PathBuf,
+        root: &Path,
+        office: PathBuf,
+        claude: PathBuf,
+        procs: fn() -> Vec<Proc>,
+    ) -> Herdr {
         Herdr {
             hc,
             root: root.to_owned(),
             office,
+            claude,
             procs,
-            cut: None,
         }
     }
 
@@ -113,13 +114,24 @@ impl Herdr {
         got.into_iter().min_by_key(|c| c.role).ok_or(Stop::NoCell)
     }
 
-    /// 那一格現在在做什麼（idle、done、working、blocked…）
+    /// 那一格現在在做什麼（idle、done、working、blocked…）。Claude 自己記的比 Herdr 準，有就用它的：
+    /// 停下來問人算 blocked；閒著才算 idle，其他沒看過的都算還在忙
     pub fn status(&self, c: &Cell) -> Result<String, Stop> {
         let get = self.json(&["get", &c.address, "--json"])?;
-        match get["status"]["state"].as_str() {
-            Some(s) if get["state"] == "live" => Ok(s.to_owned()),
-            _ => other("那一格關掉了，或還沒準備好"),
+        let s = match get["status"]["state"].as_str() {
+            Some(s) if get["state"] == "live" => s,
+            _ => return other("那一格關掉了，或還沒準備好"),
+        };
+        if !matches!(s, "idle" | "done" | "working") {
+            return Ok(s.to_owned());
         }
+        Ok(match cell::says(&self.claude, c).as_deref() {
+            None => s,
+            Some("idle") => "idle",
+            Some("waiting") => "blocked",
+            Some(_) => "working",
+        }
+        .to_owned())
     }
 
     /// 送之前看這台有沒有接著別台、有沒有別台接進來。`anyway` 只略過「接著別台」，讀不到、看不懂一樣不送
@@ -157,8 +169,6 @@ impl Herdr {
         match self.status(&c)?.as_str() {
             "idle" | "done" => {}
             "blocked" => return other("它停下來在問你，先到 Herdr 那一格按"),
-            "working"
-                if (self.cut.as_ref()).is_some_and(|(a, w)| *a == c.address && w.still_cut()) => {}
             "working" => return Err(Stop::Busy),
             _ => return other("那一格還沒準備好，先到 Herdr 看一下"),
         }
@@ -181,8 +191,11 @@ impl Herdr {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        for k in DROP_ENV {
-            cmd.env_remove(k);
+        // Herdr 給每一格的（HC_SOCKET、HC_SCOPE…）會讓 hc 連到別的 Herdr，或把話標成別格說的；新版還會多，全拿掉
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("HC_") {
+                cmd.env_remove(k);
+            }
         }
         if let Some(s) = session() {
             cmd.env("HC_SESSION", s);
@@ -223,7 +236,14 @@ impl Herdr {
     }
 }
 
-pub(crate) fn home() -> Option<PathBuf> {
+/// Claude 的設定資料夾
+pub(crate) fn claude_dir() -> Option<PathBuf> {
+    (std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+        .or_else(|| Some(home()?.join(".claude")))
+}
+
+fn home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

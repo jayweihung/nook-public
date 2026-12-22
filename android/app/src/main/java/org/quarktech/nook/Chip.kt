@@ -216,9 +216,9 @@ internal class Chip(private val act: NookActivity) {
                 busy = null
                 if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
                 if (j.has("error")) {
-                    // 開著別步就留在畫面上（下一次點開或返回時收掉），toast 幾秒就不見了
+                    // 開著別步、或清單在就留在畫面上（下一次點開或返回時收掉），toast 幾秒就不見了；清單還沒拿到的照舊去拿
                     val why = "打不開：" + j.optString("error")
-                    if (shown) busy = why else act.toast(why)
+                    if (shown || list != null) busy = why else act.toast(why)
                     act.render(); return@post
                 }
                 doc = j

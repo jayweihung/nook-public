@@ -350,6 +350,10 @@ struct Player {
     cur: Option<usize>,
     /// 字幕清單上次跟到哪一句；None 是下一句一定捲過去（剛開、跳到別處），見 [`Player::follow`]
     at_line: Option<usize>,
+    /// 上次跟著捲時清單停在哪：還在那裡就是沒人動過，接著跟
+    placed: Option<ListOffset>,
+    /// 上次捲的時候途中有句子還沒量過高度（當一行算），位置不準：量到了再捲一次
+    rough: bool,
     saver: Saver,
     /// 網址過期、斷線時重拿過一次網址的時間；播起來而且過了 [`RETRY_AGAIN`] 才重算，免得一播就當掉的一直重來
     retried: Option<Instant>,
@@ -387,18 +391,19 @@ impl Player {
         self.relist();
     }
 
-    /// 字幕清單從頭量（換一批、換練習方式）；先給每句一行的高度，捲軸一開始就是對的長短
+    /// 字幕清單從頭量（換一批、換練習方式）
     fn relist(&mut self) {
-        self.lines
-            .reset_with_uniform_height(self.cues.len(), tx(CUE_LH) + px(CUE_PY * 2.));
+        self.lines.reset(self.cues.len());
         self.at_line = None;
     }
 
     /// 念到第 `i` 句：捲到中間，不是貼在底下（站長 12/19 截圖）。
-    /// 自己捲到別處看（上一句已經不在畫面上）、或正在拉捲軸就不拉回來；捲回念到的地方、點一句、跳上下句才再跟著捲
+    /// 自己捲到別處看（清單被動過、上一句也不在畫面上）、或正在拉捲軸就不拉回來；捲回念到的地方、點一句、跳上下句才再跟著捲。
+    /// 清單剛重量、還沒畫過時不知道高度，對不準：那不是使用者捲走的，量到高度後再對準
     fn follow(&mut self, i: usize) {
         let view = self.lines.viewport_bounds();
-        if self.at_line == Some(i) || view.size.height <= px(0.) {
+        let still = self.placed == Some(self.lines.logical_scroll_top());
+        if view.size.height <= px(0.) || (self.at_line == Some(i) && !(self.rough && still)) {
             return;
         }
         let seen = |q: usize| {
@@ -406,8 +411,9 @@ impl Player {
                 .bounds_for_item(q)
                 .is_some_and(|b| b.bottom() > view.top() && b.top() < view.bottom())
         };
-        let go = self.at_line.is_none_or(seen) && !self.lines.is_scrollbar_dragging();
+        let go = (still || self.at_line.is_none_or(seen)) && !self.lines.is_scrollbar_dragging();
         self.at_line = Some(i);
+        self.rough = false;
         if !go {
             return;
         }
@@ -422,6 +428,9 @@ impl Player {
         });
         self.lines
             .scroll_by(-((view.size.height - h) / 2.).max(px(0.)));
+        let top = self.lines.logical_scroll_top();
+        self.placed = Some(top);
+        self.rough = (top.item_ix..=i).any(|q| self.lines.bounds_for_item(q).is_none());
     }
 
     fn dur_s(&self) -> Option<f64> {
@@ -758,9 +767,12 @@ impl Root {
             zh: Vec::new(),
             zh_all: false,
             zh_one: None,
-            lines: ListState::new(0, ListAlignment::Top, px(400.)),
+            // 每句的高度一開始就量好：只量畫過的，捲軸會越捲越短、拉不到最下面
+            lines: ListState::new(0, ListAlignment::Top, px(400.)).measure_all(),
             study_scroll: ScrollHandle::new(),
             at_line: None,
+            placed: None,
+            rough: false,
             status: Some("打開中…".into()),
             notice: None,
             armed: false,
@@ -2627,13 +2639,13 @@ impl Root {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(s)
         };
-        // 每段字都可以拖選、複製
+        // 每段字都可以拖選、複製；沒給順序的話，複製出來的先後是亂的
         let n = Cell::new(0usize);
         let text = |x: String| {
             n.set(n.get() + 1);
-            div()
-                .cursor_text()
-                .child(SelectableText::new(("lesson-text", n.get()), x))
+            div().cursor_text().child(
+                SelectableText::new(("lesson-text", n.get()), x).document_order(n.get() as u64),
+            )
         };
         let para = |x: String| text(x).text_size(tx(14.5)).line_height(tx(22.));
         let muted = |x: String| {
@@ -3137,7 +3149,9 @@ impl Root {
                             .min_w_0()
                             .child(
                                 div().cursor_text().child(
-                                    SelectableText::new("en", c.text.clone()).highlights(hl),
+                                    SelectableText::new("en", c.text.clone())
+                                        .highlights(hl)
+                                        .document_order(i as u64 * 2),
                                 ),
                             )
                             .when_some(zh.filter(|_| show_zh), |d, z| {
@@ -3149,7 +3163,10 @@ impl Root {
                                         .font_weight(FontWeight::NORMAL)
                                         .text_color(rgb(t.muted))
                                         .cursor_text()
-                                        .child(SelectableText::new("zh", z)),
+                                        .child(
+                                            SelectableText::new("zh", z)
+                                                .document_order(i as u64 * 2 + 1),
+                                        ),
                                 )
                             }),
                     ),

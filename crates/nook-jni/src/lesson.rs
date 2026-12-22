@@ -58,6 +58,11 @@ pub(crate) fn seen() -> Option<nook_core::natasha::LessonAt> {
     lock(&SEAT).as_ref()?.seat.seen(None)
 }
 
+/// 「在聊：」的課名；不是現在這堂是 None
+pub(crate) fn title_of(id: &str) -> Option<String> {
+    lock(&SEAT).as_ref()?.seat.title_of(id)
+}
+
 /// 現在這一堂（連網回來時用 no 認是不是同一次）
 fn sitting(no: u64) -> Option<MutexGuard<'static, Option<Sitting>>> {
     let g = lock(&SEAT);

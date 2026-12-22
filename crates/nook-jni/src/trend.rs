@@ -254,7 +254,7 @@ impl Hot {
         self.failed = list_bad.is_some();
         self.note = match list_bad {
             Some(e) if self.saved.at > 0 => Some(format!(
-                "拿不到最新的熱門：{e}。先看 {} 的",
+                "拿不到最新的熱門：{e}。先看 {} 存的",
                 trend::stamp(self.saved.at, now, tz)
             )),
             Some(e) => Some(format!("拿不到熱門：{e}")),

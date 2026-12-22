@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use nook_herdr::cell::{addresses, claude, here, pick, read_only, visited, Proc, Role};
+use nook_herdr::cell::{addresses, claude, here, pick, read_only, says, visited, Cell, Proc, Role};
 use serde_json::{json, Value};
 
 fn v(s: &[&str]) -> Vec<String> {
@@ -98,6 +98,8 @@ fn 看現在在跑的_不看開格的指令() {
     let g = d.get(&v(&["/bin/zsh", "-l"]), &d.args(&OK), &d.root);
     let c = pick("t5", &g, &d.root, &[]).unwrap();
     assert_eq!((c.role, c.address.as_str()), (Role::Natasha, "t5"));
+    // 不在程式清單裡：不知道什麼時候開始的
+    assert_eq!((c.pid, c.start), (10, 0));
     // 開格寫著 local-natasha，現在跑的是一般 Claude
     let g = d.get(
         &v(&["kit", "open", "claude", "--agent", "local-natasha"]),
@@ -180,7 +182,10 @@ fn 往下找第一個_claude() {
         p(13, 12, 8, &["C:\\x\\claude.exe"]),
         p(14, 1, 8, &["claude.exe", "--other"]),
     ];
-    assert_eq!(claude(10, &cmd, &all).unwrap()[1], "--tools");
+    assert_eq!(
+        claude(10, &cmd, &all).map(|(pid, a)| (pid, a[1].clone())),
+        Some((12, "--tools".into()))
+    );
     // 同一層兩個：不猜
     all.push(p(15, 11, 9, &["claude.exe"]));
     assert_eq!(claude(10, &cmd, &all), None);
@@ -275,4 +280,41 @@ fn 認得出別台從_ssh_接進來() {
         &[p(7, 8, 1, &["hc", "connect"]), p(8, 7, 1, &["x"])],
         None
     ));
+}
+
+/// 強制關掉的 Claude 檔會留著，號碼也會給別人：對不上就當沒有
+#[test]
+fn 狀態檔要是現在這支的() {
+    let d = Desk::new("local-natasha", NONE);
+    std::fs::create_dir_all(d.dir.join("sessions")).unwrap();
+    let c = |pid, start| Cell {
+        address: "t5".into(),
+        role: Role::Natasha,
+        cwd: d.root.clone(),
+        pid,
+        start,
+    };
+    let read = |k: &str, v: Value, c: &Cell| {
+        let mut j =
+            json!({"pid": 10, "cwd": d.root, "statusUpdatedAt": 1_000_500, "status": "idle"});
+        j[k] = v;
+        std::fs::write(d.dir.join("sessions/10.json"), j.to_string()).unwrap();
+        says(&d.dir, c)
+    };
+    let her = c(10, 1000);
+    assert_eq!(read("x", json!(1), &her).as_deref(), Some("idle"));
+    for (k, v) in [
+        ("pid", json!(5)),
+        ("cwd", json!("/")),
+        ("statusUpdatedAt", json!(999_999)),
+        ("statusUpdatedAt", json!(null)),
+        ("status", json!(null)),
+    ] {
+        assert_eq!(read(k, v.clone(), &her), None, "{k} {v}");
+    }
+    // 不知道什麼時候開始的、沒有這個檔、檔壞掉
+    assert_eq!(read("x", json!(1), &c(10, 0)), None);
+    assert_eq!(says(&d.dir, &c(11, 1000)), None);
+    std::fs::write(d.dir.join("sessions/10.json"), "{\"pid\":").unwrap();
+    assert_eq!(says(&d.dir, &her), None);
 }

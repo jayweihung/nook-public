@@ -117,6 +117,13 @@ pub struct TrendAt {
     pub report: Option<String>,
 }
 
+impl LessonAt {
+    /// 哪一堂課：`slide_key` 冒號前那個數字（[`crate::hand::slide_key`]；還沒有課是 0）
+    fn lesson_id(&self) -> Option<u64> {
+        (self.slide_key.split_once(':')?.0.parse().ok()).filter(|id| *id > 0)
+    }
+}
+
 /// 晶片頁開著的檔（後端 SeenChip）：設計名、檔名、亮的那行、波形游標時間、勾著的圖層，
 /// 內容寫成字放 `text`（`chip_text`；波形、電路圖、版圖、本機的檔後端讀不到）
 #[derive(Debug, Clone, Default, Serialize, PartialEq)]
@@ -248,7 +255,7 @@ impl Seeing {
 
     /// 這句話歸哪一串對話（#870，後端 say 的 topic）：每個在看的東西一串、前文不混。
     /// 晶片照範例（同範例的原始碼、波形、電路圖、版圖同一串），本機開的檔照檔名；Wiki 照頁、書照 id、影片照 id；
-    /// 其他（Natasha 自己那頁、書庫列表、熱門列表、上課）是一般那串（None）。先 [`Seeing::fit`] 過再叫
+    /// 上課照那一堂的 id（換投影片還是同一串）；其他（Natasha 自己那頁、書庫列表、熱門列表）是一般那串（None）。先 [`Seeing::fit`] 過再叫
     pub fn topic(&self) -> Option<String> {
         let t = if let Some(c) = &self.chip {
             match c.design.as_str() {
@@ -262,7 +269,8 @@ impl Seeing {
         } else if let Some(m) = &self.media {
             format!("media:{}", m.id)
         } else {
-            return None;
+            let id = self.lesson.as_ref().and_then(LessonAt::lesson_id)?;
+            format!("class:{id}")
         };
         // 後端鍵 ≤80 字、不收控制字元（超過或帶了整句 422）：拿掉控制字元再截
         Some(
@@ -275,7 +283,7 @@ impl Seeing {
 }
 
 /// 對話串上方寫在聊哪個（#870）：晶片寫範例名、Wiki 寫頁名（`name_of(種類, 鍵)` 找得到的話，找不到寫鍵）、
-/// 本機檔寫檔名；書、影片寫「這本書」「這支影片」
+/// 本機檔寫檔名；上課寫課名；書、影片寫「這本書」「這支影片」
 pub fn topic_label(topic: Option<&str>, name_of: impl Fn(&str, &str) -> Option<String>) -> String {
     let Some(t) = topic else {
         return "一般".into();
@@ -292,6 +300,7 @@ pub fn topic_label(topic: Option<&str>, name_of: impl Fn(&str, &str) -> Option<S
         "wiki" => name_of(kind, key).unwrap_or_else(|| key.into()),
         "book" => "這本書".into(),
         "media" => "這支影片".into(),
+        "class" => name_of(kind, key).unwrap_or_else(|| "這堂課".into()),
         _ => key.into(),
     }
 }
@@ -570,9 +579,18 @@ fn speakable(s: &str) -> String {
         };
     }
     text.push_str(rest);
-    let text = text
-        .chars()
-        .filter(|c| !matches!(c, '*' | '#' | '`' | '_' | '>' | '[' | ']'))
+    // 夾在英數中間的底線是檔名、訊號名（nand2_tb.v），不是 markdown 記號
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    let name = |i: usize| {
+        word(text[..i].trim_end_matches('_').chars().next_back())
+            && word(text[i..].trim_start_matches('_').chars().next())
+    };
+    let text = (text.char_indices())
+        .filter(|&(i, c)| match c {
+            '_' => name(i),
+            _ => !matches!(c, '*' | '#' | '`' | '>' | '[' | ']'),
+        })
+        .map(|(_, c)| c)
         .collect::<String>();
     let text = text.trim();
     // 清單的「- 」
@@ -951,6 +969,15 @@ mod tests {
         assert!(Speech::default().feed("……\n", true).is_empty());
     }
 
+    // mutation：底線一律拿掉 → 念稿列的 nand2_tb.v 變成 nand2tb.v（#1001）
+    #[test]
+    fn 檔名的底線留著_強調的底線不念() {
+        assert_eq!(
+            Speech::default().feed("看 `nand2_tb.v` 的 a__b，_重點_ 在 __here__。", true),
+            ["看 nand2_tb.v 的 a__b，重點 在 here。"]
+        );
+    }
+
     #[test]
     fn 清單的號碼跟後面同一句() {
         let mut s = Speech::default();
@@ -1087,7 +1114,18 @@ mod tests {
         assert_eq!(j["lesson"]["slide_key"], "42:火候");
         assert_eq!(j["lesson"]["sentence"], 2);
         assert_eq!(j["lesson"]["text"], "板".repeat(SAY_MAX));
-        assert_eq!(s.topic(), None, "板書不影響歸哪一串");
+        assert_eq!(s.topic().as_deref(), Some("class:42"), "整堂課同一串");
+        assert_eq!(topic_label(Some("class:42"), |_, _| None), "這堂課");
+        assert_eq!(
+            topic_label(Some("class:42"), |k, id| Some(format!("{k}{id}"))),
+            "class42"
+        );
+        // 還沒有課的 key 是 0、不是數字的：一般那串
+        for key in ["0:火候", "火候"] {
+            let mut s = s.clone();
+            s.lesson.as_mut().unwrap().slide_key = key.into();
+            assert_eq!(s.topic(), None, "{key}");
+        }
         assert_eq!(
             s.lesson.unwrap().selection.unwrap().chars().count(),
             SAY_MAX

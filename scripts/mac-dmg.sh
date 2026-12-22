@@ -1,5 +1,5 @@
 #!/bin/bash
-# CI 的「出版 Nook 電腦版」那步叫（#539；.ci/mac/dmg.sh，在 Mac Studio）：編 Nook.app、包成 .dmg。手動包也用它。
+# CI 的「出版 Nook 電腦版」那步叫（#539，在 Mac Studio）：編 Nook.app、包成 .dmg。手動包也用它。
 # 用法：scripts/mac-dmg.sh <40 碼 sha> <commit 數> <放 .dmg 的資料夾>；成功時最後一行印「<.dmg 路徑> <sha256>」。
 # APP_TAR=1：Nook.app 也打成 <資料夾>/Nook.app.tar（不帶 ._ 檔）。
 # ad-hoc 簽章（codesign -s -）：沒有 Developer ID、沒公證，瀏覽器下載的第一次打開會被系統擋。

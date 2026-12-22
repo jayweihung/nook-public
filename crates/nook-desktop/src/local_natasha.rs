@@ -77,8 +77,6 @@ pub(crate) struct LocalNatasha {
     unsent: Option<Unsent>,
     /// 沒送是因為這台接著別台
     linked: bool,
-    /// 上一題被中斷的那一格和那一題（[`Herdr::cut`]）
-    cut: Option<(String, Watch)>,
     /// 使用者說這個 Wiki 資料夾接著別台也要問；關 App 就要再按
     #[cfg(not(nook_public))]
     anyway: Option<PathBuf>,
@@ -104,7 +102,6 @@ impl LocalNatasha {
             note: None,
             unsent: None,
             linked: false,
-            cut: None,
             #[cfg(not(nook_public))]
             anyway: None,
             job: None,
@@ -125,7 +122,6 @@ impl LocalNatasha {
         self.note = None;
         self.unsent = None;
         self.linked = false;
-        self.cut = None;
         self.who = None;
         self.root = root.clone();
         if let Some(r) = root {
@@ -166,7 +162,6 @@ impl LocalNatasha {
         };
         let (page, section) = self.wiki.read(cx).place_now();
         let anyway = self.anyway();
-        let was_cut = self.cut.clone();
         let short = picked.split_whitespace().collect::<Vec<_>>().join(" ");
         self.turns.push(Turn {
             ask: text.clone().into(),
@@ -195,8 +190,7 @@ impl LocalNatasha {
         self.job = Some(cx.spawn(async move |this, cx| {
             let sent = (cx.background_executor())
                 .spawn(async move {
-                    let mut h = Herdr::find(&root)?;
-                    h.cut = was_cut;
+                    let h = Herdr::find(&root)?;
                     let mut a = Asked::write(&root, &q).map_err(Stop::Other)?;
                     let c = h.send(&mut a, anyway)?;
                     let w = Watch::new(&root, &c, &a).ok_or_else(|| Stop::Other(LOST.into()))?;
@@ -212,10 +206,7 @@ impl LocalNatasha {
                 }
             };
             let role = c.role;
-            let _ = this.update(cx, |me, _| {
-                me.who = Some(role);
-                me.cut = None;
-            });
+            let _ = this.update(cx, |me, _| me.who = Some(role));
             let start = Instant::now();
             let (mut had, mut moved, mut still) = (String::new(), start, 0);
             loop {
@@ -286,9 +277,6 @@ impl LocalNatasha {
                         me.note = asks.map(Into::into);
                         cx.notify();
                     }
-                    if cut {
-                        me.cut = Some((c.address.clone(), w.clone()));
-                    }
                     if end || stop.is_some() {
                         me.end(
                             if cut {
@@ -316,9 +304,6 @@ impl LocalNatasha {
         self.note = Some(match why {
             Stop::NoCell => {
                 "這台還沒開本機 Natasha。在 Herdr 的 Agents 面板把「本機 Natasha」拖進 space，資料夾選這個 Wiki，開好再送一次".into()
-            }
-            Stop::Busy if self.cut.is_some() => {
-                "Herdr 說那一格還在忙，先不送。到 Herdr 那一格看一下；她其實閒著的話，在那裡打一句給她就好".into()
             }
             Stop::Busy => "它還在回答上一題".into(),
             Stop::Linked => "沒有送：這台的 Herdr 接著別台機器，或有別台接進來，那邊看得到這一格。把別台從這台的機器清單移除，也請別台把這台移除，再送一次".into(),

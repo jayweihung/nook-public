@@ -258,11 +258,15 @@ fn spot_json(url: &str) -> Value {
     match parse(url) {
         Some(Spot::Wiki(slug)) => json!({ "wiki": slug }),
         Some(Spot::Book { id, at, quote }) => {
+            use nook_core::reader::quote_from;
             let (kind, from) = match at {
+                Some(At::Page(p)) if quote.is_some() => {
+                    (Some("pdf"), quote.map(|q| quote_from(&q, Some(p))))
+                }
                 Some(At::Page(p)) => (Some("pdf"), Some(p.to_string())),
                 Some(At::Cfi(c)) => (Some("epub"), Some(c)),
                 // 原句：書是哪種格式都能找，照書架上的格式開
-                None => (None, quote.map(|q| nook_core::reader::quote_from(&q))),
+                None => (None, quote.map(|q| quote_from(&q, None))),
             };
             json!({ "book": id, "kind": kind, "from": from })
         }
@@ -334,6 +338,11 @@ mod tests {
         let from = v["from"].as_str().unwrap();
         assert_eq!(nook_core::reader::quote_in(from).as_deref(), Some("原句"));
         assert_eq!(spot_json("book:12#p=3")["from"], "3");
+        let v = spot_json("book:12#p=3&q=a");
+        assert_eq!(
+            (&v["kind"], &v["from"]),
+            (&json!("pdf"), &json!(r#"{"find":"a","page":3}"#))
+        );
     }
 
     /// 每個樣式蓋到的字（照 UTF-16 切，跟 Kotlin 一樣）
@@ -429,6 +438,21 @@ mod tests {
         );
         assert_eq!(b[0]["text"], "甲 乙 https://c.com");
         assert_eq!(b[0]["spans"], json!([[0, 1, "a", "https://a.com/x"]]));
+    }
+
+    // mutation：圖片帶著網址交給畫面 → 模型寫的外部圖片可能被載，連到外面
+    #[test]
+    fn 外部圖片只剩說明文字() {
+        let s = [Source {
+            url: "https://a.com/x.png".into(),
+        }];
+        let b = blocks(
+            "看 ![圖說](https://a.com/x.png) 和 ![](https://b.com/y.png)。",
+            0..0,
+            &s,
+        );
+        assert_eq!(b[0]["text"], "看 圖說 和 。");
+        assert!(!b.to_string().contains("http"), "{b}");
     }
 
     #[test]

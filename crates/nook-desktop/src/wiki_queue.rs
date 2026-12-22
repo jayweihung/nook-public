@@ -8,7 +8,9 @@ use std::time::Duration;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
-use gpui_kit::{div, prelude::*, rgb, AnyElement, Context, FontWeight, SharedString, Window};
+use gpui_kit::{
+    div, prelude::*, rgb, AnyElement, Context, FontWeight, KeyDownEvent, SharedString, Window,
+};
 use nook_core::api::ApiError;
 use nook_core::wiki_queue::{cancel_error, Queue, Row, IDLE_MS};
 
@@ -103,6 +105,15 @@ impl Root {
     pub(crate) fn close_wiki_queue(&mut self, cx: &mut Context<Self>) {
         self.wiki_queue = None;
         cx.notify();
+    }
+
+    /// Esc 關
+    pub(crate) fn wiki_queue_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let open = ev.keystroke.key == "escape" && self.wiki_queue.is_some();
+        if open {
+            self.close_wiki_queue(cx);
+        }
+        open
     }
 
     fn cancel_wiki(&mut self, id: i64, cx: &mut Context<Self>) {

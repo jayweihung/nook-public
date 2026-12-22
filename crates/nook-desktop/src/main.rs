@@ -3,6 +3,7 @@
 //! 測試時可以用 `NOOK_WINDOW=寬x高` 開固定大小的視窗，而且不搶焦點（截圖用）。
 
 mod anna;
+mod bigfig;
 mod catalog;
 mod chart;
 mod chip;
@@ -292,6 +293,8 @@ struct Root {
     _tab: Subscription,
     /// 直接關 App：還沒存的位置先寫在這台
     _quit: Subscription,
+    /// 點圖放大（bigfig.rs）開關時重畫
+    _big_fig: Subscription,
     links: links::Links,
     wiki_src: wiki_src::WikiSrc,
     local: local_wiki::Local,
@@ -477,6 +480,7 @@ impl Root {
             _active,
             _tab,
             _quit,
+            _big_fig: cx.observe_global::<bigfig::BigFig>(|_, cx| cx.notify()),
             links: links::Links::default(),
             wiki_src: wiki_src::WikiSrc::default(),
             local: Default::default(),
@@ -1826,8 +1830,12 @@ impl Render for Root {
         self.wiki_src_input(window, cx);
         let t = theme::tokens(window);
         let view_w = theme::unpx(window.viewport_size().width);
-        self.view_w = view_w;
         let lay = layout(view_w);
+        // 剛縮成窄視窗（或一開就是窄的）：Natasha 欄會蓋住一半內文，先收起來，要用再按開
+        if lay == Layout::Narrow && (self.view_w == 0. || layout(self.view_w) != Layout::Narrow) {
+            self.natasha_open = false;
+        }
+        self.view_w = view_w;
         // 右欄並排（擠窄內容）還是浮在上面：寬的、或中寬但還有 1000 寬時並排，不蓋住 Wiki 的搜尋框和右欄
         let dock = lay == Layout::Wide || view_w >= DOCK_MIN_W;
 
@@ -1932,6 +1940,7 @@ impl Render for Root {
         let wiki_queue = self.wiki_queue_view(t, window, cx);
         let palette = self.palette_view(t, window, cx);
         let whats_new = self.whats_new_view(t, window, cx);
+        let big_fig = bigfig::view(cx);
         let report = self
             .hot
             .as_ref()
@@ -1944,7 +1953,8 @@ impl Render for Root {
             || anna.is_some()
             || wiki_queue.is_some()
             || palette.is_some()
-            || whats_new.is_some();
+            || whats_new.is_some()
+            || big_fig.is_some();
         let show_video = in_hot && video.is_some_and(|v| !v.blocked) && !covered;
         let show_web = ((in_library && self.reading.as_ref().is_some_and(|b| b.status.is_none()))
             || report.is_some_and(|r| r.status.is_none()))
@@ -2322,7 +2332,11 @@ impl Render for Root {
             .track_focus(&self.focus)
             // 按住說話的鍵先攔（輸入框有焦點也算）
             .capture_key_down(cx.listener(|r, ev: &gpui_kit::KeyDownEvent, _, cx| {
-                if r.whats_new_key(ev, cx) || r.natasha_key_down(ev, cx) {
+                if bigfig::key(ev, cx)
+                    || r.whats_new_key(ev, cx)
+                    || r.wiki_queue_key(ev, cx)
+                    || r.natasha_key_down(ev, cx)
+                {
                     cx.stop_propagation();
                 }
             }))
@@ -2396,7 +2410,8 @@ impl Render for Root {
                     .children(anna)
                     .children(wiki_queue)
                     .children(palette)
-                    .children(whats_new),
+                    .children(whats_new)
+                    .children(big_fig),
             )
     }
 }
