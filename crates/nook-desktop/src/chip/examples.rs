@@ -574,7 +574,8 @@ impl Root {
             .px(px(8.))
             .py(px(4.))
             .rounded(px(6.))
-            .truncate()
+            // 放不下就換行：代號寫在名稱後面，切掉就分不出是哪一個
+            .w_full()
             .text_size(tx(13.))
             .map(|d| {
                 if on {
