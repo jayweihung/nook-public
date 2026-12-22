@@ -215,7 +215,16 @@ impl Frame<'_> {
         let step_db = nice_len(user_per_px) / self.db_in_user;
         let (f, line) = (font(), rgba(c.line, 0.6));
         let mut out = vec![];
+        // 版圖亮的時候淡色字看不清：底下墊一塊半透明背景（字只有數字、負號、小數點，寬度用估的）
+        let pad = rgba(c.bg, 0.65);
         let mut label = |text: String, x: f64, y: f64, align| {
+            out.push(Prim::Rect {
+                x: x - 2.0,
+                y: y - FONT_PX,
+                w: text.chars().count() as f64 * FONT_PX * 0.6 + 4.0,
+                h: FONT_PX + 3.0,
+                color: pad.clone(),
+            });
             out.push(Prim::Text {
                 text,
                 x,
@@ -427,12 +436,10 @@ impl Frame<'_> {
         let f = font();
         // 已畫標籤占的框（左、上、右、下）；疊到的就不畫，先到的留著
         let mut used: Vec<[f64; 4]> = vec![];
-        for t in self
-            .texts
-            .iter()
-            .filter(|t| self.on(t.layer))
-            .take(MAX_LABELS)
-        {
+        for t in self.texts.iter().filter(|t| self.on(t.layer)) {
+            if used.len() >= MAX_LABELS {
+                break;
+            }
             let (x, y) = self.px(h, t.at);
             if (0.0..=w).contains(&x) && (0.0..=h).contains(&y) {
                 let s = m.measure(t.text, &f);
@@ -816,6 +823,12 @@ mod tests {
                 at: [200, 200],
                 text: "far",
             },
+            // 左右範圍重疊、上下錯開：兩個都要畫
+            Label {
+                layer: 0,
+                at: [10, 60],
+                text: "below",
+            },
         ];
         let f = Frame {
             x0: 0.0,
@@ -841,6 +854,7 @@ mod tests {
             })
             .collect();
         assert!(got.iter().any(|t| t == "first") && got.iter().any(|t| t == "far"));
+        assert!(got.iter().any(|t| t == "below"));
         assert!(!got.iter().any(|t| t == "covered"));
     }
 }
