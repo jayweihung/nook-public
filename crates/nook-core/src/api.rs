@@ -809,10 +809,16 @@ impl Client {
         self.get_json("/knowledge/domains", &[("shelf", "true".into())])
     }
 
-    /// 圖書館書目，跟網頁 Library 分頁同一支：只看策展收進來的（status=auto），篩選和排序在後端。
+    /// 圖書館書目，跟網頁 Library 分頁同一支：只看策展收進來的（status=auto），搜尋、篩選、排序都在後端。
+    /// `query` 找書名、簡介、分類名；`page` 從 1 起，一頁 [`crate::shelf::LIBRARY_PAGE`] 本。
     /// 選了子領域只送子領域；只選大領域時後端會連它底下的一起算。`sort` 見 [`crate::shelf::LIBRARY_SORTS`]
-    // shortcut: 只拿第一頁 50 本（同網頁）；要看更多時再帶 page 往下拿
-    pub fn library_books(&self, f: &crate::shelf::Filter, sort: &str) -> Result<LibraryPage> {
+    pub fn library_books(
+        &self,
+        f: &crate::shelf::Filter,
+        sort: &str,
+        query: &str,
+        page: usize,
+    ) -> Result<LibraryPage> {
         let mut q = vec![("status", "auto".to_string())];
         if let Some(d) = f.sub.or(f.domain) {
             q.push(("domain_id", d.to_string()));
@@ -824,6 +830,11 @@ impl Client {
             q.push(("nature", n.clone()));
         }
         q.push(("sort", sort.to_string()));
+        let query: String = (query.trim().chars().take(crate::shelf::LIBRARY_Q_MAX)).collect();
+        if !query.is_empty() {
+            q.push(("q", query));
+        }
+        q.push(("page", page.to_string()));
         self.get_json("/knowledge/library/books", &q)
     }
 
@@ -1566,10 +1577,11 @@ mod tests {
         path(5, "get /api/v1/eda/runs/r-1/artifacts/wave.vcd ");
     }
 
-    /// 範例（#687）：一個案例的檔都下載到同一個資料夾、核過 sha256 才交出 open 的路徑；下載過的不再拿；
+    /// 範例（#687）：要開的檔（.sch 連同 .sym）下載到同一個資料夾、核過 sha256 才交出 open 的路徑；
+    /// 沒要開的版圖不抓，點到才抓；下載過的不再拿；
     /// 有一個對不上整個不交出；檔名不對、open 不在清單裡，一個請求都不發
     #[test]
-    fn 範例_下載整包_核_sha() {
+    fn 範例_只下載要開的_核_sha() {
         let (base, h) = serve_many(vec![
             reply(
                 "200 OK",
@@ -1578,6 +1590,8 @@ mod tests {
             ),
             reply("200 OK", "", b"abc"),
             reply("200 OK", "", b"abd"),
+            // 點版圖才抓版圖
+            reply("200 OK", "", b"abc"),
             // 第二輪：.sch 被改了要重拿，這次後端給錯的
             reply("200 OK", "", b"abd"),
         ]);
@@ -1594,7 +1608,11 @@ mod tests {
         let mut ex = crate::eda::Example {
             id: "inv".into(),
             open: "inv.sch".into(),
-            files: vec![file("inv.sch", abc), file("inv.sym", abd)],
+            files: vec![
+                file("inv.sch", abc),
+                file("inv.sym", abd),
+                file("layout.gds", abc),
+            ],
             ..Default::default()
         };
         let dir = std::env::temp_dir().join(format!("nook-eda-ex-{}", std::process::id()));
@@ -1602,11 +1620,14 @@ mod tests {
         let at = dir.join("examples").join("inv");
         assert_eq!(c.eda_example(&ex, &dir).unwrap(), at.join("inv.sch"));
         assert_eq!(std::fs::read(at.join("inv.sym")).unwrap(), b"abd");
+        assert!(!at.join("layout.gds").exists());
         // 下載過、對得上：不發請求
         assert_eq!(c.eda_example(&ex, &dir).unwrap(), at.join("inv.sch"));
         // 收進來的範例沒寫 open：照五步開第一個有檔的（這裡是電路圖那步的 inv.sch）
         ex.open.clear();
         assert_eq!(c.eda_example(&ex, &dir).unwrap(), at.join("inv.sch"));
+        let gds = ex.with_open(2).unwrap();
+        assert_eq!(c.eda_example(&gds, &dir).unwrap(), at.join("layout.gds"));
         ex.open = "inv.sch".into();
         std::fs::write(at.join("inv.sch"), b"zzz").unwrap();
         let e = c.eda_example(&ex, &dir).unwrap_err();
@@ -1647,7 +1668,8 @@ mod tests {
         path(0, "get /api/v1/eda/examples ");
         path(1, "get /api/v1/eda/examples/inv/files/inv.sch ");
         path(2, "get /api/v1/eda/examples/inv/files/inv.sym ");
-        path(3, "get /api/v1/eda/examples/inv/files/inv.sch ");
+        path(3, "get /api/v1/eda/examples/inv/files/layout.gds ");
+        path(4, "get /api/v1/eda/examples/inv/files/inv.sch ");
     }
 
     /// #854：新後端照它給的；舊後端（沒有 total）在本機篩。帶的參數照順序，搜尋字截 100 字；詳情 id 先核
@@ -2477,11 +2499,13 @@ mod tests {
             level: Some("advanced".into()),
             nature: None,
         };
-        let page = client(&base).library_books(&f, "title").unwrap();
+        let page = client(&base)
+            .library_books(&f, "title", " c&d ", 2)
+            .unwrap();
         let head = h.join().unwrap();
         assert!(
             head.starts_with(
-                "get /knowledge/library/books?status=auto&domain_id=11&level=advanced&sort=title "
+                "get /knowledge/library/books?status=auto&domain_id=11&level=advanced&sort=title&q=c%26d&page=2 "
             ),
             "{head}"
         );
@@ -2621,6 +2645,26 @@ mod tests {
         ));
         assert!(out.len() <= 11);
         h.join().unwrap();
+    }
+
+    /// 後端壓過的回應解開才給；上限算解開後的（1000 個 a 壓成 29 byte，不能靠 Content-Length 混過去）
+    #[test]
+    fn 下載_gzip_解開_上限算解開後() {
+        let gz = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\x4b\x4c\x1c\x05\xa3\x60\x14\x0c\x77\x00\x00\x03\xda\x38\x9a\xe8\x03\x00\x00";
+        let h =
+            "Content-Encoding: gzip\r\nContent-Disposition: attachment; filename=\"a.epub\"\r\n";
+        for (max, ok) in [(1000, true), (999, false)] {
+            let (base, srv) = serve(reply("200 OK", h, gz));
+            let mut out = Vec::new();
+            let got = client(&base).download_book(1, &mut out, max);
+            assert!(srv.join().unwrap().contains("accept-encoding: gzip"));
+            if ok {
+                got.unwrap();
+                assert_eq!(out, [b'a'; 1000]);
+            } else {
+                assert!(matches!(got, Err(ApiError::TooLarge(999))));
+            }
+        }
     }
 
     #[test]

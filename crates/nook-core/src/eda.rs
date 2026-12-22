@@ -1822,7 +1822,8 @@ impl Client {
         self.get_json(&format!("/api/v1/eda/examples/{id}"), &[])
     }
 
-    /// 下載一個範例的全部檔到 `dir/examples/<id>/`（.sch 要找同資料夾的 .sym），交出 `open` 那個檔的路徑。
+    /// 下載一個範例要開的檔到 `dir/examples/<id>/`，交出 `open` 那個檔的路徑。只抓那一個（.sch 連同畫它要的
+    /// .sym）：版圖有到 26MB 的，看幾 KB 的原始碼不必等它，點到了才抓。
     /// 名字先全部核過才發請求；網址自己組，不用回應裡的 url
     pub fn eda_example(&self, ex: &Example, dir: &Path) -> std::result::Result<PathBuf, String> {
         if safe_id(&ex.id).is_err() || win_reserved(&ex.id) {
@@ -1840,7 +1841,9 @@ impl Client {
             o => return Err(format!("這個範例沒有 {o}")),
         };
         let dir = dir.join("examples").join(&ex.id);
-        for f in &ex.files {
+        let ext = |n: &str, e: &str| n.to_ascii_lowercase().ends_with(e);
+        let need = |n: &str| n == open || (ext(open, ".sch") && ext(n, ".sym"));
+        for f in ex.files.iter().filter(|f| need(&f.name)) {
             self.eda_fetch(
                 &format!("/api/v1/eda/examples/{}/files/{}", ex.id, f.name),
                 &dir,

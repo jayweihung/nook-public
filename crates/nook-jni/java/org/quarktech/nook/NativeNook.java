@@ -73,10 +73,11 @@ public final class NativeNook {
     /** 在上次 books() 拿到的書上搜尋、篩選、排序（不連網，UI 執行緒可叫）：{"books":[…],"resume":[…],"total"}；
      *  domain、sub ≤ 0 是不篩，level、nature 空或 null 是不篩，sort 是 books() 的 sorts 的 key */
     public static native String shelfPick(String query, long domain, long sub, String level, String nature, String sort);
-    /** 圖書館：連網照篩選、排序拿書（參數同 shelfPick，sort 是下面 sorts 的 key，第一個是預設），回 libraryPick(query) */
+    /** 圖書館：連網照搜尋、篩選、排序拿第一頁（參數同 shelfPick，sort 是 sorts 的 key，第一個是預設）：
+     *  {"groups":[{"name","books":[{"id","title","kind":開不了是 null,"sub","score","shelf","cover"}]}],"left":還有幾本沒拿,"domains":同 books(),"sorts"} */
     public static native String library(String query, long domain, long sub, String level, String nature, String sort);
-    /** 在上次 library() 拿到的書上搜尋（不連網）：{"groups":[{"name","books":[{"id","title","kind":開不了是 null,"sub","score","shelf","cover"}]}],"total","domains":同 books(),"sorts"} */
-    public static native String libraryPick(String query);
+    /** 照上次 library() 的搜尋、篩選、排序拿下一頁接在後面（連網），回同 library()（前面拿過的也在） */
+    public static native String libraryMore();
     /** 圖書館的一本加入書架（連網）：{} 或 {"error"} */
     public static native String libraryAdd(long id);
     /** 封面（PNG、JPEG、WebP、GIF）；沒有是 null */

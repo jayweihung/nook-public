@@ -326,7 +326,7 @@ fn remember(x: Example) {
     g.full.push(x);
 }
 
-/// 開範例 `id` 的第 `file` 個檔（-1 是範例說先開的那個）：還沒拿過完整內容就先拿，下載全部檔再開（連網、讀檔）
+/// 開範例 `id` 的第 `file` 個檔（-1 是範例說先開的那個）：還沒拿過完整內容就先拿，再下載那個檔打開（連網、讀檔）
 pub fn open_example(id: &str, file: i64) -> Value {
     let Some(dir) = DIR.get().cloned() else {
         return fail("還沒初始化（沒有放範例的資料夾）");
@@ -353,13 +353,12 @@ pub fn open_example(id: &str, file: i64) -> Value {
             Err(e) => return api_err(e),
         },
     };
-    let pick = usize::try_from(file).ok().and_then(|k| ex.files.get(k));
-    let first = match api.eda_example(&ex, &dir) {
+    // 沒指定第幾個就開 eda_example 挑的（範例說的，或五步第一個有檔的）
+    let pick = usize::try_from(file).ok().and_then(|k| ex.with_open(k));
+    let path = match api.eda_example(pick.as_ref().unwrap_or(&ex), &dir) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-    // 沒指定第幾個就開 eda_example 挑的（範例說的，或五步第一個有檔的）
-    let path = pick.map_or(first.clone(), |f| first.with_file_name(&f.name));
     let body = load(&path);
     let id = ex.id.clone();
     remember(ex);

@@ -1,7 +1,7 @@
 //! 書架的找書：搜尋、分類、排序、繼續閱讀。桌面和 Android 共用，照網頁 /engine/books 的做法（網頁也是在前端篩和排）。
-//! 圖書館分頁的篩選和排序在後端（[`crate::api::Client::library_books`]），這裡只做搜尋和照分類分組（同網頁 LibraryTab）。
+//! 圖書館分頁的搜尋、篩選和排序在後端（[`crate::api::Client::library_books`]），這裡只接頁和照分類分組（同網頁 LibraryTab）。
 
-use crate::api::{Book, Domain, Domains, LibraryBook, Named};
+use crate::api::{Book, Domain, Domains, LibraryBook, LibraryPage, Named};
 use crate::media;
 
 /// 難度、類型的字和網頁 DomainFilter 一樣，照這個順序排
@@ -220,25 +220,56 @@ pub fn continue_reading(books: &[Book], n: usize) -> Vec<&Book> {
 /// 加入書架被擋（401／403）：金鑰沒有 library:write，是舊的連結
 pub const NO_WRITE: &str = "這個連結還沒有加入書架的權限，請重新連結 Nook";
 
-/// 圖書館的搜尋（照網頁 LibraryTab）：書名、簡介或分類名含 query（不分大小寫）
-pub fn library_pick<'a>(books: &'a [LibraryBook], query: &str) -> Vec<&'a LibraryBook> {
-    let q = query.trim().to_lowercase();
-    let has = |s: Option<&str>| s.is_some_and(|s| s.to_lowercase().contains(&q));
-    books
-        .iter()
-        .filter(|b| {
-            q.is_empty()
-                || has(b.display_name.as_deref())
-                || has(b.ai_summary.as_deref())
-                || b.domains.iter().any(|d| has(Some(&d.name)))
-        })
-        .collect()
+/// 圖書館一頁幾本（後端的預設，同網頁）
+pub const LIBRARY_PAGE: usize = 50;
+
+/// 圖書館搜尋最多送幾個字：後端超過就回 422
+pub const LIBRARY_Q_MAX: usize = 200;
+
+/// 圖書館的搜尋框停多久沒再打才送（毫秒）；Android 的 Library.kt 用同樣的數字
+pub const LIBRARY_TYPE_MS: u64 = 300;
+
+/// 圖書館拿到的書，一頁一頁接上去
+#[derive(Default)]
+pub struct LibraryList {
+    pub books: Vec<LibraryBook>,
+    total: usize,
+    /// 拿到第幾頁
+    page: usize,
+}
+
+impl LibraryList {
+    /// 接上剛拿到的那頁；翻頁途中有新書進來、整排往後推時，前一頁拿過的不重複放
+    pub fn add(&mut self, p: LibraryPage) {
+        self.page += 1;
+        // 空的一頁：後面沒有了
+        self.total = match p.items.is_empty() {
+            true => 0,
+            false => usize::try_from(p.total).unwrap_or(0),
+        };
+        for b in p.items {
+            if !self.books.iter().any(|x| x.id == b.id) {
+                self.books.push(b);
+            }
+        }
+    }
+
+    /// 下一頁是第幾頁
+    pub fn next(&self) -> usize {
+        self.page + 1
+    }
+
+    /// 還有幾本沒拿
+    pub fn left(&self) -> usize {
+        self.total.saturating_sub(self.page * LIBRARY_PAGE)
+    }
 }
 
 /// 照分類分組（照網頁 groupBooksByDomain）：一本放進第一個分類，篩選選了某個分類時優先放進對得上的那個；
-/// 子分類寫成「大分類 > 子分類」，沒分類的放「未分類」。組照第一次出現的順序排
+/// 子分類寫成「大分類 > 子分類」，沒分類的放「未分類」。組照第一次出現的順序排。
+/// 一頁一頁各自分組：按「再載入」新的書接在最下面，不會插進上面看過的組裡
 pub fn library_groups<'a>(
-    books: &[&'a LibraryBook],
+    books: &'a [LibraryBook],
     domains: &[Domain],
     f: &Filter,
 ) -> Vec<(String, Vec<&'a LibraryBook>)> {
@@ -249,7 +280,11 @@ pub fn library_groups<'a>(
         })
     };
     let mut out: Vec<(String, Vec<&LibraryBook>)> = Vec::new();
-    for b in books {
+    let mut from = 0;
+    for (i, b) in books.iter().enumerate() {
+        if i % LIBRARY_PAGE == 0 {
+            from = out.len();
+        }
         let label = match b
             .domains
             .iter()
@@ -262,7 +297,7 @@ pub fn library_groups<'a>(
                 None => d.name.clone(),
             },
         };
-        match out.iter_mut().find(|(l, _)| *l == label) {
+        match out[from..].iter_mut().find(|(l, _)| *l == label) {
             Some((_, v)) => v.push(b),
             None => out.push((label, vec![b])),
         }
@@ -541,7 +576,34 @@ mod tests {
     }
 
     #[test]
-    fn library_search_and_groups_like_the_web() {
+    fn library_pages_append() {
+        let page = |ids: std::ops::Range<i64>, total| LibraryPage {
+            items: ids.map(|i| lib(i, "x", &[i % 2], "")).collect(),
+            total,
+        };
+        let mut l = LibraryList::default();
+        assert_eq!((l.next(), l.left()), (1, 0));
+        l.add(page(0..50, 120));
+        assert_eq!((l.next(), l.left()), (2, 70));
+        let first = |l: &LibraryList| {
+            library_groups(&l.books, &[], &Filter::default())
+                .iter()
+                .map(|(n, v)| (n.clone(), v.len()))
+                .collect::<Vec<_>>()
+        };
+        let before = first(&l);
+        // 中間進來一本新的：49 又出現一次，不重複；上面兩組原封不動
+        l.add(page(49..99, 121));
+        assert_eq!((l.books.len(), l.left()), (99, 21));
+        assert_eq!(first(&l)[..before.len()], before[..]);
+        assert_eq!(first(&l).len(), 4);
+        // 總數說還有、拿到卻是空的：不再叫人按再載入
+        l.add(page(0..0, 500));
+        assert_eq!(l.left(), 0);
+    }
+
+    #[test]
+    fn library_groups_like_the_web() {
         let books = vec![
             lib(1, "Options Volatility", &[11], "選擇權"),
             lib(2, "Linear Algebra", &[2], "矩陣"),
@@ -549,12 +611,6 @@ mod tests {
             lib(4, "沒分類的", &[], ""),
         ];
         let lids = |v: &[&LibraryBook]| v.iter().map(|b| b.id).collect::<Vec<_>>();
-        // 書名、簡介、分類名都搜
-        assert_eq!(lids(&library_pick(&books, " options")), [1]);
-        assert_eq!(lids(&library_pick(&books, "矩陣")), [2]);
-        assert_eq!(lids(&library_pick(&books, "技術分析")), [1, 3]);
-        assert_eq!(library_pick(&books, "").len(), 4);
-
         let domains: Vec<Domain> = [
             (1, "財經", None),
             (11, "技術分析", Some(1)),
@@ -568,9 +624,8 @@ mod tests {
             book_count: 0,
         })
         .collect();
-        let all = library_pick(&books, "");
         let groups = |f: &Filter| {
-            library_groups(&all, &domains, f)
+            library_groups(&books, &domains, f)
                 .into_iter()
                 .map(|(l, v)| (l, lids(&v)))
                 .collect::<Vec<_>>()
@@ -594,7 +649,7 @@ mod tests {
         assert_eq!(groups(&f)[0], ("財經 > 技術分析".to_owned(), vec![1, 3]));
         // 分類清單拿不到：只寫自己的名字
         assert_eq!(
-            library_groups(&all, &[], &Filter::default())[0].0,
+            library_groups(&books, &[], &Filter::default())[0].0,
             "技術分析"
         );
     }

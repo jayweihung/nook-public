@@ -1,54 +1,48 @@
-//! 圖書館分頁（Android）：策展收進來的書。篩選和排序在後端，搜尋、分組在 nook_core::shelf（跟桌面同一份）；Kotlin 只畫。
+//! 圖書館分頁（Android）：策展收進來的書。搜尋、篩選和排序在後端，接頁、分組在 nook_core::shelf（跟桌面同一份）；Kotlin 只畫。
 
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use jni::objects::{JClass, JString};
 use jni::sys::{jlong, jstring};
 use jni::JNIEnv;
 use nook_core::api::{ApiError, Domains, LibraryBook};
 use nook_core::cache::BookKind;
-use nook_core::shelf::{self, Filter};
+use nook_core::shelf::{self, Filter, LibraryList};
 use serde_json::{json, Value};
 
 use crate::{
     api, api_err, book_filter, call, domains_json, fail, keyed, lock, string, text, SHELF_ROUND,
 };
 
-/// 上次拿到的：照 filter 拿的書、篩選列的分類。登出、換金鑰由 [`crate::forget_shelf`] 清
+/// 上次拿到的：照 query、filter、sort 拿的書（可能好幾頁）、篩選列的分類。登出、換金鑰由 [`crate::forget_shelf`] 清
 #[derive(Default)]
 struct Lib {
-    books: Vec<LibraryBook>,
+    list: LibraryList,
+    query: String,
     filter: Filter,
+    sort: String,
     domains: Option<Domains>,
 }
 
-static LIB: Mutex<Lib> = Mutex::new(Lib {
-    books: Vec::new(),
-    filter: Filter {
-        domain: None,
-        sub: None,
-        level: None,
-        nature: None,
-    },
-    domains: None,
-});
+static LIB: LazyLock<Mutex<Lib>> = LazyLock::new(Mutex::default);
 
 pub fn forget() {
     *lock(&LIB) = Lib::default();
 }
 
-/// 連網照篩選、排序拿書（分類拿不到不擋，篩選列就不出），回 [`pick`]
+/// 連網照搜尋、篩選、排序拿第一頁（分類拿不到不擋，篩選列就不出），回 [`view`]
 pub fn load(f: Filter, sort: &str, query: &str) -> Value {
     let round = SHELF_ROUND.load(Ordering::SeqCst);
     let api = match api() {
         Ok(a) => a,
         Err(e) => return api_err(e),
     };
-    let books = match api.library_books(&f, sort) {
-        Ok(p) => p.items,
+    let mut list = LibraryList::default();
+    match api.library_books(&f, sort, query, list.next()) {
+        Ok(p) => list.add(p),
         Err(e) => return api_err(e),
-    };
+    }
     let domains = api.library_domains().ok();
     {
         let mut g = lock(&LIB);
@@ -58,28 +52,60 @@ pub fn load(f: Filter, sort: &str, query: &str) -> Value {
         // 這次沒拿到分類：留著上次的，篩選列才不會忽然不見
         let domains = domains.or_else(|| g.domains.take());
         *g = Lib {
-            books,
+            list,
+            query: query.to_owned(),
             filter: f,
+            sort: sort.to_owned(),
             domains,
         };
     }
-    pick(query)
+    view()
 }
 
-/// 在上次拿到的書上搜尋、分組（不連網）：
-/// `{"groups":[{"name","books":[{id,title,kind,sub,score,shelf,cover}]}],"total","domains":同 books(),"sorts":[{key,label}]}`。
+/// 連網拿下一頁接在後面（搜尋、篩選、排序照上次 [`load`]），回 [`view`]。
+/// 跟 [`load`] 都在 Kotlin 的同一條連網執行緒上跑，不會同時
+pub fn more() -> Value {
+    let round = SHELF_ROUND.load(Ordering::SeqCst);
+    let (f, sort, query, page) = {
+        let g = lock(&LIB);
+        (
+            g.filter.clone(),
+            g.sort.clone(),
+            g.query.clone(),
+            g.list.next(),
+        )
+    };
+    let got = match api().and_then(|a| a.library_books(&f, &sort, &query, page)) {
+        Ok(p) => p,
+        Err(e) => return api_err(e),
+    };
+    {
+        let mut g = lock(&LIB);
+        if SHELF_ROUND.load(Ordering::SeqCst) != round {
+            return fail("拿圖書館的途中換了帳號，請重新整理");
+        }
+        g.list.add(got);
+    }
+    view()
+}
+
+/// 拿到的書照分類分組（不連網），left 是還有幾本沒拿：
+/// `{"groups":[{"name","books":[{id,title,kind,sub,score,shelf,cover}]}],"left","domains":同 books(),"sorts":[{key,label}]}`。
 /// kind 是 null 就開不了（沒有書檔或格式不認得）
-pub fn pick(query: &str) -> Value {
+fn view() -> Value {
     let g = lock(&LIB);
     let domains = g.domains.as_ref();
-    let found = shelf::library_pick(&g.books, query);
-    let groups = shelf::library_groups(&found, domains.map_or(&[], |d| &d.domains), &g.filter);
+    let groups = shelf::library_groups(
+        &g.list.books,
+        domains.map_or(&[], |d| &d.domains),
+        &g.filter,
+    );
     json!({
         "groups": groups.into_iter().map(|(name, books)| json!({
             "name": format!("{name}（{}）", books.len()),
             "books": books.into_iter().map(row).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
-        "total": g.books.len(),
+        "left": g.list.left(),
         "domains": domains.map(domains_json),
         "sorts": keyed(&shelf::library_sorts(domains)),
     })
@@ -102,7 +128,7 @@ fn row(b: &LibraryBook) -> Value {
 pub fn add(id: i64) -> Value {
     match api().and_then(|a| a.add_to_shelf(id)) {
         Ok(()) => {
-            for b in lock(&LIB).books.iter_mut().filter(|b| b.id == id) {
+            for b in lock(&LIB).list.books.iter_mut().filter(|b| b.id == id) {
                 b.in_shelf = Some(true);
             }
             json!({})
@@ -131,12 +157,11 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_library<'l>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_quarktech_nook_NativeNook_libraryPick<'l>(
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_libraryMore<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
-    query: JString<'l>,
 ) -> jstring {
-    call(env, |env| Ok(text(pick(&string(env, &query)?))))
+    call(env, |_| Ok(text(more())))
 }
 
 #[no_mangle]
@@ -156,19 +181,20 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
-    fn 圖書館_拿書_搜尋_加入書架_登出就清() {
+    fn 圖書館_拿書_再載入_加入書架_登出就清() {
         let _g = test_global();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let site = format!("http://{}", l.local_addr().unwrap());
-        // 依序：書單、分類、加入成功、加入被擋（401）
+        // 依序：書單、分類、下一頁、加入成功、加入被擋（401）
         let books = r#"{"items":[
             {"id":1,"display_name":"期權","file_type":"pdf","file_path":"/x","relevance_score":87.6,
              "domains":[{"id":11,"name":"技術分析","parent_id":1}],"in_shelf":false},
-            {"id":2,"display_name":"線代","file_type":"pdf","file_path":"","domains":[],"in_shelf":true}],"total":2}"#;
+            {"id":2,"display_name":"線代","file_type":"pdf","file_path":"","domains":[],"in_shelf":true}],"total":51}"#;
+        let page2 = r#"{"items":[{"id":3,"display_name":"期權二","domains":[]}],"total":51}"#;
         let doms = r#"{"domains":[{"id":1,"name":"財經","book_count":1,"parent_id":null},
             {"id":11,"name":"技術分析","book_count":1,"parent_id":1}],"total_count":2}"#;
         let h = std::thread::spawn(move || {
-            [("200 OK", books), ("200 OK", doms), ("200 OK", "{}"), ("401 Unauthorized", "{}")].map(
+            [("200 OK", books), ("200 OK", doms), ("200 OK", page2), ("200 OK", "{}"), ("401 Unauthorized", "{}")].map(
                 |(status, body)| {
                     let (mut s, _) = l.accept().unwrap();
                     let (mut req, mut buf) = (String::new(), [0; 4096]);
@@ -197,7 +223,8 @@ mod tests {
             domain: Some(1),
             ..Default::default()
         };
-        let v = load(f, shelf::LIBRARY_SORTS[0].0, "");
+        let v = load(f, shelf::LIBRARY_SORTS[0].0, "期權");
+        assert_eq!(v["left"], 1);
         assert_eq!(v["groups"][0]["name"], "財經 > 技術分析（1）");
         let a = &v["groups"][0]["books"][0];
         assert_eq!(
@@ -210,17 +237,27 @@ mod tests {
         assert_eq!(v["domains"]["top"][0]["subs"][0]["name"], "技術分析");
         // 假後端的 domains 沒給選單：排序、難度用寫死的
         assert_eq!(v["sorts"][0]["key"], "discovered_at");
-        assert_eq!(pick("線代")["groups"].as_array().unwrap().len(), 1);
+        let v = more();
+        assert_eq!(
+            (&v["left"], v["groups"].as_array().unwrap().len()),
+            (&json!(0), 2)
+        );
 
         assert_eq!(add(1), json!({}));
-        assert_eq!(pick("期權")["groups"][0]["books"][0]["shelf"], true);
+        assert_eq!(view()["groups"][0]["books"][0]["shelf"], true);
         assert_eq!(add(2), json!({ "error": shelf::NO_WRITE })); // 沒有 login：不登出
         let reqs = h.join().unwrap();
-        assert!(reqs[0].contains("domain_id=1") && reqs[0].contains("status=auto"));
-        assert!(reqs[2].starts_with("POST /") && reqs[2].contains("/library/books/1/add-to-shelf"));
+        // 下一頁照同樣的搜尋、篩選、排序
+        assert_eq!(reqs[0].replace("page=1 ", "page=2 "), reqs[2]);
+        assert!(
+            reqs[0].contains("domain_id=1") && reqs[0].contains("&q=%"),
+            "{}",
+            reqs[0]
+        );
+        assert!(reqs[3].starts_with("POST /") && reqs[3].contains("/library/books/1/add-to-shelf"));
 
         set_token("https://x.org", None).unwrap();
-        assert_eq!(pick("")["total"], 0);
-        assert_eq!(pick("")["domains"], Value::Null);
+        assert_eq!(view()["groups"], json!([]));
+        assert_eq!(view()["domains"], Value::Null);
     }
 }

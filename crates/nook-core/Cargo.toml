@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 # 跟 qt-app 同一個 HTTP 用戶端（qt-app 的 Cargo.lock 鎖 3.5.2）
-ureq = { version = "=3.5.2", default-features = false, features = ["json", "rustls"] }
+ureq = { version = "=3.5.2", default-features = false, features = ["gzip", "json", "rustls"] }
 # merman 要 1.0.230 起
 serde = { version = "=1.0.230", features = ["derive"] }
 # 回應 JSON、書快取對照表（cache.rs）；跟 nook-desktop 同版

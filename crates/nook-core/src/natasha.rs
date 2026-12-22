@@ -422,6 +422,8 @@ impl Client {
             .agent()
             .post(self.url("/knowledge/agents/say"))
             .header("Authorization", self.bearer()?)
+            // 聲音一路收一路播：壓縮會讓中間的代理攢一段才送
+            .header("Accept-Encoding", "identity")
             .config()
             .timeout_recv_response(Some(Duration::from_secs(60)))
             // 一句 ≤200 字，串流卡住最多等這麼久（不然念稿執行緒跟著卡，審查 a25f480）

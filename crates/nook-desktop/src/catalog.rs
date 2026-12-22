@@ -1,8 +1,9 @@
 //! 圖書館分頁（桌面）：策展收進來的書，照網頁 /engine/books 的 Library 分頁：分類篩選、排序、搜尋、照分類分組的書卡。
-//! 篩選和排序在後端（換一次重拿一次），搜尋和分組在 nook_core::shelf；點了有書檔的書用書架同一個閱讀器開。
+//! 搜尋、篩選和排序在後端（換一次重拿一次），一次一頁、按「再載入」拿下一頁；接頁和分組在 nook_core::shelf；點了有書檔的書用書架同一個閱讀器開。
 //! 書卡下面有「加入書架」（同網頁），加好了改成「已在書架」並重拿書架。
 
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -14,7 +15,7 @@ use gpui_kit::{
 };
 use nook_core::api::{ApiError, Domains, LibraryBook};
 use nook_core::cache::BookKind;
-use nook_core::shelf::{self, Filter};
+use nook_core::shelf::{self, Filter, LibraryList};
 
 use crate::shelf::{board, book_title, book_w, columns, cover_h, BOOK_R, GAP, INSET};
 use crate::theme::{px, tx, Tokens};
@@ -22,7 +23,7 @@ use crate::{library, ui, Root};
 
 enum Books {
     Loading,
-    Ready(Vec<LibraryBook>),
+    Ready(LibraryList),
     Failed(String),
 }
 
@@ -39,6 +40,13 @@ pub(crate) struct Catalog {
     domains: Option<Domains>,
     query: Option<Entity<InputState>>,
     _query_sub: Option<Subscription>,
+    /// 現在這份書單是用什麼字搜的（去過頭尾空白）
+    asked: String,
+    /// 打一個字加一：停下來還是同一個才搜
+    typed: u64,
+    /// 正在拿下一頁；沒拿到的原因寫在「再載入」旁邊
+    more: bool,
+    more_error: Option<SharedString>,
     /// 每拿一次書單加一；回來的不是最新那次就丟掉（篩選連點時舊的晚回來）
     seq: u64,
     /// 正在加入書架的書（還沒回來前再按不送第二次）
@@ -68,13 +76,45 @@ impl Root {
         cx.notify();
     }
 
-    /// 照現在的篩選和排序拿書單，再拿還沒有的封面
+    /// 照現在的搜尋、篩選和排序從第一頁拿書單
     pub(crate) fn load_catalog(&mut self, cx: &mut Context<Self>) {
+        let c = &mut self.catalog;
+        c.asked = c
+            .query
+            .as_ref()
+            .map(|q| q.read(cx).value().trim().to_owned())
+            .unwrap_or_default();
+        c.books = Some(Books::Loading);
+        self.fetch_catalog(1, cx);
+    }
+
+    /// 搜尋框改了：停一下沒再打、字真的不一樣才搜
+    fn catalog_typed(&mut self, cx: &mut Context<Self>) {
+        self.catalog.typed += 1;
+        let n = self.catalog.typed;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(shelf::LIBRARY_TYPE_MS))
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                let c = &r.catalog;
+                let q = c.query.as_ref().map(|q| q.read(cx).value());
+                if c.typed == n && q.is_some_and(|q| q.trim() != c.asked) {
+                    r.load_catalog(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 拿第 `page` 頁接上去，再拿還沒有的封面
+    fn fetch_catalog(&mut self, page: usize, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         let c = &mut self.catalog;
         c.seq += 1;
         let seq = c.seq;
-        c.books = Some(Books::Loading);
+        c.more = page > 1;
+        c.more_error = None;
         let sorts = shelf::library_sorts(c.domains.as_ref());
         // 清單換過、少了一個：沒有這一格就用預設（第一個）
         let sort = sorts
@@ -82,12 +122,13 @@ impl Root {
             .or(sorts.first())
             .map_or("", |s| s.0)
             .to_owned();
-        let f = c.filter.clone();
+        let (f, q) = (c.filter.clone(), c.asked.clone());
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let got = cx
                 .background_executor()
-                .spawn(async move { a.library_books(&f, &sort) })
+                .spawn(async move { a.library_books(&f, &sort, &q, page) })
                 .await;
             let ids = this
                 .update(cx, |r, cx| {
@@ -95,12 +136,21 @@ impl Root {
                     if !r.same_api(&api) || r.catalog.seq != seq {
                         return Vec::new();
                     }
+                    let c = &mut r.catalog;
+                    c.more = false;
                     let mut ids = Vec::new();
                     match got {
                         Ok(p) => {
-                            // 有封面路徑才拿（同網頁）；書架拿過的不再拿
-                            ids = p
-                                .items
+                            if !matches!(c.books, Some(Books::Ready(_))) {
+                                c.books = Some(Books::Ready(LibraryList::default()));
+                            }
+                            let Some(Books::Ready(l)) = &mut c.books else {
+                                return ids;
+                            };
+                            l.add(p);
+                            // 有封面路徑才拿（同網頁）；拿過的不再拿。前幾頁還沒拿完的這次一起
+                            ids = l
+                                .books
                                 .iter()
                                 .filter(|b| {
                                     b.thumbnail_path.as_deref().is_some_and(|t| !t.is_empty())
@@ -108,10 +158,10 @@ impl Root {
                                 .filter(|b| !r.covers.contains_key(&b.id))
                                 .map(|b| b.id)
                                 .collect();
-                            r.catalog.books = Some(Books::Ready(p.items));
                         }
                         Err(ApiError::Unauthorized) => r.expired(),
-                        Err(e) => r.catalog.books = Some(Books::Failed(e.to_string())),
+                        Err(e) if page > 1 => c.more_error = Some(format!("載入失敗：{e}").into()),
+                        Err(e) => c.books = Some(Books::Failed(e.to_string())),
                     }
                     cx.notify();
                     ids
@@ -165,8 +215,8 @@ impl Root {
                 r.catalog.adding.remove(&id);
                 match got {
                     Ok(()) => {
-                        if let Some(Books::Ready(books)) = &mut r.catalog.books {
-                            for b in books.iter_mut().filter(|b| b.id == id) {
+                        if let Some(Books::Ready(l)) = &mut r.catalog.books {
+                            for b in l.books.iter_mut().filter(|b| b.id == id) {
                                 b.in_shelf = Some(true);
                             }
                         }
@@ -222,9 +272,9 @@ impl Root {
             Some(q) => q.clone(),
             None => {
                 let q = cx.new(|cx| InputState::new(window, cx).placeholder("找書名、簡介或分類"));
-                let sub = cx.subscribe_in(&q, window, |_, _, ev: &InputEvent, _, cx| {
+                let sub = cx.subscribe_in(&q, window, |r, _, ev: &InputEvent, _, cx| {
                     if let InputEvent::Change = ev {
-                        cx.notify();
+                        r.catalog_typed(cx);
                     }
                 });
                 self.catalog.query = Some(q.clone());
@@ -260,12 +310,6 @@ impl Root {
 
     pub(crate) fn catalog_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let c = &self.catalog;
-        let query = c
-            .query
-            .as_ref()
-            .map(|q| q.read(cx).value())
-            .unwrap_or_default();
-
         let root = cx.entity().downgrade();
         let sorts = ui::sort_menu(
             "lib-sort",
@@ -314,10 +358,9 @@ impl Root {
                     )
                     .into_any_element()
             }
-            Some(Books::Ready(all)) => {
-                let picked = shelf::library_pick(all, &query);
-                let narrowed = !c.filter.is_empty() || !query.trim().is_empty();
-                if picked.is_empty() && (narrowed || !all.is_empty()) {
+            Some(Books::Ready(list)) => {
+                let narrowed = !c.filter.is_empty() || !c.asked.is_empty();
+                if list.books.is_empty() && narrowed {
                     ui::empty(Lucide::ListFilter, "沒有符合的書", None, t)
                         .child(
                             Button::new("catalog-clear")
@@ -328,15 +371,12 @@ impl Root {
                                     if let Some(q) = r.catalog.query.clone() {
                                         q.update(cx, |q, cx| q.set_value("", window, cx));
                                     }
-                                    if !r.catalog.filter.is_empty() {
-                                        r.catalog.filter = Filter::default();
-                                        r.load_catalog(cx);
-                                    }
-                                    cx.notify();
+                                    r.catalog.filter = Filter::default();
+                                    r.load_catalog(cx);
                                 })),
                         )
                         .into_any_element()
-                } else if picked.is_empty() {
+                } else if list.books.is_empty() {
                     ui::empty(
                         Lucide::LibraryBig,
                         "圖書館還沒有書",
@@ -354,7 +394,7 @@ impl Root {
                         .flex_col()
                         .gap(px(32.))
                         .children(
-                            shelf::library_groups(&picked, domains, &c.filter)
+                            shelf::library_groups(&list.books, domains, &c.filter)
                                 .into_iter()
                                 .map(|(label, books)| {
                                     div()
@@ -386,6 +426,31 @@ impl Root {
                                         )
                                 }),
                         )
+                        .children((list.left() > 0).then(|| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(12.))
+                                .child(
+                                    Button::new("catalog-more")
+                                        .secondary()
+                                        .small()
+                                        .loading(c.more)
+                                        .label(format!("再載入（還有 {} 本）", list.left()))
+                                        .on_click(cx.listener(|r, _, _, cx| {
+                                            if let (false, Some(Books::Ready(l))) =
+                                                (r.catalog.more, &r.catalog.books)
+                                            {
+                                                let next = l.next();
+                                                r.fetch_catalog(next, cx);
+                                            }
+                                        })),
+                                )
+                                .children(c.more_error.clone().map(|e| {
+                                    div().text_size(tx(12.)).text_color(rgb(t.muted)).child(e)
+                                }))
+                        }))
                         .into_any_element()
                 }
             }
