@@ -123,6 +123,8 @@ fn css(c: u32) -> String {
 
 /// 標籤最多畫幾個（太多字畫了也看不清，還拖慢）
 const MAX_LABELS: usize = 300;
+/// 字底下墊的背景透明度
+const PAD_ALPHA: f64 = 0.65;
 /// 上方提示（放大看細節、已截斷）的基線：在格線座標那一列（基線 11）下面
 const NOTE_Y: f64 = 28.0;
 const FONT_PX: f64 = 10.0;
@@ -216,7 +218,7 @@ impl Frame<'_> {
         let (f, line) = (font(), rgba(c.line, 0.6));
         let mut out = vec![];
         // 版圖亮的時候淡色字看不清：底下墊一塊半透明背景（字只有數字、負號、小數點，寬度用估的）
-        let pad = rgba(c.bg, 0.65);
+        let pad = rgba(c.bg, PAD_ALPHA);
         let mut label = |text: String, x: f64, y: f64, align| {
             out.push(Prim::Rect {
                 x: x - 2.0,
@@ -474,6 +476,16 @@ impl Frame<'_> {
             let bar = len / user_per_px;
             if bar >= 8.0 && bar < w - 24.0 {
                 let (x, y) = (12.0, h - 12.0);
+                let label = format!("{} {}", num(len), self.unit);
+                let tw = m.measure(&label, &f).width;
+                // 版圖亮的地方字看不清：比例尺和它的字底下墊半透明背景（跟座標字同一種）
+                out.push(Prim::Rect {
+                    x: x - 4.0,
+                    y: y - 9.0 - FONT_PX,
+                    w: bar.max(tw) + 8.0,
+                    h: FONT_PX + 15.0,
+                    color: rgba(c.bg, PAD_ALPHA),
+                });
                 out.push(Prim::Rect {
                     x,
                     y: y - 3.0,
@@ -495,12 +507,7 @@ impl Frame<'_> {
                     h: 8.0,
                     color: css(c.fg),
                 });
-                let label = format!("{} {}", num(len), self.unit);
-                let tx = if m.measure(&label, &f).width < bar {
-                    x + 2.0
-                } else {
-                    x
-                };
+                let tx = if tw < bar { x + 2.0 } else { x };
                 out.push(Prim::Text {
                     text: label,
                     x: tx,
@@ -905,5 +912,42 @@ mod tests {
             })
             .collect();
         assert_eq!(drawn(&texts).len(), MAX_LABELS);
+    }
+
+    #[test]
+    fn scale_bar_has_backing() {
+        let f = Frame {
+            x0: 0.0,
+            y0: 0.0,
+            db_per_px: 100.0,
+            db_in_user: 0.001,
+            unit: "µm",
+            layers: &[],
+            visible: &[],
+            points: &[],
+            polygons: &[],
+            dots: &[],
+            texts: &[],
+            truncated: false,
+            crowded: false,
+        };
+        let ps = f.prims(400.0, 300.0, &C, &FixedWidthMeasurer);
+        let (tx, ty) = ps
+            .iter()
+            .find_map(|p| match p {
+                Prim::Text { text, x, y, .. } if text.ends_with("µm") => Some((*x, *y)),
+                _ => None,
+            })
+            .unwrap();
+        let pad = rgba(C.bg, PAD_ALPHA);
+        // 墊底蓋住字，而且畫在字前面
+        assert!(ps
+            .iter()
+            .take_while(|p| !matches!(p, Prim::Text { .. }))
+            .any(|p| matches!(
+                p,
+                Prim::Rect { x, y, w, h, color } if *color == pad
+                    && *x <= tx && tx < x + w && *y <= ty - FONT_PX && ty <= y + h
+            )));
     }
 }
