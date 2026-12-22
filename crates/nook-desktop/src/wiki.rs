@@ -3,6 +3,7 @@
 //! 這裡用 gpui 的 markdown（原生畫，不跑 HTML、不跑腳本）。站內的圖（`/wiki/…`）用 Nook 金鑰拿（#5901），外站的圖不拿。
 
 mod read;
+pub(crate) mod tall;
 mod wave;
 
 use std::collections::{HashMap, HashSet};
@@ -13,22 +14,25 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::{ElementExt as _, TextSelection};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::text::{TextView, TextViewStyle};
+use gpui_kit::component::text::TextViewStyle;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
-    div, prelude::*, relative, rems, rgb, AnyElement, Context, Entity, FontWeight, ImageSource,
-    Overflow, ScrollHandle, SharedString, StyleRefinement, Subscription, Window,
+    div, prelude::*, relative, rems, rgb, AnyElement, Context, Entity, FontWeight, Overflow, Rems,
+    ScrollHandle, SharedString, StyleRefinement, Subscription, Window,
 };
 use nook_core::api::ApiError;
 use nook_core::audio;
-use nook_core::math::{Math, MATH_URL};
+use nook_core::math::Math;
 use nook_core::natasha::VISIBLE_MAX;
 use nook_core::wiki::{self, Hit, Node};
 use nook_core::wiki_read;
 
-use crate::bigfig::BigFig;
 use crate::theme::{px, tx, Tokens};
 use crate::{ui, Root};
+pub(crate) use tall::Body;
+
+/// 段落之間空多少
+const PARAGRAPH_GAP: Rems = rems(0.9);
 
 /// 內文的排法：表格只留列和列之間的細線，不圍框、不畫直線；段落之間空半行多
 pub(crate) fn page_style(t: &Tokens) -> TextViewStyle {
@@ -38,7 +42,7 @@ pub(crate) fn page_style(t: &Tokens) -> TextViewStyle {
     let mut table = plain().border_0().rounded(px(0.)).bg(clear);
     table.overflow.x = Some(Overflow::Scroll);
     TextViewStyle::default()
-        .paragraph_gap(rems(0.9))
+        .paragraph_gap(PARAGRAPH_GAP)
         .table(table)
         .table_head(
             plain()
@@ -75,6 +79,8 @@ pub struct Wiki {
     charts: crate::chart::Charts,
     /// 內文捲動；目錄點了捲到第幾段
     scroll: ScrollHandle,
+    /// 內文只排畫面附近的（tall.rs）
+    tall: tall::Tall,
     /// 朗讀音檔（nook_core::audio）：第一次點才開；換頁、登出停
     speaker: Option<crate::voice::Speaker>,
     /// 每點一次加一，慢回來的舊音檔不播
@@ -252,7 +258,7 @@ impl Tree for Root {
         self.open_wiki(slug, true, cx);
     }
     fn jump(&mut self, part: usize) {
-        self.wiki.scroll.scroll_to_top_of_item(part);
+        self.wiki.tall.go(part);
     }
 }
 
@@ -416,87 +422,6 @@ pub(crate) fn column(zoom: f32) -> gpui_kit::Div {
     div().w_full().max_w(px(PAGE_MAX_W * zoom.max(1.)))
 }
 
-/// 一頁的內文；家裡的 Wiki 和這台電腦的 Wiki（local_wiki.rs）共用同一種排法
-pub(crate) struct Body<'a> {
-    pub(crate) slug: &'a str,
-    pub(crate) sections: &'a [wiki::Section],
-    pub(crate) figs: &'a Arc<Vec<Arc<gpui_kit::Image>>>,
-    pub(crate) maths: &'a Arc<Maths>,
-    pub(crate) imgs: &'a Arc<HashMap<String, Arc<gpui_kit::Image>>>,
-    pub(crate) charts: &'a crate::chart::Charts,
-}
-
-impl Body<'_> {
-    /// 一段一塊；`link` 收按了的連結
-    pub(crate) fn parts(
-        self,
-        zoom: f32,
-        t: &Tokens,
-        link: impl Fn(String, &mut gpui_kit::App) + Clone + Send + Sync + 'static,
-    ) -> Vec<gpui_kit::Div> {
-        let style = page_style(t);
-        let (size, color) = (f32::from(tx(16. * zoom)), format!("#{:06x}", t.fg));
-        let part = |(i, sec): (usize, &wiki::Section)| {
-            // 一段裡的字和 K 線圖（nook_core::wiki::blocks）：字給 TextView，圖另外畫
-            let text = wiki::blocks(&sec.md)
-                .into_iter()
-                .enumerate()
-                .map(|(j, b)| match b {
-                    wiki::Block::Md(md) => {
-                        let (figs, maths) = (self.figs.clone(), self.maths.clone());
-                        let big = self.figs.clone();
-                        let (color, imgs, link) = (color.clone(), self.imgs.clone(), link.clone());
-                        let id = SharedString::from(format!("wiki-{}-{i}-{j}", self.slug));
-                        TextView::markdown(id, SharedString::from(wiki::fig_links(md).into_owned()))
-                            .selectable(true)
-                            .style(style.clone())
-                            // 頁裡內嵌的圖（nook-fig:N）和拿到的站內圖；外站的、還沒回來的一直當作還在載（只留位置）
-                            .image_source(move |url| {
-                                let u: &str = url;
-                                let math = u.strip_prefix(MATH_URL).and_then(|n| n.parse().ok());
-                                if let Some(m) = math.and_then(|n| maths.get(n, size, &color)) {
-                                    return ImageSource::Image(m);
-                                }
-                                let n = u
-                                    .strip_prefix(wiki::FIG_URL)
-                                    .and_then(|n| n.parse::<usize>().ok());
-                                match n.and_then(|n| figs.get(n)).or_else(|| imgs.get(u)) {
-                                    Some(f) => ImageSource::Image(f.clone()),
-                                    None => ImageSource::Custom(Arc::new(|_, _| None)),
-                                }
-                            })
-                            .on_link_click(move |url, _, _, cx| {
-                                // 點圖：放大看
-                                let n = url.strip_prefix(wiki::FIG_URL);
-                                match n.and_then(|n| big.get(n.parse::<usize>().ok()?)) {
-                                    Some(f) => cx.set_global(BigFig(Some(f.clone()))),
-                                    None => link(url.to_string(), cx),
-                                }
-                            })
-                            .into_any_element()
-                    }
-                    wiki::Block::Chart { kind, payload } => {
-                        self.charts.view((i, j), kind, payload, t)
-                    }
-                });
-            // 大標題前面多空一點，段落分得出來
-            let gap = match sec.level {
-                1 | 2 => 28.,
-                3 => 16.,
-                _ => 0.,
-            };
-            column(zoom)
-                .pt(px(gap))
-                .pb(px(8.))
-                .children(text)
-                .text_size(tx(16. * zoom))
-                .line_height(px(28. * zoom))
-                .text_color(rgb(t.fg))
-        };
-        self.sections.iter().enumerate().map(part).collect()
-    }
-}
-
 /// 頁名最後一段（後端沒給標題時顯示這個）；首頁是空字串
 fn leaf(slug: &str) -> &str {
     match slug.trim_matches('/').rsplit('/').next() {
@@ -532,6 +457,9 @@ impl Root {
             return;
         }
         if crate::ui::page_keys(&self.wiki.scroll, &k.key, m.shift) {
+            if k.key == "end" {
+                self.wiki.tall.go_end();
+            }
             self.wiki_touched();
             cx.notify();
             cx.stop_propagation();
@@ -807,6 +735,7 @@ impl Root {
                     let w = &mut root.wiki;
                     w.open.extend(wiki::ancestors(&page.slug));
                     w.open.insert(page.slug.clone());
+                    w.tall.set(&page.sections);
                     w.page = Some(page);
                     root.wiki_unpick();
                     root.wiki.scroll.set_offset(Default::default());
@@ -1246,17 +1175,6 @@ impl Root {
         // 字級只放大內文（頁首、目錄、反向連結不變）；放大時行寬跟著加，一行還是四十個字上下
         let zoom = self.wiki.scale.unwrap_or(100) as f32 / 100.;
         let col = || column(zoom);
-        let parts = Body {
-            slug: &p.slug,
-            sections: &p.sections,
-            figs: &p.figs,
-            maths: &p.maths,
-            imgs: &self.wiki.imgs,
-            charts: &self.wiki.charts,
-        }
-        .parts(zoom, t, move |url, cx| {
-            let _ = me.update(cx, |r, cx| r.wiki_link(&url, cx));
-        });
         let backlinks = (!p.backlinks.is_empty()).then(|| {
             col()
                 .mt(px(48.))
@@ -1291,36 +1209,41 @@ impl Root {
                     }),
                 ))
         });
-        // 每段是捲動區的直接子元素，ScrollHandle::scroll_to_item 才捲得到（第 0 個是頁名）
+        // 頁首（麵包屑、頁名）算一個，目錄的 +1 才對得上
+        let head = col()
+            .pb(px(24.))
+            .children(self.wiki_crumbs(p, t, cx))
+            .child(
+                div()
+                    .text_size(tx(28.))
+                    .line_height(tx(38.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(p.title.clone()),
+            )
+            .child(self.wiki_props(p, t, cx))
+            .children(self.wiki_prereqs(p, t, cx));
+        let body = Body {
+            figs: &p.figs,
+            maths: &p.maths,
+            imgs: &self.wiki.imgs,
+            charts: &self.wiki.charts,
+            zoom,
+            link: Arc::new(move |url, cx| {
+                let _ = me.update(cx, |r, cx| r.wiki_link(&url, cx));
+            }),
+        };
+        let tail = backlinks.map(IntoElement::into_any_element);
         div()
-            .id("wiki-page")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.wiki.scroll)
             .capture_any_mouse_down(cx.listener(|r, _, _, _| r.wiki.picking = true))
-            .flex()
-            .flex_col()
-            .items_center()
-            .px(px(8.))
-            .pb(px(48.))
-            // 頁首（麵包屑、頁名）算一個，目錄的 +1 才對得上
-            .child(
-                col()
-                    .pb(px(24.))
-                    .children(self.wiki_crumbs(p, t, cx))
-                    .child(
-                        div()
-                            .text_size(tx(28.))
-                            .line_height(tx(38.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(p.title.clone()),
-                    )
-                    .child(self.wiki_props(p, t, cx))
-                    .children(self.wiki_prereqs(p, t, cx)),
-            )
-            .children(parts)
-            .children(backlinks)
+            .child(body.view(
+                "wiki-page",
+                (&self.wiki.scroll, &self.wiki.tall),
+                head.into_any_element(),
+                tail.into_iter().collect(),
+                t,
+            ))
             .into_any_element()
     }
 

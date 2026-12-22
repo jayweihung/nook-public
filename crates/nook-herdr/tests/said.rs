@@ -58,6 +58,33 @@ fn 等工具和被中斷看得出來() {
     }
 }
 
+/// 額度用完時 Claude Code 把原因記成一則回答（2.1.355 的紀錄）：不能當成她說的話
+#[test]
+fn 額度用完不是回答() {
+    let mut no = says(
+        "text",
+        "You've hit your weekly limit",
+        json!("stop_sequence"),
+    );
+    no["isApiErrorMessage"] = json!(true);
+    no["error"] = json!("rate_limit");
+    let failed = |v: &Value| {
+        read(&[
+            user(LINE),
+            says("text", "先看", json!("tool_use")),
+            v.clone(),
+        ])
+    };
+    assert_eq!(
+        failed(&no),
+        Some(Said::Failed(
+            "Claude 的額度用完了，這題沒有回答：You've hit your weekly limit".into()
+        ))
+    );
+    no["error"] = json!("server_error");
+    assert!(matches!(failed(&no), Some(Said::Failed(s)) if s.starts_with("Claude 沒有回成這題：")));
+}
+
 #[test]
 fn 只取回答的字() {
     let mut rows = vec![

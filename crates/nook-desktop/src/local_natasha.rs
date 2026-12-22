@@ -243,7 +243,11 @@ impl LocalNatasha {
                     Said::Part(t) => (t, false),
                     Said::Nothing => (String::new(), false),
                     Said::Lost => {
-                        let _ = this.update(cx, |me, cx| me.end(Some(LOST), cx));
+                        let _ = this.update(cx, |me, cx| me.end(Some(LOST.into()), cx));
+                        return;
+                    }
+                    Said::Failed(why) => {
+                        let _ = this.update(cx, |me, cx| me.end(Some(why.into()), cx));
                         return;
                     }
                 };
@@ -283,7 +287,8 @@ impl LocalNatasha {
                                 Some(CUT)
                             } else {
                                 stop.filter(|_| !end)
-                            },
+                            }
+                            .map(Into::into),
                             cx,
                         );
                     }
@@ -314,8 +319,8 @@ impl LocalNatasha {
         cx.notify();
     }
 
-    fn end(&mut self, note: Option<&'static str>, cx: &mut Context<Self>) {
-        self.note = note.map(Into::into);
+    fn end(&mut self, note: Option<SharedString>, cx: &mut Context<Self>) {
+        self.note = note;
         self.job = None;
         cx.notify();
     }
@@ -364,19 +369,18 @@ impl LocalNatasha {
         for (i, turn) in self.turns.iter().enumerate() {
             let wiki = self.wiki.downgrade();
             let said = turn.said.as_ref().map(|s| {
-                let slug = format!("local-ask-{i}");
                 Body {
-                    slug: &slug,
-                    sections: &s.sections,
                     figs: &s.figs,
                     maths: &s.maths,
                     imgs: &Default::default(),
                     charts: &self.charts,
+                    zoom: 0.875,
+                    // 連結交給 Wiki 頁：[[頁]] 開那頁，外面的先顯示完整網址、問過才開
+                    link: Arc::new(move |url, cx| {
+                        let _ = wiki.update(cx, |w, cx| w.link(&url, cx));
+                    }),
                 }
-                // 連結交給 Wiki 頁：[[頁]] 開那頁，外面的先顯示完整網址、問過才開
-                .parts(0.875, t, move |url, cx| {
-                    let _ = wiki.update(cx, |w, cx| w.link(&url, cx));
-                })
+                .parts(&format!("local-ask-{i}"), &s.sections, t)
             });
             let waiting = i == last && self.job.is_some();
             list = list

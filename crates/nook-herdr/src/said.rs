@@ -29,6 +29,8 @@ pub enum Said {
     Done(String),
     /// 有人在那一格按了 Esc：停下前寫的字（可能是空的）
     Cut(String),
+    /// Claude 自己沒回成（額度用完、連不上）：給人看的一句，後面帶它的原文
+    Failed(String),
     /// 紀錄檔讀不懂：請使用者到 Herdr 那一格看
     Lost,
 }
@@ -173,6 +175,15 @@ pub fn answer(
         // 有些行沒有 cwd；有寫的就要對
         if v["isSidechain"] == true || v["cwd"].as_str().is_some_and(|c| !here(c)) {
             continue;
+        }
+        // 這一筆不是她的回答，是 Claude Code 說為什麼沒回成
+        if v["isApiErrorMessage"] == true {
+            let why = (v["message"]["content"][0]["text"].as_str()).unwrap_or_default();
+            let what = match v["error"].as_str() {
+                Some("rate_limit") => "Claude 的額度用完了，這題沒有回答",
+                _ => "Claude 沒有回成這題",
+            };
+            return Some((Said::Failed(format!("{what}：{}", why.trim())), None));
         }
         let done = match v["type"].as_str() {
             Some("assistant") => {

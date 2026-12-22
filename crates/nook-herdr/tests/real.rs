@@ -46,7 +46,7 @@ fn 真的問一次() {
         println!("{:?} {:?} {said:?}", start.elapsed(), h.status(&c));
         match said {
             Said::Done(_) => return,
-            Said::Lost => panic!("讀不到"),
+            s @ (Said::Lost | Said::Failed(_)) => panic!("{s:?}"),
             _ => assert!(start.elapsed() < Duration::from_secs(120)),
         }
     }

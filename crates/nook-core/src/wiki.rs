@@ -1370,6 +1370,52 @@ pub fn blocks(md: &str) -> Vec<Block<'_>> {
     out
 }
 
+/// 一塊字最多大約幾個 byte：排得快，而且小於 TextView 當場排版的上限（4 KB），第一次量就準
+const CUT: usize = 2500;
+
+/// 很長的一段字切成幾塊，畫面只排附近的。只切在空行後面、下一行是一般段落的地方：清單、表格、引用、程式碼都不切開
+pub fn cut(md: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut pos, mut fenced, mut blank) = (0, 0, false, false);
+    for line in md.split_inclusive('\n') {
+        let plain = line.starts_with("**")
+            || line.starts_with(|c: char| {
+                !c.is_whitespace() && !c.is_ascii_digit() && !"-*+>|<#`~[=_:$\\".contains(c)
+            });
+        if pos - start >= CUT && !fenced && blank && plain {
+            out.push(&md[start..pos]);
+            start = pos;
+        }
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+        }
+        blank = line.trim().is_empty();
+        pos += line.len();
+    }
+    out.push(&md[start..]);
+    out
+}
+
+/// 還沒排版的字估高度用：字寬（一個中文字算 1、英文數字算半個）和行數；連結只算看得到的字
+pub fn extent(md: &str) -> (f32, f32) {
+    let (mut ems, mut lines) = (0., 0.);
+    for line in md.lines().filter(|l| !l.trim().is_empty()) {
+        lines += 1.;
+        let mut rest = line;
+        while let Some(i) = rest.find("](") {
+            ems += width(&rest[..i]);
+            rest = &rest[i + 2..];
+            rest = rest.find(')').map_or("", |i| &rest[i + 1..]);
+        }
+        ems += width(rest);
+    }
+    (ems, lines)
+}
+
+fn width(s: &str) -> f32 {
+    s.chars().map(|c| if c.is_ascii() { 0.5 } else { 1. }).sum()
+}
+
 const CHART_FENCE: &str = "```wiki-chart ";
 
 /// `<div class="wiki-chart" data-chart=… data-payload=…>` 換成圖的區塊；種類或內容不對就換成一行說明
@@ -2494,6 +2540,29 @@ mod tests {
         assert_eq!(sections("").len(), 1);
         assert_eq!(plain(r"a\_b\*c"), "a_b*c");
         assert_eq!(plain("[均線](<wiki:a(b)>) 用法"), "均線 用法");
+    }
+
+    #[test]
+    fn 很長的字切成小塊_接回去一字不差() {
+        let para = "這是一段很長的內文。".repeat(40) + "\n\n"; // 約 1.2 KB
+                                                               // 清單中間的空行、表格、程式碼裡的空行不切
+        let list = "- 甲\n\n- 乙\n\n1. 丙\n\n| a |\n|---|\n\n";
+        let code = "```\nfn a() {}\n\nfn b() {}\n```\n\n";
+        let md = [&para, &para, &para, list, code, &para, &para, &para].concat();
+        let got = cut(&md);
+        assert_eq!(got.concat(), md);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|c| c.starts_with("這是")));
+        let long = format!("{}{code}", list.repeat(100));
+        assert_eq!(cut(&long), [long.as_str()]);
+        assert_eq!(cut(""), [""]);
+    }
+
+    #[test]
+    fn 估高度的字數_連結的網址不算() {
+        assert_eq!(extent("中文ab\n\n第二行"), (6., 2.));
+        assert_eq!(extent("句子[↗](book:4#q=very%20long)尾"), (4.5, 1.));
+        assert_eq!(extent("沒關的](x"), (3., 1.));
     }
 
     #[test]

@@ -178,7 +178,7 @@ impl Root {
             cx.spawn(async move |this, cx| this.update(cx, |_, cx| cx.notify()))
                 .detach_and_log_err(cx);
         }
-        s.scroll_to_top_of_item(i);
+        self.wiki.tall.go(i);
     }
 
     /// 使用者在 Wiki 裡動了一下（捲動、點擊、按鍵）

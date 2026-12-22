@@ -28,6 +28,7 @@ use nook_local::{Found, Index, Vault};
 use crate::local_src::Src;
 use crate::settings::{card, row};
 use crate::theme::{self, px, tx, Tokens};
+use crate::wiki::tall::Tall;
 use crate::wiki::{
     column, image_format, load_scale, save_scale, svg_images, toc, tree_list, Body, Maths, Tree,
     PAGE_MAX_W, SCALE_MAX, SCALE_MIN, SCALE_STEP, THREE_COLS_W,
@@ -95,6 +96,7 @@ pub(crate) struct LocalWiki {
     removing: Option<String>,
     charts: crate::chart::Charts,
     scroll: ScrollHandle,
+    tall: Tall,
     scale: u32,
     /// 換頁、換資料夾、搜尋加一：慢回來的舊結果不蓋新的
     seq: u64,
@@ -118,7 +120,7 @@ impl Tree for LocalWiki {
         self.show(slug, true, cx);
     }
     fn jump(&mut self, part: usize) {
-        self.scroll.scroll_to_top_of_item(part);
+        self.tall.go(part);
     }
 }
 
@@ -152,6 +154,7 @@ impl LocalWiki {
             removing: None,
             charts: Default::default(),
             scroll: ScrollHandle::new(),
+            tall: Tall::default(),
             scale: load_scale(),
             seq: 0,
             nav: 0,
@@ -333,6 +336,7 @@ impl LocalWiki {
                             me.open.insert(p.slug.clone());
                             me.scroll.set_offset(Default::default());
                         }
+                        me.tall.set(&p.sections);
                         me.page = Some(p);
                     }
                     Err(e) => me.note = Some(e.into()),
@@ -492,6 +496,9 @@ impl LocalWiki {
     pub(crate) fn key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) -> bool {
         let took = ui::page_keys(&self.scroll, key, shift);
         if took {
+            if key == "end" {
+                self.tall.go_end();
+            }
             cx.notify();
         }
         took
@@ -983,17 +990,6 @@ impl LocalWiki {
     fn page_view(&self, p: &Shown, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let me = cx.entity().downgrade();
         let zoom = self.scale as f32 / 100.;
-        let parts = Body {
-            slug: &p.slug,
-            sections: &p.sections,
-            figs: &p.figs,
-            maths: &p.maths,
-            imgs: &p.imgs,
-            charts: &self.charts,
-        }
-        .parts(zoom, t, move |url, cx| {
-            let _ = me.update(cx, |me, cx| me.link(&url, cx));
-        });
         let mut meta: Vec<String> = Vec::new();
         if !p.updated.is_empty() {
             meta.push(format!("更新 {}", p.updated));
@@ -1004,88 +1000,86 @@ impl LocalWiki {
                 .mt(px(32.))
                 .child(Self::muted(t).pb(px(8.)).child(title))
         };
-        div()
-            .id("local-page")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .flex()
-            .flex_col()
-            .items_center()
-            .px(px(8.))
-            .pb(px(48.))
-            // 頁首算一個，目錄的 +1 才對得上
+        // 頁首算一個，目錄的 +1 才對得上
+        let head = column(zoom)
+            .pb(px(24.))
             .child(
-                column(zoom)
-                    .pb(px(24.))
-                    .child(
-                        div()
-                            .text_size(tx(28.))
-                            .line_height(tx(38.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(p.title.clone()),
-                    )
-                    .when(!meta.is_empty(), |d| {
-                        d.child(Self::muted(t).pt(px(8.)).child(meta.join("  ")))
-                    }),
+                div()
+                    .text_size(tx(28.))
+                    .line_height(tx(38.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(p.title.clone()),
             )
-            .children(parts)
-            .when(!p.refs.is_empty(), |d| {
-                d.child(
-                    list("這頁讀的檔".into()).children(p.refs.iter().enumerate().map(
-                        |(i, (label, src, web))| {
-                            let go = |id: &'static str, text: String, url: String| {
-                                div()
-                                    .id((id, i))
-                                    .cursor_pointer()
-                                    .text_color(rgb(t.accent))
-                                    .hover(|d| d.underline())
-                                    .child(text)
-                                    .on_click(cx.listener(move |me, _, _, cx| me.link(&url, cx)))
-                            };
-                            Self::muted(t)
-                                .flex()
-                                .flex_wrap()
-                                .gap(px(12.))
-                                .child(match src {
-                                    Some(u) => {
-                                        go("local-src", label.clone(), u.clone()).into_any_element()
-                                    }
-                                    None => div().child(label.clone()).into_any_element(),
-                                })
-                                .children(
-                                    (!web.is_empty())
-                                        .then(|| go("local-web", "原本的網頁".into(), web.clone())),
-                                )
-                        },
-                    )),
-                )
-            })
-            .when(!p.backlinks.is_empty(), |d| {
-                d.child(list(format!("連到這頁的 {}", p.backlinks.len())).child(
-                    div().flex().flex_wrap().gap(px(8.)).children(
-                        p.backlinks.iter().enumerate().map(|(i, (slug, title))| {
-                            let slug = slug.clone();
-                            div()
-                                .id(("local-ref", i))
-                                .px(px(12.))
-                                .py(px(4.))
-                                .rounded(px(8.))
-                                .bg(rgb(t.hover))
-                                .text_size(tx(13.))
-                                .cursor_pointer()
-                                .hover(|d| d.bg(rgb(t.sel)))
-                                .child(title.clone())
-                                .on_click(
-                                    cx.listener(move |me, _, _, cx| {
-                                        me.show(slug.clone(), true, cx)
-                                    }),
-                                )
-                        }),
-                    ),
+            .when(!meta.is_empty(), |d| {
+                d.child(Self::muted(t).pt(px(8.)).child(meta.join("  ")))
+            });
+        let refs = (!p.refs.is_empty()).then(|| {
+            list("這頁讀的檔".into())
+                .children(p.refs.iter().enumerate().map(|(i, (label, src, web))| {
+                    let go = |id: &'static str, text: String, url: String| {
+                        div()
+                            .id((id, i))
+                            .cursor_pointer()
+                            .text_color(rgb(t.accent))
+                            .hover(|d| d.underline())
+                            .child(text)
+                            .on_click(cx.listener(move |me, _, _, cx| me.link(&url, cx)))
+                    };
+                    Self::muted(t)
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(12.))
+                        .child(match src {
+                            Some(u) => go("local-src", label.clone(), u.clone()).into_any_element(),
+                            None => div().child(label.clone()).into_any_element(),
+                        })
+                        .children(
+                            (!web.is_empty())
+                                .then(|| go("local-web", "原本的網頁".into(), web.clone())),
+                        )
+                }))
+                .into_any_element()
+        });
+        let back = (!p.backlinks.is_empty()).then(|| {
+            list(format!("連到這頁的 {}", p.backlinks.len()))
+                .child(div().flex().flex_wrap().gap(px(8.)).children(
+                    p.backlinks.iter().enumerate().map(|(i, (slug, title))| {
+                        let slug = slug.clone();
+                        div()
+                            .id(("local-ref", i))
+                            .px(px(12.))
+                            .py(px(4.))
+                            .rounded(px(8.))
+                            .bg(rgb(t.hover))
+                            .text_size(tx(13.))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgb(t.sel)))
+                            .child(title.clone())
+                            .on_click(
+                                cx.listener(move |me, _, _, cx| me.show(slug.clone(), true, cx)),
+                            )
+                    }),
                 ))
-            })
-            .into_any_element()
+                .into_any_element()
+        });
+        Body {
+            figs: &p.figs,
+            maths: &p.maths,
+            imgs: &p.imgs,
+            charts: &self.charts,
+            zoom,
+            link: Arc::new(move |url, cx| {
+                let _ = me.update(cx, |me, cx| me.link(&url, cx));
+            }),
+        }
+        .view(
+            "local-page",
+            (&self.scroll, &self.tall),
+            head.into_any_element(),
+            refs.into_iter().chain(back).collect(),
+            t,
+        )
+        .into_any_element()
     }
 
     fn hits_view(

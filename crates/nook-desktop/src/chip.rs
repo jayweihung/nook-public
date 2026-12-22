@@ -996,6 +996,9 @@ impl Root {
                     .clone()
                     .map(|n| div().text_size(tx(13.)).text_color(rgb(t.warn)).child(n)),
             )
+            .child(div().mt(px(16.)).child(self.ex_view(t, cx)))
+            .children(self.sim_view(t, cx))
+            // 放最下面：多開一個檔就多一列，放上面會把範例和模擬的按鈕往下推
             .children((!c.files.is_empty()).then(|| {
                 div()
                     .pt(px(12.))
@@ -1036,9 +1039,7 @@ impl Root {
                             r.chip_open(p.clone(), cx);
                         }
                     }))
-            }))
-            .child(div().mt(px(16.)).child(self.ex_view(t, cx)))
-            .children(self.sim_view(t, cx));
+            }));
         let main = match &c.cur {
             None => ui::empty(
                 Lucide::Cpu,
