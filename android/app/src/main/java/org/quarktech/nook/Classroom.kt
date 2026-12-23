@@ -59,6 +59,15 @@ internal class Classroom(private val act: NookActivity) {
     private var seeDraft = false
     private var approveAsk: Long? = null
     private var approved: Pair<String, Int>? = null
+    /** 「全部核可」：攤開的名單、取消勾選的（老師 id）；在做什麼（非 null＝在等，鈕先不能按）；送完每科怎樣（字、顏色） */
+    private var bulk: JSONObject? = null
+    private val bulkOff = mutableSetOf<String>()
+    private var bulkBusy: String? = null
+    private var bulkSaid: List<Pair<String, Int>> = emptyList()
+    /** 「全部開始找檔」：在送；送完怎樣（字、顏色）；名單攤開全部 */
+    private var findBusy = false
+    private var findSaid: List<Pair<String, Int>> = emptyList()
+    private var findAll = false
     /** 這位老師想加的書（NativeNook.classroomBooks 的 books；拿不到就不畫）、是誰的；送出去還沒回來的那一本和動作；
      *  沒成功的那一本和原因；下載失敗後按了「換一個檔」攤開候選的那一本；「不用的書」攤開 */
     private var books: JSONObject? = null
@@ -117,7 +126,7 @@ internal class Classroom(private val act: NookActivity) {
     private fun objs(a: JSONArray?): List<JSONObject> = a?.let { (0 until it.length()).map(it::getJSONObject) } ?: emptyList()
     private fun arrs(a: JSONArray): List<JSONArray> = (0 until a.length()).map(a::getJSONArray)
 
-    fun reset() { epoch++; j = null; note = null; loading = false; tutor = null; map = null; mapNote = null; want = null; open = null; kind = null; section = null; picking = false; said = null; noDraft(); noBooks(); noSkip(); noGame(); bookBusy = null; needsAll = false; talksAll = false; talk = null; lesson.reset() }
+    fun reset() { epoch++; j = null; note = null; loading = false; tutor = null; map = null; mapNote = null; want = null; open = null; kind = null; section = null; picking = false; said = null; noDraft(); noBulk(); findBusy = false; findSaid = emptyList(); findAll = false; noBooks(); noSkip(); noGame(); bookBusy = null; needsAll = false; talksAll = false; talk = null; lesson.reset() }
     fun destroy() { net.shutdown(); lesson.destroy() }
 
     private fun ask(id: String?, width: Int, done: (JSONObject) -> Unit) = call({ NativeNook.classroom(id, width.toFloat()) }, done)
@@ -602,6 +611,101 @@ internal class Classroom(private val act: NookActivity) {
         }
     }
 
+    private fun noBulk() { bulk = null; bulkOff.clear(); bulkBusy = null; bulkSaid = emptyList() }
+
+    /** 首頁「N 科課綱等你核可」：先列名單（要核可的就是列出來那幾份），能取消，再按一次確定才送；送完每科怎樣留到按「知道了」 */
+    private fun bulkBar(b: LinearLayout, o: JSONObject) {
+        val head = act.str(o, "drafts")
+        val got = bulk
+        if (head == null && got == null && bulkSaid.isEmpty() && bulkBusy == null) return
+        head?.let { b.addView(head(it)) }
+        for ((s, c) in bulkSaid) b.addView(line(s, c))
+        val busy = bulkBusy
+        fun key(s: String, main: Boolean, on: Boolean = busy == null, then: () -> Unit) = gapped(act.button(s, main, then).apply { isEnabled = on; if (!on) alpha = .5f })
+        if (got == null) {
+            busy?.let { b.addView(line(it)) }
+            val keys = listOfNotNull(
+                head?.let { key("全部核可", true) { askBulk() } },
+                bulkSaid.takeIf { it.isNotEmpty() }?.let { key("知道了", false) { bulkSaid = emptyList(); fill() } },
+            )
+            if (keys.isNotEmpty()) b.addView(side(*keys.toTypedArray()))
+            return
+        }
+        val l = objs(got.getJSONArray("list"))
+        for (d in l) {
+            val id = d.getString("tutor")
+            val can = !d.isNull("id")
+            b.addView(CheckBox(act).apply {
+                text = listOfNotNull(d.getString("name"), act.str(d, "note")).joinToString("\n")
+                setTextColor(col(if (can) R.color.fg else R.color.muted)); textSize = 14f
+                isChecked = can && id !in bulkOff; isEnabled = can && busy == null; minimumHeight = dp(48)
+                setPadding(dp(4), dp(4), dp(16), dp(4))
+                layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { leftMargin = dp(12) }
+                setOnClickListener { if (!bulkOff.remove(id)) bulkOff += id; fill() }
+            })
+        }
+        val go = l.filter { !it.isNull("id") && it.getString("tutor") !in bulkOff }
+        b.addView(line(busy ?: got.getString("ask")))
+        b.addView(side(
+            key("確定核可 ${go.size} 科", true, busy == null && go.isNotEmpty()) { sendBulk(go) },
+            key("先不要", false) { noBulk(); fill() },
+        ))
+    }
+
+    /** 首頁「老師建議的 N 本書還沒找檔」：一顆全部開始找檔（只列候選、不下載，不用再確認一次） */
+    private fun findBar(b: LinearLayout, s: JSONObject?) {
+        if (s == null && findSaid.isEmpty()) return
+        b.addView(head(s?.getString("head") ?: "老師建議的書"))
+        for ((t, c) in findSaid) b.addView(line(t, c))
+        val l = objs(s?.optJSONArray("list"))
+        for (k in if (findAll) l else l.take(3)) b.addView(line("${k.getString("title")} · ${k.getString("who")}", col(R.color.fg)))
+        s?.let { b.addView(line(if (findBusy) "一本一本送出中…" else it.getString("hint"))) }
+        fun key(t: String, main: Boolean, then: () -> Unit) = gapped(act.button(t, main, then).apply { isEnabled = !findBusy; if (findBusy) alpha = .5f })
+        b.addView(side(*listOfNotNull(
+            s?.let { key("全部開始找檔", true) { searchAll(it.getJSONArray("list")) } },
+            if (l.size > 3) key(if (findAll) "收起" else "全部 ${l.size} 本", false) { findAll = !findAll; fill() } else null,
+            if (findSaid.isNotEmpty()) key("知道了", false) { findSaid = emptyList(); fill() } else null,
+        ).toTypedArray()))
+    }
+
+    private fun searchAll(l: JSONArray) {
+        if (findBusy) return
+        findBusy = true; findSaid = emptyList(); fill()
+        call({ NativeNook.classroomSearchAll(l.toString()) }) {
+            findBusy = false
+            findSaid = said(it)
+            it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> j = p }
+            booksFor = null // 選著的那位的書單重拿
+        }
+    }
+
+    /** 送完要列的：每一行和顏色，連不上就是那一句 */
+    private fun said(o: JSONObject): List<Pair<String, Int>> = act.str(o, "error")?.let { listOf(it to col(R.color.warn)) }
+        ?: arrs(o.getJSONArray("lines")).map { l -> l.getString(0) to tone(l.getString(1)) }
+
+    private fun askBulk() {
+        if (bulkBusy != null) return
+        noBulk(); bulkBusy = "讀取各科的草稿…"; fill()
+        call({ NativeNook.classroomDrafts() }) {
+            bulkBusy = null
+            val e = act.str(it, "error")
+            if (e != null) bulkSaid = listOf(e to col(R.color.warn)) else bulk = it
+        }
+    }
+
+    private fun sendBulk(go: List<JSONObject>) {
+        if (bulkBusy != null) return
+        bulkBusy = "核可中，一科一科送…"; fill()
+        call({ NativeNook.classroomApproveAll(JSONArray(go).toString()) }) {
+            noBulk()
+            bulkSaid = said(it)
+            it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> j = p }
+            // 選著的那位可能剛核可：他的地圖重拿
+            seeDraft = false; approveAsk = null; approved = null
+            map = null; open = null; section = null; said = null
+        }
+    }
+
     fun page(): View = if (lesson.shown) lesson.page() else list()
 
     private fun list(): View = LinearLayout(act).apply {
@@ -638,6 +742,9 @@ internal class Classroom(private val act: NookActivity) {
             if (o == null) return // 重新整理時斷線：原本的內容留著，只在上面多這一句
         }
         if (o == null) return b.addView(line("讀取中…"))
+        // 要你動手的放最上面：放在老師那裡要往下捲才看得到
+        bulkBar(b, o)
+        findBar(b, o.optJSONObject("suggest"))
         val mine = objs(o.optJSONArray("mine"))
         if (mine.isNotEmpty()) {
             b.addView(head("進行中"))

@@ -363,9 +363,9 @@ fn report_html(uri: &str) -> Option<String> {
         .map(|(_, h)| h.clone())
 }
 
-/// 影片頁的樣板（`{{src}}`、`{{id}}` 換成核過的），不在 [`FILES`]：要先 [`set_video`] 才有頁面
 /// 上課頁老師的動畫
 pub const ANIM: &str = "nook://app/anim.html";
+/// 影片頁的樣板（`{{src}}`、`{{id}}` 換成核過的），不在 [`FILES`]：要先 [`set_video`] 才有頁面
 const YT_HTML: &str = include_str!("../../../../web/yt.html");
 
 /// 影片頁網址（Windows、測試；Mac 改掛 [`VIDEO_PAGE`]）
@@ -552,6 +552,16 @@ impl Page {
 
     #[cfg(not(any(target_os = "macos", windows)))]
     pub fn place(&self, _: Option<Bounds<Pixels>>) {
+        match *self {}
+    }
+
+    /// 鍵盤還給 App（點過頁面再關掉頁面之前叫，不然快捷鍵沒人收）
+    pub fn blur(&self) {
+        #[cfg(any(target_os = "macos", windows))]
+        if let Err(e) = self.web.focus_parent() {
+            eprintln!("nook: 鍵盤還不回來：{e}");
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         match *self {}
     }
 

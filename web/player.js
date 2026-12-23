@@ -24,6 +24,8 @@
   for (const e of ['seeked', 'loadedmetadata', 'ratechange', 'timeupdate', 'waiting']) a.addEventListener(e, report);
   a.addEventListener('ended', () => { tick(false); report(); send({ kind: 'ended' }); });
   a.addEventListener('error', () => { tick(false); send({ kind: 'error', code: a.error ? a.error.code : 0 }); });
+  // 點過控制列，鍵盤就在這頁：Esc 交給 App 收
+  addEventListener('keydown', (e) => { if (e.key === 'Escape') send({ kind: 'esc' }); });
   const start = () => a.play().catch(() => send({ kind: 'error', code: 0 }));
 
   window.nook = {

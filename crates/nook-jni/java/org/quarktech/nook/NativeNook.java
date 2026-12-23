@@ -35,6 +35,12 @@ public final class NativeNook {
     public static native String classroomPick(String tutor, String key, boolean fromHere);
     /** 站長核可課綱草稿（draft 是他看的那一份）：{"said","ok","page"}，連不上是 {"error"}。會連網 */
     public static native String classroomApprove(String tutor, long draft);
+    /** 「全部核可」的名單：{"list":[{tutor,name,id,note}],"ask"}（id 是 null 的不能核可，note 寫原因），拿不到是 {"error"}。會連網 */
+    public static native String classroomDrafts();
+    /** 一科一科核可（list 是上面那幾列的 JSON，一科沒成功不擋別科）：{"lines":[[字,顏色]],"page"}，連不上是 {"error"}。會連網 */
+    public static native String classroomApproveAll(String list);
+    /** 老師建議的書一本一本開始找檔、不下載（list 是整頁的 suggest.list）：{"lines":[[字,顏色]],"page"}，連不上是 {"error"}。會連網 */
+    public static native String classroomSearchAll(String list);
     /** 那位老師想加的書：{"books":{…}}（什麼都沒有是 {"books":{}}），拿不到是 {"error"}。會連網 */
     public static native String classroomBooks(String tutor);
     /** 對一本書送一個動作（act：approve、skip、unskip、search、choose、retry；index 是 choose 挑第幾個檔，其他給 -1），再重拿書單：

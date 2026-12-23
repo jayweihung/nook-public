@@ -717,7 +717,7 @@ internal class Lesson(private val act: NookActivity) {
     private fun playFilm(a: JSONObject) {
         film?.dismiss()
         val video = VideoView(act)
-        val lost = text("這段動畫播不出來，關掉再按一次試試", 15f, Color.WHITE).apply { visibility = View.GONE }
+        val hint = text("動畫載入中…", 15f, Color.WHITE) // 拿不到時系統會先重試約 30 秒，才說失敗
         val page = LinearLayout(act).apply {
             orientation = LinearLayout.VERTICAL
             setOnApplyWindowInsetsListener { v, i -> v.setPadding(i.systemWindowInsetLeft, i.systemWindowInsetTop, i.systemWindowInsetRight, i.systemWindowInsetBottom); i }
@@ -728,7 +728,7 @@ internal class Lesson(private val act: NookActivity) {
             })
             addView(FrameLayout(act).apply {
                 addView(video, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
-                addView(lost, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+                addView(hint, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
             }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         }
         val d = Dialog(act, android.R.style.Theme_Black_NoTitleBar).apply {
@@ -741,7 +741,8 @@ internal class Lesson(private val act: NookActivity) {
         film = d
         video.setAudioFocusRequest(AudioManager.AUDIOFOCUS_NONE) // 沒有聲音，不搶老師念稿、音樂的
         // 網址有簽章，不寫 log
-        video.setOnErrorListener { _, _, _ -> video.visibility = View.GONE; lost.visibility = View.VISIBLE; true }
+        video.setOnErrorListener { _, _, _ -> video.visibility = View.GONE; hint.text = "這段動畫播不出來，關掉再按一次試試"; hint.visibility = View.VISIBLE; true }
+        video.setOnPreparedListener { hint.visibility = View.GONE }
         video.setMediaController(MediaController(d.context).apply { setAnchorView(video) })
         video.setVideoURI(Uri.parse(a.optString("url")))
         d.show(); video.start()

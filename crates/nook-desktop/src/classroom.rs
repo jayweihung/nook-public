@@ -3,12 +3,13 @@
 //! 第一次切到才拿；背景回來先核 same_api，登出、過期由 classroom_reset 清掉。
 
 use std::cell::{Cell, OnceCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
@@ -19,11 +20,13 @@ use gpui_kit::{
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::classroom::{
-    self, chapter_state, Active, ChapterState, Course, Map, MineRow, Roster, Seg, Syllabus,
+    self, chapter_state, Active, ChapterState, Course, Map, MineRow, Pending, Roster, Seg, Syllabus,
 };
 use nook_core::items::{self, Item, Link, Need, Talk};
 use nook_core::look::mix;
-use nook_core::tutor_books::{self, Act, Book, Books, Gaps, Resolve, Stage, Tone, UNSKIP_LABEL};
+use nook_core::tutor_books::{
+    self, Act, Book, Books, Gaps, Resolve, Stage, Suggested, Tone, UNSKIP_LABEL,
+};
 use nook_core::{game, skip_test};
 
 use crate::media::BLEED;
@@ -75,6 +78,13 @@ pub(crate) struct Classroom {
     approving: bool,
     /// 核可之後要說的、有沒有成
     approved: Option<(SharedString, bool)>,
+    /// 首頁「全部核可」走到哪
+    bulk: Bulk,
+    /// 所有老師建議、還沒找檔的書；名單攤開全部；「全部開始找檔」在送；送完每一行、是不是好消息
+    suggested: Vec<Suggested>,
+    suggested_all: bool,
+    finding: bool,
+    found: Vec<(SharedString, bool)>,
     /// 地圖上點開的那一章（[`Map`] 的第幾格）
     picked: Option<usize>,
     /// 圖例點的那一種：只亮有這種的章（再點取消）
@@ -114,6 +124,19 @@ pub(crate) struct Classroom {
     skip: Option<Skip>,
     /// 遊戲老師的隊伍、收集；讀不到是那一句
     game: Option<Result<GameView, SharedString>>,
+}
+
+/// 首頁「全部核可」：先列名單（要核可的就是列出來那幾份），再按一次確定才送
+#[derive(Default)]
+enum Bulk {
+    #[default]
+    Idle,
+    Loading,
+    /// 名單、取消勾選的（老師 id）
+    Ask(Vec<Pending>, HashSet<String>),
+    Sending,
+    /// 每一行、是不是好消息；留到按「知道了」
+    Said(Vec<(SharedString, bool)>),
 }
 
 /// 跳級小考：從哪一節開始、會跳過哪些；考卷、每題選了哪一個；沒送成那一句
@@ -187,9 +210,9 @@ impl Root {
         let Some(api) = self.api.clone() else { return };
         cx.spawn(async move |this, cx| {
             let a = api.clone();
-            let (needs, talks) = cx
+            let (needs, talks, books) = cx
                 .background_executor()
-                .spawn(async move { (a.needs(), a.talks()) })
+                .spawn(async move { (a.needs(), a.talks(), a.suggested_books()) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if !r.same_api(&api) {
@@ -201,6 +224,9 @@ impl Root {
                 }
                 if let Ok(l) = talks {
                     c.talks = l;
+                }
+                if let Ok(l) = books {
+                    c.suggested = l;
                 }
                 cx.notify();
             });
@@ -1605,7 +1631,10 @@ impl Root {
                 ),
             ),
             (None, _) => body.child(div().text_color(rgb(t.muted)).child("讀取中…")),
+            // 要你動手的放最上面：放在老師那裡要往下捲才看得到
             (Some(roster), None) => body
+                .children(self.bulk_view(roster, t, cx))
+                .children(self.find_view(roster, t, cx))
                 .children((!c.mine.is_empty()).then(|| self.mine_row(roster, t, cx)))
                 .children((!c.needs.is_empty()).then(|| self.needs_view(roster, t, cx)))
                 .children((!c.talks.is_empty()).then(|| self.talks_view(t, cx)))
@@ -1891,6 +1920,277 @@ impl Root {
                 }))
             }))
             .into_any_element()
+    }
+
+    /// 「全部核可」按下去：拿每一科現在的草稿，列出來
+    fn bulk_ask(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        self.classroom.bulk = Bulk::Loading;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.pending_drafts() })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                r.classroom.bulk = match got {
+                    Ok(l) => Bulk::Ask(l, HashSet::new()),
+                    Err(ApiError::Unauthorized) => return r.expired(),
+                    Err(e) => Bulk::Said(vec![(failure(&e), false)]),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 確定核可：一科一科送，沒成功的不擋別科；送完重拿名冊，選著的那位的地圖也重拿
+    fn bulk_send(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let Bulk::Ask(l, off) = std::mem::replace(&mut self.classroom.bulk, Bulk::Sending) else {
+            return;
+        };
+        let l: Vec<_> = (l.into_iter())
+            .filter(|p| !off.contains(&p.tutor))
+            .collect();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(
+                    async move { Ok::<_, ApiError>((a.approve_all(&l)?, a.tutor_roster().ok())) },
+                )
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                let c = &mut r.classroom;
+                match got {
+                    Ok((sent, roster)) => {
+                        c.bulk = Bulk::Said(
+                            (classroom::sent_lines(&sent).into_iter())
+                                .map(|(s, ok)| (s.into(), ok))
+                                .collect(),
+                        );
+                        if roster.is_some() {
+                            c.roster = roster;
+                        }
+                        (c.draft, c.approve_ask, c.approved) = (false, None, None);
+                        (c.picked, c.section, c.said) = (None, None, None);
+                        if let Some(t) = c.tutor.clone() {
+                            r.refresh_tutor(t, cx);
+                        }
+                    }
+                    Err(ApiError::Unauthorized) => r.expired(),
+                    Err(e) => c.bulk = Bulk::Said(vec![(failure(&e), false)]),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 首頁那一塊「N 科課綱等你核可」：不到兩科、也沒有在核可就不畫
+    fn bulk_view(&self, roster: &Roster, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let head = roster.drafts_line();
+        let bulk = &self.classroom.bulk;
+        if head.is_none() && matches!(bulk, Bulk::Idle) {
+            return None;
+        }
+        let start = (head.is_some()).then(|| {
+            Button::new("class-bulk")
+                .primary()
+                .small()
+                .label("全部核可")
+                .disabled(matches!(bulk, Bulk::Loading | Bulk::Sending))
+                .on_click(cx.listener(|r, _, _, cx| r.bulk_ask(cx)))
+        });
+        let close = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            (Button::new(id).ghost().small().label(label)).on_click(cx.listener(|r, _, _, cx| {
+                r.classroom.bulk = Bulk::Idle;
+                cx.notify();
+            }))
+        };
+        let keys = || div().flex().flex_wrap().items_center().gap(px(8.));
+        let line = |s: SharedString, c| small(s, c).text_size(tx(13.));
+        let body = div().flex().flex_col().items_start().gap(px(8.));
+        let body = match bulk {
+            Bulk::Idle => body.children(start),
+            Bulk::Loading => (body.child(line("讀取各科的草稿…".into(), t.muted))).children(start),
+            Bulk::Sending => body.child(line("核可中，一科一科送…".into(), t.muted)),
+            Bulk::Said(l) => body
+                .children(
+                    (l.iter()).map(|(s, ok)| line(s.clone(), if *ok { t.ok } else { t.warn })),
+                )
+                .child(
+                    keys()
+                        .children(start)
+                        .child(close("class-bulk-ok", "知道了", cx)),
+                ),
+            Bulk::Ask(l, off) => {
+                let n = (l.iter())
+                    .filter(|p| p.id.is_some() && !off.contains(&p.tutor))
+                    .count();
+                let rows = l.iter().map(|p| {
+                    let id = p.tutor.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            Checkbox::new(SharedString::from(format!("class-bulk-{id}")))
+                                .label(p.name.clone())
+                                .checked(p.id.is_some() && !off.contains(&p.tutor))
+                                .disabled(p.id.is_none())
+                                .on_change(cx.listener(move |r, on: &bool, _, cx| {
+                                    if let Bulk::Ask(_, off) = &mut r.classroom.bulk {
+                                        if *on {
+                                            off.remove(&id);
+                                        } else {
+                                            off.insert(id.clone());
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .children(p.note.clone().map(|s| small(s, t.muted)))
+                });
+                (body.children(rows))
+                    .child(line(classroom::APPROVE_ALL_ASK.into(), t.muted))
+                    .child(
+                        keys()
+                            .child(
+                                Button::new("class-bulk-go")
+                                    .primary()
+                                    .small()
+                                    .label(format!("確定核可 {n} 科"))
+                                    .disabled(n == 0)
+                                    .on_click(cx.listener(|r, _, _, cx| r.bulk_send(cx))),
+                            )
+                            .child(close("class-bulk-no", "先不要", cx)),
+                    )
+            }
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .child(ui::heading(head.unwrap_or_else(|| "核可課綱".into())).pb(px(4.)))
+                .child(body)
+                .into_any_element(),
+        )
+    }
+
+    /// 「全部開始找檔」：一本一本送，沒成功的不擋別本；送完重拿名單和選著那位的書單
+    fn find_all(&mut self, cx: &mut Context<Self>) {
+        let c = &mut self.classroom;
+        let Some(api) = self.api.clone().filter(|_| !c.finding) else {
+            return;
+        };
+        (c.finding, c.found) = (true, vec![]);
+        let l = c.suggested.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let (lines, left) = cx
+                .background_executor()
+                .spawn(async move { (a.search_all(&l), a.suggested_books().ok()) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) {
+                    return;
+                }
+                let c = &mut r.classroom;
+                c.finding = false;
+                c.found = lines.into_iter().map(|(s, ok)| (s.into(), ok)).collect();
+                if let Some(l) = left {
+                    c.suggested = l;
+                }
+                if let Some(t) = c.tutor.clone() {
+                    r.load_books(t, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 首頁「老師建議的 N 本書還沒找檔」：只列候選、不下載，所以按一次就送
+    fn find_view(&self, roster: &Roster, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = &self.classroom;
+        let head = tutor_books::suggested_line(&c.suggested);
+        if head.is_none() && c.found.is_empty() {
+            return None;
+        }
+        let list = if head.is_some() {
+            &c.suggested[..]
+        } else {
+            &[]
+        };
+        let shown = if c.suggested_all { list.len() } else { FEW };
+        let rows = list.iter().take(shown).map(|b| {
+            let who = (roster.tutors.get(&b.tutor)).map_or(&b.tutor, |x| &x.topic);
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(12.))
+                .child(div().min_w_0().child(b.title.clone()))
+                .child(small(who.clone(), t.muted).flex_none())
+        });
+        let hint = if c.finding {
+            "一本一本送出中…"
+        } else {
+            tutor_books::SEARCH_ALL_HINT
+        };
+        let line = |s: SharedString, c| small(s, c).text_size(tx(13.));
+        let keys = (div().flex().flex_wrap().items_center().gap(px(8.)))
+            .children(head.is_some().then(|| {
+                Button::new("class-find")
+                    .primary()
+                    .small()
+                    .label("全部開始找檔")
+                    .disabled(c.finding)
+                    .on_click(cx.listener(|r, _, _, cx| r.find_all(cx)))
+            }))
+            .children((!c.found.is_empty()).then(|| {
+                (Button::new("class-find-ok").ghost().small().label("知道了")).on_click(
+                    cx.listener(|r, _, _, cx| {
+                        r.classroom.found.clear();
+                        cx.notify();
+                    }),
+                )
+            }));
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(ui::heading(
+                    head.clone().unwrap_or_else(|| "老師建議的書".into()),
+                ))
+                .children(
+                    (c.found.iter())
+                        .map(|(s, ok)| line(s.clone(), if *ok { t.ok } else { t.warn })),
+                )
+                .children(rows)
+                .children(
+                    more("class-find-more", list.len(), c.suggested_all).map(|b| {
+                        b.on_click(cx.listener(|r, _, _, cx| {
+                            r.classroom.suggested_all = !r.classroom.suggested_all;
+                            cx.notify();
+                        }))
+                    }),
+                )
+                .children(head.is_some().then(|| line(hint.into(), t.muted)))
+                .child(keys)
+                .into_any_element(),
+        )
     }
 
     /// 各學院的老師：有課綱的可以點，沒有的淡掉

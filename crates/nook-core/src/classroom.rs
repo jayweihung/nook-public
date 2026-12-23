@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::api::{check_detail, ApiError, Client, Result};
 
@@ -57,6 +57,12 @@ impl Roster {
         rest.sort_unstable();
         out.extend(rest);
         out
+    }
+
+    /// 教室首頁「全部核可」上面那一句；不到兩科就沒有（那位老師底下自己核可就好）
+    pub fn drafts_line(&self) -> Option<String> {
+        let n = self.tutors.values().filter(|t| t.draft).count();
+        (n > 1).then(|| format!("{n} 科課綱等你核可"))
     }
 }
 
@@ -663,7 +669,103 @@ pub struct Approved {
     pub syllabus: Option<Syllabus>,
 }
 
+/// 「全部核可」名單上的一科
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pending {
+    pub tutor: String,
+    pub name: String,
+    /// 列名單那時的草稿；沒有就不能核可（原因在 note）
+    pub id: Option<i64>,
+    /// 會換掉現行的、或為什麼不能核可
+    pub note: Option<String>,
+}
+
+impl Pending {
+    fn new(tutor: &str, name: &str, got: Result<Syllabus>) -> Self {
+        let (id, note) = match got {
+            Ok(s) => match s.draft_shown() {
+                Some(d) if d.approvable().is_some() => (
+                    d.approvable(),
+                    s.current().map(|_| "會換掉現行的課綱".into()),
+                ),
+                Some(_) => (None, Some("檢查沒過，要重排才能核可".into())),
+                None => (None, Some("現在沒有等你核可的草稿".into())),
+            },
+            Err(e) => (None, Some(format!("讀不到課綱：{e}"))),
+        };
+        Pending {
+            tutor: tutor.into(),
+            name: name.into(),
+            id,
+            note,
+        }
+    }
+}
+
+/// 「全部核可」名單底下、真的送出前說清楚會怎樣
+pub const APPROVE_ALL_ASK: &str = "核可後就照這幾份上課，老師會開始備第一堂。";
+
+/// 「全部核可」送完，一科的結果
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sent {
+    pub tutor: String,
+    pub name: String,
+    pub ok: bool,
+    pub said: String,
+}
+
+/// 送完要列的每一行、是不是好消息：成功的合成一行，沒成功的一科一行寫原因
+pub fn sent_lines(l: &[Sent]) -> Vec<(String, bool)> {
+    let ok: Vec<&str> = (l.iter().filter(|s| s.ok))
+        .map(|s| s.name.as_str())
+        .collect();
+    let done = (!ok.is_empty()).then(|| {
+        let all = format!("核可了 {} 科：{}", ok.len(), ok.join("、"));
+        (all, true)
+    });
+    let bad = l.iter().filter(|s| !s.ok);
+    (done.into_iter())
+        .chain(bad.map(|s| (format!("{}：{}", s.name, s.said), false)))
+        .collect()
+}
+
 impl Client {
+    /// 有草稿在等的每一科（照名冊的順序）和現在那一份的 id。一科讀不到只寫在那一科，不擋別科
+    pub fn pending_drafts(&self) -> Result<Vec<Pending>> {
+        let r = self.tutor_roster()?;
+        let ids = r.ordered().into_iter().filter(|t| r.tutors[*t].draft);
+        let got: Vec<_> = std::thread::scope(|s| {
+            let l: Vec<_> = ids
+                .map(|t| (t, s.spawn(|| self.tutor_syllabus(t))))
+                .collect();
+            (l.into_iter())
+                .map(|(t, h)| (t, h.join().expect("拿課綱的執行緒")))
+                .collect()
+        });
+        if (got.iter()).any(|(_, g)| matches!(g, Err(ApiError::Unauthorized))) {
+            return Err(ApiError::Unauthorized);
+        }
+        Ok((got.into_iter())
+            .map(|(t, g)| Pending::new(t, &r.tutors[t].topic, g))
+            .collect())
+    }
+
+    /// 一科一科核可名單上的那一份；一科沒成功不擋後面的，只有金鑰失效才停
+    pub fn approve_all(&self, l: &[Pending]) -> Result<Vec<Sent>> {
+        (l.iter())
+            .filter_map(|p| Some((p, p.id?)))
+            .map(|(p, id)| {
+                let a = self.approve_syllabus(&p.tutor, id)?;
+                Ok(Sent {
+                    tutor: p.tutor.clone(),
+                    name: p.name.clone(),
+                    ok: a.ok,
+                    said: a.said,
+                })
+            })
+            .collect()
+    }
+
     /// 老師名冊和學院
     pub fn tutor_roster(&self) -> Result<Roster> {
         self.get_json("/knowledge/agents/tutor/roster", &[])
@@ -1549,6 +1651,85 @@ mod tests {
         assert_eq!(approve_failure(&e, false), "沒有核可：草稿還沒排完");
         assert!(approve_failure(&e, true).contains("換了一份"));
         assert!(approve_failure(&ApiError::Http(403), false).contains("重新連結"));
+    }
+
+    #[test]
+    fn 全部核可_兩科以上才有那一句_不能核可的寫原因() {
+        let roster = |d: [bool; 3]| -> Roster {
+            let t = |i: usize| serde_json::json!({"topic": "T", "draft": d[i]});
+            serde_json::from_value(serde_json::json!({"tutors": {"a": t(0), "b": t(1), "c": t(2)}}))
+                .unwrap()
+        };
+        assert_eq!(roster([true, false, false]).drafts_line(), None);
+        assert_eq!(
+            roster([true, false, true]).drafts_line().unwrap(),
+            "2 科課綱等你核可"
+        );
+        let one = serde_json::json!([{"title": "線", "levels": [{"name": "入門", "chapters": [
+            {"title": "章", "sections": [{"key": "k", "title": "節", "pages": ["p"]}]}]}]}]);
+        let of = |v: serde_json::Value| {
+            let p = Pending::new("a", "國文", Ok(serde_json::from_value(v).unwrap()));
+            (p.id, p.note)
+        };
+        let d = |st: &str| serde_json::json!({"id": 7, "status": st, "outline": {"tracks": one}});
+        assert_eq!(
+            of(serde_json::json!({"draft": d("ready")})),
+            (Some(7), None)
+        );
+        let both = of(serde_json::json!({"active": {"tracks": one}, "draft": d("ready")}));
+        assert_eq!(both, (Some(7), Some("會換掉現行的課綱".into())));
+        let (id, why) = of(serde_json::json!({"draft": d("needs_redo")}));
+        assert!(id.is_none() && why.unwrap().contains("檢查沒過"));
+        assert!(of(serde_json::json!({})).1.unwrap().contains("沒有"));
+        let e = Pending::new("a", "國文", Err(ApiError::Http(500)));
+        assert!(e.id.is_none() && e.note.unwrap().contains("讀不到"));
+    }
+
+    #[test]
+    fn 全部核可_一科沒成功不擋後面的() {
+        use crate::api::tests::{client, reply, serve_many};
+        let p = |t: &str, id| Pending {
+            tutor: t.into(),
+            name: t.to_uppercase(),
+            id,
+            note: None,
+        };
+        let empty = || reply("200 OK", "", b"{}");
+        let (base, h) = serve_many(vec![
+            reply("200 OK", "", br#"{"queued": true}"#),
+            empty(),
+            reply(
+                "409 Conflict",
+                "",
+                r#"{"detail": {"code": "ai_out", "words": "AI 額度用完了"}}"#.as_bytes(),
+            ),
+            empty(),
+            reply("200 OK", "", br#"{"queued": false}"#),
+            empty(),
+        ]);
+        // 沒有 id 的不送
+        let l = [
+            p("a", Some(1)),
+            p("x", None),
+            p("b", Some(2)),
+            p("c", Some(3)),
+        ];
+        let got = client(&base).approve_all(&l).unwrap();
+        let sent = h.join().unwrap();
+        assert!(sent[0].contains("/knowledge/agents/tutor/a/syllabus/approve"));
+        assert!(sent[2].contains("\"draft_id\": 2"));
+        assert_eq!(
+            sent_lines(&got),
+            [
+                ("核可了 2 科：A、C".to_owned(), true),
+                ("B：沒有核可：AI 額度用完了".to_owned(), false),
+            ]
+        );
+        // 金鑰失效：停在那一科，回登入
+        let (base, h) = serve_many(vec![reply("401 Unauthorized", "", b"")]);
+        let r = client(&base).approve_all(&l);
+        assert!(matches!(r, Err(ApiError::Unauthorized)));
+        assert_eq!(h.join().unwrap().len(), 1);
     }
 
     #[test]

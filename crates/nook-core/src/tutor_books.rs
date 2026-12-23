@@ -3,7 +3,7 @@
 //! 篩出那位老師的；不讀缺口帳（`/tutor/{t}/gaps`）：沒有現行課綱的老師那裡是空的，提的書就看不到；
 //! 動作是 `POST /knowledge/agents/books/{id}/{approve|skip|unskip|search|choose|retry}`，409 的原因照原話給站長看。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api::{check_detail, ApiError, Client, Result};
@@ -718,7 +718,79 @@ pub fn book_failure(act: Act, e: &ApiError) -> String {
     format!("{}：{why}", act.fail_text())
 }
 
+/// 教室首頁「全部開始找檔」名單上的一本（還沒找檔、按得到「搜尋可下載的檔」的）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Suggested {
+    pub id: i64,
+    pub tutor: String,
+    pub title: String,
+}
+
+/// 「全部開始找檔」底下那一句
+pub const SEARCH_ALL_HINT: &str =
+    "只找檔、不會下載；找到的會列在那位老師的書單，你再挑要下載哪一個。";
+
+/// 教室總覽（view=class）裡所有老師的，照提的先後
+fn suggested(v: &Value) -> Vec<Suggested> {
+    let mut l: Vec<Suggested> = (arr(&v["books"]).iter())
+        .filter_map(|x| Some((x["tutor"].as_str()?, Book::parse(x)?)))
+        .filter(|(_, b)| b.stage == Stage::Pending && !b.exact_pending())
+        .filter(|(_, b)| b.keys().iter().any(|k| k.act == Some(Act::Search)))
+        .map(|(tutor, b)| Suggested {
+            id: b.id,
+            tutor: tutor.into(),
+            title: b.title,
+        })
+        .collect();
+    l.sort_by_key(|b| b.id);
+    l
+}
+
+/// 名單上面那一句；不到兩本就沒有（那位老師底下自己按就好）
+pub fn suggested_line(l: &[Suggested]) -> Option<String> {
+    (l.len() > 1).then(|| format!("老師建議的 {} 本書還沒找檔", l.len()))
+}
+
+/// 送完要列的每一行、是不是好消息：送成的合成一行，沒送成的照原因併在一起
+fn search_lines(got: &[(&str, Option<String>)]) -> Vec<(String, bool)> {
+    let ok = got.iter().filter(|(_, e)| e.is_none()).count();
+    let mut out: Vec<(String, bool)> = vec![];
+    if ok > 0 {
+        out.push((
+            format!("開始找 {ok} 本的檔了，找到會列在那位老師的書單"),
+            true,
+        ));
+    }
+    let mut bad: Vec<(&str, Vec<&str>)> = vec![];
+    for (t, e) in got {
+        let Some(e) = e else { continue };
+        match bad.iter_mut().find(|(w, _)| w == e) {
+            Some((_, l)) => l.push(t),
+            None => bad.push((e, vec![t])),
+        }
+    }
+    out.extend((bad.into_iter()).map(|(e, l)| (format!("《{}》{e}", l.join("》《")), false)));
+    out
+}
+
 impl Client {
+    /// 所有老師建議、還沒找檔的書
+    pub fn suggested_books(&self) -> Result<Vec<Suggested>> {
+        let v = self.get_json::<Value>("/knowledge/agents", &[("view", "class".into())])?;
+        Ok(suggested(&v))
+    }
+
+    /// 一本一本送「搜尋可下載的檔」（只列候選，不下載）；一本沒成功不擋別本。回要列的每一行
+    pub fn search_all(&self, l: &[Suggested]) -> Vec<(String, bool)> {
+        let got: Vec<_> = (l.iter())
+            .map(|b| {
+                let e = self.book_act(b.id, Act::Search).err();
+                (b.title.as_str(), e.map(|e| book_failure(Act::Search, &e)))
+            })
+            .collect();
+        search_lines(&got)
+    }
+
     /// 一位老師想加的書
     // shortcut: view=class 連每位老師最新一堂的全文一起回（幾百 KB），只為書單偏重；慢了再請後端開只回書單的 view
     pub fn tutor_books(&self, tutor: &str) -> Result<Books> {
@@ -1440,5 +1512,37 @@ mod tests {
             json!({"action": "book", "title": "書", "author": null})
         );
         assert_eq!(Resolve::Restore.body(), json!({"action": "restore"}));
+    }
+
+    #[test]
+    fn 全部找檔_只列還沒找檔的_沒成功照原因併() {
+        let b = |id: i64, tutor: &str, kind: &str, stage: &str| serde_json::json!({"id": id, "tutor": tutor, "title": format!("書{id}"), "kind": kind, "stage": stage});
+        let mut wait = b(5, "biz", "new", "pending");
+        wait["exact_pending"] = true.into();
+        let l = suggested(&serde_json::json!({"books": [
+            b(9, "biz", "new", "pending"), b(2, "psy", "new", "pending"),
+            b(3, "psy", "library", "pending"), b(4, "psy", "new", "choose"), wait,
+            b(6, "psy", "new", "empty"),
+        ]}));
+        let ids: Vec<_> = l.iter().map(|x| (x.id, x.tutor.as_str())).collect();
+        assert_eq!(ids, [(2, "psy"), (9, "biz")]);
+        assert_eq!(suggested_line(&l).unwrap(), "老師建議的 2 本書還沒找檔");
+        assert_eq!(suggested_line(&l[..1]), None);
+
+        use crate::api::tests::{client, reply, serve_many};
+        let busy = || reply("429 Too Many Requests", "", b"{}");
+        let (base, h) = serve_many(vec![busy(), reply("200 OK", "", b"{}"), busy()]);
+        let all = [l[0].clone(), l[1].clone(), l[0].clone()];
+        let got = client(&base).search_all(&all);
+        let sent = h.join().unwrap();
+        assert!(sent[1].contains("/knowledge/agents/books/9/search"));
+        assert_eq!(got.len(), 2);
+        assert!(got[0].1 && got[0].0.contains("1 本"));
+        assert!(
+            !got[1].1
+                && got[1]
+                    .0
+                    .starts_with("《書2》《書2》搜尋檔案沒成功：按太快了")
+        );
     }
 }

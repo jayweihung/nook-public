@@ -1013,6 +1013,8 @@ pub enum PlayerMsg {
     Ended,
     /// `MediaError.code`（1 中斷、2 網路、3 解不了、4 格式不支援或網址過期）；0 是 play() 被擋
     Error(u8),
+    /// 在播放器頁裡按了 Esc
+    Esc,
 }
 
 /// 一集最長算 24 小時；超過的時間當壞訊息丟掉
@@ -1026,6 +1028,7 @@ pub fn parse_player_msg(body: &str) -> Option<PlayerMsg> {
     match o.get("kind")?.as_str()? {
         "ready" if only(&["kind"]) => Some(PlayerMsg::Ready),
         "ended" if only(&["kind"]) => Some(PlayerMsg::Ended),
+        "esc" if only(&["kind"]) => Some(PlayerMsg::Esc),
         "time" if only(&["kind", "ms", "dur", "playing"]) => Some(PlayerMsg::Time {
             ms: ms("ms")?,
             dur_ms: match o.get("dur") {
@@ -1605,6 +1608,7 @@ mod tests {
                 playing: false
             })
         );
+        assert_eq!(parse_player_msg(r#"{"kind":"esc"}"#), Some(PlayerMsg::Esc));
         assert_eq!(
             parse_player_msg(r#"{"kind":"error","code":4}"#),
             Some(PlayerMsg::Error(4))

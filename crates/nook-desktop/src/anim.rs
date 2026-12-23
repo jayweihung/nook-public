@@ -41,7 +41,10 @@ impl Root {
     }
 
     pub(crate) fn close_anim(&mut self, cx: &mut Context<Self>) {
-        if self.classroom.anim.take().is_some() {
+        if let Some(a) = self.classroom.anim.take() {
+            if let Some(page) = a.page.borrow().as_ref() {
+                page.blur();
+            }
             cx.notify();
         }
     }
@@ -65,6 +68,7 @@ impl Root {
                     page.eval(&play_js(&a.url, 0, 1., false));
                 }
             }
+            PlayerMsg::Esc => self.close_anim(cx),
             // 0 是沒有自動播：控制列還在，按播放就好
             PlayerMsg::Error(code) if code != 0 => {
                 eprintln!("nook: 動畫播不出來（代碼 {code}）");

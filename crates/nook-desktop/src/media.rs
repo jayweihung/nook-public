@@ -1072,7 +1072,7 @@ impl Root {
             return;
         };
         match m {
-            PlayerMsg::Ready => {}
+            PlayerMsg::Ready | PlayerMsg::Esc => {}
             PlayerMsg::Time {
                 ms,
                 dur_ms,

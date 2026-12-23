@@ -9,17 +9,17 @@ use jni::JNIEnv;
 use nook_core::api::ApiError;
 use nook_core::classroom::{
     approve_warning, chapter_state, draft_note, drafted_text, map_of, pick_failure, picked_text,
-    rebuilt_text, sent_failure, written_text, Active, ChapterState, Course, Detail, DraftKey,
-    MineRow, Near, Rebuild, Roster, SectionRow, Seg, Syllabus, Track, Write, FOCUS_HINT, LABEL_W,
-    LEVEL_H, NODE_H, NOTE_HINT, NOTE_MAX, PAD_Y, PICKS, REBUILD_ASK, REBUILD_HELD, REBUILD_LABEL,
-    REDO_SEND, WRITE_LABEL,
+    rebuilt_text, sent_failure, sent_lines, written_text, Active, ChapterState, Course, Detail,
+    DraftKey, MineRow, Near, Pending, Rebuild, Roster, SectionRow, Seg, Syllabus, Track, Write,
+    APPROVE_ALL_ASK, FOCUS_HINT, LABEL_W, LEVEL_H, NODE_H, NOTE_HINT, NOTE_MAX, PAD_Y, PICKS,
+    REBUILD_ASK, REBUILD_HELD, REBUILD_LABEL, REDO_SEND, WRITE_LABEL,
 };
 use nook_core::game::{self, GameData, Member};
 use nook_core::items::{role_name, Item, Need, Talk};
 use nook_core::skip_test::{self, Test, JUMP_LABEL, SUBMIT_LABEL, TEST_LABEL};
 use nook_core::tutor_books::{
-    self, book_failure, Act, Book, Books, Gaps, Resolve, Stage, Tone, ALTS_HEAD, GAP_HINT,
-    STUCK_HEAD, STUCK_HELP, UNSKIP_LABEL,
+    self, book_failure, Act, Book, Books, Gaps, Resolve, Stage, Suggested, Tone, ALTS_HEAD,
+    GAP_HINT, SEARCH_ALL_HINT, STUCK_HEAD, STUCK_HELP, UNSKIP_LABEL,
 };
 use serde_json::{json, Value};
 
@@ -80,7 +80,8 @@ fn track_json(t: &Track) -> Value {
     })
 }
 
-/// 整頁：`{"mine":[{id,who,track,due,next,n,frac}],"colleges":[{name,tutors:[{id,name,has,draft}]}],"tutors":{id:{name,wait,tracks}},"first"}`。
+/// 整頁：`{"mine":[{id,who,track,due,next,n,frac}],"colleges":[{name,tutors:[{id,name,has,draft}]}],"tutors":{id:{name,wait,tracks}},"first","drafts"}`。
+/// drafts 是「N 科課綱等你核可」（不到兩科是 null）；
 /// first 是一開始選的老師：進行中的第一位，沒有就第一位有課的
 fn page(r: &Roster, courses: &HashMap<String, Course>, mine: &[MineRow]) -> Value {
     let name = |id: &str| (r.tutors.get(id)).map_or(id.to_owned(), |t| t.topic.clone());
@@ -117,7 +118,7 @@ fn page(r: &Roster, courses: &HashMap<String, Course>, mine: &[MineRow]) -> Valu
         })
         .collect();
     json!({
-        "mine": mine,
+        "mine": mine, "drafts": r.drafts_line(),
         "colleges": colleges, "tutors": tutors, "first": first,
     })
 }
@@ -359,7 +360,7 @@ fn map(a: &Active, g: Option<&Gaps>, width: f32) -> Value {
     })
 }
 
-/// tutor 是 null：整頁（三支都拿，再加 [`needs`]、[`talks`]，這兩個拿不到就沒有）；不然是那位老師的課程地圖
+/// tutor 是 null：整頁（三支都拿，再加 [`needs`]、[`talks`]、[`suggest`]，這三個拿不到就沒有）；不然是那位老師的課程地圖
 pub fn classroom(tutor: Option<&str>, width: f32) -> Value {
     let got = api().and_then(|a| match tutor {
         // 缺口帳拿不到就不畫那幾塊，地圖照樣出來
@@ -372,10 +373,12 @@ pub fn classroom(tutor: Option<&str>, width: f32) -> Value {
         None => std::thread::scope(|s| {
             let n = s.spawn(|| a.needs().unwrap_or_default());
             let k = s.spawn(|| a.talks().unwrap_or_default());
+            let b = s.spawn(|| a.suggested_books().unwrap_or_default());
             let r = a.tutor_roster()?;
             let mut v = page(&r, &a.tutor_courses()?, &a.tutor_courses_mine()?);
             v["needs"] = json!(needs(&r, &n.join().unwrap_or_default()));
             v["talks"] = json!(talks(&k.join().unwrap_or_default()));
+            v["suggest"] = suggest(&r, &b.join().unwrap_or_default());
             Ok(v)
         }),
     });
@@ -440,6 +443,86 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_classroomApprove<'l>(
     call(env, |env| {
         let t = string(env, &tutor)?;
         Ok(text(approve(&t, draft)))
+    })
+}
+
+/// 「全部核可」的名單：`{"list":[{tutor,name,id,note}],"ask"}`；id 是 null 的不能核可，note 寫原因
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_classroomDrafts<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| {
+        let got = api().and_then(|a| a.pending_drafts());
+        Ok(text(got.map_or_else(
+            err,
+            |l| json!({"list": l, "ask": APPROVE_ALL_ASK}),
+        )))
+    })
+}
+
+/// 老師建議、還沒找檔的書：`{"head","hint","list":[Suggested＋who]}`；不到兩本是 null
+fn suggest(r: &Roster, l: &[Suggested]) -> Value {
+    let Some(head) = tutor_books::suggested_line(l) else {
+        return Value::Null;
+    };
+    let who = |b: &Suggested| (r.tutors.get(&b.tutor)).map_or(b.tutor.clone(), |t| t.topic.clone());
+    let list: Vec<_> = (l.iter())
+        .map(|b| json!({"id": b.id, "tutor": b.tutor, "title": b.title, "who": who(b)}))
+        .collect();
+    json!({"head": head, "hint": SEARCH_ALL_HINT, "list": list})
+}
+
+/// 一本一本開始找檔（list 是 suggest 給的），再重拿整頁：`{"lines":[[字, 顏色]],"page"}`
+fn search_all(list: &str) -> Value {
+    let Ok(l) = serde_json::from_str::<Vec<Suggested>>(list) else {
+        return fail("名單讀不懂，請重新整理再按一次");
+    };
+    match api() {
+        Ok(a) => json!({"lines": tones(a.search_all(&l)), "page": classroom(None, 0.)}),
+        Err(e) => api_err(e),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_classroomSearchAll<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    list: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let l = string(env, &list)?;
+        Ok(text(search_all(&l)))
+    })
+}
+
+/// 送完的每一行配顏色
+fn tones(l: Vec<(String, bool)>) -> Vec<(String, &'static str)> {
+    (l.into_iter())
+        .map(|(s, ok)| (s, if ok { "ok" } else { "warn" }))
+        .collect()
+}
+
+/// 一科一科核可（list 是 classroomDrafts 給的、站長沒取消的那幾列），再重拿整頁：`{"lines":[[字, 顏色]],"page"}`
+fn approve_all(list: &str) -> Value {
+    let Ok(l) = serde_json::from_str::<Vec<Pending>>(list) else {
+        return fail("名單讀不懂，請再按一次「全部核可」");
+    };
+    match api().and_then(|a| a.approve_all(&l)) {
+        Ok(got) => json!({"lines": tones(sent_lines(&got)), "page": classroom(None, 0.)}),
+        Err(e) => api_err(e),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_classroomApproveAll<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    list: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let l = string(env, &list)?;
+        Ok(text(approve_all(&l)))
     })
 }
 
