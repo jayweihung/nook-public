@@ -400,6 +400,13 @@ pub(crate) fn line(vid: &str, ms: i64) -> Option<String> {
     media::line_at(&p.cues, ms).map(str::to_owned)
 }
 
+/// 開著的那集的標題（「在聊：…」用）；開著的不是 vid 是 None
+pub(crate) fn title_of(vid: &str) -> Option<String> {
+    let g = play();
+    let p = g.as_ref().filter(|p| p.vid == vid)?;
+    p.view["title"].as_str().map(str::to_owned)
+}
+
 /// 給 Natasha 的 visible：vid 那集的聽力教材
 pub(crate) fn lesson_seen(vid: &str) -> Vec<String> {
     let g = play();

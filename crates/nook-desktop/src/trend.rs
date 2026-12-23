@@ -200,7 +200,11 @@ impl Got {
         }
         let v: Vec<String> = v
             .into_iter()
-            .map(|(e, names)| format!("拿不到{}：{e}", names.join("、")))
+            // 連熱門本身都拿不到（SNAPS 第一個）：只說這句，不把其他幾份也列出來（同手機版）
+            .map(|(e, names)| match names[0] {
+                "熱門" => format!("拿不到熱門：{e}"),
+                _ => format!("拿不到{}：{e}", names.join("、")),
+            })
             .collect();
         (!v.is_empty()).then(|| v.join("；"))
     }
@@ -1385,6 +1389,12 @@ impl Root {
         })
         .detach();
         cx.notify();
+    }
+
+    /// 開著的 YouTube 影片的片名（「在聊：…」用）；開著的不是 id 是 None
+    pub(crate) fn video_title_of(&self, id: &str) -> Option<String> {
+        let v = self.hot.as_ref()?.video.as_ref()?;
+        (v.item.id == id).then(|| v.title.to_string())
     }
 
     /// 正在看的影片給 Natasha：播到哪、那一段字幕；後端沒有這支的資料，片名、頻道另外帶

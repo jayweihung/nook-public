@@ -78,6 +78,12 @@ fn forget_shelf() {
     catalog::forget();
 }
 
+/// 書架上那本的書名（「在聊：…」用）；書架還沒拿到是 None
+pub(crate) fn book_title_of(id: &str) -> Option<String> {
+    let id: i64 = id.parse().ok()?;
+    (lock(&SHELF).iter().find(|b| b.id == id)).map(|b| b.title().to_owned())
+}
+
 /// 正在讀的那本
 struct Open {
     id: u64,

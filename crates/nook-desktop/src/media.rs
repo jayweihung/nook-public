@@ -915,6 +915,12 @@ impl Root {
         Some((p.asset.video_id.clone(), ms, line))
     }
 
+    /// 開著的那集的標題（「在聊：…」用）；開著的不是 id 是 None
+    pub(crate) fn media_title_of(&self, id: &str) -> Option<String> {
+        let a = &self.media.player.as_ref()?.asset;
+        (a.video_id == id).then(|| a.title.clone())
+    }
+
     /// 給 Natasha 的 visible：開著聽力教材是單字和重點句，在看清單是篩選後的標題
     pub(crate) fn media_visible(&self) -> Vec<String> {
         match &self.media.player {

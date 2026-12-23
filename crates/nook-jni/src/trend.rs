@@ -1026,6 +1026,13 @@ fn extra(id: &str) -> Value {
     json!({ "eval": h.give(), "player": h.player() })
 }
 
+/// 開著的影片的片名（「在聊：…」用）；開著的不是 id 是 None
+pub(crate) fn title_of(id: &str) -> Option<String> {
+    let g = hot();
+    let v = g.as_ref()?.video.as_ref()?;
+    (v.item.id == id).then(|| v.title().to_owned())
+}
+
 /// 正在看的影片給 Natasha：播到哪、那一段字幕（notes 時是整份）；片名、頻道另外帶（後端沒有這支的資料）
 pub fn video_at(notes: bool) -> Option<(MediaAt, Vec<String>)> {
     let g = hot();

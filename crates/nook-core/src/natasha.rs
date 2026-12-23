@@ -283,7 +283,7 @@ impl Seeing {
 }
 
 /// 對話串上方寫在聊哪個（#870）：晶片寫範例名、Wiki 寫頁名（`name_of(種類, 鍵)` 找得到的話，找不到寫鍵）、
-/// 本機檔寫檔名；上課寫課名；書、影片寫「這本書」「這支影片」
+/// 本機檔寫檔名；上課、書、影片寫名字，找不到寫「這堂課」「這本書」「這支影片」
 pub fn topic_label(topic: Option<&str>, name_of: impl Fn(&str, &str) -> Option<String>) -> String {
     let Some(t) = topic else {
         return "一般".into();
@@ -297,9 +297,10 @@ pub fn topic_label(topic: Option<&str>, name_of: impl Fn(&str, &str) -> Option<S
             Some(file) => file.into(),
             None => name_of(kind, key).unwrap_or_else(|| key.into()),
         },
+        "wiki" if key == "index" => "Wiki 首頁".into(),
         "wiki" => name_of(kind, key).unwrap_or_else(|| key.into()),
-        "book" => "這本書".into(),
-        "media" => "這支影片".into(),
+        "book" => name_of(kind, key).unwrap_or_else(|| "這本書".into()),
+        "media" => name_of(kind, key).unwrap_or_else(|| "這支影片".into()),
         "class" => name_of(kind, key).unwrap_or_else(|| "這堂課".into()),
         _ => key.into(),
     }
@@ -882,6 +883,8 @@ mod tests {
         let names = |k: &str, s: &str| match (k, s) {
             ("chip", "counter") => Some("4 位元計數器".into()),
             ("wiki", "dram") => Some("DRAM 是什麼".into()),
+            ("book", "3") => Some("CMOS VLSI Design".into()),
+            ("media", "v1") => Some("從零做 GPT".into()),
             _ => None,
         };
         assert_eq!(topic_label(Some("chip:counter"), names), "4 位元計數器");
@@ -889,7 +892,11 @@ mod tests {
         assert_eq!(topic_label(Some("chip:dram"), names), "dram");
         assert_eq!(topic_label(Some("wiki:counter"), names), "counter");
         assert_eq!(topic_label(Some("wiki:zz"), none), "zz");
+        assert_eq!(topic_label(Some("wiki:index"), none), "Wiki 首頁");
+        assert_eq!(topic_label(Some("book:3"), names), "CMOS VLSI Design");
+        assert_eq!(topic_label(Some("media:v1"), names), "從零做 GPT");
         assert_eq!(topic_label(Some("book:3"), none), "這本書");
+        assert_eq!(topic_label(Some("media:v1"), none), "這支影片");
     }
 
     #[test]

@@ -383,6 +383,12 @@ impl Root {
         natasha::topic_label(self.natasha.topic.as_deref(), |kind, key| match kind {
             "chip" => self.chip_example_title(key),
             "wiki" => self.wiki_title_of(key),
+            "book" => (self.reading.as_ref())
+                .filter(|b| b.id.to_string() == key)
+                .map(|b| b.title.to_string()),
+            "media" => self
+                .media_title_of(key)
+                .or_else(|| self.video_title_of(key)),
             "class" => self.classroom.seat.as_ref()?.title_of(key),
             _ => None,
         })
@@ -1419,7 +1425,11 @@ impl Root {
                     .text_size(tx(13.))
                     .text_color(rgb(t.muted))
                     .text_center()
-                    .child("問我正在看的這頁，或按住說話"),
+                    // 她自己那頁、設定沒有「在看的這頁」
+                    .child(match self.section {
+                        Section::Natasha | Section::Settings => "想問什麼都可以，或按住說話",
+                        _ => "問我正在看的這頁，或按住說話",
+                    }),
             );
         }
         for (i, l) in n.lines.iter().enumerate() {
