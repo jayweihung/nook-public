@@ -504,10 +504,16 @@ impl RenderOnce for Page {
             }));
         }
         // 每段是捲動區的直接子元素，ScrollHandle::scroll_to_item 才捲得到（第 0 個是頁首）
-        let (tall, again) = (self.tall.clone(), self.tall.clone());
+        let (tall, again, up) = (self.tall.clone(), self.tall.clone(), self.tall.clone());
         div()
             .id(self.id)
             .capture_any_mouse_down(move |_, _, _| again.0.borrow_mut().all = None)
+            // 按了 End 又往上捲：不再跟著捲到底
+            .on_scroll(move |e, window, _| {
+                if e.delta.pixel_delta(window.line_height()).y > Pixels::ZERO {
+                    up.0.borrow_mut().end = None;
+                }
+            })
             .capture_action(move |_: &SelectAll, window, cx| {
                 let s = &mut *tall.0.borrow_mut();
                 let on = s.chunks.iter().find(|c| c.focused(window, cx));

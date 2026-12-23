@@ -44,6 +44,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable, TitleBar};
@@ -57,6 +58,8 @@ use nook_core::cache::BookKind;
 use nook_core::look::Look;
 use nook_core::place::{self, Keep};
 use nook_core::reader::{self, At, Msg, NoteChange};
+
+use crate::natasha::Pane;
 
 use theme::{px, tx, Tokens};
 use trend::Hot;
@@ -1822,6 +1825,7 @@ impl Root {
                         .on_click(cx.listener(|r, _, _, cx| r.natasha_toggle(cx))),
                 ),
             );
+        let panel = panel.text_selection_scope(Pane::Hers.scope(cx));
         div().flex().flex_none().h_full().child(line).child(panel)
     }
 }
@@ -1982,6 +1986,7 @@ impl Render for Root {
             None => self.web.clone(),
         };
         let center = div()
+            .capture_any_mouse_down(|e, window, cx| Pane::Main.press(e, window, cx))
             .flex_1()
             .min_w_0()
             .h_full()
@@ -2331,7 +2336,8 @@ impl Render for Root {
             .when(show_video, |d| d.children(self.video_notes(t, cx)));
 
         // 蓋在內容上面的東西（中、窄的右欄，窄的抽屜）
-        let overlay = |d: gpui_kit::Div| d.absolute().top_0().bottom_0().shadow_lg();
+        // 擋住底下的：按在浮著的欄上，不能也算按在內文上
+        let overlay = |d: gpui_kit::Div| d.absolute().top_0().bottom_0().shadow_lg().occlude();
 
         div()
             .track_focus(&self.focus)
@@ -2388,7 +2394,7 @@ impl Render for Root {
                     .when(lay == Layout::Wide && !full, |d| {
                         d.child(self.splitter(&split::SIDEBAR, t, cx))
                     })
-                    .child(center)
+                    .child(center.text_selection_scope(Pane::Main.scope(cx)))
                     .when_some(natasha_panel, |d, panel| {
                         if dock {
                             d.child(panel)
@@ -2582,7 +2588,9 @@ impl Root {
                     .await;
                 let step = step.to_owned();
                 // 只拿視窗、不先借 Root：派送的事件會再進 Root
-                let _ = cx.update(|window, cx| {
+                let rest = cx.update(|window, cx| {
+                    // 按下之後的（移動、放開）下面一個一個送，跟真的滑鼠一樣
+                    let mut rest = Vec::new();
                     let (kind, arg) = step.split_once(':').unwrap_or((step.as_str(), ""));
                     let p = at(arg);
                     let click = |window: &mut Window,
@@ -2614,15 +2622,12 @@ impl Root {
                             }),
                             cx,
                         );
-                        window.dispatch_event(
-                            PlatformInput::MouseUp(MouseUpEvent {
-                                button: b,
-                                position,
-                                modifiers,
-                                click_count: 1,
-                            }),
-                            cx,
-                        );
+                        PlatformInput::MouseUp(MouseUpEvent {
+                            button: b,
+                            position,
+                            modifiers,
+                            click_count: 1,
+                        })
                     };
                     match (kind, p.as_slice()) {
                         ("k", _) => {
@@ -2632,9 +2637,15 @@ impl Root {
                                 window.dispatch_keystroke(k, cx);
                             }
                         }
-                        ("c", [x, y]) => click(window, cx, MouseButton::Left, false, *x, *y),
-                        ("sc", [x, y]) => click(window, cx, MouseButton::Left, true, *x, *y),
-                        ("rc", [x, y]) => click(window, cx, MouseButton::Right, false, *x, *y),
+                        ("c", [x, y]) => {
+                            rest.push(click(window, cx, MouseButton::Left, false, *x, *y))
+                        }
+                        ("sc", [x, y]) => {
+                            rest.push(click(window, cx, MouseButton::Left, true, *x, *y))
+                        }
+                        ("rc", [x, y]) => {
+                            rest.push(click(window, cx, MouseButton::Right, false, *x, *y))
+                        }
                         // 按下、放開分兩步（中間隔一幀）：InteractiveText 這種要畫過一次才收放開
                         ("md", [x, y]) => {
                             for e in [
@@ -2716,24 +2727,18 @@ impl Root {
                             for i in 1..=8 {
                                 let t = i as f32 / 8.;
                                 let position = pt(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t);
-                                window.dispatch_event(
-                                    PlatformInput::MouseMove(MouseMoveEvent {
-                                        position,
-                                        pressed_button: Some(MouseButton::Left),
-                                        modifiers: m,
-                                    }),
-                                    cx,
-                                );
-                            }
-                            window.dispatch_event(
-                                PlatformInput::MouseUp(MouseUpEvent {
-                                    button: MouseButton::Left,
-                                    position: b,
+                                rest.push(PlatformInput::MouseMove(MouseMoveEvent {
+                                    position,
+                                    pressed_button: Some(MouseButton::Left),
                                     modifiers: m,
-                                    click_count: 1,
-                                }),
-                                cx,
-                            );
+                                }));
+                            }
+                            rest.push(PlatformInput::MouseUp(MouseUpEvent {
+                                button: MouseButton::Left,
+                                position: b,
+                                modifiers: m,
+                                click_count: 1,
+                            }));
                         }
                         ("shot", _) => {
                             shot(window, arg);
@@ -2747,7 +2752,11 @@ impl Root {
                     }
                     eprintln!("nook: NOOK_INPUT {step}");
                     window.refresh();
+                    rest
                 });
+                for e in rest.into_iter().flatten() {
+                    let _ = cx.update(|window, cx| window.dispatch_event(e, cx));
+                }
             }
         })
         .detach();

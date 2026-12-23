@@ -4,10 +4,11 @@
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use gpui_kit::base::{ElementExt as _, RangeHighlight, TextViewState};
+use gpui_kit::base::{ElementExt as _, RangeHighlight, TextSelectionScopeId, TextViewState};
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::text::TextView;
@@ -16,7 +17,8 @@ use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
     div, img, linear_color_stop, linear_gradient, point, prelude::*, rgb, rgba, AnyElement, App,
     BoxShadow, Context, Div, Entity, Focusable, Hsla, ImageSource, KeyDownEvent, KeyUpEvent,
-    MouseButton, RenderImage, ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
+    MouseButton, MouseDownEvent, PlatformInput, RenderImage, ScrollHandle, SharedString, Stateful,
+    Subscription, Task, Window,
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::look::{mix, Figure};
@@ -187,6 +189,51 @@ enum Turn {
     Go(Arc<Client>),
     Wait,
     Stop,
+}
+
+/// 最後按在哪一欄：選字只選這一欄，從內文拖到右邊的 Natasha 欄（或反過來）不會兩邊一起選到
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) enum Pane {
+    #[default]
+    Main,
+    Hers,
+}
+
+impl gpui_kit::Global for Pane {}
+
+impl Pane {
+    fn now(cx: &App) -> Pane {
+        cx.try_global().copied().unwrap_or_default()
+    }
+
+    /// 這一欄的字現在能不能選。gpui-kit 每次畫都把選字範圍設回預設的，所以是把另一欄移出去
+    pub(crate) fn scope(self, cx: &App) -> TextSelectionScopeId {
+        static OFF: LazyLock<TextSelectionScopeId> = LazyLock::new(TextSelectionScopeId::new);
+        if Pane::now(cx) == self {
+            TextSelectionScopeId::default()
+        } else {
+            *OFF
+        }
+    }
+
+    /// 在這一欄按下滑鼠。換欄：重畫了這一欄的字才選得到，所以畫完再把這一下送一次
+    pub(crate) fn press(self, e: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+        // 重送的那一下不再換欄：兩欄疊在一起也不會輪流搶
+        static AGAIN: AtomicBool = AtomicBool::new(false);
+        if Pane::now(cx) == self || AGAIN.load(Relaxed) {
+            return;
+        }
+        cx.set_global(self);
+        cx.stop_propagation();
+        window.refresh();
+        let e = e.clone();
+        window.defer(cx, move |window, cx| {
+            window.draw(cx).clear(cx);
+            AGAIN.store(true, Relaxed);
+            window.dispatch_event(PlatformInput::MouseDown(e), cx);
+            AGAIN.store(false, Relaxed);
+        });
+    }
 }
 
 impl Root {
@@ -1331,7 +1378,13 @@ impl Root {
         });
         let wheel = cx.listener(|r, _, _, _| r.natasha.away = true);
         // 在對話串裡選字：不是 Wiki 頁上選的
-        let unpick = cx.listener(|r, _, _, _| r.wiki_unpick());
+        let unpick = cx.listener(|r, e, window, cx| {
+            r.wiki_unpick();
+            // 她自己那頁沒有別欄
+            if r.section != Section::Natasha {
+                Pane::Hers.press(e, window, cx);
+            }
+        });
         let said = self.natasha_reading();
         let (follow, scroll) = (!self.natasha.away, &self.natasha.scroll);
         // src 是 None：你自己打的，網址照樣點得開；其他誰寫的都只開出處裡有的

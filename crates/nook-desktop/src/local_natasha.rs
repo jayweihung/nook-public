@@ -22,6 +22,7 @@ use nook_local::{synced, Index};
 
 use crate::local_say::{self, Now, Voice};
 use crate::local_wiki::LocalWiki;
+use crate::natasha::Pane;
 use crate::theme::{self, px, tx, Tokens};
 use crate::wiki::{svg_images, Body, Maths};
 use crate::Root;
@@ -405,6 +406,7 @@ impl LocalNatasha {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .capture_any_mouse_down(|e, window, cx| Pane::Hers.press(e, window, cx))
             .flex()
             .flex_col()
             .gap(px(12.))
