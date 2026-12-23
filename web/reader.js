@@ -66,6 +66,7 @@ function onKey(e) {
   if (mod && (e.key === "=" || e.key === "+")) return e.preventDefault(), setZoom(zoom + ZOOM.step);
   if (mod && e.key === "-") return e.preventDefault(), setZoom(zoom - ZOOM.step);
   if (on("#hlbar, input, textarea")) return; // 在打字，不當快捷鍵
+  if ((mod && e.key === "[") || (e.altKey && e.key === "ArrowLeft")) return e.preventDefault(), goBack();
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "ArrowLeft") turn(-1);
   if (e.key === "ArrowRight") turn(1);
@@ -141,9 +142,46 @@ function bookmarks(list) {
   drawSide();
 }
 function setHere(h) {
+  if (leaping && here && !sameSpot(here, h)) {
+    leaping = false;
+    if (from) trail.push(from);
+    landed = h;
+  }
+  if (trail.length && sameSpot(trail.at(-1), h)) trail.pop(); // 自己走回去了
   here = h;
   showBm();
+  showBack();
 }
+
+// ---- 跳走之後「回第 12 頁」：目錄、筆記、搜尋、底下那條、書內連結跳之前先叫 leap()，真的到了別頁才記 ----
+// 一直找下一個、翻目錄時路過的地方不記（跳到之後自己沒動過）；書內連結（link）一層一層記
+const trail = [];
+let spot = () => here; // PDF 捲動時多記捲到這一頁的哪裡
+let leaping = false;
+let from = null; // 這次從哪跳的；null 是路過的，不記
+let landed = null; // 上次跳到哪
+function leap(link) {
+  leaping = !!here;
+  from = here && (link || !landed || !sameSpot(landed, here)) ? spot() : null;
+}
+// 自己又動了：還沒跳成的不算。書頁 iframe 裡的在 down()、keydown 那邊
+const stay = () => (leaping = false);
+for (const t of ["pointerdown", "keydown", "wheel"]) document.addEventListener(t, stay, { capture: true, passive: true });
+function showBack() {
+  const at = trail.at(-1);
+  $("back").hidden = !at;
+  if (at) $("back").lastElementChild.textContent = kind === "epub" ? "回 " + at.pct + "%" : "回第 " + at.page + " 頁";
+}
+function goBack() {
+  const at = trail.pop();
+  if (!at) return;
+  stay();
+  landed = null;
+  jump(at);
+  showBack();
+}
+$("back").onclick = goBack;
+
 function showBm() {
   const on = !!here && bms.some((b) => sameSpot(b, here));
   $("bm").title = on ? "拿掉這一頁的書籤（B）" : "這一頁加書籤（B）";
@@ -241,7 +279,7 @@ function drawSide() {
   if ($("side").hidden) return;
   const list = $("sidelist");
   list.replaceChildren();
-  const go = (x) => () => jump(atOf(x));
+  const go = (x) => () => (leap(), jump(atOf(x)));
   const of = (tab) => [...marks.values()].filter((h) => !!(h.note && h.note.trim()) === (tab === "note"));
   for (const b of $("side").querySelectorAll("nav button")) {
     const { tab } = b.dataset;
@@ -526,7 +564,7 @@ function showPct(v, drag) {
   autoLeft = autoSec; // 翻了頁就重新倒數
 }
 $("seek").oninput = () => showPct(Number($("seek").value), true);
-$("seek").onchange = () => seekTo(Number($("seek").value));
+$("seek").onchange = () => (leap(), seekTo(Number($("seek").value)));
 $("seek").onpointerup = () => setTimeout(() => $("seek").blur(), 0); // 接著按 ←→ 是翻頁
 
 // ---- ⋯ 選單：全螢幕、匯出筆記、自動翻頁；窄的時候放不下的工具也收進來 ----
@@ -671,7 +709,7 @@ function drawToc() {
     }
     li.append(seen, t.label);
     if (i === cur) li.className = "cur";
-    const go = () => (tocGo(t), closeIfNarrow("toc"));
+    const go = () => (leap(), tocGo(t), closeIfNarrow("toc"));
     li.onclick = go;
     li.onkeydown = (e) => e.key === "Enter" && go();
     list.append(li);
@@ -746,6 +784,7 @@ function goHit(i) {
   hitAt = (Math.max(i, -1) + hits.length) % hits.length;
   hits.forEach((x, k) => x.li.classList.toggle("cur", k === hitAt));
   hits[hitAt].li.scrollIntoView({ block: "nearest" });
+  leap();
   findGo(hits[hitAt].h);
   showHits();
 }
@@ -1003,6 +1042,7 @@ let picked = () => !window.getSelection().isCollapsed;
 let hitMark = () => null;
 let press = null; // 手指、滑鼠按下去的地方
 function down(x, y, touch, target) {
+  stay();
   const c = scroller();
   if (!c || target.closest("aside, #hlbar, #lkcard, #menu, .mk")) return (press = null);
   press = {
@@ -1370,6 +1410,7 @@ async function openPdf(range) {
     if (!Array.isArray(explicit)) return;
     const ref = explicit[0];
     const index = typeof ref === "number" ? ref : await doc.getPageIndex(ref);
+    leap(true);
     show(index + 1);
   }
 
@@ -1442,7 +1483,16 @@ async function openPdf(range) {
   });
 
   turn = (d) => show(n + d);
-  jump = (at) => at.page && show(at.page);
+  spot = () => {
+    const b = scrolled && boxOf(n);
+    return b ? { page: n, y: (stage.scrollTop - b.el.offsetTop) / Math.max(1, b.el.offsetHeight) } : { page: n };
+  };
+  jump = (at) => {
+    if (!at.page) return;
+    show(at.page);
+    const b = scrolled && at.y != null && boxOf(at.page);
+    if (b) stage.scrollTop = b.el.offsetTop + at.y * b.el.offsetHeight;
+  };
   // 換了大小：捲動時留在同一頁的同一個地方
   const redraw = () => {
     if (!scrolled) return draw(boxes[0]).catch(() => {});
@@ -1707,7 +1757,7 @@ async function openEpub(buf) {
         const at = e.changedTouches ? e.changedTouches[0] : e;
         go(at.clientX + o.left, at.clientY + o.top, e);
       });
-    rendition.on("keydown", onKey);
+    rendition.on("keydown", (e) => (stay(), onKey(e)));
     on("touchstart", (x, y, e) => (e.touches.length > 1 ? (press = null) : down(x, y, true, e.target)));
     on("touchend", swipe);
     on("mousedown", (x, y, e) => {
@@ -1748,6 +1798,7 @@ async function openEpub(buf) {
       const item = book.spine.spineItems.find((s) => safeDecode(s.url) === path);
       if (item) {
         status("");
+        leap(true);
         return rendition.display(item.href + u.hash).catch(() => {});
       }
       return status("書裡沒有這一頁：" + clip(path, 200));
