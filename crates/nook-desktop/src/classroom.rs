@@ -32,6 +32,8 @@ use crate::{ui, Root, Section};
 
 #[derive(Default)]
 pub(crate) struct Classroom {
+    /// 正在播的老師的動畫
+    pub(crate) anim: Option<crate::anim::OpenAnim>,
     roster: Option<Roster>,
     courses: HashMap<String, Course>,
     mine: Vec<MineRow>,

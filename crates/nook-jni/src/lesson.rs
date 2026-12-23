@@ -107,6 +107,10 @@ impl Sitting {
             "items": [], "explain": explain(slide, picked, s.line),
             "fig": slide.figure.as_ref().is_some_and(|f| f.svg.is_some()),
             "what": slide.figure.as_ref().and_then(|f| f.what.as_ref()),
+            // 老師的動畫：按「播動畫」才開
+            "anim": slide.anim.as_ref().and_then(|a| {
+                Some(json!({ "url": crate::api().ok()?.media_url(&a.src)?, "caption": a.caption }))
+            }),
             "line": lines.get(s.line),
             // 講解控制列（#618）：第幾句、共幾句、暫停中（暫停時不念、不換句）
             "lineAt": s.line, "lines": lines.len(), "paused": s.paused,
@@ -657,6 +661,7 @@ mod tests {
     const LESSON: &str = r##"{"lesson":{"id":7,"title":"損益表","content":{"v":2,"goal":{"objective":"讀損益表"},
         "recap":[{"ask":"三張表？","answer":"損益","from":"k0"}],
         "points":[{"id":1,"no":1,"seg":1,"text":"營收 T_c","cells":[{"label":"是什麼","body":"一。二。"}],
+          "anim":{"id":2,"caption":"營收怎麼加","src":"/static/tutor_anim/a.mp4?sig=1"},
           "figure":{"tool":"plot","svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 40 20\"><rect width=\"40\" height=\"20\" fill=\"#fff\"/><text x=\"2\" y=\"15\">價</text></svg>"}}],
         "quiz":[{"id":9,"q":"哪個是營收","choices":["甲","乙"],"answer":1,"after":1,"why":"因為","hints":["不是",null]}],
         "next":{"reading":[{"book":"證券分析","key":"sa"},{"book":"刪了的","key":"x"}]},"books":{"sa":{"doc_id":31,"title":"證券分析","file_type":"epub"},"x":{"doc_id":null}}}}}"##;
@@ -740,6 +745,10 @@ mod tests {
         );
         let v = act("go", 2).unwrap();
         assert_eq!((&v["fig"], &v["items"]), (&json!(true), &json!([])));
+        assert_eq!(
+            v["anim"],
+            json!({"url": format!("{site}/static/tutor_anim/a.mp4?sig=1"), "caption": "營收怎麼加"})
+        );
         assert_eq!(
             v["head"],
             json!({"text": "營收 Tc", "spans": [[4, 5, "sub"]]})

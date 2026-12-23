@@ -159,6 +159,7 @@ impl Root {
         }
         self.classroom.mute = None;
         self.classroom.seat = None;
+        self.classroom.anim = None;
         self.classroom.ask_natasha = false;
         cx.notify();
     }
@@ -241,6 +242,7 @@ impl Root {
             return;
         }
         s.turn += 1;
+        self.classroom.anim = None;
         let finish = s.wants_finish();
         cx.notify();
         self.hand_open(cx);
@@ -1103,6 +1105,29 @@ impl Root {
                     .child(format!("（圖：{w}）")),
             );
         }
+        b = b.children(slide.anim.clone().map(|a| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    Button::new("seat-anim")
+                        .icon(Lucide::Play)
+                        .label("播動畫")
+                        .on_click(cx.listener({
+                            let a = a.clone();
+                            move |r, _, w, cx| r.open_anim(&a, w, cx)
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(tx(13.))
+                        .text_color(rgb(c.faint))
+                        .child(a.caption),
+                )
+        }));
         b.children(spoken(s, slide).filter(|_| caption).map(|w| {
             div()
                 .id("seat-lecture")

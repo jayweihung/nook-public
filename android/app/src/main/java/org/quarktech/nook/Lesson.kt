@@ -1,15 +1,21 @@
 package org.quarktech.nook
 
 import android.animation.ValueAnimator
+import android.app.Dialog
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
+import android.net.Uri
 import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -18,8 +24,10 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.MediaController
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.VideoView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -56,6 +64,8 @@ internal class Lesson(private val act: NookActivity) {
     private var drawnAt = -1
     private var main: ScrollView? = null
     private var words: TextView? = null
+    /** 正在播的老師的動畫 */
+    private var film: Dialog? = null
     /** 講解控制列（#618）：換句時只重畫這條 */
     private var ctl: LinearLayout? = null
     /** 講解那塊：換句時只重畫它，標出老師講到的那句（#762） */
@@ -131,7 +141,7 @@ internal class Lesson(private val act: NookActivity) {
         if (j == null) load()
     }
 
-    private fun begin(id: String?) { epoch++; quiet(save, again, poll, talk, handTick); hush(); rec?.stop(true); rec = null; hearing = false; mute = null; tutor = id; j = null; note = null; pic = null; askPics.clear(); drawnAt = -1; answer.clear(); handQ?.setText("") }
+    private fun begin(id: String?) { epoch++; film?.dismiss(); quiet(save, again, poll, talk, handTick); hush(); rec?.stop(true); rec = null; hearing = false; mute = null; tutor = id; j = null; note = null; pic = null; askPics.clear(); drawnAt = -1; answer.clear(); handQ?.setText("") }
 
     fun close() {
         begin(null)
@@ -145,6 +155,7 @@ internal class Lesson(private val act: NookActivity) {
 
     fun pause() {
         front = false
+        film?.dismiss()
         micUp(true)
         quiet(save, again, poll, talk, handTick)
         hush()
@@ -644,6 +655,10 @@ internal class Lesson(private val act: NookActivity) {
             }
         }) }
         figure(this, v, wide)
+        v.optJSONObject("anim")?.let { a ->
+            addView(row(pill("播動畫", false) { playFilm(a) }))
+            str(a, "caption")?.let { addView(text(it, 13f, ink("faint"))) }
+        }
         str(v, "line")?.let { w ->
             addView(View(act).apply { setBackgroundColor(ink("rule")) }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1)))
             words = text("老師：$w", 14f, ink("faint")).apply {
@@ -696,6 +711,40 @@ internal class Lesson(private val act: NookActivity) {
             isHorizontalScrollBarEnabled = false
             addView(row(*Array(l.length()) { i -> pill(l.getString(i), t.optInt("graded", -1) == i) { tap("grade", i) } }))
         })
+    }
+
+    /** 老師的動畫：蓋滿畫面放一段沒有聲音的短片，點一下出控制列；離開 App、換課就關 */
+    private fun playFilm(a: JSONObject) {
+        film?.dismiss()
+        val video = VideoView(act)
+        val lost = text("這段動畫播不出來，關掉再按一次試試", 15f, Color.WHITE).apply { visibility = View.GONE }
+        val page = LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            setOnApplyWindowInsetsListener { v, i -> v.setPadding(i.systemWindowInsetLeft, i.systemWindowInsetTop, i.systemWindowInsetRight, i.systemWindowInsetBottom); i }
+            addView(LinearLayout(act).apply {
+                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(8), dp(16), dp(8))
+                addView(act.iconButton(R.drawable.ic_x, "關掉動畫", Color.WHITE) { film?.dismiss() })
+                addView(text(a.optString("caption"), 15f, Color.WHITE), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            })
+            addView(FrameLayout(act).apply {
+                addView(video, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
+                addView(lost, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        }
+        val d = Dialog(act, android.R.style.Theme_Black_NoTitleBar).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            setContentView(page)
+            window?.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+            window?.setLayout(MATCH_PARENT, MATCH_PARENT)
+            setOnDismissListener { video.stopPlayback(); if (film === this) film = null }
+        }
+        film = d
+        video.setAudioFocusRequest(AudioManager.AUDIOFOCUS_NONE) // 沒有聲音，不搶老師念稿、音樂的
+        // 網址有簽章，不寫 log
+        video.setOnErrorListener { _, _, _ -> video.visibility = View.GONE; lost.visibility = View.VISIBLE; true }
+        video.setMediaController(MediaController(d.context).apply { setAnchorView(video) })
+        video.setVideoURI(Uri.parse(a.optString("url")))
+        d.show(); video.start()
     }
 
     /** 後端算好的圖：Rust 轉成點陣圖（背景做）；沒有圖就寫它畫什麼 */

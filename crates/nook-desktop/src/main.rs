@@ -2,6 +2,7 @@
 //! 左側欄（書庫、影音、Wiki、熱門、Natasha）、中間內容、右邊 Natasha 欄。第 1 步：書庫和閱讀器；熱門清單和報告。
 //! 測試時可以用 `NOOK_WINDOW=寬x高` 開固定大小的視窗，而且不搶焦點（截圖用）。
 
+mod anim;
 mod anna;
 mod bigfig;
 mod catalog;
@@ -316,6 +317,7 @@ struct Root {
     chip: chip::Chip,
     _player_inbox: Task<()>,
     _video_inbox: Task<()>,
+    _anim_inbox: Task<()>,
     _link_inbox: Task<()>,
     _gone_inbox: Task<()>,
     _opened_inbox: Task<()>,
@@ -396,6 +398,15 @@ impl Root {
         let _player_inbox = cx.spawn(async move |this, cx| {
             while let Ok(m) = player.recv().await {
                 if this.update(cx, |r, cx| r.on_player(m, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        // 上課頁老師的動畫
+        let anim = web::anim_inbox();
+        let _anim_inbox = cx.spawn(async move |this, cx| {
+            while let Ok(m) = anim.recv().await {
+                if this.update(cx, |r, cx| r.on_anim(m, cx)).is_err() {
                     break;
                 }
             }
@@ -489,6 +500,7 @@ impl Root {
             chip: chip::Chip::default(),
             _player_inbox,
             _video_inbox,
+            _anim_inbox,
             _link_inbox,
             _gone_inbox,
             _opened_inbox,
@@ -922,6 +934,7 @@ impl Root {
         match kind {
             web::Kind::Player => return self.player_gone(cx),
             web::Kind::Video => self.video_gone(cx),
+            web::Kind::Anim => self.anim_lost("動畫當掉了，關掉再按一次試試", cx),
             web::Kind::Reader => {
                 if let Some(book) = self.reading.as_mut().filter(|b| b.status.is_none()) {
                     book.gone = true;
@@ -972,6 +985,7 @@ impl Root {
             }
             (web::Kind::Player, false) => self.player_failed(),
             (web::Kind::Video, false) => self.video_lost(web::NO_PAGE, cx),
+            (web::Kind::Anim, false) => self.anim_lost(web::NO_PAGE, cx),
             (_, true) => {}
         }
         cx.notify();
@@ -2046,6 +2060,10 @@ impl Render for Root {
             || palette.is_some()
             || whats_new.is_some()
             || big_fig.is_some();
+        if self.section != Section::Classroom {
+            self.classroom.anim = None;
+        }
+        let anim = self.anim_view(covered, cx);
         let show_video = in_hot && video.is_some_and(|v| !v.blocked) && !covered;
         let show_web = ((in_library && self.reading.as_ref().is_some_and(|b| b.status.is_none()))
             || report.is_some_and(|r| r.status.is_none()))
@@ -2430,6 +2448,7 @@ impl Render for Root {
             // 按住說話的鍵先攔（輸入框有焦點也算）
             .capture_key_down(cx.listener(|r, ev: &gpui_kit::KeyDownEvent, _, cx| {
                 if bigfig::key(ev, cx)
+                    || r.anim_key(ev, cx)
                     || r.whats_new_key(ev, cx)
                     || r.wiki_queue_key(ev, cx)
                     || r.natasha_key_down(ev, cx)
@@ -2503,6 +2522,7 @@ impl Render for Root {
                         .child(overlay(div()).left_0().child(self.sidebar(t, false, cx)))
                     })
                     .children(self.split_watch(cx))
+                    .children(anim)
                     .children(podcasts)
                     .children(anna)
                     .children(wiki_queue)

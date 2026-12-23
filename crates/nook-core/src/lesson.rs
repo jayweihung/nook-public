@@ -204,6 +204,13 @@ pub struct AnimIn {
     pub poster: Option<String>,
 }
 
+/// 桌面播動畫那一頁（anim.html，只放一個 `<video>`）的 CSP：同影音的播放器，多准自己的樣式檔
+pub const ANIM_CSP: &str = if cfg!(debug_assertions) {
+    "default-src 'none'; script-src 'self'; style-src 'self'; media-src https: http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+} else {
+    "default-src 'none'; script-src 'self'; style-src 'self'; media-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+};
+
 /// 算好、有網址的動畫（沒算好的後端給 null 或沒有 src）
 #[derive(Debug, Clone, PartialEq)]
 pub struct Anim {

@@ -5,6 +5,7 @@
 //! 熱門報告走 `nook://app/report/<名字>`：只回 App 記憶體裡正在看的那一份（[`set_report`]），不寫磁碟，header 帶 REPORT_CSP。
 //! 頁面和 App 之間的規則（CSP、bridge 訊息、`/book/` 的 Range）在 nook-core 的 reader，跟 Android 共用；這裡只放 wry 的部分。
 //! 影音的聲音另開一頁 `nook://app/player.html`（[`Kind::Player`]，不顯示，CSP 是 nook-core 的 media::PLAYER_CSP）。
+//! 上課頁老師的動畫另開一頁 `nook://app/anim.html`（[`Kind::Anim`]，跟播放器共用 player.js，CSP 是 nook-core 的 lesson::ANIM_CSP）。
 //! 熱門影片在 App 裡播另開一頁 `nook://app/yt.html`（[`Kind::Video`]）：只放 nocookie 的嵌入播放器，網址 Rust 組（[`set_video`]），
 //! CSP 是 nook-core 的 trend::YT_CSP；資料不存磁碟（incognito），關掉頁面、登出就沒了（#534 審查和資安審查）。
 //! Linux 桌面版不支援：`Page` 開不出來，`open` 什麼都不做。
@@ -16,6 +17,7 @@ use std::sync::{Mutex, OnceLock};
 
 use gpui_kit::{App, Bounds, Pixels, Window};
 use nook_core::cache::{self, BookCache};
+use nook_core::lesson::ANIM_CSP;
 use nook_core::media::{self, PlayerMsg, PLAYER_CSP};
 use nook_core::reader::{self, Msg, NoteChange, BOOK_CSP, CSP, REPORT_CSP};
 use nook_core::trend::{self, YtMsg, YT_CSP};
@@ -54,6 +56,22 @@ fn player_chan() -> &'static (
 
 pub fn player_inbox() -> async_channel::Receiver<PlayerMsg> {
     player_chan().1.clone()
+}
+
+/// 動畫頁送來的（格式跟播放器頁一樣）
+fn anim_chan() -> &'static (
+    async_channel::Sender<PlayerMsg>,
+    async_channel::Receiver<PlayerMsg>,
+) {
+    static C: OnceLock<(
+        async_channel::Sender<PlayerMsg>,
+        async_channel::Receiver<PlayerMsg>,
+    )> = OnceLock::new();
+    C.get_or_init(async_channel::unbounded)
+}
+
+pub fn anim_inbox() -> async_channel::Receiver<PlayerMsg> {
+    anim_chan().1.clone()
 }
 
 /// 影片頁送來的（已照白名單檢查過）
@@ -133,12 +151,13 @@ pub const NO_PAGE: &str = if cfg!(windows) {
     "打不開，重開 Nook 再試"
 };
 
-/// 視窗裡的哪一頁：閱讀器（書、報告，顯示出來）、播放器（影音的聲音，一直藏著）、熱門影片
+/// 視窗裡的哪一頁：閱讀器（書、報告，顯示出來）、播放器（影音的聲音，一直藏著）、熱門影片、上課頁老師的動畫
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Reader,
     Player,
     Video,
+    Anim,
 }
 
 /// 播放器頁
@@ -165,6 +184,16 @@ const FILES: &[(&str, &[u8], &str)] = &[
         "player.js",
         include_bytes!("../../../../web/player.js"),
         "text/javascript; charset=utf-8",
+    ),
+    (
+        "anim.html",
+        include_bytes!("../../../../web/anim.html"),
+        "text/html; charset=utf-8",
+    ),
+    (
+        "anim.css",
+        include_bytes!("../../../../web/anim.css"),
+        "text/css; charset=utf-8",
     ),
     (
         "yt.js",
@@ -335,6 +364,8 @@ fn report_html(uri: &str) -> Option<String> {
 }
 
 /// 影片頁的樣板（`{{src}}`、`{{id}}` 換成核過的），不在 [`FILES`]：要先 [`set_video`] 才有頁面
+/// 上課頁老師的動畫
+pub const ANIM: &str = "nook://app/anim.html";
 const YT_HTML: &str = include_str!("../../../../web/yt.html");
 
 /// 影片頁網址（Windows、測試；Mac 改掛 [`VIDEO_PAGE`]）
@@ -422,6 +453,8 @@ fn nav_allowed(url: &str, main: bool, kind: Kind) -> bool {
         (Kind::Reader, false) => url == SRCDOC,
         (Kind::Player, true) => path_of(url, PAGE) == Some("player.html"),
         (Kind::Player, false) => false,
+        (Kind::Anim, true) => path_of(url, PAGE) == Some("anim.html"),
+        (Kind::Anim, false) => false,
         (Kind::Video, true) => is_video_page(url),
         // YouTube 頁面裡的空白框架（about:blank、about:srcdoc）只在影片頁放行；其他 about:、data:、javascript: 照擋
         (Kind::Video, false) => trend::embed_allowed(url) || url == "about:blank" || url == SRCDOC,
@@ -594,8 +627,8 @@ fn configure(b: wry::WebViewBuilder, kind: Kind) -> wry::WebViewBuilder {
             new_window(&url, kind);
             wry::NewWindowResponse::Deny
         })
-        // 影片頁的 YouTube storage 不存磁碟、跟閱讀器分開：頁面關掉（關影片、登出）就沒了
-        .with_incognito(kind == Kind::Video)
+        // 影片頁的 YouTube storage、老師的動畫不存磁碟、跟閱讀器分開：頁面關掉（關影片、登出）就沒了
+        .with_incognito(matches!(kind, Kind::Video | Kind::Anim))
         .with_visible(false)
         .with_focused(false)
         .with_devtools(cfg!(debug_assertions))
@@ -604,6 +637,7 @@ fn configure(b: wry::WebViewBuilder, kind: Kind) -> wry::WebViewBuilder {
     match kind {
         Kind::Reader => b.with_url(page_url(&start_url(), PAGE)),
         Kind::Player => b.with_url(page_url(PLAYER, PAGE)),
+        Kind::Anim => b.with_url(page_url(ANIM, PAGE)),
         // Mac 建好後由 macos.rs 用 loadHTMLString 掛到 https 的 base URL，這裡不載
         // yt.js 只注入主框架（YouTube 的子框架沒有），頁面的 CSP 管不到注入的腳本
         Kind::Video if cfg!(target_os = "macos") => b.with_initialization_script_for_main_only(
@@ -687,6 +721,9 @@ fn respond(
         None => match asset(uri) {
             Some((body, mime)) if path_of(uri, "nook://app/") == Some("player.html") => {
                 (200, body.into(), mime, PLAYER_CSP)
+            }
+            Some((body, mime)) if path_of(uri, "nook://app/") == Some("anim.html") => {
+                (200, body.into(), mime, ANIM_CSP)
             }
             Some((body, mime)) => (200, body.into(), mime, CSP),
             None => (
@@ -787,6 +824,16 @@ fn on_message(kind: Kind, from: &str, body: &str) {
                 from.chars().take(80).collect::<String>(),
                 body.len()
             ),
+        }
+        return;
+    }
+    // 動畫頁也一樣：只收那一頁的 anim.html 送的
+    if kind == Kind::Anim {
+        match media::parse_player_msg(body).filter(|_| path_of(from, PAGE) == Some("anim.html")) {
+            Some(m) => {
+                let _ = anim_chan().0.try_send(m);
+            }
+            None => eprintln!("nook: 丟掉動畫頁不認得的訊息（{} byte）", body.len()),
         }
         return;
     }
@@ -1079,6 +1126,33 @@ mod tests {
         }
         assert!(!report_link(None, &here, to, Kind::Reader));
         assert!(!report_link(None, "", to, Kind::Reader));
+    }
+
+    #[test]
+    fn anim_page_navigation() {
+        const A: Kind = Kind::Anim;
+        let page = page_url(ANIM, PAGE);
+        assert!(nav_allowed(&page, true, A) && !nav_allowed(&page, false, A));
+        for bad in [
+            format!("{PAGE}reader.html"),
+            format!("{PAGE}player.html"),
+            format!("{PAGE}book/1"),
+            format!("{page}/x"),
+            VIDEO_PAGE.0.into(),
+            "https://example.com/a.mp4".into(),
+            "about:blank".into(),
+            SRCDOC.into(),
+            "data:text/html,x".into(),
+        ] {
+            assert!(
+                !nav_allowed(&bad, true, A) && !nav_allowed(&bad, false, A),
+                "{bad} 應該擋"
+            );
+        }
+        // 別的頁不能開動畫頁
+        for kind in [Kind::Reader, Kind::Player, Kind::Video] {
+            assert!(!nav_allowed(&page, true, kind) && !nav_allowed(&page, false, kind));
+        }
     }
 
     #[test]

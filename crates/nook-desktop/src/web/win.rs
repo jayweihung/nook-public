@@ -61,6 +61,7 @@ fn build(hwnd: NonZeroIsize, kind: super::Kind) -> Result<super::Page, String> {
         super::Kind::Player => "WebView2-player",
         // 影片頁是 InPrivate（configure 的 with_incognito），這個資料夾只放瀏覽器自己的東西
         super::Kind::Video => "WebView2-video",
+        super::Kind::Anim => "WebView2-anim",
     };
     let mut context = WebContext::new(Some(PathBuf::from(base).join("Nook").join(dir)));
     let web = super::configure(WebViewBuilder::new_with_web_context(&mut context), kind)
