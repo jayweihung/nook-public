@@ -29,7 +29,7 @@ const WORD_GAP: f32 = 12.;
 /// 捲動區左右各多出這麼寬，卡片的影子才不會被切掉
 const BLEED: f32 = 8.;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Tab {
     #[default]
     Video,
@@ -39,7 +39,7 @@ pub(crate) enum Tab {
 
 #[derive(Default)]
 pub(crate) struct Study {
-    tab: Tab,
+    pub(crate) tab: Tab,
     /// 單字庫；None 是還沒拿到
     words: Option<Vec<VocabWord>>,
     /// 篩過留下的（words 的位置）；搜尋字、來源、清單變了重算
@@ -102,6 +102,13 @@ impl Root {
             }
         });
         self.media.study.search = Some((q, sub));
+    }
+
+    /// 開 App 接回上次的分頁
+    pub(crate) fn study_go(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        if tab != Tab::Video {
+            self.set_tab(tab, cx);
+        }
     }
 
     fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {

@@ -145,14 +145,22 @@ internal class Lesson(private val act: NookActivity) {
 
     fun open(id: String) { begin(id); act.render(); load() }
 
-    /** Activity 重建（摺疊換螢幕）：Rust 那邊還在就接著上，不在就重拿（進度在後端） */
-    fun restore(id: String) {
+    /** Activity 重建（摺疊換螢幕）：Rust 那邊還在就接著上，不在就重拿（進度在後端）。cold：關掉再開，老師先停著，按「繼續講」才念 */
+    fun restore(id: String, cold: Boolean) {
         begin(id)
-        j = view()?.takeIf { it.optString("tutor") == id }
+        still = cold
+        j = view()?.takeIf { it.optString("tutor") == id }?.let(::stay)
         if (j == null) load()
     }
 
-    private fun begin(id: String?) { epoch++; film?.dismiss(); quiet(save, again, poll, talk, handTick); hush(); rec?.stop(true); rec = null; hearing = false; mute = null; tutor = id; j = null; note = null; pic = null; askPics.clear(); drawnAt = -1; answer.clear(); handQ?.setText("") }
+    private var still = false
+    private fun stay(v: JSONObject): JSONObject {
+        if (!still || v.has("error")) return v
+        still = false
+        return if (v.optBoolean("paused")) v else NativeNook.lessonDo("pause", 0)?.let(::JSONObject) ?: v
+    }
+
+    private fun begin(id: String?) { epoch++; film?.dismiss(); quiet(save, again, poll, talk, handTick); hush(); rec?.stop(true); rec = null; hearing = false; mute = null; still = false; tutor = id; j = null; note = null; pic = null; askPics.clear(); drawnAt = -1; answer.clear(); handQ?.setText("") }
 
     fun close() {
         begin(null)
@@ -191,7 +199,8 @@ internal class Lesson(private val act: NookActivity) {
         if (note != null) { note = null; j = null; fill() }
         work({ NativeNook.lessonLoad(id) }) {
             pic = null; drawnAt = -1
-            take(it)
+            // 接回來的這堂已經沒了：回課表
+            if (still && it.optBoolean("gone")) { close(); act.toast("上次那堂課打不開了：${it.optString("error")}") } else take(stay(it))
         }
     }
 

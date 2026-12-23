@@ -282,7 +282,8 @@ pub struct Look {
     pub text: TextSize,
     /// 整個畫面放大幾 %
     pub zoom: u32,
-    /// 打開 App 回到上次那頁（關掉是到書庫）
+    /// 打開 App 回到上次關掉時的地方（關掉是到書庫）。以前叫 `reopen`、預設關：換了名字，舊檔裡沒人選過的「關」就不算
+    #[serde(rename = "resume")]
     pub reopen: bool,
     /// 上次在哪頁；字是各 App 自己的，不認得就到書庫
     pub last: String,
@@ -303,7 +304,7 @@ impl Default for Look {
             light: "nook-light".into(),
             text: TextSize::Medium,
             zoom: 100,
-            reopen: false,
+            reopen: true,
             last: String::new(),
             notify: true,
             voice: true,
@@ -423,21 +424,21 @@ mod tests {
         let mut l = Look::default();
         l.zoom_by(2);
         l.text = TextSize::Large;
-        (l.reopen, l.notify, l.figure) = (true, false, Figure::Off);
+        (l.reopen, l.notify, l.figure) = (false, false, Figure::Off);
         l.save(&p).unwrap();
         assert_eq!(Look::load(&p), l);
         for _ in 0..30 {
             l.zoom_by(1);
         }
         assert_eq!(l.zoom, ZOOM_MAX);
-        std::fs::write(&p, r#"{"zoom":9000,"mode":"dark"}"#).unwrap();
+        std::fs::write(&p, r#"{"zoom":9000,"mode":"dark","reopen":false}"#).unwrap();
         let got = Look::load(&p);
         assert_eq!(
             (got.zoom, got.mode, got.text),
             (ZOOM_MAX, Mode::Dark, TextSize::Medium)
         );
-        // 舊版存的檔沒有新的幾項：照預設（會通知、會念、畫人物）
-        assert!(got.notify && got.voice && !got.reopen && got.figure == Figure::Fine);
+        // 舊版存的檔沒有新的幾項：照預設（會通知、會念、畫人物、回到上次的地方；以前的 reopen 不算）
+        assert!(got.notify && got.voice && got.reopen && got.figure == Figure::Fine);
         std::fs::write(&p, "壞掉").unwrap();
         assert_eq!(Look::load(&p), Look::default());
         let _ = std::fs::remove_file(&p);

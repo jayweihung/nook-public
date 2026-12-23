@@ -157,14 +157,14 @@ internal class Hot(private val act: NookActivity) {
     fun resume() { act.ui.removeCallbacks(tick); act.ui.post(tick) }
     fun pause() {
         act.ui.removeCallbacks(tick)
+        if (web != null) take(JSONObject(NativeNook.trendDo(op("pause")))) // 影片看到哪先記
         if (act.signedIn) { act.ui.removeCallbacks(flushSoon); online("flush") }
     }
 
-    /** 退到背景：影片先停、位置先記；回來接著播。聽歌也一樣（站長在 Herdr 手機版說過先不要背景播） */
+    /** 退到背景：影片先停（位置 pause 記了）；回來接著播。聽歌也一樣（站長在 Herdr 手機版說過先不要背景播） */
     fun background(on: Boolean) {
         val w = web ?: return
         w.evaluateJavascript("window.nookSet && window.nookSet({hold: $on})", null)
-        if (on) take(JSONObject(NativeNook.trendDo(op("pause"))))
     }
 
     /** 問 Natasha 時影片先停，不跟她搶聲音 */
@@ -696,6 +696,14 @@ internal class Hot(private val act: NookActivity) {
         (web ?: newWeb()).loadDataWithBaseURL("$YT/", j.optString("html"), "text/html", "utf-8", null)
         go("view")
         online("extra", "id" to id) { act.ui.post { repaint() } }
+    }
+
+    /** 畫面重建（換深淺色、字大小）、關掉再開：開著的影片記下來，建好後從同一秒接回；cold 是關掉再開，一律停著 */
+    fun save(out: android.os.Bundle) { if (web != null) out.putBoolean("video", watching) }
+    fun reopen(big: Boolean, cold: Boolean) {
+        val j = take(JSONObject(NativeNook.trendDo(op("reopen", "cold" to cold)))) ?: return
+        if (!j.has("html")) return // 沒有那支了
+        watching = big; show(j); act.render()
     }
 
     private fun closeVideo() {

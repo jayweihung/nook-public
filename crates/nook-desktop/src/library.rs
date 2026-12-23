@@ -35,20 +35,25 @@ pub struct Opened {
     pub missing: Option<String>,
 }
 
+/// 開不了的原因；true 是這本不在了、看不到了
+type Failed = (String, bool);
+
 /// 背景跑：快取沒有就下載，再拿進度、劃線、書籤（這幾個拿不到不擋開書）
-pub fn fetch(api: &Client, id: u64, kind: BookKind, seen: &Got) -> Result<Opened, String> {
-    let cache = web::books().ok_or("開不了書的快取")?;
+pub fn fetch(api: &Client, id: u64, kind: BookKind, seen: &Got) -> Result<Opened, Failed> {
+    let cache = web::books().ok_or(("開不了書的快取".into(), false))?;
     if cache.get(id).is_none() {
         let mut part = cache
             .begin(id, kind)
-            .map_err(|e| format!("存不了書：{e}"))?;
+            .map_err(|e| (format!("存不了書：{e}"), false))?;
         let got = api
             .download_book(id as i64, &mut part, MAX_BOOK_BYTES, seen)
-            .map_err(|e| format!("下載失敗：{e}"))?;
+            .map_err(|e| (format!("下載失敗：{e}"), e.gone()))?;
         if kind != kind_of(got) {
-            return Err("書檔的格式跟書庫寫的不一樣".into());
+            return Err(("書檔的格式跟書庫寫的不一樣".into(), false));
         }
-        cache.commit(part).map_err(|e| format!("存不了書：{e}"))?;
+        cache
+            .commit(part)
+            .map_err(|e| (format!("存不了書：{e}"), false))?;
     }
     let (at, keep, lost) = place::open(api, cache, id, kind);
     let notes = api.annotations(id as i64);

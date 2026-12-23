@@ -565,7 +565,7 @@ impl Root {
                     .child(label("打開 Nook 時", None, t))
                     .child(segments(
                         "start",
-                        [("到館藏", false), ("回上次那頁", true)],
+                        [("到館藏", false), ("回上次的地方", true)],
                         l.reopen,
                         |l, v| l.reopen = v,
                         t,

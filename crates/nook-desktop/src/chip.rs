@@ -355,8 +355,13 @@ impl Root {
         .detach();
     }
 
+    /// 開著的檔
+    pub(crate) fn chip_path(&self) -> Option<PathBuf> {
+        self.chip.cur.as_ref().map(|d| d.path().to_owned())
+    }
+
     /// 背景讀檔，照副檔名分給波形、版圖、電路圖；好了換成這個檔（勾選、縮放從頭來）
-    fn chip_open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    pub(crate) fn chip_open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if self.chip.loading {
             return;
         }

@@ -89,6 +89,7 @@ import org.json.JSONObject
 import org.quarktech.auth.KeyVault
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.TimeZone
 import java.util.concurrent.Executors
@@ -507,6 +508,8 @@ class NookActivity : Activity() {
     /** 開著的那本（書架的那筆） */
     private var reading: JSONObject? = null
     private var readNote: String? = null
+    /** 關掉再開時接回來的那本（id） */
+    private var bookBack: Long? = null
     private var openLine: TextView? = null // 打開中那句：下載時就地換成收到多少，不整頁重畫
     private var readFrom: String? = null
     /** 閱讀器全螢幕：系統列、App 的標題列收起來（頁面 ⋯ 選單切換，返回鍵離開） */
@@ -585,6 +588,14 @@ class NookActivity : Activity() {
 
     override fun onSaveInstanceState(out: Bundle) {
         super.onSaveInstanceState(out)
+        savePlace(out)
+    }
+
+    /** 現在在哪：畫面重建、關掉再開都照這份回來 */
+    private fun savePlace(out: Bundle) {
+        hot.save(out)
+        ep?.takeIf { it.has("url") }?.let { out.putString("ep", JSONObject().put("id", it.optString("id")).put("title", it.optString("title")).toString()) }
+        out.putInt("natFrom", natFrom)
         if (tab == 5) out.putInt("settings", scrolledTo["設定"] ?: 0)
         if (tab == 6) out.putString("lesson", classroom.lesson.tutor)
         out.putInt("tab", tab); out.putBoolean("natDock", natDock); out.putBoolean("natMoved", natMoved); if (natSheet) out.putString("natSheet", natSheetAt)
@@ -594,6 +605,34 @@ class NookActivity : Activity() {
         out.putFloat("wikiY", wikiBackTo ?: wikiWeb?.let { it.scrollY / wikiFull(it) } ?: 0f)
         out.putStringArrayList("wikiTrail", wikiTrail); out.putInt("wikiFrom", wikiFrom); out.putInt("wikiFromAt", wikiFromAt)
         out.putInt("study", study)
+    }
+
+    /** 關掉 App（滑掉、更新）前最後在哪；設定頁不算，留著進設定前那份。登出就刪 */
+    private val placeFile get() = File(noBackupFilesDir, "place.json")
+
+    private fun keepPlace() {
+        if (!signedIn || tab == 5) return
+        val b = Bundle().also(::savePlace)
+        val j = JSONObject()
+        @Suppress("DEPRECATION")
+        for (k in b.keySet()) j.put(k, b.get(k).let { if (it is List<*>) JSONArray(it) else it })
+        try { placeFile.writeText(j.toString()) } catch (e: IOException) { Log.w(TAG, "上次在哪沒存到：$e") }
+    }
+
+    /** 拿出來就刪：萬一接回去的那頁讓 App 當掉，再開就不接了 */
+    private fun lastPlace(): Bundle? {
+        val j = try { JSONObject(placeFile.readText()) } catch (e: Exception) { null }
+        placeFile.delete()
+        if (j == null || !look.getBoolean("reopen")) return null
+        return Bundle().apply {
+            for (k in j.keys()) when (val v = j.get(k)) {
+                is Boolean -> putBoolean(k, v)
+                is String -> putString(k, v)
+                is JSONArray -> putStringArrayList(k, ArrayList((0 until v.length()).map(v::getString)))
+                is Number -> if (k == "wikiY") putFloat(k, v.toFloat()) else putInt(k, v.toInt())
+            }
+            remove("saveBookOf") // 選存檔位置的畫面已經不在了
+        }
     }
 
     private fun wikiFont(): Int {
@@ -651,10 +690,11 @@ class NookActivity : Activity() {
             if (k != null || !leaving && !getSharedPreferences(KEY_PREFS, MODE_PRIVATE).contains("ct"))
                 signedIn = NativeNook.setToken(site, k) == null && k != null
         }
-        natDock = b?.getBoolean("natDock") == true
-        natMoved = b?.getBoolean("natMoved") == true
+        val at = b ?: if (signedIn) lastPlace() else null
+        natDock = at?.getBoolean("natDock") == true
+        natMoved = at?.getBoolean("natMoved") == true
         b?.getInt("settings", -1)?.takeIf { it >= 0 }?.let { tab = 5; scrolledTo["設定"] = it }
-        if (signedIn) b?.getString("lesson")?.let { tab = 6; classroom.lesson.restore(it) } // 摺疊換螢幕：接著上
+        if (signedIn) at?.getString("lesson")?.let { tab = 6; classroom.lesson.restore(it, b == null) } // 摺疊換螢幕、關掉再開：接著上
         render()
         edgeToEdge() // insetsController 要等 setContentView 建好 decor view
         linkBack(intent)
@@ -662,22 +702,26 @@ class NookActivity : Activity() {
         if (b == null) whatsNewOnStart() // 摺疊換螢幕、換深淺色重建時不再跳
         if (signedIn) {
             loadShelf()
-            // 系統換深淺色、字大小會重建 Activity：回到原本的分頁、那本書、那頁 Wiki（設定頁、上課在上面接了）
-            if (b != null) {
+            // 系統換深淺色、字大小會重建 Activity，或關掉再開：回到原本的分頁、那本書、那頁 Wiki（設定頁、上課在上面接了）
+            if (at != null) {
                 keepTab = true
-                b.getStringArrayList("wikiTrail")?.let(wikiTrail::addAll)
-                b.getString("wiki")?.let { openWiki(it, false); wikiBackTo = b.getFloat("wikiY").takeIf { y -> y > 0f } }
-                b.getString("book")?.let { readFull = b.getBoolean("readFull"); openBook(JSONObject(it), b.getString("bookFrom")) }
-                b.getInt("tab", -1).takeIf { it in ORDER && it != 5 && it != 6 && it != tab }?.let(::goTab)
-                if (reading != null) bookTab = b.getInt("bookTab", -1)
-                wikiFrom = b.getInt("wikiFrom", -1); wikiFromAt = b.getInt("wikiFromAt") // goTab 會清掉
+                at.getStringArrayList("wikiTrail")?.let(wikiTrail::addAll)
+                at.getString("wiki")?.let { openWiki(it, false); wikiBackTo = at.getFloat("wikiY").takeIf { y -> y > 0f } }
+                at.getString("book")?.let { readFull = at.getBoolean("readFull"); openBook(JSONObject(it), at.getString("bookFrom")); if (b == null) bookBack = reading?.optLong("id") }
+                at.getInt("tab", -1).takeIf { it in ORDER && it != 5 && it != 6 && it != tab }?.let(::goTab)
+                if (reading != null) bookTab = at.getInt("bookTab", -1)
+                wikiFrom = at.getInt("wikiFrom", -1); wikiFromAt = at.getInt("wikiFromAt") // goTab 會清掉
                 if (wikiFrom >= 0) render()
-                if (tab == 1) studyBack(b.getInt("study"))
+                if (tab == 1) studyBack(at.getInt("study"))
+                natFrom = at.getInt("natFrom") // goTab(4) 記成館藏了
+                if (signedIn && at.containsKey("video")) hot.reopen(at.getBoolean("video"), b == null)
+                // 服務已經沒在播了：那集停在上次聽到的地方
+                if (signedIn && NativeNook.mediaNow() == null) at.getString("ep")?.let { openEpisode(JSONObject(it), hold = true) }
                 // 分頁、書都接回來了才放：她原本浮在這一頁就再浮著
-                b.getString("natSheet")?.takeIf { it == natPlace() }?.let { natSheet = true; natSheetAt = it; render() }
+                at.getString("natSheet")?.takeIf { it == natPlace() }?.let { natSheet = true; natSheetAt = it; render(); natOpen() }
             }
             if (fake != null && intent.hasExtra("anna")) anna.open()
-            if (b == null && look.getBoolean("reopen")) look.getString("last").toIntOrNull()?.takeIf { it in ORDER && it != 5 }?.let(::goTab)
+            if (at == null && look.getBoolean("reopen")) look.getString("last").toIntOrNull()?.takeIf { it in ORDER && it != 5 }?.let(::goTab)
         }
         // 登出途中被殺掉：人物模型（授權不可再散佈）可能還在，沒登入就刪（審查 b53d77b）
         else drawer.execute { NativeNook.avatarForget(File(noBackupFilesDir, "natasha").path) }
@@ -701,7 +745,10 @@ class NookActivity : Activity() {
         keepTab = false // 只管重建後第一次回前景
         if (ep != null) withCtl { c ->
             // 服務已經停了（沒在播時被系統收掉，位置停下時存過）：那集不算開著
-            if (c.mediaItemCount == 0 && ep?.has("url") == true) { ep = null; net.execute { NativeNook.mediaStop(-1, -1) }; render() } else syncControls()
+            val gone = ep?.takeIf { c.mediaItemCount == 0 && it.has("url") }
+            if (gone == null) syncControls()
+            else if (tab == 1 && look.getBoolean("reopen")) openEpisode(gone, hold = true) // 還看著那集：停在上次聽到的地方
+            else { ep = null; net.execute { NativeNook.mediaStop(-1, -1) }; render() }
         }
     }
 
@@ -725,6 +772,7 @@ class NookActivity : Activity() {
     override fun onPause() {
         super.onPause()
         shown = false; ui.removeCallbacks(frame); hot.pause(); classroom.lesson.pause()
+        keepPlace() // 更新時直接從這裡被收掉，等不到 onStop
         ui.removeCallbacks(wikiTicker); wikiTick(false)
         ui.removeCallbacks(flushLater)
         flushRead()
@@ -910,6 +958,7 @@ class NookActivity : Activity() {
 
     internal fun goTab(i: Int) {
         if (tab == i) { if (i != 4) toTop(page); return }
+        if (i == 5) keepPlace()
         if (i == 4) natFrom = tab else wikiSel = null // 換到 Natasha 那頁問的還算，去別頁就不帶了
         if (tab == 6) classroom.lesson.hush() // 換到別頁：老師先不念
         tab = i; wikiFrom = -1; bookTab = -1
@@ -1089,7 +1138,7 @@ class NookActivity : Activity() {
             themes("淺色主題", themeRow(false, keys.getString(1))),
             themes("深色主題", themeRow(true, keys.getString(0))),
             row("字大小", null, pick(look.getString("text"), "small" to "小", "medium" to "中", "large" to "大") { setLook("text:$it") }, low))
-        group("開啟時", row("打開 Nook 先到", null, pick(look.getBoolean("reopen").toString(), "false" to "館藏", "true" to "上次那頁") { setPref("reopen:$it") }, low))
+        group("開啟時", row("打開 Nook 先到", null, pick(look.getBoolean("reopen").toString(), "false" to "館藏", "true" to "上次的地方") { setPref("reopen:$it") }, low))
         group("Natasha",
             row("念出回覆", null, android.widget.Switch(this@NookActivity).apply {
                 isChecked = look.getBoolean("voice"); contentDescription = "念出回覆"; minHeight = dp(48)
@@ -1560,6 +1609,8 @@ class NookActivity : Activity() {
                 val w = wikiWeb
                 if (tab == 2) refresh()
                 if (j.has("html")) { w?.loadUrl(wikiAt()); loadWikiTree() }
+                // 接回來的那頁開不了（改名、刪掉了）：照平常第一次進 Wiki
+                else if (wiki == null && !start) { wikiTrail.clear(); openWiki("", false, start = true) }
             }
         }
     }
@@ -3097,6 +3148,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         up = null; upNote = null; upAt = 0; linkNote = null // 換帳號再查一次新版
         web?.loadUrl("about:blank")
         if (tab != 5) tab = 0 // 其他頁的內容都清掉了，再登入從館藏開始；設定頁留著，要看「已重新連結」
+        placeFile.delete()
         library.reset(); links.reset(); wikiSrc.reset(); scrolledTo.clear()
         signedIn = false; reading = null; readFull = false; bookTab = -1; books = JSONArray(); resume = JSONArray(); domains = null; shelfTotal = 0; shelfPick.clear(); shelfPick.sort = null; shelfBox?.setText(""); mine = null; hot.reset(); classroom.reset(); chip.reset(); covers.clear(); note = say
         media = null; ep = null; epNote = null; mediaNote = null; mediaSrc = null; mediaCat = null; sugAll = false; thumbs.evictAll(); thumbBad.clear(); epShown = JSONArray(); epAdapter.notifyDataSetChanged()
@@ -3294,6 +3346,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 if (isDestroyed || reading?.optLong("id") != id) return@post
                 when {
                     j.optBoolean("login") -> signOut("登入過期了，請重新登入")
+                    // 關掉再開接回來的這本已經不在了：回書架
+                    j.optBoolean("gone") && bookBack == id -> { closeBook(); toast("上次那本書打不開了：" + j.optString("error")) }
                     j.has("error") -> { readNote = j.optString("error"); render() }
                     else -> openFetched(id, kind)
                 }
@@ -3327,7 +3381,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 
     private fun closeBook() {
         ui.removeCallbacks(flushLater)
-        reading = null; readNote = null; readFull = false
+        reading = null; readNote = null; readFull = false; bookBack = null
         if (bookTab >= 0) { // 走 goTab：記下最後一頁、那一頁進場要做的照做（審查 66b13d1）
             val nf = natFrom
             goTab(bookTab)
@@ -3684,8 +3738,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         return true
     }
 
-    /** at：從哪裡播（ms），-1 是上次的位置 */
-    private fun openEpisode(a: JSONObject, at: Long = -1) {
+    /** at：從哪裡播（ms），-1 是上次的位置；hold：打開但停著 */
+    private fun openEpisode(a: JSONObject, at: Long = -1, hold: Boolean = false) {
         val id = a.optString("id")
         // 正在播別集（教室開影片、再試一次）：先停、先存位置；net 是單一執行緒，存完才開新的。開失敗也不會留著舊的在背景播
         stopEpisode()
@@ -3707,16 +3761,16 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 ep = j; epNote = null; zhOne = -1
                 cueAdapter.notifyDataSetChanged()
                 render()
-                withCtl { c -> if (ep === j) play(c, j) }
+                withCtl { c -> if (ep === j) play(c, j, hold = hold) }
             }
         }
     }
 
-    private fun play(c: MediaController, j: JSONObject, url: String = j.getString("url"), at: Long = j.optLong("start")) {
+    private fun play(c: MediaController, j: JSONObject, url: String = j.getString("url"), at: Long = j.optLong("start"), hold: Boolean = false) {
         val meta = MediaMetadata.Builder().setTitle(j.optString("title")).setArtist(j.optString("source")).build()
         c.setMediaItem(MediaItem.Builder().setMediaId(j.getString("id")).setUri(url).setMediaMetadata(meta).build(), at)
         c.prepare()
-        c.play()
+        if (hold) syncControls() else c.play()
     }
 
     /** 回清單：不播了，位置先存（跟桌面一樣），清單重拿（聽到幾 % 會變） */

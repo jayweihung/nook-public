@@ -11,6 +11,7 @@ mod chip;
 mod classroom;
 mod hand;
 mod icons;
+mod last;
 mod lesson;
 mod library;
 mod links;
@@ -290,6 +291,13 @@ struct Root {
     view_w: f32,
     /// 正在拖的分隔線
     split: Option<split::Drag>,
+    /// 關掉再開要回到的地方（last.rs）、檔裡現在那份
+    last: last::Last,
+    last_saved: last::Last,
+    /// 開 App 接回來的那本
+    last_book: Option<u64>,
+    /// 正在離開 App
+    quitting: bool,
     focus: FocusHandle,
     _appearance: Subscription,
     /// 回到前景時再讀一次待核准的連結
@@ -298,6 +306,9 @@ struct Root {
     _tab: Subscription,
     /// 直接關 App：還沒存的位置先寫在這台
     _quit: Subscription,
+    /// 視窗搬了、改大小；視窗關掉：記下來
+    _bounds: Subscription,
+    _closed: Subscription,
     /// 點圖放大（bigfig.rs）開關時重畫
     _big_fig: Subscription,
     links: links::Links,
@@ -374,8 +385,22 @@ impl Root {
         // 只寫這台的檔，不等網路；下次開 App 再送（影音教材的位置平常每 5 秒就送，不在這裡補）
         let _quit = cx.on_app_quit(|r: &mut Self, cx| {
             r.keep_place();
+            r.video_keep();
+            r.last_save();
+            r.quitting = true;
             r.close_video(cx);
             async {}
+        });
+        let _bounds = cx.observe_window_bounds(window, |r: &mut Self, window, cx| {
+            r.last_window(window, cx);
+        });
+        // Mac 關視窗 App 還在，點 Dock 再開也要回到原處
+        let _closed = cx.on_release(|r: &mut Self, _| {
+            // 離開 App 時上面記過了，影片也關了，再記會變成沒開影片
+            if !r.quitting {
+                r.video_keep();
+                r.last_save();
+            }
         });
         let web = web::Slot::default();
         web::open(&web, web::Kind::Reader, window, cx);
@@ -458,6 +483,9 @@ impl Root {
         let _hot_tick = cx.spawn(async move |this, cx| loop {
             let on = this.update(cx, |r, cx| {
                 r.hot_tick(cx);
+                // 平常關掉時才記；當掉、被強制結束的靠這個
+                r.video_keep();
+                r.last_save();
                 r.update_tick(cx);
             });
             if on.is_err() {
@@ -510,11 +538,17 @@ impl Root {
             main_w: 0.,
             view_w: 0.,
             split: None,
+            last: Default::default(),
+            last_saved: Default::default(),
+            last_book: None,
+            quitting: false,
             focus,
             _appearance,
             _active,
             _tab,
             _quit,
+            _bounds,
+            _closed,
             _big_fig: cx.observe_global::<bigfig::BigFig>(|_, cx| cx.notify()),
             links: links::Links::default(),
             wiki_src: wiki_src::WikiSrc::default(),
@@ -522,12 +556,7 @@ impl Root {
         };
         root.load_shelf(cx);
         root.links_check(cx);
-        let l = theme::look();
-        if l.reopen && root.api.is_some() {
-            if let Some(s) = Section::ALL.into_iter().find(|s| s.title() == l.last) {
-                root.go(s, cx);
-            }
-        }
+        root.last_restore(window, cx);
         #[cfg(debug_assertions)]
         root.debug_open_media(window, cx);
         #[cfg(debug_assertions)]
@@ -918,7 +947,9 @@ impl Root {
                             .unwrap_or_default();
                         r.show_page(url);
                     }
-                    Err(e) => book.status = Some(e.into()),
+                    // 開 App 接回來的這本已經不在了：回書架
+                    Err((_, true)) if r.last_book == Some(id) => r.close_book(cx),
+                    Err((e, _)) => book.status = Some(e.into()),
                 }
                 cx.notify();
             });
@@ -1005,7 +1036,7 @@ impl Root {
     /// 回書架（還沒送的位置先送）
     fn close_book(&mut self, cx: &mut Context<Self>) {
         self.flush_progress(cx);
-        self.reading = None;
+        (self.reading, self.last_book) = (None, None);
         self.show_page(web::START.into());
         if let Some(s) = self.book_from.take() {
             self.go(s, cx);
@@ -1387,6 +1418,7 @@ impl Root {
 
     /// 收掉這個帳號的畫面和資料（登出、換金鑰、金鑰過期都走這裡，換帳號才不會看到上一個的）
     fn drop_account(&mut self) {
+        self.last_forget();
         self.media_reset();
         if self.reading.take().is_some() {
             self.show_page(web::START.into());
@@ -1751,6 +1783,9 @@ impl Root {
     fn go(&mut self, s: Section, cx: &mut Context<Self>) {
         if s != Section::Hot {
             self.hot_left();
+        }
+        if s == Section::Settings {
+            self.last_save();
         }
         let was = std::mem::replace(&mut self.section, s);
         self.book_from = None;
@@ -2632,13 +2667,16 @@ fn open_main(fixed: Option<Size<Pixels>>, cx: &mut App) {
         fixed.unwrap_or(size(gpui_kit::px(1400.), gpui_kit::px(900.))),
         cx,
     );
+    let last = last::window(cx).filter(|_| fixed.is_none());
     gpui_kit::open_window(
         WindowOptions {
-            // 開起來就最大化（bounds 是還原後的大小）
-            window_bounds: Some(match fixed {
-                Some(_) => WindowBounds::Windowed(bounds),
-                None => WindowBounds::Maximized(bounds),
+            // 照上次關掉時的大小、位置；第一次開就最大化（bounds 是還原後的大小）
+            window_bounds: Some(match (fixed, last) {
+                (Some(_), _) => WindowBounds::Windowed(bounds),
+                (None, Some((_, b))) => b,
+                (None, None) => WindowBounds::Maximized(bounds),
             }),
+            display_id: last.map(|(d, _)| d),
             titlebar: Some(TitlebarOptions {
                 title: Some("Nook".into()),
                 ..TitleBar::title_bar_options()

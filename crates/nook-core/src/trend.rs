@@ -298,6 +298,21 @@ pub struct Prefs {
     pub listen_at: String,
     #[serde(default)]
     pub vol: Option<u8>,
+    /// 關 App 時開著的影片：下次開 App 停在那一秒接回來
+    #[serde(default)]
+    pub open: Option<OpenVideo>,
+}
+
+/// 開著的影片、看到第幾秒；聽歌的話連播放清單和第幾首
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OpenVideo {
+    pub item: TrendVideo,
+    #[serde(default)]
+    pub at_s: i64,
+    #[serde(default)]
+    pub queue: Vec<TrendVideo>,
+    #[serde(default)]
+    pub at: usize,
 }
 
 const MAX_SEEN: usize = 500;
@@ -1047,10 +1062,11 @@ const MAX_T: i64 = 24 * 3600;
 
 /// 嵌入播放器網址：id 核過、start 是整數（Rust 組好放進頁面，不在 JS 拼）；
 /// origin 是頁面自己的來源（App 的常數，不是外面來的字），YouTube 照它回 postMessage
-pub fn embed_url(id: &str, start: i64, origin: &str) -> Option<String> {
+pub fn embed_url(id: &str, start: i64, play: bool, origin: &str) -> Option<String> {
     video_id_ok(id).then(|| {
         format!(
-            "{YT_ORIGIN}/embed/{id}?enablejsapi=1&autoplay=1&rel=0&start={}&playsinline=1&origin={origin}",
+            "{YT_ORIGIN}/embed/{id}?enablejsapi=1&autoplay={}&rel=0&start={}&playsinline=1&origin={origin}",
+            u8::from(play),
             start.clamp(0, MAX_T)
         )
     })
@@ -2513,17 +2529,17 @@ mod tests {
     #[test]
     fn yt_embed_url_and_frames() {
         assert_eq!(
-            embed_url("abc_DEF-123", 65, YT_APP_ORIGIN).as_deref(),
+            embed_url("abc_DEF-123", 65, true, YT_APP_ORIGIN).as_deref(),
             Some("https://www.youtube-nocookie.com/embed/abc_DEF-123?enablejsapi=1&autoplay=1&rel=0&start=65&playsinline=1&origin=https://org.quarktech.nook")
         );
-        assert!(embed_url("abc_DEF-123", -3, YT_APP_ORIGIN)
+        assert!(embed_url("abc_DEF-123", -3, true, YT_APP_ORIGIN)
             .unwrap()
             .contains("&start=0&"));
-        assert!(embed_url("abc_DEF-123", 99_999_999, YT_APP_ORIGIN)
+        assert!(embed_url("abc_DEF-123", 99_999_999, true, YT_APP_ORIGIN)
             .unwrap()
             .contains("&start=86400&"));
         for bad in ["", "abc", "abc_DEF-12\"", "../../x/abcd", "abc_DEF-123?"] {
-            assert_eq!(embed_url(bad, 0, YT_APP_ORIGIN), None, "{bad}");
+            assert_eq!(embed_url(bad, 0, true, YT_APP_ORIGIN), None, "{bad}");
         }
         // App 掛的 https 來源：頁面自己不准任何腳本、樣式（yt.js 是注入的），不能放寬成 *
         assert!(

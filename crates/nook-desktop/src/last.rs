@@ -1,0 +1,252 @@
+//! 關掉再開、更新後重開，回到上次的地方：哪一區、哪本書、哪頁 Wiki 的哪一段、哪堂課、哪集影音、晶片頁的哪個檔、
+//! Natasha 欄開著嗎，還有視窗的大小和位置。影音、影片接回來都停著。書讀到哪、上課講到哪、那集聽到哪本來就存在後端。
+//! 設定頁「打開 Nook 時」選「到館藏」就只記視窗。寫在這台（last.json），登出就刪。
+
+use std::path::PathBuf;
+
+use gpui_kit::{point, size, App, Bounds, Context, Pixels, Window, WindowBounds};
+use nook_core::cache::BookKind;
+use serde::{Deserialize, Serialize};
+
+use crate::theme;
+use crate::{Root, Section};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Last {
+    /// 哪一區（[`Section::title`]）；空的是沒記過
+    page: String,
+    /// 書的 id、副檔名、書名，和關書要回的那一區
+    book: Option<(u64, String, String)>,
+    book_from: Option<String>,
+    /// Wiki 的頁、那一段的錨點、返回的清單
+    wiki: Option<(String, Option<String>)>,
+    trail: Vec<String>,
+    tutor: Option<String>,
+    episode: Option<String>,
+    study: crate::study::Tab,
+    chip: Option<PathBuf>,
+    /// Natasha 欄
+    natasha: bool,
+    win: Option<Win>,
+}
+
+/// 視窗：在哪個螢幕、還原後的框（相對那個螢幕）、有沒有放到最大
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Win {
+    screen: String,
+    at: [f32; 4],
+    max: bool,
+}
+
+/// 沒有視窗的框夾在螢幕裡：螢幕換小了、換了一台，標題列還是點得到
+fn fit(at: [f32; 4], sw: f32, sh: f32) -> [f32; 4] {
+    let [x, y, w, h] = at;
+    let (w, h) = (w.clamp(480., sw.max(480.)), h.clamp(360., sh.max(360.)));
+    let (x, y) = (x.min(sw - w).max(0.), y.min(sh - h).max(0.));
+    [x, y, w, h]
+}
+
+fn file() -> Option<PathBuf> {
+    let d = nook_core::cache::default_dir().ok()?;
+    Some(d.parent()?.join("last.json"))
+}
+
+/// 截圖、測試指定了要開哪頁：不接也不記
+fn off() -> bool {
+    ["NOOK_OPEN", "NOOK_SHOT", "NOOK_WINDOW"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+        && std::env::var_os("NOOK_LAST").is_none()
+}
+
+fn load() -> Last {
+    let read = || serde_json::from_slice(&std::fs::read(file()?).ok()?).ok();
+    if off() {
+        return Last::default();
+    }
+    read().unwrap_or_default()
+}
+
+fn save(l: &Last) {
+    let Some(p) = file() else { return };
+    let tmp = p.with_extension("json.part");
+    let done = serde_json::to_vec(l)
+        .map_err(std::io::Error::from)
+        .and_then(|b| std::fs::write(&tmp, b))
+        .and_then(|()| std::fs::rename(&tmp, &p));
+    if let Err(e) = done {
+        eprintln!("nook: 上次在哪存不進去：{e}");
+    }
+}
+
+/// 上次的視窗：螢幕還在才照著開，不在就照預設
+pub(crate) fn window(cx: &App) -> Option<(gpui_kit::DisplayId, WindowBounds)> {
+    let w = load().win?;
+    let d =
+        (cx.displays().into_iter()).find(|d| d.uuid().is_ok_and(|u| u.to_string() == w.screen))?;
+    let s = d.bounds().size;
+    let [x, y, ww, h] = fit(w.at, s.width.into(), s.height.into());
+    let px = gpui_kit::px;
+    let b = Bounds::new(point(px(x), px(y)), size(px(ww), px(h)));
+    let b = if w.max {
+        WindowBounds::Maximized(b)
+    } else {
+        WindowBounds::Windowed(b)
+    };
+    Some((d.id(), b))
+}
+
+impl Root {
+    /// 視窗搬了、改了大小
+    pub(crate) fn last_window(&mut self, window: &Window, cx: &App) {
+        let f = |p: Pixels| f32::from(p);
+        let (b, max) = match window.window_bounds() {
+            WindowBounds::Windowed(b) => (b, false),
+            WindowBounds::Maximized(b) => (b, true),
+            // 全螢幕（看書、影音）是一時的：留著進去之前的
+            WindowBounds::Fullscreen(_) => return,
+        };
+        let Some(screen) = window.display(cx).and_then(|d| d.uuid().ok()) else {
+            return;
+        };
+        self.last.win = Some(Win {
+            screen: screen.to_string(),
+            at: [
+                f(b.origin.x),
+                f(b.origin.y),
+                f(b.size.width),
+                f(b.size.height),
+            ],
+            max,
+        });
+    }
+
+    /// 現在在哪寫進檔裡，沒變就不寫。在設定頁時留著進設定前那份（更新從設定頁按，開回來要在原本看的地方）
+    pub(crate) fn last_save(&mut self) {
+        if off() {
+            return;
+        }
+        if self.api.is_some() && self.section != Section::Settings {
+            let wiki = (self.section == Section::Wiki && !self.wiki_local())
+                .then(|| self.wiki_at())
+                .flatten();
+            self.last = Last {
+                page: self.section.title().into(),
+                book: (self.reading.as_ref())
+                    .map(|b| (b.id, b.kind.ext().into(), b.title.to_string())),
+                book_from: self.book_from.map(|s| s.title().into()),
+                trail: if wiki.is_some() {
+                    self.wiki_trail().to_vec()
+                } else {
+                    Vec::new()
+                },
+                wiki,
+                tutor: (self.classroom.seat.as_ref()).map(|s| s.tutor.clone()),
+                episode: self.media_at().map(|(id, ..)| id),
+                study: self.media.study.tab,
+                chip: self.chip_path(),
+                natasha: self.natasha_open,
+                win: self.last.win.take(),
+            };
+        }
+        if self.last != self.last_saved {
+            save(&self.last);
+            self.last_saved = self.last.clone();
+        }
+    }
+
+    /// 登出、金鑰過期：只留視窗
+    pub(crate) fn last_forget(&mut self) {
+        self.last = Last {
+            win: self.last.win.take(),
+            ..Default::default()
+        };
+        self.last_save();
+    }
+
+    /// 開 App：接回上次的地方
+    pub(crate) fn last_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let l = load();
+        (self.last, self.last_saved) = (l.clone(), l.clone());
+        self.last_window(window, cx);
+        let look = theme::look();
+        if off() || !look.reopen || self.api.is_none() {
+            return;
+        }
+        let find = |t: &str| Section::ALL.into_iter().find(|s| s.title() == t);
+        // 還沒記過（剛更新到有這功能的版本）：照舊回上次那一區
+        let Some(page) = find(&l.page) else {
+            if let Some(s) = find(&look.last) {
+                self.go(s, cx);
+            }
+            return;
+        };
+        self.natasha_open = l.natasha;
+        if let Some((id, ext, title)) = l.book {
+            if let Some(kind) = BookKind::from_ext(&ext) {
+                self.open(id, kind, title.into(), None, cx);
+                self.last_book = Some(id);
+            }
+        }
+        match page {
+            Section::Wiki if l.wiki.is_some() => {
+                self.section = page;
+                let (slug, anchor) = l.wiki.expect("剛看過");
+                self.wiki_back_to(slug, anchor, l.trail, cx);
+            }
+            Section::Classroom => {
+                self.go(page, cx);
+                if let Some(t) = l.tutor {
+                    self.open_seat(t, cx);
+                    self.seat_still();
+                }
+            }
+            Section::Media => {
+                self.go(page, cx);
+                self.study_go(l.study, cx);
+                if let Some(id) = l.episode {
+                    self.media_hold(id, window, cx);
+                }
+            }
+            Section::Hot => {
+                self.go(page, cx);
+                self.video_back(window, cx);
+            }
+            Section::Chip => {
+                self.go(page, cx);
+                if let Some(p) = l.chip.filter(|p| p.is_file()) {
+                    self.chip_open(p, cx);
+                }
+            }
+            _ => self.go(page, cx),
+        }
+        self.book_from = l.book_from.as_deref().and_then(find);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 視窗夾在螢幕裡() {
+        let (w, h) = (1440., 900.);
+        let ok = [100., 50., 1000., 700.];
+        assert_eq!(fit(ok, w, h), ok);
+        // 原本在大螢幕：縮進來；在螢幕外：拉回來
+        assert_eq!(fit([200., 100., 2000., 1200.], w, h), [0., 0., 1440., 900.]);
+        assert_eq!(
+            fit([1400., -80., 1000., 700.], w, h),
+            [440., 0., 1000., 700.]
+        );
+    }
+
+    #[test]
+    fn 舊檔_壞檔都讀得了() {
+        let l: Last = serde_json::from_str(r#"{"page":"Wiki","wiki":["a/b",null]}"#).unwrap();
+        assert_eq!(l.wiki, Some(("a/b".into(), None)));
+        let back: Last = serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+        assert_eq!(back, l);
+    }
+}

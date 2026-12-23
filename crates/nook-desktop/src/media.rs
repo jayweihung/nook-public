@@ -220,6 +220,8 @@ pub struct Media {
     seq: u64,
     /// 從 Natasha 的連結來：哪一集、從幾 ms 播
     jump: Option<(String, i64)>,
+    /// 開 App 接回來的那一集：打開但停著
+    still: Option<String>,
     loading: bool,
     /// 選的來源、分類（None 是全部）
     source: Option<String>,
@@ -742,6 +744,7 @@ impl Root {
         }
         // 別集留下的不算
         let jump = (self.media.jump.take()).and_then(|(v, ms)| (v == a.video_id).then_some(ms));
+        let hold = self.media.still.take().is_some_and(|v| v == a.video_id);
         self.media.seq += 1;
         let seq = self.media.seq;
         let _tick = cx.spawn(async move |this, cx| loop {
@@ -786,7 +789,7 @@ impl Root {
             cur: None,
             saver: Saver::new(now_ms(), 0.),
             retried: None,
-            hold: false,
+            hold,
             painted: now,
             scrub: None,
             mode: Mode::Normal,
@@ -3401,6 +3404,12 @@ impl Root {
             return cx.notify();
         }
         self.media.jump = ms.map(|ms| (vid.clone(), ms));
+        self.open_media_id(vid, window, cx);
+    }
+
+    /// 開 App 接回上次那集：停在上次聽到的地方
+    pub(crate) fn media_hold(&mut self, vid: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.media.still = Some(vid.clone());
         self.open_media_id(vid, window, cx);
     }
 

@@ -1340,6 +1340,44 @@ impl Root {
         if !trend::video_id_ok(&x.id) {
             return;
         }
+        self.show_video(x, trend::start_at(progress), true, window, cx);
+        let Some(h) = self.hot.as_ref() else { return };
+        for it in trend::play_changes(&h.favs, x, now_ms()) {
+            self.sync_change(it, cx);
+        }
+    }
+
+    /// 開著的影片和看到第幾秒記進檔裡；沒開著就清掉
+    pub(crate) fn video_keep(&mut self) {
+        let Some(h) = self.hot.as_mut() else { return };
+        let open = h.video.as_ref().map(|v| trend::OpenVideo {
+            item: v.item.clone(),
+            at_s: v.save.last(),
+            ..Default::default()
+        });
+        if open != h.prefs.open {
+            h.prefs.open = open;
+            h.save();
+        }
+    }
+
+    /// 開 App 接回上次的影片：停在那一秒，不多記一筆播放紀錄
+    pub(crate) fn video_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.hot.as_ref().and_then(|h| h.prefs.open.clone());
+        if let Some(o) = open.filter(|o| trend::video_id_ok(&o.item.id)) {
+            self.show_video(&o.item, o.at_s, false, window, cx);
+        }
+    }
+
+    /// 開這支的頁面，從第 start 秒；play 是一打開就播
+    fn show_video(
+        &mut self,
+        x: &TrendVideo,
+        start: i64,
+        play: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_video(cx);
         self.close_report();
         let Some(h) = self.hot.as_mut() else { return };
@@ -1351,8 +1389,7 @@ impl Root {
         if !queue.iter().any(|q| q.id == x.id) {
             queue.clear();
         }
-        let start = trend::start_at(progress);
-        web::set_video(Some((x.id.clone(), start)));
+        web::set_video(Some((x.id.clone(), start, play)));
         let page = web::Slot::default();
         web::open(&page, web::Kind::Video, window, cx);
         h.video = Some(OpenVideo {
@@ -1367,10 +1404,6 @@ impl Root {
             queue,
             bad: Vec::new(),
         });
-        let plays = trend::play_changes(&h.favs, x, now_ms());
-        for it in plays {
-            self.sync_change(it, cx);
-        }
         let id = x.id.clone();
         cx.spawn(async move |this, cx| {
             let a = id.clone();

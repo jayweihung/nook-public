@@ -67,6 +67,14 @@ impl ApiError {
             _ => false,
         }
     }
+
+    /// 這個東西不在了，或這個帳號看不到：開 App 接回上次的地方時，退回那一區的首頁
+    pub fn gone(&self) -> bool {
+        matches!(
+            self,
+            ApiError::Http(403 | 404 | 410) | ApiError::Refused(403 | 404 | 410, _)
+        )
+    }
 }
 
 impl From<ureq::Error> for ApiError {
@@ -619,7 +627,7 @@ pub struct TrendVideos {
 }
 
 /// 一支影片；字都是 YouTube 頁面上的原樣（「12:34」「3 天前」「觀看次數：1.2萬次」）
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TrendVideo {
     pub id: String,
     #[serde(default)]
@@ -643,7 +651,7 @@ pub struct TrendVideo {
 }
 
 /// 在主題三份清單裡的名次（沒有就是不在那份）
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct VideoLists {
     #[serde(default)]
     pub rel: Option<f64>,

@@ -47,6 +47,10 @@ pub fn forget() -> Option<String> {
 struct Playing {
     item: TrendVideo,
     save: trend::YtSave,
+    /// 使用者停著的（頁面最後回報的；App 退到背景時叫它停的不算）
+    paused: bool,
+    /// App 退到背景了：之後回報的「停著」是我們叫停的，等它再播才算回來
+    away: bool,
     /// 頁面載好了（yt-ready），可以給它東西
     ready: bool,
     /// 預覽小圖和字幕；None 是還在問 YouTube
@@ -677,15 +681,28 @@ impl Hot {
     /// 開始播一支：前一支的位置先記；resume 是從上次看到的地方開始（聽歌換首從頭）。回要載的頁面
     fn play(&mut self, x: TrendVideo, queue: Vec<TrendVideo>, at: usize, resume: bool) -> Value {
         self.close_video();
+        if trend::video_id_ok(&x.id) {
+            for it in trend::play_changes(&self.favs, &x, now_ms()) {
+                self.change(it);
+            }
+        }
         let last = trend::progress(&self.favs).get(&x.id).copied();
         let start = trend::start_at(last.filter(|_| resume));
-        let Some(url) = trend::embed_url(&x.id, start, trend::YT_APP_ORIGIN) else {
+        self.show(x, queue, at, start, true)
+    }
+
+    /// 載這一支的頁面；auto 是一載好就播
+    fn show(
+        &mut self,
+        x: TrendVideo,
+        queue: Vec<TrendVideo>,
+        at: usize,
+        start: i64,
+        auto: bool,
+    ) -> Value {
+        let Some(url) = trend::embed_url(&x.id, start, auto, trend::YT_APP_ORIGIN) else {
             return fail("影片 id 不對");
         };
-        let now = now_ms();
-        for it in trend::play_changes(&self.favs, &x, now) {
-            self.change(it);
-        }
         let html = include_str!("../../../web/yt.html")
             .replace("{{csp}}", trend::YT_CSP_APP)
             .replace("{{src}}", &url.replace('&', "&amp;"))
@@ -693,7 +710,9 @@ impl Hot {
             .replace("{{scripts}}", "");
         self.video = Some(Playing {
             item: x,
-            save: trend::YtSave::new(start, now),
+            save: trend::YtSave::new(start, now_ms()),
+            paused: !auto,
+            away: false,
             ready: false,
             extra: None,
             blocked: false,
@@ -703,6 +722,30 @@ impl Hot {
         });
         self.keep_queue();
         json!({ "html": html, "id": self.video.as_ref().map(|v| &v.item.id) })
+    }
+
+    /// 影片接回來，不多記一筆播放紀錄。畫面重建（換深淺色、字大小）：從同一秒，停著的不自己播；
+    /// `cold` 是 App 關掉再開：照上次離開時存的那支，一律停著
+    fn reopen(&mut self, cold: bool) -> Value {
+        self.keep_open();
+        let Some(o) = self.prefs.open.clone() else {
+            return json!({});
+        };
+        let auto = !cold && self.video.as_ref().is_some_and(|v| !v.paused);
+        self.close_video();
+        self.show(o.item, o.queue, o.at, o.at_s, auto)
+    }
+
+    /// 開著的影片和看到第幾秒記進檔裡（App 隨時可能被收掉）；沒開著就不動
+    fn keep_open(&mut self) {
+        let Some(v) = &self.video else { return };
+        self.prefs.open = Some(trend::OpenVideo {
+            item: v.item.clone(),
+            at_s: v.save.last(),
+            queue: v.queue.clone(),
+            at: v.at,
+        });
+        self.save();
     }
 
     /// 聽歌的上一首（-1）、下一首（1）、跳到第幾首；沒有了是 None
@@ -799,6 +842,12 @@ impl Hot {
         };
         match m {
             YtMsg::Progress { id, t, paused } if Some(&id) == mine.as_ref() => {
+                if !paused {
+                    v.away = false;
+                }
+                if !v.away {
+                    v.paused = paused;
+                }
                 if let Some(t) = v.save.feed(t, paused, now) {
                     self.change(trend::progress_change(&id, t, now));
                 }
@@ -1226,6 +1275,7 @@ pub fn trend_do(o: &Value) -> Value {
                 .step(|at| usize::try_from(if abs { to } else { at as i64 + to }).ok())
                 .unwrap_or_else(|| json!({}));
         }
+        "reopen" => return h.reopen(on("cold")),
         // 播放清單換順序；沒有 to 是拿掉
         "queue" => {
             let n = |k: &str| o.get(k).and_then(Value::as_u64).map(|n| n as usize);
@@ -1254,7 +1304,11 @@ pub fn trend_do(o: &Value) -> Value {
             v.outside_at = Some(now);
             return json!({ "url": trend::watch_url(&v.item.id, Some(v.save.last() as f64)) });
         }
-        "close" => h.close_video(),
+        "close" => {
+            h.close_video();
+            h.prefs.open = None;
+            h.save();
+        }
         // App 退到背景：位置先記
         "pause" => {
             if let Some((id, Some(t))) = h
@@ -1264,6 +1318,10 @@ pub fn trend_do(o: &Value) -> Value {
             {
                 h.change(trend::progress_change(&id, t, now));
             }
+            if let Some(v) = h.video.as_mut() {
+                v.away = true;
+            }
+            h.keep_open();
         }
         // 背光、重點展開（跟面板同一筆設定）；背光馬上給頁面，影片不重載
         "panel" => {
@@ -1624,6 +1682,49 @@ mod tests {
             (&r["saved"], &r["player"]["notes_open"]),
             (&json!(true), &json!(true))
         );
+        // 畫面重建：從同一秒接回來；停著的不自己播，在播的接著播
+        let html = act(json!({"op": "reopen"}))["html"].clone();
+        let html = html.as_str().unwrap();
+        assert!(html.contains("start=65&amp;") && html.contains("autoplay=0"));
+        msg(json!({"kind": "yt-progress", "id": VID, "t": 80, "paused": false}));
+        let html = act(json!({"op": "reopen"}))["html"].clone();
+        let html = html.as_str().unwrap();
+        assert!(html.contains("start=80&amp;") && html.contains("autoplay=1"));
+        // 退到背景時換：頁面被叫停才回報停著，回來照樣接著播；自己先停的不播
+        let auto = |yes: u8| {
+            let html = act(json!({"op": "reopen"}))["html"].clone();
+            assert!(html.as_str().unwrap().contains(&format!("autoplay={yes}")));
+        };
+        act(json!({"op": "pause"}));
+        msg(json!({"kind": "yt-progress", "id": VID, "t": 80, "paused": true}));
+        auto(1);
+        msg(json!({"kind": "yt-progress", "id": VID, "t": 80, "paused": true}));
+        act(json!({"op": "pause"}));
+        auto(0);
+        // 最後回報的那一秒，不是上次寫進紀錄的
+        msg(json!({"kind": "yt-progress", "id": VID, "t": 81, "paused": false}));
+        msg(json!({"kind": "yt-progress", "id": VID, "t": 83, "paused": false}));
+        let html = act(json!({"op": "reopen"}))["html"].clone();
+        assert!(html.as_str().unwrap().contains("start=83&amp;"));
+        // App 關掉再開：照檔裡記的那支、那一秒，停著；按 × 關掉的不接
+        act(json!({"op": "pause"}));
+        let count = || {
+            let g = hot();
+            let favs = &g.as_ref().unwrap().favs;
+            favs.iter().filter(|x| x.kind == "history").count()
+        };
+        let plays = count();
+        *hot() = None;
+        let r = act(json!({"op": "reopen", "cold": true}));
+        let html = r["html"].as_str().unwrap();
+        assert_eq!(r["id"], VID);
+        assert!(html.contains("start=83&amp;") && html.contains("autoplay=0"));
+        act(json!({"op": "load"}));
+        assert_eq!(count(), plays);
+        act(json!({"op": "close"}));
+        assert_eq!(act(json!({"op": "reopen", "cold": true})), json!({}));
+        act(json!({"op": "play", "id": VID}));
+
         // 只看一支：播完不接
         let end = |id: &str| msg(json!({"kind": "yt-ended", "id": id}));
         assert!(end(VID)["next"].is_null());
@@ -1640,7 +1741,14 @@ mod tests {
             (&json!(other), &json!(1))
         );
         assert!(r["next"]["html"].as_str().unwrap().contains("start=0&amp;"));
+        // 剛換首、還沒回報進度畫面就重建：從頭，不是那首以前聽到的地方
+        let fresh = || {
+            let html = act(json!({"op": "reopen"}))["html"].clone();
+            assert!(html.as_str().unwrap().contains("start=0&amp;"), "{html}");
+        };
+        fresh();
         assert_eq!(act(json!({"op": "step", "to": -1}))["id"], json!(first));
+        fresh();
         let r = msg(json!({"kind": "yt-error", "code": 150}));
         assert_eq!(r["next"]["id"], json!(other));
         assert!(end(other)["next"].is_null());

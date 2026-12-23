@@ -396,11 +396,11 @@ const VIDEO_PAGE: (&str, &str, &str, &str) = (VIDEO, "nook://app", YT_CSP, YT_SC
 #[cfg(not(target_os = "macos"))]
 const YT_SCRIPT: &str = "<script src=\"yt.js\"></script>";
 
-/// 正在播的影片：id、從第幾秒開始。只放記憶體
-static VIDEO_AT: Mutex<Option<(String, i64)>> = Mutex::new(None);
+/// 正在播的影片：id、從第幾秒開始、一打開就播嗎。只放記憶體
+static VIDEO_AT: Mutex<Option<(String, i64, bool)>> = Mutex::new(None);
 
 /// 換掉正在播的影片（None 是關掉）
-pub fn set_video(v: Option<(String, i64)>) {
+pub fn set_video(v: Option<(String, i64, bool)>) {
     if let Ok(mut x) = VIDEO_AT.lock() {
         *x = v;
     }
@@ -409,9 +409,9 @@ pub fn set_video(v: Option<(String, i64)>) {
 /// 影片頁：嵌入網址在 nook-core 組（id 核過、start 是整數），放進樣板；沒有影片、id 不合格就 None
 pub(crate) fn video_html() -> Option<String> {
     let v = VIDEO_AT.lock().ok()?;
-    let (id, start) = v.as_ref()?;
+    let (id, start, play) = v.as_ref()?;
     let (_, origin, csp, scripts) = VIDEO_PAGE;
-    let src = trend::embed_url(id, *start, origin)?.replace('&', "&amp;");
+    let src = trend::embed_url(id, *start, *play, origin)?.replace('&', "&amp;");
     Some(
         YT_HTML
             .replace("{{src}}", &src)
@@ -1243,7 +1243,7 @@ mod tests {
     /// 影片頁的 HTML 和 `nook://app/yt.html` 的回應（VIDEO_AT 是全域的，放同一個測試，不跟別的測試搶）
     #[test]
     fn video_page_html() {
-        set_video(Some(("abc_DEF-123".into(), 65)));
+        set_video(Some(("abc_DEF-123".into(), 65, true)));
         let html = video_html().unwrap();
         let (_, origin, csp, scripts) = VIDEO_PAGE;
         assert!(html.contains(&format!(
@@ -1276,7 +1276,7 @@ mod tests {
             assert_eq!(r.body().as_ref(), html.as_bytes());
         }
         // id 不合格、沒有影片：沒有頁面（404）
-        set_video(Some(("../x".into(), 0)));
+        set_video(Some(("../x".into(), 0, true)));
         assert_eq!(video_html(), None);
         set_video(None);
         assert_eq!(video_html(), None);

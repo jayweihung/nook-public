@@ -51,6 +51,8 @@ pub(crate) struct Seat {
     loading: bool,
     /// 拿不到課那一句
     note: Option<SharedString>,
+    /// 開 App 接回來的，還沒拿到
+    back: bool,
     /// 換張就加一：字幕計時對得上才往下
     turn: u64,
     /// 狀態變了就加一：存進度只送最後一次
@@ -154,6 +156,13 @@ impl Root {
         self.load_seat(cx);
     }
 
+    /// 開 App 接回來的這堂：老師先停著，按「繼續講」才念
+    pub(crate) fn seat_still(&mut self) {
+        if let Some(s) = self.classroom.seat.as_mut() {
+            (s.paused, s.back) = (true, true);
+        }
+    }
+
     fn close_seat(&mut self, cx: &mut Context<Self>) {
         if let Some(sp) = &self.classroom.speaker {
             sp.stop();
@@ -187,6 +196,7 @@ impl Root {
                     return;
                 };
                 s.loading = false;
+                s.back &= got.is_err();
                 match got {
                     Ok((resp, saved, study)) => {
                         s.load(resp, saved, study);
@@ -200,6 +210,8 @@ impl Root {
                         }
                     }
                     Err(ApiError::Unauthorized) => r.expired(),
+                    // 接回來的這堂已經沒了：回教室首頁
+                    Err(e) if s.back && e.gone() => r.close_seat(cx),
                     Err(e) => s.note = Some(seat::load_failure(&e).into()),
                 }
                 cx.notify();

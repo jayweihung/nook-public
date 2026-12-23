@@ -348,7 +348,7 @@ fn fetch(
         Ok(got) if kind_of(got) == kind => {}
         Ok(_) => return Err(fail("書檔的格式跟書庫寫的不一樣")),
         Err(ApiError::Unauthorized) => return Err(api_err(ApiError::Unauthorized)),
-        Err(e) => return Err(fail(format!("下載失敗：{e}"))),
+        Err(e) => return Err(json!({ "error": format!("下載失敗：{e}"), "gone": e.gone() })),
     }
     cache
         .commit(part)

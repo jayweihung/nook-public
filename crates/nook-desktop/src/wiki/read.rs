@@ -134,6 +134,11 @@ impl Root {
         );
     }
 
+    /// 正在開的那頁好了就捲到這段
+    pub(super) fn wiki_resume(&mut self, pos: Position) {
+        self.wiki.read.resume = Some(pos);
+    }
+
     /// 要開別頁：不接了
     pub(super) fn wiki_leave_resume(&mut self) {
         self.wiki.read.resume = None;
@@ -206,7 +211,7 @@ impl Root {
     }
 
     /// 上緣附近的標題錨點
-    fn wiki_anchor<'a>(&self, p: &'a Shown) -> Option<&'a str> {
+    pub(super) fn wiki_anchor<'a>(&self, p: &'a Shown) -> Option<&'a str> {
         let s = &self.wiki.scroll;
         let top = s.bounds().top() - s.offset().y;
         core::pick_anchor(p.anchors.iter().enumerate().filter_map(|(i, a)| {

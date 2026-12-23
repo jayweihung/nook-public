@@ -661,6 +661,29 @@ impl Root {
         }
     }
 
+    /// 開著哪頁、上緣附近那一段（關 App 時記）
+    pub(crate) fn wiki_at(&self) -> Option<(String, Option<String>)> {
+        let p = self.wiki.page.as_ref()?;
+        Some((p.slug.clone(), self.wiki_anchor(p).map(str::to_owned)))
+    }
+
+    pub(crate) fn wiki_trail(&self) -> &[String] {
+        &self.wiki.trail
+    }
+
+    /// 開 App：回到上次那頁那段，返回也照舊；那頁不在了就開首頁
+    pub(crate) fn wiki_back_to(
+        &mut self,
+        path: String,
+        anchor: Option<String>,
+        trail: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_wiki(path.clone(), false, cx);
+        self.wiki.trail = trail;
+        self.wiki_resume(nook_core::wiki_read::Position { path, anchor });
+    }
+
     /// 開一頁（空的是首頁）；push：現在這頁放進返回的清單
     pub(crate) fn open_wiki(&mut self, slug: String, push: bool, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };

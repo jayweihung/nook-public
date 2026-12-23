@@ -13,6 +13,8 @@ path = "src/main.rs"
 # 跟 qt-app 鎖同一版（gpui-kit 帶的 gpui-pre 由 Cargo.lock 鎖在 0.3.12）
 gpui-kit = "=0.10.0"
 serde_json = "=1.0.157"
+# 上次的地方存成檔（last.rs）
+serde = { version = "=1.0.230", features = ["derive"] }
 # 頁面訊息送回畫面（gpui 已經帶了這版）
 async-channel = "=2.5.0"
 # 熱門的時間要本地時區（gpui 已經帶了這版，不多編）

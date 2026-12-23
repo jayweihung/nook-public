@@ -353,7 +353,7 @@ pub fn load(tutor: &str) -> Value {
     let (resp, saved, study) = match got {
         Ok(x) => x,
         Err(ApiError::Unauthorized) => return api_err(ApiError::Unauthorized),
-        Err(e) => return fail(seat::load_failure(&e)),
+        Err(e) => return json!({ "error": seat::load_failure(&e), "gone": e.gone() }),
     };
     let same = g.take().filter(|s| s.seat.tutor == tutor);
     let mut s = Sitting {
