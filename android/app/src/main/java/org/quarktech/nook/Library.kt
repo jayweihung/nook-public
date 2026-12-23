@@ -196,7 +196,7 @@ internal class Library(private val act: NookActivity) {
         val groups = j?.optJSONArray("groups") ?: JSONArray()
         for (i in 0 until groups.length()) {
             val g = groups.getJSONObject(i); val a = g.getJSONArray("books")
-            out.add(g.optString("name"))
+            g.optString("name").takeIf { it.isNotEmpty() }?.let { out.add(it) }
             out.addAll((0 until a.length()).map { a.getJSONObject(it) }.chunked(cols))
         }
         rows = out

@@ -2266,17 +2266,19 @@ impl Root {
                     )
                     .child(
                         div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_x(px(12.))
                             .text_size(tx(12.))
                             .text_color(rgb(t.muted))
-                            .child(Self::episode_meta(&p.asset)),
+                            .child(Self::episode_meta(&p.asset))
+                            // 不跟片名搶位子：窄的時候片名會被擠成「…」
+                            .children(
+                                (p.status.clone())
+                                    .map(|s| div().text_color(rgb(t.accent)).child(s)),
+                            ),
                     ),
             )
-            .children(
-                p.status
-                    .clone()
-                    .map(|s| div().text_size(tx(13.)).text_color(rgb(t.muted)).child(s)),
-            )
-            .children(p.notice.clone().map(|s| ui::alert(s, t)))
             // 這集自己的 Wiki 頁（下面「聽力教材」只有單字、重點句）
             .children(p.lesson.as_ref().and_then(|l| l.path.clone()).map(|page| {
                 Button::new("media-wiki")
@@ -2526,6 +2528,7 @@ impl Root {
             .flex_col()
             .gap(px(16.))
             .child(header)
+            .children(p.notice.clone().map(|s| ui::alert(s, t)))
             .child(
                 ui::card(t)
                     .flex_none()
@@ -2696,6 +2699,10 @@ impl Root {
                         .as_ref()
                         .map(|x| x.title.clone())
                         .filter(|x| !x.is_empty());
+                    let link = v.sound();
+                    let err = (self.wiki.say_err.as_ref())
+                        .filter(|(l, _)| link.as_ref() == Some(l))
+                        .map(|(_, e)| muted(e.to_string()));
                     ui::card(t)
                         .flex()
                         .flex_col()
@@ -2705,7 +2712,7 @@ impl Root {
                             div()
                                 .flex()
                                 .flex_wrap()
-                                .items_baseline()
+                                .items_center()
                                 .gap(px(8.))
                                 .child(
                                     text(v.word.clone())
@@ -2714,7 +2721,7 @@ impl Root {
                                 )
                                 .child(muted(v.pos.clone()))
                                 .child(text(v.zh.clone()).text_size(tx(14.)))
-                                .children(v.sound().map(|link| {
+                                .children(link.map(|link| {
                                     Button::new(("lesson-say", i))
                                         .ghost()
                                         .xsmall()
@@ -2724,7 +2731,8 @@ impl Root {
                                         .on_click(cx.listener(move |r, _, _, cx| {
                                             r.wiki_play(link.clone(), cx)
                                         }))
-                                })),
+                                }))
+                                .children(err),
                         )
                         .children(
                             v.example

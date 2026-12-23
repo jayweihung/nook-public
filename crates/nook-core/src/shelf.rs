@@ -317,7 +317,8 @@ pub fn library_sub(b: &LibraryBook, d: Option<&Domains>) -> String {
         .join(" · ")
 }
 
-/// 照分類分組（照網頁 groupBooksByDomain）：一本放進第一個分類，篩選選了某個分類時優先放進對得上的那個；
+/// 選了分類才分組，組名是空的就是沒分：全部的書照分類分，一組常常只有一本，畫面大半是空的，也看不出照什麼排序。
+/// 照分類分組（照網頁 groupBooksByDomain）：優先放進跟篩選對得上的分類，沒有就第一個；
 /// 子分類寫成「大分類 > 子分類」，沒分類的放「未分類」。組照第一次出現的順序排。
 /// 一頁一頁各自分組：按「再載入」新的書接在最下面，不會插進上面看過的組裡
 pub fn library_groups<'a>(
@@ -325,11 +326,15 @@ pub fn library_groups<'a>(
     domains: &[Domain],
     f: &Filter,
 ) -> Vec<(String, Vec<&'a LibraryBook>)> {
-    let active = f.sub.or(f.domain);
+    let Some(active) = f.sub.or(f.domain) else {
+        let all: Vec<_> = books.iter().collect();
+        return (!all.is_empty())
+            .then(|| (String::new(), all))
+            .into_iter()
+            .collect();
+    };
     let wanted = |id: i64| {
-        active.is_some_and(|a| {
-            id == a || domains.iter().any(|d| d.id == id && d.parent_id == Some(a))
-        })
+        id == active || (domains.iter()).any(|d| d.id == id && d.parent_id == Some(active))
     };
     let mut out: Vec<(String, Vec<&LibraryBook>)> = Vec::new();
     let mut from = 0;
@@ -678,12 +683,16 @@ mod tests {
             items: ids.map(|i| lib(i, "x", &[i % 2], "")).collect(),
             total,
         };
+        let by = |id| Filter {
+            domain: Some(id),
+            ..Filter::default()
+        };
         let mut l = LibraryList::default();
         assert_eq!((l.next(), l.left()), (1, 0));
         l.add(page(0..50, 120));
         assert_eq!((l.next(), l.left()), (2, 70));
         let first = |l: &LibraryList| {
-            library_groups(&l.books, &[], &Filter::default())
+            library_groups(&l.books, &[], &by(9))
                 .iter()
                 .map(|(n, v)| (n.clone(), v.len()))
                 .collect::<Vec<_>>()
@@ -727,9 +736,22 @@ mod tests {
                 .map(|(l, v)| (l, lids(&v)))
                 .collect::<Vec<_>>()
         };
-        // 沒篩選：放第一個分類，子分類寫上大分類
+        // 沒選分類：不分組，照後端的排序
+        let level = Filter {
+            level: Some("beginner".into()),
+            ..Filter::default()
+        };
+        for f in [Filter::default(), level] {
+            assert_eq!(groups(&f), [(String::new(), vec![1, 2, 3, 4])]);
+        }
+        assert!(library_groups(&[], &domains, &Filter::default()).is_empty());
+        // 都對不上：放第一個分類，子分類寫上大分類
+        let other = Filter {
+            domain: Some(9),
+            ..Filter::default()
+        };
         assert_eq!(
-            groups(&Filter::default()),
+            groups(&other),
             [
                 ("財經 > 技術分析".to_owned(), vec![1]),
                 ("數學".to_owned(), vec![2]),
@@ -745,10 +767,7 @@ mod tests {
         };
         assert_eq!(groups(&f)[0], ("財經 > 技術分析".to_owned(), vec![1, 3]));
         // 分類清單拿不到：只寫自己的名字
-        assert_eq!(
-            library_groups(&books, &[], &Filter::default())[0].0,
-            "技術分析"
-        );
+        assert_eq!(library_groups(&books, &[], &other)[0].0, "技術分析");
     }
 
     #[test]

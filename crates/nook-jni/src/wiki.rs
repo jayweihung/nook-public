@@ -198,9 +198,14 @@ fn site() -> Result<Arc<Site>, ApiError> {
     })
 }
 
-/// 已經拿到的整站頁裡這個 slug 的標題（不連網）
+/// 已經拿到的整站頁裡這個 slug 的標題（不連網）；目錄不列的頁（英語聽力），開著的話用它自己的標題
 pub fn title_of(slug: &str) -> Option<String> {
-    with(|s| (s.site.as_ref()?.index.pages.get(slug)).map(|e| e.title.clone()))
+    with(|s| {
+        (s.site.as_ref().and_then(|x| x.index.pages.get(slug)))
+            .map(|e| &e.title)
+            .or_else(|| s.page.as_ref().filter(|p| p.slug == slug).map(|p| &p.title))
+            .cloned()
+    })
 }
 
 /// 已經拿到的整站頁（slug、標題），給搜尋／跳到比對；還沒拿就是空的，不在這裡連網（畫面開時另外叫 wikiTree 拿）
@@ -649,7 +654,9 @@ fn cell_widths(html: &str) -> String {
                 _ => {}
             }
         }
-        out.push_str(&format!(" style=\"min-width:{:.1}lh\"", em.min(7.0) / 1.6));
+        // 往上進位：2 個字是 1.25lh，寫成 1.2 就差一點放不下，變成一字一行
+        let lh = (em.min(7.0) / 1.6 * 10.0).ceil() / 10.0;
+        out.push_str(&format!(" style=\"min-width:{lh:.1}lh\""));
     }
     out.push_str(rest);
     out
@@ -1180,13 +1187,13 @@ mod tests {
     fn 表格每格照字數給最小寬度() {
         let h = page_html(
             "t",
-            "| 欄 | b |\n|---|--:|\n| 四個中文 | **這一格的字很多很多**，要折行 |\n\n`<td>`",
+            "| 欄位 | b |\n|---|--:|\n| 四個中文 | **這一格的字很多很多**，要折行 |\n\n`<td>`",
             &[],
             &[],
             &[],
         );
         assert!(h.contains("<thead>"), "{h}");
-        assert!(h.contains("<th style=\"min-width:0.6lh\">欄</th>"), "{h}");
+        assert!(h.contains("<th style=\"min-width:1.3lh\">欄位</th>"), "{h}");
         assert!(
             h.contains("<td style=\"min-width:2.5lh\">四個中文</td>"),
             "{h}"

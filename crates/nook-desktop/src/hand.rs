@@ -391,9 +391,13 @@ impl Root {
         .detach();
     }
 
-    /// 黑板下面那一區：問過的、正在答的、輸入框
+    /// 黑板下面那一區：問過的、正在答的。還沒問過就沒有
     pub(crate) fn hand_view(&self, s: &Seat, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let h = &s.hand;
+        let past = h.past_line();
+        if h.asks.is_empty() && past.is_none() {
+            return div().into_any_element();
+        }
         let now = now_ms() as i64;
         let mut d = div()
             .id("hand")
@@ -408,7 +412,7 @@ impl Root {
                     .items_center()
                     .gap(px(12.))
                     .child(ui::heading("舉手問老師"))
-                    .children(h.past_line().map(|w| {
+                    .children(past.map(|w| {
                         let color = if h.load_failed { t.warn } else { t.muted };
                         small(w, color)
                     })),
@@ -436,6 +440,20 @@ impl Root {
                 }),
             ));
         }
+        d.into_any_element()
+    }
+
+    /// 舉手那一列：不跟著黑板捲，問過很多題也一直看得到
+    pub(crate) fn hand_bar(&self, s: &Seat, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let h = &s.hand;
+        let mut d = div()
+            .flex_none()
+            .px(px(24.))
+            .pb(px(12.))
+            .max_w(px(crate::lesson::LINE_W + 48.))
+            .flex()
+            .flex_col()
+            .gap(px(8.));
         if let Some(n) = &h.note {
             let retry = s.hand_retry.clone();
             d = d.child(

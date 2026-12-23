@@ -89,7 +89,7 @@ pub fn more() -> Value {
     view()
 }
 
-/// 拿到的書照分類分組（不連網），left 是還有幾本沒拿：
+/// 拿到的書照分類分組（不連網），left 是還有幾本沒拿，name 空的是沒分組：
 /// `{"groups":[{"name","books":[{同書架的書,sub,score,shelf,cover}]}],"left","poll","domains":同 books(),"sorts":[{key,label}]}`。
 /// kind 是 null 就開不了（沒有書檔或格式不認得），save 是 null 就沒有書檔、不能下載也不能整理；poll 大於 0：隔這麼多毫秒叫 [`poll`]
 fn view() -> Value {
@@ -102,7 +102,7 @@ fn view() -> Value {
     );
     json!({
         "groups": groups.into_iter().map(|(name, books)| json!({
-            "name": format!("{name}（{}）", books.len()),
+            "name": if name.is_empty() { name } else { format!("{name}（{}）", books.len()) },
             "books": books.into_iter().map(|b| row(b, domains)).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "left": g.list.left(),

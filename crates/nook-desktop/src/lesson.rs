@@ -112,15 +112,17 @@ fn svg_image(svg: &str) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into()))
 }
 
-/// 後端照黑板的粉筆色畫的圖（黑板上的、老師回答裡的）：淺色主題墊一塊深色
+/// 後端照黑板的粉筆色畫的圖（黑板上的、老師回答裡的）：淺色主題墊一塊深色；
+/// 流程圖是 App 自己畫的、有白底（nook_core::hand 的 drawn），不墊
 pub(crate) fn fig_view(f: &Arc<Image>, t: &Tokens) -> gpui_kit::Div {
+    let own = String::from_utf8_lossy(f.bytes()).contains("nook-mermaid-");
     div()
-        .when(!t.dark, |d| {
+        .when(!t.dark && !own, |d| {
             d.bg(rgb(CHALKBOARD)).rounded(px(10.)).p(px(16.))
         })
         .child(
             img(ImageSource::Image(f.clone()))
-                .max_h(px(320.))
+                .max_h(px(440.))
                 .w_full()
                 // 沒寫高的話 gpui 的框照 SVG 原本的高，圖照寬放大，底下會跑出框
                 .h_full()
@@ -848,8 +850,7 @@ impl Root {
         let page = div()
             .id(("seat-page", s.at))
             .flex_1()
-            .min_w_0()
-            .h_full()
+            .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&s.page)
             .on_scroll(cx.listener(|r, _, _, _| {
@@ -886,7 +887,17 @@ impl Root {
                     .min_h_0()
                     .flex()
                     .gap(px(16.))
-                    .child(page)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .child(page)
+                            .child(self.hand_bar(s, t, cx)),
+                    )
                     .children(teacher.map(|x| self.lectern(s, slide, x, side, t, cx))),
             )
             .children(self.lecture_bar(s, slide, t, cx))

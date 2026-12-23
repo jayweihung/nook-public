@@ -45,9 +45,11 @@ pub struct Forwarded {
     pub reason: Option<String>,
 }
 
-/// 老師回答裡畫的圖：`{"tool","src" 或 "svg"}`，舊回答是一段 `<svg>` 字。結構圖只有 Mermaid 原稿，用 Wiki 頁那套畫；
-/// svg 一律過 [`crate::wiki::safe_svg`]（同黑板的圖），擋掉的、App 不會畫的 svg 是 None（畫面寫 [`Ask::figure_line`]）
-fn drawn<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Figure>, D::Error> {
+/// 老師回答裡、黑板上的圖：`{"tool","src" 或 "svg"}`，舊回答是一段 `<svg>` 字。結構圖只有 Mermaid 原稿，用 Wiki 頁那套畫；
+/// svg 一律過 [`crate::wiki::safe_svg`]，擋掉的、App 不會畫的 svg 是 None（回答寫 [`Ask::figure_line`]，黑板寫 what）
+pub(crate) fn drawn<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Figure>, D::Error> {
     use serde_json::Value;
     let mut v = Value::deserialize(d)?;
     if let Value::String(svg) = v {

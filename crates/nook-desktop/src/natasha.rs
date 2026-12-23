@@ -1316,7 +1316,12 @@ impl Root {
     pub(crate) fn natasha_link(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         use nook_core::cache::BookKind;
         use nook_core::spot::{parse, Spot};
-        match parse(url) {
+        let spot = parse(url);
+        // 開到 App 裡的頁：焦點離開聊天的輸入框，那頁的鍵（空白播放、←→）才有反應
+        if spot.is_some() {
+            window.focus(&self.focus, cx);
+        }
+        match spot {
             Some(Spot::Book { id, at, quote }) => {
                 let book = match &self.shelf {
                     crate::Shelf::Ready(l) => {

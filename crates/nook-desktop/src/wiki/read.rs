@@ -1158,7 +1158,8 @@ impl Root {
                         ),
                 )
                 .when(!skipped.is_empty(), |d| {
-                    d.child(small().child(format!(
+                    let line = div().text_size(tx(12.)).text_color(rgb(t.muted));
+                    d.child(line.child(format!(
                         "你跳過了前面 {} 頁：{}{}",
                         s.skipped.len(),
                         skipped.join("、"),

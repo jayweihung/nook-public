@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::{input::SelectAll, ElementExt as _};
-use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
+use gpui_kit::component::text::{TableData, TextView, TextViewState, TextViewStyle};
 use gpui_kit::{
     div, point, prelude::*, rgb, size, AnyElement, App, AvailableSpace, Entity, ImageSource,
     Pixels, ScrollHandle, SharedString, WeakEntity, Window,
@@ -257,7 +257,9 @@ impl Body<'_> {
             link: self.link.clone(),
             style: page_style(t),
             fg: t.fg,
+            muted: t.muted,
             zoom: self.zoom,
+            room: f32::MAX,
         }
     }
 }
@@ -279,7 +281,24 @@ struct Text {
     link: Link,
     style: TextViewStyle,
     fg: u32,
+    muted: u32,
     zoom: f32,
+    /// 內文多寬：表格比它寬就在下面寫一句可以左右捲
+    room: f32,
+}
+
+/// 表格左右捲之前最窄要多寬。算法跟元件的一樣（折成兩行，每欄 160–480，內距 24），字寬用估的
+fn table_width(t: &TableData, size: f32) -> f32 {
+    let mut cols: Vec<f32> = Vec::new();
+    for row in std::iter::once(&t.headers).chain(&t.rows) {
+        cols.resize(cols.len().max(row.len()), 0.);
+        for (w, cell) in cols.iter_mut().zip(row) {
+            *w = w.max(wiki::extent(cell).0 * size + 24.);
+        }
+    }
+    (cols.iter())
+        .map(|w| (w / 2.).clamp(160., 480.).min(*w))
+        .sum()
 }
 
 impl Text {
@@ -287,9 +306,17 @@ impl Text {
         let (size, color) = (f32::from(tx(16. * self.zoom)), format!("#{:06x}", self.fg));
         let (figs, maths, imgs) = (self.figs.clone(), self.maths.clone(), self.imgs.clone());
         let (big, link) = (self.figs.clone(), self.link.clone());
+        let (room, muted) = (self.room, self.muted);
         let text = text
             .selectable(true)
             .style(self.style.clone())
+            // 捲軸平常不顯示，整欄在外面時看不出右邊還有
+            .table_actions(move |table, _, _| {
+                div().when(table_width(table, size) > room, |d| {
+                    (d.text_size(tx(12.)).text_color(rgb(muted)))
+                        .child("表格右邊還有，可以左右捲 →")
+                })
+            })
             // 頁裡內嵌的圖（nook-fig:N）和拿到的站內圖；外站的、還沒回來的一直當作還在載（只留位置）
             .image_source(move |url| {
                 let u: &str = url;
@@ -359,6 +386,7 @@ impl RenderOnce for Page {
         if view.size.width > Pixels::ZERO {
             width = width.min(view.size.width - px(16.));
         }
+        self.text.room = f32::from(width);
         let mut states: HashMap<usize, Entity<TextViewState>> = HashMap::new();
         let tall = self.tall.clone();
         let mut s = tall.0.borrow_mut();
@@ -564,4 +592,27 @@ fn tops(chunks: &[Chunk], gaps: &[f32], head: Pixels) -> (Vec<Pixels>, Vec<Pixel
         y += px(8.);
     }
     (tops, parts, y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 表格比內文寬才提示() {
+        let row = |cells: &[&str]| cells.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let long = "沒有內建非同步，大量同時請求時比較沒效率，要另外加工作行程";
+        let t = |n: usize| TableData {
+            headers: row(&vec!["比什麼"; n]),
+            rows: vec![row(&vec![long; n])],
+            ..Default::default()
+        };
+        assert!(table_width(&t(3), 16.) > 387.);
+        assert!(table_width(&t(1), 16.) < 387.);
+        let small = TableData {
+            headers: row(&["一", "二", "三"]),
+            ..Default::default()
+        };
+        assert_eq!(table_width(&small, 16.), 120.);
+    }
 }

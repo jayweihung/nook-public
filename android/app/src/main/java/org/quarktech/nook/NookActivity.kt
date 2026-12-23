@@ -478,6 +478,7 @@ class NookActivity : Activity() {
     /** 開著的那本（書架的那筆） */
     private var reading: JSONObject? = null
     private var readNote: String? = null
+    private var openLine: TextView? = null // 打開中那句：下載時就地換成收到多少，不整頁重畫
     private var readFrom: String? = null
     /** 閱讀器全螢幕：系統列、App 的標題列收起來（頁面 ⋯ 選單切換，返回鍵離開） */
     private var readFull = false
@@ -2030,7 +2031,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         ).toTypedArray()))
         // 還沒打開、打不開時不放閱讀器：空的 WebView 是一整片黑
         readNote?.let { n ->
-            addView(if (n == OPENING) blank(R.drawable.ic_book_open_text, n)
+            addView(if (n == OPENING) blank(R.drawable.ic_book_open_text, reading?.let { NativeNook.fetchLine(it.getLong("id")) } ?: n).also { openLine = it.getChildAt(1) as TextView }
                 else blank(R.drawable.ic_book_open_text, "這本書打不開", n, button("再試一次", false) { reading?.let { openBook(it, readFrom) } }))
             return@apply
         }
@@ -3027,6 +3028,13 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         reading = b; readFrom = from; readNote = OPENING
         render()
         if (!fetching.add(id)) return // 退出去又點同一本：那次抓完會接著開
+        ui.postDelayed(object : Runnable {
+            override fun run() {
+                if (isDestroyed || id !in fetching) return
+                if (reading?.optLong("id") == id) NativeNook.fetchLine(id)?.let { openLine?.text = it }
+                ui.postDelayed(this, 500)
+            }
+        }, 500)
         fetch.execute {
             val j = JSONObject(NativeNook.fetchBook(id, kind))
             ui.post {

@@ -6,8 +6,10 @@ mod read;
 pub(crate) mod tall;
 mod wave;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::assets::IconName as Lucide;
@@ -85,6 +87,10 @@ pub struct Wiki {
     speaker: Option<crate::voice::Speaker>,
     /// 每點一次加一，慢回來的舊音檔不播
     play_seq: u64,
+    /// 哪個連結播不了、為什麼：影音的聽力教材也用這裡播，寫在按的那個字旁邊
+    pub(crate) say_err: Option<(String, SharedString)>,
+    /// 搜尋結果那欄多寬（摘要切兩行用）
+    hits_w: Rc<Cell<f32>>,
     /// 正在聽的那一句的聲波圖
     wave: Option<wave::Wave>,
     /// 整站的頁（/knowledge/wiki/tree）和照資料夾分好的樹；None 是還沒拿到
@@ -873,6 +879,7 @@ impl Root {
             .get_or_insert_with(|| crate::voice::Speaker::new(api.clone()))
             .stop();
         w.play_seq += 1;
+        w.say_err = None;
         let seq = w.play_seq;
         cx.spawn(async move |this, cx| {
             let (a, l) = (api.clone(), link.clone());
@@ -897,7 +904,7 @@ impl Root {
                     Err(ApiError::Unauthorized) => r.expired(),
                     Err(e) => {
                         r.wiki.wave = None;
-                        r.wiki.note = Some(format!("播不了：{e}").into());
+                        r.wiki.say_err = Some((link, format!("播不了：{e}").into()));
                     }
                 }
                 cx.notify();
@@ -909,6 +916,7 @@ impl Root {
     /// 換頁、登出：停朗讀，還沒回來的也不播
     fn wiki_hush(&mut self) {
         self.wiki.play_seq += 1;
+        self.wiki.say_err = None;
         self.wiki.wave = None;
         if let Some(s) = &self.wiki.speaker {
             s.stop();
@@ -921,6 +929,11 @@ impl Root {
         (self.wiki.index.iter())
             .find_map(|i| i.pages.get(slug))
             .map(|e| e.title.clone())
+            // 目錄不列的頁（英語聽力）：開著的話用它自己的標題
+            .or_else(|| {
+                let p = self.wiki.page.as_ref().filter(|p| p.slug == slug)?;
+                Some(p.title.to_string())
+            })
     }
 
     pub(crate) fn wiki_titles(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -1103,6 +1116,7 @@ impl Root {
             .children(
                 w.note
                     .clone()
+                    .or_else(|| w.say_err.as_ref().map(|(_, n)| n.clone()))
                     .map(|n| div().text_size(tx(13.)).text_color(rgb(t.muted)).child(n)),
             )
             .child(
@@ -1468,6 +1482,7 @@ impl Root {
             .min_h_0()
             .overflow_y_scroll()
             .pb(px(32.))
+            .child(crate::media::width_probe(self.wiki.hits_w.clone()))
             .child(
                 div()
                     .px(px(12.))
@@ -1487,16 +1502,11 @@ impl Root {
                             .font_weight(FontWeight::MEDIUM)
                             .child(h.label().to_owned()),
                     )
-                    .children(h.snippet.clone().map(|s| {
-                        div()
-                            .pt(px(4.))
-                            .text_size(tx(13.))
-                            .line_height(tx(21.))
-                            .text_color(rgb(t.muted))
-                            .line_clamp(2)
-                            .text_ellipsis()
-                            .child(s)
-                    }))
+                    .children(
+                        h.snippet.as_deref().map(|s| {
+                            ui::hit_snippet(s, self.wiki.hits_w.get(), PAGE_MAX_W + 24., t)
+                        }),
+                    )
                     .on_click(cx.listener(move |r, _, _, cx| r.open_wiki(slug.clone(), true, cx)))
             }))
             .into_any_element()

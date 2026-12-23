@@ -661,6 +661,30 @@ impl Example {
             .collect()
     }
 
+    /// 開著 `file` 時分頁列要放的步：有檔的才列，照五步的順序；第三個是「現在就是這一步」
+    /// （開的不是那一步先開的檔，例如 testbench，也算在同一種檔的那步）。`file` 不屬於哪一步就給空的
+    pub fn file_steps(&self, file: &str) -> Vec<(&'static str, usize, bool)> {
+        let steps: Vec<_> = (self.steps().into_iter())
+            .filter_map(|s| Some((s.key, s.file?)))
+            .collect();
+        let e = ext(file);
+        let now = (steps.iter().find(|(_, f)| self.files[*f].name == file))
+            .or_else(|| {
+                (steps.iter()).find(|(k, _)| {
+                    STEPS
+                        .iter()
+                        .any(|(s, _, x)| s == k && x.contains(&e.as_str()))
+                })
+            })
+            .map(|(k, _)| *k);
+        if now.is_none() {
+            return Vec::new();
+        }
+        (steps.into_iter())
+            .map(|(k, f)| (k, f, Some(k) == now))
+            .collect()
+    }
+
     /// 打開 files[i]：複製一份把 open 換成那個檔名，交給 eda_example
     pub fn with_open(&self, i: usize) -> Option<Example> {
         let f = self.files.get(i)?;
@@ -2162,6 +2186,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.steps()[0].file, Some(1));
+    }
+
+    #[test]
+    fn 開著範例時分頁列有檔的每一步() {
+        let x: Example = serde_json::from_str(
+            r#"{"id":"cpu","files":[{"name":"cpu.v"},{"name":"tb.v"},{"name":"wave.vcd"},{"name":"cpu.gds"},{"name":"LICENSE.txt"}]}"#,
+        )
+        .unwrap();
+        let on = |f| {
+            (x.file_steps(f).into_iter())
+                .map(|(k, _, on)| (k, on))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            on("wave.vcd"),
+            [("rtl", false), ("wave", true), ("layout", false)]
+        );
+        assert_eq!(
+            on("tb.v"),
+            [("rtl", true), ("wave", false), ("layout", false)],
+            "不是先開的那個檔也算這一步"
+        );
+        assert_eq!(on("LICENSE.txt"), []);
     }
 
     #[test]

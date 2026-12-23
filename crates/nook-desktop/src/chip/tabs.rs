@@ -1,5 +1,5 @@
 //! 晶片頁的分頁列：主畫面（波形、原始碼、版圖、電路圖）一頁、說明一頁，同一個設計的波形和原始碼互相一鍵切過去；
-//! 順序固定原始碼 → 波形 → 說明，切過去分頁列不變。
+//! 順序固定原始碼 → 波形 → 說明，切過去分頁列不變。開的是範例時，它有檔的每一步（模型、原始碼、波形、電路圖、版圖）都在上面。
 //! 照 qt-app 持股頁那排分頁（細的一排、選中的字深、底下一條線）；外面的波形軟體（Vivado、Surfer）也是主畫面拿整塊，
 //! 說明另開，不跟波形擠同一個畫面。Tab／Shift＋Tab 輪流切。
 
@@ -23,6 +23,8 @@ pub(super) enum Tab {
     Src(String, String),
     /// 同一個設計跑完、還沒下載的波形（run id）：點了才下載
     Fetch(String),
+    /// 同一個範例的另一步：範例的 id、第幾個檔
+    Step(String, usize),
 }
 
 impl Root {
@@ -30,6 +32,24 @@ impl Root {
     pub(super) fn chip_tab_list(&self, d: &Doc) -> Vec<(SharedString, Tab)> {
         let mut v: Vec<(SharedString, Tab)> = Vec::new();
         let ex = self.ex_card_for(d.path());
+        // 開的是範例的檔：它有的每一步都放上來，不用回清單再點
+        let steps = self.ex_step_tabs(d.path());
+        if steps.len() > 1 {
+            v.extend(steps);
+            // 範例沒附波形、但模擬機跑過：接在原始碼後面
+            if let (Doc::Src(s), Some(i)) = (d, v.iter().position(|(l, _)| l == "原始碼")) {
+                if !v.iter().any(|(l, _)| l == "波形") {
+                    let wave = (self.sim_wave_of(&s.path).map(Tab::Wave)).or_else(|| {
+                        (self.sim_wave_run_of(&s.path)).map(|run| Tab::Fetch(run.id.clone()))
+                    });
+                    if let Some(w) = wave {
+                        v.insert(i + 1, ("波形".into(), w));
+                    }
+                }
+            }
+            v.push(("說明".into(), Tab::About));
+            return v;
+        }
         match d {
             // 原始碼、波形、說明：不管開的是哪一個，順序和名字都一樣（站長 12/20：換來換去不直覺）
             Doc::Wave(_) => {
@@ -84,6 +104,10 @@ impl Root {
             Tab::Src(design, file) => {
                 self.chip.about = false;
                 self.sim_src(design, file, None, cx);
+            }
+            Tab::Step(id, file) => {
+                self.chip.about = false;
+                self.ex_open_file(&id, file, cx);
             }
             Tab::Fetch(id) => {
                 self.chip.about = false;

@@ -486,7 +486,7 @@ impl Root {
                                         .flex()
                                         .flex_col()
                                         .gap(px(16.))
-                                        .child(
+                                        .children((!label.is_empty()).then(|| {
                                             div()
                                                 .flex()
                                                 .items_center()
@@ -502,8 +502,8 @@ impl Root {
                                                         .text_size(tx(12.))
                                                         .text_color(rgb(t.muted))
                                                         .child(format!("{} 本", books.len())),
-                                                ),
-                                        )
+                                                )
+                                        }))
                                         .children(
                                             books
                                                 .chunks(cols)

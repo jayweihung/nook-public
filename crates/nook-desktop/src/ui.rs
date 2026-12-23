@@ -282,6 +282,19 @@ pub fn clip(s: &str, line: f32, lines: u8) -> String {
     }
 }
 
+/// 搜尋結果的兩行摘要；`width` 是清單多寬（[`crate::media::width_probe`] 量的），一列最寬 `max`
+pub fn hit_snippet(s: &str, width: f32, max: f32, t: &Tokens) -> Div {
+    let line = (width.min(max) - 24.) / crate::theme::unpx(tx(13.));
+    div()
+        .pt(px(4.))
+        .text_size(tx(13.))
+        .line_height(tx(21.))
+        .text_color(rgb(t.muted))
+        .line_clamp(2)
+        .text_ellipsis()
+        .child(clip(s, line, 2))
+}
+
 /// 滑到 `group` 那張卡片上才出的鈕；鍵盤走到它時也看得到
 pub fn reveal(b: Button, group: &'static str) -> Button {
     b.opacity(0.)

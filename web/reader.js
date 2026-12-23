@@ -1121,10 +1121,8 @@ async function goQuote() {
   const was = turn; // 書頁 iframe 裡的點、滑主頁收不到，但都從 turn 翻頁
   turn = (d) => ((jumping = false), was(d));
   findGo(h);
-  setTimeout(() => {
-    jumping = false;
-    if (run === findRun) clearFind();
-  }, 8000);
+  // 標記留著（到自己搜尋為止）：讀到一半消失，會以為沒標
+  setTimeout(() => (jumping = false), 8000);
 }
 
 // 在 root（PDF 文字層、EPUB 章節的 body）裡找那段字，不管空白、換行（選取範圍的字串跟文字層的空白不一定一樣），回 Range 或 null。

@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::tabs::Tab;
 use crate::theme::{px, tx, Tokens};
 use crate::{ui, Root};
 
@@ -178,18 +179,23 @@ impl Root {
                     Err(ApiError::Http(404)) => e.note = Some("後端還沒有範例清單".into()),
                     Err(err) => e.note = Some(eda::error_text(&err).into()),
                 }
-                // 測試用：NOOK_OPEN=chip:<範例 id> 讀到清單就打開那個範例
+                // 測試用：NOOK_OPEN=chip:<範例 id> 讀到清單就打開那個範例；chip:file:<路徑> 開本機檔
                 #[cfg(debug_assertions)]
                 if let Some(id) = std::env::var("NOOK_OPEN")
                     .ok()
                     .and_then(|s| s.strip_prefix("chip:").map(str::to_owned))
                     .filter(|_| r.chip.ex.pick.is_none())
                 {
-                    let x = Example {
-                        id,
-                        ..Example::default()
-                    };
-                    r.ex_open(x, None, cx);
+                    // chip:file:<路徑>：開自己電腦上的檔（系統的開檔對話框測試點不到）
+                    if let Some(p) = id.strip_prefix("file:") {
+                        r.chip_open(p.into(), cx);
+                    } else {
+                        let x = Example {
+                            id,
+                            ..Example::default()
+                        };
+                        r.ex_open(x, None, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -648,7 +654,11 @@ impl Root {
                 label,
                 cur,
                 t,
-            );
+            )
+            // 能點的深字，灰的就是這個範例沒有
+            .when(st.file.is_some() || st.run.is_some(), |b| {
+                b.text_color(rgb(t.fg))
+            });
             match (st.file.and_then(|f| x.with_open(f)), st.run) {
                 (Some(go), _) => b
                     .tooltip(go.open.clone())
@@ -739,6 +749,36 @@ impl Root {
         (self.chip.ex.known())
             .filter_map(|x| x.design.as_deref())
             .collect()
+    }
+
+    /// 開著範例的檔時，這個範例有檔的每一步，照五步的順序（分頁列用）；不是從範例開的給空的
+    pub(super) fn ex_step_tabs(&self, path: &Path) -> Vec<(SharedString, Tab)> {
+        let e = &self.chip.ex;
+        let Some(x) = e.shown.get(path).and_then(|id| e.get(id)) else {
+            return Vec::new();
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        (x.file_steps(&name).into_iter())
+            .filter_map(|(key, f, on)| {
+                let label = match key {
+                    "rtl" => "原始碼",
+                    _ => eda::STEPS.iter().find(|s| s.0 == key)?.1,
+                };
+                let tab = if on {
+                    Tab::Main
+                } else {
+                    Tab::Step(x.id.clone(), f)
+                };
+                Some((label.into(), tab))
+            })
+            .collect()
+    }
+
+    /// 開這個範例的第 `file` 個檔（分頁列點過來）
+    pub(super) fn ex_open_file(&mut self, id: &str, file: usize, cx: &mut Context<Self>) {
+        if let Some(x) = self.chip.ex.get(id).and_then(|x| x.with_open(file)) {
+            self.ex_open(x, None, cx);
+        }
     }
 
     /// 現在這個檔有沒有範例說明（有才出「說明」分頁）

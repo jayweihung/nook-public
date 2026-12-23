@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use ureq::http::Response;
 use ureq::Body;
@@ -906,16 +907,19 @@ impl Client {
 
     /// 跟網頁閱讀器同一支 `GET /knowledge/document/{id}/download`。
     /// 串流寫進 `dest`；超過 `max_bytes` 回 [`ApiError::TooLarge`]，這時 `dest` 已寫了一部分：
-    /// 用 [`crate::cache::BookCache::begin`] 的寫入器，沒 commit 就丟掉會刪掉暫存檔。
+    /// 用 [`crate::cache::BookCache::begin`] 的寫入器，沒 commit 就丟掉會刪掉暫存檔。`seen` 邊下載邊記收到多少。
     pub fn download_book(
         &self,
         id: i64,
         dest: &mut impl Write,
         max_bytes: u64,
+        seen: &Got,
     ) -> Result<BookFormat> {
         let resp = self.get_big(&format!("/knowledge/document/{id}/download"))?;
         let fmt = book_format(&resp).ok_or_else(|| ApiError::Parse("書檔不是 pdf/epub".into()))?;
-        copy_limited(resp, dest, max_bytes)?;
+        seen.all
+            .store(resp.body().content_length().unwrap_or(0), Ordering::Relaxed);
+        copy_limited(resp, &mut Counting(dest, &seen.got), max_bytes)?;
         Ok(fmt)
     }
 
@@ -1380,6 +1384,41 @@ impl<W: Write> Write for Hashing<'_, W> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         let n = self.0.write(b)?;
         self.1.update(&b[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// 一本書下載了多少（位元組），下載的執行緒寫、畫面讀
+#[derive(Debug, Default)]
+pub struct Got {
+    got: AtomicU64,
+    all: AtomicU64,
+}
+
+impl Got {
+    /// 「下載中… 12 / 80 MB」；還沒開始收是 None。不知道全部多大（或後端壓縮過、對不起來）就只寫收了多少
+    pub fn line(&self) -> Option<String> {
+        let mb = |n: u64| n.div_ceil(1_000_000);
+        let (got, all) = (
+            self.got.load(Ordering::Relaxed),
+            self.all.load(Ordering::Relaxed),
+        );
+        (got > 0).then(|| match all >= got {
+            true => format!("下載中… {} / {} MB", mb(got), mb(all)),
+            false => format!("下載中… {} MB", mb(got)),
+        })
+    }
+}
+
+struct Counting<'a, W>(&'a mut W, &'a AtomicU64);
+
+impl<W: Write> Write for Counting<'_, W> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        let n = self.0.write(b)?;
+        self.1.fetch_add(n as u64, Ordering::Relaxed);
         Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -2663,12 +2702,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn 下載_記得收了多少() {
+        let cd = "Content-Disposition: attachment; filename=\"a.pdf\"\r\n";
+        let (base, h) = serve(reply("200 OK", cd, b"%PDF-1.7 hello"));
+        let seen = Got::default();
+        assert_eq!(seen.line(), None);
+        client(&base)
+            .download_book(3, &mut Vec::new(), MAX_BOOK_BYTES, &seen)
+            .unwrap();
+        h.join().unwrap();
+        assert_eq!(seen.line().unwrap(), "下載中… 1 / 1 MB");
+        let g = |got: u64, all: u64| Got {
+            got: got.into(),
+            all: all.into(),
+        };
+        assert_eq!(
+            g(12_300_000, 80_000_000).line().unwrap(),
+            "下載中… 13 / 80 MB"
+        );
+        assert_eq!(g(12_300_000, 0).line().unwrap(), "下載中… 13 MB");
+        assert_eq!(g(12_300_000, 4_000_000).line().unwrap(), "下載中… 13 MB");
+    }
+
+    #[test]
     fn 下載_看檔名決定型態() {
         let cd = "Content-Disposition: attachment; filename*=utf-8''%E6%9B%B8.pdf\r\n";
         let (base, h) = serve(reply("200 OK", cd, b"%PDF-1.7 hello"));
         let mut out = Vec::new();
         let fmt = client(&base)
-            .download_book(3, &mut out, MAX_BOOK_BYTES)
+            .download_book(3, &mut out, MAX_BOOK_BYTES, &Got::default())
             .unwrap();
         assert!(h
             .join()
@@ -2685,7 +2747,7 @@ pub(crate) mod tests {
         let (base, h) = serve(reply("200 OK", cd, &[0u8; 100]));
         let mut out = Vec::new();
         assert!(matches!(
-            client(&base).download_book(1, &mut out, 10),
+            client(&base).download_book(1, &mut out, 10, &Got::default()),
             Err(ApiError::TooLarge(10))
         ));
         assert!(out.is_empty());
@@ -2701,7 +2763,7 @@ pub(crate) mod tests {
         let (base, h) = serve(resp);
         let mut out = Vec::new();
         assert!(matches!(
-            client(&base).download_book(1, &mut out, 10),
+            client(&base).download_book(1, &mut out, 10, &Got::default()),
             Err(ApiError::TooLarge(10))
         ));
         assert!(out.len() <= 11);
@@ -2717,7 +2779,7 @@ pub(crate) mod tests {
         for (max, ok) in [(1000, true), (999, false)] {
             let (base, srv) = serve(reply("200 OK", h, gz));
             let mut out = Vec::new();
-            let got = client(&base).download_book(1, &mut out, max);
+            let got = client(&base).download_book(1, &mut out, max, &Got::default());
             assert!(srv.join().unwrap().contains("accept-encoding: gzip"));
             if ok {
                 got.unwrap();
@@ -2734,7 +2796,7 @@ pub(crate) mod tests {
         let (base, h) = serve(reply("200 OK", cd, b"PK"));
         let mut out = Vec::new();
         assert!(matches!(
-            client(&base).download_book(1, &mut out, 10),
+            client(&base).download_book(1, &mut out, 10, &Got::default()),
             Err(ApiError::Parse(_))
         ));
         assert!(out.is_empty());

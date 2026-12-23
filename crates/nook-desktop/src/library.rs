@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use gpui_kit::{Image, ImageFormat};
-use nook_core::api::{Annotation, BookFormat, Bookmark, Client, Token, MAX_BOOK_BYTES};
+use nook_core::api::{Annotation, BookFormat, Bookmark, Client, Got, Token, MAX_BOOK_BYTES};
 use nook_core::cache::BookKind;
 use nook_core::place::{self, Keep};
 use nook_core::reader::{self, At};
@@ -36,14 +36,14 @@ pub struct Opened {
 }
 
 /// 背景跑：快取沒有就下載，再拿進度、劃線、書籤（這幾個拿不到不擋開書）
-pub fn fetch(api: &Client, id: u64, kind: BookKind) -> Result<Opened, String> {
+pub fn fetch(api: &Client, id: u64, kind: BookKind, seen: &Got) -> Result<Opened, String> {
     let cache = web::books().ok_or("開不了書的快取")?;
     if cache.get(id).is_none() {
         let mut part = cache
             .begin(id, kind)
             .map_err(|e| format!("存不了書：{e}"))?;
         let got = api
-            .download_book(id as i64, &mut part, MAX_BOOK_BYTES)
+            .download_book(id as i64, &mut part, MAX_BOOK_BYTES, seen)
             .map_err(|e| format!("下載失敗：{e}"))?;
         if kind != kind_of(got) {
             return Err("書檔的格式跟書庫寫的不一樣".into());

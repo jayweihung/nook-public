@@ -157,7 +157,7 @@ pub struct Point {
     pub pitfall: Option<String>,
     #[serde(default)]
     pub asks: Vec<AskQ>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::hand::drawn")]
     pub figure: Option<Figure>,
     #[serde(default)]
     pub anim: Option<AnimIn>,
@@ -182,7 +182,7 @@ pub struct AskQ {
     pub kind: String,
 }
 
-/// 黑板上的圖：tool 是 circuit／plot／coord… 幾種；後端算好 svg 的直接畫，其他先寫 what 那句
+/// 黑板上的圖：tool 是 circuit／plot／coord… 幾種；後端算好 svg 的、結構圖的 Mermaid 原稿（[`crate::hand`] 的 drawn）直接畫，其他先寫 what 那句
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Figure {
     pub tool: String,
@@ -614,11 +614,7 @@ pub fn slides_v2(lesson_title: &str, c: &Content, st: &State) -> Vec<Slide> {
                 id: p.id,
                 seg: seg.clone(),
                 asks: p.asks.clone(),
-                // 後端算好的 svg 照 Wiki 那套擋一次（事件屬性、外連、script），擋掉的只留「圖：…」那句
-                figure: p.figure.clone().map(|mut f| {
-                    f.svg = f.svg.filter(|s| crate::wiki::safe_svg(s));
-                    f
-                }),
+                figure: p.figure.clone(),
                 anim: p.anim.as_ref().and_then(anim_of),
                 ..mk(Kind::Point, "重點", &p.text)
             }));
@@ -1456,6 +1452,15 @@ mod tests {
         assert!(figs[0].svg.is_some());
         assert_eq!(figs[1].svg, None);
         assert_eq!(figs[1].what.as_deref(), Some("壞的"));
+        // 結構圖只給 Mermaid 原稿：App 自己畫
+        let mut pts = content()["points"].clone();
+        pts[0]["figure"] = json!({"tool": "diagram", "src": "flowchart LR\n  A[指示] --> B[輸出]", "what": "流程圖"});
+        let s = deck_with(&State::default(), json!({ "points": pts }));
+        let f = s.iter().find_map(|x| x.figure.as_ref()).unwrap();
+        assert!(
+            f.svg.as_deref().is_some_and(|s| s.contains("指示")),
+            "{f:?}"
+        );
     }
 
     #[test]

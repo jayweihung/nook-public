@@ -1668,8 +1668,8 @@ impl Root {
                                 .flex_1()
                                 .min_w_0()
                                 .child(
+                                    // 換行不截短：gpui 逐字量寬，中文標點量得偏窄，「…」會被切掉
                                     div()
-                                        .truncate()
                                         .text_size(tx(if lead { 18. } else { 14. }))
                                         .line_height(tx(if lead { 26. } else { 20. }))
                                         .font_weight(FontWeight::SEMIBOLD)

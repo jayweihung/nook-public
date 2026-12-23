@@ -15,14 +15,30 @@ use qt_auth::Pkce;
 const SITE: &str = "https://www.quarktech.org";
 const CLIENT: &str = "nook";
 const PORT: u16 = 47914;
-/// 金鑰名稱會是「nook・<這個>」，在網站的金鑰清單看得出是哪台
-const DEVICE: &str = if cfg!(target_os = "macos") {
-    "Mac"
-} else {
-    "Windows"
-};
 /// 在瀏覽器按同意最多等多久
 const WAIT: Duration = Duration::from_secs(300);
+
+/// 這台的名字，金鑰會叫「Nook・<這個>」。網站在同名的重新連結時撤掉舊的，所以不能都叫 Mac：
+/// 在第二台登入會把第一台登出
+fn device() -> String {
+    #[cfg(target_os = "macos")]
+    let name = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok());
+    #[cfg(not(target_os = "macos"))]
+    let name = std::env::var("COMPUTERNAME").ok();
+    let name = name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+    name.unwrap_or_else(|| {
+        (if cfg!(target_os = "macos") {
+            "Mac"
+        } else {
+            "Windows"
+        })
+        .into()
+    })
+}
 
 /// 後端網址。debug build 可以用 `NOOK_API` 換成本機的假後端（nook-core 只准 https 或本機 http）
 pub fn site() -> String {
@@ -166,7 +182,7 @@ pub fn start() -> Result<(Pkce, TcpListener, String), String> {
     }
     let p = Pkce::new();
     let l = qt_auth::listen_on(PORT).map_err(|e| e.to_string())?;
-    let url = qt_auth::authorize_url_for(CLIENT, &site(), &p, DEVICE);
+    let url = qt_auth::authorize_url_for(CLIENT, &site(), &p, &device());
     Ok((p, l, url))
 }
 

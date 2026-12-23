@@ -6,17 +6,17 @@
 //! 會連網的（books、cover、openBook、message、flush、closeBook、loginExchange）不要在 UI 執行緒叫；
 //! openBook、message、flush、closeBook 在同一條背景執行緒照順序叫（Kotlin 的 `net`）。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jbyteArray, jlong, jstring};
 use jni::JNIEnv;
 use nook_core::api::{
-    Annotation, ApiError, AppRelease, Book, BookFormat, Bookmark, Client, Domain, Domains, Token,
-    APP_ANDROID, MAX_BOOK_BYTES,
+    Annotation, ApiError, AppRelease, Book, BookFormat, Bookmark, Client, Domain, Domains, Got,
+    Token, APP_ANDROID, MAX_BOOK_BYTES,
 };
 use nook_core::cache::{BookCache, BookKind};
 use nook_core::look::{self, Look};
@@ -63,6 +63,8 @@ const ASSETS: &[(&str, &str, &str)] = &[
 ];
 
 static CACHE: OnceLock<BookCache> = OnceLock::new();
+/// 正在下載的書各收到多少（[`fetch_line`]）；下載完那筆就讀不到了
+static GOT: Mutex<BTreeMap<u64, Weak<Got>>> = Mutex::new(BTreeMap::new());
 static API: RwLock<Option<Arc<Client>>> = RwLock::new(None);
 static OPEN: Mutex<Option<Open>> = Mutex::new(None);
 /// 書架上次拿到的書，搜尋和篩選都在這份上做（不每打一個字就連網）
@@ -334,10 +336,12 @@ fn fetch(
     if cache.get(id).is_some() {
         return Ok(());
     }
+    let seen = Arc::new(Got::default());
+    lock(&GOT).insert(id, Arc::downgrade(&seen));
     let mut part = cache
         .begin(id, kind)
         .map_err(|e| fail(format!("存不了書：{e}")))?;
-    match api.download_book(id as i64, &mut part, MAX_BOOK_BYTES) {
+    match api.download_book(id as i64, &mut part, MAX_BOOK_BYTES, &seen) {
         Ok(got) if kind_of(got) == kind => {}
         Ok(_) => return Err(fail("書檔的格式跟書庫寫的不一樣")),
         Err(ApiError::Unauthorized) => return Err(api_err(ApiError::Unauthorized)),
@@ -347,6 +351,12 @@ fn fetch(
         .commit(part)
         .map(|_| ())
         .map_err(|e| fail(format!("存不了書：{e}")))
+}
+
+/// 這本正在下載的話，收到多少那一句（「下載中… 12 / 80 MB」）；不連網，UI 執行緒可以叫
+pub fn fetch_line(id: i64) -> Option<String> {
+    let id = u64::try_from(id).ok()?;
+    lock(&GOT).get(&id)?.upgrade()?.line()
 }
 
 /// 打開之前先把書檔抓好：不動開著的那本，可以跟別的呼叫同時跑。`{}` 或錯誤
@@ -993,6 +1003,15 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_fetchBook<'l>(
     kind: JString<'l>,
 ) -> jstring {
     call(env, |env| Ok(text(fetch_book(id, &string(env, &kind)?))))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_fetchLine<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+) -> jstring {
+    call(env, |_| Ok(fetch_line(id)))
 }
 
 #[no_mangle]

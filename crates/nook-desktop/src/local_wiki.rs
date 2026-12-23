@@ -3,8 +3,10 @@
 //! 讀檔在 nook_local，排版跟家裡的 Wiki 共用（wiki.rs 的 Body、Tree）。整理由本機 Herdr 的編纂格做，
 //! 兩邊靠 Wiki 資料夾裡的 sources.md 接起來。crates/nook-core/tests/local_wiki.rs 檢查這個檔沒有連後端。
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -78,6 +80,8 @@ pub(crate) struct Open;
 pub(crate) struct LocalWiki {
     vault: Option<Vault>,
     index: Arc<Index>,
+    /// 搜尋結果那欄多寬（摘要切兩行用）
+    hits_w: Rc<Cell<f32>>,
     tree: Vec<Node>,
     list: Vec<Source>,
     /// 使用者放行過、本機的角色讀得到的資料夾（照設定檔）
@@ -140,6 +144,7 @@ impl LocalWiki {
         let mut v = LocalWiki {
             vault: saved(),
             index: Default::default(),
+            hits_w: Default::default(),
             tree: Vec::new(),
             list: Vec::new(),
             grants: Vec::new(),
@@ -1081,6 +1086,7 @@ impl LocalWiki {
     }
 
     fn hits_view(
+        &self,
         q: &SharedString,
         hits: &[Found],
         t: &Tokens,
@@ -1100,6 +1106,7 @@ impl LocalWiki {
             .size_full()
             .overflow_y_scroll()
             .pb(px(32.))
+            .child(crate::media::width_probe(self.hits_w.clone()))
             .child(
                 Self::muted(t)
                     .px(px(12.))
@@ -1117,16 +1124,12 @@ impl LocalWiki {
                             .font_weight(FontWeight::MEDIUM)
                             .child(h.title.clone()),
                     )
-                    .child(
-                        div()
-                            .pt(px(4.))
-                            .text_size(tx(13.))
-                            .line_height(tx(21.))
-                            .text_color(rgb(t.muted))
-                            .line_clamp(2)
-                            .text_ellipsis()
-                            .child(h.snippet.clone()),
-                    )
+                    .child(ui::hit_snippet(
+                        &h.snippet,
+                        self.hits_w.get(),
+                        PAGE_MAX_W + 24.,
+                        t,
+                    ))
                     .on_click(cx.listener(move |me, _, _, cx| me.show(slug.clone(), true, cx)))
             }))
             .into_any_element()
@@ -1179,7 +1182,7 @@ impl Render for LocalWiki {
                     .map_or_else(|| div().into_any_element(), |s| s.view(t, cx)),
                 None,
             ),
-            (Some((q, hits)), _) => (Self::hits_view(q, hits, t, cx), None),
+            (Some((q, hits)), _) => (self.hits_view(q, hits, t, cx), None),
             (None, Some(p)) => (self.page_view(p, t, cx), toc(&p.sections, t, cx)),
             (None, None) => (div().into_any_element(), None),
         };

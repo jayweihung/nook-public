@@ -328,7 +328,7 @@ impl LocalNatasha {
                 "這台還沒開本機 Natasha。在 Herdr 的 Agents 面板把「本機 Natasha」拖進 space，資料夾選這個 Wiki，開好再送一次".into()
             }
             Stop::Busy => "它還在回答上一題".into(),
-            Stop::Linked => "沒有送：這台的 Herdr 接著別台機器，或有別台接進來，那邊看得到這一格。把別台從這台的機器清單移除，也請別台把這台移除，再送一次".into(),
+            Stop::Linked => "沒有送：這台的 Herdr 接著別台機器，或有別台用 ssh 接進來，那邊看得到這一格。把別台從這台的機器清單移除，也請別台把這台移除，再送一次".into(),
             Stop::Other(s) => s.into(),
         });
         self.unsent = Some(back);

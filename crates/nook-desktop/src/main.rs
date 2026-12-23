@@ -53,7 +53,7 @@ use gpui_kit::{
     Image, KeyBinding, Menu, MenuItem, Pixels, SharedString, Size, Subscription, Task,
     TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions,
 };
-use nook_core::api::{Annotation, ApiError, Book, Client};
+use nook_core::api::{Annotation, ApiError, Book, Client, Got};
 use nook_core::cache::BookKind;
 use nook_core::look::Look;
 use nook_core::place::{self, Keep};
@@ -795,7 +795,7 @@ impl Root {
             kind,
             linked: HashSet::new(),
             title,
-            status: Some("打開中…".into()),
+            status: Some(OPENING.into()),
             gone: false,
             notice: None,
             notes: Vec::new(),
@@ -808,10 +808,34 @@ impl Root {
             seq: 0,
         });
         cx.notify();
+        const OPENING: &str = "打開中…";
+        let seen = Arc::new(Got::default());
+        let look = Arc::downgrade(&seen);
+        // 這台沒有的書要先下載：大本的要好一陣子，寫收到多少
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let Some(line) = look.upgrade().map(|s| s.line()) else {
+                return;
+            };
+            let _ = this.update(cx, |r, cx| {
+                // 同一本關掉又開：舊的那次還在下載，不要蓋掉已經開好的
+                let book = (r.reading.as_mut()).filter(|b| {
+                    let s = b.status.as_deref().unwrap_or_default();
+                    b.id == id && (s == OPENING || s.starts_with("下載中"))
+                });
+                if let (Some(b), Some(l)) = (book, line) {
+                    b.status = Some(l.into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             let got = cx
                 .background_executor()
-                .spawn(async move { library::fetch(&api, id, kind) })
+                .spawn(async move { library::fetch(&api, id, kind, &seen) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 // 下載途中登出了：書可能在登出清快取之後才寫進去，再清一次
@@ -2037,12 +2061,16 @@ impl Render for Root {
                             div()
                                 .text_size(tx(18.))
                                 .truncate()
+                                // 旁邊有話要說時留一半給它（它自己折行），書名不會被擠到看不見
+                                .when(book.status.is_some() || book.notice.is_some(), |d| {
+                                    d.flex_none().max_w(gpui_kit::relative(0.5))
+                                })
                                 .child(book.title.clone()),
                         )
                         .children(
                             book.status
                                 .clone()
-                                .map(|s| div().text_color(rgb(t.muted)).child(s)),
+                                .map(|s| div().min_w_0().text_color(rgb(t.muted)).child(s)),
                         )
                         .when(book.gone, |d| {
                             d.child(
@@ -2055,7 +2083,7 @@ impl Render for Root {
                         .children(
                             book.notice
                                 .clone()
-                                .map(|s| div().text_color(rgb(t.warn)).child(s)),
+                                .map(|s| div().min_w_0().text_color(rgb(t.warn)).child(s)),
                         ),
                 ),
                 _ if self.section == Section::Natasha => d,
