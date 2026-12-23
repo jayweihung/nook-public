@@ -1,6 +1,7 @@
 //! 畫 Natasha 量效能：`cargo run --release -p nook-draw --example avatar_frame -- <模型.vrm> [輸出.png] [幀數] [left|point]`（left：內容在左邊，閒著時轉過去看；point：指著左邊的內容）
 //! 前一半閒著、後一半講話（音量用正弦波假裝），印每一段的 p50／p95 和用的 GPU，
 //! 存閒著最後一幀（<輸出>-idle.png）和講話最後一幀的 PNG。
+//! 第 5 個參數給語氣（happy…thinking）就用那個語氣；另存 <輸出>-mood.png：講話中、嘴閉著、語氣開始 0.3 秒後。
 //! 模型不放進 repo（授權不可再散佈），從後端下載的或本機的路徑給它。
 use std::time::Instant;
 
@@ -18,6 +19,7 @@ fn main() {
     let n: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(600);
     let look_at = args.get(4).filter(|s| *s == "left").map(|_| Side::Left);
     let pointing = args.get(4).is_some_and(|s| s == "point");
+    let mood = args.get(5).map_or(Some(Mood::Happy), |s| Mood::parse(s));
     // 介面建議的 320×480，乘 2 倍像素；指著時左邊多留手的位置（同電腦版的老師）
     let room = if pointing { 256 } else { 0 };
     let (w, h) = (640 + room, 960);
@@ -41,7 +43,7 @@ fn main() {
             } else {
                 AvatarState::Idle
             },
-            mood: Some(Mood::Happy),
+            mood,
             level: if speaking {
                 (0.15 + 0.1 * (i as f32 * 0.7).sin()).max(0.0)
             } else {
@@ -82,6 +84,23 @@ fn main() {
             pct(v, 0.95)
         );
     }
+    // 語氣的樣子：換句子讓語氣重算，嘴閉著看得到心情的嘴
+    let mut shot = vec![];
+    for i in 0..30 {
+        let input = AvatarInput {
+            state: AvatarState::Speaking,
+            mood,
+            level: 0.0,
+            words: "語氣".into(),
+            look_at,
+            pointing,
+        };
+        let frame = avatar.update(&input, 1.0 / 30.0);
+        if i == 9 {
+            shot = gpu.draw(&avatar.model, &frame).0;
+        }
+    }
+    save(shot, w, h, &out.replace(".png", "-mood.png"));
     let idle_out = out.replace(".png", "-idle.png");
     save(idle, w, h, &idle_out);
     save(last, w, h, &out);

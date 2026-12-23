@@ -288,8 +288,8 @@ public final class NativeNook {
     /** 她的回答切成幾塊（不連網，UI 執行緒可叫）：{"blocks":[{"text","spans":[[開始,結束,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]} */
     public static native String natashaRich(String md, int from, int to, String sources);
     public static native String spot(String url);
-    /** 她以前的一則回答切成念稿的句子（["…"]，跟念新回答同一套切法），不連網、不動正在念的那輪 */
-    public static native String natashaSentences(String body);
+    /** 她以前的一則回答切成念稿的句子（[[句子,原文從哪,到哪,語氣|null]]，跟念新回答同一套切法），不連網、不動正在念的那輪；moods 是那則的 "moods" 原樣 JSON */
+    public static native String natashaSentences(String body, String moods);
     /** Natasha 對話串（舊的在前），here 那一頁的那一串（#870）：{"lines":[{"mine","body"}],"job":還在寫的那輪|null,"topic","label"} */
     public static native String natashaChat(String here);
     /** 這一頁（natHere 那份）歸哪一串對話，不連網：{"topic":鍵|null,"label"}（#870） */

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::{check, check_detail, copy_limited, ApiError, Client, Result};
 use crate::classroom::url_seg;
+use crate::natasha::{mood_at, MoodAt};
 
 /// GET tutor/{t}/lesson
 #[derive(Debug, Clone, Deserialize)]
@@ -155,6 +156,9 @@ pub struct Point {
     pub example: Option<String>,
     #[serde(default)]
     pub pitfall: Option<String>,
+    /// 舊的四塊（what、why、example、pitfall）各自的語氣；有 cells 的在每一格裡
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    pub moods: Option<HashMap<String, Vec<MoodAt>>>,
     #[serde(default)]
     pub asks: Vec<AskQ>,
     #[serde(default, deserialize_with = "crate::hand::drawn")]
@@ -173,6 +177,8 @@ pub struct Cell {
     pub label: String,
     #[serde(default)]
     pub body: String,
+    #[serde(default, deserialize_with = "crate::api::lenient")]
+    pub moods: Vec<MoodAt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -226,6 +232,9 @@ pub struct Demo {
     pub title: String,
     #[serde(default)]
     pub steps: Vec<String>,
+    /// 每一步的語氣，跟 steps 一一對應
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    pub moods: Option<Vec<Vec<MoodAt>>>,
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
@@ -410,6 +419,8 @@ pub enum Kind {
 pub struct Block {
     pub label: String,
     pub text: String,
+    /// 念到 text 哪裡換什麼語氣（[`mood_at`]）
+    pub moods: Vec<MoodAt>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -560,6 +571,7 @@ pub fn slides_v2(lesson_title: &str, c: &Content, st: &State) -> Vec<Slide> {
             .map(|(k, s)| Block {
                 label: format!("步驟 {}", k + 1),
                 text: s.clone(),
+                moods: (d.moods.as_ref().and_then(|m| m.get(k)).cloned()).unwrap_or_default(),
             })
             .collect(),
         source: d.source.clone(),
@@ -830,19 +842,21 @@ pub fn point_blocks(p: &Point) -> Vec<Block> {
             .map(|c| Block {
                 label: c.label.clone(),
                 text: c.body.clone(),
+                moods: c.moods.clone(),
             })
             .collect();
     }
     [
-        ("是什麼", &p.what),
-        ("為什麼", &p.why),
-        ("例子", &p.example),
-        ("容易搞錯", &p.pitfall),
+        ("是什麼", &p.what, "what"),
+        ("為什麼", &p.why, "why"),
+        ("例子", &p.example, "example"),
+        ("容易搞錯", &p.pitfall, "pitfall"),
     ]
     .into_iter()
-    .map(|(label, t)| Block {
+    .map(|(label, t, key)| Block {
         label: label.into(),
         text: t.clone().unwrap_or_default(),
+        moods: (p.moods.as_ref().and_then(|m| m.get(key)).cloned()).unwrap_or_default(),
     })
     .collect()
 }
@@ -966,6 +980,8 @@ pub struct LectureMark {
     pub line: usize,
     pub range: std::ops::Range<usize>,
     pub text: String,
+    /// 這句的語氣（[`mood_at`]）；None 是平常的臉
+    pub mood: Option<String>,
 }
 
 /// [`lecture_lines`] 每一句連同它在講解裡的位置，一句一個，順序相同
@@ -975,7 +991,11 @@ pub fn lecture_marks(s: &Slide) -> Vec<LectureMark> {
     }
     let mut out = Vec::new();
     for (bi, b) in s.blocks.iter().enumerate() {
+        // 下一行從 b.text 的哪裡開始
+        let mut next = 0;
         for (li, raw) in b.text.split('\n').enumerate() {
+            let top = next;
+            next += raw.len() + 1;
             let t = raw.trim();
             if t.len() >= 2 && t.starts_with('|') && t.ends_with('|') {
                 continue;
@@ -999,6 +1019,7 @@ pub fn lecture_marks(s: &Slide) -> Vec<LectureMark> {
                         line: li,
                         range: a2..z2,
                         text,
+                        mood: mood_at(&b.moods, &b.text, top + a2),
                     });
                 }
             };
@@ -1566,7 +1587,8 @@ mod tests {
             s[4].blocks[1],
             Block {
                 label: "步驟 2".into(),
-                text: "毛利 180 除以營收".into()
+                text: "毛利 180 除以營收".into(),
+                moods: Vec::new(),
             }
         );
         assert_eq!(
@@ -1582,16 +1604,21 @@ mod tests {
     #[test]
     fn cells_replace_four_blocks() {
         let mut pts = content()["points"].clone();
-        pts[0]["cells"] = json!([{"label": "這一課要能做到的事", "body": "叫店員、點兩樣菜"}, {"label": "例句", "body": "1. 비빔밥 하나 주세요."}]);
+        pts[0]["cells"] = json!([{"label": "這一課要能做到的事", "body": "叫店員、點兩樣菜"}, {"label": "例句", "body": "1. 비빔밥 하나 주세요.",
+            "moods": [{"at": 0, "mood": "curious"}]}]);
+        pts[1]["moods"] = json!({"why": [{"at": 0, "mood": "emphasis"}]});
         let s = deck_with(&State::default(), json!({"points": pts}));
         assert_eq!(
             s[2].blocks[1],
             Block {
                 label: "例句".into(),
-                text: "1. 비빔밥 하나 주세요.".into()
+                text: "1. 비빔밥 하나 주세요.".into(),
+                moods: serde_json::from_value(json!([{"at": 0, "mood": "curious"}])).unwrap(),
             }
         );
         assert_eq!(s[3].blocks.len(), 4);
+        assert!(s[3].blocks[0].moods.is_empty());
+        assert_eq!(s[3].blocks[1].moods[0].mood.as_deref(), Some("emphasis"));
         assert_eq!(
             s.iter().map(|x| x.kind).collect::<Vec<_>>(),
             deck().iter().map(|x| x.kind).collect::<Vec<_>>()
@@ -1944,6 +1971,7 @@ mod tests {
             blocks: vec![Block {
                 label: "a".into(),
                 text: text.into(),
+                moods: Vec::new(),
             }],
             ..Slide::default()
         };
@@ -1964,10 +1992,16 @@ mod tests {
                 Block {
                     label: "a".into(),
                     text: "甲。 乙！".into(),
+                    moods: Vec::new(),
                 },
                 Block {
                     label: "b".into(),
                     text: "  - **丙** 丁\n| x |\n戊".into(),
+                    // 第 6 個字是「丙」，第 18 個字是「戊」
+                    moods: serde_json::from_value(
+                        json!([{"at": 6, "mood": "happy"}, {"at": 18, "mood": "thinking"}]),
+                    )
+                    .unwrap(),
                 },
             ],
             ..Slide::default()
@@ -1993,6 +2027,9 @@ mod tests {
                 (1, 2, "戊", "戊")
             ]
         );
+        // mutation：位置只算這一行的、把 byte 當字數 → 紅
+        let feel: Vec<_> = m.iter().map(|m| m.mood.as_deref()).collect();
+        assert_eq!(feel, [None, None, Some("happy"), Some("thinking")]);
         let quiz = Slide {
             quiz: deck()[6].quiz.clone(),
             ..s("答案是甲。")

@@ -220,6 +220,22 @@ impl Model {
                 expressions.insert(name.clone(), binds);
             }
         }
+        // VRoid 臉上分開的眉、眼、嘴變形也能用名字叫（motion::PARTS）
+        for n in doc.nodes() {
+            let Some(mesh) = n.mesh() else { continue };
+            let at = format!("/meshes/{}", mesh.index());
+            let names = json
+                .pointer(&format!("{at}/extras/targetNames"))
+                .or_else(|| json.pointer(&format!("{at}/primitives/0/extras/targetNames")))
+                .and_then(Value::as_array);
+            for (i, name) in names.into_iter().flatten().enumerate() {
+                if let Some(name) = name.as_str().filter(|s| s.starts_with("Fcl_")) {
+                    expressions
+                        .entry(name.to_string())
+                        .or_insert_with(|| vec![(n.index(), i, 1.0)]);
+                }
+            }
+        }
 
         let jmats = json.get("materials").and_then(Value::as_array);
         let materials: Vec<Material> = doc

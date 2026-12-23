@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{check_detail, Client, Result};
 use crate::classroom::url_seg;
 use crate::lesson::{lecture_lines, Figure, Slide};
-use crate::natasha::Speech;
+use crate::natasha::{mood_at, MoodAt, Speech};
 use crate::seat::{self, Seat};
 
 /// 盯著一題時多久問一次（同網頁 POLL_MS）
@@ -76,6 +76,9 @@ pub struct AskStatus {
     pub answer: Option<String>,
     #[serde(default)]
     pub partial: Option<String>,
+    /// 念到 answer 哪裡換什麼語氣（還在寫時對 partial）
+    #[serde(default, deserialize_with = "crate::api::lenient")]
+    pub moods: Vec<MoodAt>,
     #[serde(default)]
     pub ahead: Option<u32>,
     #[serde(default)]
@@ -349,7 +352,7 @@ pub struct Hand {
     /// 送不出去的原因（額度、權限、網路），照後端原話
     pub note: Option<String>,
     /// 盯著時剛答完、還沒念的答案（[`Hand::take_say`] 拿走）
-    say: Option<String>,
+    say: Option<(String, Vec<MoodAt>)>,
     watching: Option<i64>,
     ticks: u32,
     next_at: u64,
@@ -490,9 +493,10 @@ impl Hand {
         if let Some(a) = self.asks.iter_mut().find(|a| a.id == id) {
             // 答案好了還在找書（more）會再來幾次：只念第一次
             let fresh = a.answer.is_none();
+            let moods = s.moods.clone();
             a.merge(s);
             if fresh && finished {
-                self.say = a.answer.clone();
+                self.say = a.answer.clone().map(|t| (t, moods));
             }
         }
         // 額度暫停要等幾個小時：不鎖送出鈕，可以先問別的（新的一題會接手盯）
@@ -502,9 +506,14 @@ impl Hand {
         }
     }
 
-    /// 剛答完的那題要用老師的聲音念的句子（切好、拿掉 markdown 記號）；拿一次就沒了，舊的題不念
-    pub fn take_say(&mut self) -> Vec<String> {
-        (self.say.take()).map_or_else(Vec::new, |a| Speech::default().feed(&a, true))
+    /// 剛答完的那題要用老師的聲音念的句子（切好、拿掉 markdown 記號）和每句的語氣；拿一次就沒了，舊的題不念
+    pub fn take_say(&mut self) -> Vec<(String, Option<String>)> {
+        let Some((a, moods)) = self.say.take() else {
+            return Vec::new();
+        };
+        (Speech::default().feed_at(&a, true).into_iter())
+            .map(|(s, r)| (s, mood_at(&moods, &a, r.start)))
+            .collect()
     }
 
     /// 問進度失敗（網路斷）：下一秒再問
@@ -589,6 +598,7 @@ mod tests {
             blocks: vec![Block {
                 label: "是什麼".into(),
                 text: "控制熱".into(),
+                moods: Vec::new(),
             }],
             body: Some("答案".into()),
             bullets: vec!["要點一".into()],
@@ -692,6 +702,7 @@ mod tests {
             blocks: vec![Block {
                 label: "是什麼".into(),
                 text: format!("{}。最後一句。", "長".repeat(3000)),
+                moods: Vec::new(),
             }],
             figure: Some(Figure {
                 tool: "wave".into(),
@@ -864,6 +875,7 @@ mod tests {
         let done = AskStatus {
             phase: Phase::Done,
             answer: Some("好了".into()),
+            moods: serde_json::from_str(r#"[{"at":0,"mood":"happy"}]"#).unwrap(),
             sources: serde_json::from_str(r#"[{"title":"甲","url":"https://a.com"}]"#).unwrap(),
             ..AskStatus::default()
         };
@@ -871,7 +883,7 @@ mod tests {
         assert_eq!(h.asks[2].sources[0].url, "https://a.com");
         assert!(!h.asking && !h.watching());
         assert_eq!(h.asks[2].words(0), "好了");
-        assert_eq!(h.take_say(), ["好了"]);
+        assert_eq!(h.take_say(), [("好了".into(), Some("happy".into()))]);
         assert!(h.take_say().is_empty(), "只念一次");
         assert_eq!(h.can_send("  下一題 ").as_deref(), Some("下一題"));
     }

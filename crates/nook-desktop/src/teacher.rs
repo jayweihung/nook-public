@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, RenderImage, Task, Window};
-use nook_core::lesson::{lecture_lines, line_ms};
+use nook_core::lesson::{lecture_marks, line_ms};
 use nook_core::look::Figure;
 use nook_core::seat::board_lines;
-use nook_draw::avatar::{motion::silent_level, AvatarState, Side};
+use nook_draw::avatar::{motion::silent_level, AvatarState, Mood, Side};
 
 use crate::stage::{Stage, Status};
 use crate::voice::Speaker;
@@ -135,7 +135,18 @@ impl Root {
         let writing = plain
             && !still
             && x.page.1.elapsed().as_secs_f32() < lesson::WRITE * board_lines(slide).len() as f32;
-        let words = lecture_lines(slide).get(s.line).cloned();
+        // 在念舉手的回答：嘴和臉照回答那句，不照講到一半的講解
+        let said = if s.answering {
+            let feel = s.answer_feels.get(s.answer_at).cloned().flatten();
+            s.answer.get(s.answer_at).cloned().map(|w| (w, feel))
+        } else {
+            lecture_marks(slide)
+                .into_iter()
+                .nth(s.line)
+                .map(|m| (m.text, m.mood))
+        };
+        let (words, feel) = said.unzip();
+        let mood = feel.flatten().as_deref().and_then(Mood::parse);
         let t = x.line.1.elapsed();
         // 念出聲時嘴照音量動、念完才閉嘴；沒聲音照字數估（#603）
         let voice = c
@@ -150,6 +161,7 @@ impl Root {
                 Some(_) => AvatarState::Speaking,
                 None => AvatarState::Idle,
             };
+            i.mood = mood.filter(|_| words.is_some());
             i.words = words.unwrap_or_default();
             i.level = voice.unwrap_or_else(|| silent_level(&i.words, t.as_secs_f64()));
             i.look_at = Some(Side::Left);

@@ -41,6 +41,11 @@ pub struct Avatar {
     t: f64,
     blink_next: f64,
     faces: motion::Faces,
+    /// 現在的語氣和它開始的時間（換語氣或換句子重算）
+    mood: Option<Mood>,
+    mood_since: f64,
+    /// 臉往頭和眼睛的動作靠近中的值，換語氣不跳
+    gesture: motion::Gesture,
     glance: f64,
     arm: motion::Arm,
     /// 眼睛現在看的方向（度：往畫面右、往上）
@@ -71,6 +76,9 @@ impl Avatar {
             t: 0.0,
             blink_next: 1.0,
             faces: Default::default(),
+            mood: None,
+            mood_since: 0.0,
+            gesture: Default::default(),
             glance: 0.0,
             arm: motion::point_at(false),
             eyes: (0.0, 0.0),
@@ -94,10 +102,23 @@ impl Avatar {
     pub fn update(&mut self, input: &AvatarInput, dt: f64) -> Frame {
         self.t += dt;
         let t = self.t;
+        if input.words != self.words || input.mood != self.mood {
+            self.mood = input.mood;
+            self.mood_since = t;
+        }
         if input.words != self.words {
             self.words.clone_from(&input.words);
             self.since = t;
         }
+        let want = motion::gesture(input.mood, input.state, t - self.mood_since);
+        let g = &mut self.gesture;
+        // 點頭本身就是一條曲線，不再追一次（追了會變淺）
+        g.neck_x = motion::ease(g.neck_x, want.neck_x, dt * 2.0);
+        g.neck_y = motion::ease(g.neck_y, want.neck_y, dt);
+        g.neck_z = motion::ease(g.neck_z, want.neck_z, dt);
+        g.eye_yaw = motion::ease(g.eye_yaw, want.eye_yaw, dt);
+        g.eye_up = motion::ease(g.eye_up, want.eye_up, dt);
+        let g = *g;
         let p = motion::pose_at(input.state, t);
         self.arm = self.arm.toward(motion::point_at(input.pointing), dt);
         let arm = self.arm;
@@ -108,7 +129,11 @@ impl Avatar {
             motion::glance(input.look_at, input.state)
         };
         self.glance = motion::ease(self.glance, turn, dt);
-        let neck = euler(p.neck_x, p.neck_y + arm.turn + self.glance, p.neck_z);
+        let neck = euler(
+            p.neck_x + g.neck_x,
+            p.neck_y + g.neck_y + arm.turn + self.glance,
+            p.neck_z + g.neck_z,
+        );
         let spine = euler(p.spine_x, 0.0, 0.0);
         let mut turns: HashMap<&str, Quat> = [
             ("neck", neck),
@@ -134,8 +159,8 @@ impl Avatar {
                 motion::gaze(input.look_at, input.state, cam)
             };
             let d = (spine * neck).inverse() * Vec3::new(x as f32, y as f32, z as f32);
-            let yaw = f64::from(d.x.atan2(d.z)) + p.eye_yaw;
-            let up = f64::from(d.y.atan2(d.x.hypot(d.z)));
+            let yaw = f64::from(d.x.atan2(d.z)) + p.eye_yaw + g.eye_yaw;
+            let up = f64::from(d.y.atan2(d.x.hypot(d.z))) + g.eye_up;
             self.eyes.0 = motion::ease(self.eyes.0, yaw.to_degrees(), dt);
             self.eyes.1 = motion::ease(self.eyes.1, up.to_degrees(), dt);
             let [l, rt] = motion::eye_turns(r, self.eyes.0, self.eyes.1);
@@ -150,22 +175,16 @@ impl Avatar {
         let r = self.rand();
         let (lid, next) = motion::blink_at(t, self.blink_next, || r);
         self.blink_next = next;
-        let want = motion::mood_faces(input.mood, input.state);
-        let f = &mut self.faces;
-        f.happy = motion::ease(f.happy, want.happy, dt);
-        f.relaxed = motion::ease(f.relaxed, want.relaxed, dt);
-        f.sad = motion::ease(f.sad, want.sad, dt);
-        f.surprised = motion::ease(f.surprised, want.surprised, dt);
-        let mut faces = vec![
-            ("blink", lid as f32),
-            ("happy", f.happy as f32),
-            ("relaxed", f.relaxed as f32),
-            ("sad", f.sad as f32),
-            ("surprised", f.surprised as f32),
-        ];
         let mouth = (input.state == AvatarState::Speaking)
             .then(|| motion::mouth_at(&input.words, t - self.since, input.level))
             .flatten();
+        let open = mouth.map_or(0.0, |(_, open)| f64::from(open));
+        let want = motion::mood_faces(input.mood, input.state, t - self.mood_since);
+        let mut faces = vec![("blink", lid as f32)];
+        for (i, name) in motion::PARTS.iter().enumerate() {
+            self.faces[i] = motion::ease(self.faces[i], want[i], dt);
+            faces.push((name, motion::part_weight(name, self.faces[i], open) as f32));
+        }
         if let Some((shape, open)) = mouth {
             faces.push((shape.preset(), open * 0.8));
         }

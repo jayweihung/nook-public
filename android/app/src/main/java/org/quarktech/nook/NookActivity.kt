@@ -273,7 +273,7 @@ class NookActivity : Activity() {
     /** Wiki 頁上選著的字（哪一頁, 字）：自己打字、說話問的下一句也帶；取消選取、換頁、送了就清 */
     private var wikiSel: Pair<String, String>? = null
     @Volatile private var rec: Recorder? = null
-    /** 後端說的心情（〔…〕），人物的表情照它 */
+    /** 她最近寫到的那句的語氣：還沒開始念、關了念稿時的臉 */
     @Volatile private var natMood: String? = null
     /** 人物（nook-draw 在畫面外畫，wgpu）：一條畫圖執行緒下載模型、開 GPU、約 30fps 畫進 Bitmap；畫不起來照舊用立繪 */
     private val avRunning = AtomicBoolean()
@@ -297,6 +297,8 @@ class NookActivity : Activity() {
     private val natScript = mutableListOf<String>()
     /** 每句在那則回答原文的哪裡（byte，nook-jni 給的，跟 natScript 一一對應） */
     private val natSpots = mutableListOf<Pair<Int, Int>>()
+    /** 每句的語氣（跟 natScript 一一對應，null 是平常臉）：念到哪句人物的臉就換成哪句的。每次換一份新的，畫圖執行緒讀 */
+    @Volatile private var natFeels = listOf<String?>()
     /** 重念的是對話串第幾則；null 是她正在回、剛回的那則 */
     private var natReread: Int? = null
     /** 排出來的她那幾則：第幾則（寫到一半的是 -1）→ 原文、排好的字；念到哪句標在這上面 */
@@ -2173,7 +2175,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     natAsking || natJob >= 0 -> "thinking"
                     else -> "idle"
                 }
-                if (!NativeNook.avatarDraw(state, natMood, if (speaking) speaker.level else 0f, speaker.words, avBuf)) { avSize = 0 to 0; return }
+                if (!NativeNook.avatarDraw(state, if (speaking) natFeels.getOrNull(speaker.now - 1) else natMood, if (speaking) speaker.level else 0f, speaker.words, avBuf)) { avSize = 0 to 0; return }
                 val b = avBmps[avNext]!!
                 avBuf.rewind(); b.copyPixelsFromBuffer(avBuf); avBuf.rewind()
                 avPending.set(true)
@@ -2459,7 +2461,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 val had = natPartial; val looked = natLooking
                 str(j, "partial")?.let { natPartial = it }
                 natLooking = str(j, "looking")
-                str(j, "mood")?.let { natMood = it }
+                natMood = str(j, "mood")
                 // 只多了字就只換她那則：前面選到一半的字、捲到的地方都留著
                 if (had.isEmpty() || natPartial.isEmpty() || natLooking != looked || natLive == null) natFill()
                 else if (natPartial != had) natLive?.let { it.removeAllViews(); natHers(it, -1, natPartial); natKeep() }
@@ -2499,22 +2501,23 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         natBarTick()
     }
 
-    /** 念稿列接上 nook-jni 切好的句子：`[[句子, 原文從哪, 到哪]]` */
+    /** 念稿列接上 nook-jni 切好的句子：`[[句子, 原文從哪, 到哪, 語氣|null]]` */
     private fun natAdd(say: JSONArray, each: (String) -> Unit = {}) {
         for (i in 0 until say.length()) {
             val x = say.getJSONArray(i)
             val s = x.getString(0).takeIf { it.isNotBlank() } ?: continue
             natScript += s; natSpots += x.getInt(1) to x.getInt(2)
+            natFeels = natFeels + if (x.isNull(3)) null else x.getString(3)
             each(s)
         }
     }
 
-    private fun natUnscript() { natScript.clear(); natSpots.clear(); natStray = false; natReread = null; natAt = 0 }
+    private fun natUnscript() { natScript.clear(); natSpots.clear(); natFeels = listOf(); natMood = null; natStray = false; natReread = null; natAt = 0 }
 
     /** 她以前的一則從頭再念：念稿列換成那則的句子，上一句、下一句照常 */
-    private fun natReplay(line: Int, body: String) {
+    private fun natReplay(line: Int, body: String, moods: String) {
         if (natJob >= 0 || natAsking || natNotes != null) return
-        val say = runCatching { JSONArray(NativeNook.natashaSentences(body)) }.getOrNull() ?: return
+        val say = runCatching { JSONArray(NativeNook.natashaSentences(body, moods)) }.getOrNull() ?: return
         natUnscript()
         natAdd(say)
         natReread = line
@@ -2759,7 +2762,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             if (again && !mine && body.isNotBlank()) c.addView(text("▶ 再念一次", 12f, col(R.color.accent)).apply {
                 contentDescription = "從頭再念這則"
                 setPadding(dp(14), dp(2), dp(14), dp(6))
-                setOnClickListener { natReplay(i, body) }
+                setOnClickListener { natReplay(i, body, l.optString("moods", "[]")) }
             })
         } }
         when {

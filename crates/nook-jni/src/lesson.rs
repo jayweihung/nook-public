@@ -290,7 +290,9 @@ pub fn hand(question: Option<String>) -> Value {
     };
     let s = g.as_mut().expect("sitting");
     let mut v = s.view();
-    v["handSay"] = json!(s.hand.take_say());
+    v["handSay"] = (s.hand.take_say().into_iter())
+        .map(|(t, _)| Value::from(t))
+        .collect();
     v
 }
 

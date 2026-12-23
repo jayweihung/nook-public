@@ -34,9 +34,29 @@ pub enum Mood {
     Serious,
     Worried,
     Surprised,
+    /// 安慰、鼓勵、慢慢來
+    Gentle,
+    /// 反問、出題
+    Curious,
+    /// 這句是重點
+    Emphasis,
+    /// 推導、舉例前想一下
+    Thinking,
 }
 
 impl Mood {
+    pub const ALL: [Mood; 9] = [
+        Mood::Happy,
+        Mood::Playful,
+        Mood::Serious,
+        Mood::Worried,
+        Mood::Surprised,
+        Mood::Gentle,
+        Mood::Curious,
+        Mood::Emphasis,
+        Mood::Thinking,
+    ];
+
     /// 後端的字 → Mood；不認得的回 None（照原本的臉）
     pub fn parse(s: &str) -> Option<Mood> {
         Some(match s {
@@ -45,6 +65,10 @@ impl Mood {
             "serious" => Mood::Serious,
             "worried" => Mood::Worried,
             "surprised" => Mood::Surprised,
+            "gentle" => Mood::Gentle,
+            "curious" => Mood::Curious,
+            "emphasis" => Mood::Emphasis,
+            "thinking" => Mood::Thinking,
             _ => return None,
         })
     }
@@ -177,34 +201,167 @@ pub fn pose_at(state: AvatarState, t: f64) -> Pose {
     }
 }
 
-/// VRM 內建表情的權重（模型的 angry 不用）
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Faces {
-    pub happy: f64,
-    pub relaxed: f64,
-    pub sad: f64,
-    pub surprised: f64,
+/// 表情用到的零件。relaxed 是 VRM 內建表情（整張臉，只在閒著、聽的時候用）；其他是 VRoid 臉上分開的
+/// 眉（BRW）、眼（EYE）、嘴（MTH）變形：心情做在眉眼，嘴讓給嘴型。模型沒有的零件不會動。
+pub const PARTS: [&str; 18] = [
+    "relaxed",
+    "Fcl_BRW_Angry",
+    "Fcl_BRW_Fun",
+    "Fcl_BRW_Joy",
+    "Fcl_BRW_Sorrow",
+    "Fcl_BRW_Surprised",
+    "Fcl_EYE_Angry",
+    "Fcl_EYE_Close",
+    "Fcl_EYE_Fun",
+    "Fcl_EYE_Joy",
+    "Fcl_EYE_Joy_R",
+    "Fcl_EYE_Sorrow",
+    "Fcl_EYE_Spread",
+    "Fcl_EYE_Surprised",
+    "Fcl_MTH_Angry",
+    "Fcl_MTH_Fun",
+    "Fcl_MTH_Small",
+    "Fcl_MTH_Sorrow",
+];
+/// 每個零件的權重，順序照 [`PARTS`]
+pub type Faces = [f64; PARTS.len()];
+
+/// 驚訝只撐這麼久（秒），之後收到剩一點
+const SURPRISE_S: f64 = 1.2;
+
+/// 心情 → 零件。沒在講話：嘴角帶一點笑。since＝這個語氣開始幾秒了
+pub fn mood_faces(mood: Option<Mood>, state: AvatarState, since: f64) -> Faces {
+    let mut f = Faces::default();
+    let parts: &[(&str, f64)] = if matches!(state, AvatarState::Idle | AvatarState::Listening) {
+        &[("relaxed", 0.25)]
+    } else {
+        match mood {
+            Some(Mood::Happy) => &[
+                ("Fcl_BRW_Joy", 0.7),
+                // 全開是整個瞇起來，只給一半
+                ("Fcl_EYE_Joy", 0.45),
+                ("Fcl_MTH_Fun", 0.8),
+            ],
+            Some(Mood::Playful) => &[
+                ("Fcl_BRW_Fun", 0.8),
+                ("Fcl_EYE_Joy_R", 0.85),
+                ("Fcl_MTH_Fun", 0.9),
+            ],
+            Some(Mood::Serious) => &[
+                ("Fcl_BRW_Angry", 1.0),
+                ("Fcl_EYE_Angry", 0.7),
+                ("Fcl_EYE_Close", 0.22),
+                ("Fcl_MTH_Angry", 0.55),
+            ],
+            Some(Mood::Worried) => &[
+                ("Fcl_BRW_Sorrow", 1.0),
+                ("Fcl_EYE_Sorrow", 0.9),
+                ("Fcl_MTH_Sorrow", 1.0),
+            ],
+            Some(Mood::Surprised) => &[
+                ("Fcl_BRW_Surprised", 1.0),
+                ("Fcl_EYE_Surprised", 0.8),
+                ("Fcl_MTH_Small", 0.4),
+            ],
+            Some(Mood::Gentle) => &[
+                ("Fcl_BRW_Sorrow", 0.3),
+                ("Fcl_EYE_Fun", 0.45),
+                ("Fcl_MTH_Fun", 0.5),
+            ],
+            Some(Mood::Curious) => &[("Fcl_BRW_Surprised", 0.85), ("Fcl_EYE_Spread", 0.5)],
+            Some(Mood::Emphasis) => &[
+                ("Fcl_BRW_Surprised", 1.0),
+                ("Fcl_EYE_Spread", 1.0),
+                ("Fcl_EYE_Surprised", 0.3),
+            ],
+            Some(Mood::Thinking) => &[
+                ("Fcl_BRW_Sorrow", 0.25),
+                ("Fcl_EYE_Sorrow", 0.15),
+                ("Fcl_MTH_Small", 0.6),
+            ],
+            None => &[],
+        }
+    };
+    let fade = if mood == Some(Mood::Surprised) && since > SURPRISE_S {
+        0.25
+    } else {
+        1.0
+    };
+    for (name, w) in parts {
+        if let Some(i) = PARTS.iter().position(|p| p == name) {
+            f[i] = w * fade;
+        }
+    }
+    f
 }
 
-/// 心情 → 表情（介面 §① 的對照表）。沒在講話：嘴角帶一點笑
-pub fn mood_faces(mood: Option<Mood>, state: AvatarState) -> Faces {
-    let f = Faces::default();
-    if matches!(state, AvatarState::Idle | AvatarState::Listening) {
-        return Faces { relaxed: 0.25, ..f };
+/// 嘴的零件讓給嘴型：嘴張多大（open 0–1），心情的嘴就收多少
+pub fn part_weight(name: &str, w: f64, open: f64) -> f64 {
+    if name.starts_with("Fcl_MTH_") {
+        w * (1.0 - open).clamp(0.0, 1.0)
+    } else {
+        w
     }
+}
+
+/// 心情的頭和眼睛（弧度，加在 [`pose_at`] 上）：neck_x 正＝低頭、neck_z＝歪頭、eye_up 正＝往上
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Gesture {
+    pub neck_x: f64,
+    pub neck_y: f64,
+    pub neck_z: f64,
+    pub eye_yaw: f64,
+    pub eye_up: f64,
+}
+
+/// 只有講話時動。since＝這個語氣開始幾秒了：點頭是開頭做一次（gentle 兩下、慢慢的）
+pub fn gesture(mood: Option<Mood>, state: AvatarState, since: f64) -> Gesture {
+    let g = Gesture::default();
+    if state != AvatarState::Speaking {
+        return g;
+    }
+    // 在 [0, len] 秒裡點 times 下
+    let nod = |len: f64, times: f64, deep: f64| {
+        if since < len {
+            (since / len * times * std::f64::consts::PI).sin().abs() * deep
+        } else {
+            0.0
+        }
+    };
     match mood {
-        Some(Mood::Happy) => Faces { happy: 0.8, ..f },
-        Some(Mood::Playful) => Faces {
-            happy: 0.5,
-            relaxed: 0.4,
-            ..f
+        Some(Mood::Happy) => Gesture { neck_x: -0.05, ..g },
+        Some(Mood::Playful) => Gesture { neck_z: 0.17, ..g },
+        Some(Mood::Serious) => Gesture { neck_x: 0.13, ..g },
+        Some(Mood::Worried) => Gesture {
+            neck_x: 0.14,
+            neck_z: -0.12,
+            eye_up: -0.25,
+            ..g
         },
-        Some(Mood::Worried) => Faces { sad: 0.55, ..f },
-        Some(Mood::Surprised) => Faces {
-            surprised: 0.8,
-            ..f
+        Some(Mood::Surprised) => Gesture { neck_x: -0.11, ..g },
+        Some(Mood::Gentle) => Gesture {
+            neck_x: 0.04 + nod(1.8, 2.0, 0.1),
+            neck_z: 0.06,
+            ..g
         },
-        Some(Mood::Serious) | None => f,
+        Some(Mood::Curious) => Gesture {
+            neck_x: -0.04,
+            neck_z: -0.17,
+            ..g
+        },
+        Some(Mood::Emphasis) => Gesture {
+            // 點完身體留在往前一點
+            neck_x: 0.04 + nod(0.6, 1.0, 0.22),
+            ..g
+        },
+        Some(Mood::Thinking) => Gesture {
+            neck_y: 0.1,
+            neck_z: 0.08,
+            eye_yaw: 1.2,
+            eye_up: 0.6,
+            ..g
+        },
+        None => g,
     }
 }
 
@@ -380,45 +537,59 @@ mod tests {
         assert_eq!(pose_at(AvatarState::Idle, 0.25).neck_x, 0.0);
     }
 
-    // mutation：心情沒對到表情 / 沒在講還掛著擔心的臉 / 表情一下跳過去 → 紅
+    // mutation：心情沒對到表情 / 兩種語氣長一樣 / 沒在講還掛著擔心的臉 / 表情一下跳過去 → 紅
     #[test]
     fn mood_to_faces() {
-        let speaking = |m| mood_faces(Some(m), AvatarState::Speaking);
-        assert_eq!(
-            speaking(Mood::Happy),
-            Faces {
-                happy: 0.8,
-                ..Faces::default()
+        let speaking = |m| mood_faces(Some(m), AvatarState::Speaking, 0.0);
+        let part = |f: Faces, n: &str| f[PARTS.iter().position(|p| *p == n).unwrap()];
+        for (i, a) in Mood::ALL.iter().enumerate() {
+            assert_ne!(speaking(*a), Faces::default(), "{a:?}");
+            for b in &Mood::ALL[i + 1..] {
+                assert_ne!(speaking(*a), speaking(*b), "{a:?} {b:?}");
             }
+        }
+        assert!(part(speaking(Mood::Happy), "Fcl_EYE_Joy") < 0.7);
+        assert!(part(speaking(Mood::Worried), "Fcl_BRW_Sorrow") > 0.5);
+        assert_eq!(
+            mood_faces(Some(Mood::Worried), AvatarState::Idle, 0.0),
+            mood_faces(None, AvatarState::Idle, 0.0)
         );
-        assert_eq!(
-            speaking(Mood::Playful),
-            Faces {
-                happy: 0.5,
-                relaxed: 0.4,
-                ..Faces::default()
-            }
-        );
-        assert!(speaking(Mood::Worried).sad > 0.4);
-        assert!(mood_faces(Some(Mood::Surprised), AvatarState::Thinking).surprised > 0.4);
-        assert_eq!(speaking(Mood::Serious), Faces::default());
-        assert_eq!(
-            mood_faces(Some(Mood::Worried), AvatarState::Idle),
-            Faces {
-                relaxed: 0.25,
-                ..Faces::default()
-            }
+        let late = mood_faces(Some(Mood::Surprised), AvatarState::Speaking, 2.0);
+        assert!(
+            part(late, "Fcl_EYE_Surprised") < part(speaking(Mood::Surprised), "Fcl_EYE_Surprised")
         );
         let one = ease(0.0, 1.0, 1.0 / 60.0);
         assert!(one > 0.0 && one < 0.5);
     }
 
-    // 後端 stage_mood.MOODS 的五個字都認得；多加了要改這裡和對照表
+    // mutation：嘴型和心情的嘴疊加 / 連眉眼也收掉 → 紅
+    #[test]
+    fn mouth_parts_yield_to_lipsync() {
+        assert_eq!(part_weight("Fcl_MTH_Fun", 0.8, 1.0), 0.0);
+        assert_eq!(part_weight("Fcl_MTH_Fun", 0.8, 0.0), 0.8);
+        assert_eq!(part_weight("Fcl_BRW_Joy", 0.7, 1.0), 0.7);
+    }
+
+    // mutation：沒講話也做動作 / 點頭停不下來 / 好奇跟開玩笑歪同一邊 → 紅
+    #[test]
+    fn gestures() {
+        let at = |m, t| gesture(Some(m), AvatarState::Speaking, t);
+        assert!(at(Mood::Emphasis, 0.3).neck_x > 0.15);
+        assert!(at(Mood::Emphasis, 1.0).neck_x < 0.05);
+        assert!(at(Mood::Curious, 1.0).neck_z * at(Mood::Playful, 1.0).neck_z < 0.0);
+        assert!(at(Mood::Thinking, 1.0).eye_yaw > 0.3);
+        assert_eq!(
+            gesture(Some(Mood::Curious), AvatarState::Idle, 0.3),
+            Gesture::default()
+        );
+    }
+
+    // 後端給的九個字都認得；多加了要改這裡和對照表
     #[test]
     fn parses_backend_moods() {
-        for s in ["happy", "playful", "serious", "worried", "surprised"] {
-            assert!(Mood::parse(s).is_some(), "{s}");
-        }
+        let words = "happy playful serious worried surprised gentle curious emphasis thinking";
+        let got: Vec<_> = words.split(' ').filter_map(Mood::parse).collect();
+        assert_eq!(got, Mood::ALL);
         assert_eq!(Mood::parse("angry"), None);
     }
 

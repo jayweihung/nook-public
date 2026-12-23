@@ -230,11 +230,12 @@ impl Root {
     }
 
     /// 舉手的答案寫好了：用老師的聲音念，講解先停。不在這頁、正在錄音就先不念（控制列可以按念）
-    fn hand_say(&mut self, say: Vec<String>, cx: &mut Context<Self>) {
+    fn hand_say(&mut self, say: Vec<(String, Option<String>)>, cx: &mut Context<Self>) {
         let Some(s) = self.classroom.seat.as_mut().filter(|_| !say.is_empty()) else {
             return;
         };
-        (s.answer, s.answer_at) = (say, 0);
+        (s.answer, s.answer_feels) = say.into_iter().unzip();
+        s.answer_at = 0;
         if self.section == crate::Section::Classroom && s.hand_rec.is_none() {
             self.answer_seek(0, cx);
         }

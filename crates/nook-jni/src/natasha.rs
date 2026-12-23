@@ -9,7 +9,9 @@ use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jint, jlong, jstring};
 use jni::JNIEnv;
 use nook_core::api::ApiError;
-use nook_core::natasha::{self, BookAt, Line, Live, MediaAt, Seeing, Speech, TrendAt, WikiAt};
+use nook_core::natasha::{
+    self, BookAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
+};
 use nook_core::reader::At;
 use serde_json::{json, Value};
 
@@ -43,23 +45,25 @@ pub fn forget() {
 
 fn lines(chat: &[Line]) -> Value {
     chat.iter()
-        .map(|l| json!({ "mine": !l.hers(), "body": l.body, "sources": l.sources }))
+        .map(|l| json!({ "mine": !l.hers(), "body": l.body, "sources": l.sources, "moods": l.moods }))
         .collect()
 }
 
-/// 新寫完的句子（`done` 時連最後沒句號的）：`[[句子, 原文從哪, 到哪]]`，位置是 byte，
-/// Kotlin 原樣交給 natashaRich 標出正在念的那句（#917）
-fn feed(text: &str, done: bool) -> Value {
+/// 新寫完的句子（`done` 時連最後沒句號的）：`[[句子, 原文從哪, 到哪, 語氣|null]]`，位置是 byte，
+/// Kotlin 原樣交給 natashaRich 標出正在念的那句（#917），語氣念到那句時交給人物（#1043）
+fn feed(text: &str, moods: &[MoodAt], done: bool) -> Value {
     said_json(
-        speech()
-            .get_or_insert_with(Speech::default)
-            .feed_at(text, done),
+        speech().get_or_insert_with(Speech::default),
+        text,
+        moods,
+        done,
     )
 }
 
-fn said_json(v: Vec<(String, std::ops::Range<usize>)>) -> Value {
-    v.into_iter()
-        .map(|(s, r)| json!([s, r.start, r.end]))
+fn said_json(sp: &mut Speech, text: &str, moods: &[MoodAt], done: bool) -> Value {
+    sp.feed_at(text, done)
+        .into_iter()
+        .map(|(s, r)| json!([s, r.start, r.end, natasha::mood_at(moods, text, r.start)]))
         .collect()
 }
 
@@ -249,7 +253,7 @@ fn live_view(l: &Live, say: Value) -> Value {
     json!({
         "writing": l.writing(),
         "partial": l.partial,
-        "mood": l.mood,
+        "mood": l.moods.last().and_then(|m| m.mood.as_deref()),
         "looking": l.looking(),
         "say": say,
     })
@@ -260,7 +264,7 @@ fn live_view(l: &Live, say: Value) -> Value {
 pub fn live(job: i64) -> Value {
     match api().and_then(|a| a.live(job)) {
         Ok(l) => {
-            let say = feed(&l.partial, false);
+            let say = feed(&l.partial, &l.moods, false);
             live_view(&l, say)
         }
         Err(e) => api_err(e),
@@ -280,7 +284,8 @@ pub fn finish(job: i64) -> Value {
     match api.chat(now_topic().as_deref()) {
         Ok(c) => {
             let last = c.chat.last().filter(|l| l.hers());
-            let say = feed(last.map_or(&tail, |l| &l.body), true);
+            let say =
+                last.map_or_else(|| feed(&tail, &[], true), |l| feed(&l.body, &l.moods, true));
             *speech() = None;
             let note = natasha::no_reply(&c.chat, &tail).then_some(natasha::NO_REPLY);
             json!({ "lines": lines(&c.chat), "say": say, "note": note })
@@ -399,9 +404,10 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaTopic<'l>(
     call(env, |env| Ok(text(topic(&string(env, &here)?))))
 }
 
-/// 以前的一則重念：自己切一份，不動正在跟的那輪（`SPEECH`）
-fn sentences(body: &str) -> Value {
-    said_json(Speech::default().feed_at(body, true))
+/// 以前的一則重念：自己切一份，不動正在跟的那輪（`SPEECH`）；`moods` 是 [`lines`] 給的那則的原樣 JSON
+fn sentences(body: &str, moods: &str) -> Value {
+    let moods: Vec<MoodAt> = serde_json::from_str(moods).unwrap_or_default();
+    said_json(&mut Speech::default(), body, &moods, true)
 }
 
 #[no_mangle]
@@ -409,8 +415,11 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaSentences<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     b: JString<'l>,
+    moods: JString<'l>,
 ) -> jstring {
-    call(env, |env| Ok(text(sentences(&string(env, &b)?))))
+    call(env, |env| {
+        Ok(text(sentences(&string(env, &b)?, &string(env, &moods)?)))
+    })
 }
 
 #[no_mangle]
@@ -526,13 +535,16 @@ mod tests {
 
     #[test]
     fn 以前的回答重念_切成句子_沒句號的最後一段也念() {
-        let v = sentences("第一句。第二句？最後沒句號");
+        let v = sentences(
+            "第一句。第二句？最後沒句號",
+            r#"[{"at":4,"mood":"curious"},{"at":8,"mood":null}]"#,
+        );
         assert_eq!(
             v,
             json!([
-                ["第一句。", 0, 12],
-                ["第二句？", 12, 24],
-                ["最後沒句號", 24, 39]
+                ["第一句。", 0, 12, null],
+                ["第二句？", 12, 24, "curious"],
+                ["最後沒句號", 24, 39, null]
             ])
         );
     }

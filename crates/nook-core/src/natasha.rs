@@ -306,6 +306,22 @@ pub fn topic_label(topic: Option<&str>, name_of: impl Fn(&str, &str) -> Option<S
     }
 }
 
+/// 人物的語氣從原文第 `at` 個字（不是 byte）起換成 `mood`，到下一筆為止；None 是平常的臉（#1043）
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoodAt {
+    pub at: usize,
+    #[serde(default)]
+    pub mood: Option<String>,
+}
+
+/// 從 `text` 第 `byte` 個位元組起的那句用什麼語氣。前面的條列記號、空白、括號不算字，語氣標在它們後面也算這句的
+pub fn mood_at(moods: &[MoodAt], text: &str, byte: usize) -> Option<String> {
+    let rest = text.get(byte..)?;
+    let first = byte + rest.find(char::is_alphanumeric).unwrap_or(0);
+    let n = text[..first].chars().count();
+    moods.iter().rev().find(|m| m.at <= n)?.mood.clone()
+}
+
 /// 對話串的一則（chief 頁的 `chat`；只收畫面用得到的）
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Line {
@@ -318,6 +334,9 @@ pub struct Line {
     /// 出處：回答裡的 https 只有這些點得開（[`crate::spot::opens`]）
     #[serde(default, deserialize_with = "crate::api::lenient")]
     pub sources: Vec<crate::spot::Source>,
+    /// 念到 body 哪裡換什麼語氣（[`mood_at`]）
+    #[serde(default, deserialize_with = "crate::api::lenient")]
+    pub moods: Vec<MoodAt>,
 }
 
 impl Line {
@@ -362,8 +381,9 @@ pub struct Live {
     pub status: String,
     #[serde(default)]
     pub partial: String,
-    #[serde(default)]
-    pub mood: Option<String>,
+    /// 念到 partial 哪裡換什麼語氣（[`mood_at`]）
+    #[serde(default, deserialize_with = "crate::api::lenient")]
+    pub moods: Vec<MoodAt>,
     /// 她正在查的（搜尋字、在讀的頁）
     #[serde(default)]
     pub searching: Vec<String>,
@@ -988,6 +1008,7 @@ mod tests {
             body: "x".into(),
             at: None,
             sources: Vec::new(),
+            moods: Vec::new(),
         };
         assert!(no_reply(&[l("jay")], ""));
         assert!(no_reply(&[], " "));
@@ -1382,6 +1403,35 @@ mod tests {
         assert!((rms(&[16384, -16384]) - 0.5).abs() < 1e-3);
     }
 
+    // mutation：把 byte 當字數 / 第一筆之前也給語氣 / null 沒換回平常 → 紅
+    #[test]
+    fn 念到哪句用哪個語氣() {
+        let text = "你好。\n- **真的嗎？**是。再見。";
+        let m = |at: usize, mood: &str| MoodAt {
+            at,
+            mood: (!mood.is_empty()).then(|| mood.into()),
+        };
+        // 第 8 個字是「真」，前面有條列記號和粗體；第 15 個字起換回平常
+        let moods = [m(8, "surprised"), m(15, "")];
+        let said: Vec<_> = Speech::default()
+            .feed_at(text, true)
+            .into_iter()
+            .map(|(s, r)| (s, mood_at(&moods, text, r.start)))
+            .collect();
+        let want = [
+            ("你好。", None),
+            ("真的嗎？", Some("surprised")),
+            ("是。", Some("surprised")),
+            ("再見。", None),
+        ];
+        assert_eq!(
+            said,
+            want.map(|(s, m)| (s.to_owned(), m.map(str::to_owned)))
+        );
+        assert_eq!(mood_at(&moods, text, 999), None);
+        assert_eq!(mood_at(&[], text, 0), None);
+    }
+
     #[test]
     fn 誰說的() {
         let l: Line =
@@ -1389,8 +1439,9 @@ mod tests {
                 .unwrap();
         assert!(l.hers());
         let live: Live =
-            serde_json::from_str(r#"{"status":"running","partial":"在","mood":null}"#).unwrap();
+            serde_json::from_str(r#"{"status":"running","partial":"在","mood":null,"moods":[{"at":0,"mood":"happy"},{"壞":1}]}"#).unwrap();
         assert!(live.writing());
+        assert_eq!(live.moods.len(), 1, "壞的那筆不拖垮整份");
         let live: Live = serde_json::from_str(r#"{"status":"missing"}"#).unwrap();
         assert!(!live.writing());
     }

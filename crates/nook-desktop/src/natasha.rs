@@ -22,7 +22,9 @@ use gpui_kit::{
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::look::{mix, Figure};
-use nook_core::natasha::{self, BookAt, Line, Live, MediaAt, Seeing, Speech, TrendAt, WikiAt};
+use nook_core::natasha::{
+    self, BookAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
+};
 use nook_core::reader::{self, At};
 use nook_core::spot::{opens, Source};
 use nook_core::{api::TrendRow, media, trend};
@@ -52,6 +54,7 @@ pub struct Natasha {
     /// 她正在回的那一輪
     job: Option<i64>,
     partial: String,
+    /// 她最近寫到的那句的語氣：還沒開始念、關了念稿時的臉
     mood: Option<String>,
     /// 她在查什麼
     looking: Option<SharedString>,
@@ -64,6 +67,8 @@ pub struct Natasha {
     script: Vec<String>,
     /// script 每句在那則回答原文裡的位置（念到哪句就標哪句，#917）
     spots: Vec<Range<usize>>,
+    /// script 每句的語氣：念到哪句臉就換成哪句的（#1043）
+    feels: Vec<Option<String>>,
     /// 她念的時候使用者自己捲走了：不再跟著念到的那句捲，下一則、按上下句再跟
     away: bool,
     /// 念稿列的句子是換串前那一串的：念完就收起來
@@ -677,6 +682,7 @@ impl Root {
             body: text.clone(),
             at: None,
             sources: Vec::new(),
+            moods: Vec::new(),
         });
         n.scroll.scroll_to_bottom();
         let again = (mine, text.clone(), seeing.clone());
@@ -746,6 +752,7 @@ impl Root {
                     body,
                     at: None,
                     sources: Vec::new(),
+                    moods: Vec::new(),
                 });
             }
         }
@@ -756,6 +763,8 @@ impl Root {
         self.natasha.speech = Speech::default();
         self.natasha.script.clear();
         self.natasha.spots.clear();
+        self.natasha.feels.clear();
+        self.natasha.mood = None;
         self.natasha.away = false;
         self.natasha.stray = false;
         self.natasha.replay = None;
@@ -783,6 +792,8 @@ impl Root {
         n.speech = Speech::default();
         n.script.clear();
         n.spots.clear();
+        n.feels.clear();
+        n.mood = None;
         n.away = false;
         n.stray = false;
         n.replay = None;
@@ -863,12 +874,10 @@ impl Root {
         if !l.partial.is_empty() {
             n.partial = l.partial;
         }
-        if l.mood.is_some() {
-            n.mood = l.mood;
-        }
+        n.mood = l.moods.last().and_then(|m| m.mood.clone());
         // 最後幾個字等收尾存好的那則再念（live 的片段可能慢一步）
         let text = n.partial.clone();
-        self.natasha_speak(&text, false);
+        self.natasha_speak(&text, &l.moods, false);
         // 正在念的時候畫面跟著念到的那句（natasha_chat），不拉到最下面
         let reading = self.natasha_reading().is_some();
         let n = &mut self.natasha;
@@ -881,7 +890,7 @@ impl Root {
     }
 
     /// 新寫完的句子交給念稿；`done` 時連最後沒句號的也念
-    fn natasha_speak(&mut self, text: &str, done: bool) {
+    fn natasha_speak(&mut self, text: &str, moods: &[MoodAt], done: bool) {
         // 切到本機的東西時不交給念稿：念稿的聲音是後端產生的，句子會送出去（#921）
         if self.natasha_kept().is_some() {
             return;
@@ -896,6 +905,7 @@ impl Root {
             if let Some(sp) = n.speaker.as_ref().filter(|_| voice) {
                 n.words.clone_from(&s);
                 n.script.push(s.clone());
+                n.feels.push(natasha::mood_at(moods, text, at.start));
                 n.spots.push(at);
                 sp.say_tag(n.script.len() as u64, s);
             }
@@ -930,6 +940,9 @@ impl Root {
             return;
         };
         (n.script, n.spots) = Speech::default().feed_at(&l.body, true).into_iter().unzip();
+        n.feels = (n.spots.iter())
+            .map(|at| natasha::mood_at(&l.moods, &l.body, at.start))
+            .collect();
         n.stray = false;
         n.replay = Some(i);
         self.natasha_seek(0, cx);
@@ -1024,8 +1037,9 @@ impl Root {
                             r.natasha.note = Some(natasha::NO_REPLY.into());
                         }
                         let last = r.natasha.lines.last().filter(|l| l.hers());
-                        let body = last.map_or(tail, |l| l.body.clone());
-                        r.natasha_speak(&body, true);
+                        let (body, moods) =
+                            last.map_or((tail, Vec::new()), |l| (l.body.clone(), l.moods.clone()));
+                        r.natasha_speak(&body, &moods, true);
                     }
                     r.natasha.partial.clear();
                     r.natasha.looking = None;
@@ -1158,7 +1172,12 @@ impl Root {
         let look = (self.reading.is_some() || self.section == Section::Media)
             .then_some(nook_draw::avatar::Side::Left);
         if let Some(st) = &n.stage {
-            let mood = n.mood.as_deref().and_then(Mood::parse);
+            let feel = if speaking {
+                n.at.and_then(|i| n.feels.get(i)?.as_deref())
+            } else {
+                n.mood.as_deref()
+            };
+            let mood = feel.and_then(Mood::parse);
             let words = n.words.clone();
             st.set(|i| {
                 i.state = state;

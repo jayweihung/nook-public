@@ -74,6 +74,8 @@ pub(crate) struct Seat {
     pub(crate) hand_hearing: bool,
     /// 舉手的答案念的每一句、念到第幾句、正在念（含暫停）；念到一半換人念就加 answer_no
     pub(crate) answer: Vec<String>,
+    /// answer 每句的語氣（老師的臉）
+    pub(crate) answer_feels: Vec<Option<String>>,
     pub(crate) answer_at: usize,
     pub(crate) answering: bool,
     pub(crate) answer_no: u64,
