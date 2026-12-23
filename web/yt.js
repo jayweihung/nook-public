@@ -79,7 +79,7 @@ const CSS = `
   /* 手機縮成角落的小播放器：只剩影片 */
   @media (max-height: 240px) {
     .layout { padding: 0; } .row, .prog, .card, .amb, .dark, .pod::before { display: none; }
-    .pod { width: 100%; padding: 0; border-radius: 0; box-shadow: none; transition: none; } .shot { border-radius: 0; box-shadow: none; }
+    .pod { width: min(100%, 100vh * 16 / 9); padding: 0; border-radius: 0; box-shadow: none; transition: none; } .shot { border-radius: 0; box-shadow: none; }
   }
   @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; } }
 `;

@@ -1,4 +1,4 @@
-//! Natasha 人物（Android）：用 nook-draw 的 Avatar＋Offscreen 在畫面外畫（wgpu，Android 走 Vulkan），跟桌面同一份畫法。
+//! Natasha 和老師的人物（Android）：用 nook-draw 的 Avatar＋Offscreen 在畫面外畫（wgpu，Android 走 Vulkan），跟桌面同一份畫法。
 //! 每幀把 RGBA（預乘 alpha）寫進 Kotlin 給的 direct ByteBuffer，Kotlin 用 `Bitmap.copyPixelsFromBuffer` 貼上：
 //! ARGB_8888 的 Bitmap 在記憶體裡就是預乘的 RGBA，不用轉。
 //! 模型檔由 App 放在私人資料夾（§5.4：授權不可再散佈），這裡只讀 Kotlin 給的路徑，不存別的地方。
@@ -11,7 +11,7 @@ use jni::objects::{JByteBuffer, JClass, JString};
 use jni::sys::{jboolean, jfloat, jint, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use nook_draw::avatar::render::Offscreen;
-use nook_draw::avatar::{Avatar, AvatarInput, AvatarState, Mood};
+use nook_draw::avatar::{motion::silent_level, Avatar, AvatarInput, AvatarState, Mood, Side};
 use serde_json::{json, Value};
 
 use crate::{call, fail, guard, opt_string, string, text};
@@ -149,15 +149,23 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_avatarDraw<'l>(
     mood: JString<'l>,
     level: jfloat,
     words: JString<'l>,
+    silent: jfloat,
+    left: jboolean,
     out: JByteBuffer<'l>,
 ) -> jboolean {
     guard(&mut env, JNI_FALSE, |env| {
+        let words = opt_string(env, &words)?.unwrap_or_default();
+        let level = if silent >= 0.0 {
+            silent_level(&words, f64::from(silent))
+        } else {
+            level.clamp(0.0, 1.0)
+        };
         let input = AvatarInput {
             state: AvatarState::parse(&string(env, &state)?),
             mood: opt_string(env, &mood)?.as_deref().and_then(Mood::parse),
-            level: level.clamp(0.0, 1.0),
-            words: opt_string(env, &words)?.unwrap_or_default(),
-            look_at: None,
+            level,
+            words,
+            look_at: (left != JNI_FALSE).then_some(Side::Left),
             pointing: false,
         };
         let ptr = env.get_direct_buffer_address(&out)?;
@@ -193,7 +201,7 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_avatarClose<'l>(
     })
 }
 
-/// 放掉 GPU 和模型（登出、離開 Natasha 畫面）；模型檔由 Kotlin 刪
+/// 放掉 GPU 和模型（登出、離開有人物的畫面）；模型檔另外由 avatarForget 刪
 pub(crate) fn close() {
     *av() = None;
 }

@@ -107,8 +107,6 @@ pub(crate) struct Classroom {
     pub(crate) speaker: Option<crate::voice::Speaker>,
     /// 這堂念不出來的原因（還沒有聲音、GPU 忙）：記下來就不再每句試，改看字
     pub(crate) mute: Option<String>,
-    /// 視窗標題列以下多高：老師照它縮放
-    pub(crate) view_h: f32,
     /// 上課中打開了 Natasha 欄
     pub(crate) ask_natasha: bool,
     /// 想學的（Natasha 記的學習需求）、討論結論；拿不到就不畫

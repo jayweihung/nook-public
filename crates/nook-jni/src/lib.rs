@@ -166,6 +166,7 @@ pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
         lesson::forget(); // 同一把再設一次（Activity 重建）時，上到一半的課留著
     }
     if out {
+        natasha::stop_models();
         // 過期也清下載的書和讀到哪（同電腦版 login::forget）：換另一個帳號登入時，不能把上一個帳號沒送的位置送過去
         if let Err(e) = nook_core::sign_out(None, CACHE.get()) {
             eprintln!("nook: {e}");
@@ -791,9 +792,10 @@ pub fn sign_out() -> Option<String> {
     natasha::forget();
     study::forget();
     wiki::forget();
-    avatar::close(); // 人物的 GPU 和模型也放掉；模型檔由 Kotlin 刪（§5.4）
+    avatar::close(); // 人物的 GPU 和模型也放掉；模型檔由 avatarForget 刪（§5.4）
     forget_shelf();
     let api = API.write().unwrap_or_else(|e| e.into_inner()).take();
+    natasha::stop_models();
     lesson::forget();
     let errs: Vec<String> = [
         trend::forget(),

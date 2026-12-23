@@ -116,6 +116,9 @@ impl Sitting {
             "lineAt": s.line, "lines": lines.len(), "paused": s.paused,
             // 念稿一次最多 TTS_MAX 字：切好給手機一段一段念（#603）
             "lineSay": lines.get(s.line).filter(|_| !s.paused).map(|l| nook_core::natasha::chunks(l)),
+            // 人物：這句的語氣、沒出聲時嘴動多久
+            "lineMood": nook_core::lesson::lecture_marks(slide).into_iter().nth(s.line).and_then(|m| m.mood),
+            "lineLen": lines.get(s.line).map(|l| line_ms(l)),
             "lineMs": if s.line + 1 < lines.len() && !s.paused { line_ms(&lines[s.line]) } else { 0 },
             "end": s.end.as_ref().map(|e| {
                 let (head, next, ready) = end_words(e);
@@ -290,9 +293,9 @@ pub fn hand(question: Option<String>) -> Value {
     };
     let s = g.as_mut().expect("sitting");
     let mut v = s.view();
-    v["handSay"] = (s.hand.take_say().into_iter())
-        .map(|(t, _)| Value::from(t))
-        .collect();
+    // handFeels：每句的語氣，跟 handSay 一一對應
+    let (say, feels): (Vec<String>, Vec<Option<String>>) = s.hand.take_say().into_iter().unzip();
+    (v["handSay"], v["handFeels"]) = (say.into(), feels.into());
     v
 }
 
@@ -662,7 +665,7 @@ mod tests {
 
     const LESSON: &str = r##"{"lesson":{"id":7,"title":"損益表","content":{"v":2,"goal":{"objective":"讀損益表"},
         "recap":[{"ask":"三張表？","answer":"損益","from":"k0"}],
-        "points":[{"id":1,"no":1,"seg":1,"text":"營收 T_c","cells":[{"label":"是什麼","body":"一。二。"}],
+        "points":[{"id":1,"no":1,"seg":1,"text":"營收 T_c","cells":[{"label":"是什麼","body":"一。二。","moods":[{"at":0,"mood":"curious"}]}],
           "anim":{"id":2,"caption":"營收怎麼加","src":"/static/tutor_anim/a.mp4?sig=1"},
           "figure":{"tool":"plot","svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 40 20\"><rect width=\"40\" height=\"20\" fill=\"#fff\"/><text x=\"2\" y=\"15\">價</text></svg>"}}],
         "quiz":[{"id":9,"q":"哪個是營收","choices":["甲","乙"],"answer":1,"after":1,"why":"因為","hints":["不是",null]}],
@@ -706,7 +709,7 @@ mod tests {
                     let out = if line.contains("/ask ") {
                         r#"{"id":5,"error":null}"#
                     } else if line.contains("/asks/5/settle") {
-                        r#"{"phase":"done","answer":"因為熱","more":false,"questions":["那冷呢"],"figure":{"tool":"sketch","svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 4 2\"><rect width=\"4\" height=\"2\"/></svg>"},"forwarded":{"to":"ko","name":"韓文","reason":"問的是助詞","at":"x"}}"#
+                        r#"{"phase":"done","answer":"因為熱","moods":[{"at":0,"mood":"happy"}],"more":false,"questions":["那冷呢"],"figure":{"tool":"sketch","svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 4 2\"><rect width=\"4\" height=\"2\"/></svg>"},"forwarded":{"to":"ko","name":"韓文","reason":"問的是助詞","at":"x"}}"#
                     } else {
                         r#"{"pending":true}"#
                     };
@@ -775,6 +778,7 @@ mod tests {
         );
         assert!(v["lineMs"].as_u64().unwrap() > 0);
         assert_eq!(v["lineSay"][0], v["line"], "短句不切，整句一段");
+        assert_eq!(v["lineMood"], "curious");
         // 暫停：不念、不換句；跳句、再按一次繼續
         let v = act("pause", 0).unwrap();
         assert_eq!(
@@ -852,6 +856,7 @@ mod tests {
         assert!(hand_figure(3, 40, 40).is_none(), "那題沒有圖");
         assert_eq!(v["hand"]["follow"], json!(["那冷呢"]));
         assert_eq!(v["handSay"], json!(["因為熱"]), "剛答完的念");
+        assert_eq!(v["handFeels"], json!(["happy"]));
         assert_eq!(
             (&v["hand"]["asking"], &v["handIn"]),
             (&json!(false), &Value::Null)

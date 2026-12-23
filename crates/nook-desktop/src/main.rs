@@ -165,8 +165,6 @@ enum Layout {
 
 /// 視窗至少這麼寬，Natasha 右欄才並排；再窄就浮在內容上面（可收起）
 const DOCK_MIN_W: f32 = 1000.;
-/// 標題列的高（gpui-component 的 TITLE_BAR_HEIGHT）
-const TITLE_H: f32 = 34.;
 
 fn layout(w: f32) -> Layout {
     if w >= 1200. {
@@ -1898,9 +1896,8 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let h = theme::unpx(window.viewport_size().height) - TITLE_H;
         let w = self.pane_w(&split::NATASHA);
-        let body = self.natasha_body(w, h, t, window, cx);
+        let body = self.natasha_body(w, t, window, cx);
         let line = self.splitter(&split::NATASHA, t, cx);
         let panel = div()
             .relative()
@@ -2015,7 +2012,7 @@ impl Render for Root {
                 Layout::Mid => 56.,
                 Layout::Narrow => 0.,
             };
-        self.teacher_prepare(room, window, cx);
+        self.teacher_prepare(window, cx);
         if self.section == Section::Chip {
             self.chip_prepare(window, cx);
         }
@@ -2028,10 +2025,8 @@ impl Render for Root {
         let natasha_w = self.pane_w(&split::NATASHA);
         self.main_w = room - if side && dock { natasha_w } else { 0. };
         self.local_prepare(cx);
-        let natasha_page = (self.section == Section::Natasha).then(|| {
-            let h = theme::unpx(window.viewport_size().height) - TITLE_H;
-            self.natasha_body(self.main_w + 64., h, t, window, cx)
-        });
+        let natasha_page = (self.section == Section::Natasha)
+            .then(|| self.natasha_body(self.main_w + 64., t, window, cx));
         let natasha_panel = side.then(|| self.natasha_panel(t, window, cx));
         if natasha_page.is_none() && natasha_panel.is_none() {
             self.natasha_hidden();

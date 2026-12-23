@@ -52,6 +52,8 @@ internal val NookActivity.roomW get() = resources.configuration.screenWidthDp - 
 /** 旁邊那欄 Natasha 的寬；螢幕至少這麼寬，她才放得到每一頁旁邊（這頁還留 360，跟一支手機一樣寬） */
 internal const val NAT_W = 360
 internal const val DOCK_MIN = 720
+/** Natasha 浮在那頁下面時佔多高 */
+internal const val SHEET = .56f
 
 internal fun NookActivity.icon(res: Int, c: Int, size: Int = 20) = ImageView(this).apply {
     setImageResource(res); imageTintList = ColorStateList.valueOf(c)

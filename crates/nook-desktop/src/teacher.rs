@@ -1,5 +1,5 @@
-//! 上課時老師站在黑板右邊講，不擋字（人物同網頁 ClassFigure）：寫板書時指著黑板，念到哪句字幕嘴就照那句動。
-//! 畫面夠寬才站。記憶體只養一個人物：老師上場 Natasha 就退下，上課中打開 Natasha 欄則反過來。
+//! 上課時老師站在右下角講，不擋字（同 Natasha，[`crate::stage::corner`]）：寫板書時看著黑板，念到哪句字幕嘴就照那句動。
+//! 窄視窗站小一點的。記憶體只養一個人物：老師上場 Natasha 就退下，上課中打開 Natasha 欄則反過來。
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -14,9 +14,6 @@ use nook_draw::avatar::{motion::silent_level, AvatarState, Mood, Side};
 use crate::stage::{Stage, Status};
 use crate::voice::Speaker;
 use crate::{lesson, theme, Root, Section};
-
-/// 內容這麼寬老師才站得下（網頁 FIGURE_MIN_W）
-const MIN_W: f32 = 1000.;
 
 pub(crate) struct Teacher {
     tutor: String,
@@ -46,8 +43,8 @@ impl Root {
         self.section == Section::Classroom && self.classroom.seat.is_some()
     }
 
-    /// 這堂課老師站不站得下：夠寬、有課、設定要畫人物、模型沒壞
-    fn teacher_fits(&self, room: f32) -> bool {
+    /// 這堂課老師上不上場：有課、設定要畫人物、模型沒壞
+    fn teacher_wanted(&self) -> bool {
         let Some(s) = self.classroom.seat.as_ref() else {
             return false;
         };
@@ -55,21 +52,14 @@ impl Root {
             (self.classroom.teacher.as_ref()).is_some_and(|x| x.tutor == s.tutor && x.failed());
         self.section == Section::Classroom
             && self.api.is_some()
-            && room >= MIN_W
             && theme::look().figure != Figure::Off
             && !s.slides.is_empty()
             && !failed
     }
 
-    /// 每次畫之前：老師該上場就上場、該退下就退下。room＝Natasha 欄收起來時內容多寬
-    pub(crate) fn teacher_prepare(
-        &mut self,
-        room: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.classroom.view_h = theme::unpx(window.viewport_size().height) - crate::TITLE_H;
-        let on = self.teacher_fits(room) && !self.classroom.ask_natasha;
+    /// 每次畫之前：老師該上場就上場、該退下就退下
+    pub(crate) fn teacher_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let on = self.teacher_wanted() && !self.classroom.ask_natasha;
         let tutor = self.classroom.seat.as_ref().map(|s| s.tutor.clone());
         let old = self.classroom.teacher.as_ref();
         if !on || old.map(|x| &x.tutor) != tutor.as_ref() {
@@ -164,8 +154,7 @@ impl Root {
             i.mood = mood.filter(|_| words.is_some());
             i.words = words.unwrap_or_default();
             i.level = voice.unwrap_or_else(|| silent_level(&i.words, t.as_secs_f64()));
-            i.look_at = Some(Side::Left);
-            i.pointing = writing;
+            i.look_at = writing.then_some(Side::Left);
         });
         let n = x.stage.count.load(Ordering::SeqCst);
         if n != x.frames || (x.shown.is_none() && x.failed()) {

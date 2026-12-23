@@ -310,8 +310,10 @@ public final class NativeNook {
     public static native String tutorTts(String tutor, String text);
     /** 讀進 buf，回幾個 byte；0 是念完 */
     public static native int natashaTtsRead(byte[] buf);
-    /** 人物模型下載到 path（App 私人資料夾），已經有就不下載：{} 或 {"error","login"}。會連網，在畫圖執行緒叫 */
-    public static native String natashaModel(String path);
+    /** 人物模型（tutor 是老師 id，null 是 Natasha）放在 dir（App 私人資料夾），沒有才下載：{"path"} 或 {"error","login"}。會連網，在畫圖執行緒叫 */
+    public static native String avatarModel(String dir, String tutor);
+    /** 登出、沒登入：停掉還在下載的模型，再刪掉 dir */
+    public static native void avatarForget(String dir);
     /**
      * Natasha 人物：開模型（App 私人資料夾的路徑）和畫面大小（像素）→ {"gpu","w","h","ms"} 或 {"error"}。
      * 同一個模型只換大小（摺開摺合）時不重讀模型。會等 GPU，在畫圖執行緒叫，下面三個也是
@@ -320,9 +322,10 @@ public final class NativeNook {
     /**
      * 畫一幀寫進 out（allocateDirect(寬×高×4)，預乘 alpha 的 RGBA，ARGB_8888 的 Bitmap 直接 copyPixelsFromBuffer）。
      * state：idle、listening、thinking、speaking；mood 是後端的〔…〕字或 null；level 0–1 是播放音量；words 是正在念的那句。
+     * silent：沒出聲、只有字幕時這句講了幾秒（嘴照字數動），有聲音給 -1；left 看向左邊的字。
      * 還沒開回 false；out 太小丟 IllegalArgumentException
      */
-    public static native boolean avatarDraw(String state, String mood, float level, String words, java.nio.ByteBuffer out);
+    public static native boolean avatarDraw(String state, String mood, float level, String words, float silent, boolean left, java.nio.ByteBuffer out);
     /** 上次叫到現在每幀花多久，叫完重算：{"gpu","w","h","frames","p50","p95","gpu_p50","gpu_p95"}（毫秒）；還沒開是 null */
     public static native String avatarStats();
     /** 放掉 GPU 和模型（離開畫面、登出；signOut 也會放）。模型檔由呼叫端刪 */

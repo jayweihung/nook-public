@@ -3,21 +3,33 @@
 //! 模型（VRM，授權不可再散佈）從後端下載，只存在 App 私人資料夾（快取資料夾旁的 natasha/），登出時刪掉。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui_kit::RenderImage;
+use gpui_kit::prelude::*;
+use gpui_kit::{div, img, point, rgb, BoxShadow, Hsla, ImageSource, RenderImage};
 use nook_core::api::Client;
+use nook_core::avatar_file;
+use nook_core::look::Figure;
 use nook_draw::avatar::render::{Offscreen, RenderError};
 use nook_draw::avatar::{Avatar, AvatarInput, AvatarState};
 
-/// 畫的像素（介面建議桌面 320×480，乘 2 倍像素）
-/// 畫布高（人的寬是 2/3）：右欄用小的，整頁放大看用大的才不糊
-pub const SMALL: u32 = 960;
-pub const LARGE: u32 = 1800;
-/// 老師的圖左邊多留人寬的幾成：抬手指黑板才不會切到（16 位量過，最遠 0.38）
-pub const HAND_ROOM: f32 = 0.4;
+use crate::theme::{self, px, tx, Tokens};
+use crate::ui;
+
+/// 畫布高（像素，人的寬是 2/3）：角落最大 204 點高、只露頭和肩膀，2 倍像素剛好不用放大
+const FINE: u32 = 940;
+/// 設定「一般」：省電
+const PLAIN: u32 = 520;
+
+/// 照設定的細緻、一般要的畫布高
+fn fine() -> u32 {
+    match theme::look().figure {
+        Figure::Fine => FINE,
+        _ => PLAIN,
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -33,31 +45,84 @@ fn model_dir() -> Option<PathBuf> {
     )
 }
 
-/// 存模型、刪模型一次一個：登出先停再刪，存的人拿到鎖先看有沒有被停，刪完就不會又寫回來
-static FILES: Mutex<()> = Mutex::new(());
-
-/// 登出、金鑰失效：模型一起刪（授權只給登入的人看）。先停掉人物再叫
+/// 登出、金鑰失效：模型一起刪。先停掉人物再叫
 pub fn forget_model() {
-    let _files = lock(&FILES);
     if let Some(dir) = model_dir() {
-        if let Err(e) = std::fs::remove_dir_all(dir) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("nook: 刪不掉人物的模型：{e}");
-            }
-        }
+        avatar_file::forget(&dir);
     }
 }
 
-fn canvas(avatar: &Avatar, h: u32, teacher: bool) -> Result<Offscreen, RenderError> {
-    let w = h * 2 / 3;
-    let room = if teacher {
-        (w as f32 * HAND_ROOM) as u32
+fn canvas(avatar: &Avatar, h: u32) -> Result<Offscreen, RenderError> {
+    Offscreen::new(&avatar.model, h * 2 / 3, h)
+}
+
+/// 旁邊留得下大一點的人物：文字這麼寬
+pub const BESIDE_W: f32 = 700.;
+
+/// 角落的人物多大（寬、高，點）：文字是主角，看得清楚臉就好（站長 #1050）；手機同一套比例
+pub fn corner_size(big: bool) -> (f32, f32) {
+    if big {
+        (180., 204.)
     } else {
-        0
+        (120., 136.)
+    }
+}
+
+/// 右下角的人物，Natasha 和老師同一塊：像直播主，去背的上半身站在下面那列後面，沒有框。
+/// 背後一圈主色的光淡到邊緣就沒了，`loud`（0..1）越大越亮。還沒畫好是圓裡一個字
+pub fn corner(
+    frame: Option<Arc<RenderImage>>,
+    name: &'static str,
+    loud: f32,
+    big: bool,
+    t: &Tokens,
+) -> gpui_kit::Div {
+    let (w, h) = corner_size(big);
+    let glow = w * 0.3;
+    let at = |size: f32| {
+        div()
+            .absolute()
+            .top(px((h - size) / 2.))
+            .left(px((w - size) / 2.))
+            .size(px(size))
+            .rounded_full()
     };
-    let mut gpu = Offscreen::new(&avatar.model, w + room, h)?;
-    gpu.hand_room = room;
-    Ok(gpu)
+    let base = div()
+        .relative()
+        .flex_none()
+        .w(px(w))
+        .h(px(h))
+        .overflow_hidden()
+        .child(at(glow).shadow(vec![BoxShadow {
+            color: Hsla::from(rgb(t.accent)).opacity(0.2 + 0.2 * loud),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(w * 0.3),
+            spread_radius: px(0.),
+            inset: false,
+        }]));
+    let Some(f) = frame else {
+        return base.child(
+            at(w * 0.45)
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(ui::tint(t.accent, 0x24))
+                .text_color(rgb(t.accent))
+                .text_size(tx(w * 0.18))
+                .child(name),
+        );
+    };
+    // 只露頭和肩膀：框很小，臉要夠大才看得出表情
+    let fh = h * 2.3;
+    let fw = fh * 2. / 3.;
+    base.child(
+        img(ImageSource::Render(f))
+            .absolute()
+            .top_0()
+            .left(px((w - fw) / 2.))
+            .w(px(fw))
+            .h(px(fh)),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,8 +140,6 @@ pub struct Stage {
     pub count: Arc<AtomicU64>,
     status: Arc<Mutex<Status>>,
     visible: Arc<AtomicBool>,
-    /// 要的畫布高
-    height: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
 }
 
@@ -103,25 +166,23 @@ impl Stage {
             count: Arc::default(),
             status: Arc::new(Mutex::new(Status::Loading)),
             visible: Arc::new(AtomicBool::new(true)),
-            height: Arc::new(AtomicU32::new(SMALL)),
             stop: Arc::default(),
         };
-        let (input, frame, count, status, visible, height, stop) = (
+        let (input, frame, count, status, visible, stop) = (
             s.input.clone(),
             s.frame.clone(),
             s.count.clone(),
             s.status.clone(),
             s.visible.clone(),
-            s.height.clone(),
             s.stop.clone(),
         );
         std::thread::spawn(move || {
             let ready = (|| {
-                let bytes = load(&api, tutor.as_deref(), &stop)?;
+                let dir = model_dir().ok_or("沒有放模型的資料夾")?;
+                let bytes = avatar_file::load(&api, &dir, tutor.as_deref(), &stop)?;
                 let avatar = Avatar::load(&bytes).map_err(|e| format!("模型讀不了：{e}"))?;
-                let h = height.load(Ordering::Relaxed);
-                let gpu =
-                    canvas(&avatar, h, tutor.is_some()).map_err(|e| format!("GPU 起不來：{e}"))?;
+                let h = fine();
+                let gpu = canvas(&avatar, h).map_err(|e| format!("GPU 起不來：{e}"))?;
                 Ok::<_, String>((avatar, gpu, h))
             })();
             let (mut avatar, mut gpu, mut h) = match ready {
@@ -139,11 +200,11 @@ impl Stage {
                     last = Instant::now();
                     continue;
                 }
-                let want = height.load(Ordering::Relaxed);
+                let want = fine();
                 if want != h {
                     // 換不成就照舊的大小畫，不再試
                     h = want;
-                    if let Ok(g) = canvas(&avatar, h, tutor.is_some()) {
+                    if let Ok(g) = canvas(&avatar, h) {
                         gpu = g;
                     }
                 }
@@ -180,11 +241,6 @@ impl Stage {
         self.visible.store(v, Ordering::Relaxed);
     }
 
-    /// 畫布高：[`SMALL`] 或 [`LARGE`]
-    pub fn height(&self, h: u32) {
-        self.height.store(h, Ordering::Relaxed);
-    }
-
     pub fn status(&self) -> Status {
         lock(&self.status).clone()
     }
@@ -192,74 +248,4 @@ impl Stage {
     pub fn frame(&self) -> Option<Arc<RenderImage>> {
         lock(&self.frame).clone()
     }
-}
-
-/// 模型（授權不可散佈）的資料夾只給自己讀（資安審查 1d2dd8c）；Windows 的使用者資料夾本來就只有自己
-fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
-    let _ = dir;
-    Ok(())
-}
-
-/// 本機有就用，沒有就下載存起來
-fn load(api: &Arc<Client>, tutor: Option<&str>, stop: &Arc<AtomicBool>) -> Result<Vec<u8>, String> {
-    let dir = model_dir().ok_or("沒有放模型的資料夾")?;
-    let name = format!("{}.vrm", nook_core::natasha::avatar_key(tutor));
-    if let Ok(b) = std::fs::read(dir.join(&name)) {
-        // 舊版存的資料夾也改成只給自己（資安審查 bd78532）
-        let _ = private_dir(&dir);
-        // 外型換過就在背景抓新的，下次打開是新的；連不上照用本機的
-        let (api, tutor, stop) = (api.clone(), tutor.map(str::to_owned), stop.clone());
-        std::thread::spawn(move || {
-            let have = std::fs::read_to_string(dir.join(format!("{name}.etag")));
-            match api.avatar_newer(tutor.as_deref(), &have.unwrap_or_default()) {
-                Ok(Some((new, tag))) => {
-                    let _ = save(&dir, &name, &new, Some(&tag), &stop);
-                }
-                Ok(None) => {}
-                Err(e) => eprintln!("nook: 問不到人物有沒有換：{e}"),
-            }
-        });
-        return Ok(b);
-    }
-    let (bytes, tag) = (api.avatar(tutor)).map_err(|e| format!("模型下載不到：{e}"))?;
-    save(&dir, &name, &bytes, tag.as_deref(), stop)?;
-    Ok(bytes)
-}
-
-/// 存模型和它的 ETag（先寫暫存檔再改名，下到一半不會留壞檔）。存不了下次再下載，不算錯；被停了才是錯
-fn save(
-    dir: &std::path::Path,
-    name: &str,
-    bytes: &[u8],
-    tag: Option<&str>,
-    stop: &AtomicBool,
-) -> Result<(), String> {
-    let _files = lock(&FILES);
-    // 下載途中登出、退下了：不留檔
-    if stop.load(Ordering::SeqCst) {
-        return Err("已停下".into());
-    }
-    let (tmp, etag) = (
-        dir.join(format!("{name}.part")),
-        dir.join(format!("{name}.etag")),
-    );
-    let saved = std::fs::create_dir_all(dir)
-        .and_then(|()| private_dir(dir))
-        .and_then(|()| std::fs::write(&tmp, bytes))
-        // 先拿掉舊的 ETag：換到一半斷掉，下次會重抓，不會拿新標記配舊模型
-        .and_then(|()| match std::fs::remove_file(&etag) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
-        })
-        .and_then(|()| std::fs::rename(&tmp, dir.join(name)))
-        .and_then(|()| tag.map_or(Ok(()), |t| std::fs::write(&etag, t)));
-    if let Err(e) = saved {
-        eprintln!("nook: 模型存不了：{e}");
-    }
-    Ok(())
 }

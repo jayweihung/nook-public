@@ -29,8 +29,7 @@ use nook_core::seat::{
 };
 
 use crate::media::BLEED;
-use crate::stage::HAND_ROOM;
-use crate::teacher::Teacher;
+use crate::stage::{corner, corner_size, BESIDE_W};
 use crate::theme::{px, tx, Tokens};
 use crate::voice::{Recorder, Speaker};
 use crate::{theme, ui, Root};
@@ -839,14 +838,16 @@ impl Root {
         let Some(slide) = s.slide() else {
             return div().into_any_element();
         };
-        // 老師不會上場就不留那一欄，講的那句回到黑板下面
-        let teacher = (self.classroom.teacher.as_ref()).filter(|x| width >= 1000. && !x.failed());
-        let side = (width * 0.3).clamp(300., 400.);
+        // 老師站在右下角（同 Natasha），黑板是主角；老師不會上場就不留位置
+        let teacher = (self.classroom.teacher.as_ref()).filter(|x| !x.failed());
+        // width 不含頁面左右各 32 的留白，Natasha 頁的有：加回去，同一個視窗兩人一樣大
+        let big = width + 64. >= BESIDE_W;
         let text = if teacher.is_some() {
-            width - side - 16.
+            width - corner_size(big).0 - 16.
         } else {
             width
         };
+        let loud = (self.classroom.speaker.as_ref()).map_or(0., |s| (s.level() * 6.).min(1.));
         if s.follow {
             s.page.scroll_to_bottom();
         }
@@ -874,7 +875,7 @@ impl Root {
                     .flex_col()
                     .gap(px(16.))
                     .children(s.end.as_ref().map(|e| end_line(e, t, cx)))
-                    .child(self.board(s, slide, text, teacher.is_none(), t, cx))
+                    .child(self.board(s, slide, text, t, cx))
                     .children(explain(s, slide, t, cx))
                     .child(self.hand_view(s, t, cx)),
             );
@@ -902,86 +903,14 @@ impl Root {
                             .child(page)
                             .child(self.hand_bar(s, t, cx)),
                     )
-                    .children(teacher.map(|x| self.lectern(s, slide, x, side, t, cx))),
-            )
-            .children(self.lecture_bar(s, slide, t, cx))
-            .into_any_element()
-    }
-
-    /// 黑板右邊：老師站到視窗底，正在講的那句在他頭上
-    fn lectern(
-        &self,
-        s: &Seat,
-        slide: &Slide,
-        x: &Teacher,
-        w: f32,
-        t: &Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        // 抬手指黑板時手可以伸出這欄 SPILL，剛好到黑板的邊，碰不到字
-        const SPILL: f32 = 28.;
-        // 上面要留給標題、換頁鈕和那句話
-        let h = (self.classroom.view_h - 264.).clamp(160., 480.);
-        let body = (h / 1.5).min((w - 16.) / (1. + HAND_ROOM));
-        let hand = body * (1. + HAND_ROOM);
-        div()
-            .w(px(w))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .justify_end()
-            .gap(px(12.))
-            .children(spoken(s, slide).map(|words| {
-                // 像影音逐字稿：上一句、下一句淡淡的，正在講的這句左邊一條強調色（#762）
-                let lines = lecture_lines(slide);
-                let faint = |w: Option<&String>| {
-                    w.map(|w| {
+                    .children(teacher.map(|x| {
                         div()
-                            .text_size(tx(13.))
-                            .text_color(rgb(t.muted))
-                            .child(w.clone())
-                    })
-                };
-                let before = faint(s.line.checked_sub(1).and_then(|i| lines.get(i)));
-                let after = faint(lines.get(s.line + 1));
-                let words = div()
-                    .pl(px(10.))
-                    .border_l_2()
-                    .border_color(rgb(t.accent))
-                    .text_color(rgb(t.fg))
-                    .child(words);
-                ui::card(t)
-                    .id("seat-lecture")
-                    // 視窗矮、句子長：在框裡捲，不往上頂到換頁列
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(16.))
-                    .text_size(tx(15.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|r, _, _, cx| r.lecture_next(cx)))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .children(before)
-                    .child(words)
-                    .children(after)
-                    .children(self.voice_note(t.muted))
-            }))
-            .child(
-                div()
-                    .relative()
-                    .flex_none()
-                    .h(px(body * 1.5))
-                    .children(x.frame().map(|f| {
-                        img(ImageSource::Render(f))
-                            .absolute()
-                            .bottom_0()
-                            .right(px(((w - body) / 2.).min(w + SPILL - hand)))
-                            .w(px(hand))
-                            .h(px(body * 1.5))
+                            .flex()
+                            .items_end()
+                            .child(corner(x.frame(), "師", loud, big, t))
                     })),
             )
+            .children(self.lecture_bar(s, slide, t, cx))
             .into_any_element()
     }
 
@@ -991,7 +920,6 @@ impl Root {
         s: &Seat,
         slide: &Slide,
         width: f32,
-        caption: bool,
         t: &Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1130,7 +1058,7 @@ impl Root {
                         .child(a.caption),
                 )
         }));
-        b.children(spoken(s, slide).filter(|_| caption).map(|w| {
+        b.children(spoken(s, slide).map(|w| {
             div()
                 .id("seat-lecture")
                 .mt(px(8.))

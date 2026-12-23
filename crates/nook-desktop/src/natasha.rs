@@ -15,10 +15,9 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
-    div, img, linear_color_stop, linear_gradient, point, prelude::*, rgb, rgba, AnyElement, App,
-    BoxShadow, Context, Div, Entity, Focusable, Hsla, ImageSource, KeyDownEvent, KeyUpEvent,
-    MouseButton, MouseDownEvent, PlatformInput, RenderImage, ScrollHandle, SharedString, Stateful,
-    Subscription, Task, Window,
+    div, prelude::*, rgb, rgba, AnyElement, App, Context, Div, Entity, Focusable, ImageSource,
+    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, PlatformInput, RenderImage,
+    ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::look::{mix, Figure};
@@ -38,8 +37,8 @@ use crate::{ui, Root, Section};
 
 /// 我這邊的 `from`（只在畫面上分左右用）
 const ME: &str = "me";
-/// 這麼寬才把對話放在她旁邊
-const BESIDE_W: f32 = 860.;
+/// 整頁時對話那欄最寬
+const CHAT_W: f32 = 900.;
 
 #[derive(Default)]
 pub struct Natasha {
@@ -1232,103 +1231,28 @@ impl Root {
         }
     }
 
-    /// 人物：放在 `w` 寬的一塊正中間，頂端留 `top`；背後一圈主色的光，說話時跟著音量亮。
-    /// 沒畫好（下載中、GPU 起不來）是退路：圓裡一個 N
+    /// 右下角的人物：說話時背後的光跟著音量亮。不畫、設定關了就沒有
     fn natasha_figure(
         &mut self,
-        w: f32,
-        top: f32,
-        h: f32,
+        big: bool,
         t: &Tokens,
         window: &mut Window,
-    ) -> AnyElement {
+    ) -> Option<gpui_kit::Div> {
         let n = &mut self.natasha;
+        let stage = n.stage.as_ref()?;
         let level = n.speaker.as_ref().map_or(0.0, Speaker::level);
         let loud = if n.rec.is_some() {
             1.
         } else {
             (level * 6.).min(1.)
         };
-        let glow = h * 0.4;
-        let a = 0.32 + 0.2 * loud;
-        let base = div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .w(px(w))
-            .h(px(top + h))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(top + h * 0.08))
-                    .left(px((w - glow) / 2.))
-                    .size(px(glow))
-                    .rounded_full()
-                    .shadow(vec![BoxShadow {
-                        color: Hsla::from(rgb(t.accent)).opacity(a),
-                        offset: point(px(0.), px(0.)),
-                        blur_radius: px(h * 0.22),
-                        spread_radius: px(0.),
-                        inset: false,
-                    }]),
-            );
-        if let Some(f) = n.stage.as_ref().and_then(Stage::frame) {
-            if n.shown.as_ref().is_some_and(|s| !Arc::ptr_eq(s, &f)) {
-                if let Some(old) = n.shown.take() {
-                    let _ = window.drop_image(old);
-                }
+        let frame = stage.frame();
+        if let Some(f) = &frame {
+            if let Some(old) = n.shown.replace(f.clone()).filter(|s| !Arc::ptr_eq(s, f)) {
+                let _ = window.drop_image(old);
             }
-            n.shown = Some(f.clone());
-            let fw = h * 2. / 3.;
-            return base
-                .child(
-                    img(ImageSource::Render(f))
-                        .absolute()
-                        .top(px(top))
-                        .left(px((w - fw) / 2.))
-                        .w(px(fw))
-                        .h(px(h)),
-                )
-                .into_any_element();
         }
-        let why: SharedString = match n.stage.as_ref().map(Stage::status) {
-            Some(stage::Status::Failed(e)) => e.into(),
-            None => SharedString::default(), // 設定成不畫
-            _ => "人物載入中…".into(),
-        };
-        base.child(
-            div()
-                .absolute()
-                .top(px(top + h * 0.12))
-                .left_0()
-                .w(px(w))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .size(px(96.))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(ui::tint(t.accent, 0x24))
-                        .text_color(rgb(t.accent))
-                        .text_size(tx(36.))
-                        .child("N"),
-                )
-                // 側欄窄、錯誤字會換行：留邊、置中，不要貼齊左邊
-                .child(
-                    div()
-                        .px(px(16.))
-                        .text_center()
-                        .text_size(tx(12.))
-                        .text_color(rgb(t.muted))
-                        .child(why),
-                ),
-        )
-        .into_any_element()
+        Some(stage::corner(frame, "N", loud, big, t))
     }
 
     /// 回答裡的連結：book:／media:／chip: 回那頁、那秒、那行（[`nook_core::spot`]），其他同 Wiki 頁
@@ -1465,7 +1389,7 @@ impl Root {
                 .when(!hers, |d| d.items_end())
                 .child(
                     div()
-                        .max_w(px((w * 0.85).min(560.)))
+                        .max_w(px((w * 0.85).min(640.)))
                         .px(px(14.))
                         .py(px(9.))
                         .rounded(px(18.))
@@ -1538,12 +1462,11 @@ impl Root {
         list.into_any_element()
     }
 
-    /// `w`×`h` 的一塊（整頁或右欄）：人物站滿，對話和輸入列浮在上面，沒有分隔線。
-    /// 夠寬時對話在她右邊，窄的疊在她下半身，底色往下漸深讓字看得清楚
+    /// `w` 寬的一塊（整頁或右欄）：對話是主角、用整個寬度；人物像直播主站在右下角，不擋字（站長 #1050）。
+    /// 夠寬時對話一直到底、她在旁邊；窄的時候念稿列在她左邊
     pub(crate) fn natasha_body(
         &mut self,
         w: f32,
-        h: f32,
         t: &Tokens,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1589,25 +1512,15 @@ impl Root {
         self.natasha_open(cx);
         if let Some(s) = &self.natasha.stage {
             s.visible(true);
-            s.height(if w >= BESIDE_W && theme::look().figure == Figure::Fine {
-                stage::LARGE
-            } else {
-                stage::SMALL
-            });
         }
-        let beside = w >= BESIDE_W;
-        let chat_w = if beside {
-            (w * 0.36).clamp(340., 460.)
+        let big = w >= stage::BESIDE_W;
+        let figure = self.natasha_figure(big, t, window);
+        // 話一行太長不好讀：整頁時對話最寬 CHAT_W，放中間
+        let chat_w = if big {
+            (w - stage::corner_size(true).0 - 24.).min(CHAT_W)
         } else {
             w
         };
-        // 旁邊有位置就放大到腰上，腳在畫面外；疊著的時候整個人縮進來一點
-        let (fig_w, top, fig_h) = if beside {
-            (w - chat_w, h * 0.05, h * 1.3)
-        } else {
-            (w, 12., (w * 1.6).min(h * 0.85))
-        };
-        let figure = self.natasha_figure(fig_w, top, fig_h, t, window);
         let input = self.natasha_input(window, cx);
         let chat = self.natasha_chat(chat_w, t, window, cx);
         let say_bar = self.natasha_say_bar(t, cx);
@@ -1676,71 +1589,81 @@ impl Root {
                     .disabled(n.hearing)
                     .on_click(cx.listener(|r, _, window, cx| r.natasha_send(window, cx))),
             );
-        let base = if beside { t.bg } else { t.panel };
-        let chat_top = if beside { 0. } else { top + fig_h * 0.5 };
+        let note = n.note.clone().map(|note| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(18.))
+                .pb(px(6.))
+                .text_size(tx(12.))
+                .text_color(rgb(t.muted))
+                .child(note)
+                .when(n.unsent.is_some(), |d| {
+                    d.child(
+                        Button::new("natasha-again")
+                            .xsmall()
+                            .ghost()
+                            .label("再送一次")
+                            .on_click(cx.listener(|r, _, _, cx| {
+                                r.natasha_again(cx);
+                            })),
+                    )
+                })
+        });
+        let col = || div().min_w_0().flex().flex_col();
+        let talk = if big {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(
+                    div().flex_1().min_w_0().flex().justify_center().child(
+                        col()
+                            .w_full()
+                            .max_w(px(CHAT_W))
+                            .h_full()
+                            .child(chat)
+                            .children(note)
+                            .children(say_bar),
+                    ),
+                )
+                .children(figure.map(|f| div().flex().items_end().px(px(12.)).child(f)))
+        } else {
+            col().flex_1().min_h_0().child(chat).child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_end()
+                    .child(col().flex_1().children(note).children(say_bar))
+                    .children(figure.map(|f| f.mr(px(12.)))),
+            )
+        };
         div()
-            .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .bg(rgb(base))
-            .child(figure)
+            .flex()
+            .flex_col()
+            .bg(rgb(if self.section == Section::Natasha {
+                t.bg
+            } else {
+                t.panel
+            }))
+            // 在聊哪個（#870）：右上角是收起鈕，右邊留位置
             .child(
                 div()
-                    .absolute()
-                    .top(px(chat_top))
-                    .bottom_0()
-                    .right_0()
-                    .w(px(chat_w))
-                    .flex()
-                    .flex_col()
-                    .when(!beside, |d| {
-                        d.bg(linear_gradient(
-                            180.,
-                            linear_color_stop(ui::tint(base, 0), 0.),
-                            linear_color_stop(ui::tint(base, 0xf0), 0.45),
-                        ))
-                    })
-                    // 在聊哪個（#870）：右上角是收起鈕，右邊留位置
-                    .child(
-                        div()
-                            .flex_none()
-                            .pl(px(18.))
-                            .pr(px(44.))
-                            .pt(px(10.))
-                            .text_size(tx(12.))
-                            .text_color(rgb(t.muted))
-                            .truncate()
-                            .child(format!("在聊：{label}")),
-                    )
-                    .child(chat)
-                    .when_some(n.note.clone(), |d, note| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .px(px(18.))
-                                .pb(px(6.))
-                                .text_size(tx(12.))
-                                .text_color(rgb(t.muted))
-                                .child(note)
-                                .when(n.unsent.is_some(), |d| {
-                                    d.child(
-                                        Button::new("natasha-again")
-                                            .xsmall()
-                                            .ghost()
-                                            .label("再送一次")
-                                            .on_click(cx.listener(|r, _, _, cx| {
-                                                r.natasha_again(cx);
-                                            })),
-                                    )
-                                }),
-                        )
-                    })
-                    .children(say_bar)
-                    .child(composer),
+                    .flex_none()
+                    .pl(px(18.))
+                    .pr(px(44.))
+                    .pt(px(10.))
+                    .text_size(tx(12.))
+                    .text_color(rgb(t.muted))
+                    .truncate()
+                    .child(format!("在聊：{label}")),
             )
+            .child(talk)
+            .child(composer)
             .into_any_element()
     }
 
@@ -1814,8 +1737,10 @@ impl SayBar<'_> {
             .child(line(at, true, cx))
             .children((at + 1 < total).then(|| line(at + 1, false, cx)))
             .child(
+                // 側欄窄放不下時，右邊三個整組換到下一行，不擠出框外
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(4.))
                     .child(
@@ -1839,25 +1764,31 @@ impl SayBar<'_> {
                             .disabled(at + 1 >= total)
                             .on_click(cx.listener(move |r, _, _, cx| seek(r, at + 1, cx))),
                     )
-                    .child(div().flex_1())
                     .child(
                         div()
-                            .text_size(tx(12.))
-                            .text_color(rgb(t.muted))
-                            .child(format!("{}/{total}", at + 1)),
-                    )
-                    .child(
-                        Button::new("again")
-                            .small()
-                            .ghost()
-                            .icon(gpui_kit::assets::IconName::Repeat1)
-                            .tooltip("重聽這句")
-                            .on_click(cx.listener(move |r, _, _, cx| seek(r, at, cx))),
-                    )
-                    .child(
-                        icon("stop", IconName::Close, "不念了")
-                            .disabled(!speaking)
-                            .on_click(cx.listener(move |r, _, _, cx| stop(r, cx))),
+                            .ml_auto()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(tx(12.))
+                                    .text_color(rgb(t.muted))
+                                    .child(format!("{}/{total}", at + 1)),
+                            )
+                            .child(
+                                Button::new("again")
+                                    .small()
+                                    .ghost()
+                                    .icon(gpui_kit::assets::IconName::Repeat1)
+                                    .tooltip("重聽這句")
+                                    .on_click(cx.listener(move |r, _, _, cx| seek(r, at, cx))),
+                            )
+                            .child(
+                                icon("stop", IconName::Close, "不念了")
+                                    .disabled(!speaking)
+                                    .on_click(cx.listener(move |r, _, _, cx| stop(r, cx))),
+                            ),
                     ),
             )
     }

@@ -145,6 +145,16 @@ pub fn blink_at(t: f64, next: f64, rand: impl FnOnce() -> f64) -> (f64, f64) {
     }
 }
 
+/// 眨眼要再闔多少：心情已經把眼睛瞇起來的部分不重複加，兩個疊起來眼皮會拉過頭、眼線碎掉
+pub fn lid_weight(lid: f64, faces: &Faces) -> f64 {
+    let shut = PARTS
+        .iter()
+        .zip(faces)
+        .filter(|(p, _)| matches!(**p, "Fcl_EYE_Joy" | "Fcl_EYE_Joy_R" | "Fcl_EYE_Close"))
+        .fold(0.0_f64, |m, (_, w)| m.max(*w));
+    lid * (1.0 - shut).clamp(0.0, 1.0)
+}
+
 /// 頭與脊椎（弧度）
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pose {
@@ -239,8 +249,8 @@ pub fn mood_faces(mood: Option<Mood>, state: AvatarState, since: f64) -> Faces {
         match mood {
             Some(Mood::Happy) => &[
                 ("Fcl_BRW_Joy", 0.7),
-                // 全開是整個瞇起來，只給一半
-                ("Fcl_EYE_Joy", 0.45),
+                // 笑瞇成彎彎的：人物很小，只瞇一半跟平常分不出來
+                ("Fcl_EYE_Joy", 0.9),
                 ("Fcl_MTH_Fun", 0.8),
             ],
             Some(Mood::Playful) => &[
@@ -315,7 +325,6 @@ pub struct Gesture {
     pub neck_y: f64,
     pub neck_z: f64,
     /// 上半身往前傾（正＝靠近你）
-    /// 上半身往前傾（正＝靠近你）
     pub spine_x: f64,
     pub eye_yaw: f64,
     pub eye_up: f64,
@@ -337,15 +346,21 @@ pub fn gesture(mood: Option<Mood>, state: AvatarState, since: f64) -> Gesture {
     };
     match mood {
         Some(Mood::Happy) => Gesture { neck_x: -0.05, ..g },
-        Some(Mood::Playful) => Gesture { neck_z: 0.17, ..g },
+        // 歪頭再斜著臉看：跟 gentle 的歪頭慢點分開
+        Some(Mood::Playful) => Gesture {
+            neck_x: -0.07,
+            neck_y: -0.2,
+            neck_z: 0.17,
+            ..g
+        },
         Some(Mood::Serious) => Gesture {
             neck_x: 0.22,
             spine_x: 0.05,
             ..g
         },
         Some(Mood::Worried) => Gesture {
-            neck_x: 0.14,
-            neck_z: -0.12,
+            neck_x: 0.2,
+            neck_z: -0.14,
             eye_up: -0.25,
             ..g
         },
@@ -363,7 +378,8 @@ pub fn gesture(mood: Option<Mood>, state: AvatarState, since: f64) -> Gesture {
         },
         Some(Mood::Curious) => Gesture {
             neck_x: -0.04,
-            neck_z: -0.17,
+            neck_z: -0.24,
+            spine_x: 0.05,
             ..g
         },
         Some(Mood::Emphasis) => Gesture {
@@ -373,7 +389,7 @@ pub fn gesture(mood: Option<Mood>, state: AvatarState, since: f64) -> Gesture {
             ..g
         },
         Some(Mood::Thinking) => Gesture {
-            neck_y: 0.1,
+            neck_y: 0.28,
             neck_z: 0.08,
             eye_yaw: 1.2,
             eye_up: 0.6,
@@ -545,6 +561,11 @@ mod tests {
         assert_eq!(blink_at(0.5, 1.0, || 0.5).0, 0.0);
         assert!((blink_at(1.075, 1.0, || 0.5).0 - 1.0).abs() < 0.05);
         assert_eq!(blink_at(1.2, 1.0, || 0.5), (0.0, 1.2 + 4.0));
+        // 平常整個闔上；笑瞇眼時只補剩下的那一點
+        let speaking = |m| mood_faces(Some(m), AvatarState::Speaking, 0.0);
+        assert_eq!(lid_weight(1.0, &Faces::default()), 1.0);
+        assert!(lid_weight(1.0, &speaking(Mood::Happy)) < 0.15);
+        assert!(lid_weight(1.0, &speaking(Mood::Playful)) < 0.2);
     }
 
     // mutation：在想時眼睛沒往旁 / 在聽沒點頭 → 紅
@@ -566,7 +587,7 @@ mod tests {
                 assert_ne!(speaking(*a), speaking(*b), "{a:?} {b:?}");
             }
         }
-        assert!(part(speaking(Mood::Happy), "Fcl_EYE_Joy") < 0.7);
+        assert!(part(speaking(Mood::Happy), "Fcl_EYE_Joy") > 0.7);
         assert!(part(speaking(Mood::Worried), "Fcl_BRW_Sorrow") > 0.5);
         assert_eq!(
             mood_faces(Some(Mood::Worried), AvatarState::Idle, 0.0),

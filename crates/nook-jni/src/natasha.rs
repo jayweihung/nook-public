@@ -2,20 +2,21 @@
 //! context 的書（哪本、哪頁、選的字）由這裡照開著的書補上，Kotlin 只說在哪個畫面；錄音、播放、畫面在 Kotlin。
 
 use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jint, jlong, jstring};
 use jni::JNIEnv;
 use nook_core::api::ApiError;
+use nook_core::avatar_file;
 use nook_core::natasha::{
     self, BookAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
 };
 use nook_core::reader::At;
 use serde_json::{json, Value};
 
-use crate::{api, api_err, call, fail, guard, open, string, text};
+use crate::{api, api_err, call, fail, guard, open, opt_string, string, text};
 
 /// 切到哪了（新的一輪、插話、登出時重來）
 static SPEECH: Mutex<Option<Speech>> = Mutex::new(None);
@@ -359,29 +360,42 @@ pub fn tts_read(buf: &mut [u8]) -> usize {
     }
 }
 
-/// 人物模型放到 `path`（App 的 noBackupFilesDir，授權不可再散佈）：已經有就不下載。`{}` 或錯誤。
-/// 同一條畫圖執行緒叫，Kotlin 登出刪檔也排在同一條，下載途中登出時這裡存完才刪，不會留下來
-pub fn model(path: &str) -> Value {
-    if std::path::Path::new(path).is_file() {
-        return json!({});
-    }
-    let (bytes, _) = match api().and_then(|a| a.avatar(None)) {
-        Ok(b) => b,
+/// 登入的人在用的模型下載；登出就停、換一個新的
+static MODELS: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+
+/// 人物模型（tutor 給老師 id，None＝Natasha）放在 `dir`（App 的 noBackupFilesDir，授權不可再散佈）：
+/// 已經有就不等網路，外型換過在背景抓、下次開是新的。`{"path"}` 或錯誤。登出叫 [`forget_models`]
+pub fn model(dir: &str, tutor: Option<&str>) -> Value {
+    let dir = std::path::Path::new(dir);
+    let path = dir.join(avatar_file::file_name(tutor));
+    let ok = json!({ "path": path });
+    // 先拿 stop 再拿 API：登出是先收 API 再停，怎麼交錯都不會在刪檔之後又寫回來
+    let stop = (MODELS.lock().unwrap_or_else(|e| e.into_inner()))
+        .get_or_insert_with(Arc::default)
+        .clone();
+    let api = match api() {
+        Ok(a) => a,
+        Err(_) if path.is_file() => return ok,
         Err(e) => return api_err(e),
     };
-    let tmp = format!("{path}.part");
-    let saved = std::path::Path::new(path)
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&tmp, &bytes))
-        .and_then(|()| std::fs::rename(&tmp, path));
-    match saved {
-        Ok(()) => json!({}),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            fail(format!("模型存不了：{e}"))
-        }
+    match avatar_file::load(&api, dir, tutor, &stop) {
+        Ok(_) => ok,
+        Err(e) => fail(e),
     }
+}
+
+/// 登出、換金鑰：還在下載的不留檔
+pub fn stop_models() {
+    let old = MODELS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(stop) = old {
+        avatar_file::halt(&stop);
+    }
+}
+
+/// 登出、沒登入：先停掉下載再刪檔，一起做；分開叫的話，背景抓新外型的會在刪完之後又寫回來（審查 2b0bef8）
+pub fn forget_models(dir: &str) {
+    stop_models();
+    avatar_file::forget(std::path::Path::new(dir));
 }
 
 // ---- JNI ----
@@ -519,14 +533,27 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaTtsRead<'l>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaModel<'l>(
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_avatarModel<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
-    path: JString<'l>,
+    dir: JString<'l>,
+    tutor: JString<'l>,
 ) -> jstring {
     call(env, |env| {
-        let path = string(env, &path)?;
-        Ok(text(model(&path)))
+        let (dir, tutor) = (string(env, &dir)?, opt_string(env, &tutor)?);
+        Ok(text(model(&dir, tutor.as_deref())))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_avatarForget<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    dir: JString<'l>,
+) {
+    guard(&mut env, (), |env| {
+        forget_models(&string(env, &dir)?);
+        Ok(())
     })
 }
 
@@ -571,17 +598,22 @@ mod tests {
         let _g = crate::test_global();
         let dir = std::env::temp_dir().join(format!("nook-model-{}", std::process::id()));
         let path = dir.join("manager.chief.vrm");
-        let p = path.to_str().unwrap();
+        let p = dir.to_str().unwrap();
         crate::set_token("https://127.0.0.1:9", None).unwrap();
         // 沒登入又沒有檔：要登入，不留半個檔
-        let v = model(p);
+        let v = model(p, None);
         assert_eq!(v["login"], true, "{v}");
         assert!(!path.exists());
         // 已經有檔：不連網直接用
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(&path, b"vrm").unwrap();
-        assert_eq!(model(p), json!({}));
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(model(p, None), json!({ "path": path }));
+        assert_eq!(model(p, Some("math"))["login"], true, "老師的是另一個檔");
+        // 登出：手上還有下載的先停，檔才刪；再登入是新的一輪
+        let stop = MODELS.lock().unwrap().clone().unwrap();
+        forget_models(p);
+        assert!(stop.load(std::sync::atomic::Ordering::SeqCst) && !dir.exists());
+        assert!(MODELS.lock().unwrap().is_none());
     }
 
     #[test]

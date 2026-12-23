@@ -74,7 +74,8 @@ internal class Hot(private val act: NookActivity) {
     /** 展開「更多」的卡（標題） */
     private val more = HashSet<String>()
     /** 在看影片頁（false 而還在播：小播放器） */
-    private var watching = false
+    var watching = false
+        private set
 
     private val tab get() = v?.optString("tab") ?: "hot"
     private val player get() = v?.optJSONObject("player")
@@ -770,7 +771,7 @@ internal class Hot(private val act: NookActivity) {
         )))
         val note = str(p, "note")
         val open = p.optBoolean("notes_open")
-        if (note != null) box.addView(bare(if (open) "收起重點" else "看重點", col(R.color.fg)) { panel("notesOpen", !open) }.apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), 0, dp(16), 0) }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        if (note != null && !act.natSheet) box.addView(bare(if (open) "收起重點" else "看重點", col(R.color.fg)) { panel("notesOpen", !open) }.apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), 0, dp(16), 0) }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         // 重點和接著播的：自己捲
         val body = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(16), dp(12)) }
         if (note != null && open) body.addView(text(note, 14f, col(R.color.fg)).apply { setLineSpacing(0f, 1.25f); setTextIsSelectable(true); setPadding(0, 0, 0, dp(8)) })
@@ -801,7 +802,8 @@ internal class Hot(private val act: NookActivity) {
         }
         val scroll = ScrollView(act).apply { addView(body) }
         side?.let { it.removeAllViews(); it.visibility = if (body.childCount > 0) View.VISIBLE else View.GONE; it.addView(scroll); return }
-        if (body.childCount > 0) box.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, dp((act.resources.configuration.screenHeightDp * if (note != null && open) .34f else .22f).toInt())))
+        // 她浮在下面時只剩上半：重點和清單先不放，影片才不會被擠沒
+        if (body.childCount > 0 && !act.natSheet) box.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, dp((act.resources.configuration.screenHeightDp * if (note != null && open) .34f else .22f).toInt())))
     }
 
     private fun panel(name: String, on: Boolean) { take(JSONObject(NativeNook.trendDo(op("panel", "name" to name, "on" to on)))); repaint() }
@@ -838,13 +840,9 @@ internal class Hot(private val act: NookActivity) {
             if (h == null || !h.isAttachedToWindow || h.width == 0) return
             val (a, b) = IntArray(2).also { h.getLocationInWindow(it) } to IntArray(2).also { root.getLocationInWindow(it) }
             FrameLayout.LayoutParams(h.width, h.height, Gravity.TOP or Gravity.START).apply { leftMargin = a[0] - b[0] - root.paddingLeft; topMargin = a[1] - b[1] - root.paddingTop }
-        } else if (act.tab == 4 && !act.inBook) {
-            // 對話在右邊那欄（寬的）或下半部（窄的）：放左下、右上，最後幾句才看得到
-            val wide = act.resources.configuration.screenWidthDp >= 600
-            FrameLayout.LayoutParams(dp(if (wide) 240 else 180), dp(if (wide) 135 + 44 else 101 + 44), if (wide) Gravity.BOTTOM or Gravity.START else Gravity.TOP or Gravity.END).apply {
-                leftMargin = dp(if (wide) 92 else 0); rightMargin = dp(12); topMargin = dp(12)
-                bottomMargin = act.bottomInset + dp(12)
-            }
+        } else if (act.natSheet || !act.inBook && (act.tab == 4 || act.tab == 6 && act.classroom.lesson.shown)) {
+            // 下面是人物、念稿和輸入：放右上，最後幾句才看得到（上課也是）
+            FrameLayout.LayoutParams(dp(180), dp(101 + 44), Gravity.TOP or Gravity.END).apply { rightMargin = dp(12); topMargin = dp(64) }
         } else FrameLayout.LayoutParams(dp(240), dp(135 + 44), Gravity.BOTTOM or Gravity.END).apply {
             rightMargin = dp(12 + act.natW)
             bottomMargin = act.bottomInset + dp(if (act.inBook) 84 else 12)

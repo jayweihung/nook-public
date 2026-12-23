@@ -174,7 +174,7 @@ class NookActivity : Activity() {
     private val hot by lazy { Hot(this) }
     private val anna by lazy { Anna(this) }
     private val wikiQueue by lazy { WikiQueue(this) }
-    private val classroom by lazy { Classroom(this) }
+    internal val classroom by lazy { Classroom(this) }
     private val links by lazy { Links(this) }
     private val wikiSrc by lazy { WikiSrc(this) }
     /** 晶片（#757）：範例、波形、原始碼；狀態在 Rust，畫面在 Chip.kt */
@@ -254,6 +254,14 @@ class NookActivity : Activity() {
     /** 夠寬時她在每一頁旁邊（同電腦版右欄）：換頁、開書都留著；收起來（折疊機合上）就不佔，攤開又回來 */
     private var natDock = false
     private val canDock get() = resources.configuration.screenWidthDp >= DOCK_MIN
+    /** 她浮在正在看的那頁右下角（不換頁、不分割畫面，站長 #1037／#1047）；換到別頁就收起來 */
+    internal var natSheet = false
+        private set
+    private var natSheetAt = ""
+    /** 她在旁邊是因為浮不下（橫放、攤開看影片）：轉回來、合上時回到浮窗，不然看不到她、聲音還在念 */
+    private var natMoved = false
+    /** 正在看的是哪一頁 */
+    private fun natPlace() = "$tab/${reading?.optLong("id")}/${tab == 6 && classroom.lesson.shown}"
     /** 旁邊那欄 Natasha 現在佔多寬（dp）；沒並排是 0 */
     internal val natW: Int get() {
         val c = resources.configuration
@@ -283,6 +291,7 @@ class NookActivity : Activity() {
     @Volatile private var avFig: Figure? = null
     /** 上次失敗的時間：一分鐘內不再試，照舊用立繪 */
     @Volatile private var avFailed = 0L
+    @Volatile private var avFailedWho: String? = null
     // 下面三個只有畫圖執行緒碰：開著的大小（avatarClose 後歸零）、讀回的 buffer、輪流的兩張
     private var avSize = 0 to 0
     private var avBuf: ByteBuffer = ByteBuffer.allocateDirect(4)
@@ -317,6 +326,7 @@ class NookActivity : Activity() {
     private var natAt = 0
     private var natBar: LinearLayout? = null
     /** 控制列上一次畫的狀態：句子、念到哪、暫停、在念；變了才重畫 */
+    private var natTight = false
     private var natBarDrawn: List<Any>? = null
     private val talkNet = Executors.newSingleThreadExecutor()
     // 念稿沒空、要重新登入走 natErr；其他念不出來（斷線、5xx）也寫一行，不然只是沒聲音（站長 12/18 23:25）
@@ -398,7 +408,7 @@ class NookActivity : Activity() {
     }
     private var fillPractice: (() -> Unit)? = null
     /** 練習時鍵盤一開就收起來的控制項（橫放時它們會把題目和輸入框擠到看不見） */
-    private var kbHide = emptyList<View>()
+    internal var kbHide = emptyList<View>()
     /** 影音頁上面的分頁：0 影音資料、1 聽力測驗、2 單字庫 */
     private var study = 0
     /** 測驗現在的樣子（quizLoad／quizDo 回的）、單字庫（vocab 回的）、篩過留下第幾個字、選的來源（null 全部） */
@@ -534,7 +544,7 @@ class NookActivity : Activity() {
 
     // ---- 外觀（#544）：規則和色票在 nook_core::look；深淺色、字大小蓋在這個 Activity 的設定上，對話框、開關也一起跟 ----
 
-    internal lateinit var look: JSONObject
+    @Volatile internal lateinit var look: JSONObject // 畫圖執行緒也讀（人物的臉）
     private var sysNight = false
     private val tones = HashMap<Int, Int>()
 
@@ -577,7 +587,7 @@ class NookActivity : Activity() {
         super.onSaveInstanceState(out)
         if (tab == 5) out.putInt("settings", scrolledTo["設定"] ?: 0)
         if (tab == 6) out.putString("lesson", classroom.lesson.tutor)
-        out.putInt("tab", tab); out.putBoolean("natDock", natDock)
+        out.putInt("tab", tab); out.putBoolean("natDock", natDock); if (natSheet) out.putString("natSheet", natSheetAt)
         reading?.let { out.putString("book", it.toString()); out.putString("bookFrom", readFrom?.let(NativeNook::bookFrom)); out.putBoolean("readFull", readFull); out.putInt("bookTab", bookTab) }
         saveBookOf?.let { out.putString("saveBookOf", it.toString()) }
         wiki?.optString("slug")?.let { out.putString("wiki", it) }
@@ -662,12 +672,14 @@ class NookActivity : Activity() {
                 wikiFrom = b.getInt("wikiFrom", -1); wikiFromAt = b.getInt("wikiFromAt") // goTab 會清掉
                 if (wikiFrom >= 0) render()
                 if (tab == 1) studyBack(b.getInt("study"))
+                // 分頁、書都接回來了才放：她原本浮在這一頁就再浮著
+                b.getString("natSheet")?.takeIf { it == natPlace() }?.let { natSheet = true; natSheetAt = it; render() }
             }
             if (fake != null && intent.hasExtra("anna")) anna.open()
             if (b == null && look.getBoolean("reopen")) look.getString("last").toIntOrNull()?.takeIf { it in ORDER && it != 5 }?.let(::goTab)
         }
         // 登出途中被殺掉：人物模型（授權不可再散佈）可能還在，沒登入就刪（審查 b53d77b）
-        else drawer.execute { File(noBackupFilesDir, "natasha").deleteRecursively() }
+        else drawer.execute { NativeNook.avatarForget(File(noBackupFilesDir, "natasha").path) }
         if (b == null) openLink(intent) // 重建時不再跳
     }
 
@@ -759,6 +771,10 @@ class NookActivity : Activity() {
     internal fun render() {
         // 離開影片、又不是去看整段對話：收起講解，不然別頁問的會跟著列在那句下面
         if (natCue >= 0 && (reading != null || tab != 1 && tab != 4)) dropTalk()
+        if (natSheet && (tab == 4 || natW > 0 || natPlace() != natSheetAt)) { natSheet = false; if (tab != 4 && natW == 0) natQuiet() }
+        if (natMoved && !canDock) { natMoved = false; natDock = false; if (tab != 4) { natSheet = true; natSheetAt = natPlace() } }
+        // 開著的時候轉向、攤開、點了影片，變成放不下：換到放得下的地方，她照念照寫
+        if (natSheet && !natFits()) { natSheet = false; if (!natBeside()) return goTab(4) }
         edge?.dismiss() // 畫面要重建：選單跟著舊的把手，先關（審查 41d70a8）
         // 分頁一律用左邊把手叫出的浮動選單（同 Herdr 手機版 #508），不佔一條固定的欄（站長 12/20：空出來給 Wiki 分類）
         val navOn = signedIn && reading == null
@@ -780,7 +796,7 @@ class NookActivity : Activity() {
             tab == Chip.TAB -> chip.page()
             else -> classroom.page()
         }
-        val content = if (natW == 0) main else LinearLayout(this).apply {
+        val content = if (natSheet) natOver(main) else if (natW == 0) main else LinearLayout(this).apply {
             addView(main, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
             addView(natashaView(true), LinearLayout.LayoutParams(dp(natW), MATCH_PARENT))
         }
@@ -817,7 +833,7 @@ class NookActivity : Activity() {
         else root.rootWindowInsets?.let { insets.onApplyWindowInsets(root, it) } // 根還在，系統不會再給一次
         hot.place(); hotBadge()
         syncBack()
-        if (natW > 0 || tab == 4 || (reading != null && natSide)) natOpen() // 重建後她還在旁邊：對話再拿一次；換了頁換那一串（#870）
+        if (natW > 0 || natSheet || tab == 4 || (reading != null && natSide)) natOpen() // 重建後她還在旁邊：對話再拿一次；換了頁換那一串（#870）
         syncFrame()
     }
 
@@ -1932,6 +1948,9 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 if (isDestroyed || !signedIn || !j.has("ask")) return@post
                 natWikiSel = str(j, "text") ?: ""
                 natGo()
+                // 選的那段會被她蓋住：捲到上面空著的地方
+                val at = (w as? WikiWeb)?.pick
+                if (sel != null && natSheet && at != null && at.bottom > w.height * (1 - SHEET)) w.scrollBy(0, at.top - dp(72))
                 natSay(j.getString("ask"))
             }
         }
@@ -1951,6 +1970,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         private var asking = 0
         /** 選取框的大小：拖把手變了才重讀，捲動不讀 */
         private var size = 0 to 0
+        /** 選取框在畫面上的位置 */
+        val pick = Rect()
         private val keep = Runnable {
             val slug = wiki?.optString("slug") ?: return@Runnable
             if (selecting) selected { t -> if (selecting && slug == wiki?.optString("slug")) wikiSel = if (t.isEmpty()) null else slug to t }
@@ -1994,6 +2015,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             }
             override fun onGetContentRect(m: ActionMode, v: View, r: Rect) {
                 if (cb is ActionMode.Callback2) cb.onGetContentRect(m, v, r) else super.onGetContentRect(m, v, r)
+                pick.set(r)
                 val now = r.width() to r.height()
                 if (now != size) { size = now; later() }
             }
@@ -2075,7 +2097,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         if (!readFull) addView(topBar(*listOfNotNull(
             iconButton(R.drawable.ic_chevron_left, if (bookTab >= 0) "返回" else "回館藏", col(R.color.fg)) { closeBook() },
             title(reading?.optString("title") ?: "", true),
-            if (natSide || natW > 0) null else iconButton(R.drawable.ic_message_circle, "問 Natasha") { natGo() },
+            if (natSide || natW > 0 || natSheet) null else iconButton(R.drawable.ic_message_circle, "問 Natasha") { natGo() },
         ).toTypedArray()))
         // 還沒打開、打不開時不放閱讀器：空的 WebView 是一整片黑
         readNote?.let { n ->
@@ -2090,25 +2112,23 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 
     // ---- Natasha（第 5 步）：對話串、她邊寫邊念、按住說話、插話 ----
 
-    /** 人物：鋪滿整塊，畫圖執行緒畫好的那張（bmp）貼在算好的位置，背後一圈主色的光，說話、錄音時照音量亮。
-     *  還沒有或畫不起來時是立繪（設計稿 §5 AvatarFallback）：圓裡一個 N。
-     *  chatW > 0：對話在右邊佔這麼寬，人物放大到腰上、腳在畫面外；0：對話疊在下半身 */
-    private class Figure(ctx: Context, val level: () -> Float, val fg: Int, val accent: Int, val panel: Int, val chatW: Int, val max: Int, val onScreen: (Figure, Boolean) -> Unit) : View(ctx) {
+    /** 人物：像直播主站在畫面角落（站長 12/24），去背的上半身，沒有框；胸口以下切在這塊的下緣外。
+     *  畫圖執行緒畫好的那張（bmp）貼在算好的位置，背後一圈主色的光淡到邊緣就沒了，說話、錄音時照音量亮。
+     *  還沒有或畫不起來時是立繪（設計稿 §5 AvatarFallback）：圓裡一個字 */
+    private class Figure(ctx: Context, val tutor: String?, val name: String, val level: () -> Float, val pose: () -> Pose, val fg: Int, val accent: Int, val panel: Int, val max: Int, val onScreen: (Figure, Boolean) -> Unit) : View(ctx) {
         private val p = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private val glow = Paint(Paint.ANTI_ALIAS_FLAG)
         private val at = RectF()
-        /** 畫圖執行緒讀：要畫多大（像素，2:3 直式構圖同桌面）。最高 max：細緻 1440（再大放大貼就看不出差別、每幀省一半）、一般 960 */
+        /** 畫圖執行緒讀：要畫多大（像素，2:3 直式構圖同桌面）。最高 max：細緻 1440、一般 640 */
         @Volatile var w = 0; private set
         @Volatile var h = 0; private set
         /** UI 執行緒換 */
         var bmp: Bitmap? = null
         override fun onSizeChanged(nw: Int, nh: Int, ow: Int, oh: Int) {
-            val room = (nw - chatW).toFloat()
-            val fh = if (chatW > 0) minOf(nh * 1.3f, room * 1.9f) else minOf(nh * 0.85f, room * 1.6f)
-            val top = if (chatW > 0) nh * 0.04f else 0f
-            at.set((room - fh * 2 / 3) / 2, top, (room + fh * 2 / 3) / 2, top + fh)
+            val fh = nh * 2.3f // 只露頭和肩膀：框很小，臉要夠大才看得出表情
+            at.set((nw - fh * 2 / 3) / 2, 0f, (nw + fh * 2 / 3) / 2, fh)
             h = minOf(fh.toInt(), max); w = h * 2 / 3
-            if (fh > 0) glow.shader = RadialGradient(at.centerX(), top + fh * 0.3f, fh * 0.5f, accent, accent and 0xFFFFFF, Shader.TileMode.CLAMP)
+            if (fh > 0) glow.shader = RadialGradient(nw / 2f, nh / 2f, minOf(nw, nh) / 2f, accent, accent and 0xFFFFFF, Shader.TileMode.CLAMP)
             onScreen(this, true)
         }
         override fun onAttachedToWindow() { super.onAttachedToWindow(); onScreen(this, true) }
@@ -2117,13 +2137,13 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             glow.alpha = (50 + 60 * level().coerceIn(0f, 1f)).toInt()
             c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), glow)
             bmp?.takeIf { it.width == w && it.height == h }?.let { c.drawBitmap(it, null, at, p); return }
-            val r = minOf(at.width(), at.height()) * 0.2f
-            val x = at.centerX()
-            val y = at.top + at.height() * 0.3f
+            val r = minOf(width, height) * 0.3f
+            val x = width / 2f
+            val y = height / 2f
             p.color = panel
             c.drawCircle(x, y, r, p)
             p.color = fg; p.textSize = r; p.textAlign = Paint.Align.CENTER
-            c.drawText("N", x, y + r * 0.35f, p)
+            c.drawText(name, x, y + r * 0.35f, p)
             postInvalidateDelayed(66) // 沒掛在畫面上就不會再畫
         }
     }
@@ -2131,31 +2151,37 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     /** 畫圖執行緒叫：放掉 GPU 和模型，下次重開 */
     private fun avClose() { NativeNook.avatarClose(); avSize = 0 to 0; avBmps.fill(null) }
 
-    private fun avModel() = File(noBackupFilesDir, "natasha/manager.chief.vrm")
-
     private fun avStart() {
-        if (!signedIn || !shown || avFig == null || look.getString("figure") == "off") return
-        if (avFailed != 0L && SystemClock.elapsedRealtime() - avFailed < 60_000) return
+        val f = avFig
+        if (!signedIn || !shown || f == null || look.getString("figure") == "off") return
+        if (avFailed != 0L && avFailedWho == f.tutor && SystemClock.elapsedRealtime() - avFailed < 60_000) return
         if (!avRunning.compareAndSet(false, true)) return
         drawer.execute {
-            try { avLoop() } catch (e: Exception) { Log.w(TAG, "人物畫不了", e); avFailed = SystemClock.elapsedRealtime() } finally { avRunning.set(false) }
+            try { avLoop() } catch (e: Exception) { Log.w(TAG, "人物畫不了", e); avFail(f.tutor, "", JSONObject()) } finally { avRunning.set(false) }
+            // 停下來的那一刻畫面剛好換了新的一塊（上課換張）：接著畫
+            ui.post(::avStart)
         }
     }
 
-    private fun avFail(what: String, j: JSONObject) {
+    private fun avFail(who: String?, what: String, j: JSONObject) {
         Log.w(TAG, what + j.optString("error"))
-        avFailed = SystemClock.elapsedRealtime()
+        avFailedWho = who; avFailed = SystemClock.elapsedRealtime()
     }
 
     /** 畫圖執行緒：人物離開畫面、App 到背景、登出就停（GPU 留著，onStop 才放） */
     private fun avLoop() {
-        val path = avModel().path
+        var path: String? = null
+        var who: String? = null
         var frames = 0
-        val m = JSONObject(NativeNook.natashaModel(path))
-        if (m.has("error")) return avFail("人物模型拿不到：", m)
         while (true) {
             val f = avFig
             if (f == null || !shown || !signedIn) return
+            if (path == null || who != f.tutor) {
+                who = f.tutor
+                val m = JSONObject(NativeNook.avatarModel(File(noBackupFilesDir, "natasha").path, who))
+                if (m.has("error")) return avFail(who, "人物模型拿不到：", m)
+                path = m.getString("path"); avSize = 0 to 0
+            }
             val t = SystemClock.uptimeMillis()
             // 大小只讀一次：摺開摺合時 UI 執行緒會改，兩次讀到不同的值 buffer 就對不上（模擬器實測）
             val w = f.w
@@ -2163,19 +2189,13 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             if (w > 0 && h > 0 && !avPending.get()) {
                 if (avSize != w to h) {
                     val o = JSONObject(NativeNook.avatarOpen(path, w, h))
-                    if (o.has("error")) { avSize = 0 to 0; return avFail("人物開不了：", o) }
+                    if (o.has("error")) { avSize = 0 to 0; return avFail(who, "人物開不了：", o) }
                     avSize = w to h
                     avBuf = ByteBuffer.allocateDirect(w * h * 4)
                     for (k in avBmps.indices) avBmps[k] = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 }
-                val speaking = speaker.speaking && !speaker.paused
-                val state = when {
-                    rec != null -> "listening"
-                    speaking -> "speaking"
-                    natAsking || natJob >= 0 -> "thinking"
-                    else -> "idle"
-                }
-                if (!NativeNook.avatarDraw(state, if (speaking) natFeels.getOrNull(speaker.now - 1) else natMood, if (speaking) speaker.level else 0f, speaker.words, avBuf)) { avSize = 0 to 0; return }
+                val p = f.pose()
+                if (!NativeNook.avatarDraw(p.state, p.mood, p.level, p.words, p.silent, p.left, avBuf)) { avSize = 0 to 0; return }
                 val b = avBmps[avNext]!!
                 avBuf.rewind(); b.copyPixelsFromBuffer(avBuf); avBuf.rewind()
                 avPending.set(true)
@@ -2196,17 +2216,48 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         return true
     }
 
-    /** 叫她出來：夠寬就在這頁旁邊；不夠寬時書開著（從書開的 Wiki 也是）在書旁邊或蓋在書上，其他切到她那頁 */
+    /** 這頁右下角浮得下她嗎：橫放太矮、內螢幕正在看影片（會蓋住）的不行 */
+    private fun natFits() = resources.configuration.screenHeightDp >= 480 && !(tab == 3 && hot.watching && canDock)
+
+    /** 浮不下時放旁邊或書上；都不行回 false（去她那頁） */
+    private fun natBeside(): Boolean {
+        if (canDock) { natDock = true; natMoved = true }
+        else if (reading != null) { tab = 0; natSide = true }
+        else return false
+        return true
+    }
+
+    /** 叫她出來：浮在這頁右下角，看完收起來還在原來的地方 */
     internal fun natGo() {
         if (tab == 4) return
-        if (canDock) natDock = true
-        else if (reading == null) return goTab(4)
-        else { tab = 0; natSide = true }
+        if (natW == 0 && !natSheet) {
+            if (natFits()) { natSheet = true; natSheetAt = natPlace() } else if (!natBeside()) return goTab(4)
+        }
         readFull = false
         render(); natOpen()
     }
 
-    private fun natHide() { natSide = false; natDock = false; render() }
+    /** 浮窗收起來就沒有念稿的鈕了：她停下來。在整理重點的照樣整理完 */
+    private fun natQuiet() { if (natNotes == null) natHush() else speaker.stop() }
+
+    private fun natHide() {
+        if (natSheet) natQuiet()
+        natSheet = false; natSide = false; natDock = false; natMoved = false; render()
+    }
+
+    /** 她和對話浮在 main 右下角，上面照樣能捲、能點。正在看影片時影片整個縮到她上面（影片層疊在頁面前面，會蓋住她） */
+    private fun natOver(main: View) = FrameLayout(this).apply {
+        val above = tab == 3 && hot.watching
+        if (!above) addView(main, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        addView(LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(if (above) main else View(context), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1 - SHEET))
+            addView(natashaView(true).apply {
+                isClickable = true // 點到空白不要點到下面那頁
+                background = round(24, col(R.color.bg)).apply { setStroke(dp(1), col(R.color.line)) }; clipToOutline = true; elevation = dp(12).toFloat() // 深色時影子看不到，靠框線分出來
+            }, LinearLayout.LayoutParams(if (resources.configuration.screenWidthDp >= 600) dp(520) else MATCH_PARENT, 0, SHEET).apply { gravity = Gravity.END; setMargins(dp(8), dp(8), dp(8), dp(8)) })
+        }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+    }
 
     /** 講解這句：先暫停，不跟她的聲音疊在一起；正在播的那句由 Rust 補。她已經在旁邊就在那裡回 */
     private fun openTalk(ask: String) {
@@ -2561,12 +2612,12 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         if (state == natBarDrawn) return
         natBarDrawn = state
         c.visibility = if (n == 0 || !look.getBoolean("voice")) View.GONE else View.VISIBLE
-        sayBar(c, natScript, at, speaking, paused, ::natSeek, ::natPause, slim = natCue >= 0 && tab == 1) { speaker.stop(); natBarTick() }
+        sayBar(c, natScript, at, speaking, paused, ::natSeek, ::natPause, slim = natCue >= 0 && tab == 1, tight = natTight) { speaker.stop(); natBarTick() }
     }
 
     /** 念稿控制列（像桌面 SayBar，Natasha 和舉手的回答共用）：上一句淡、這句粗加左邊線、下一句淡，點一句跳過去；下面上一句、暫停、下一句、x/n、重聽、不念了。
-     *  slim：只要一排鈕（講解就在上面，句子已經標著） */
-    internal fun sayBar(c: LinearLayout, script: List<String>, at: Int, speaking: Boolean, paused: Boolean, seek: (Int) -> Unit, pause: () -> Unit, slim: Boolean = false, stop: () -> Unit) {
+     *  slim：只要一排鈕（講解就在上面，句子已經標著）；tight：旁邊站著人物、位子窄，不放「重聽這句」（點粗的那句就是重聽） */
+    internal fun sayBar(c: LinearLayout, script: List<String>, at: Int, speaking: Boolean, paused: Boolean, seek: (Int) -> Unit, pause: () -> Unit, slim: Boolean = false, tight: Boolean = false, stop: () -> Unit) {
         c.removeAllViews()
         if (c.visibility == View.GONE || script.isEmpty()) return
         val n = script.size
@@ -2598,7 +2649,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 maxLines = 1; setAutoSizeTextTypeUniformWithConfiguration(9, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
             },
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
-            if (!slim) addView(b(R.drawable.ic_rotate_ccw, "重聽這句") { seek(at) }, LinearLayout.LayoutParams(dp(40), dp(44)))
+            if (!slim && !tight) addView(b(R.drawable.ic_rotate_ccw, "重聽這句") { seek(at) }, LinearLayout.LayoutParams(dp(40), dp(44)))
             addView(b(R.drawable.ic_x, "不念了", speaking) { stop() }, LinearLayout.LayoutParams(dp(40), dp(44)))
         })
     }
@@ -2620,10 +2671,10 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         natUnscript(); natAway = false
         rec?.let { r -> rec = null; talkNet.execute { r.stop(true) } }
         natLines = null; natTopic = null; natLabel = "一般"; natNote = null; natUnsent = null; natPartial = ""; natLooking = null; natJob = -1; natAsking = false; natHearing = false; natMood = null
-        // 模型授權不可再散佈：登出就刪。排在畫圖執行緒，下載到一半的存完才刪（跟 natashaModel 同一條）
+        // 模型授權不可再散佈：登出就刪。排在畫圖執行緒，下載到一半的存完才刪（跟 avatarModel 同一條）；背景在抓新外型的由 avatarForget 先停掉
         avFailed = 0L
-        drawer.execute { avClose(); File(noBackupFilesDir, "natasha").deleteRecursively() }
-        natSeq++; natEpoch++; natLoad = 0; natSide = false; natDock = false; natCue = -1; cueTalk = null; cueChat = null; natBox?.setText("")
+        drawer.execute { avClose(); NativeNook.avatarForget(File(noBackupFilesDir, "natasha").path) }
+        natSeq++; natEpoch++; natLoad = 0; natSheet = false; natSide = false; natDock = false; natMoved = false; natCue = -1; cueTalk = null; cueChat = null; natBox?.setText("")
     }
 
     private fun talkLabel() = when {
@@ -2699,7 +2750,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 
     private fun bubble(s: String, mine: Boolean, line: Int = -1, sources: JSONArray? = null) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        if (mine) addView(text(s, 15f, col(R.color.fg)).apply { setTextIsSelectable(true); maxWidth = dp(492) }) else natHers(this, line, s, sources)
+        if (mine) addView(text(s, 15f, col(R.color.fg)).apply { setTextIsSelectable(true); maxWidth = dp(640) }) else natHers(this, line, s, sources)
         setPadding(dp(14), dp(9), dp(14), dp(9))
         val card = tone("card")
         background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(if (mine) blend(card, col(R.color.accent), 0.28f) else blend(card, col(R.color.fg), 0.05f)) }
@@ -2739,7 +2790,10 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             if (sc == null) return@post talkShow(v, l.getLineTop(row) + v.totalPaddingTop, l.getLineBottom(row) + v.totalPaddingTop, false)
             val r = Rect(0, l.getLineTop(row), 1, l.getLineBottom(row)).also { it.offset(0, v.totalPaddingTop) }
             runCatching { sc.offsetDescendantRectToMyCoords(v, r) }.onFailure { return@post }
-            if (r.top < sc.scrollY || r.bottom > sc.scrollY + sc.height) { natTouch = false; sc.smoothScrollTo(0, maxOf(0, r.top - sc.height / 3)) }
+            // 捲到最底也看得到這句就到底：下面的「再念一次」不會露一半
+            val end = maxOf(0, sc.getChildAt(0).height - sc.height)
+            val to = if (r.top >= end) end else if (r.top < sc.scrollY || r.bottom > sc.scrollY + sc.height) maxOf(0, r.top - sc.height / 3) else return@post
+            if (to != sc.scrollY) { natTouch = false; sc.smoothScrollTo(0, to) }
         }
     }
 
@@ -2813,19 +2867,51 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         }
     }
 
-    /** 人物鋪滿、對話和輸入列浮在上面，沒有分隔線（跟桌面 natasha_body 同一種排法）：
-     *  內螢幕、外螢幕橫放對話在右邊；直的和閱讀器旁邊那塊（side）疊在她下半身，底色往下漸深讓字看得清楚 */
-    private fun natashaView(side: Boolean) = FrameLayout(this).apply {
-        val wide = resources.configuration.screenWidthDp
-        val chatW = if (side || wide < 520) 0 else dp((wide * 0.42f).toInt().coerceIn(260, 420))
-        val fig = Figure(context, { maxOf(speaker.level, rec?.level ?: 0f) }, col(R.color.fg), col(R.color.accent), col(R.color.panel), chatW, if (look.getString("figure") == "fine") 1440 else 960) { f, on ->
+    /** 人物這時的樣子（畫圖執行緒問）。silent：沒出聲、只有字幕時這句講了幾秒，有聲音是 -1；left：看向左邊的字 */
+    internal class Pose(val state: String, val mood: String? = null, val level: Float = 0f, val words: String = "", val silent: Float = -1f, val left: Boolean = false)
+
+    /** 右下角的人物，Natasha（tutor 是 null）和老師同一塊；設定不畫就是 null */
+    internal fun cornerFigure(tutor: String?, name: String, told: String, level: () -> Float, pose: () -> Pose, tap: () -> Unit): View? {
+        val how = look.getString("figure")
+        if (how == "off") return null
+        return Figure(this, tutor, name, level, pose, col(R.color.fg), col(R.color.accent), col(R.color.panel), if (how == "fine") 1440 else 640) { f, on ->
             if (on) { avFig = f; avStart() } else if (avFig === f) avFig = null
-        }.apply {
-            contentDescription = "Natasha（點一下讓她停）"
-            setOnClickListener { natHush(); natFill() }
+        }.apply { contentDescription = told; setOnClickListener { tap() } }
+    }
+
+    /** 文字是主角、人物在右下角（站長 #1050），Natasha 和上課同一種排法。big：文字一直到底、人物在旁邊；
+     *  窄的時候文字用整個寬度，人物旁邊是字幕和念稿的鈕 */
+    internal fun besideFigure(main: View, bar: View, fig: View?, big: Boolean) = LinearLayout(this).apply {
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; addView(main, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)) }
+        val w = dp(if (big) 150 else 112)
+        val h = dp(if (big) 170 else 126)
+        (fig?.parent as? ViewGroup)?.removeView(fig)
+        gravity = Gravity.BOTTOM
+        addView(col, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+        if (big) {
+            col.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            fig?.let { addView(it, LinearLayout.LayoutParams(w, h).apply { marginEnd = dp(12) }) }
+        } else col.addView(LinearLayout(context).apply {
+            gravity = Gravity.BOTTOM or Gravity.END // 沒在念時 bar 收起來，人物還是在右邊
+            addView(bar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            fig?.let { addView(it, LinearLayout.LayoutParams(w, h).apply { marginEnd = dp(12) }) }
+        })
+    }
+
+    /** 她那頁：對話是主角，用整個寬度；人物像直播主站在右下角，念稿列在她左邊（站長 12/24 #1050）。
+     *  打字時她先讓開，字才看得多。side：在書上或別頁旁邊那欄，同一種排法 */
+    private fun natashaView(side: Boolean) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        val back = when {
+            side && natW == 0 && !natSheet -> iconButton(R.drawable.ic_chevron_left, "回書", col(R.color.fg)) { natHide() }
+            side -> iconButton(R.drawable.ic_x, "收起 Natasha", col(R.color.fg)) { natHide() }
+            natBack -> iconButton(R.drawable.ic_chevron_left, "回" + TABS[natFrom], col(R.color.fg)) { goTab(natFrom) }
+            else -> null
         }
-        addView(fig, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        val chat = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.BOTTOM; setPadding(dp(16), dp(12), dp(16), dp(8)) }
+        val dock = if ((!side || natSheet) && canDock) iconButton(R.drawable.ic_panel_right, "放到旁邊，邊看邊問", col(R.color.fg)) { natDock = true; if (side) render() else goTab(natFrom) } else null
+        val all = if (natSheet && reading == null) button("整段對話", false) { goTab(4) } else null
+        addView(topBar(*listOfNotNull(back, title("Natasha", back != null), all, dock).toTypedArray()))
+        val chat = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.BOTTOM; setPadding(dp(16), 0, dp(16), dp(8)) }
         val scroll = ScrollView(context).apply { isFillViewport = true; isVerticalScrollBarEnabled = false; addView(chat) }
         natChat = chat; natScroll = scroll
         // 鍵盤出來、收起來時高度會變：留在最新一句
@@ -2834,50 +2920,31 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         @SuppressLint("ClickableViewAccessibility")
         scroll.setOnTouchListener { _, e -> if (e.actionMasked == MotionEvent.ACTION_MOVE) natTouch = true; false }
         scroll.setOnScrollChangeListener { _, _, y, _, _ -> if (natTouch) natAway = natMarked != null || y + scroll.height < chat.height - dp(24) }
-        val composer = natComposer("跟 Natasha 說…")
-        val over = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            if (chatW == 0) {
-                val bg = col(R.color.bg)
-                background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(bg and 0xFFFFFF, blend(bg and 0xFFFFFF, bg, 0.9f), bg))
-            }
-            addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(14), dp(8), dp(8), dp(2))
-                background = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(tone("card")) }
-                natBar = this; natBarDrawn = null
-            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), dp(4), dp(12), 0) })
-            addView(composer, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), dp(4), dp(12), dp(12)) })
-        }
-        if (chatW > 0) addView(over, FrameLayout.LayoutParams(chatW, MATCH_PARENT, Gravity.END))
-        else addView(LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            // 上半留給她的臉：這塊不接點擊，點下去是點到她
-            addView(View(context), LinearLayout.LayoutParams(MATCH_PARENT, 0, 42f))
-            addView(over, LinearLayout.LayoutParams(MATCH_PARENT, 0, 58f))
-        }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        val corner = when {
-            side && natW == 0 -> iconButton(R.drawable.ic_chevron_left, "回書", col(R.color.fg)) { natHide() }
-            side -> iconButton(R.drawable.ic_x, "收起 Natasha", col(R.color.fg)) { natHide() }
-            canDock -> iconButton(R.drawable.ic_panel_right, "放到旁邊，邊看邊問", col(R.color.fg)) { natDock = true; goTab(natFrom) }
-            natBack -> iconButton(R.drawable.ic_chevron_left, "回" + TABS[natFrom], col(R.color.fg)) { goTab(natFrom) }
-            else -> null
-        }
-        corner?.let { addView(it, FrameLayout.LayoutParams(dp(48), dp(48)).apply { setMargins(dp(4), dp(8), 0, 0) }) }
+        val fig = cornerFigure(null, "N", "Natasha（點一下讓她停）", { maxOf(speaker.level, rec?.level ?: 0f) }, {
+            val on = speaker.speaking && !speaker.paused
+            Pose(when { rec != null -> "listening"; on -> "speaking"; natAsking || natJob >= 0 -> "thinking"; else -> "idle" },
+                if (on) natFeels.getOrNull(speaker.now - 1) else natMood, if (on) speaker.level else 0f, speaker.words)
+        }) { natHush(); natFill() }
+        // 念稿像字幕接在她旁邊，不加底色：字和人在同一個畫面裡
+        val bar = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(8), 0); natBar = this; natBarDrawn = null }
+        natTight = fig != null && (side || !wide)
+        addView(besideFigure(scroll, bar, fig, !side && wide), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        kbHide = listOfNotNull(fig)
+        addView(natComposer("跟 Natasha 說…"), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), 0, dp(12), dp(12)) })
         natFill()
         natBarTick()
     }
 
     // ---- 返回：報告、閱讀器、我的劃線退一層（Android 13 起走預覽式返回）；其他時候交給系統（回桌面） ----
 
-    private fun canBack() = (tab == 2 && wikiCanBack()) || (tab == 3 && hot.canBack()) || (tab == 6 && classroom.lesson.shown) || (tab == Chip.TAB && chip.shown) || reading != null || ((mine != null || library.shown || wikiSrc.kind != null) && tab == 0) || (ep != null && tab == 1) || natBack || natW > 0
+    private fun canBack() = (tab == 2 && wikiCanBack()) || (tab == 3 && hot.canBack()) || (tab == 6 && classroom.lesson.shown) || (tab == Chip.TAB && chip.shown) || reading != null || ((mine != null || library.shown || wikiSrc.kind != null) && tab == 0) || (ep != null && tab == 1) || natBack || natW > 0 || natSheet
     /** 她那頁是從別頁過來的：返回、左上角的鈕回那一頁 */
     private val natBack get() = tab == 4 && reading == null && natW == 0 && natFrom != 4
 
     /** 返回一層：報告 → 報告清單、閱讀器 → 書庫、我的劃線、圖書館 → 書架、播放 → 影音清單、上課 → 教室 */
     private fun goBack() {
         when {
+            natSheet -> natHide() // 她浮在最上面，先收她
             tab == 2 && wikiCanBack() -> wikiBack()
             readFull && reading != null -> { readFull = false; render() }
             reading != null && (natSide || natW > 0) -> natHide()

@@ -112,8 +112,8 @@ impl Avatar {
         // 停太久（切到背景）不用全部補走
         let walk = dt.min(MAX_WALK);
         self.t += dt - walk;
-        // 減掉的零頭：浮點誤差不要多切一步
-        let n = (walk / STEP - 1e-6).ceil().max(1.0);
+        // 超過一點點仍走一步：60 fps 的幀時間在 16.7 毫秒上下跳，一下一步一下兩步頭髮會抖
+        let n = (walk / STEP - 0.25).ceil().max(1.0);
         for _ in 1..n as u32 {
             self.step(input, walk / n);
         }
@@ -207,9 +207,11 @@ impl Avatar {
             .flatten();
         let open = mouth.map_or(0.0, |(_, open)| f64::from(open));
         let want = motion::mood_faces(input.mood, input.state, t - self.mood_since);
-        let mut faces = vec![("blink", lid as f32)];
+        for (f, w) in self.faces.iter_mut().zip(want) {
+            *f = motion::ease(*f, w, dt);
+        }
+        let mut faces = vec![("blink", motion::lid_weight(lid, &self.faces) as f32)];
         for (i, name) in motion::PARTS.iter().enumerate() {
-            self.faces[i] = motion::ease(self.faces[i], want[i], dt);
             faces.push((name, motion::part_weight(name, self.faces[i], open) as f32));
         }
         if let Some((shape, open)) = mouth {
@@ -224,12 +226,16 @@ mod tests {
     use super::*;
     use model::tests::tiny;
 
-    /// 頭加脖子的最小模型；第二根蒙皮骨頭是脖子
+    /// 頭、脖子、上半身的最小模型；蒙皮骨頭依序是原本那根、脖子、上半身
     fn avatar() -> Avatar {
         let mut m = tiny();
         m.nodes.push(m.nodes[0].clone());
         m.humanoid.insert("neck".into(), 1);
         m.skins[0].joints.push(1);
+        m.skins[0].inverse_bind.push(Mat4::IDENTITY);
+        m.nodes.push(m.nodes[0].clone());
+        m.humanoid.insert("spine".into(), 2);
+        m.skins[0].joints.push(2);
         m.skins[0].inverse_bind.push(Mat4::IDENTITY);
         Avatar::new(m).unwrap()
     }
@@ -266,6 +272,49 @@ mod tests {
         assert!(a.faces[eye] > faded + 0.25);
     }
 
+    // mutation：身體前傾、後縮沒接到上半身骨頭，或正負反了 → 紅
+    #[test]
+    fn lean_reaches_the_spine() {
+        let lean = |mood| {
+            let turn = |mood| {
+                let mut a = avatar();
+                say(&mut a, mood, "一", 30);
+                let input = AvatarInput {
+                    state: AvatarState::Speaking,
+                    mood,
+                    level: 0.0,
+                    words: "一".into(),
+                    look_at: None,
+                    pointing: false,
+                };
+                Quat::from_mat4(&a.update(&input, 1.0 / 30.0).joints[0][2])
+            };
+            (turn(None).inverse() * turn(mood))
+                .to_euler(EulerRot::XYZ)
+                .0
+        };
+        assert!(lean(Some(Mood::Emphasis)) > 0.1);
+        assert!(lean(Some(Mood::Surprised)) < -0.02);
+    }
+
+    // mutation：超過 1/60 一點點就切兩步 → 紅
+    #[test]
+    fn jittery_60fps_takes_one_step() {
+        let mut a = avatar();
+        let input = AvatarInput {
+            state: AvatarState::Speaking,
+            mood: Some(Mood::Gentle),
+            level: 0.0,
+            words: "一".into(),
+            look_at: None,
+            pointing: false,
+        };
+        a.update(&input, 0.018);
+        // 一步：追的比例是 0.018 × 10
+        let want = motion::gesture(input.mood, input.state, 0.0).neck_z * 0.18;
+        assert!((a.gesture.neck_z - want).abs() < 1e-9);
+    }
+
     // mutation：一幀不拆小步（頭一步轉到底，彈簧跟不上、頭髮炸開） → 紅
     #[test]
     fn slow_frames_walk_in_small_steps() {
@@ -300,7 +349,8 @@ mod tests {
         };
         assert!(turn(Mood::Curious).2 < -0.1);
         assert!(turn(Mood::Playful).2 > 0.1);
+        assert!(turn(Mood::Playful).1 < -0.1);
         assert!(turn(Mood::Worried).0 > 0.08);
-        assert!(turn(Mood::Thinking).1 > 0.05);
+        assert!(turn(Mood::Thinking).1 > 0.15);
     }
 }

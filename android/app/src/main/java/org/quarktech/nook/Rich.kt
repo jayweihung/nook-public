@@ -69,7 +69,7 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
             val v = when {
                 x.has("code") -> wide(plain(x.getString("code"), 13f).apply { typeface = Typeface.MONOSPACE; setPadding(dp(10), dp(8), dp(10), dp(8)) })
                 x.has("table") -> wide(table(x.getJSONArray("table")))
-                else -> line(x, 15f, c).apply { maxWidth = dp(492); lines += this }
+                else -> line(x, 15f, c).apply { maxWidth = dp(640); lines += this }
             }
             box.addView(v, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { if (i > 0) topMargin = dp(8) })
         }

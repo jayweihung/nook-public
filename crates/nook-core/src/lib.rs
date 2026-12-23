@@ -3,6 +3,7 @@
 pub mod anna;
 pub mod api;
 pub mod audio;
+pub mod avatar_file;
 pub mod cache;
 pub mod changes;
 pub mod chip_text;
