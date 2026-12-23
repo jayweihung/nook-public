@@ -16,11 +16,18 @@ esac
 bin=$ndk/toolchains/llvm/prebuilt/$host/bin
 api=30 # 跟 minSdk 一樣
 flag=(); [ "$profile" = release ] && flag=(--release)
-for pair in arm64-v8a:aarch64-linux-android x86_64:x86_64-linux-android; do
-  abi=${pair%%:*} target=${pair#*:}
+pairs=(arm64-v8a:aarch64-linux-android x86_64:x86_64-linux-android)
+to=()
+for pair in "${pairs[@]}"; do
+  target=${pair#*:}
   env=$(echo "$target" | tr a-z- A-Z_)
   export "CARGO_TARGET_${env}_LINKER=$bin/$target$api-clang" "CC_${target//-/_}=$bin/$target$api-clang" "AR_${target//-/_}=$bin/llvm-ar"
-  cargo build --manifest-path "$root/Cargo.toml" -p nook-jni --target "$target" ${CARGO_JOBS:+-j "$CARGO_JOBS"} ${flag[@]+"${flag[@]}"}
+  to+=(--target "$target")
+done
+# 兩種一次編：先後編時，後面那種要等前面整個編完
+cargo build --manifest-path "$root/Cargo.toml" -p nook-jni "${to[@]}" ${CARGO_JOBS:+-j "$CARGO_JOBS"} ${flag[@]+"${flag[@]}"}
+for pair in "${pairs[@]}"; do
+  abi=${pair%%:*} target=${pair#*:}
   mkdir -p "$out/$abi"
   cp "${CARGO_TARGET_DIR:-$root/target}/$target/$profile/libnook_jni.so" "$out/$abi/"
 done
