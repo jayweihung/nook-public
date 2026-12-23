@@ -20,7 +20,7 @@ struct Item {
     status: String,
     #[serde(default)]
     name: Option<String>,
-    /// 排隊的：負責的那位停著，停到幾點；整理好的：還在等建站
+    /// 排隊、整理中的：負責的那位停著，停到幾點；整理好的：還在等建站
     #[serde(default)]
     wait: Option<String>,
     #[serde(default)]
@@ -95,6 +95,8 @@ fn took(i: &Item) -> Option<String> {
     let m = (ms >= 0).then_some((ms + 30_000) / 60_000)?;
     Some(match (m / 60, m % 60) {
         (0, m) => format!("{m} 分"),
+        // 排很久才輪到的：「1547 小時」看不出多久
+        (h, _) if h >= 48 => format!("{} 天", (h + 12) / 24),
         (h, m) => format!("{h} 小時 {m} 分"),
     })
 }
@@ -135,6 +137,7 @@ impl Item {
             "processing" => {
                 sub.push(self.label().unwrap_or("整理中").to_owned());
                 sub.extend(self.pct().map(|p| format!("{p}%")));
+                sub.extend(some(&self.wait).map(str::to_owned));
             }
             "done" | "failed" => {
                 if bad {
@@ -186,7 +189,10 @@ fn arrange(items: Vec<Item>, video: bool) -> Queue {
             0 => String::new(),
             n => format!("，後面排隊 {n} {unit}"),
         };
-        format!("正在整理《{}》{more}", i.name())
+        match some(&i.wait) {
+            Some(w) => format!("《{}》整理到一半，{w}{more}", i.name()),
+            None => format!("正在整理《{}》{more}", i.name()),
+        }
     } else if !waiting.is_empty() {
         // 停著的那位：「暫停中，10/17（六）10:00 開始 · 原因：…」
         let why = match waiting.iter().find_map(|i| some(&i.wait)) {
@@ -310,6 +316,11 @@ mod tests {
             (true, "抓不到檔案 · 12/22 10:00")
         );
         assert_eq!(q.line, "現在沒有在整理的。上次完成《A》");
+        let q = made(
+            json!([{"id": 1, "name": "A", "status": "done", "requested_at": "2026-10-16 11:00:00", "done_at": "2026-12-19 22:10:00"}]),
+            true,
+        );
+        assert_eq!(q.finished[0].sub, "花 64 天 · 12/19 22:10");
         assert_eq!(q.poll_ms(), IDLE_MS);
     }
 
@@ -324,6 +335,14 @@ mod tests {
             "排隊 1 集，影音編纂暫停中，12/23（三）14:00 開始 · 原因：用量"
         );
         assert_eq!(q.waiting[0].sub, "");
+        // 做到一半停下來的，不說成正在整理
+        let q = made(
+            json!([{"id": 1, "name": "A", "status": "processing", "wait": "停著，12/22 23:10 之後沒有動",
+                    "progress": {"label": "已寫 2 頁"}}]),
+            false,
+        );
+        assert_eq!(q.line, "《A》整理到一半，停著，12/22 23:10 之後沒有動");
+        assert_eq!(q.running[0].sub, "已寫 2 頁 · 停著，12/22 23:10 之後沒有動");
         assert_eq!(made(json!([]), true).line, "還沒有整理過");
     }
 

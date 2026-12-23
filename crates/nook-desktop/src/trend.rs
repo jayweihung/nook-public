@@ -1314,9 +1314,7 @@ impl Root {
                         // 報告的 sandbox 不准開新視窗，target=_blank 的連結按了沒反應；改成本頁，才會問到導覽檢查
                         let html = html.replace("_blank", "_self");
                         web::set_report(Some((name.clone(), html)));
-                        if let Some(page) = r.web.borrow().as_ref() {
-                            page.load(&format!("{}{name}", web::REPORT));
-                        }
+                        r.show_page(format!("{}{name}", web::REPORT));
                     }
                     Err(e) => rep.status = Some(format!("拿不到報告：{e}").into()),
                 }
@@ -1573,12 +1571,16 @@ impl Root {
 
     /// 影片頁的程序死了：位置照存、關掉，說一聲（同手機）
     pub(crate) fn video_gone(&mut self, cx: &mut Context<Self>) {
+        self.video_lost("影片播放器當掉了，再點一次", cx);
+    }
+
+    pub(crate) fn video_lost(&mut self, why: &'static str, cx: &mut Context<Self>) {
         if self.hot.as_ref().is_none_or(|h| h.video.is_none()) {
             return;
         }
         self.close_video(cx);
         if let Some(h) = self.hot.as_mut() {
-            h.sync_note = Some("影片播放器當掉了，再點一次".into());
+            h.sync_note = Some(why.into());
         }
     }
 
@@ -1727,9 +1729,7 @@ impl Root {
         h.prefs.report.clear();
         web::set_report(None);
         if rep.status.is_none() {
-            if let Some(page) = self.web.borrow().as_ref() {
-                page.load(web::START);
-            }
+            self.show_page(web::START.into());
         }
     }
 
@@ -1978,6 +1978,8 @@ impl Root {
         if h.tab == Tab::Reports {
             let (now, tz) = (now_ms(), tz_min());
             let add = self.add_box(h, t, cx);
+            // 一行放幾個字：扣掉左右留白、圖示
+            let line = (h.width.get().min(LIST_W) - 24. - 29.) / unpx(tx(15.));
             let row =
                 |i: usize, rep: &TrendReport| {
                     let title: SharedString = if rep.topic.is_empty() {
@@ -2017,7 +2019,7 @@ impl Root {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .line_clamp(2)
                                         .text_ellipsis()
-                                        .child(title),
+                                        .child(ui::clip(&title, line, 2)),
                                 )
                                 .children(rep.at.as_ref().and_then(trend::value_ms).map(|a| {
                                     div()
@@ -2060,6 +2062,7 @@ impl Root {
                         .flex_col()
                         .gap(px(4.))
                         .pb(px(32.))
+                        .child(media::width_probe(h.width.clone()))
                         .children(h.reports.iter().enumerate().map(|(i, x)| row(i, x)))
                         .children(none),
                 )

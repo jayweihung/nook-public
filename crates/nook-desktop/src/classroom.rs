@@ -1834,6 +1834,7 @@ impl Root {
             let (id, open) = (k.id, c.talk == Some(k.id));
             let d = &k.data;
             let body = div().text_size(tx(13.)).line_height(tx(20.));
+            let line = (c.width.get() - 24.) / crate::theme::unpx(tx(13.));
             let meta = [Some(d.date.clone()).filter(|s| !s.is_empty()), k.checked()];
             let meta: Vec<_> = meta.into_iter().flatten().collect();
             ui::row(("talk", id as u64), t)
@@ -1866,7 +1867,7 @@ impl Root {
                     body.text_color(rgb(t.muted))
                         .line_clamp(2)
                         .text_ellipsis()
-                        .child(d.conclusion.clone())
+                        .child(ui::clip(&d.conclusion, line, 2))
                 })
                 .when(open, |r| {
                     r.children(d.dissent.iter().map(|x| {

@@ -69,7 +69,7 @@ pub fn quiz_load() -> Value {
     v
 }
 
-/// 測驗的動作：start（開始、再測一次）、answer（選第 i 個）、next。回 [`quiz_view`]，開始不了 `{"error"}`
+/// 測驗的動作：start（開始、再測一次）、answer（選第 i 個）、next、see（只看現在到哪：畫面重建後接回來）。回 [`quiz_view`]，開始不了 `{"error"}`
 pub fn quiz_do(what: &str, i: i32) -> Value {
     let mut g = lock(&QUIZ);
     let Some(q) = g.as_mut() else {
@@ -86,6 +86,7 @@ pub fn quiz_do(what: &str, i: i32) -> Value {
                 q.answer(i);
             }
         }
+        "see" => {}
         _ => q.next(),
     }
     quiz_view(q)
@@ -226,6 +227,7 @@ mod tests {
         assert!(v["sentence"].as_str().unwrap().starts_with('S'));
         assert_eq!(quiz_do("next", 0)["n"], 2);
         // 題目出完就是結果
+        assert_eq!(quiz_do("see", 0)["n"], 2, "只看不會跳題");
         let v = quiz_do("answer", 1);
         assert_eq!(
             (v["stage"].as_str(), v["correct"].as_i64()),

@@ -229,6 +229,8 @@ struct Mine {
     status: Option<SharedString>,
     /// 上一頁拿滿了，可能還有
     more: bool,
+    /// 清單多寬（量到才知道一行放幾個字）
+    width: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
 const MINE_PAGE: u32 = 50;
@@ -304,6 +306,10 @@ struct Root {
     local: local_wiki::Local,
     /// 書庫那塊的閱讀器頁面（原生 webview，蓋在 gpui 畫的東西上面）
     web: web::Slot,
+    /// 閱讀器頁還沒建好時要開的網址；建好就開
+    page_wait: Option<String>,
+    /// 閱讀器頁建不起來
+    page_dead: bool,
     media: media::Media,
     settings: settings::Settings,
     classroom: classroom::Classroom,
@@ -312,6 +318,7 @@ struct Root {
     _video_inbox: Task<()>,
     _link_inbox: Task<()>,
     _gone_inbox: Task<()>,
+    _opened_inbox: Task<()>,
     /// 熱門每分鐘看一次要不要重拿（側欄的數字、報告寫好的提示）
     _hot_tick: Task<()>,
 }
@@ -428,6 +435,17 @@ impl Root {
                 }
             }
         });
+        let opened = web::opened_inbox();
+        let _opened_inbox = cx.spawn(async move |this, cx| {
+            while let Ok((kind, ok)) = opened.recv().await {
+                if this
+                    .update(cx, |r, cx| r.page_opened(kind, ok, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let _hot_tick = cx.spawn(async move |this, cx| loop {
             let on = this.update(cx, |r, cx| {
                 r.hot_tick(cx);
@@ -463,6 +481,8 @@ impl Root {
             signing_in: false,
             _inbox,
             web,
+            page_wait: None,
+            page_dead: false,
             media: media::Media::default(),
             settings: settings::Settings::default(),
             classroom: classroom::Classroom::default(),
@@ -471,6 +491,7 @@ impl Root {
             _video_inbox,
             _link_inbox,
             _gone_inbox,
+            _opened_inbox,
             _hot_tick,
             section: Section::Library,
             book_from: None,
@@ -872,22 +893,20 @@ impl Root {
                         };
                         book.notes = o.notes;
                         book.marks = o.marks;
-                        if let Some(page) = r.web.borrow().as_ref() {
-                            let at = jump.as_ref().or(o.at.as_ref());
-                            let mut url = reader::reader_url(web::START, id, kind, at);
-                            url += &reader::title_arg(&book.title);
-                            url += &seek
-                                .quote
-                                .as_deref()
-                                .map(reader::quote_arg)
-                                .unwrap_or_default();
-                            url += &seek
-                                .href
-                                .as_deref()
-                                .map(reader::href_arg)
-                                .unwrap_or_default();
-                            page.load(&url);
-                        }
+                        let at = jump.as_ref().or(o.at.as_ref());
+                        let mut url = reader::reader_url(web::START, id, kind, at);
+                        url += &reader::title_arg(&book.title);
+                        url += &seek
+                            .quote
+                            .as_deref()
+                            .map(reader::quote_arg)
+                            .unwrap_or_default();
+                        url += &seek
+                            .href
+                            .as_deref()
+                            .map(reader::href_arg)
+                            .unwrap_or_default();
+                        r.show_page(url);
                     }
                     Err(e) => book.status = Some(e.into()),
                 }
@@ -910,10 +929,50 @@ impl Root {
                     self.flush_progress(cx);
                 } else if let Some(rep) = self.hot.as_mut().and_then(|h| h.report.as_mut()) {
                     rep.status = Some(format!("報告{GONE}，按「重新載入」").into());
-                } else if let Some(page) = self.web.borrow().as_ref() {
-                    page.load(web::START);
+                } else {
+                    self.show_page(web::START.into());
                 }
             }
+        }
+        cx.notify();
+    }
+
+    /// 閱讀器頁換到 `url`；Windows 剛開 App 時頁面還沒建好，先記著
+    pub(crate) fn show_page(&mut self, url: String) {
+        if self.page_dead {
+            return self.page_failed();
+        }
+        match self.web.borrow().as_ref() {
+            Some(page) => page.load(&url),
+            None => self.page_wait = Some(url),
+        }
+    }
+
+    fn page_failed(&mut self) {
+        if let Some(book) = self.reading.as_mut().filter(|b| b.status.is_none()) {
+            book.status = Some(web::NO_PAGE.into());
+        } else if let Some(rep) = self.hot.as_mut().and_then(|h| h.report.as_mut()) {
+            rep.status = Some(web::NO_PAGE.into());
+        }
+    }
+
+    /// 網頁框建好了，或建不起來（例如 Windows 沒有 WebView2）
+    fn page_opened(&mut self, kind: web::Kind, ok: bool, cx: &mut Context<Self>) {
+        match (kind, ok) {
+            (web::Kind::Reader, true) => {
+                if let Some(url) = self.page_wait.take() {
+                    self.show_page(url);
+                }
+            }
+            (web::Kind::Reader, false) => {
+                self.page_dead = true;
+                if self.page_wait.take().is_some() {
+                    self.page_failed();
+                }
+            }
+            (web::Kind::Player, false) => self.player_failed(),
+            (web::Kind::Video, false) => self.video_lost(web::NO_PAGE, cx),
+            (_, true) => {}
         }
         cx.notify();
     }
@@ -925,10 +984,9 @@ impl Root {
         };
         book.gone = false;
         book.status = None;
-        if let Some(page) = self.web.borrow().as_ref() {
-            let url = reader::reader_url(web::START, book.id, book.kind, book.at.as_ref());
-            page.load(&(url + &reader::title_arg(&book.title)));
-        }
+        let url = reader::reader_url(web::START, book.id, book.kind, book.at.as_ref())
+            + &reader::title_arg(&book.title);
+        self.show_page(url);
         cx.notify();
     }
 
@@ -936,9 +994,7 @@ impl Root {
     fn close_book(&mut self, cx: &mut Context<Self>) {
         self.flush_progress(cx);
         self.reading = None;
-        if let Some(page) = self.web.borrow().as_ref() {
-            page.load(web::START);
-        }
+        self.show_page(web::START.into());
         if let Some(s) = self.book_from.take() {
             self.go(s, cx);
         }
@@ -1321,9 +1377,7 @@ impl Root {
     fn drop_account(&mut self) {
         self.media_reset();
         if self.reading.take().is_some() {
-            if let Some(page) = self.web.borrow().as_ref() {
-                page.load(web::START);
-            }
+            self.show_page(web::START.into());
         }
         self.close_report();
         self.hot = None;
@@ -1378,6 +1432,7 @@ impl Root {
                 items: Vec::new(),
                 status: None,
                 more: false,
+                width: Default::default(),
             });
             self.load_mine(cx);
         }
@@ -1457,6 +1512,8 @@ impl Root {
                 .into_any_element(),
             };
         }
+        // 一行放幾個字：扣掉左右留白、色條、間隔、日期
+        let line = (m.width.get() - 97.) / theme::unpx(tx(15.));
         let row = |i: usize, a: &Annotation, cx: &mut Context<Self>| {
             let title: SharedString = mine_title(a).to_owned().into();
             let go = a
@@ -1502,7 +1559,7 @@ impl Root {
                                 .line_height(tx(25.))
                                 .line_clamp(4)
                                 .text_ellipsis()
-                                .child(a.selected_text.clone()),
+                                .child(ui::clip(&a.selected_text, line, 4)),
                         )
                         .children(a.note.clone().filter(|n| !n.is_empty()).map(|n| {
                             div()
@@ -1578,6 +1635,7 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(32.))
+                    .child(media::width_probe(m.width.clone()).mb(px(-32.)))
                     .children(groups)
                     .children(status.map(|s| {
                         div()

@@ -67,7 +67,7 @@ pub(crate) fn card_cols(width: f32) -> usize {
 }
 
 /// 量內容區多寬（量到才知道一排放幾張）；寬度變了重畫一次
-pub(crate) fn width_probe(width: Rc<Cell<f32>>) -> impl IntoElement {
+pub(crate) fn width_probe(width: Rc<Cell<f32>>) -> impl IntoElement + Styled {
     canvas(
         |_, _, _| {},
         move |b, _, window, _| {
@@ -885,6 +885,12 @@ impl Root {
             cx.notify();
             return;
         };
+        // 播放器頁建不起來（[`Root::player_failed`]）
+        if !self.media.opened {
+            p.status = Some(web::NO_PAGE.into());
+            cx.notify();
+            return;
+        }
         p.armed = true;
         p.status = Some("載入中…".into());
         let js = media::play_js(&url, p.pos_ms, p.rate, p.hold);
@@ -1019,6 +1025,16 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// 播放器頁建不起來：寫原因，下次開一集再試
+    pub(crate) fn player_failed(&mut self) {
+        self.media.opened = false;
+        self.media.pending.clear();
+        if let Some(p) = self.media.player.as_mut() {
+            p.armed = false;
+            p.status = Some(web::NO_PAGE.into());
+        }
     }
 
     /// 播放器頁的程序死了：重開那一頁，從剛剛的位置接著播；本來停著就載好停在那裡

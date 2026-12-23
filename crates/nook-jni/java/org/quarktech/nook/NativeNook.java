@@ -159,6 +159,8 @@ public final class NativeNook {
     public static native String flush();
     /** 回書架（先送位置）；錯誤或 null */
     public static native String closeBook();
+    /** 從 from（出處、劃線）開的書，畫面重建後要從哪裡開；翻過、記下了是 null（照平常接回去）。不連網 */
+    public static native String bookFrom(String from);
     /** 按登出：送位置、關書、叫後端撤金鑰、清書、拿掉金鑰；錯誤或 null（Keystore 的金鑰由呼叫端刪） */
     public static native String signOut();
     /** /book/ 後面那段 → {"status","csp","mime","file","start","count","range"} */
@@ -235,7 +237,7 @@ public final class NativeNook {
     public static native int[] vocabPick(String query, String source);
     /** 聽力測驗的題目（會連網），回測驗現在的樣子，欄位見 nook-jni study.rs 的 quiz_view */
     public static native String quizLoad();
-    /** 測驗的動作：start、answer（選第 i 個）、next（不連網），回的同 quizLoad */
+    /** 測驗的動作：start、answer（選第 i 個）、next、see（只看現在到哪）（不連網），回的同 quizLoad */
     public static native String quizDo(String what, int i);
     /** 這題的音檔：{"rate"}，接著 wikiAudioRead 讀（會連網） */
     public static native String quizAudio();

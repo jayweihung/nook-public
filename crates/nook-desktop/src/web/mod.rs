@@ -97,6 +97,42 @@ fn gone(kind: Kind) {
     let _ = gone_chan().0.try_send(kind);
 }
 
+/// 開好了（true）或開不起來（false）的是哪一頁；Windows 要等一下才知道
+type Opened = (Kind, bool);
+
+fn opened_chan() -> &'static (
+    async_channel::Sender<Opened>,
+    async_channel::Receiver<Opened>,
+) {
+    static C: OnceLock<(
+        async_channel::Sender<Opened>,
+        async_channel::Receiver<Opened>,
+    )> = OnceLock::new();
+    C.get_or_init(async_channel::unbounded)
+}
+
+pub fn opened_inbox() -> async_channel::Receiver<Opened> {
+    opened_chan().1.clone()
+}
+
+/// 放進 `slot`，告訴 App 成不成
+#[cfg(any(target_os = "macos", windows))]
+fn opened(slot: &Slot, kind: Kind, page: Result<Page, String>) {
+    let ok = page.is_ok();
+    match page {
+        Ok(page) => *slot.borrow_mut() = Some(page),
+        Err(e) => eprintln!("nook: 開不了 webview：{e}"),
+    }
+    let _ = opened_chan().0.try_send((kind, ok));
+}
+
+/// 網頁框建不起來時寫的
+pub const NO_PAGE: &str = if cfg!(windows) {
+    "打不開：這台可能沒有 Microsoft Edge WebView2，裝好再重開 Nook"
+} else {
+    "打不開，重開 Nook 再試"
+};
+
 /// 視窗裡的哪一頁：閱讀器（書、報告，顯示出來）、播放器（影音的聲音，一直藏著）、熱門影片
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -518,10 +554,7 @@ impl Page {
 /// 在這個視窗開 `kind` 那頁，放進 `slot`
 #[cfg(target_os = "macos")]
 pub fn open(slot: &Slot, kind: Kind, window: &mut Window, _cx: &mut App) {
-    match macos::build(window, kind) {
-        Ok(page) => *slot.borrow_mut() = Some(page),
-        Err(e) => eprintln!("nook: 開不了 webview：{e}"),
-    }
+    opened(slot, kind, macos::build(window, kind));
 }
 
 #[cfg(windows)]

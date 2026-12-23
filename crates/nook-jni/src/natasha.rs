@@ -625,6 +625,7 @@ mod tests {
             kind: nook_core::cache::BookKind::Epub,
             linked: Default::default(),
             at: Some(At::Cfi("epubcfi(/6/4)".into())),
+            told: None,
             selection: Some("選的字".into()),
         });
         assert_eq!(

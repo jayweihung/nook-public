@@ -64,7 +64,7 @@ internal class WikiSrc(private val act: NookActivity) {
                 act.ui.removeCallbacks(again)
                 val s = list?.optLong("pollSecs") ?: 0
                 if (s > 0) act.ui.postDelayed(again, s * 1000)
-                if (showing()) act.render()
+                if (showing()) act.refresh()
             }
         }
     }

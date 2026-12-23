@@ -36,17 +36,6 @@ impl Root {
         let steps = self.ex_step_tabs(d.path());
         if steps.len() > 1 {
             v.extend(steps);
-            // 範例沒附波形、但模擬機跑過：接在原始碼後面
-            if let (Doc::Src(s), Some(i)) = (d, v.iter().position(|(l, _)| l == "原始碼")) {
-                if !v.iter().any(|(l, _)| l == "波形") {
-                    let wave = (self.sim_wave_of(&s.path).map(Tab::Wave)).or_else(|| {
-                        (self.sim_wave_run_of(&s.path)).map(|run| Tab::Fetch(run.id.clone()))
-                    });
-                    if let Some(w) = wave {
-                        v.insert(i + 1, ("波形".into(), w));
-                    }
-                }
-            }
             v.push(("說明".into(), Tab::About));
             return v;
         }

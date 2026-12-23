@@ -30,16 +30,12 @@ pub fn open_later(slot: super::Slot, kind: super::Kind, window: &mut Window, cx:
     let here = match HasWindowHandle::window_handle(window).map(|h| h.as_raw()) {
         Ok(RawWindowHandle::Win32(h)) => h.hwnd,
         _ => {
-            eprintln!("nook: 拿不到視窗的 HWND，不開 webview");
-            return;
+            return super::opened(&slot, kind, Err("拿不到視窗的 HWND".into()));
         }
     };
     window
         .spawn(cx, async move |cx| {
-            match build(here, kind) {
-                Ok(page) => *slot.borrow_mut() = Some(page),
-                Err(e) => eprintln!("nook: 開不了 webview：{e}"),
-            }
+            super::opened(&slot, kind, build(here, kind));
             let _ = cx.update(|window, _| window.refresh());
         })
         .detach();

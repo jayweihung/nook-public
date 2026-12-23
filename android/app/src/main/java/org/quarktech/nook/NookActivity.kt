@@ -198,6 +198,9 @@ class NookActivity : Activity() {
     /** 最近一次摸 Wiki 頁（捲、點）：3 分鐘內才算在讀；wikiHold 是剛接回上次那段、還沒自己動過（不存位置） */
     private var wikiTouched = 0L
     private var wikiHold = false
+    /** 換深淺色、字大小重建後要捲回整頁的幾分之幾（字大小變了，像素對不上）；捲好、換頁就清掉 */
+    private var wikiBackTo: Float? = null
+    private fun wikiFull(w: WebView) = maxOf(1f, w.contentHeight * resources.displayMetrics.density)
     /** 頁首捲走時最後讀到的位置（px）：頁首跟著頁捲，要按「原書」得捲回頂端，這時用它對章 */
     private var wikiReadY = 0
     private var wikiHead: View? = null
@@ -333,7 +336,12 @@ class NookActivity : Activity() {
     /** 逐字稿那塊換成這集的聽力教材（mediaOpen 的 study）；單字圖畫好的放這裡（null 是畫不出來），換集清掉 */
     private var lessonOn = false
     private val lessonPics = HashMap<Int, Bitmap?>()
-    private val pollMedia = Runnable { if (signedIn && shown && tab == 1 && study == 0 && ep == null && reading == null) loadMedia(true) }
+    /** 有集在整理：隔一陣子安靜重拿；不在清單上就再等（同 pollShelf） */
+    private val pollMedia = object : Runnable {
+        override fun run() {
+            if (signedIn && shown && tab == 1 && study == 0 && ep == null && reading == null) loadMedia(true) else if (signedIn) ui.postDelayed(this, 20_000)
+        }
+    }
     private var epShown = JSONArray()
     private var ep: JSONObject? = null
     private var epNote: String? = null
@@ -559,9 +567,12 @@ class NookActivity : Activity() {
         if (tab == 5) out.putInt("settings", scrolledTo["設定"] ?: 0)
         if (tab == 6) out.putString("lesson", classroom.lesson.tutor)
         out.putInt("tab", tab); out.putBoolean("natDock", natDock)
-        reading?.let { out.putString("book", it.toString()); out.putString("bookFrom", readFrom); out.putBoolean("readFull", readFull); out.putInt("bookTab", bookTab) }
+        reading?.let { out.putString("book", it.toString()); out.putString("bookFrom", readFrom?.let(NativeNook::bookFrom)); out.putBoolean("readFull", readFull); out.putInt("bookTab", bookTab) }
         saveBookOf?.let { out.putString("saveBookOf", it.toString()) }
         wiki?.optString("slug")?.let { out.putString("wiki", it) }
+        out.putFloat("wikiY", wikiBackTo ?: wikiWeb?.let { it.scrollY / wikiFull(it) } ?: 0f)
+        out.putStringArrayList("wikiTrail", wikiTrail); out.putInt("wikiFrom", wikiFrom); out.putInt("wikiFromAt", wikiFromAt)
+        out.putInt("study", study)
     }
 
     private fun wikiFont(): Int {
@@ -632,10 +643,14 @@ class NookActivity : Activity() {
             // 系統換深淺色、字大小會重建 Activity：回到原本的分頁、那本書、那頁 Wiki（設定頁、上課在上面接了）
             if (b != null) {
                 keepTab = true
-                b.getString("wiki")?.let { openWiki(it, false) }
+                b.getStringArrayList("wikiTrail")?.let(wikiTrail::addAll)
+                b.getString("wiki")?.let { openWiki(it, false); wikiBackTo = b.getFloat("wikiY").takeIf { y -> y > 0f } }
                 b.getString("book")?.let { readFull = b.getBoolean("readFull"); openBook(JSONObject(it), b.getString("bookFrom")) }
                 b.getInt("tab", -1).takeIf { it in ORDER && it != 5 && it != 6 && it != tab }?.let(::goTab)
                 if (reading != null) bookTab = b.getInt("bookTab", -1)
+                wikiFrom = b.getInt("wikiFrom", -1); wikiFromAt = b.getInt("wikiFromAt") // goTab 會清掉
+                if (wikiFrom >= 0) render()
+                if (tab == 1) studyBack(b.getInt("study"))
             }
             if (fake != null && intent.hasExtra("anna")) anna.open()
             if (b == null && look.getBoolean("reopen")) look.getString("last").toIntOrNull()?.takeIf { it in ORDER && it != 5 }?.let(::goTab)
@@ -790,6 +805,15 @@ class NookActivity : Activity() {
         syncBack()
         if (natW > 0 || tab == 4 || (reading != null && natSide)) natOpen() // 重建後她還在旁邊：對話再拿一次；換了頁換那一串（#870）
         syncFrame()
+    }
+
+    /** 背景拿到的結果要重畫：正在打的字不掉焦點；按著說話時等放開再畫，不然會被當成取消 */
+    private var redraw = false
+    internal fun refresh() {
+        if (rec != null) { redraw = true; return }
+        val f = currentFocus as? EditText
+        render()
+        if (f != null && f.isAttachedToWindow && !f.hasFocus()) f.requestFocus()
     }
 
     internal fun text(s: String, size: Float, c: Int, bold: Boolean = false) = TextView(this).apply {
@@ -1360,7 +1384,7 @@ class NookActivity : Activity() {
         val items = mine ?: JSONArray()
         for (i in 0 until items.length()) list.addView(noteRow(items.getJSONObject(i)))
         mineNote?.let { list.addView(text(it, 14f, col(R.color.muted)).apply { setPadding(0, dp(12), 0, dp(12)) }) }
-        if (mineMore) list.addView(button("再多一些", false) { loadMine() })
+        if (mineMore) list.addView(button(if (mineNote == null) "再多一些" else "再試一次", false) { loadMine() })
         return keepPage("劃線", topBar(
             iconButton(R.drawable.ic_chevron_left, "回書架", col(R.color.fg)) { mine = null; render() },
             title("我的劃線"),
@@ -1483,7 +1507,7 @@ class NookActivity : Activity() {
     /** 開一頁（空的是首頁）；push：現在這頁放進返回的清單 */
     /** start：第一次進 Wiki，接回上次讀到的頁和段落（slug 不用）；back：從返回的清單拿出來的，開不了就放回去 */
     internal fun openWiki(slug: String, push: Boolean, start: Boolean = false, back: Boolean = false) {
-        hushWiki()
+        hushWiki(); wikiBackTo = null
         // 還沒開好又點別的：現在這頁已經在清單最後，不放兩次
         if (push) wiki?.optString("slug")?.takeIf { it != slug && it != wikiTrail.lastOrNull() }?.let { wikiTrail.add(it) }
         wikiListSeq++
@@ -1501,9 +1525,9 @@ class NookActivity : Activity() {
                     if (back) wikiTrail.add(slug)
                     if (wikiTrail.isNotEmpty() && wikiTrail.last() == wiki?.optString("slug")) wikiTrail.removeAt(wikiTrail.size - 1)
                 }
-                wikiHold = j.optString("jump").isNotEmpty(); wikiTouched = SystemClock.uptimeMillis(); wikiReadY = 0
+                wikiHold = j.optString("jump").isNotEmpty() || wikiBackTo != null; wikiTouched = SystemClock.uptimeMillis(); wikiReadY = 0
                 val w = wikiWeb
-                render()
+                if (tab == 2) refresh()
                 if (j.has("html")) { w?.loadUrl(wikiAt()); loadWikiTree() }
             }
         }
@@ -1539,7 +1563,7 @@ class NookActivity : Activity() {
     /** 分類樹（麵包屑的名字、標籤、圖的資料夾也靠它）：第一次開 Wiki 才拿，到了把開著的那頁補齊 */
     private fun loadWikiTree() = wikiTree.load { p ->
         if (p != null && p.optString("slug") == wiki?.optString("slug")) { wiki = p; wikiWeb?.reload() }
-        if (wikiShowBooks || wide) render() // 內螢幕左欄常駐分類樹
+        if (tab == 2 && (wikiShowBooks || wide)) refresh() // 內螢幕左欄常駐分類樹
         find.refresh() // 搜尋開著：Wiki 頁到了，列表跟著多
     }
 
@@ -1723,6 +1747,16 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     settings.allowContentAccess = false
                     setBackgroundColor(col(R.color.bg))
                     webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(v: WebView, url: String) {
+                            if (wikiBackTo == null || !url.startsWith(WIKI_URL)) return
+                            v.postVisualStateCallback(0, object : WebView.VisualStateCallback() {
+                                override fun onComplete(id: Long) {
+                                    val at = wikiBackTo ?: return
+                                    wikiBackTo = null
+                                    if (wikiHold) v.scrollTo(0, (at * wikiFull(v)).roundToInt()) // 自己先捲了就不搶
+                                }
+                            })
+                        }
                         override fun shouldInterceptRequest(v: WebView, req: WebResourceRequest): WebResourceResponse? {
                             // 目錄跳段只換 # 後面；萬一當成新載入，也照樣給這頁
                             if (req.isForMainFrame && req.url.buildUpon().fragment(null).build().toString() == WIKI_URL) {
@@ -2520,6 +2554,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun talkUp(cancel: Boolean) {
         val r = rec ?: return
         rec = null
+        if (redraw) { redraw = false; ui.post { if (!isDestroyed) refresh() } }
         if (!cancel) natHearing = true
         natFill()
         val seq = natSeq
@@ -2845,8 +2880,9 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         ui.removeCallbacks(flushLater)
         up = null; upNote = null; upAt = 0; linkNote = null // 換帳號再查一次新版
         web?.loadUrl("about:blank")
+        if (tab != 5) tab = 0 // 其他頁的內容都清掉了，再登入從館藏開始；設定頁留著，要看「已重新連結」
         library.reset(); links.reset(); wikiSrc.reset(); scrolledTo.clear()
-        signedIn = false; reading = null; bookTab = -1; books = JSONArray(); resume = JSONArray(); domains = null; shelfTotal = 0; shelfPick.clear(); shelfPick.sort = null; shelfBox?.setText(""); mine = null; hot.reset(); classroom.reset(); chip.reset(); covers.clear(); note = say
+        signedIn = false; reading = null; readFull = false; bookTab = -1; books = JSONArray(); resume = JSONArray(); domains = null; shelfTotal = 0; shelfPick.clear(); shelfPick.sort = null; shelfBox?.setText(""); mine = null; hot.reset(); classroom.reset(); chip.reset(); covers.clear(); note = say
         media = null; ep = null; epNote = null; mediaNote = null; mediaSrc = null; mediaCat = null; sugAll = false; thumbs.evictAll(); thumbBad.clear(); epShown = JSONArray(); epAdapter.notifyDataSetChanged()
         podDlg?.dismiss(); podDlg = null; anna.close(); wikiQueue.close(); find.close()
         setMode(0); study = 0; quiz = null; quizNote = null; voc = null; vocNote = null; vocSrc = null; vocBox.setText("")
@@ -2895,7 +2931,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     for (i in 0 until got.length()) m.put(got.get(i))
                     mineMore = j.optBoolean("more")
                     mineNote = if (m.length() == 0) "還沒有劃線" else null
-                } else mineNote = "拿不到劃線：" + j.optString("error")
+                } else { mineNote = "拿不到劃線：" + j.optString("error"); mineMore = true } // 留著鈕可以再試
                 render()
             }
         }
@@ -3271,7 +3307,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     if (mediaCat != null && j.optJSONObject("cats")?.optJSONArray(mediaSrc)?.let { a -> (0 until a.length()).any { a.optString(it) == mediaCat } } != true) mediaCat = null
                 } else if (!quiet) mediaNote = "拿不到影音：" + j.optString("error")
                 pickMedia()
-                render()
+                if (tab == 1 && ep == null && reading == null) refresh() // 看不到清單時不重畫
                 find.refresh() // 搜尋開著：影音到了，列表跟著多
                 // 有集在排隊、整理中：隔 20 秒重拿，徽章才會動（同網頁）
                 if (media?.optBoolean("busy") == true) ui.postDelayed(pollMedia, 20_000)
@@ -3399,7 +3435,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     }
 
     /** 從別頁（教室）開一集；先開再切分頁，才不用等清單 */
-    internal fun openVideo(id: String, title: String) { openEpisode(JSONObject().put("id", id).put("title", title)); goTab(1) }
+    internal fun openVideo(id: String, title: String) { if (reading != null) closeBook(); openEpisode(JSONObject().put("id", id).put("title", title)); goTab(1) }
 
     /**
      * Natasha 回答裡點回原處的連結（#778）：哪一種、哪裡由 Rust 拆（nook_core::spot）。
@@ -3421,11 +3457,12 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             j.has("media") -> {
                 val id = j.getString("media")
                 val ms = j.optLong("ms", -1)
+                if (reading != null) closeBook() // 書開著時畫面一直是書，切了分頁也看不到
                 goTab(1)
                 if (ep?.optString("id") == id && ep?.has("url") == true) { if (ms >= 0) playFrom(ms) }
                 else openEpisode(JSONObject().put("id", id).put("title", ""), ms)
             }
-            j.has("design") -> { goTab(Chip.TAB); chip.openAt(j.getString("design"), j.getString("file"), j.optInt("line")) }
+            j.has("design") -> { if (reading != null) closeBook(); goTab(Chip.TAB); chip.openAt(j.getString("design"), j.getString("file"), j.optInt("line")) }
             else -> return false
         }
         return true
@@ -4092,6 +4129,12 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             i == 0 && media?.optBoolean("busy") == true -> { render(); pollMedia.run() }
             else -> render()
         }
+    }
+
+    /** 畫面重建後回到測驗那題、單字庫；題目還在 Rust 那邊就接著，不重拿（重拿會從頭） */
+    private fun studyBack(i: Int) {
+        if (i == 1) JSONObject(NativeNook.quizDo("see", 0)).takeIf { it.has("stage") }?.let { quiz = it }
+        if (i > 0) setStudy(i)
     }
 
     private fun loadVocab() {

@@ -103,6 +103,8 @@ struct Open {
     linked: HashSet<u32>,
     /// 給 Natasha 的 context：現在在哪（開書的位置、之後頁面報的）、最後選的字
     at: Option<At>,
+    /// 頁面報過位置沒有；報過的，有沒有照常記（true 就是再開會接回那裡）
+    told: Option<bool>,
     selection: Option<String>,
 }
 
@@ -424,6 +426,7 @@ pub fn open_book(id: i64, kind: &str, from: Option<&str>) -> Value {
         kind,
         linked: HashSet::new(),
         at: at.clone(),
+        told: None,
         selection: None,
     });
     let page = format!("{ORIGIN}/reader.html");
@@ -432,6 +435,18 @@ pub fn open_book(id: i64, kind: &str, from: Option<&str>) -> Value {
     let url = url + &quote.as_deref().map(reader::quote_arg).unwrap_or_default();
     // note：進度、劃線沒拿到，開好之後說一聲
     json!({ "url": url, "note": (!said.is_empty()).then(|| said.join("。")) })
+}
+
+/// 從出處、劃線開的書（from），畫面重建後要從哪裡開：翻過的地方記下了就不用（None，照平常接回去）；
+/// 沒記的（只是來看一段）是現在這頁；頁面還沒報過位置就照原本的 from
+pub fn book_from(from: &str) -> Option<String> {
+    let g = open();
+    match g.as_ref().map(|b| (b.told, &b.at)) {
+        Some((Some(true), _)) => None,
+        Some((Some(false), Some(At::Page(p)))) => Some(p.to_string()),
+        Some((Some(false), Some(At::Cfi(c)))) => Some(c.clone()),
+        _ => Some(from.into()),
+    }
 }
 
 /// 頁面送來的一則訊息（Kotlin 已確認是 appassets 來源、主框架）。不認得的、沒有開著的書回 None（丟掉）。
@@ -456,7 +471,9 @@ pub fn message(body: &str) -> Option<Value> {
                 _ => None,
             };
             book.at = Some(at.clone());
-            if book.keep.take(jump) {
+            let keep = book.keep.take(jump);
+            book.told = Some(keep || book.told == Some(true));
+            if keep {
                 book.unsent = Some((at, pct));
             }
             drop(g);
@@ -751,7 +768,7 @@ pub fn flush() -> Option<Value> {
         Ok(None) => None,
         Ok(Some(there)) => {
             if let Some(b) = open().as_mut().filter(|b| b.id == id) {
-                (b.keep, b.unsent) = (Keep::No, None);
+                (b.keep, b.unsent, b.told) = (Keep::No, None, Some(false));
             }
             Some(json!({ "note": there }))
         }
@@ -1143,6 +1160,15 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_closeBook<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_bookFrom<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    from: JString<'l>,
+) -> jstring {
+    call(env, |env| Ok(book_from(&string(env, &from)?)))
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_signOut<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -1521,7 +1547,12 @@ mod tests {
         let x = message(r#"{"kind":"explain","text":"均線"}"#).unwrap();
         assert_eq!(x["explain"], reader::EXPLAIN_ASK);
         assert_eq!(open().as_ref().unwrap().selection.as_deref(), Some("均線"));
+        // 從出處開的，畫面重建後從哪裡開：還沒報過位置照原本的；翻過、記下了就照平常；只是來看一段是現在這頁
+        assert_eq!(book_from("4").as_deref(), Some("4"));
         let p5 = message(r#"{"kind":"progress","page":5}"#).unwrap();
+        assert_eq!(book_from("4"), None);
+        open().as_mut().unwrap().told = Some(false);
+        assert_eq!(book_from("4").as_deref(), Some("5"));
         assert_eq!(p5["later"], true);
         assert!(p5["eval"].as_str().unwrap().contains("w/slug5"), "{p5}");
         assert!(message(r#"{"kind":"progress","page":5}"#).unwrap()["eval"].is_null());
