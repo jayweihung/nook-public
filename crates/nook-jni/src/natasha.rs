@@ -360,7 +360,7 @@ pub fn model(path: &str) -> Value {
     if std::path::Path::new(path).is_file() {
         return json!({});
     }
-    let bytes = match api().and_then(|a| a.avatar(None)) {
+    let (bytes, _) = match api().and_then(|a| a.avatar(None)) {
         Ok(b) => b,
         Err(e) => return api_err(e),
     };

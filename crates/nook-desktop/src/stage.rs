@@ -194,7 +194,6 @@ impl Stage {
     }
 }
 
-/// 本機有就用，沒有就下載存起來（先寫暫存檔再改名，下到一半不會留壞檔）
 /// 模型（授權不可散佈）的資料夾只給自己讀（資安審查 1d2dd8c）；Windows 的使用者資料夾本來就只有自己
 fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -206,29 +205,61 @@ fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn load(api: &Client, tutor: Option<&str>, stop: &AtomicBool) -> Result<Vec<u8>, String> {
+/// 本機有就用，沒有就下載存起來
+fn load(api: &Arc<Client>, tutor: Option<&str>, stop: &Arc<AtomicBool>) -> Result<Vec<u8>, String> {
     let dir = model_dir().ok_or("沒有放模型的資料夾")?;
     let name = format!("{}.vrm", nook_core::natasha::avatar_key(tutor));
-    let path = dir.join(&name);
-    if let Ok(b) = std::fs::read(&path) {
+    if let Ok(b) = std::fs::read(dir.join(&name)) {
         // 舊版存的資料夾也改成只給自己（資安審查 bd78532）
         let _ = private_dir(&dir);
+        // 外型換過就在背景抓新的，下次打開是新的；連不上照用本機的
+        let (api, tutor, stop) = (api.clone(), tutor.map(str::to_owned), stop.clone());
+        std::thread::spawn(move || {
+            let have = std::fs::read_to_string(dir.join(format!("{name}.etag")));
+            match api.avatar_newer(tutor.as_deref(), &have.unwrap_or_default()) {
+                Ok(Some((new, tag))) => {
+                    let _ = save(&dir, &name, &new, Some(&tag), &stop);
+                }
+                Ok(None) => {}
+                Err(e) => eprintln!("nook: 問不到人物有沒有換：{e}"),
+            }
+        });
         return Ok(b);
     }
-    let bytes = (api.avatar(tutor)).map_err(|e| format!("模型下載不到：{e}"))?;
+    let (bytes, tag) = (api.avatar(tutor)).map_err(|e| format!("模型下載不到：{e}"))?;
+    save(&dir, &name, &bytes, tag.as_deref(), stop)?;
+    Ok(bytes)
+}
+
+/// 存模型和它的 ETag（先寫暫存檔再改名，下到一半不會留壞檔）。存不了下次再下載，不算錯；被停了才是錯
+fn save(
+    dir: &std::path::Path,
+    name: &str,
+    bytes: &[u8],
+    tag: Option<&str>,
+    stop: &AtomicBool,
+) -> Result<(), String> {
     let _files = lock(&FILES);
     // 下載途中登出、退下了：不留檔
     if stop.load(Ordering::SeqCst) {
         return Err("已停下".into());
     }
-    let tmp = dir.join(format!("{name}.part"));
-    let saved = std::fs::create_dir_all(&dir)
-        .and_then(|()| private_dir(&dir))
-        .and_then(|()| std::fs::write(&tmp, &bytes))
-        .and_then(|()| std::fs::rename(&tmp, &path));
-    // 存不了下次再下載，這次照樣用
+    let (tmp, etag) = (
+        dir.join(format!("{name}.part")),
+        dir.join(format!("{name}.etag")),
+    );
+    let saved = std::fs::create_dir_all(dir)
+        .and_then(|()| private_dir(dir))
+        .and_then(|()| std::fs::write(&tmp, bytes))
+        // 先拿掉舊的 ETag：換到一半斷掉，下次會重抓，不會拿新標記配舊模型
+        .and_then(|()| match std::fs::remove_file(&etag) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&tmp, dir.join(name)))
+        .and_then(|()| tag.map_or(Ok(()), |t| std::fs::write(&etag, t)));
     if let Err(e) = saved {
         eprintln!("nook: 模型存不了：{e}");
     }
-    Ok(bytes)
+    Ok(())
 }

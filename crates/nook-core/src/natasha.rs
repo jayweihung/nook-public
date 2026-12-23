@@ -515,22 +515,61 @@ impl Client {
         Ok((rate, Box::new(resp.into_body().into_reader())))
     }
 
-    /// 人物模型（VRM；tutor 給老師 id，None＝Natasha）：授權不可再散佈，只存 App 私人資料夾，不匯出
-    pub fn avatar(&self, tutor: Option<&str>) -> Result<Vec<u8>> {
+    /// 人物模型（VRM；tutor 給老師 id，None＝Natasha）和它的 ETag：授權不可再散佈，只存 App 私人資料夾，不匯出
+    pub fn avatar(&self, tutor: Option<&str>) -> Result<(Vec<u8>, Option<String>)> {
+        let resp = check(self.avatar_get(tutor, "")?)?;
+        let tag = etag(&resp);
+        Ok((avatar_body(resp)?, tag))
+    }
+
+    /// 本機已經有模型：帶存的 ETag 問有沒有換過（沒存過就給空的）。沒換、或後端沒給 ETag（分不出來）回 None，不下載
+    pub fn avatar_newer(
+        &self,
+        tutor: Option<&str>,
+        have: &str,
+    ) -> Result<Option<(Vec<u8>, String)>> {
+        let resp = self.avatar_get(tutor, have)?;
+        if resp.status().as_u16() == 304 {
+            return Ok(None);
+        }
+        let resp = check(resp)?;
+        match etag(&resp) {
+            Some(tag) if tag != have => Ok(Some((avatar_body(resp)?, tag))),
+            _ => Ok(None),
+        }
+    }
+
+    fn avatar_get(
+        &self,
+        tutor: Option<&str>,
+        have: &str,
+    ) -> Result<ureq::http::Response<ureq::Body>> {
         let path = format!("/knowledge/agents/{}/avatar", avatar_key(tutor));
-        let resp = self
+        let mut req = self
             .agent()
             .get(self.url(&path))
-            .header("Authorization", self.bearer()?)
+            .header("Authorization", self.bearer()?);
+        if !have.is_empty() {
+            req = req.header("If-None-Match", have);
+        }
+        Ok(req
             .config()
             // 最多 64MB：跟書一樣給大檔的上限，慢網路才下得完
             .timeout_recv_body(Some(crate::api::BIG_BODY))
             .build()
-            .call()?;
-        let mut out = Vec::new();
-        crate::api::copy_limited(check(resp)?, &mut out, MAX_AVATAR_BYTES)?;
-        Ok(out)
+            .call()?)
     }
+}
+
+fn etag(resp: &ureq::http::Response<ureq::Body>) -> Option<String> {
+    let v = resp.headers().get("etag")?.to_str().ok()?;
+    Some(v.to_owned())
+}
+
+fn avatar_body(resp: ureq::http::Response<ureq::Body>) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    crate::api::copy_limited(resp, &mut out, MAX_AVATAR_BYTES)?;
+    Ok(out)
 }
 
 /// 人物的 key（後端 AVATARS 的）：網址和存檔名都用它，老師 id 只留英數、- 和 _
@@ -771,6 +810,33 @@ pub fn rms(samples: &[i16]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 模型換了才下載：帶存的 ETag 問，304、沒給 ETag、標記一樣都不下載
+    #[test]
+    fn 人物模型換了才重抓() {
+        use crate::api::tests::{client, reply, serve_many};
+        let (base, h) = serve_many(vec![
+            reply("200 OK", "ETag: \"a\"\r\n", b"old"),
+            reply("304 Not Modified", "ETag: \"a\"\r\n", b""),
+            reply("200 OK", "ETag: \"b\"\r\n", b"new"),
+            reply("200 OK", "", b"new"),
+            reply("401 Unauthorized", "", b""),
+        ]);
+        let c = client(&base);
+        let (old, tag) = c.avatar(Some("math")).unwrap();
+        assert_eq!((&*old, tag.as_deref()), (&b"old"[..], Some("\"a\"")));
+        assert_eq!(c.avatar_newer(Some("math"), "\"a\"").unwrap(), None);
+        let new = c.avatar_newer(Some("math"), "\"a\"").unwrap();
+        assert_eq!(new, Some((b"new".to_vec(), "\"b\"".into())));
+        // 舊版存的沒有 ETag、後端也沒給：分不出來就不下載
+        assert_eq!(c.avatar_newer(Some("math"), "").unwrap(), None);
+        assert!(c.avatar_newer(Some("math"), "\"b\"").is_err());
+        let heads = h.join().unwrap();
+        assert!(!heads[0].contains("if-none-match"));
+        assert!(heads[1].contains("if-none-match: \"a\""), "{}", heads[1]);
+        assert!(heads[1].contains("/knowledge/agents/tutor.math/avatar"));
+        assert!(!heads[3].contains("if-none-match"));
+    }
 
     fn chip(design: &str, file: &str) -> Seeing {
         Seeing {

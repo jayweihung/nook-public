@@ -37,6 +37,13 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="www.quarktech.org" android:path="/api/v1/trend/link/nook/done" />
             </intent-filter>
+            <!-- 從連結開到某一頁（題目的按鈕、網站）：跟上面一樣由網頁用 intent 指定 package 導過來；只開頁，見 openLink -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="www.quarktech.org" android:path="/nook/open/classroom" />
+            </intent-filter>
         </activity>
         <!-- 影音播放（Media3）：exported 是讓系統的通知列、鎖屏、藍牙接得到；別的 App 在 onConnect 擋掉 -->
         <service

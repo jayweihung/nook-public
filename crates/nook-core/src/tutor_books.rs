@@ -1585,6 +1585,10 @@ mod tests {
         assert_eq!(h.join().unwrap().len(), 1);
         assert!(got.len() == 1 && got[0].0.starts_with("還剩 2 本沒送"));
         let got = client("http://127.0.0.1:9").search_all(&l);
-        assert!(got.len() == 1 && got[0].0.contains("連不上伺服器"));
+        assert!(
+            got.len() == 1
+                && got[0].0.starts_with("還剩 2 本沒送")
+                && got[0].0.contains("連不上伺服器")
+        );
     }
 }
