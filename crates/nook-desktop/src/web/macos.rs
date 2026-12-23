@@ -96,6 +96,11 @@ define_class!(
                 return;
             };
             let main = unsafe { frame.isMainFrame() };
+            // 滑鼠側鍵（wry 會叫 history.back()）：會退到空白的閱讀器、甚至上一本書，一律不要（#692）
+            if unsafe { action.navigationType() } == WKNavigationType::BackForward {
+                handler.call((WKNavigationActionPolicy::Cancel,));
+                return;
+            }
             // 影片頁的 base URL 不是真網站：重新載入會真的去網路要，擋掉（資安審查 72eb73a ②）
             if kind == super::Kind::Video
                 && main

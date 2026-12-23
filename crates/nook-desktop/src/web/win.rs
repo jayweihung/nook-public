@@ -18,10 +18,12 @@ use std::path::PathBuf;
 use gpui_kit::{App, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
+    ICoreWebView2NavigationStartingEventArgs, ICoreWebView2NavigationStartingEventArgs3,
+    COREWEBVIEW2_NAVIGATION_KIND, COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD,
     COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
 };
 use webview2_com::{take_pwstr, NavigationStartingEventHandler, ProcessFailedEventHandler};
-use windows_core::{BOOL, PWSTR};
+use windows_core::{Interface, BOOL, PWSTR};
 use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
 pub fn open_later(slot: super::Slot, kind: super::Kind, window: &mut Window, cx: &mut App) {
@@ -41,6 +43,15 @@ pub fn open_later(slot: super::Slot, kind: super::Kind, window: &mut Window, cx:
             let _ = cx.update(|window, _| window.refresh());
         })
         .detach();
+}
+
+/// 滑鼠側鍵、手勢的上一頁／下一頁：會退到空白的閱讀器、甚至上一本書，一律不要（#692）。
+/// 舊的 WebView2 沒有這個介面，分不出來就照常走
+fn back_forward(args: &ICoreWebView2NavigationStartingEventArgs) -> bool {
+    let mut kind = COREWEBVIEW2_NAVIGATION_KIND::default();
+    args.cast::<ICoreWebView2NavigationStartingEventArgs3>()
+        .is_ok_and(|a| unsafe { a.NavigationKind(&mut kind) }.is_ok())
+        && kind == COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD
 }
 
 fn build(hwnd: NonZeroIsize, kind: super::Kind) -> Result<super::Page, String> {
@@ -70,8 +81,9 @@ fn build(hwnd: NonZeroIsize, kind: super::Kind) -> Result<super::Page, String> {
                 let Some(args) = args else { return Ok(()) };
                 let mut uri = PWSTR::null();
                 // 讀不到網址就擋（審查 f54d523）
-                let ok =
-                    args.Uri(&mut uri).is_ok() && super::nav_check(&take_pwstr(uri), false, kind);
+                let ok = args.Uri(&mut uri).is_ok()
+                    && super::nav_check(&take_pwstr(uri), false, kind)
+                    && !back_forward(&args);
                 args.SetCancel(!ok)?;
                 Ok(())
             })),
@@ -99,32 +111,34 @@ fn build(hwnd: NonZeroIsize, kind: super::Kind) -> Result<super::Page, String> {
     if let Err(e) = hung {
         eprintln!("nook: 頁面當掉時不會知道：{e}");
     }
-    // 主框架的導覽 wry 已經擋；這裡只看是不是使用者按的連結（報告的交給系統瀏覽器）。掛不上只是連結按了沒反應
-    if kind == super::Kind::Reader {
-        let mut token = 0i64;
-        let hung = unsafe {
-            web.webview().add_NavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(move |page, args| {
-                    let (Some(page), Some(args)) = (page, args) else {
-                        return Ok(());
-                    };
-                    let mut by_user = BOOL::default();
-                    args.IsUserInitiated(&mut by_user)?;
-                    if by_user.as_bool() {
-                        let (mut uri, mut from) = (PWSTR::null(), PWSTR::null());
-                        args.Uri(&mut uri)?;
-                        let uri = take_pwstr(uri);
-                        page.Source(&mut from)?;
-                        super::clicked(&take_pwstr(from), &uri, kind);
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )
-        };
-        if let Err(e) = hung {
-            eprintln!("nook: 報告的連結按了不會開：{e}");
-        }
+    // 主框架的網址 wry 已經擋（它先掛、先跑，這裡再取消不會被蓋掉）；這裡擋上一頁／下一頁，
+    // 閱讀器再看是不是使用者按的連結（報告的交給系統瀏覽器）
+    let mut token = 0i64;
+    let hung = unsafe {
+        web.webview().add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(move |page, args| {
+                let (Some(page), Some(args)) = (page, args) else {
+                    return Ok(());
+                };
+                if back_forward(&args) {
+                    return args.SetCancel(true);
+                }
+                let mut by_user = BOOL::default();
+                args.IsUserInitiated(&mut by_user)?;
+                if kind == super::Kind::Reader && by_user.as_bool() {
+                    let (mut uri, mut from) = (PWSTR::null(), PWSTR::null());
+                    args.Uri(&mut uri)?;
+                    let uri = take_pwstr(uri);
+                    page.Source(&mut from)?;
+                    super::clicked(&take_pwstr(from), &uri, kind);
+                }
+                Ok(())
+            })),
+            &mut token,
+        )
+    };
+    if let Err(e) = hung {
+        eprintln!("nook: 滑鼠側鍵會退掉這頁、報告的連結按了不會開：{e}");
     }
     Ok(super::Page {
         web,

@@ -142,8 +142,8 @@ function bookmarks(list) {
   drawSide();
 }
 function setHere(h) {
-  if (leaping && here && !sameSpot(here, h)) {
-    leaping = false;
+  if (Date.now() - leaping < 10e3 && here && !sameSpot(here, h)) {
+    leaping = 0;
     if (from) trail.push(from);
     landed = h;
   }
@@ -157,15 +157,15 @@ function setHere(h) {
 // 一直找下一個、翻目錄時路過的地方不記（跳到之後自己沒動過）；書內連結（link）一層一層記
 const trail = [];
 let spot = () => here; // PDF 捲動時多記捲到這一頁的哪裡
-let leaping = false;
+let leaping = 0; // 什麼時候叫的；跳到同一頁不會換頁，10 秒沒換就不算，不然之後自動翻頁會多一顆「回…」
 let from = null; // 這次從哪跳的；null 是路過的，不記
 let landed = null; // 上次跳到哪
 function leap(link) {
-  leaping = !!here;
+  leaping = here ? Date.now() : 0;
   from = here && (link || !landed || !sameSpot(landed, here)) ? spot() : null;
 }
 // 自己又動了：還沒跳成的不算。書頁 iframe 裡的在 down()、keydown 那邊
-const stay = () => (leaping = false);
+const stay = () => (leaping = 0);
 for (const t of ["pointerdown", "keydown", "wheel"]) document.addEventListener(t, stay, { capture: true, passive: true });
 function showBack() {
   const at = trail.at(-1);
