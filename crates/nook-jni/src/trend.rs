@@ -970,7 +970,6 @@ fn flush() -> Result<(), ApiError> {
 /// 叫家裡 Mac 的排程現在跑
 fn run(what: &str) -> Result<(), ApiError> {
     let api = api()?;
-    with_same(&api, |h| h.fail_note = None);
     let got = api.trend_run(what);
     if matches!(got, Err(ApiError::Unauthorized)) {
         return Err(ApiError::Unauthorized);
@@ -1078,7 +1077,13 @@ pub fn trend_do(o: &Value) -> Value {
     let net = match s("op") {
         "load" => Some(load(on("here"), tz)),
         "flush" => Some(flush()),
-        "run" => Some(run("all")),
+        "run" => {
+            // 自己按「現在更新」才收掉上次的；加主題後自動叫的不收
+            if let Some(h) = hot().as_mut() {
+                h.fail_note = None;
+            }
+            Some(run("all"))
+        }
         "ask" => Some(ask(s("topic"))),
         "extra" => return extra(s("id")),
         _ => None,
@@ -1514,8 +1519,12 @@ mod tests {
         let v = act(json!({"op": "word", "q": " 台積電 ", "on": true}));
         assert_eq!(labels(&v["mine"]), ["Rust 1", "台積電 0"]);
         act(json!({"op": "pick", "key": "topic:台積電"}));
-        act(json!({"op": "flush"}));
+        hot().as_mut().unwrap().fail_note = Some("x".into());
+        let v = act(json!({"op": "flush"}));
         assert_eq!(sent("trend/run?what=topics"), 1);
+        assert_eq!(v["notices"][0]["key"], "fail", "自動叫的更新不清：{v}");
+        let v = act(json!({"op": "run"}));
+        assert!(v["notices"].as_array().unwrap().is_empty(), "{v}");
         let v = act(json!({"op": "word", "q": "台積電", "on": false}));
         assert_eq!((labels(&v["mine"]).len(), topics(&v).len()), (1, 3));
 
@@ -1552,6 +1561,13 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("「U」沒送出去"));
+        // 沒叫成更新：寫在不會被存檔清掉的那格
+        let v = act(json!({"op": "run"}));
+        assert_eq!(v["notices"][0]["key"], "fail", "{v}");
+        assert!(v["notices"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("沒叫成更新"));
         // 過期、登出：兩個檔都刪
         crate::set_token(&base, None).unwrap();
         assert!(!dir.join("trend.json").exists() && !dir.join(Saved::FILE).exists());
