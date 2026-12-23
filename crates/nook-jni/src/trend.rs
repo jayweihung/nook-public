@@ -77,8 +77,10 @@ struct Hot {
     /// 畫淡的：這次打開熱門頁之前就看過的
     dim: Vec<String>,
     note: Option<String>,
-    /// 沒存上、沒叫成更新的提示（按 ✕ 收起來）
+    /// 沒存上的提示（按 ✕ 收起來）；每送完一批重寫
     sync_note: Option<String>,
+    /// 其他沒做成的事（沒叫成更新、深入查沒送出去）；分開放，不然存檔一成功就被清掉
+    fail_note: Option<String>,
     /// 送完要叫排程搜的（加了主題）
     want_run: Option<&'static str>,
     /// 上次叫排程更新的時間
@@ -312,6 +314,9 @@ impl Hot {
             _ => self.hot_view(now, tz),
         };
         let mut notices = Vec::new();
+        if let Some(n) = &self.fail_note {
+            notices.push(json!({ "key": "fail", "text": n }));
+        }
         if let Some(n) = &self.sync_note {
             notices.push(json!({ "key": "sync", "text": n }));
         }
@@ -965,6 +970,7 @@ fn flush() -> Result<(), ApiError> {
 /// 叫家裡 Mac 的排程現在跑
 fn run(what: &str) -> Result<(), ApiError> {
     let api = api()?;
+    with_same(&api, |h| h.fail_note = None);
     let got = api.trend_run(what);
     if matches!(got, Err(ApiError::Unauthorized)) {
         return Err(ApiError::Unauthorized);
@@ -974,7 +980,7 @@ fn run(what: &str) -> Result<(), ApiError> {
             h.kicked = Some(now_ms());
             h.note = Some("已請家裡的 Mac 更新：一兩分鐘內上面會寫「更新中」".into());
         }
-        Err(e) => h.sync_note = Some(format!("沒叫成更新：{e}")),
+        Err(e) => h.fail_note = Some(format!("沒叫成更新：{e}")),
     });
     Ok(())
 }
@@ -991,6 +997,7 @@ fn ask(topic: &str) -> Result<(), ApiError> {
         if h.deep(now).is_some_and(|d| d.1.busy()) {
             return None;
         }
+        h.fail_note = None;
         let a = trend::Asked::new(topic.clone(), Some(&h.status), now);
         Some((a.clone(), h.asked.replace(a)))
     });
@@ -1006,7 +1013,7 @@ fn ask(topic: &str) -> Result<(), ApiError> {
             if h.asked.as_ref() == Some(&mine) {
                 h.asked = before;
             }
-            h.sync_note = Some(format!("「{topic}」沒送出去：{}", trend::report_error(&e)));
+            h.fail_note = Some(format!("「{topic}」沒送出去：{}", trend::report_error(&e)));
         });
     }
     Ok(())
@@ -1166,6 +1173,7 @@ pub fn trend_do(o: &Value) -> Value {
         "done" => {
             match s("key") {
                 "sync" => h.sync_note = None,
+                "fail" => h.fail_note = None,
                 "reports" => h.prefs.saw_reports(&h.reports),
                 "reddit" => {
                     let f = h.feeds.as_ref();
@@ -1486,6 +1494,17 @@ mod tests {
         );
         let sent = |s: &str| lock(&seen).iter().filter(|x| x.contains(s)).count();
         assert_eq!(sent("fav_card"), 1);
+        // 別的事沒做成的提示：存檔成功不清掉，按 ✕ 才收
+        hot().as_mut().unwrap().fail_note = Some("沒叫成更新：x".into());
+        act(json!({"op": "star", "topic": "V"}));
+        act(json!({"op": "star", "topic": "V"}));
+        let v = act(json!({"op": "flush"}));
+        assert_eq!(
+            (&v["push"], &v["notices"][0]["text"]),
+            (&json!(false), &json!("沒叫成更新：x"))
+        );
+        let v = act(json!({"op": "done", "key": "fail"}));
+        assert!(v["notices"].as_array().unwrap().is_empty(), "{v}");
         let v = act(json!({"op": "pick", "key": "star:*"}));
         assert_eq!(
             (topics(&v), &v["groups"][0]["title"]),

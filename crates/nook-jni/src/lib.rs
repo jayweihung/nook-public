@@ -1448,20 +1448,22 @@ mod tests {
                 r#"{"message":"Bookmark deleted"}"#,
             ),
             ("Content-Type: application/json\r\n", r#"{"message":"ok"}"#),
-            // EPUB：下載、進度、劃線，ready 時拿全本的頁邊標記
+            // EPUB：下載、進度（壞的：不知道上次讀到哪）、劃線，ready 時拿全本的頁邊標記
             (
                 "Content-Disposition: attachment; filename=\"b.epub\"\r\n",
                 "PK\u{3}\u{4}0123",
             ),
-            (
-                "Content-Type: application/json\r\n",
-                r#"{"location":"epubcfi(/6/4)","page":null,"percentage":0.1,"settings":null}"#,
-            ),
+            ("Content-Type: application/json\r\n", "壞掉"),
             ("Content-Type: application/json\r\n", "[]"),
             ("Content-Type: application/json\r\n", "[]"),
             (
                 "Content-Type: application/json\r\n",
                 r#"{"links":[{"q":"原句","refs":[{"page":"w/e","title":"E","claim":"c"}],"page":null}]}"#,
+            ),
+            // 送位置前先問別台讀到哪
+            (
+                "Content-Type: application/json\r\n",
+                r#"{"location":"epubcfi(/6/8)","page":null,"percentage":0.5,"settings":null}"#,
             ),
         ];
         let srv = std::thread::spawn(move || {
@@ -1551,6 +1553,11 @@ mod tests {
         assert_eq!(book_from("4").as_deref(), Some("4"));
         let p5 = message(r#"{"kind":"progress","page":5}"#).unwrap();
         assert_eq!(book_from("4"), None);
+        // 記下過的，之後又來一則不記的（頁面自己跳的），還是照平常接回去
+        open().as_mut().unwrap().keep = Keep::No;
+        message(r#"{"kind":"progress","page":5}"#).unwrap();
+        assert_eq!(book_from("4"), None);
+        open().as_mut().unwrap().keep = Keep::Yes;
         open().as_mut().unwrap().told = Some(false);
         assert_eq!(book_from("4").as_deref(), Some("5"));
         assert_eq!(p5["later"], true);
@@ -1663,6 +1670,11 @@ mod tests {
             ) && js.contains("w/e"),
             "{js}"
         );
+        // 送的時候才知道別台讀到更後面：說一聲，這次翻的不存；重建後是現在這頁，不是別台那頁
+        message(r#"{"kind":"progress","cfi":"epubcfi(/6/2)"}"#).unwrap();
+        assert_eq!(book_from("x"), None);
+        assert!(flush().unwrap()["note"].is_string());
+        assert_eq!(book_from("x").as_deref(), Some("epubcfi(/6/2)"));
         assert!(close_book().is_none());
 
         let seen = srv.join().unwrap();

@@ -122,8 +122,14 @@ pub(crate) fn step_line(
     status: Option<&str>,
     progress: Option<&serde_json::Value>,
 ) -> Option<String> {
-    let label = progress?.get("label")?.as_str()?.trim();
+    let label = stopped(status, progress).or(progress?.get("label")?.as_str().map(str::trim))?;
     (wiki_running(status) && !label.is_empty()).then(|| format!("Wiki：{label}"))
+}
+
+/// 整理到一半停下來的那句（後端的 wait，跟整理名單同一句）：「停著，12/22 23:10 之後沒有動」
+fn stopped<'a>(status: Option<&str>, progress: Option<&'a serde_json::Value>) -> Option<&'a str> {
+    let w = progress?.get("wait")?.as_str()?.trim();
+    (status == Some("processing") && !w.is_empty()).then_some(w)
 }
 
 /// 還沒排過、或上次整理失敗（W ✗）的才能再排：後端 /knowledge/wiki/ingest 只把排隊中、整理中、待指定的回原本那筆，
@@ -139,6 +145,7 @@ pub(crate) fn wiki_label(
 ) -> Option<String> {
     Some(match status? {
         "pending" => "W 排隊".into(),
+        "processing" if stopped(status, progress).is_some() => "W 停著".into(),
         "processing" => {
             let n = |k: &str| progress?.get(k)?.as_f64();
             match (n("done"), n("total")) {
@@ -1736,6 +1743,16 @@ mod tests {
         assert_eq!(step(Some("pending"), serde_json::json!(" ")), None);
         assert_eq!(step(Some("pending"), serde_json::json!(3)), None);
         assert_eq!(wiki_step(&w(Some("pending"), null.clone())), None);
+        // 做到一半停下來：不說整理中；排隊的不受影響
+        let stop = serde_json::json!({"label": "已寫 2 頁", "done": 1, "total": 3, "wait": "停著，12/22 23:10 之後沒有動"});
+        let a = w(Some("processing"), stop.clone());
+        assert_eq!(wiki_badge(&a).as_deref(), Some("W 停著"));
+        assert_eq!(
+            wiki_step(&a).as_deref(),
+            Some("Wiki：停著，12/22 23:10 之後沒有動")
+        );
+        let a = w(Some("pending"), stop);
+        assert_eq!(wiki_step(&a).as_deref(), Some("Wiki：已寫 2 頁"));
         let done = w(Some("done"), null.clone());
         assert_eq!(wiki_badge(&done).unwrap(), "W ✓");
         assert_eq!(done.wiki_page(), Some("media/x"));

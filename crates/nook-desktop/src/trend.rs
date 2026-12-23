@@ -110,8 +110,10 @@ pub(crate) struct Hot {
     pushing: bool,
     /// 送完要叫排程搜的（加了主題）：topics、videos 或 all
     want_run: Option<&'static str>,
-    /// 沒存上、沒叫成更新的提示（按 ✕ 收起來）
+    /// 沒存上的提示（按 ✕ 收起來）；每送完一批重寫，存上了就清掉，別的事不要寫在這格
     sync_note: Option<SharedString>,
+    /// 其他沒做成的事：影片打不開、沒叫成更新、沒送出深入查（按 ✕、再開一支影片或再試一次才收）
+    fail_note: Option<SharedString>,
     /// 上次叫排程更新的時間：之後十分鐘每分鐘重拿，狀態行跟得上
     kicked: Option<i64>,
     /// 加主題、不想看的詞的輸入框（第一次畫時建，要 window）
@@ -869,6 +871,7 @@ impl Root {
         let Some(api) = self.api.clone() else { return };
         if let Some(h) = self.hot.as_mut() {
             h.kicked = Some(now_ms());
+            h.fail_note = None;
         }
         cx.spawn(async move |this, cx| {
             let a = api.clone();
@@ -893,7 +896,7 @@ impl Root {
                     }
                     Err(e) => {
                         h.kicked = None;
-                        h.sync_note = Some(format!("沒叫成更新：{e}").into());
+                        h.fail_note = Some(format!("沒叫成更新：{e}").into());
                     }
                 }
                 cx.notify();
@@ -910,6 +913,7 @@ impl Root {
         let (Some(h), Some(topic)) = (self.hot.as_mut(), trend::ask_topic(topic)) else {
             return false;
         };
+        h.fail_note = None;
         let before = h.asked.replace(trend::Asked::new(
             topic.clone(),
             h.status.as_ref(),
@@ -931,7 +935,7 @@ impl Root {
                     Err(e) => {
                         if let Some(h) = r.hot.as_mut() {
                             h.asked = before;
-                            h.sync_note =
+                            h.fail_note =
                                 Some(format!("沒送出深入查：{}", trend::report_error(&e)).into());
                         }
                     }
@@ -1338,6 +1342,7 @@ impl Root {
         self.close_video(cx);
         self.close_report();
         let Some(h) = self.hot.as_mut() else { return };
+        h.fail_note = None;
         let mut queue: Vec<TrendVideo> = Self::star_video_groups(h)
             .into_iter()
             .flat_map(|(_, xs)| xs)
@@ -1580,7 +1585,7 @@ impl Root {
         }
         self.close_video(cx);
         if let Some(h) = self.hot.as_mut() {
-            h.sync_note = Some(why.into());
+            h.fail_note = Some(why.into());
         }
     }
 
@@ -1842,6 +1847,16 @@ impl Root {
     /// 要提示一次的事（報告寫好了、Reddit 被擋），按 ✕ 記成提示過
     fn hot_notices(&self, h: &Hot, t: &Tokens, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
         let mut v = Vec::new();
+        if let Some(n) = &h.fail_note {
+            v.push(notice(
+                "notice-fail",
+                IconName::TriangleAlert,
+                t.warn,
+                n.to_string(),
+                cx,
+                |h| h.fail_note = None,
+            ));
+        }
         if let Some(n) = &h.sync_note {
             v.push(notice(
                 "notice-sync",

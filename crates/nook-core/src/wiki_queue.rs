@@ -184,7 +184,9 @@ fn arrange(items: Vec<Item>, video: bool) -> Queue {
     let finished = is(&["done", "failed"]);
 
     let unit = if video { "集" } else { "本" };
-    let line = if let Some(i) = running.first() {
+    // 有好幾件時先講真的在動的那件
+    let now = running.iter().find(|i| some(&i.wait).is_none());
+    let line = if let Some(i) = now.or(running.first()) {
         let more = match waiting.len() {
             0 => String::new(),
             n => format!("，後面排隊 {n} {unit}"),
@@ -343,6 +345,12 @@ mod tests {
         );
         assert_eq!(q.line, "《A》整理到一半，停著，12/22 23:10 之後沒有動");
         assert_eq!(q.running[0].sub, "已寫 2 頁 · 停著，12/22 23:10 之後沒有動");
+        let q = made(
+            json!([{"id": 1, "name": "A", "status": "processing", "wait": "停著，12/22 23:10 之後沒有動"},
+                   {"id": 2, "name": "B", "status": "processing"}]),
+            false,
+        );
+        assert_eq!(q.line, "正在整理《B》");
         assert_eq!(made(json!([]), true).line, "還沒有整理過");
     }
 

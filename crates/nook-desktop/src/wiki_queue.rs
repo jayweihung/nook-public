@@ -292,7 +292,7 @@ impl Root {
                     .collect();
                 parts.push(group(title, rows).into_any_element());
             };
-            add("正在整理".into(), &q.running, false, cx);
+            add("已經開始的".into(), &q.running, false, cx);
             add(format!("排隊 {}", q.waiting.len()), &q.waiting, true, cx);
             add("最近完成".into(), &q.finished, false, cx);
         } else if s.note.is_none() {

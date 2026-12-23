@@ -97,7 +97,7 @@ internal class WikiQueue(private val act: NookActivity) {
                     had = true
                     rows.removeAllViews()
                     rows.addView(text(j.optString("line"), 15f, col(R.color.fg)))
-                    for ((key, title) in listOf("running" to "正在整理", "waiting" to "排隊", "finished" to "最近完成")) {
+                    for ((key, title) in listOf("running" to "已經開始的", "waiting" to "排隊", "finished" to "最近完成")) {
                         val l = j.optJSONArray(key) ?: continue
                         if (l.length() == 0) continue
                         val wait = key == "waiting"

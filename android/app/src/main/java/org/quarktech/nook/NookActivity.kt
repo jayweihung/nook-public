@@ -1383,7 +1383,7 @@ class NookActivity : Activity() {
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(16), dp(16)) }
         val items = mine ?: JSONArray()
         for (i in 0 until items.length()) list.addView(noteRow(items.getJSONObject(i)))
-        mineNote?.let { list.addView(text(it, 14f, col(R.color.muted)).apply { setPadding(0, dp(12), 0, dp(12)) }) }
+        mineNote?.let { list.addView(text(it, 14f, col(R.color.muted)).apply { gravity = Gravity.CENTER; setPadding(0, dp(12), 0, dp(12)) }) }
         if (mineMore) list.addView(button(if (mineNote == null) "再多一些" else "再試一次", false) { loadMine() })
         return keepPage("劃線", topBar(
             iconButton(R.drawable.ic_chevron_left, "回書架", col(R.color.fg)) { mine = null; render() },
