@@ -871,6 +871,8 @@ impl Root {
         let Some(api) = self.api.clone() else { return };
         if let Some(h) = self.hot.as_mut() {
             h.kicked = Some(now_ms());
+            // 再叫一次：收掉上次的「沒叫成更新」，別的事沒做成的留著
+            h.fail_note.take_if(|n| n.starts_with(trend::RUN_FAIL));
         }
         cx.spawn(async move |this, cx| {
             let a = api.clone();
@@ -895,7 +897,7 @@ impl Root {
                     }
                     Err(e) => {
                         h.kicked = None;
-                        h.fail_note = Some(format!("沒叫成更新：{e}").into());
+                        h.fail_note = Some(format!("{}：{e}", trend::RUN_FAIL).into());
                     }
                 }
                 cx.notify();
@@ -1819,12 +1821,7 @@ impl Root {
                 .text_color(rgb(t.muted))
                 .label(if busy { "更新中" } else { "現在更新" })
                 .tooltip("請家裡的 Mac 現在抓一輪（各站首頁、我的主題、影片）")
-                .on_click(cx.listener(|r, _, _, cx| {
-                    if let Some(h) = r.hot.as_mut() {
-                        h.fail_note = None;
-                    }
-                    r.trend_run("all", cx)
-                }))
+                .on_click(cx.listener(|r, _, _, cx| r.trend_run("all", cx)))
                 .into_any_element(),
             Button::new("hot-refresh")
                 .ghost()

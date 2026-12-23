@@ -896,6 +896,9 @@ pub fn report_run(
     Some((r.topic.clone(), run))
 }
 
+/// 「現在更新」沒叫成時那句的開頭；下一次叫成了，兩個畫面都只收這一句
+pub const RUN_FAIL: &str = "沒叫成更新";
+
 /// 深入查沒送出去的原因：429 是上一題還在查、或 10 分鐘內剛查過（#6102）
 pub fn report_error(e: &ApiError) -> String {
     match e {

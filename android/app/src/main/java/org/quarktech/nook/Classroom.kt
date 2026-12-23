@@ -632,6 +632,13 @@ internal class Classroom(private val act: NookActivity) {
             return
         }
         val l = objs(got.getJSONArray("list"))
+        // 確定鈕在名單上面：九科的名單長，放底下會落在畫面外
+        val go = l.filter { !it.isNull("id") && it.getString("tutor") !in bulkOff }
+        b.addView(line(busy ?: got.getString("ask"), col(R.color.fg)))
+        b.addView(side(
+            key("確定核可 ${go.size} 科", true, busy == null && go.isNotEmpty()) { sendBulk(go) },
+            key("先不要", false) { noBulk(); fill() },
+        ))
         for (d in l) {
             val id = d.getString("tutor")
             val can = !d.isNull("id")
@@ -644,12 +651,6 @@ internal class Classroom(private val act: NookActivity) {
                 setOnClickListener { if (!bulkOff.remove(id)) bulkOff += id; fill() }
             })
         }
-        val go = l.filter { !it.isNull("id") && it.getString("tutor") !in bulkOff }
-        b.addView(line(busy ?: got.getString("ask")))
-        b.addView(side(
-            key("確定核可 ${go.size} 科", true, busy == null && go.isNotEmpty()) { sendBulk(go) },
-            key("先不要", false) { noBulk(); fill() },
-        ))
     }
 
     /** 首頁「老師建議的 N 本書還沒找檔」：一顆全部開始找檔（只列候選、不下載，不用再確認一次） */

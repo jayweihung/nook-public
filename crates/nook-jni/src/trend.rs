@@ -970,6 +970,10 @@ fn flush() -> Result<(), ApiError> {
 /// 叫家裡 Mac 的排程現在跑
 fn run(what: &str) -> Result<(), ApiError> {
     let api = api()?;
+    with_same(&api, |h| {
+        // 再叫一次：收掉上次的「沒叫成更新」，別的事沒做成的留著
+        h.fail_note.take_if(|n| n.starts_with(trend::RUN_FAIL));
+    });
     let got = api.trend_run(what);
     if matches!(got, Err(ApiError::Unauthorized)) {
         return Err(ApiError::Unauthorized);
@@ -979,7 +983,7 @@ fn run(what: &str) -> Result<(), ApiError> {
             h.kicked = Some(now_ms());
             h.note = Some("已請家裡的 Mac 更新：一兩分鐘內上面會寫「更新中」".into());
         }
-        Err(e) => h.fail_note = Some(format!("沒叫成更新：{e}")),
+        Err(e) => h.fail_note = Some(format!("{}：{e}", trend::RUN_FAIL)),
     });
     Ok(())
 }
@@ -1077,13 +1081,7 @@ pub fn trend_do(o: &Value) -> Value {
     let net = match s("op") {
         "load" => Some(load(on("here"), tz)),
         "flush" => Some(flush()),
-        "run" => {
-            // 自己按「現在更新」才收掉上次的；加主題後自動叫的不收
-            if let Some(h) = hot().as_mut() {
-                h.fail_note = None;
-            }
-            Some(run("all"))
-        }
+        "run" => Some(run("all")),
         "ask" => Some(ask(s("topic"))),
         "extra" => return extra(s("id")),
         _ => None,
@@ -1510,6 +1508,15 @@ mod tests {
         );
         let v = act(json!({"op": "done", "key": "fail"}));
         assert!(v["notices"].as_array().unwrap().is_empty(), "{v}");
+        // 再叫一次更新：只收「沒叫成更新」，別的事沒做成的照舊留著
+        for (s, stay) in [("沒叫成更新：x", false), ("「U」沒送出去：x", true)] {
+            hot().as_mut().unwrap().fail_note = Some(s.into());
+            act(json!({"op": "run"}));
+            let mut h = hot();
+            let h = h.as_mut().unwrap();
+            assert_eq!(h.fail_note.take().is_some(), stay, "{s}");
+            (h.note, h.kicked) = (None, None);
+        }
         let v = act(json!({"op": "pick", "key": "star:*"}));
         assert_eq!(
             (topics(&v), &v["groups"][0]["title"]),
@@ -1523,7 +1530,7 @@ mod tests {
         let v = act(json!({"op": "flush"}));
         assert_eq!(sent("trend/run?what=topics"), 1);
         assert_eq!(v["notices"][0]["key"], "fail", "自動叫的更新不清：{v}");
-        let v = act(json!({"op": "run"}));
+        let v = act(json!({"op": "done", "key": "fail"}));
         assert!(v["notices"].as_array().unwrap().is_empty(), "{v}");
         let v = act(json!({"op": "word", "q": "台積電", "on": false}));
         assert_eq!((labels(&v["mine"]).len(), topics(&v).len()), (1, 3));

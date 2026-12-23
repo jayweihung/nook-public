@@ -703,7 +703,8 @@ impl Pending {
 }
 
 /// 「全部核可」名單底下、真的送出前說清楚會怎樣
-pub const APPROVE_ALL_ASK: &str = "核可後就照這幾份上課，老師會開始備第一堂。";
+pub const APPROVE_ALL_ASK: &str =
+    "還沒送出，按「確定核可」才算。核可後就照這幾份上課，老師會開始備第一堂。";
 
 /// 「全部核可」送完，一科的結果
 #[derive(Debug, Clone, PartialEq)]
@@ -714,7 +715,7 @@ pub struct Sent {
     pub said: String,
 }
 
-/// 送完要列的每一行、是不是好消息：成功的合成一行，沒成功的一科一行寫原因
+/// 送完要列的每一行、是不是好消息：沒成功的在前（原因一樣的併一行），成功的合成一行
 pub fn sent_lines(l: &[Sent]) -> Vec<(String, bool)> {
     let ok: Vec<&str> = (l.iter().filter(|s| s.ok))
         .map(|s| s.name.as_str())
@@ -723,10 +724,22 @@ pub fn sent_lines(l: &[Sent]) -> Vec<(String, bool)> {
         let all = format!("核可了 {} 科：{}", ok.len(), ok.join("、"));
         (all, true)
     });
-    let bad = l.iter().filter(|s| !s.ok);
-    (done.into_iter())
-        .chain(bad.map(|s| (format!("{}：{}", s.name, s.said), false)))
-        .collect()
+    let mut bad: Vec<(&str, Vec<&str>)> = vec![];
+    for s in l.iter().filter(|s| !s.ok) {
+        match bad.iter_mut().find(|(w, _)| *w == s.said) {
+            Some((_, l)) => l.push(&s.name),
+            None => bad.push((&s.said, vec![&s.name])),
+        }
+    }
+    let line = |(w, l): (&str, Vec<&str>)| {
+        let (n, l) = (l.len(), l.join("、"));
+        let w = w
+            .strip_prefix("沒有核可：")
+            .unwrap_or(w)
+            .trim_end_matches('。');
+        (format!("{n} 科沒核可（{l}）：{w}。要再按一次"), false)
+    };
+    bad.into_iter().map(line).chain(done).collect()
 }
 
 impl Client {
@@ -809,11 +822,11 @@ impl Client {
             .and_then(|s| s.draft_shown()?.id)
             .is_some_and(|now| now != id);
         let (said, ok) = match sent {
-            Ok(mut r) => {
-                let v = r.body_mut().read_json::<serde_json::Value>();
-                let queued = v.is_ok_and(|v| v["queued"] == true);
-                (approved_text(queued).into(), true)
-            }
+            Ok(mut r) => match r.body_mut().read_json::<serde_json::Value>() {
+                Ok(v) => (approved_text(v["queued"] == true).into(), true),
+                // 後端不在時，前面的網頁伺服器會回一張網頁：不算核可了
+                Err(_) => ("沒有核可：伺服器沒有回結果，等一下再試".into(), false),
+            },
             Err(e) => (approve_failure(&e, swapped), false),
         };
         Ok(Approved { said, ok, syllabus })
@@ -1695,16 +1708,19 @@ mod tests {
             note: None,
         };
         let empty = || reply("200 OK", "", b"{}");
+        let out = r#"{"detail": {"code": "ai_out", "words": "AI 額度用完了"}}"#;
+        let out = || reply("409 Conflict", "", out.as_bytes());
         let (base, h) = serve_many(vec![
             reply("200 OK", "", br#"{"queued": true}"#),
             empty(),
-            reply(
-                "409 Conflict",
-                "",
-                r#"{"detail": {"code": "ai_out", "words": "AI 額度用完了"}}"#.as_bytes(),
-            ),
+            out(),
             empty(),
             reply("200 OK", "", br#"{"queued": false}"#),
+            empty(),
+            out(),
+            empty(),
+            // 後端不在，網頁伺服器回一張網頁
+            reply("200 OK", "", b"<!doctype html>"),
             empty(),
         ]);
         // 沒有 id 的不送
@@ -1713,6 +1729,8 @@ mod tests {
             p("x", None),
             p("b", Some(2)),
             p("c", Some(3)),
+            p("d", Some(4)),
+            p("e", Some(5)),
         ];
         let got = client(&base).approve_all(&l).unwrap();
         let sent = h.join().unwrap();
@@ -1721,8 +1739,15 @@ mod tests {
         assert_eq!(
             sent_lines(&got),
             [
+                (
+                    "2 科沒核可（B、D）：AI 額度用完了。要再按一次".to_owned(),
+                    false
+                ),
+                (
+                    "1 科沒核可（E）：伺服器沒有回結果，等一下再試。要再按一次".to_owned(),
+                    false
+                ),
                 ("核可了 2 科：A、C".to_owned(), true),
-                ("B：沒有核可：AI 額度用完了".to_owned(), false),
             ]
         );
         // 金鑰失效：停在那一科，回登入

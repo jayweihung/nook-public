@@ -2061,8 +2061,9 @@ impl Root {
                         )
                         .children(p.note.clone().map(|s| small(s, t.muted)))
                 });
-                (body.children(rows))
-                    .child(line(classroom::APPROVE_ALL_ASK.into(), t.muted))
+                let rows: Vec<_> = rows.collect();
+                // 確定鈕在名單上面：名單長時不會落在畫面外
+                (body.child(line(classroom::APPROVE_ALL_ASK.into(), t.fg)))
                     .child(
                         keys()
                             .child(
@@ -2075,6 +2076,7 @@ impl Root {
                             )
                             .child(close("class-bulk-no", "先不要", cx)),
                     )
+                    .children(rows)
             }
         };
         Some(

@@ -418,7 +418,10 @@ impl Book {
                 vec!["書庫沒有 · 先搜尋可下載的檔（這一步只列出候選，不會下載；你挑一個檔才下載）".into()]
             }
             Stage::Searching => {
-                vec!["排隊搜尋中 · 輪到就找，找到的檔會自己出現在這裡（不會下載）。可以先離開".into()]
+                let mut v = vec!["排隊搜尋中 · 輪到就找，找到的檔會自己出現在這裡（不會下載）。可以先離開".into()];
+                // 被來源擋了一次，後端晚一點自己再試
+                v.extend(some(&self.error).map(|e| format!("{e}，你不用做什麼")));
+                v
             }
             Stage::Choose => vec![match self.kind.as_str() {
                 "resource" => format!("老師找到 {n} 份公開講義 · 挑一份才下載（下載完進書庫，你按「整理進 wiki」才整理）"),
@@ -701,7 +704,11 @@ fn readable(s: &str) -> bool {
 
 /// 沒成功那一句：「沒排成：後端講的原因」（同網頁 reqError）
 pub fn book_failure(act: Act, e: &ApiError) -> String {
-    let why = match e {
+    format!("{}：{}", act.fail_text(), book_why(e))
+}
+
+fn book_why(e: &ApiError) -> String {
+    match e {
         // 還不收 Nook 金鑰的後端、或舊連結沒有 library:write：不登出，講怎麼辦
         ApiError::Unauthorized | ApiError::Http(401 | 403) | ApiError::Refused(401 | 403, _) => {
             "這個連結還不能處理書單，請到設定按重新連結".into()
@@ -714,8 +721,7 @@ pub fn book_failure(act: Act, e: &ApiError) -> String {
         }
         ApiError::Network(_) => "連不上伺服器，檢查網路後再按一次".into(),
         _ => "伺服器現在沒辦法處理，稍後再按一次".into(),
-    };
-    format!("{}：{why}", act.fail_text())
+    }
 }
 
 /// 教室首頁「全部開始找檔」名單上的一本（還沒找檔、按得到「搜尋可下載的檔」的）
@@ -751,13 +757,25 @@ pub fn suggested_line(l: &[Suggested]) -> Option<String> {
     (l.len() > 1).then(|| format!("老師建議的 {} 本書還沒找檔", l.len()))
 }
 
-/// 送完要列的每一行、是不是好消息：送成的合成一行，沒送成的照原因併在一起
-fn search_lines(got: &[(&str, Option<String>)]) -> Vec<(String, bool)> {
+/// 再送下一本也一樣會失敗的：按太快（一分鐘 10 次）、斷線、這把金鑰不能處理書單
+fn stops(e: &ApiError) -> bool {
+    use ApiError::*;
+    matches!(
+        e,
+        Unauthorized | Network(_) | Http(401 | 403 | 429) | Refused(401 | 403 | 429, _)
+    )
+}
+
+/// 送完要列的每一行、是不是好消息：送成的合成一行，沒送成的照原因併在一起；rest＝半路停下來時，沒送的書、為什麼
+fn search_lines(
+    got: &[(&str, Option<String>)],
+    rest: Option<(Vec<&str>, String)>,
+) -> Vec<(String, bool)> {
     let ok = got.iter().filter(|(_, e)| e.is_none()).count();
     let mut out: Vec<(String, bool)> = vec![];
     if ok > 0 {
         out.push((
-            format!("開始找 {ok} 本的檔了，找到會列在那位老師的書單"),
+            format!("開始找 {ok} 本的檔了：一本一本找，要等一陣子，找到會列在那位老師的書單"),
             true,
         ));
     }
@@ -770,6 +788,10 @@ fn search_lines(got: &[(&str, Option<String>)]) -> Vec<(String, bool)> {
         }
     }
     out.extend((bad.into_iter()).map(|(e, l)| (format!("《{}》{e}", l.join("》《")), false)));
+    out.extend(rest.map(|(l, why)| {
+        let (n, l) = (l.len(), l.join("》《"));
+        (format!("還剩 {n} 本沒送（《{l}》）：{why}"), false)
+    }));
     out
 }
 
@@ -780,15 +802,20 @@ impl Client {
         Ok(suggested(&v))
     }
 
-    /// 一本一本送「搜尋可下載的檔」（只列候選，不下載）；一本沒成功不擋別本。回要列的每一行
+    /// 一本一本送「搜尋可下載的檔」（只列候選，不下載）；一本沒成功不擋別本；
+    /// 再送也一樣會失敗的（按太快、斷線、沒權限）就停。回要列的每一行
     pub fn search_all(&self, l: &[Suggested]) -> Vec<(String, bool)> {
-        let got: Vec<_> = (l.iter())
-            .map(|b| {
-                let e = self.book_act(b.id, Act::Search).err();
-                (b.title.as_str(), e.map(|e| book_failure(Act::Search, &e)))
-            })
-            .collect();
-        search_lines(&got)
+        let (mut got, mut rest) = (vec![], None);
+        for (i, b) in l.iter().enumerate() {
+            let e = self.book_act(b.id, Act::Search).err();
+            if let Some(e) = e.as_ref().filter(|e| stops(e)) {
+                let left = l[i..].iter().map(|b| b.title.as_str()).collect();
+                rest = Some((left, book_why(e)));
+                break;
+            }
+            got.push((b.title.as_str(), e.map(|e| book_failure(Act::Search, &e))));
+        }
+        search_lines(&got, rest)
     }
 
     /// 一位老師想加的書
@@ -1302,6 +1329,12 @@ mod tests {
 
         let looking = book(json!({"stage": "searching", "todo": false}));
         assert!(looking.lines()[0].starts_with("排隊搜尋中"));
+        assert_eq!(looking.lines().len(), 1);
+        let again = json!({"stage": "searching", "todo": false, "error": "10 分鐘後自動再試一次"});
+        assert_eq!(
+            book(again).lines()[1],
+            "10 分鐘後自動再試一次，你不用做什麼"
+        );
         assert!(looking.keys().is_empty());
         assert_eq!(looking.tone(), Tone::Busy);
 
@@ -1530,19 +1563,28 @@ mod tests {
         assert_eq!(suggested_line(&l[..1]), None);
 
         use crate::api::tests::{client, reply, serve_many};
-        let busy = || reply("429 Too Many Requests", "", b"{}");
-        let (base, h) = serve_many(vec![busy(), reply("200 OK", "", b"{}"), busy()]);
-        let all = [l[0].clone(), l[1].clone(), l[0].clone()];
+        // 一本不能找照樣送下一本；按太快就停，後面的不再送
+        let (base, h) = serve_many(vec![
+            reply("404 Not Found", "", b"{}"),
+            reply("200 OK", "", b"{}"),
+            reply("429 Too Many Requests", "", b"{}"),
+        ]);
+        let all = [&l[0], &l[1], &l[0], &l[1]].map(Clone::clone);
         let got = client(&base).search_all(&all);
         let sent = h.join().unwrap();
         assert!(sent[1].contains("/knowledge/agents/books/9/search"));
-        assert_eq!(got.len(), 2);
+        assert_eq!(got.len(), 3);
         assert!(got[0].1 && got[0].0.contains("1 本"));
-        assert!(
-            !got[1].1
-                && got[1]
-                    .0
-                    .starts_with("《書2》《書2》搜尋檔案沒成功：按太快了")
-        );
+        assert!(!got[1].1 && got[1].0.starts_with("《書2》搜尋檔案沒成功："));
+        let stop = "還剩 2 本沒送（《書2》《書9》）：按太快了，等一分鐘再按";
+        assert_eq!(got[2], (stop.to_string(), false));
+        // 後端講了話的 429、連不上，也是第一本就停
+        let words = r#"{"detail": "太多了"}"#.as_bytes();
+        let (base, h) = serve_many(vec![reply("429 Too Many Requests", "", words)]);
+        let got = client(&base).search_all(&l);
+        assert_eq!(h.join().unwrap().len(), 1);
+        assert!(got.len() == 1 && got[0].0.starts_with("還剩 2 本沒送"));
+        let got = client("http://127.0.0.1:9").search_all(&l);
+        assert!(got.len() == 1 && got[0].0.contains("連不上伺服器"));
     }
 }
