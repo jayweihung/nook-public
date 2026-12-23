@@ -888,6 +888,7 @@ internal class Hot(private val act: NookActivity) {
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 mediaPlaybackRequiresUserGesture = false // 點了影片才會到這裡；聽歌要自己接下一首
                 setSupportMultipleWindows(true)
+                useWideViewPort = true // 照 yt.html 的 viewport：小播放器拉大時整頁不會跟著放大
             }
             // yt.js 由 App 注入：頁面自己的 CSP 不准任何腳本
             if (early) WebViewCompat.addDocumentStartJavaScript(this, js, setOf(YT))

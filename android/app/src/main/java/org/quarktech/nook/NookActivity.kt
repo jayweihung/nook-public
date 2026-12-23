@@ -587,7 +587,7 @@ class NookActivity : Activity() {
         super.onSaveInstanceState(out)
         if (tab == 5) out.putInt("settings", scrolledTo["設定"] ?: 0)
         if (tab == 6) out.putString("lesson", classroom.lesson.tutor)
-        out.putInt("tab", tab); out.putBoolean("natDock", natDock); if (natSheet) out.putString("natSheet", natSheetAt)
+        out.putInt("tab", tab); out.putBoolean("natDock", natDock); out.putBoolean("natMoved", natMoved); if (natSheet) out.putString("natSheet", natSheetAt)
         reading?.let { out.putString("book", it.toString()); out.putString("bookFrom", readFrom?.let(NativeNook::bookFrom)); out.putBoolean("readFull", readFull); out.putInt("bookTab", bookTab) }
         saveBookOf?.let { out.putString("saveBookOf", it.toString()) }
         wiki?.optString("slug")?.let { out.putString("wiki", it) }
@@ -652,6 +652,7 @@ class NookActivity : Activity() {
                 signedIn = NativeNook.setToken(site, k) == null && k != null
         }
         natDock = b?.getBoolean("natDock") == true
+        natMoved = b?.getBoolean("natMoved") == true
         b?.getInt("settings", -1)?.takeIf { it >= 0 }?.let { tab = 5; scrolledTo["設定"] = it }
         if (signedIn) b?.getString("lesson")?.let { tab = 6; classroom.lesson.restore(it) } // 摺疊換螢幕：接著上
         render()
