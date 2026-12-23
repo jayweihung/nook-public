@@ -85,10 +85,11 @@ pub(crate) fn window(cx: &App) -> Option<(gpui_kit::DisplayId, WindowBounds)> {
     let w = load().win?;
     let d =
         (cx.displays().into_iter()).find(|d| d.uuid().is_ok_and(|u| u.to_string() == w.screen))?;
-    let s = d.bounds().size;
-    let [x, y, ww, h] = fit(w.at, s.width.into(), s.height.into());
+    let screen = d.bounds();
+    let [x, y, ww, h] = fit(w.at, screen.size.width.into(), screen.size.height.into());
     let px = gpui_kit::px;
-    let b = Bounds::new(point(px(x), px(y)), size(px(ww), px(h)));
+    let at = screen.origin + point(px(x), px(y));
+    let b = Bounds::new(at, size(px(ww), px(h)));
     let b = if w.max {
         WindowBounds::Maximized(b)
     } else {
@@ -101,23 +102,23 @@ impl Root {
     /// 視窗搬了、改了大小
     pub(crate) fn last_window(&mut self, window: &Window, cx: &App) {
         let f = |p: Pixels| f32::from(p);
+        // Windows 縮到工作列是把視窗移到 -32000（實體像素），這時問不出原本有沒有放到最大：留著縮小前的
+        if f(window.bounds().origin.x) * window.scale_factor() < -30000. {
+            return;
+        }
         let (b, max) = match window.window_bounds() {
             WindowBounds::Windowed(b) => (b, false),
             WindowBounds::Maximized(b) => (b, true),
             // 全螢幕（看書、影音）是一時的：留著進去之前的
             WindowBounds::Fullscreen(_) => return,
         };
-        let Some(screen) = window.display(cx).and_then(|d| d.uuid().ok()) else {
-            return;
-        };
+        let Some(d) = window.display(cx) else { return };
+        let Ok(screen) = d.uuid() else { return };
+        // Windows 給的是整個桌面的座標，第二個螢幕不是從 0 開始；Mac 本來就相對那個螢幕、原點是 0
+        let at = b.origin - d.bounds().origin;
         self.last.win = Some(Win {
             screen: screen.to_string(),
-            at: [
-                f(b.origin.x),
-                f(b.origin.y),
-                f(b.size.width),
-                f(b.size.height),
-            ],
+            at: [f(at.x), f(at.y), f(b.size.width), f(b.size.height)],
             max,
         });
     }
