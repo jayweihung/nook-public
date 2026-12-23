@@ -483,9 +483,6 @@ impl Root {
         let _hot_tick = cx.spawn(async move |this, cx| loop {
             let on = this.update(cx, |r, cx| {
                 r.hot_tick(cx);
-                // 平常關掉時才記；當掉、被強制結束的靠這個
-                r.video_keep();
-                r.last_save();
                 r.update_tick(cx);
             });
             if on.is_err() {
@@ -494,6 +491,11 @@ impl Root {
             cx.background_executor()
                 .timer(Duration::from_secs(60))
                 .await;
+            // 平常關掉時才記；當掉、被強制結束的靠這個。剛開的第一分鐘不記（見 last_restore）
+            let _ = this.update(cx, |r, _| {
+                r.video_keep();
+                r.last_save();
+            });
         });
         let api = login::saved().and_then(library::client);
         let whats_new = whatsnew::on_start(api.is_some());

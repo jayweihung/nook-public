@@ -144,10 +144,10 @@ impl Root {
         self.wiki.read.resume = None;
     }
 
-    /// 上次那頁改名、刪掉了（404）：退回首頁，只退一次
+    /// 上次那頁改名、刪掉、沒權限了：退回首頁，只退一次
     pub(super) fn wiki_resume_gone<T>(&mut self, seq: u64, res: &Result<T, ApiError>) -> bool {
         self.wiki.seq == seq
-            && matches!(res, Err(ApiError::Http(404)))
+            && matches!(res, Err(e) if e.gone())
             && self.wiki.read.resume.take().is_some()
     }
 

@@ -182,6 +182,12 @@ impl Root {
             }
             return;
         };
+        // 先把檔裡的地方拿掉，一分鐘後或離開時再記：接回去的那頁會讓 App 當掉時，下次開不會又當一次
+        self.last_saved = Last {
+            win: l.win.clone(),
+            ..Default::default()
+        };
+        save(&self.last_saved);
         self.natasha_open = l.natasha;
         if let Some((id, ext, title)) = l.book {
             if let Some(kind) = BookKind::from_ext(&ext) {

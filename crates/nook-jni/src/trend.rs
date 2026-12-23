@@ -1721,6 +1721,11 @@ mod tests {
         assert!(html.contains("start=83&amp;") && html.contains("autoplay=0"));
         act(json!({"op": "load"}));
         assert_eq!(count(), plays);
+        // 接回來就算停著：之後重建也不自己播；在播時關掉再開一樣停著
+        auto(0);
+        msg(json!({"kind": "yt-progress", "id": VID, "t": 83, "paused": false}));
+        let r = act(json!({"op": "reopen", "cold": true}));
+        assert!(r["html"].as_str().unwrap().contains("autoplay=0"));
         act(json!({"op": "close"}));
         assert_eq!(act(json!({"op": "reopen", "cold": true})), json!({}));
         act(json!({"op": "play", "id": VID}));
