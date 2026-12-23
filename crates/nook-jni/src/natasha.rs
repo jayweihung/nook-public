@@ -552,6 +552,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn 語氣交給手機_對話串照原樣_正在寫的是最近那句() {
+        let moods = json!([{"at": 0, "mood": "happy"}, {"at": 4, "mood": "serious"}]);
+        let chat: Vec<Line> = serde_json::from_value(
+            json!([{"id": 1, "from": "manager.chief", "body": "第一句。第二句。", "moods": moods}]),
+        )
+        .unwrap();
+        assert_eq!(lines(&chat)[0]["moods"], moods);
+        let l: Live = serde_json::from_value(
+            json!({"status": "writing", "partial": "第一句。第二句。", "moods": moods}),
+        )
+        .unwrap();
+        assert_eq!(live_view(&l, Value::Null)["mood"], "serious");
+    }
+
+    #[test]
     fn model_kept_or_needs_login() {
         let _g = crate::test_global();
         let dir = std::env::temp_dir().join(format!("nook-model-{}", std::process::id()));

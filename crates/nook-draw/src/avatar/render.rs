@@ -47,7 +47,7 @@ const SAMPLES: u32 = 4;
 const FOV_DEG: f32 = 24.0;
 /// 鏡頭離多遠、比頭低多少：2:3 直式從頭頂（含翹毛）照到大腿（網頁是寬畫面只照上半身，鏡頭在 1.75）
 pub(super) const CAM_BACK: f32 = 2.0;
-pub(super) const CAM_DROP: f32 = 0.19;
+pub(super) const CAM_DROP: f32 = 0.17;
 /// 光從哪來（照網頁 DirectionalLight position (1, 1.6, 2)）
 const LIGHT: Vec3 = Vec3::new(1.0, 1.6, 2.0);
 

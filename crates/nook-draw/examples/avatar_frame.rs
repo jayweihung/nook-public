@@ -2,6 +2,8 @@
 //! 前一半閒著、後一半講話（音量用正弦波假裝），印每一段的 p50／p95 和用的 GPU，
 //! 存閒著最後一幀（<輸出>-idle.png）和講話最後一幀的 PNG。
 //! 第 5 個參數給語氣（happy…thinking）就用那個語氣；另存 <輸出>-mood.png：講話中、嘴閉著、語氣開始 0.3 秒後。
+//! 第 6 個參數給幀率（例如 7）：照那個步長把九種語氣和平常臉各念 1.5 秒，存每次換語氣後的前 4 幀
+//! （<輸出>-seq-<第幾種>-<第幾幀>.png），看換語氣時頭髮和頭頂。
 //! 模型不放進 repo（授權不可再散佈），從後端下載的或本機的路徑給它。
 use std::time::Instant;
 
@@ -83,6 +85,25 @@ fn main() {
             pct(v, 0.5),
             pct(v, 0.95)
         );
+    }
+    if let Some(fps) = args.get(6).and_then(|s| s.parse::<f64>().ok()) {
+        for (m, mood) in Mood::ALL.into_iter().map(Some).chain([None]).enumerate() {
+            for i in 0..(1.5 * fps) as usize {
+                let input = AvatarInput {
+                    state: AvatarState::Speaking,
+                    mood,
+                    level: 0.0,
+                    words: format!("第{m}句"),
+                    look_at,
+                    pointing,
+                };
+                let frame = avatar.update(&input, 1.0 / fps);
+                let px = gpu.draw(&avatar.model, &frame).0;
+                if i < 4 {
+                    save(px, w, h, &out.replace(".png", &format!("-seq-{m}-{i}.png")));
+                }
+            }
+        }
     }
     // 語氣的樣子：換句子讓語氣重算，嘴閉著看得到心情的嘴
     let mut shot = vec![];

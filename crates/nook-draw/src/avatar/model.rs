@@ -153,6 +153,27 @@ fn f32s<const N: usize>(v: Option<&Value>, default: [f32; N]) -> [f32; N] {
     out
 }
 
+/// VRoid 臉上分開的眉、眼、嘴變形也能用名字叫（motion::PARTS）；模型自己定義的同名表情優先
+fn name_targets(
+    json: &Value,
+    node: usize,
+    mesh: usize,
+    expressions: &mut HashMap<String, Vec<(usize, usize, f32)>>,
+) {
+    let at = format!("/meshes/{mesh}");
+    let names = json
+        .pointer(&format!("{at}/extras/targetNames"))
+        .or_else(|| json.pointer(&format!("{at}/primitives/0/extras/targetNames")))
+        .and_then(Value::as_array);
+    for (i, name) in names.into_iter().flatten().enumerate() {
+        if let Some(name) = name.as_str().filter(|s| s.starts_with("Fcl_")) {
+            expressions
+                .entry(name.to_string())
+                .or_insert_with(|| vec![(node, i, 1.0)]);
+        }
+    }
+}
+
 impl Model {
     pub fn load(bytes: &[u8]) -> Result<Model, LoadError> {
         let glb = gltf::Glb::from_slice(bytes).map_err(LoadError::Gltf)?;
@@ -220,20 +241,9 @@ impl Model {
                 expressions.insert(name.clone(), binds);
             }
         }
-        // VRoid 臉上分開的眉、眼、嘴變形也能用名字叫（motion::PARTS）
         for n in doc.nodes() {
-            let Some(mesh) = n.mesh() else { continue };
-            let at = format!("/meshes/{}", mesh.index());
-            let names = json
-                .pointer(&format!("{at}/extras/targetNames"))
-                .or_else(|| json.pointer(&format!("{at}/primitives/0/extras/targetNames")))
-                .and_then(Value::as_array);
-            for (i, name) in names.into_iter().flatten().enumerate() {
-                if let Some(name) = name.as_str().filter(|s| s.starts_with("Fcl_")) {
-                    expressions
-                        .entry(name.to_string())
-                        .or_insert_with(|| vec![(n.index(), i, 1.0)]);
-                }
+            if let Some(mesh) = n.mesh() {
+                name_targets(&json, n.index(), mesh.index(), &mut expressions);
             }
         }
 
@@ -583,6 +593,23 @@ pub(crate) mod tests {
         let mut m = tiny();
         f(&mut m);
         matches!(m.check(), Err(LoadError::Bad(_)))
+    }
+
+    // mutation：讀錯欄位 / 編號對錯 / 蓋掉模型自己的表情 → 紅
+    #[test]
+    fn face_targets_are_callable_by_name() {
+        let names = serde_json::json!(["Fcl_ALL_Joy", "other", "Fcl_MTH_Fun"]);
+        for mesh in [
+            serde_json::json!({"extras": {"targetNames": names}}),
+            serde_json::json!({"primitives": [{"extras": {"targetNames": names}}]}),
+        ] {
+            let json = serde_json::json!({"meshes": [mesh]});
+            let mut e = HashMap::from([("Fcl_ALL_Joy".to_string(), vec![(9, 9, 0.5)])]);
+            name_targets(&json, 4, 0, &mut e);
+            assert_eq!(e["Fcl_MTH_Fun"], vec![(4, 2, 1.0)]);
+            assert_eq!(e["Fcl_ALL_Joy"], vec![(9, 9, 0.5)]);
+            assert_eq!(e.len(), 2);
+        }
     }
 
     // mutation：拿掉 check 裡任一項 → 對應那行紅

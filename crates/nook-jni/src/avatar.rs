@@ -93,7 +93,7 @@ fn draw(input: &AvatarInput, out: &mut [u8]) -> Result<bool, String> {
         ));
     }
     let now = Instant::now();
-    // 第一幀照 1/60 秒走；之後照真的過了多久（卡頓時 Avatar 自己會限住彈簧）
+    // 第一幀照 1/60 秒走；之後照真的過了多久（幀率低時 Avatar 自己拆成小步走）
     let dt = l
         .last
         .map_or(1.0 / 60.0, |t| now.duration_since(t).as_secs_f64());

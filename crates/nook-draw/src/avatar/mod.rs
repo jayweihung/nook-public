@@ -34,6 +34,11 @@ pub struct Frame {
     pub head_y: f32,
 }
 
+/// 一小步最長幾秒
+const STEP: f64 = 1.0 / 60.0;
+/// 一幀最多補走幾秒（4 fps 以上都跟得上）
+const MAX_WALK: f64 = 0.25;
+
 pub struct Avatar {
     pub model: model::Model,
     rest: pose::Rest,
@@ -63,7 +68,10 @@ fn euler(x: f64, y: f64, z: f64) -> Quat {
 
 impl Avatar {
     pub fn load(bytes: &[u8]) -> Result<Avatar, LoadError> {
-        let model = model::Model::load(bytes)?;
+        Avatar::new(model::Model::load(bytes)?)
+    }
+
+    fn new(model: model::Model) -> Result<Avatar, LoadError> {
         let rest = pose::Rest::new(&model);
         let head = *model
             .humanoid
@@ -98,8 +106,27 @@ impl Avatar {
         (self.seed >> 11) as f64 / (1u64 << 53) as f64
     }
 
-    /// 往前走 dt 秒，算這一幀
+    /// 往前走 dt 秒，算這一幀。幀率低時拆成小步走：頭和彈簧要一起動，
+    /// 頭一步轉到底、彈簧只跟一點點，頭髮會炸成尖刺
     pub fn update(&mut self, input: &AvatarInput, dt: f64) -> Frame {
+        // 停太久（切到背景）不用全部補走
+        let walk = dt.min(MAX_WALK);
+        self.t += dt - walk;
+        // 減掉的零頭：浮點誤差不要多切一步
+        let n = (walk / STEP - 1e-6).ceil().max(1.0);
+        for _ in 1..n as u32 {
+            self.step(input, walk / n);
+        }
+        let (world, faces) = self.step(input, walk / n);
+        Frame {
+            joints: pose::joint_matrices(&self.model, &world),
+            morph: pose::morph_weights(&self.model, &faces),
+            head_y: self.head_y,
+        }
+    }
+
+    /// 走一小步，回傳這一步的骨頭和表情
+    fn step(&mut self, input: &AvatarInput, dt: f64) -> (Vec<Mat4>, Vec<(&'static str, f32)>) {
         self.t += dt;
         let t = self.t;
         if input.words != self.words || input.mood != self.mood {
@@ -116,6 +143,7 @@ impl Avatar {
         g.neck_x = motion::ease(g.neck_x, want.neck_x, dt * 2.0);
         g.neck_y = motion::ease(g.neck_y, want.neck_y, dt);
         g.neck_z = motion::ease(g.neck_z, want.neck_z, dt);
+        g.spine_x = motion::ease(g.spine_x, want.spine_x, dt);
         g.eye_yaw = motion::ease(g.eye_yaw, want.eye_yaw, dt);
         g.eye_up = motion::ease(g.eye_up, want.eye_up, dt);
         let g = *g;
@@ -134,7 +162,7 @@ impl Avatar {
             p.neck_y + g.neck_y + arm.turn + self.glance,
             p.neck_z + g.neck_z,
         );
-        let spine = euler(p.spine_x, 0.0, 0.0);
+        let spine = euler(p.spine_x + g.spine_x, 0.0, 0.0);
         let mut turns: HashMap<&str, Quat> = [
             ("neck", neck),
             ("spine", spine),
@@ -167,10 +195,9 @@ impl Avatar {
             turns.insert("leftEye", euler(l.0, l.1, 0.0));
             turns.insert("rightEye", euler(rt.0, rt.1, 0.0));
         }
-        // 卡頓時一幀 dt 很大，彈簧會爆開：最多照 1/20 秒算
-        let world =
-            self.rest
-                .world_springs(&self.model, &turns, &mut self.springs, dt.min(0.05) as f32);
+        let world = self
+            .rest
+            .world_springs(&self.model, &turns, &mut self.springs, dt as f32);
 
         let r = self.rand();
         let (lid, next) = motion::blink_at(t, self.blink_next, || r);
@@ -188,11 +215,92 @@ impl Avatar {
         if let Some((shape, open)) = mouth {
             faces.push((shape.preset(), open * 0.8));
         }
+        (world, faces)
+    }
+}
 
-        Frame {
-            joints: pose::joint_matrices(&self.model, &world),
-            morph: pose::morph_weights(&self.model, &faces),
-            head_y: self.head_y,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::tests::tiny;
+
+    /// 頭加脖子的最小模型；第二根蒙皮骨頭是脖子
+    fn avatar() -> Avatar {
+        let mut m = tiny();
+        m.nodes.push(m.nodes[0].clone());
+        m.humanoid.insert("neck".into(), 1);
+        m.skins[0].joints.push(1);
+        m.skins[0].inverse_bind.push(Mat4::IDENTITY);
+        Avatar::new(m).unwrap()
+    }
+
+    fn say(a: &mut Avatar, mood: Option<Mood>, words: &str, frames: usize) -> Quat {
+        let input = AvatarInput {
+            state: AvatarState::Speaking,
+            mood,
+            level: 0.0,
+            words: words.into(),
+            look_at: None,
+            pointing: false,
+        };
+        let mut neck = Quat::IDENTITY;
+        for _ in 0..frames {
+            neck = Quat::from_mat4(&a.update(&input, 1.0 / 30.0).joints[0][1]);
         }
+        neck
+    }
+
+    // mutation：換語氣或換句子不重算開始時間（驚訝一直是淡的、點頭不再點） → 紅
+    #[test]
+    fn mood_clock_restarts() {
+        let at = |n: &str| motion::PARTS.iter().position(|p| *p == n).unwrap();
+        let eye = at("Fcl_EYE_Surprised");
+        let mut a = avatar();
+        say(&mut a, Some(Mood::Surprised), "一", 60);
+        let faded = a.faces[eye];
+        say(&mut a, Some(Mood::Surprised), "二", 15);
+        assert!(a.faces[eye] > faded + 0.25);
+        // 同一句、只換語氣
+        say(&mut a, Some(Mood::Happy), "二", 60);
+        say(&mut a, Some(Mood::Surprised), "二", 15);
+        assert!(a.faces[eye] > faded + 0.25);
+    }
+
+    // mutation：一幀不拆小步（頭一步轉到底，彈簧跟不上、頭髮炸開） → 紅
+    #[test]
+    fn slow_frames_walk_in_small_steps() {
+        let (mut a, mut b) = (avatar(), avatar());
+        let input = AvatarInput {
+            state: AvatarState::Speaking,
+            mood: Some(Mood::Gentle),
+            level: 0.0,
+            words: "一".into(),
+            look_at: None,
+            pointing: false,
+        };
+        a.update(&input, 0.1);
+        for _ in 0..6 {
+            b.update(&input, 0.1 / 6.0);
+        }
+        assert!((a.gesture.neck_z - b.gesture.neck_z).abs() < 1e-9);
+        assert!((a.t - b.t).abs() < 1e-9);
+        // 停很久只補走最後一段，時間照算
+        a.update(&input, 10.0);
+        assert!((a.t - 10.1).abs() < 1e-9);
+    }
+
+    // mutation：語氣的歪頭、低頭、轉頭沒加到脖子上，或正負反了 → 紅
+    #[test]
+    fn gestures_reach_the_neck() {
+        let turn = |mood| {
+            let (mut a, mut b) = (avatar(), avatar());
+            let base = say(&mut a, None, "一", 30);
+            let with = say(&mut b, Some(mood), "一", 30);
+            (base.inverse() * with).to_euler(EulerRot::XYZ)
+        };
+        assert!(turn(Mood::Curious).2 < -0.1);
+        assert!(turn(Mood::Playful).2 > 0.1);
+        assert!(turn(Mood::Worried).0 > 0.08);
+        assert!(turn(Mood::Thinking).1 > 0.05);
     }
 }

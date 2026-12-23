@@ -2589,13 +2589,17 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         }
         c.addView(LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            addView(b(R.drawable.ic_chevron_left, "上一句", at > 0) { seek(at - 1) }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            addView(b(R.drawable.ic_chevron_left, "上一句", at > 0) { seek(at - 1) }, LinearLayout.LayoutParams(dp(40), dp(44)))
             addView(if (slim) b(play, tip) { pause() } else iconButton(play, tip, tone("on_accent"), 20) { pause() }.apply { background = ripple(20, round(20, col(R.color.accent))) }, LinearLayout.LayoutParams(dp(40), dp(40)))
-            addView(b(R.drawable.ic_chevron_right, "下一句", at + 1 < n) { seek(at + 1) }, LinearLayout.LayoutParams(dp(44), dp(44)))
-            addView(text("${at + 1}/$n", 13f, col(R.color.muted)).apply { gravity = Gravity.END; contentDescription = "第 ${at + 1} 句，共 $n 句" },
+            addView(b(R.drawable.ic_chevron_right, "下一句", at + 1 < n) { seek(at + 1) }, LinearLayout.LayoutParams(dp(40), dp(44)))
+            addView(text("${at + 1}/$n", 13f, col(R.color.muted)).apply {
+                gravity = Gravity.END; contentDescription = "第 ${at + 1} 句，共 $n 句"
+                // 對話欄窄、句子多（20/20）時縮字，不折行
+                maxLines = 1; setAutoSizeTextTypeUniformWithConfiguration(9, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+            },
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(4) })
-            if (!slim) addView(b(R.drawable.ic_rotate_ccw, "重聽這句") { seek(at) }, LinearLayout.LayoutParams(dp(44), dp(44)))
-            addView(b(R.drawable.ic_x, "不念了", speaking) { stop() }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            if (!slim) addView(b(R.drawable.ic_rotate_ccw, "重聽這句") { seek(at) }, LinearLayout.LayoutParams(dp(40), dp(44)))
+            addView(b(R.drawable.ic_x, "不念了", speaking) { stop() }, LinearLayout.LayoutParams(dp(40), dp(44)))
         })
     }
 

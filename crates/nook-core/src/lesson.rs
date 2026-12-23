@@ -1626,6 +1626,19 @@ mod tests {
     }
 
     #[test]
+    fn 示範的語氣_照第幾步對() {
+        let mut demos = content()["demos"].clone();
+        demos[0]["moods"] = json!([[], [{"at": 0, "mood": "curious"}]]);
+        let s = deck_with(&State::default(), json!({"demos": demos}));
+        let feels: Vec<_> = lecture_marks(&s[4]).into_iter().map(|m| m.mood).collect();
+        assert_eq!(s[4].kind, Demo);
+        assert!(s[4].blocks[0].moods.is_empty());
+        assert_eq!(s[4].blocks[1].moods.len(), 1);
+        assert_eq!(feels.last().cloned().flatten().as_deref(), Some("curious"));
+        assert_eq!(feels.iter().flatten().count(), 1);
+    }
+
+    #[test]
     fn drills() {
         let s = deck();
         assert_eq!(

@@ -203,7 +203,7 @@ pub fn pose_at(state: AvatarState, t: f64) -> Pose {
 
 /// 表情用到的零件。relaxed 是 VRM 內建表情（整張臉，只在閒著、聽的時候用）；其他是 VRoid 臉上分開的
 /// 眉（BRW）、眼（EYE）、嘴（MTH）變形：心情做在眉眼，嘴讓給嘴型。模型沒有的零件不會動。
-pub const PARTS: [&str; 18] = [
+pub const PARTS: [&str; 19] = [
     "relaxed",
     "Fcl_BRW_Angry",
     "Fcl_BRW_Fun",
@@ -222,6 +222,7 @@ pub const PARTS: [&str; 18] = [
     "Fcl_MTH_Fun",
     "Fcl_MTH_Small",
     "Fcl_MTH_Sorrow",
+    "Fcl_MTH_Surprised",
 ];
 /// 每個零件的權重，順序照 [`PARTS`]
 pub type Faces = [f64; PARTS.len()];
@@ -249,9 +250,9 @@ pub fn mood_faces(mood: Option<Mood>, state: AvatarState, since: f64) -> Faces {
             ],
             Some(Mood::Serious) => &[
                 ("Fcl_BRW_Angry", 1.0),
-                ("Fcl_EYE_Angry", 0.7),
-                ("Fcl_EYE_Close", 0.22),
-                ("Fcl_MTH_Angry", 0.55),
+                ("Fcl_EYE_Angry", 1.0),
+                ("Fcl_EYE_Close", 0.3),
+                ("Fcl_MTH_Angry", 0.7),
             ],
             Some(Mood::Worried) => &[
                 ("Fcl_BRW_Sorrow", 1.0),
@@ -260,19 +261,22 @@ pub fn mood_faces(mood: Option<Mood>, state: AvatarState, since: f64) -> Faces {
             ],
             Some(Mood::Surprised) => &[
                 ("Fcl_BRW_Surprised", 1.0),
-                ("Fcl_EYE_Surprised", 0.8),
-                ("Fcl_MTH_Small", 0.4),
+                ("Fcl_EYE_Surprised", 1.0),
+                ("Fcl_EYE_Spread", 1.0),
+                // 張一點嘴：手機上只靠眼睛看不出來；講話的嘴型一來就讓開
+                ("Fcl_MTH_Surprised", 0.8),
             ],
             Some(Mood::Gentle) => &[
-                ("Fcl_BRW_Sorrow", 0.3),
-                ("Fcl_EYE_Fun", 0.45),
-                ("Fcl_MTH_Fun", 0.5),
+                ("Fcl_BRW_Sorrow", 0.4),
+                // 眼皮放下一大半：手機上只靠眉毛看不出來
+                ("Fcl_EYE_Close", 0.55),
+                ("Fcl_MTH_Fun", 1.0),
             ],
             Some(Mood::Curious) => &[("Fcl_BRW_Surprised", 0.85), ("Fcl_EYE_Spread", 0.5)],
             Some(Mood::Emphasis) => &[
                 ("Fcl_BRW_Surprised", 1.0),
                 ("Fcl_EYE_Spread", 1.0),
-                ("Fcl_EYE_Surprised", 0.3),
+                ("Fcl_EYE_Surprised", 0.55),
             ],
             Some(Mood::Thinking) => &[
                 ("Fcl_BRW_Sorrow", 0.25),
@@ -283,7 +287,7 @@ pub fn mood_faces(mood: Option<Mood>, state: AvatarState, since: f64) -> Faces {
         }
     };
     let fade = if mood == Some(Mood::Surprised) && since > SURPRISE_S {
-        0.25
+        0.6
     } else {
         1.0
     };
@@ -310,6 +314,9 @@ pub struct Gesture {
     pub neck_x: f64,
     pub neck_y: f64,
     pub neck_z: f64,
+    /// 上半身往前傾（正＝靠近你）
+    /// 上半身往前傾（正＝靠近你）
+    pub spine_x: f64,
     pub eye_yaw: f64,
     pub eye_up: f64,
 }
@@ -331,17 +338,27 @@ pub fn gesture(mood: Option<Mood>, state: AvatarState, since: f64) -> Gesture {
     match mood {
         Some(Mood::Happy) => Gesture { neck_x: -0.05, ..g },
         Some(Mood::Playful) => Gesture { neck_z: 0.17, ..g },
-        Some(Mood::Serious) => Gesture { neck_x: 0.13, ..g },
+        Some(Mood::Serious) => Gesture {
+            neck_x: 0.22,
+            spine_x: 0.05,
+            ..g
+        },
         Some(Mood::Worried) => Gesture {
             neck_x: 0.14,
             neck_z: -0.12,
             eye_up: -0.25,
             ..g
         },
-        Some(Mood::Surprised) => Gesture { neck_x: -0.11, ..g },
+        // 抬下巴、身體往後縮（跟 emphasis 往前相反）
+        Some(Mood::Surprised) => Gesture {
+            neck_x: -0.12,
+            spine_x: -0.04,
+            ..g
+        },
+        // 頭歪著、慢慢點，講多久點多久
         Some(Mood::Gentle) => Gesture {
-            neck_x: 0.04 + nod(1.8, 2.0, 0.1),
-            neck_z: 0.06,
+            neck_x: 0.06 + (since * 2.2).sin().max(0.0) * 0.12,
+            neck_z: 0.22,
             ..g
         },
         Some(Mood::Curious) => Gesture {
@@ -351,7 +368,8 @@ pub fn gesture(mood: Option<Mood>, state: AvatarState, since: f64) -> Gesture {
         },
         Some(Mood::Emphasis) => Gesture {
             // 點完身體留在往前一點
-            neck_x: 0.04 + nod(0.6, 1.0, 0.22),
+            neck_x: nod(0.6, 1.0, 0.22) - 0.05,
+            spine_x: 0.16,
             ..g
         },
         Some(Mood::Thinking) => Gesture {
@@ -558,6 +576,8 @@ mod tests {
         assert!(
             part(late, "Fcl_EYE_Surprised") < part(speaking(Mood::Surprised), "Fcl_EYE_Surprised")
         );
+        // 收淡後還要看得出來
+        assert!(part(late, "Fcl_EYE_Surprised") > 0.5);
         let one = ease(0.0, 1.0, 1.0 / 60.0);
         assert!(one > 0.0 && one < 0.5);
     }
@@ -576,12 +596,30 @@ mod tests {
         let at = |m, t| gesture(Some(m), AvatarState::Speaking, t);
         assert!(at(Mood::Emphasis, 0.3).neck_x > 0.15);
         assert!(at(Mood::Emphasis, 1.0).neck_x < 0.05);
+        // 手機上分得出來的那幾樣：認真低頭、重點身體往前、溫柔歪頭
+        assert!(at(Mood::Serious, 1.0).neck_x - at(Mood::Emphasis, 1.0).neck_x > 0.2);
+        assert!(at(Mood::Emphasis, 1.0).spine_x > 0.1);
+        assert!(at(Mood::Gentle, 1.0).neck_z > 0.15);
         assert!(at(Mood::Curious, 1.0).neck_z * at(Mood::Playful, 1.0).neck_z < 0.0);
         assert!(at(Mood::Thinking, 1.0).eye_yaw > 0.3);
         assert_eq!(
             gesture(Some(Mood::Curious), AvatarState::Idle, 0.3),
             Gesture::default()
         );
+    }
+
+    // mutation：零件或嘴型的名字打錯（模型裡叫不到、臉不會動） → 紅
+    #[test]
+    fn names_match_the_models() {
+        // 三個 VRoid 模型臉上有的變形（用得到的那幾類）
+        let vroid = "BRW_Angry BRW_Fun BRW_Joy BRW_Sorrow BRW_Surprised EYE_Angry EYE_Close \
+            EYE_Fun EYE_Joy EYE_Joy_R EYE_Sorrow EYE_Spread EYE_Surprised MTH_Angry MTH_Fun \
+            MTH_Small MTH_Sorrow MTH_Surprised";
+        for p in PARTS.iter().filter(|p| **p != "relaxed") {
+            let short = p.strip_prefix("Fcl_").unwrap();
+            assert!(vroid.split_whitespace().any(|n| n == short), "{p}");
+        }
+        assert_eq!(MOUTHS.map(Mouth::preset), ["aa", "ih", "ou", "ee", "oh"]);
     }
 
     // 後端給的九個字都認得；多加了要改這裡和對照表
