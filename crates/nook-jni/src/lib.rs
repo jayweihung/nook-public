@@ -1524,6 +1524,38 @@ mod tests {
         set_token("https://x.org", None).unwrap();
     }
 
+    /// 影音四支同時拿；熱門卡住的那次晚回來，不蓋掉再試一次拿到的
+    #[test]
+    fn 慢的時候_影音同時拿_熱門舊的不蓋新的() {
+        static LISTS: AtomicU64 = AtomicU64::new(0);
+        let _g = test_global();
+        let _dir = test_cache();
+        let site = serve_slow(|_, line| match line {
+            l if l.contains("trend/snapshots/list") => match LISTS.fetch_add(1, Ordering::SeqCst) {
+                0 => (
+                    1200,
+                    r#"{"cats":["AI"],"rows":[{"topic":"舊的","cat":"AI"}]}"#,
+                ),
+                _ => (0, r#"{"cats":["AI"],"rows":[{"topic":"新的","cat":"AI"}]}"#),
+            },
+            l if l.contains("/trend/") || l.contains("/sync/") => (0, "{}"),
+            l if l.contains("video_assets?") => (500, "[]"),
+            _ => (500, "{}"),
+        });
+        set_token(&site, Some("k".into())).unwrap();
+        let from = std::time::Instant::now();
+        assert!(media::list()["items"].is_array());
+        assert!(from.elapsed() < std::time::Duration::from_millis(1100));
+
+        let load = || trend::trend_do(&json!({"op": "load"}));
+        let first = |v: &Value| v["groups"][0]["rows"][0]["topic"].clone();
+        let old = std::thread::spawn(load);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(first(&load()), "新的");
+        assert_eq!(first(&old.join().unwrap()), "新的", "晚回來的丟掉");
+        set_token("https://x.org", None).unwrap();
+    }
+
     /// 開頁先放上次的內容：重開 App（書架清空）也拿得到，已經有新的就不蓋；登出後沒有
     #[test]
     fn 上次的內容先出來_有新的不蓋_登出就沒有() {

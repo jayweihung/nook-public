@@ -1014,7 +1014,7 @@ class NookActivity : Activity() {
         if (i != 5) look = lookDo(this, "last:$i")
         when {
             i == 3 -> { hot.opened(); render() }
-            i == 1 && media == null && ep == null -> loadMedia()
+            i == 1 && media == null && ep == null && mediaNote != "載入中…" -> loadMedia() // 還在讀的不重來，「比平常久」才算得到
             i == 2 && wiki == null && wikiNote != "載入中…" -> openWiki("", false, start = true)
             i == 4 -> { render(); natOpen() }
             i == 5 -> { links.load(); render() }
@@ -1656,7 +1656,7 @@ class NookActivity : Activity() {
         // 返回沒開成時 slug 放回清單了：再試一次要先拿掉，不然返回又是同一頁
         wikiAgain = { if (back && wikiTrail.lastOrNull() == slug) wikiTrail.removeAt(wikiTrail.size - 1); openWiki(slug, push, start, back) }
         wait("wiki")
-        wikiTree.last(::wikiTreeCame)
+        loadWikiTree() // 跟頁一起拿（先放上次存的）：等頁到了才問，連線慢時左欄要多等一輪
         render()
         load.execute {
             val j = JSONObject(if (start) NativeNook.wikiStart() else NativeNook.wikiPage(slug))
@@ -1675,7 +1675,6 @@ class NookActivity : Activity() {
                 if (j.has("html")) w?.loadUrl(wikiAt())
                 // 接回來的那頁開不了（改名、刪掉了）：照平常第一次進 Wiki
                 else if (wiki == null && !start) { wikiTrail.clear(); return@post openWiki("", false, start = true) }
-                loadWikiTree() // 頁拿不到，分類照樣拿：左欄才不會空著沒說明
             }
         }
     }
@@ -4247,14 +4246,26 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         for (i in 0 until vs.length()) vs.getJSONObject(i).let { v ->
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(10), dp(8), dp(10)); background = round(14, tone("card"))
-                addView(LinearLayout(context).apply {
+                // AI 貼圖是方的、去背：從卡片最上面就跟字並排，墊淺色底（深色主題也看得清楚）；其他圖照舊放例句下面
+                val ai = v.optBoolean("ai")
+                val pw = if (ai) dp(120) else w
+                val ph = if (ai) pw else w * 300 / 480
+                fun column() = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+                val left = if (ai) column() else this
+                val under = if (ai) column() else this
+                if (ai) addView(LinearLayout(context).apply {
+                    addView(left, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(under)
+                })
+                left.addView(LinearLayout(context).apply {
                     gravity = Gravity.CENTER_VERTICAL
                     addView(text(listOf(v.optString("word"), v.optString("pos"), v.optString("zh")).filter { it.isNotEmpty() }.joinToString("  "), 16f, col(R.color.fg), true).apply { setPadding(dp(8), 0, dp(8), 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                     str(v, "say")?.let { link -> addView(iconButton(R.drawable.ic_volume_2, "聽發音：" + v.optString("word"), size = 20) { playWiki(link) }, LinearLayout.LayoutParams(dp(44), dp(44))) }
                 })
-                v.optJSONObject("ex")?.let { addView(sentence(it)) }
-                if (v.optBoolean("fig")) addView(ImageView(context).apply {
+                v.optJSONObject("ex")?.let { left.addView(sentence(it)) }
+                if (v.optBoolean("fig")) under.addView(ImageView(context).apply {
                     scaleType = ImageView.ScaleType.FIT_CENTER
+                    if (ai) { background = round(10, 0xFFF4F1EA.toInt()); clipToOutline = true }
                     contentDescription = "圖：" + (str(v, "cap") ?: v.optString("word"))
                     val had = lessonPics[i]
                     if (had != null) setImageBitmap(had)
@@ -4262,16 +4273,17 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     else {
                         val id = ep?.optString("id")
                         pics.execute {
-                            val got = NativeNook.mediaFigure(i, w, w * 300 / 480)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                            val got = NativeNook.mediaFigure(i, pw, ph)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
                             ui.post {
                                 if (isDestroyed || ep?.optString("id") != id) return@post
-                                lessonPics[i] = got
-                                if (got != null) setImageBitmap(got) else visibility = View.GONE
+                                // 貼圖要連網：沒拿到的不記，下次打開教材再拿
+                                if (got != null || !ai) lessonPics[i] = got
+                                if (got != null) setImageBitmap(got) else (if (ai) under else this).visibility = View.GONE
                             }
                         }
                     }
-                }, LinearLayout.LayoutParams(w, w * 300 / 480).apply { setMargins(dp(8), dp(6), dp(8), dp(2)) })
-                str(v, "cap")?.let { addView(text(it, 12.5f, col(R.color.muted)).apply { setPadding(dp(8), dp(2), dp(8), 0) }) }
+                }, LinearLayout.LayoutParams(pw, ph).apply { setMargins(dp(8), dp(6), dp(8), dp(2)) })
+                str(v, "cap")?.let { under.addView(text(it, 12.5f, col(R.color.muted)).apply { setPadding(dp(8), dp(2), dp(8), 0) }) }
             }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(10)) })
         }
         val ks = s.optJSONArray("keys") ?: JSONArray()

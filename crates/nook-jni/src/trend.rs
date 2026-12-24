@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use jni::objects::{JClass, JString};
@@ -22,6 +23,8 @@ use serde_json::{json, Value};
 use crate::{api, api_err, call, fail, guard, now_ms, string, text, CACHE};
 
 static HOT: Mutex<Option<Hot>> = Mutex::new(None);
+/// 每次連網拿一次加一：按了再試一次，前面那次可能更晚才回來
+static ASKS: AtomicU64 = AtomicU64::new(0);
 
 fn hot() -> MutexGuard<'static, Option<Hot>> {
     HOT.lock().unwrap_or_else(|e| e.into_inner())
@@ -92,6 +95,8 @@ struct Hot {
     /// 在這台按的深入查
     asked: Option<trend::Asked>,
     loaded_at: Option<i64>,
+    /// 熱門拿成的最新那次（[`ASKS`]）；比它早問的回來就丟掉
+    newest: u64,
     failed: bool,
     /// 有新的改動還沒排去送
     dirty: bool,
@@ -240,7 +245,13 @@ impl Hot {
     }
 
     /// 連網拿到的放進來；list 沒拿到就說先看哪時候的
-    fn got(&mut self, got: Vec<(&str, Result<Value, ApiError>)>, here: bool, tz: i32) {
+    fn got(&mut self, n: u64, got: Vec<(&str, Result<Value, ApiError>)>, here: bool, tz: i32) {
+        if n < self.newest {
+            return;
+        }
+        if got.iter().any(|(name, r)| *name == "list" && r.is_ok()) {
+            self.newest = n;
+        }
         let now = now_ms();
         let (mut bad, mut list_bad) = (Vec::new(), None);
         for (name, r) in got {
@@ -941,6 +952,7 @@ fn with_same<T>(api: &Arc<Client>, f: impl FnOnce(&mut Hot) -> T) -> Option<T> {
 /// 八份同時拿，再把待送的送掉
 fn load(here: bool, tz: i32) -> Result<(), ApiError> {
     let api = api()?;
+    let n = ASKS.fetch_add(1, Ordering::Relaxed) + 1;
     let got: Vec<(&str, Result<Value, ApiError>)> = std::thread::scope(|s| {
         let a = &api;
         let hs = SNAPS.map(|(n, _)| (n, s.spawn(move || hot::fetch(a, n))));
@@ -958,7 +970,7 @@ fn load(here: bool, tz: i32) -> Result<(), ApiError> {
     {
         return Err(ApiError::Unauthorized);
     }
-    with_same(&api, |h| h.got(got, here, tz));
+    with_same(&api, |h| h.got(n, got, here, tz));
     flush()
 }
 
@@ -990,6 +1002,7 @@ fn flush() -> Result<(), ApiError> {
             }
             let left = h.prefs.outbox.len();
             h.sync_note = match (&got.failed, got.refused.first()) {
+                (Some(_), _) if left == 0 => None, // 另一次已經送掉了
                 (Some(e), _) => Some(format!("還有 {left} 筆改動沒存上，下次重新整理再送：{e}")),
                 // 舊金鑰沒有寫收藏的權限
                 (None, Some((_, ApiError::Http(403)))) => Some(

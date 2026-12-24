@@ -39,6 +39,8 @@ use nook_core::natasha::VISIBLE_MAX;
 use crate::theme::{self, px, tx, Tokens};
 use crate::{late, now_ms, ui, web, Root, Section, OPENING};
 
+/// 單字的 AI 貼圖（去背）墊的淺色底，深淺主題都一樣
+const STICKER_BG: u32 = 0xf4f1ea;
 /// 倍速（同網頁）
 const RATES: [f32; 3] = [0.75, 1., 1.25];
 /// 重拿過網址之後，播超過這麼久才再給一次重試
@@ -609,7 +611,12 @@ impl Root {
             let a = api.clone();
             let got = cx
                 .background_executor()
-                .spawn(async move { (a.media_suggestions(), a.picks()) })
+                .spawn(async move {
+                    std::thread::scope(|s| {
+                        let picks = s.spawn(|| a.picks());
+                        (a.media_suggestions(), picks.join().unwrap())
+                    })
+                })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if r.same_api(&api) {
@@ -853,11 +860,48 @@ impl Root {
                 });
                 p.words = split_words(&p.cues, p.lesson.as_ref());
                 p.zh = zh.unwrap_or_default();
+                r.stickers(seq, cx);
                 cx.notify();
             });
         })
         .detach();
         self.episode_load(cx);
+    }
+
+    /// 單字的 AI 貼圖一張一張拿，拿到就放上去；拿不到的那張不畫，換集就停
+    fn stickers(&self, seq: u64, cx: &mut Context<Self>) {
+        let (Some(api), Some(p)) = (self.api.clone(), self.media.player.as_ref()) else {
+            return;
+        };
+        let urls: Vec<(usize, String)> = (p.lesson.iter())
+            .flat_map(|l| l.vocab.iter().enumerate())
+            .filter_map(|(i, t)| {
+                let f = t.illustration.as_ref().filter(|f| f.svg.is_none())?;
+                Some((i, f.image.clone()?))
+            })
+            .collect();
+        cx.spawn(async move |this, cx| {
+            for (i, url) in urls {
+                let a = api.clone();
+                let got = cx
+                    .background_executor()
+                    .spawn(async move { a.lesson_paint(&url).ok().and_then(crate::library::cover) })
+                    .await;
+                let same = this.update(cx, |r, cx| {
+                    let p = r.media.player.as_mut().filter(|p| p.seq == seq);
+                    let Some(f) = p.and_then(|p| p.figs.get_mut(i)) else {
+                        return false;
+                    };
+                    *f = got;
+                    cx.notify();
+                    true
+                });
+                if !same.unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// 拿開著的這集的音檔網址、字幕、上次的位置，好了就播；再試一次也走這裡
@@ -2760,20 +2804,19 @@ impl Root {
                 .enumerate()
                 .map(|(i, v)| {
                     let fig = p.figs.get(i).cloned().flatten();
-                    let caption = v
-                        .illustration
-                        .as_ref()
-                        .map(|x| x.title.clone())
-                        .filter(|x| !x.is_empty());
+                    let ill = v.illustration.as_ref();
+                    let caption = ill.and_then(|x| x.cap()).map(str::to_owned);
+                    let sticker = ill.is_some_and(|x| x.svg.is_none() && x.image.is_some());
                     let link = v.sound();
                     let err = (self.wiki.say_err.as_ref())
                         .filter(|(l, _)| link.as_ref() == Some(l))
                         .map(|(_, e)| muted(e.to_string()));
-                    ui::card(t)
+                    let body = div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .p(px(14.))
                         .child(
                             div()
                                 .flex()
@@ -2804,7 +2847,25 @@ impl Root {
                             v.example
                                 .as_ref()
                                 .map(|e| sentence(("lesson-ex", i), e, cx)),
-                        )
+                        );
+                    let card = ui::card(t).flex().gap(px(14.)).p(px(14.));
+                    if sticker {
+                        // 貼圖是方的、去背：放字的右邊，墊淺色底（深色主題也看得清楚）；還沒拿到、拿不到就不占位子
+                        return card
+                            .child(body)
+                            .children(fig.map(|f| {
+                                let pic = img(ImageSource::Image(f))
+                                    .size(px(140.))
+                                    .rounded(px(8.))
+                                    .bg(rgb(STICKER_BG))
+                                    .object_fit(ObjectFit::Contain);
+                                (div().flex_none().flex().flex_col().gap(px(4.)))
+                                    .child(pic)
+                                    .children(caption.map(muted))
+                            }))
+                            .into_any_element();
+                    }
+                    let body = body
                         .children(fig.map(|f| {
                             // 自帶背景、不換主題色；寬最多 480
                             img(ImageSource::Image(f))
@@ -2814,8 +2875,8 @@ impl Root {
                                 .rounded(px(8.))
                                 .object_fit(ObjectFit::Contain)
                         }))
-                        .children(caption.map(muted))
-                        .into_any_element()
+                        .children(caption.map(muted));
+                    card.child(body).into_any_element()
                 })
                 .collect();
         let keys: Vec<AnyElement> = l

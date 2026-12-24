@@ -1801,6 +1801,14 @@ fn figure(fig: &str, figs: &mut Vec<String>) -> String {
     place(svg, caption(fig), figs)
 }
 
+/// 單字圖開頭的 `data-illustration` 沒有值，HTML 認、XML 不認，resvg 整張畫不出來：補成空字串
+pub(crate) fn xml_mark(svg: &str) -> String {
+    match svg.trim_start().strip_prefix("<svg data-illustration") {
+        Some(rest) if !rest.starts_with('=') => format!("<svg data-illustration=\"\"{rest}"),
+        _ => svg.into(),
+    }
+}
+
 /// 沒包 `<figure>` 的 SVG（英語聽力頁的單字圖 `<svg data-illustration>`）：圖說用它自己的 `<title>`
 fn bare_svg(svg: &str, figs: &mut Vec<String>) -> String {
     let title = svg.find("<title").and_then(|a| {
@@ -1882,7 +1890,7 @@ fn unvar(svg: &str) -> String {
 fn place(svg: Option<&str>, cap: String, figs: &mut Vec<String>) -> String {
     match svg {
         Some(svg) if figs.len() < MAX_FIGS && safe_svg(svg) => {
-            figs.push(unvar(svg));
+            figs.push(unvar(&xml_mark(svg)));
             let alt = escape_text(cap.trim_start_matches('（').trim_end_matches('）'));
             format!("\n\n![{alt}]({FIG_URL}{})\n\n{cap}", figs.len() - 1)
         }
@@ -2670,7 +2678,10 @@ mod tests {
             &t(),
             &Default::default(),
         );
-        assert_eq!(figs, vec![ok.to_string()]);
+        // 沒有值的屬性 XML 不認，補成空字串（不補 resvg 整張畫不出來）
+        let xml = ok.replacen("illustration ", "illustration=\"\" ", 1);
+        assert_eq!(xml_mark(&xml), xml);
+        assert_eq!(figs, vec![xml]);
         assert_eq!(
             got,
             "詞\n\n\n\n![圖：intriguing：吊起好奇心 & 興趣](nook-fig:0)\n\n（圖：intriguing：吊起好奇心 & 興趣）\n\n（圖）"

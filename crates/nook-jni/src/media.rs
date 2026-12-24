@@ -12,7 +12,7 @@ use jni::JNIEnv;
 use nook_core::api::{ApiError, Client};
 use nook_core::items::{Item, Pick};
 use nook_core::media::{
-    self, Asset, ClozeLevel, Cue, Lesson, Loop, Playback, Saver, Sentence, Shadow,
+    self, Asset, ClozeLevel, Cue, Illustration, Lesson, Loop, Playback, Saver, Sentence, Shadow,
 };
 use nook_draw::stats::{CalendarHeat, Colors, DailyBars};
 use qt_chart::render::svg::{svg, Layer};
@@ -38,7 +38,7 @@ struct Playing {
     /// 跟讀記的上次位置（念過句尾才停）
     shadow: Shadow,
     /// 聽力教材每個詞的單字圖（過了 safe_svg 的 svg），[`figure`] 畫成 PNG
-    figs: Vec<Option<String>>,
+    figs: Vec<Option<Illustration>>,
     /// 聽力教材的單字和重點句（[`Lesson::seen`]），教材開著時給 Natasha 看；沒有教材是空的
     seen: Vec<String>,
 }
@@ -68,14 +68,26 @@ pub fn list() -> Value {
 }
 
 pub(crate) fn list_of(api: &Client) -> Value {
-    let all = match api.media_list() {
+    // 四支同時拿：連線慢的時候才不會等四倍
+    let (all, played, suggest, picks) = std::thread::scope(|s| {
+        let played = s.spawn(|| api.media_playbacks());
+        let suggest = s.spawn(|| api.media_suggestions());
+        let picks = s.spawn(|| api.picks());
+        (
+            api.media_list(),
+            played.join().unwrap(),
+            suggest.join().unwrap(),
+            picks.join().unwrap(),
+        )
+    });
+    let all = match all {
         Ok(l) => l,
         Err(e) => return api_err(e),
     };
-    // 播放紀錄拿不到不擋清單
-    let played = api.media_playbacks().unwrap_or_default();
-    let suggest = api.media_suggestions().unwrap_or_default();
-    let picks = api.picks().unwrap_or_default();
+    // 其他三支拿不到不擋清單
+    let played = played.unwrap_or_default();
+    let suggest = suggest.unwrap_or_default();
+    let picks = picks.unwrap_or_default();
     let resume = media::last_played(&all, &played).map(|a| a.video_id.clone());
     let resume = resume.and_then(|v| all.iter().position(|a| a.video_id == v));
     let sources = media::sources(&all);
@@ -228,10 +240,7 @@ pub fn open(vid: &str) -> Value {
         shadow: Shadow::default(),
         seen: (lesson.as_ref().filter(|l| l.path.is_some())).map_or_else(Vec::new, Lesson::seen),
         figs: lesson.map_or_else(Vec::new, |l| {
-            l.vocab
-                .into_iter()
-                .map(|t| t.illustration.and_then(|i| i.svg))
-                .collect()
+            l.vocab.into_iter().map(|t| t.illustration).collect()
         }),
     });
     view
@@ -243,7 +252,7 @@ fn sentence(s: &Sentence) -> Value {
 }
 
 /// 聽力教材（順序照聽力頁，Kotlin 照著畫）：`{"summary","vocab":[{"word","pos","zh","ex":句|null,"say":聽發音連結（wikiAudio 播）|null,
-/// "fig":有單字圖（mediaFigure 拿）,"cap":圖說|null}],"keys":[句],"grammar":[{"title","body":純文字}],
+/// "fig":有單字圖（mediaFigure 拿）,"ai":那張是方的 AI 貼圖,"cap":圖說|null}],"keys":[句],"grammar":[{"title","body":純文字}],
 /// "talk":[討論引子，「問你」那句在最前],"ask":有「問你」}`
 fn study(l: &Lesson) -> Value {
     let ask = l.discussion_ask.as_deref().filter(|a| !a.trim().is_empty());
@@ -253,8 +262,9 @@ fn study(l: &Lesson) -> Value {
             let ill = t.illustration.as_ref();
             json!({
                 "word": t.word, "pos": t.pos, "zh": t.zh, "ex": t.example.as_ref().map(sentence), "say": t.sound(),
-                "fig": ill.is_some_and(|i| i.svg.is_some()),
-                "cap": ill.map(|i| i.title.as_str()).filter(|c| !c.is_empty()),
+                "fig": ill.is_some_and(|i| i.svg.is_some() || i.image.is_some()),
+                "ai": ill.is_some_and(|i| i.svg.is_none() && i.image.is_some()),
+                "cap": ill.and_then(|i| i.cap()),
             })
         }).collect::<Vec<_>>(),
         "keys": l.key_sentences.iter().map(sentence).collect::<Vec<_>>(),
@@ -264,9 +274,16 @@ fn study(l: &Lesson) -> Value {
     })
 }
 
-/// 正在播的那集第 i 個詞的單字圖，等比放進 w×h 像素的 PNG（畫圖要一點時間，不要在 UI 執行緒叫）
+/// 正在播的那集第 i 個詞的單字圖：svg 等比放進 w×h 像素的 PNG，貼圖拿後端那張原樣給（會連網、畫圖要時間，不要在 UI 執行緒叫）
 fn figure(i: usize, w: u32, h: u32) -> Option<Vec<u8>> {
-    let svg = play().as_ref()?.figs.get(i)?.clone()?;
+    let ill = play().as_ref()?.figs.get(i)?.clone()?;
+    let Some(svg) = ill.svg else {
+        return api()
+            .ok()?
+            .lesson_paint(&ill.image?)
+            .ok()
+            .filter(|b| raster(b));
+    };
     // 壞的圖讓 resvg panic 時當成畫不出來（同黑板的圖）
     std::panic::catch_unwind(|| crate::lesson::raster(&svg, w, h))
         .ok()
@@ -1074,16 +1091,18 @@ mod tests {
     #[test]
     fn 聽力教材給畫面的樣子() {
         let _g = crate::test_global();
-        let l: Lesson = serde_json::from_value(json!({
+        let mut l: Lesson = serde_json::from_value(json!({
             "path": "p", "summary": " 一\n二 ", "discussion": ["Q1"], "discussion_ask": "你呢？",
             "vocab": [
                 {"word": "cat", "example": {"sentence": "A cat.", "zh": "", "start": 1.5, "end": 2.25},
-                 "illustration": {"title": "cat：貓", "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"48\" height=\"30\"><rect width=\"48\" height=\"30\"/></svg>"}},
-                {"word": "dog", "illustration": {"title": "", "svg": null}}],
+                 "illustration": {"title": "cat：貓", "svg": "<svg data-illustration xmlns=\"http://www.w3.org/2000/svg\" width=\"48\" height=\"30\"><rect width=\"48\" height=\"30\"/></svg>"}},
+                {"word": "dog", "illustration": {"title": "", "svg": null}},
+                {"word": "cup", "illustration": {"title": "cup：杯子", "svg": null, "image": "https://x/c.webp", "ai": true}}],
             "key_sentences": [{"en": "Hi.", "notes": ["n"]}],
             "grammar": [{"title": "G", "body": "**be** + *ing*"}],
         }))
         .unwrap();
+        l.drop_unsafe_svg();
         let s = study(&l);
         assert_eq!(s["summary"], "一\n二");
         assert_eq!(s["vocab"][0]["say"], "say:cat");
@@ -1099,6 +1118,15 @@ mod tests {
             (&s["vocab"][1]["fig"], &s["vocab"][1]["cap"]),
             (&json!(false), &Value::Null)
         );
+        assert_eq!(s["vocab"][0]["ai"], false);
+        assert_eq!(
+            (
+                &s["vocab"][2]["fig"],
+                &s["vocab"][2]["ai"],
+                &s["vocab"][2]["cap"]
+            ),
+            (&json!(true), &json!(true), &json!("AI 畫的"))
+        );
         assert_eq!(s["keys"][0]["at"], Value::Null);
         assert_eq!(s["grammar"][0]["body"], "be + ing");
         assert_eq!(s["talk"], json!(["你呢？", "Q1"]));
@@ -1111,22 +1139,19 @@ mod tests {
             lp: Loop::Off,
             shadow: Shadow::default(),
             seen: Vec::new(),
-            figs: l
-                .vocab
-                .iter()
-                .map(|t| t.illustration.as_ref().and_then(|i| i.svg.clone()))
-                .collect(),
+            figs: l.vocab.iter().map(|t| t.illustration.clone()).collect(),
         });
         let png = figure(0, 96, 96).unwrap();
         assert_eq!(&png[1..4], b"PNG");
         assert!(figure(1, 96, 96).is_none() && figure(9, 96, 96).is_none());
+        assert!(figure(2, 96, 96).is_none(), "不是自己後端的 /static/ 不拿");
         // 教材開著問 Natasha：帶單字和重點句；沒開、不是這集的不帶
         play().as_mut().unwrap().seen = l.seen();
         let see =
             |m: Value| crate::natasha::seeing(&json!({ "screen": "media", "media": m })).visible;
         assert_eq!(
             see(json!({"id": "v", "ms": 0, "lesson": true})),
-            ["單字：cat", "單字：dog", "重點句：Hi."]
+            ["單字：cat", "單字：dog", "單字：cup", "重點句：Hi."]
         );
         assert!(see(json!({"id": "v", "ms": 0, "lesson": false})).is_empty());
         assert!(see(json!({"id": "w", "ms": 0, "lesson": true})).is_empty());

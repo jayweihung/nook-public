@@ -20,7 +20,7 @@ use crate::{ui, Root};
 
 /// 年曆的一年 53 週（多算小半格：高度四捨五入時才不會少畫一週）；一週最小、最大多寬：
 /// 中間跟著內容區變寬，再窄就橫著捲
-const WEEKS: f32 = 53.3;
+const WEEKS: f32 = 53.6;
 const WEEK_MIN: f32 = 16.;
 const WEEK_MAX: f32 = 23.4;
 const BARS_H: f32 = 180.;

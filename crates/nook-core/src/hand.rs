@@ -423,12 +423,15 @@ impl Hand {
             return;
         }
         let failed = error.is_some();
-        self.asks.push(Ask {
-            id,
-            question,
-            error,
-            ..Ask::default()
-        });
+        // 問過的題還在讀時就送，讀回來的可能已經有這題
+        if !self.asks.iter().any(|a| a.id == id) {
+            self.asks.push(Ask {
+                id,
+                question,
+                error,
+                ..Ask::default()
+            });
+        }
         self.asking = false;
         if !failed {
             self.watch(id);
@@ -860,6 +863,8 @@ mod tests {
         ];
         h.loaded("1:a", past);
         assert_eq!(h.asks.iter().map(|a| a.id).collect::<Vec<_>>(), [7, 8, 9]);
+        h.sent("1:a", 9, "新的".into(), None);
+        assert_eq!(h.asks.len(), 3, "讀回來的已經有這題，不列兩次");
         assert_eq!(h.due(0), Some(9));
         assert_eq!(h.due(10), None, "問的時候不再問");
         let writing = AskStatus {

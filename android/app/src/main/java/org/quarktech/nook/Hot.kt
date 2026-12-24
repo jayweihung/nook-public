@@ -107,9 +107,9 @@ internal class Hot(private val act: NookActivity) {
     /** 不連網的動作：馬上做、重畫 */
     private fun go(name: String, vararg kv: Pair<String, Any>) = take(JSONObject(NativeNook.trendDo(op(name, *kv)))).also { fill(); act.hotBadge() }
 
-    private fun online(name: String, vararg kv: Pair<String, Any>, done: (JSONObject) -> Unit = {}) {
+    private fun online(name: String, vararg kv: Pair<String, Any>, on: java.util.concurrent.Executor = net, done: (JSONObject) -> Unit = {}) {
         val (o, e) = op(name, *kv) to epoch
-        net.execute {
+        on.execute {
             val j = JSONObject(NativeNook.trendDo(o))
             act.ui.post {
                 if (act.isDestroyed || e != epoch || !act.signedIn) return@post
@@ -121,10 +121,17 @@ internal class Hot(private val act: NookActivity) {
 
     private val flushSoon = Runnable { online("flush") }
 
-    private fun load() {
-        if (loading) return
-        loading = true; fill()
-        online("load", "here" to (act.tab == 3 && tab == "hot")) { loading = false; asked.removeAll(noPic); noPic.clear() }
+    private var loads = 0
+
+    /** again：使用者按的，前面那次卡著也重拿，不排在它後面 */
+    private fun load(again: Boolean = false) {
+        if (loading && !again) return
+        val n = ++loads
+        loading = true; act.wait("hot"); fill()
+        online("load", "here" to (act.tab == 3 && tab == "hot"), on = if (again) act.load else net) {
+            if (n == loads) loading = false
+            asked.removeAll(noPic); noPic.clear()
+        }
     }
 
     /** 打開熱門頁：之前看過的畫淡、側欄數字歸零；太久沒拿就重拿 */
@@ -262,7 +269,7 @@ internal class Hot(private val act: NookActivity) {
         // 分頁、狀態、提示、深入查都在清單最上面，跟著捲
         tops[tab]!!.apply {
             removeAllViews()
-            addView(act.topBar(*tabs.toTypedArray(), pad, act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { load() }))
+            addView(act.topBar(*tabs.toTypedArray(), pad, act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { load(true) }))
             status = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(40); setPadding(dp(16), 0, dp(6), 0) }.also { x -> addView(x) }
             notices = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), 0, dp(12), 0) }.also { x -> addView(x) }
             if (tab == "reports") addView(askRow())
@@ -347,7 +354,7 @@ internal class Hot(private val act: NookActivity) {
             col(if (off.any { it.optString("level") == "bad" }) R.color.bad else R.color.warn), 12f,
         ))
         // 叫家裡的 Mac 現在抓；↻ 只是重拿網站上的
-        if (!s.optBoolean("running")) box.addView(bare("現在更新") { loading = true; fillStatus(); online("run") { loading = false } })
+        if (!s.optBoolean("running")) box.addView(bare("現在更新") { loading = true; act.wait("hot"); fillStatus(); online("run") { loading = false } })
     }
 
     /** 橫著捲的一排；重填時捲到哪留著 */
@@ -369,7 +376,8 @@ internal class Hot(private val act: NookActivity) {
     private fun fillHead(h: LinearLayout, o: JSONObject) {
         h.removeAllViews()
         val note = { s: String, c: Int -> h.addView(text(s, 13f, c).apply { setTextIsSelectable(true); setPadding(dp(16), dp(2), dp(16), dp(4)) }) }
-        str(o, "note")?.let { note(it, col(R.color.warn)) }
+        if (loading) h.addView(act.say("hot", "載入中…", quiet = true) { load(true) }) // 狀態列已經寫「載入中」，等久了才出聲
+        else str(o, "note")?.let { h.addView(act.say("hot", it) { load(true) }) }
         val d = deep()?.takeIf { tab == "reports" || tab == "hot" && it.optBoolean("mine") }
         d?.let { note(it.optString("text"), col(if (it.optBoolean("red")) R.color.warn else R.color.muted)) }
         if (tab == "reports") askGo?.let { busy(it, d != null && !d.optBoolean("red"), if (d != null && !d.optBoolean("red")) "查詢中" else "深入查") }

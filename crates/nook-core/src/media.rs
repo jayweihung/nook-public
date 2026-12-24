@@ -285,9 +285,8 @@ impl Lesson {
             .iter_mut()
             .filter_map(|t| t.illustration.as_mut())
         {
-            if !i.svg.as_deref().is_some_and(crate::wiki::safe_svg) {
-                i.svg = None;
-            }
+            i.svg = i.svg.take().filter(|s| crate::wiki::safe_svg(s));
+            i.svg = i.svg.take().map(|s| crate::wiki::xml_mark(&s));
         }
     }
 
@@ -349,7 +348,8 @@ where
 }
 
 /// 單字圖（wiki 整理 agent 畫的 `<svg data-illustration>`，自帶背景、不換主題色）：
-/// title 是「詞：一句話記憶點」、desc 是圖畫了什麼；svg 是 None 就只顯示 title
+/// title 是「詞：一句話記憶點」、desc 是圖畫了什麼；svg 是 None 就只顯示 title。
+/// 沒有 svg 的詞，後端可能給一張 AI 畫的去背貼圖 image（`/static/….webp`，[`crate::api::Client::lesson_paint`] 拿）
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Illustration {
     #[serde(default)]
@@ -358,6 +358,18 @@ pub struct Illustration {
     pub desc: String,
     #[serde(default)]
     pub svg: Option<String>,
+    #[serde(default)]
+    pub image: Option<String>,
+}
+
+impl Illustration {
+    /// 圖底下那行；貼圖的 title 只是「詞：中文」，卡片上已經有，改說是 AI 畫的
+    pub fn cap(&self) -> Option<&str> {
+        match self.image {
+            Some(_) => Some("AI 畫的"),
+            None => Some(self.title.as_str()).filter(|c| !c.is_empty()),
+        }
+    }
 }
 
 /// 重點句、詞的例句（例句的英文欄位叫 sentence）：英文、中文；start／end 是這集的秒數（解不出是 None，不能點）
@@ -1430,7 +1442,8 @@ mod tests {
                "illustration":{"title":"cat：貓","desc":"一隻貓","svg":"<svg viewBox=\"0 0 480 300\"><rect/></svg>"}},
               {"word":"dog","pos":"n.","zh":"狗","example":{"zh":"缺英文"},
                "illustration":{"title":"dog：狗","desc":"","svg":"<svg onload=\"x()\"><script/></svg>"}},
-              {"word":"cow","example":null,"illustration":null}],
+              {"word":"cow","example":null,"illustration":null},
+              {"word":"cup","illustration":{"title":"cup：杯子","desc":"AI 畫的示意圖：杯子","svg":null,"image":"/static/c.webp","ai":true}}],
             "key_sentences":[{"en":"Hi.","zh":"嗨。","audio":null,"start":1.25,"end":2,"notes":["n"]},
               {"en":"No time.","zh":null,"start":null},{"en":"Bad.","start":-1},{"zh":"壞的一筆"}],
             "grammar":[{"title":"G","body":"**b**"}],"discussion":["Q1?"],"discussion_ask":"你呢？"}"#,
@@ -1444,6 +1457,9 @@ mod tests {
         assert_eq!(ill(1).unwrap().svg, None);
         assert_eq!(ill(1).unwrap().title, "dog：狗");
         assert_eq!(ill(2), None);
+        assert_eq!(ill(0).unwrap().cap(), Some("cat：貓"));
+        assert_eq!(ill(3).unwrap().image.as_deref(), Some("/static/c.webp"));
+        assert_eq!(ill(3).unwrap().cap(), Some("AI 畫的"));
         let ex = l.vocab[0].example.as_ref().unwrap();
         assert_eq!((ex.en.as_str(), ex.start_ms()), ("A cat.", Some(3500)));
         assert_eq!(l.vocab[1].example, None);

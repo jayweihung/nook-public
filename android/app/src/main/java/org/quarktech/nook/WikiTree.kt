@@ -50,7 +50,7 @@ internal class WikiTree(private val act: NookActivity) {
     }
 
     /** 只放上次存的，不連網：頁還沒到，左欄先有東西 */
-    fun last(done: (JSONObject?) -> Unit) {
+    private fun last(done: (JSONObject?) -> Unit) {
         if (rows != null) return
         val e = epoch
         act.load.execute {

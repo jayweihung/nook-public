@@ -268,8 +268,8 @@ internal class Lesson(private val act: NookActivity) {
         act.ui.postDelayed(handTick, v.optLong("handIn"))
     }
 
-    /** 送問題不排在 net：存進度卡住時照樣送得出去（同聽寫） */
-    private fun hand(q: String?) = work({ NativeNook.lessonHand(q) }, if (q != null) act.load else net) { v ->
+    /** 問過的題、送問題、等老師答都不排在 net：存進度卡住時照樣用得了（同聽寫） */
+    private fun hand(q: String?) = work({ NativeNook.lessonHand(q) }, act.load) { v ->
         if (!v.has("at")) return@work
         // 這段時間翻了張：整頁重畫；同一張只換舉手那一塊
         if (v.optInt("at") != drawnAt) return@work show(v)

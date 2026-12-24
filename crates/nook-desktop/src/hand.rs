@@ -1,6 +1,7 @@
 //! 上課黑板下面的「舉手問老師」（#643）：這張問過的每一題、送出一題、盯著老師邊想邊寫到答完。
 //! 規則和 API 在 nook_core::hand（跟手機、網頁同一套），這裡只管計時、輸入框和畫。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -26,6 +27,12 @@ use crate::{ui, Root};
 
 /// 多久看一次該不該問進度（真正多久問一次由 Hand::due 管）
 const TICK_MS: u64 = 250;
+/// 每次聽寫一個號碼，離開再進同一堂也不重來：上一次晚到的結果不會被當成這次的
+fn next_hear() -> u64 {
+    static N: AtomicU64 = AtomicU64::new(1);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
 /// 念答案時多久看一次念到哪句
 const SAY_MS: u64 = 200;
 
@@ -340,7 +347,7 @@ impl Root {
     fn hand_talk_down(&mut self, cx: &mut Context<Self>) {
         if let Some(s) = (self.classroom.seat.as_mut()).filter(|s| s.hand_hearing) {
             s.hand_hearing = false;
-            s.hand_hears += 1;
+            s.hand_hears = next_hear();
             return cx.notify();
         }
         let busy = |s: &Seat| s.hand_rec.is_some() || s.hand.asking;
@@ -365,7 +372,7 @@ impl Root {
             return;
         };
         s.hand_hearing = true;
-        s.hand_hears += 1;
+        s.hand_hears = next_hear();
         let (tutor, key, hears) = (s.tutor.clone(), s.hand.key.clone(), s.hand_hears);
         cx.notify();
         cx.spawn(async move |this, cx| {
