@@ -13,8 +13,8 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Disableable, IconName, Sizable};
 use gpui_kit::{
     div, img, prelude::*, rgb, rgba, Animation, AnimationExt, AnyElement, Context, Entity,
-    FontWeight, HighlightStyle, Image, ImageFormat, ImageSource, MouseMoveEvent, ObjectFit,
-    ScrollHandle, SharedString, StyledText, Subscription,
+    FontWeight, HighlightStyle, Image, ImageFormat, ImageSource, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, ScrollHandle, SharedString, StyledText, Subscription,
 };
 use nook_core::api::{ApiError, Client, Result as ApiResult};
 use nook_core::cache::BookKind;
@@ -30,6 +30,7 @@ use nook_core::seat::{
 
 use crate::deep::{self, Deep};
 use crate::media::BLEED;
+use crate::spin;
 use crate::stage::{corner, BESIDE_W};
 use crate::theme::{px, tx, Tokens};
 use crate::voice::{Recorder, Speaker};
@@ -182,6 +183,7 @@ impl Root {
 
     /// 這張和下一張畫好的點陣圖（後端給網址）：還沒有就去拿；拿不到的，翻回來再拿一次
     fn seat_paint(&mut self, cx: &mut Context<Self>) {
+        self.spin_load(cx);
         let (Some(api), Some(s)) = (self.api.clone(), self.classroom.seat.as_mut()) else {
             return;
         };
@@ -250,6 +252,7 @@ impl Root {
         self.classroom.seat = None;
         self.classroom.anim = None;
         self.classroom.ask_natasha = false;
+        self.spin_close(cx);
         cx.notify();
     }
 
@@ -992,6 +995,16 @@ impl Root {
                     r.deep_look(ev.position, w, cx);
                 }))
             })
+            // 拖著模型轉：滑鼠跑出那一格也照樣跟
+            .when(self.spin_held(), |d| {
+                d.on_mouse_move(cx.listener(|r, ev: &MouseMoveEvent, _, cx| {
+                    r.spin_drag(ev.position, ev.dragging(), cx);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|r, _, _, cx| r.spin_grab(None, cx)),
+                )
+            })
             .child(self.seg_bar(s, t, cx))
             .child(page)
             // 只有最下面這一段讓給老師：字幕、舉手那列就在她旁邊
@@ -1189,6 +1202,7 @@ impl Root {
                     .child(format!("（圖：{w}）")),
             );
         }
+        b = b.children((slide.prop.as_ref()).map(|p| self.spin_view(p, &c, cx)));
         b = b.children(slide.anim.clone().map(|a| {
             div()
                 .flex()
@@ -1230,6 +1244,47 @@ impl Root {
                 .children(self.voice_note(c.faint))
         }))
         .into_any_element()
+    }
+
+    /// 可以轉的立體模型，下面寫它是什麼、怎麼轉（模型上沒印「AI 做的」，這裡要寫）
+    fn spin_view(&self, p: &lesson::Prop, c: &Board, cx: &mut Context<Self>) -> AnyElement {
+        let spin = self.classroom.spin.as_ref();
+        let small = |s: String| div().text_size(tx(13.)).text_color(rgb(c.faint)).child(s);
+        if spin.is_some_and(|s| s.lost) {
+            return small("（立體模型拿不到，翻到別張再翻回來會再試一次）".into())
+                .into_any_element();
+        }
+        let shown = spin.and_then(|s| s.frame());
+        let ready = shown.is_some();
+        let how = if ready {
+            "按住拖著轉"
+        } else {
+            "載入中…"
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .id("seat-spin")
+                    .flex_none()
+                    .size(px(spin::SIZE))
+                    .rounded(px(10.))
+                    .bg(rgb(nook_draw::avatar::prop::PAPER))
+                    .when(ready, |d| {
+                        d.cursor_grab().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|r, ev: &MouseDownEvent, _, cx| {
+                                r.spin_grab(Some(ev.position), cx);
+                                cx.stop_propagation();
+                            }),
+                        )
+                    })
+                    .children(shown.map(|i| img(ImageSource::Render(i)).size_full())),
+            )
+            .child(small(format!("{}（{how}）", p.told())))
+            .into_any_element()
     }
 
     /// 選擇題：先標有把握／用猜的（可以不標），點選項立刻揭曉

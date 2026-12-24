@@ -36,7 +36,7 @@ use crate::picture::{self, Raw, Seen, Shot, Thumb};
 use crate::stage::{self, Stage};
 use crate::theme::{self, px, tx, Tokens};
 use crate::voice::{Recorder, Speaker};
-use crate::{late, ui, Root, Section};
+use crate::{askpick, late, ui, Root, Section};
 
 /// 我這邊的 `from`（只在畫面上分左右用）
 const ME: &str = "me";
@@ -360,7 +360,7 @@ impl Root {
     }
 
     /// Natasha 要連後端都從這裡拿（tests/natasha_kept.rs 檢查這個檔沒有直接用 `self.api` 連的）
-    fn natasha_api(&self) -> Option<Arc<Client>> {
+    pub(crate) fn natasha_api(&self) -> Option<Arc<Client>> {
         match self.natasha_kept() {
             Some(_) => None,
             None => self.api.clone(),
@@ -483,7 +483,8 @@ impl Root {
     /// 對話串上方的「在聊：…」
     fn natasha_topic_label(&self) -> String {
         natasha::topic_label(self.natasha.topic.as_deref(), |kind, key| match kind {
-            "chip" => self.chip_example_title(key),
+            "chip" => (self.chip_example_title(key))
+                .or_else(|| (key == nook_core::journey::EXAMPLE).then(|| "一顆晶片的旅程".into())),
             "wiki" => self.wiki_title_of(key),
             "book" => (self.reading.as_ref())
                 .filter(|b| b.id.to_string() == key)
@@ -585,6 +586,7 @@ impl Root {
                 if let Some(c) = at {
                     s.screen = "chip";
                     s.chip = Some(c);
+                    s.visible = (self.jr_seen().filter(|_| full)).unwrap_or_default();
                 }
             }
             // 上課中：哪位老師、哪一張、講到第幾句（課的內容後端照 id 讀）
@@ -613,17 +615,21 @@ impl Root {
 
     /// 晶片原始碼的「請 Natasha 解釋」：選了行就講那一行附近，沒選講整個檔；內容跟著 chip_at 送
     pub(crate) fn natasha_explain_chip(&mut self, cx: &mut Context<Self>) {
-        if self.natasha_kept().is_some() {
-            // 欄裡寫著為什麼不送、要放行按哪裡
-            self.natasha_show();
-            return cx.notify();
-        }
         let Some(at) = self.chip_at() else { return };
         let ask = match at.line {
             Some(l) => format!("解釋 {} 第 {l} 行附近在做什麼", at.file),
             None => format!("解釋 {} 這個檔在做什麼", at.file),
         };
+        self.natasha_ask_chip(ask, cx);
+    }
+
+    /// 晶片頁替我問一句：畫面上的東西照 [`Root::seeing`] 帶
+    pub(crate) fn natasha_ask_chip(&mut self, ask: String, cx: &mut Context<Self>) {
         self.natasha_show();
+        if self.natasha_kept().is_some() {
+            // 欄裡寫著為什麼不送、要放行按哪裡
+            return cx.notify();
+        }
         self.natasha_open(cx);
         let seeing = self.seeing(cx);
         self.natasha_say_with(ask, seeing, Vec::new(), cx);
@@ -661,6 +667,22 @@ impl Root {
 
     /// 影片頁的「問這支影片」：打開右欄、游標放進輸入框；播到哪、那一段字幕由 [`Root::seeing`] 帶
     pub(crate) fn natasha_ask_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.natasha_focus(window, cx);
+    }
+
+    /// 選了字按「講解」：直接問這一句
+    pub(crate) fn natasha_ask(&mut self, text: String, cx: &mut Context<Self>) {
+        self.natasha_show();
+        self.natasha_open(cx);
+        self.natasha_say(text, cx);
+    }
+
+    /// 接在輸入框原本的字後面，下次畫的時候放進去
+    pub(crate) fn natasha_type(&mut self, text: String) {
+        self.natasha.unsaid.get_or_insert_default().push_str(&text);
+    }
+
+    pub(crate) fn natasha_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.natasha_show();
         let q = self.natasha_input(window, cx);
         q.update(cx, |q, cx| q.focus(window, cx));
@@ -1561,6 +1583,7 @@ impl Root {
         // 在對話串裡選字：不是 Wiki 頁上選的
         let unpick = cx.listener(|r, e, window, cx| {
             r.wiki_unpick();
+            r.ask_pick_down(askpick::From::Talk, e);
             // 她自己那頁沒有別欄
             if r.section != Section::Natasha {
                 Pane::Hers.press(e, window, cx);
@@ -1714,7 +1737,43 @@ impl Root {
                     .child(l.clone()),
             );
         }
-        list.into_any_element()
+        let below = n.scroll.max_offset().y + n.scroll.offset().y;
+        let newest = (n.away && below > px(120.)).then(|| {
+            div()
+                .absolute()
+                .bottom(px(8.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    Button::new("natasha-newest")
+                        .small()
+                        .rounded(ButtonRounded::Size(px(14.)))
+                        .icon(IconName::ArrowDown)
+                        .label("到最新")
+                        .shadow_md()
+                        .on_click(cx.listener(|r, _, _, cx| r.natasha_newest(cx))),
+                )
+        });
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(list)
+            .children(newest)
+            .into_any_element()
+    }
+
+    /// 往上翻舊話時按「到最新」：回到最下面，接著照常跟著新的字捲。
+    /// 正在重念以前那則時只到最下面，不跟：跟了會馬上被拉回那則
+    fn natasha_newest(&mut self, cx: &mut Context<Self>) {
+        let last = self.natasha.lines.len().saturating_sub(1);
+        self.natasha.away = self.natasha_reading().is_some_and(|(line, _)| line < last);
+        self.natasha.scroll.scroll_to_bottom();
+        cx.notify();
     }
 
     /// `w` 寬的一塊（整頁或右欄）：對話是主角、用整個寬度；人物像直播主站在右下角，不擋字（站長 #1050）。

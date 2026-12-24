@@ -20,8 +20,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::text::TextViewStyle;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
-    div, prelude::*, relative, rems, rgb, AnyElement, Context, Div, Entity, FontWeight, Overflow,
-    Rems, ScrollHandle, SharedString, StyleRefinement, Subscription, Window,
+    div, prelude::*, relative, rems, rgb, AnyElement, Context, Div, Entity, FontWeight,
+    MouseDownEvent, Overflow, Rems, ScrollHandle, SharedString, StyleRefinement, Subscription,
+    Window,
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::audio;
@@ -32,7 +33,7 @@ use nook_core::wiki_read;
 
 use self::peek::Peeks;
 use crate::theme::{px, tx, Tokens};
-use crate::{late, split, ui, Root};
+use crate::{askpick, late, split, ui, Root};
 pub(crate) use tall::Body;
 
 /// 段落之間空多少
@@ -526,7 +527,7 @@ impl Root {
         (*slug == p.slug).then(|| text.clone())
     }
 
-    /// 記住頁上現在選的字（每次畫都看一次：gpui 沒有「選的字變了」的通知）；沒選了就清掉
+    /// 記住頁上現在選的字（每次畫都看一次：按全選、用鍵盤選的，元件不通知）；沒選了就清掉
     fn wiki_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let slug = (self.wiki_page_shown())
             .filter(|_| self.wiki.picking)
@@ -541,6 +542,7 @@ impl Root {
     pub(crate) fn wiki_unpick(&mut self) {
         self.wiki.picking = false;
         self.wiki.picked = None;
+        self.ask_pick = None;
     }
 
     /// 給 Natasha 的 visible：搜尋結果的標題，首頁是左欄探索樹看得到的列
@@ -1364,7 +1366,10 @@ impl Root {
         div()
             .flex_1()
             .min_h_0()
-            .capture_any_mouse_down(cx.listener(|r, _, _, _| r.wiki.picking = true))
+            .capture_any_mouse_down(cx.listener(|r, e: &MouseDownEvent, _, _| {
+                r.wiki.picking = true;
+                r.ask_pick_down(askpick::From::Wiki, e);
+            }))
             .child(body.view(
                 "wiki-page",
                 (&self.wiki.scroll, &self.wiki.tall),

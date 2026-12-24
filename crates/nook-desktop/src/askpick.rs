@@ -1,0 +1,163 @@
+//! 選好一段字放開後，旁邊跳出的小鈕：請 Natasha 講解、拿這段去問她。
+//! Wiki 內文、她的回答、聽力教材的文法說明用（按下時叫 [`Root::ask_pick_down`]）；閱讀器裡的書自己有一排。
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::base::{ElementExt as _, TextSelection};
+use gpui_kit::component::{button::*, Sizable as _};
+use gpui_kit::{
+    anchored, canvas, deferred, div, point, prelude::*, rgb, Context, DispatchPhase, MouseButton,
+    MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Window,
+};
+
+use crate::theme::{px, Tokens};
+use crate::Root;
+
+/// 帶進一句話裡的字最多幾個：她的回答本來就在對話串裡，不用整段再送一次
+const QUOTE_MAX: usize = 300;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum From {
+    /// 選的字另外放在 wiki.selection
+    Wiki,
+    /// 選的字寫進問的那句
+    Talk,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AskPick {
+    /// 按下、放開滑鼠的地方（視窗座標）
+    at: Point<Pixels>,
+    from: From,
+}
+
+/// 引用的那段：併成一行、太長的截掉
+fn quote(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(QUOTE_MAX) {
+        Some((i, _)) => format!("「{}…」", &line[..i]),
+        None => format!("「{line}」"),
+    }
+}
+
+impl Root {
+    pub(crate) fn ask_pick_down(&mut self, from: From, e: &MouseDownEvent) {
+        self.ask_down = (e.button == MouseButton::Left).then_some(AskPick {
+            at: e.position,
+            from,
+        });
+    }
+
+    /// 放開滑鼠：拖過一段、或點兩下選了字，就在旁邊放小鈕。只點一下的不算（按鈕、連結）
+    pub(crate) fn ask_pick_up(
+        &mut self,
+        e: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(down) = self.ask_down.take() else {
+            return;
+        };
+        let at = e.position;
+        let dragged = (at - down.at).magnitude() > 3.;
+        if !(dragged || e.click_count > 1) || self.natasha_api().is_none() {
+            return;
+        }
+        // 點兩下選的字，畫過一次才算得出來
+        cx.on_next_frame(window, move |r, window, cx| {
+            if !TextSelection::selected_text(window, cx).trim().is_empty() {
+                r.ask_pick = Some(AskPick { at, ..down });
+                cx.notify();
+            }
+        });
+    }
+
+    fn ask_pick_close(&mut self, cx: &mut Context<Self>) {
+        if self.ask_pick.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn ask_pick_go(&mut self, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(AskPick { from, .. }) = self.ask_pick.take() else {
+            return;
+        };
+        let text = TextSelection::selected_text(window, cx);
+        cx.notify();
+        if text.trim().is_empty() {
+            return;
+        }
+        match (from, explain) {
+            (From::Wiki, true) => self.natasha_explain_wiki(text, cx),
+            // 選的字還留在頁上，下一句會帶
+            (From::Wiki, false) => self.natasha_focus(window, cx),
+            (From::Talk, true) => self.natasha_ask(format!("講解這段：{}", quote(&text)), cx),
+            (From::Talk, false) => {
+                self.natasha_type(quote(&text));
+                self.natasha_focus(window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn ask_pick_view(
+        &self,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let at = self.ask_pick?.at;
+        let me = cx.entity().downgrade();
+        let btn =
+            |id, label: &'static str, explain| {
+                Button::new(id).ghost().small().label(label).on_click(
+                    cx.listener(move |r, _, window, cx| r.ask_pick_go(explain, window, cx)),
+                )
+            };
+        let bar = div()
+            .occlude()
+            .flex()
+            .gap(px(2.))
+            .p(px(3.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(t.line))
+            .bg(rgb(t.card))
+            .shadow_md()
+            .on_mouse_down_out(cx.listener(|r, _, _, cx| r.ask_pick_close(cx)))
+            .child(btn("ask-pick-explain", "講解", true))
+            .child(btn("ask-pick-ask", "問 Natasha", false).icon(Lucide::MessageCircle))
+            // 捲動了字就不在這裡了
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture {
+                                let _ = me.update(cx, |r, cx| r.ask_pick_close(cx));
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
+            // 按下去不清掉選的字（要在 occlude 裡面，不然按不到）
+            .keep_text_selection("ask-pick");
+        Some(deferred(
+            anchored()
+                .position(at + point(px(4.), px(12.)))
+                .snap_to_window_with_margin(px(8.))
+                .child(bar),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_one_line_and_cuts_long_text() {
+        assert_eq!(quote(" 折現率\n 變高 "), "「折現率 變高」");
+        let long = quote(&"字".repeat(QUOTE_MAX + 5));
+        assert_eq!(long, format!("「{}…」", "字".repeat(QUOTE_MAX)));
+    }
+}

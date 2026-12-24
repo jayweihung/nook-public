@@ -10,7 +10,7 @@ use std::path::Path;
 
 use wellen::{
     viewers, Hierarchy, LoadOptions, Signal, SignalRef, SignalSource, SignalValueRef, TimeTable,
-    VarRef, WellenError,
+    VarDirection, VarRef, VarType, WellenError,
 };
 
 /// 單檔上限（後端 7b 出的檔也照這個，#680）
@@ -226,8 +226,8 @@ pub struct Wave {
     source: SignalSource,
     tt: TimeTable,
     loaded: HashMap<SignalRef, Signal>,
-    /// SigId → (wellen 的訊號、名字、位元寬)
-    sigs: Vec<(SignalRef, String, u32)>,
+    /// SigId → (wellen 的訊號、名字、位元寬、在樹上的哪個變數)
+    sigs: Vec<(SignalRef, String, u32, VarRef)>,
     tree: Vec<Module>,
     scale: Option<Scale>,
 }
@@ -318,8 +318,35 @@ impl Wave {
         self.scale
     }
 
+    /// 板子（crate::board）配零件要看的：哪一條、宣告成什麼、方向（VCD 沒有方向，是 Unknown）
+    pub(crate) fn pin(&self, id: SigId) -> Option<(SignalRef, VarType, VarDirection)> {
+        let (r, .., v) = self.sigs.get(id)?;
+        let v = &self.h[*v];
+        Some((*r, v.var_type(), v.direction()))
+    }
+
+    pub(crate) fn width(&self, id: SigId) -> u32 {
+        self.sigs.get(id).map_or(0, |s| s.2)
+    }
+
+    /// `t` 那一刻每一位的值（0、1、x、z，高位在前）；要先 [`Self::load`]，那時還沒有值是 None
+    pub(crate) fn bits_at(&self, id: SigId, t: u64) -> Option<String> {
+        let s = self.loaded.get(&self.sigs.get(id)?.0)?;
+        let ix = s.time_indices();
+        let time = |i: usize| self.tt[ix[i] as usize];
+        let i = first_ge(0, ix.len(), t.saturating_add(1), &time).checked_sub(1)?;
+        match s.data().get_value_at(i) {
+            SignalValueRef::BitVec(b) => {
+                let mut v: Vec<char> = b.iter_lsb_to_msb().map(|x| bit_char(u8::from(x))).collect();
+                v.reverse();
+                Some(v.into_iter().collect())
+            }
+            _ => None,
+        }
+    }
+
     /// 只載入用到的訊號；載入過的留著，取消勾選再勾回來不用重讀
-    fn load(&mut self, ids: &[SigId]) -> Result<(), String> {
+    pub(crate) fn load(&mut self, ids: &[SigId]) -> Result<(), String> {
         let mut want: Vec<SignalRef> = ids
             .iter()
             .filter_map(|&i| self.sigs.get(i))
@@ -355,7 +382,7 @@ impl Wave {
             .filter_map(|(k, &i)| {
                 Some((radix.get(k).copied().unwrap_or_default(), self.sigs.get(i)?))
             })
-            .map(|(rx, (r, name, width))| {
+            .map(|(rx, (r, name, width, _))| {
                 let s = self.loaded.get(r);
                 let n = s.map_or(0, |s| s.time_indices().len());
                 let time = |i: usize| s.map_or(0, |s| tt[s.time_indices()[i] as usize]);
@@ -535,15 +562,15 @@ impl Wave {
 /// 一個模組直接底下的訊號，編號接著 `sigs` 往下排；沒有訊號就不列
 fn module(
     h: &Hierarchy,
-    sigs: &mut Vec<(SignalRef, String, u32)>,
+    sigs: &mut Vec<(SignalRef, String, u32, VarRef)>,
     path: String,
     vars: impl Iterator<Item = VarRef>,
 ) -> Option<Module> {
     let signals: Vec<SigInfo> = vars
-        .map(|v| {
-            let v = &h[v];
+        .map(|r| {
+            let v = &h[r];
             let (name, width) = (v.name(h).to_string(), v.length(h).unwrap_or(0));
-            sigs.push((v.signal_ref(), name.clone(), width));
+            sigs.push((v.signal_ref(), name.clone(), width, r));
             SigInfo {
                 id: sigs.len() - 1,
                 name,
@@ -574,6 +601,15 @@ fn bit01(b: u8) -> Option<u8> {
         0 | 7 => Some(0),
         1 | 4 => Some(1),
         _ => None,
+    }
+}
+
+fn bit_char(b: u8) -> char {
+    match (bit01(b), b) {
+        (Some(0), _) => '0',
+        (Some(_), _) => '1',
+        (None, 3) => 'z',
+        _ => 'x',
     }
 }
 

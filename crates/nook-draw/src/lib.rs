@@ -6,11 +6,15 @@ pub mod stats;
 
 pub mod wiki_chart;
 
+pub mod board;
+
 pub mod wave;
 
+pub mod flow;
 pub mod gds;
 pub mod gds_image;
 
+pub mod play;
 pub mod scene;
 pub mod sch;
 

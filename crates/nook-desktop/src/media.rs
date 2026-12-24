@@ -37,7 +37,7 @@ use nook_core::media::{
 use nook_core::natasha::VISIBLE_MAX;
 
 use crate::theme::{self, px, tx, Tokens};
-use crate::{late, now_ms, ui, web, Root, Section, OPENING};
+use crate::{askpick, late, now_ms, ui, web, Root, Section, OPENING};
 
 /// 單字的 AI 貼圖（去背）墊的淺色底，深淺主題都一樣
 const STICKER_BG: u32 = 0xf4f1ea;
@@ -2629,6 +2629,9 @@ impl Root {
                 )
                 .size_full(),
             )
+            .capture_any_mouse_down(
+                cx.listener(|r, e, _, _| r.ask_pick_down(askpick::From::Talk, e)),
+            )
             .into_any_element()
         };
         div()
@@ -2926,6 +2929,9 @@ impl Root {
             .flex_col()
             .gap(px(8.))
             .pb(px(16.))
+            .capture_any_mouse_down(
+                cx.listener(|r, e, _, _| r.ask_pick_down(askpick::From::Talk, e)),
+            )
             .when(!summary.is_empty(), |d| {
                 d.child(head("摘要"))
                     .children(summary.lines().map(|x| para(x.to_owned())))

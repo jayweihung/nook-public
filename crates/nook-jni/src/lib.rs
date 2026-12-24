@@ -32,11 +32,14 @@ mod chip;
 mod classroom;
 mod deep;
 mod find;
+mod hold;
+mod journey;
 mod lesson;
 mod links;
 mod media;
 mod natasha;
 mod podcast;
+mod prop;
 mod review;
 mod rich;
 mod study;
@@ -174,6 +177,7 @@ pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
     drop(g);
     if !same {
         chip::forget(); // 換帳號：上一個帳號開的範例不留
+        journey::forget();
         lesson::forget(); // 同一把再設一次（Activity 重建）時，上到一半的課留著
     }
     if out {
@@ -850,6 +854,7 @@ pub fn sign_out() -> Option<String> {
     let api = API.write().unwrap_or_else(|e| e.into_inner()).take();
     natasha::stop_models();
     lesson::forget();
+    journey::forget();
     let errs: Vec<String> = [
         trend::forget(),
         nook_core::sign_out(api.as_deref(), CACHE.get(), chip::dir()).err(),

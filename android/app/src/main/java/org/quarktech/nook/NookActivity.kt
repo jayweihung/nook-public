@@ -1673,8 +1673,8 @@ class NookActivity : Activity() {
                 val w = wikiWeb
                 if (tab == 2) refresh()
                 if (j.has("html")) w?.loadUrl(wikiAt())
-                // 接回來的那頁開不了（改名、刪掉了）：照平常第一次進 Wiki
-                else if (wiki == null && !start) { wikiTrail.clear(); return@post openWiki("", false, start = true) }
+                // 接回來的那頁開不了（改名、刪掉了）：照平常第一次進 Wiki。從別的分頁點連結來的不換：留著說明，返回就回那裡
+                else if (wiki == null && !start && wikiFrom < 0) { wikiTrail.clear(); return@post openWiki("", false, start = true) }
             }
         }
     }

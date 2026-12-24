@@ -70,6 +70,12 @@ internal class Chip(private val act: NookActivity) {
     /** 拿一次加一：按了「再試一次」，卡住的那次晚回來不蓋掉 */
     private var asks = 0
     private var wave: WaveImg? = null
+    /** 波形上面會亮的板子（#1147）；收起來、接不出板子是 null */
+    private var board: BoardImg? = null
+    /** 按一次播放加一；0 是沒在播 */
+    private var playing = 0
+    private var plays = 0
+    private var playKey: ImageView? = null
     /** 原始碼那塊字（seenLines 量看到哪） */
     private var code: TextView? = null
     /** code 畫的是哪一份：同一份重畫（打開 Natasha、換步失敗）捲到哪留著 */
@@ -86,20 +92,26 @@ internal class Chip(private val act: NookActivity) {
     private fun dp(n: Int) = act.dp(n)
     private fun text(s: String, size: Float, c: Int, bold: Boolean = false) = act.text(s, size, c, bold)
 
-    val shown get() = doc?.optString("kind")?.let { it != "none" } == true
+    /** 一顆晶片的旅程（#1148）：清單最上面那塊和十二站的頁 */
+    private val journey = Journey(act)
+    /** 開著一個檔 */
+    private val opened get() = doc?.optString("kind")?.let { it != "none" } == true
+    /** 不在清單上：開著檔或十二站 */
+    val shown get() = opened || journey.shown
 
     fun reset() {
-        epoch++; list = null; note = null; doc = null; busy = null; wave = null; code = null; drawn = null; picked = null
-        box.setText("")
+        epoch++; list = null; note = null; doc = null; busy = null; wave = null; board = null; playing = 0; code = null; drawn = null; picked = null
+        box.setText(""); journey.reset()
     }
 
-    /** 回清單；還在下載別步的作廢（Rust 會回 stale），「下載、打開中…」也收掉 */
+    /** 十二站沒開著檔就退那一頁。回清單；還在下載別步的作廢（Rust 會回 stale），「下載、打開中…」也收掉 */
     fun back() {
-        busy = null
+        if (!opened) return journey.back()
+        busy = null; playing = 0
         got(NativeNook.chipDo("close", 0.0, 0.0))
     }
 
-    fun page(): View = if (shown) docView() else list()
+    fun page(): View = if (opened) docView() else if (journey.shown) journey.page() else list()
 
     // ---- 範例清單 ----
 
@@ -173,7 +185,7 @@ internal class Chip(private val act: NookActivity) {
     private fun list(): View {
         if (list == null && note == null && busy == null) load()
         val box0 = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(24)) }
-        val head = act.topBar(act.title("晶片"), act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { load() })
+        val head = act.topBar(act.title("晶片"), act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { journey.load(); load() })
         box0.addView(text("先從範例開始：每個範例分五步 SystemC 模型 → RTL → 波形 → 電路圖 → 版圖，點了下載到這支手機再打開。", 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) })
         (box.parent as? android.view.ViewGroup)?.removeView(box)
         box0.addView(box, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(4)) })
@@ -192,6 +204,7 @@ internal class Chip(private val act: NookActivity) {
                 box0.addView(act.sideRow(chips))
             }
         }
+        journey.today()?.let(box0::addView)
         busy?.let { box0.addView(if (it == "讀取中…") act.say("chip", it, calm && list != null) { load() } else opening(it)) }
         note?.let { box0.addView(act.say("chip", it) { load() }) }
         val secs = l?.optJSONArray("sections")
@@ -280,10 +293,10 @@ internal class Chip(private val act: NookActivity) {
                 if (j.has("error")) {
                     // 開著別步、或清單在就留在畫面上（下一次點開或返回時收掉），toast 幾秒就不見了；清單還沒拿到的照舊去拿
                     val why = "打不開：" + j.optString("error")
-                    if (shown || list != null) busy = why else act.toast(why)
+                    if (opened || list != null) busy = why else act.toast(why)
                     act.render(); return@post
                 }
-                doc = j
+                doc = j; playing = 0
                 str(j, "note")?.let(act::toast)
                 goto = line
                 picked = null
@@ -365,6 +378,9 @@ internal class Chip(private val act: NookActivity) {
         bar.addView(act.soft(if (sideOpen) "收起訊號" else "訊號") { if (wideNow()) { sideOpen = !sideOpen; act.render() } else pickDialog() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(4) })
         fillInfo()
         val img = WaveImg().also { wave = it }
+        val graphs = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        boardInto(graphs)
+        graphs.addView(img, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         val body = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
         body.addView(bar)
         if (sideOpen) {
@@ -374,16 +390,72 @@ internal class Chip(private val act: NookActivity) {
             fillSide()
             body.addView(LinearLayout(act).apply {
                 addView(ScrollView(act).apply { addView(list) }, LinearLayout.LayoutParams(dp(260), MATCH_PARENT))
-                addView(img, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                addView(graphs, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
             }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         } else {
             side = null
-            body.addView(img, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            body.addView(graphs, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         }
         body.addView(text("兩指捏合縮放・左右拖移動・上下拖捲列・點名字選列・點波形放游標", 12f, col(R.color.muted)).apply {
             setPadding(dp(16), dp(4), dp(16), dp(4)); maxLines = 2
         })
         return body
+    }
+
+    /** 板子開著嗎，記在這台 */
+    private var boardOpen: Boolean
+        get() = !prefs.getBoolean("board-off", false)
+        set(on) { prefs.edit().putBoolean("board-off", !on).apply() }
+
+    /** 會亮的板子：開關是輸入、燈是輸出，照游標那一刻亮；接不出板子的檔沒有這塊 */
+    private fun boardInto(into: LinearLayout) {
+        board = null; playKey = null
+        val names = doc?.optJSONObject("wave")?.optJSONArray("board") ?: return
+        if (names.length() == 0) return
+        val open = boardOpen
+        into.addView(LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), 0, dp(8), 0)
+            if (open) {
+                addView(act.iconButton(R.drawable.ic_skip_back, "板子回到開頭") { stop(); got(NativeNook.chipDo("board-first", 0.0, 0.0)) })
+                addView(act.iconButton(R.drawable.ic_chevron_left, "板子上一步") { stop(); got(NativeNook.chipDo("board-edge", 0.0, 0.0)) })
+                addView(act.iconButton(R.drawable.ic_play_fill, "播放板子") { play() }.also { playKey = it })
+                addView(act.iconButton(R.drawable.ic_chevron_right, "板子下一步") { stop(); got(NativeNook.chipDo("board-edge", 1.0, 0.0)) })
+            }
+            addView(text(if (open) "開關是輸入、燈是輸出" else "這個波形接得出會亮的板子", 12f, col(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(8), 0, dp(8), 0) },
+                LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(act.soft(if (open) "收起板子" else "打開板子") { stop(); boardOpen = !open; act.render() })
+        })
+        if (!open) return
+        val img = BoardImg().also { board = it }
+        img.contentDescription = "板子：" + (0 until names.length()).joinToString("、") { names.optString(it) }
+        // 零件多的在裡面捲，波形至少留一半
+        into.addView(object : ScrollView(act) {
+            override fun onMeasure(w: Int, h: Int) = super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(View.MeasureSpec.getSize(h) / 2, View.MeasureSpec.AT_MOST))
+        }.apply { addView(img) }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
+        playIcon()
+    }
+
+    private fun playIcon() = playKey?.run {
+        setImageResource(if (playing != 0) R.drawable.ic_pause_fill else R.drawable.ic_play_fill)
+        contentDescription = if (playing != 0) "暫停板子" else "播放板子"
+    }
+
+    private fun stop() { playing = 0; playIcon() }
+
+    /** 一步一步走：每步跳到板子上下一個有變化的地方，變化太多的檔一次跳一段（nook-core board.rs） */
+    private fun play() {
+        if (playing != 0) return stop()
+        val n = ++plays
+        playing = n; playIcon()
+        fun step(first: Boolean) {
+            if (playing != n) return
+            if (act.isDestroyed || board?.isShown != true) return stop()
+            val s = NativeNook.chipDo("board-play", if (first) 1.0 else 0.0, 0.0)
+            if (JSONObject(s).optBoolean("stop")) stop()
+            got(s)
+            if (playing == n) act.ui.postDelayed({ step(false) }, STEP_MS)
+        }
+        step(true)
     }
 
     /** 上面那排：時間窗、游標、幾條 */
@@ -517,13 +589,17 @@ internal class Chip(private val act: NookActivity) {
         drawing = true; again = false
         val d = act.resources.displayMetrics.density.toDouble()
         val (w, h, e) = Triple(v.width / d, v.height / d, epoch)
+        val b = board
+        val bw = (b?.width ?: 0) / d
         draw.execute {
-            val png = NativeNook.chipWave(w, h, d)
-            val bmp: Bitmap? = png?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            fun bmp(png: ByteArray?): Bitmap? = png?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+            val bmp = bmp(NativeNook.chipWave(w, h, d))
+            val lit = if (bw > 0) bmp(NativeNook.chipBoard(bw, d)) else null
             act.ui.post {
                 drawing = false
                 if (e != epoch || act.isDestroyed) return@post
                 if (bmp != null && wave === v) v.setImageBitmap(bmp)
+                if (lit != null && board === b) b?.setImageBitmap(lit)
                 // 畫的時候游標、時間窗動了（拖、捏）：上面那排跟著換
                 if (wave === v) fillInfo()
                 if (again) redraw()
@@ -578,7 +654,30 @@ internal class Chip(private val act: NookActivity) {
         }
     }
 
+    /** 板子的圖：寬是整欄、高照圖；點零件，下面的波形就選那一條 */
+    @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
+    private inner class BoardImg : ImageView(act) {
+        init {
+            adjustViewBounds = true
+            setBackgroundColor(BG)
+            minimumHeight = dp(80)
+            val d = act.resources.displayMetrics.density.toDouble()
+            val tap = GestureDetector(act, object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent) = true
+                override fun onSingleTapUp(e: MotionEvent): Boolean { got(NativeNook.chipDo("board-tap", e.x / d, e.y / d)); return true }
+            })
+            setOnTouchListener { _, e -> tap.onTouchEvent(e) }
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+            super.onSizeChanged(w, h, ow, oh)
+            if (w != ow) post { redraw() }
+        }
+    }
+
     companion object {
+        /** 播放時每一步停多久（同電腦版 chip/board.rs） */
+        const val STEP_MS = 450L
         /** NookActivity.TABS 裡的號碼 */
         const val TAB = 7
         const val OPEN_NOTE = "下載、打開中…"

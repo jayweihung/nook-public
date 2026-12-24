@@ -170,6 +170,13 @@ fn seeing_of(here: &Value, full: bool) -> Seeing {
                     ..Default::default()
                 })
             };
+            // 沒開檔、開著十二站（#1148）：那一串和看得到的都是旅程的
+            if out.chip.is_none() {
+                if let Some((at, say)) = crate::journey::seen() {
+                    out.chip = Some(at);
+                    out.visible = if full { say } else { vec![] };
+                }
+            }
             if out.chip.is_none() {
                 out.screen = "natasha";
             }
@@ -200,7 +207,8 @@ pub fn topic(here: &str) -> Value {
 
 fn label(t: Option<&str>) -> String {
     natasha::topic_label(t, |kind, key| match kind {
-        "chip" => crate::chip::title_of(key),
+        "chip" => crate::chip::title_of(key)
+            .or_else(|| (key == nook_core::journey::EXAMPLE).then(|| "一顆晶片的旅程".into())),
         "wiki" => crate::wiki::title_of(key),
         "book" => crate::book_title_of(key),
         "media" => crate::media::title_of(key).or_else(|| crate::trend::title_of(key)),

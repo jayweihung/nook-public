@@ -608,6 +608,10 @@ impl Root {
     /// 沒開檔就照左欄選的範例、設計（檔名填它先開的那個），都沒選是 None
     pub(crate) fn chip_where(&self) -> Option<(String, String)> {
         let Some(p) = self.chip.cur.as_ref().map(|d| d.path()) else {
+            if self.chip.jr.open {
+                let none = nook_core::natasha::NO_FILE;
+                return Some((nook_core::journey::EXAMPLE.into(), none.into()));
+            }
             if let Some(x) = self.ex_picked() {
                 return Some((x.seen_name().into_owned(), x.first_name().to_owned()));
             }
@@ -652,6 +656,9 @@ impl Root {
             ..Default::default()
         };
         let Some(doc) = self.chip.cur.as_ref() else {
+            if self.chip.jr.open {
+                return Some(at); // 看到哪一站寫在 visible
+            }
             let x = self.ex_picked();
             let files: Vec<String> = match x {
                 Some(x) => x.files.iter().map(|f| f.name.clone()).collect(),

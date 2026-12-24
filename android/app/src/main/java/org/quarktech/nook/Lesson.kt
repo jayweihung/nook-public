@@ -95,6 +95,11 @@ internal class Lesson(private val act: NookActivity) {
     private var pic: Pair<String, Bitmap>? = null
     /** 這張（第幾張）的景深：重畫黑板時不用再拿一次 */
     private var deep: Pair<Int, Deep>? = null
+    /** 最後領的編號：景深、立體模型各只留這一號的，別號的畫不出來了 */
+    private var deepNo = 0
+    private var spinNo = 0
+    /** 這張（第幾張）的立體模型；開不出來也記著，重畫黑板時不用再試，翻到別張再翻回來才再拿 */
+    private var spin: Pair<Int, Spin?>? = null
     /** 這張問過的題裡老師畫的圖（第幾題、多寬 → 圖；畫不出來是 null）：老師邊寫邊重畫時不用再畫一次 */
     private val askPics = HashMap<String, Bitmap?>()
     /** 舉手區（#643）：老師邊寫邊更新只重畫問過的那幾題；輸入列不動（焦點、打到一半的字都留著） */
@@ -169,7 +174,7 @@ internal class Lesson(private val act: NookActivity) {
         return if (v.optBoolean("paused")) v else NativeNook.lessonDo("pause", 0)?.let(::JSONObject) ?: v
     }
 
-    private fun begin(id: String?) { epoch++; film?.dismiss(); quiet(save, again, poll, talk, handTick); hush(); rec?.stop(true); rec = null; hearing = false; mute = null; still = false; tutor = id; j = null; note = null; pic = null; deep = null; askPics.clear(); drawnAt = -1; answer.clear(); handQ?.setText("") }
+    private fun begin(id: String?) { epoch++; film?.dismiss(); quiet(save, again, poll, talk, handTick); hush(); rec?.stop(true); rec = null; hearing = false; mute = null; still = false; tutor = id; j = null; note = null; pic = null; deep = null; spin = null; askPics.clear(); drawnAt = -1; answer.clear(); handQ?.setText("") }
 
     fun close() {
         begin(null)
@@ -212,7 +217,7 @@ internal class Lesson(private val act: NookActivity) {
         // 排隊時又按了「再試一次」：這次不用拿了，拿了會蓋掉正在上的
         work({ if (n == loads) NativeNook.lessonLoad(id) else "{}" }, if (again) act.load else net) {
             if (n != loads) return@work
-            pic = null; deep = null; drawnAt = -1
+            pic = null; deep = null; spin = null; drawnAt = -1
             // 接回來的這堂已經沒了：回課表
             if (still && it.optBoolean("gone")) { close(); act.toast("上次那堂課打不開了：${it.optString("error")}") } else take(stay(it))
         }
@@ -605,6 +610,7 @@ internal class Lesson(private val act: NookActivity) {
         // 同一張重畫（作答、翻開）捲到哪留著，換張從頭
         val keep = if (at == drawnAt) main?.scrollY ?: 0 else 0
         val fresh = at != drawnAt
+        if (fresh && spin?.second == null) spin = null
         if (fresh) askPics.clear()
         drawnAt = at; main = null; words = null; ctl = null; handBox = null; answerBox = null; handGo = null; handMic = null
         h.removeAllViews()
@@ -729,13 +735,16 @@ internal class Lesson(private val act: NookActivity) {
         background = act.round(16, ink("bg")).apply { if (!act.look.getBoolean("dark")) setStroke(dp(1), ink("rule")) }
         val pad = dp(if (wide) 22 else 16)
         setPadding(pad, pad, pad, pad); minimumHeight = dp(if (act.wide) 180 else 260)
-        if (wide && v.optBoolean("paint")) {
-            // 夠寬：畫好的圖放在字的右邊，跟標題、要點同一眼看完
+        val paint = v.optBoolean("paint")
+        val model = str(v, "prop")
+        fun LinearLayout.model() = model?.let { prop(this, it, v.optInt("at")) }
+        if (wide && (paint || model != null)) {
+            // 夠寬：畫好的圖（沒有圖就是立體模型）放在字的右邊，跟標題、要點同一眼看完
             addView(LinearLayout(act).apply {
-                addView(box(10).apply { write(this, v, wide, fresh) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.3f))
-                addView(box(6).apply { figure(this, v, wide) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(16) })
+                addView(box(10).apply { write(this, v, wide, fresh); if (paint) model() else figure(this, v, wide) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.3f))
+                addView(box(6).apply { if (paint) figure(this, v, wide) else model() }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(16) })
             })
-        } else { write(this, v, wide, fresh); figure(this, v, wide) }
+        } else { write(this, v, wide, fresh); figure(this, v, wide); model() }
         v.optJSONObject("anim")?.let { a ->
             addView(row(pill("播動畫", false) { playFilm(a) }))
             str(a, "caption")?.let { addView(text(it, 13f, ink("faint"))) }
@@ -867,24 +876,45 @@ internal class Lesson(private val act: NookActivity) {
         if (had != null) { img.setImageBitmap(had); return deepen(img, at, had) }
         figDraw(img, { NativeNook.lessonFigure(at, w, tall) }) { got ->
             img.minimumHeight = 0
-            if (got != null && drawnAt == at) pic = key to got
-            if (got != null) deepen(img, at, got)
+            if (got != null && drawnAt == at) { pic = key to got; deepen(img, at, got) }
             if (got == null) figLost(img, if (v.optBoolean("paint")) "（圖拿不到，翻到別張再翻回來會再試一次）" else told, ink("faint"))
+        }
+    }
+
+    /** 可以轉的立體模型，下面寫它是什麼（模型上沒印「AI 做的」） */
+    private fun prop(b: LinearLayout, what: String, at: Int) {
+        val lost = "（立體模型拿不到，翻到別張再翻回來會再試一次）"
+        val had = spin?.takeIf { it.first == at && (it.second?.no ?: spinNo) == spinNo }
+        if (had != null && had.second == null) return b.addView(text(lost, 13f, ink("faint")))
+        val side = dp(if (act.roomW >= 800) 200 else 240) // 分兩欄時一欄放得下
+        val img = SpinView(act).apply { contentDescription = "$what，拖著可以轉"; background = act.round(10, NativeNook.propPaper()) }
+        val told = text(if (had == null) "$what（載入中…）" else "$what（拖著可以轉）", 13f, ink("faint"))
+        b.addView(img, LinearLayout.LayoutParams(side, side))
+        b.addView(told)
+        if (had != null) { img.spin = had.second; return }
+        val e = epoch
+        val no = NativeNook.propNext().also { spinNo = it }
+        act.pics.execute {
+            val got = if (NativeNook.propOpen(no, at, side)) Spin(no, side) else null
+            act.ui.post {
+                if (act.isDestroyed || e != epoch || drawnAt != at || no != spinNo) return@post
+                spin = at to got
+                if (got == null) { img.visibility = View.GONE; told.text = lost } else { img.spin = got; told.text = "$what（拖著可以轉）" }
+            }
         }
     }
 
     /** 平面圖先出來了，再去拿深度圖；拿不到就一直是平面的 */
     private fun deepen(img: ImageView, at: Int, flat: Bitmap) {
         if (img !is DeepView) return
-        deep?.takeIf { it.first == at }?.let { img.deep = it.second; return }
+        deep?.takeIf { it.first == at && it.second.no == deepNo }?.let { img.deep = it.second; return }
         val e = epoch
+        val no = NativeNook.deepNext().also { deepNo = it }
         act.pics.execute {
-            val d = NativeNook.lessonDepth(at)?.let { Deep.open(flat, it) } ?: return@execute
+            val d = NativeNook.lessonDepth(at)?.let { Deep.open(no, flat, it) } ?: return@execute
             act.ui.post {
-                if (act.isDestroyed || e != epoch || drawnAt != at) return@post
-                // 黑板重畫過會同時開兩份，只有後開的那份還能畫
-                val now = deep?.takeIf { it.first == at && it.second.no > d.no }?.second ?: d
-                deep = at to now; img.deep = now
+                if (act.isDestroyed || e != epoch || drawnAt != at || no != deepNo) return@post
+                deep = at to d; img.deep = d
             }
         }
     }

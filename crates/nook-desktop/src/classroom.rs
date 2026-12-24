@@ -105,6 +105,8 @@ pub(crate) struct Classroom {
     pub(crate) teacher: Option<crate::teacher::Teacher>,
     /// 有前後層次的開場圖（圖的網址 → 景深）
     pub(crate) deep: std::collections::HashMap<String, crate::deep::Deep>,
+    /// 這一張可以轉的立體模型
+    pub(crate) spin: Option<crate::spin::Spin>,
     /// 上課念老師那句（#603）：自己一個，不靠 Natasha 欄有沒有開過
     pub(crate) speaker: Option<crate::voice::Speaker>,
     /// 這堂念不出來的原因（還沒有聲音、GPU 忙）：記下來就不再每句試，改看字

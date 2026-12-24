@@ -166,6 +166,9 @@ pub struct Point {
     pub asks: Vec<AskQ>,
     #[serde(default, deserialize_with = "crate::hand::drawn")]
     pub figure: Option<Figure>,
+    /// 可以轉著看的立體模型；欄位壞掉當沒有
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    pub prop: Option<Prop>,
     #[serde(default)]
     pub anim: Option<AnimIn>,
     #[serde(default)]
@@ -189,6 +192,25 @@ pub struct AskQ {
     pub q: String,
     #[serde(default)]
     pub kind: String,
+}
+
+/// 重點旁邊可以轉的立體模型（AI 做的，模型上沒印字，畫面要寫）：用 [`Client::lesson_prop`] 拿 GLB，what 當圖說
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Prop {
+    pub url: String,
+    #[serde(default)]
+    pub what: Option<String>,
+}
+
+impl Prop {
+    /// 模型上沒印「AI 做的」：圖說沒寫就補上
+    pub fn told(&self) -> String {
+        match &self.what {
+            Some(w) if w.contains("AI") => w.clone(),
+            Some(w) => format!("AI 做的立體模型：{w}"),
+            None => "AI 做的立體模型".into(),
+        }
+    }
 }
 
 /// 黑板上的圖：tool 是 circuit／plot／coord… 幾種；後端算好 svg 的、結構圖的 Mermaid 原稿（[`crate::hand`] 的 drawn）直接畫，其他先寫 what 那句
@@ -473,6 +495,7 @@ pub struct Slide {
     pub quiz: Option<Quiz>,
     pub asks: Vec<AskQ>,
     pub figure: Option<Figure>,
+    pub prop: Option<Prop>,
     pub anim: Option<Anim>,
     /// 延伸閱讀：每條要點對到書庫哪一本（點了開）；書庫沒有的是 None
     pub books: Vec<Option<BookCard>>,
@@ -646,6 +669,7 @@ pub fn slides_v2(lesson_title: &str, c: &Content, st: &State) -> Vec<Slide> {
                 seg: seg.clone(),
                 asks: p.asks.clone(),
                 figure: p.figure.clone(),
+                prop: p.prop.clone(),
                 anim: p.anim.as_ref().and_then(anim_of),
                 ..mk(Kind::Point, "重點", &p.text)
             }));
@@ -1214,6 +1238,8 @@ pub fn skill_words(e: &LessonEnd) -> Vec<(String, bool)> {
 
 /// 黑板上的圖最多多大（後端出處頁的 svg）
 const MAX_FIGURE_BYTES: u64 = 2 * 1024 * 1024;
+/// 立體模型：跟後端收檔、nook_draw::avatar::prop 讀檔的上限同一組
+const MAX_PROP_BYTES: u64 = 5 * 1024 * 1024;
 
 // ── 連續天數（GET tutor/board 的 study；同網頁 colonyBoard studyOf／withToday／streakParts）──
 
@@ -1368,12 +1394,21 @@ impl Client {
 
     /// 黑板上畫好的點陣圖（[`Figure::url`]）：只拿自己後端的 `/static/…`，不帶金鑰
     pub fn lesson_paint(&self, url: &str) -> Result<Vec<u8>> {
+        self.own_static(url, MAX_FIGURE_BYTES)
+    }
+
+    /// 立體模型（[`Prop::url`]）：跟 [`Client::lesson_paint`] 一樣只拿自己後端的，只是檔大一點
+    pub fn lesson_prop(&self, url: &str) -> Result<Vec<u8>> {
+        self.own_static(url, MAX_PROP_BYTES)
+    }
+
+    fn own_static(&self, url: &str, max: u64) -> Result<Vec<u8>> {
         if !url.starts_with("/static/") {
             return Err(ApiError::Insecure);
         }
         let resp = check(self.agent().get(self.url(url)).call()?)?;
         let mut out = Vec::new();
-        copy_limited(resp, &mut out, MAX_FIGURE_BYTES)?;
+        copy_limited(resp, &mut out, max)?;
         Ok(out)
     }
 }
@@ -1537,6 +1572,24 @@ mod tests {
             let s = deck_with(&State::default(), json!({ "cover": cover }));
             assert!(s[0].figure.is_none());
         }
+    }
+
+    #[test]
+    fn 重點的立體模型_壞掉當沒有() {
+        let mut pts = content()["points"].clone();
+        pts[0]["prop"] = json!({"url": "/static/tutor_anim/ab.glb", "what": "AI 做的立體模型：炒鍋", "ai": true});
+        pts[1]["prop"] = json!(3);
+        let s = deck_with(&State::default(), json!({ "points": pts }));
+        let got: Vec<&Prop> = s.iter().filter_map(|x| x.prop.as_ref()).collect();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].url, "/static/tutor_anim/ab.glb");
+        assert_eq!(got[0].told(), "AI 做的立體模型：炒鍋");
+        let bare = |what: Option<&str>| Prop {
+            what: what.map(Into::into),
+            ..got[0].clone()
+        };
+        assert_eq!(bare(Some("炒鍋")).told(), "AI 做的立體模型：炒鍋");
+        assert_eq!(bare(None).told(), "AI 做的立體模型");
     }
 
     #[test]

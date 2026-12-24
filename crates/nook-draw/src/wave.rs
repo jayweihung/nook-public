@@ -88,11 +88,11 @@ pub struct WaveColors {
     pub z: u32,
 }
 
-fn css(c: u32) -> String {
+pub(crate) fn css(c: u32) -> String {
     format!("#{:06x}", c & 0xff_ffff)
 }
 
-fn mix(a: u32, b: u32, t: f64) -> u32 {
+pub(crate) fn mix(a: u32, b: u32, t: f64) -> u32 {
     let ch = |c: u32, s: u32| ((c >> s) & 0xff) as f64;
     [16, 8, 0].iter().fold(0, |acc, &s| {
         acc | (((ch(a, s) + (ch(b, s) - ch(a, s)) * t).round() as u32) << s)
@@ -167,7 +167,7 @@ fn clip_path(m: &dyn TextMeasurer, s: &str, f: &str, max: f64) -> String {
     clip(m, rest, f, max)
 }
 
-fn clip(m: &dyn TextMeasurer, s: &str, f: &str, max: f64) -> String {
+pub(crate) fn clip(m: &dyn TextMeasurer, s: &str, f: &str, max: f64) -> String {
     if m.measure(s, f).width <= max {
         return s.to_string();
     }

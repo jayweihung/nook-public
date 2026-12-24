@@ -4,6 +4,7 @@
 
 mod anim;
 mod anna;
+mod askpick;
 mod bigfig;
 mod catalog;
 mod chart;
@@ -31,6 +32,7 @@ mod picture;
 mod podcast;
 mod settings;
 mod shelf;
+mod spin;
 mod split;
 mod stage;
 mod stats;
@@ -302,6 +304,10 @@ struct Root {
     main_w: f32,
     /// 視窗多寬（每次畫時記；分隔線照它夾欄寬）
     view_w: f32,
+    /// 選好一段字，旁邊那顆小鈕
+    ask_pick: Option<askpick::AskPick>,
+    /// 在能問的字上按下滑鼠的地方
+    ask_down: Option<askpick::AskPick>,
     /// 正在拖的分隔線
     split: Option<split::Drag>,
     /// 關掉再開要回到的地方（last.rs）、檔裡現在那份
@@ -563,6 +569,8 @@ impl Root {
             drawer_open: false,
             main_w: 0.,
             view_w: 0.,
+            ask_pick: None,
+            ask_down: None,
             split: None,
             last: Default::default(),
             last_saved: Default::default(),
@@ -1887,6 +1895,7 @@ impl Root {
             self.lecture_moved(cx);
         }
         self.drawer_open = false;
+        self.ask_pick = None;
         if s != Section::Settings {
             theme::remember(s.title());
         }
@@ -2617,6 +2626,7 @@ impl Render for Root {
                     cx.stop_propagation();
                 }
             }))
+            .capture_any_mouse_up(cx.listener(Self::ask_pick_up))
             .on_key_down(cx.listener(|r, ev: &gpui_kit::KeyDownEvent, window, cx| {
                 r.media_key(ev, window, cx);
                 r.lesson_key(ev, window, cx);
@@ -2678,6 +2688,7 @@ impl Render for Root {
                         .child(overlay(div()).left_0().child(self.sidebar(t, false, cx)))
                     })
                     .children(self.split_watch(cx))
+                    .children(self.ask_pick_view(t, cx))
                     .children(anim)
                     .children(podcasts)
                     .children(anna)
@@ -2853,7 +2864,7 @@ fn open_main(fixed: Option<Size<Pixels>>, cx: &mut App) {
 
 /// 測試用：`NOOK_INPUT="w8 k:down k:right c:400,200"` 開 App 後照順序送按鍵、點擊（每步隔 1.2 秒），
 /// 走跟真的鍵盤滑鼠同一條派送路（截圖用的固定視窗不拿焦點，外面送的點擊、按鍵進不來）。
-/// 步驟：`w<秒>` 等、`k:<鍵>`（gpui 寫法，例如 `shift-down`）、`c:x,y` 點、`sc:x,y` Shift＋點、
+/// 步驟：`w<秒>` 等、`k:<鍵>`（gpui 寫法，例如 `shift-down`）、`c:x,y` 點、`dc:x,y` 點兩下、`sc:x,y` Shift＋點、
 /// `rc:x,y` 右鍵、`mv:x,y` 只移過去（截滑過才出的按鈕）、`d:x1,y1,x2,y2` 按住拖、`sd:…` Shift＋拖、`md:x,y`／`mm:x,y`／`mu:x,y` 分開按下、按著移、放開、`wh:x,y,dy` 在那裡轉滾輪（dy 負的往下）；座標是視窗裡的點。
 /// `say:<字>` 跟 Natasha 說一句（不能有空白；附著的圖一起送）、`pic:<檔>` 附一張圖、`shot:<png 路徑>` 截這個視窗（見 [`shot`]）、`quit` 離開 App：
 /// `NOOK_OPEN=chip NOOK_INPUT="w8 shot:/tmp/chip.png quit"` 開到那頁、截圖、離開（scripts/shots.sh 用）
@@ -2891,7 +2902,8 @@ impl Root {
                                  b: MouseButton,
                                  shift: bool,
                                  x: f32,
-                                 y: f32| {
+                                 y: f32,
+                                 n: usize| {
                         let modifiers = Modifiers {
                             shift,
                             ..Default::default()
@@ -2910,7 +2922,7 @@ impl Root {
                                 button: b,
                                 position,
                                 modifiers,
-                                click_count: 1,
+                                click_count: n,
                                 first_mouse: false,
                             }),
                             cx,
@@ -2919,7 +2931,7 @@ impl Root {
                             button: b,
                             position,
                             modifiers,
-                            click_count: 1,
+                            click_count: n,
                         })
                     };
                     match (kind, p.as_slice()) {
@@ -2931,13 +2943,18 @@ impl Root {
                             }
                         }
                         ("c", [x, y]) => {
-                            rest.push(click(window, cx, MouseButton::Left, false, *x, *y))
+                            rest.push(click(window, cx, MouseButton::Left, false, *x, *y, 1))
                         }
                         ("sc", [x, y]) => {
-                            rest.push(click(window, cx, MouseButton::Left, true, *x, *y))
+                            rest.push(click(window, cx, MouseButton::Left, true, *x, *y, 1))
+                        }
+                        ("dc", [x, y]) => {
+                            let up = click(window, cx, MouseButton::Left, false, *x, *y, 1);
+                            window.dispatch_event(up, cx);
+                            rest.push(click(window, cx, MouseButton::Left, false, *x, *y, 2))
                         }
                         ("rc", [x, y]) => {
-                            rest.push(click(window, cx, MouseButton::Right, false, *x, *y))
+                            rest.push(click(window, cx, MouseButton::Right, false, *x, *y, 1))
                         }
                         // 按下、放開分兩步（中間隔一幀）：InteractiveText 這種要畫過一次才收放開
                         ("md", [x, y]) => {

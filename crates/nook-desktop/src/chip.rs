@@ -6,9 +6,11 @@
 //! 底下的「範例」（chip/examples.rs）：教學案例整包下載到快取，同一條 chip_open 打開，有設計的可以直接送模擬。
 //! 原始碼（chip/src.rs）：模擬的設計的 .v／.sv 存到快取一樣走 chip_open；主控台點錯誤那行跳過去。
 
+mod board;
 mod decode;
 mod examples;
 mod gds;
+mod journey;
 mod sch;
 mod scope;
 mod sim;
@@ -77,6 +79,9 @@ pub(crate) struct Chip {
     ex: examples::Examples,
     trig: trig::Panel,
     dec: decode::Panel,
+    board: board::Panel,
+    /// 一顆晶片的旅程（#1148）
+    jr: journey::Panel,
     /// 模擬結果、範例的檔在快取裡叫 wave.fst 這種名字：記下好認的標題（adder · Icarus · 12/19 21:43）
     titles: HashMap<PathBuf, SharedString>,
     /// 打開後要指到哪裡：原始碼亮哪一行（主控台點錯誤）、波形的哪一刻和哪條訊號（原始碼點訊號名、
@@ -172,6 +177,9 @@ struct Opened {
     trigs: Vec<cw::Trig>,
     /// 協定翻譯（chip/decode.rs）
     dec: decode::Decode,
+    /// 會亮的板子（chip/board.rs）：接了哪些零件、游標那一刻各是什麼值；接不出來是空的
+    slots: Vec<nook_core::board::Slot>,
+    lit: Vec<String>,
     view: Option<dw::WaveView>,
     /// view 最下面幾列是翻譯出來的，不是勾的訊號
     extra: usize,
@@ -414,12 +422,13 @@ impl Root {
                     let name = file_name(&p);
                     Wave::open(&p).map_err(|e| format!("{name}：{e}")).map(|w| {
                         let (tree, range, scale) = (w.tree().to_vec(), w.range(), w.scale());
-                        (w, tree, range, scale)
+                        let slots = nook_core::board::slots(&w, &name);
+                        (w, tree, range, scale, slots)
                     })
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                let got = got.map(|(w, tree, range, scale)| {
+                let got = got.map(|(w, tree, range, scale, slots)| {
                     // 這個設計存過視圖：照它勾、設進位、回到那段時間；不然先勾最上層有訊號的模組前 8 個
                     let saved = (r.sim_view_for(&path)).map(|v| v.apply(&tree, scale, range));
                     let saved = saved.filter(|a| !a.signals.is_empty() || a.time.is_some());
@@ -455,6 +464,8 @@ impl Root {
                         marks: time.map(|t| t.marks).unwrap_or_default(),
                         trigs: Vec::new(),
                         dec: decode::Decode::default(),
+                        slots,
+                        lit: Vec::new(),
                         view: None,
                         extra: 0,
                         top: 0,
@@ -895,6 +906,7 @@ impl Root {
     pub(crate) fn chip_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sim_prepare(cx);
         self.ex_prepare(window, cx);
+        self.jr_prepare(window, cx);
         self.trig_prepare(window, cx);
         self.dec_prepare(window, cx);
         self.chip_swap_gds(window);
@@ -929,7 +941,8 @@ impl Root {
         let ids = o.picked[rows].to_vec();
         let radix: Vec<Radix> = ids.iter().map(|i| o.rx(*i)).collect();
         let (wave, win, cursor, cursor2) = (o.wave.clone(), o.win, o.cursor, o.cursor2);
-        let mine = wave.clone();
+        let (mine, slots) = (wave.clone(), o.slots.clone());
+        let lit_at = cursor.unwrap_or(o.range.0);
         let plot = (f64::from(w) - dw::label_w(f64::from(w))).max(1.) as u32;
         cx.spawn(async move |this, cx| {
             let got = cx
@@ -948,7 +961,8 @@ impl Root {
                         cursor2,
                         ..to_draw(v)
                     };
-                    Ok::<_, String>((v, n))
+                    let lit = nook_core::board::values(&mut wave, &slots, lit_at)?;
+                    Ok::<_, String>((v, n, lit))
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
@@ -957,8 +971,9 @@ impl Root {
                 // 算的時候換了檔：丟掉
                 if let Some(o) = c.wave_mut().filter(|o| Arc::ptr_eq(&o.wave, &mine)) {
                     match got {
-                        Ok((v, extra)) => {
+                        Ok((v, extra, lit)) => {
                             o.view = Some(v);
+                            o.lit = lit;
                             o.extra = extra;
                             (o.view_w, o.view_h) = (w, h);
                         }
@@ -1009,6 +1024,13 @@ impl Root {
                     .clone()
                     .map(|n| div().text_size(tx(13.)).text_color(rgb(t.warn)).child(n)),
             )
+            // 右邊放不下首頁卡片時，今天這一站放在清單最上面
+            .children(
+                (!roomy && c.cur.is_none())
+                    .then(|| self.jr_today(t, cx))
+                    .flatten()
+                    .map(|d| div().mt(px(12.)).child(d)),
+            )
             .child(div().mt(px(16.)).child(self.ex_view(t, cx)))
             .children(self.sim_view(t, cx))
             // 放最下面：多開一個檔就多一列，放上面會把範例和模擬的按鈕往下推
@@ -1054,9 +1076,10 @@ impl Root {
                     }))
             }));
         let main = match &c.cur {
+            None if c.jr.open => (self.jr_view(t, cx)).unwrap_or_else(|| div().into_any_element()),
             None => {
                 let w = self.main_w - self.pane_w(&crate::split::CHIP_LIST) - 14.;
-                self.ex_cards(w, t, cx).unwrap_or_else(|| {
+                let list = self.ex_cards(w, t, cx).unwrap_or_else(|| {
                     ui::empty(
                 Lucide::Cpu,
                 "開一個晶片設計檔，或在左邊選設計送模擬",
@@ -1067,11 +1090,15 @@ impl Root {
                 t,
             )
             .into_any_element()
-                })
+                });
+                (div().size_full().flex().flex_col().gap(px(16.)))
+                    .children(self.jr_today(t, cx))
+                    .child(div().flex_1().min_h_0().flex().flex_col().child(list))
+                    .into_any_element()
             }
             Some(d) => self.chip_main(d, t, cx),
         };
-        let (side, main) = match (roomy, c.cur.is_some()) {
+        let (side, main) = match (roomy, c.cur.is_some() || c.jr.open) {
             (true, _) => (Some(side), Some(main)),
             (false, false) => (Some(side), None),
             (false, true) => (None, Some(main)),
@@ -1370,6 +1397,10 @@ impl Root {
                 )
             });
         let tabs = self.chip_tabs(d, t, cx);
+        let board = match d {
+            Doc::Wave(o) if !about => self.board_view(o, t, cx),
+            _ => None,
+        };
         let body = if about {
             self.chip_about(d, t, cx)
         } else {
@@ -1441,6 +1472,7 @@ impl Root {
                                 .h_full()
                                 .flex()
                                 .flex_col()
+                                .children(board)
                                 .child(
                                     div()
                                         .flex_1()
@@ -1589,6 +1621,7 @@ impl Root {
                     .tooltip("UART、SPI、I2C 的線翻成字，畫在波形下面")
                     .on_click(cx.listener(|r, _, _, cx| r.dec_toggle(cx))),
             )
+            .children(self.board_button(o, cx))
             .children(self.sim_design_of_wave(&o.path).map(|d| {
                 Button::new("chip-save-view")
                     .ghost()

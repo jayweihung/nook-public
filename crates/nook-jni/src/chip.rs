@@ -14,16 +14,19 @@ use jni::objects::{JClass, JString};
 use jni::sys::{jbyteArray, jdouble, jint, jstring};
 use jni::JNIEnv;
 use nook_core::api::Client;
+use nook_core::board as cb;
 use nook_core::chip_text;
 use nook_core::eda::{self, ExBrowse, ExQuery, Example, Tok, EX_PAGE};
 use nook_core::gds::Layout;
 use nook_core::natasha::{design_query, ChipAt};
 use nook_core::sch::SchView;
 use nook_core::wave::{self as cw, Module, Radix, Scale, SigId, Wave};
+use nook_draw::board as db;
 use nook_draw::chip_theme;
 use nook_draw::wave as dw;
 use nook_draw::wiki_chart::EstMeasurer;
 use qt_chart::render::svg::{svg, Layer};
+use qt_chart::render::Prim;
 use serde_json::{json, Value};
 
 use crate::{api, api_err, call, fail, guard, lock, opt_string, string, text, LATE};
@@ -83,6 +86,10 @@ struct Opened {
     top: usize,
     /// 上次畫的（點的時候換算時間、列）和畫布大小（CSS 像素）
     shown: Option<(dw::WaveView, f64, f64)>,
+    /// 會亮的板子（#1147，跟電腦版同一套配法）；接不出來是空的
+    slots: Vec<cb::Slot>,
+    /// 上次畫的板子和寬（點的時候看點到哪個零件）
+    board: Option<(db::Board, f64)>,
 }
 
 impl Opened {
@@ -101,6 +108,23 @@ impl Opened {
 
     fn fit(h: f64) -> usize {
         ((h - dw::AXIS_H) / dw::ROW_H).floor().max(0.0) as usize
+    }
+
+    /// 選起這條：沒勾的加進來，不在畫面上的捲到看得到
+    fn show(&mut self, id: SigId) {
+        let row = self
+            .picked
+            .iter()
+            .position(|&p| p == id)
+            .unwrap_or_else(|| {
+                self.picked.push(id);
+                self.picked.len() - 1
+            });
+        self.sel = Some(id);
+        let fit = self.shown.as_ref().map_or(1, |s| Opened::fit(s.2)).max(1);
+        if !(self.top..self.top + fit).contains(&row) {
+            self.top = (row + 1).saturating_sub(fit);
+        }
     }
 }
 
@@ -366,16 +390,7 @@ fn point(at: &cw::Point) -> Option<Value> {
         o.win = cw::show(o.win, t, o.range);
     }
     if let Some(id) = sig {
-        let row = o.picked.iter().position(|&p| p == id).unwrap_or_else(|| {
-            o.picked.push(id);
-            o.picked.len() - 1
-        });
-        o.sel = Some(id);
-        // 不在畫面上的那列：捲到看得到
-        let fit = o.shown.as_ref().map_or(1, |s| Opened::fit(s.2)).max(1);
-        if !(o.top..o.top + fit).contains(&row) {
-            o.top = (row + 1).saturating_sub(fit);
-        }
+        o.show(id);
     }
     if miss.is_some() {
         g.note = miss;
@@ -534,6 +549,7 @@ fn load(path: &Path) -> Result<Body, String> {
             let picked = (tree.iter().find(|m| !m.signals.is_empty()))
                 .map(|m| m.signals.iter().take(FIRST_PICK).map(|s| s.id).collect())
                 .unwrap_or_default();
+            let slots = cb::slots(&w, &name);
             Ok(Body::Wave(Box::new(Opened {
                 wave: w,
                 tree,
@@ -545,6 +561,8 @@ fn load(path: &Path) -> Result<Body, String> {
                 sel: None,
                 top: 0,
                 shown: None,
+                slots,
+                board: None,
             })))
         }
         _ => {
@@ -736,6 +754,8 @@ fn wave_json(o: &Opened) -> Value {
         "cursor": o.cursor.map(t),
         "rows": o.picked.len(),
         "top": o.top,
+        // 板子上有哪些零件；空的就沒有板子
+        "board": o.slots.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
         "modules": o.tree.iter().filter(|m| !m.signals.is_empty()).map(|m| json!({
             "path": m.path,
             "signals": m.signals.iter().map(|s| json!({
@@ -774,6 +794,11 @@ pub fn wave_png(w: f64, h: f64, dpr: f64) -> Option<Vec<u8>> {
     let prims = dv.prims(w, &chip_theme::WAVE, &EstMeasurer);
     o.shown = Some((dv, w, h));
     drop(g);
+    png(w, h, dpr, &prims)
+}
+
+/// 圖元 → 晶片頁底色的 PNG
+pub(crate) fn png(w: f64, h: f64, dpr: f64, prims: &[Prim]) -> Option<Vec<u8>> {
     let bg = format!("#{:06x}", chip_theme::COLORS.bg);
     let s = svg(
         w,
@@ -783,13 +808,54 @@ pub fn wave_png(w: f64, h: f64, dpr: f64) -> Option<Vec<u8>> {
         &[Layer {
             origin: (0.0, 0.0),
             clip: (0.0, 0.0, w, h),
-            prims: &prims,
+            prims,
         }],
     );
     let (pw, ph) = ((w * dpr).round() as u32, (h * dpr).round() as u32);
     std::panic::catch_unwind(|| crate::lesson::raster(&s, pw, ph))
         .ok()
         .flatten()
+}
+
+/// 會亮的板子畫成 w 寬（CSS 像素）的 PNG，多高照零件排幾排；照游標那一刻的值亮，沒放游標是檔頭
+pub fn board_png(w: f64, dpr: f64) -> Option<Vec<u8>> {
+    if !(w >= 1.0 && dpr > 0.0) {
+        return None;
+    }
+    let mut g = lock(&STATE);
+    let Some(Body::Wave(o)) = g.doc.as_mut().map(|d| &mut d.body) else {
+        return None;
+    };
+    if o.slots.is_empty() {
+        return None;
+    }
+    let t = o.cursor.unwrap_or(o.range.0);
+    let lit = match cb::values(&mut o.wave, &o.slots, t) {
+        Ok(l) => l,
+        Err(e) => {
+            g.note = Some(e);
+            return None;
+        }
+    };
+    let kind = |k| match k {
+        cb::Kind::Led => db::Kind::Led,
+        cb::Kind::Leds => db::Kind::Leds,
+        cb::Kind::Switch => db::Kind::Switch,
+        cb::Kind::SevenSeg => db::Kind::SevenSeg,
+        cb::Kind::Traffic => db::Kind::Traffic,
+    };
+    let parts = (o.slots.iter().zip(lit))
+        .map(|(s, bits)| db::Part {
+            kind: kind(s.kind),
+            name: s.name.clone(),
+            bits,
+        })
+        .collect();
+    let b = db::Board { parts };
+    let (h, prims) = (b.height(w), b.prims(w, &chip_theme::WAVE, &EstMeasurer));
+    o.board = Some((b, w));
+    drop(g);
+    png(w, h, dpr, &prims)
 }
 
 /// 操作（不連網，讀檔的只有載入新勾的訊號）：
@@ -800,6 +866,10 @@ pub fn wave_png(w: f64, h: f64, dpr: f64) -> Option<Vec<u8>> {
 /// - `scroll` a=捲幾列（正的往下）
 /// - `toggle` a=訊號 id：勾或取消
 /// - `edge` a=1 往後、0 往前：游標跳到選的那條（沒選就全部看得到的）下一個變化
+/// - `board-edge` a=1 往後、0 往前：游標跳到板子上下一個有變化的地方
+/// - `board-play` a=1 是剛按播放：往後一步，已經在最後就從頭；沒有下一步時回的多一個 `stop`
+/// - `board-first` 游標回到檔頭
+/// - `board-tap` a=x、b=y：點零件，那幾條加進波形、選起來
 /// - `close` 關掉檔
 pub fn act(what: &str, a: f64, b: f64) -> Value {
     let mut g = lock(&STATE);
@@ -812,7 +882,7 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
     let Some(Body::Wave(o)) = g.doc.as_mut().map(|d| &mut d.body) else {
         return view_of(&mut g);
     };
-    let mut note = None;
+    let (mut note, mut stop) = (None, false);
     match what {
         "zoom" if b.is_finite() && b > 0.0 => {
             let at = time_at(o, a).unwrap_or((o.win.0 + o.win.1) / 2);
@@ -852,6 +922,47 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
                 }
             }
         }
+        "board-edge" | "board-play" => {
+            let from = o.cursor.unwrap_or(o.range.0);
+            let ids = cb::ids(&o.slots);
+            let got = if what == "board-play" {
+                cb::play(&mut o.wave, &ids, from, o.range)
+            } else {
+                o.wave.edge(&ids, from, a > 0.5)
+            };
+            let to = match got {
+                Ok(None) if what == "board-play" && a > 0.5 => Some(o.range.0),
+                Ok(None) if what == "board-play" => None,
+                Ok(None) => {
+                    note = Some("那個方向沒有變化了".to_string());
+                    None
+                }
+                Ok(t) => t,
+                Err(e) => {
+                    note = Some(e);
+                    None
+                }
+            };
+            stop = to.is_none();
+            if let Some(t) = to {
+                o.cursor = Some(t);
+                o.win = cw::show(o.win, t, o.range);
+            }
+        }
+        "board-first" => {
+            o.cursor = Some(o.range.0);
+            o.win = cw::show(o.win, o.range.0, o.range);
+        }
+        "board-tap" => {
+            let hit = o.board.as_ref().and_then(|(d, w)| d.hit(*w, a, b));
+            let sigs = hit
+                .and_then(|(i, _)| o.slots.get(i))
+                .map(|s| s.sigs.clone());
+            // 倒著來：最後選起的是第一條
+            for id in sigs.into_iter().flatten().rev() {
+                o.show(id);
+            }
+        }
         "edge" => {
             let ids = match o.sel {
                 Some(s) => vec![s],
@@ -872,7 +983,11 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
     if note.is_some() {
         g.note = note;
     }
-    view_of(&mut g)
+    let mut v = view_of(&mut g);
+    if stop {
+        v["stop"] = true.into();
+    }
+    v
 }
 
 /// 畫面上 x（CSS 像素）是哪個時間：照上次畫的那張換算
@@ -1035,6 +1150,26 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipDo<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipBoard<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    w: jdouble,
+    dpr: jdouble,
+) -> jbyteArray {
+    guard(
+        &mut env,
+        std::ptr::null_mut(),
+        |env| match std::panic::catch_unwind(|| board_png(w, dpr))
+            .ok()
+            .flatten()
+        {
+            Some(b) => Ok(env.byte_array_from_slice(&b)?.into_raw()),
+            None => Ok(std::ptr::null_mut()),
+        },
+    )
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipWave<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -1107,6 +1242,88 @@ mod tests {
         let s = seen(None, Some(10..17)).unwrap();
         assert_eq!((s.line, s.selection.as_deref()), (Some(1), Some("counter")));
         forget();
+    }
+
+    const LAMP: &str = "$timescale 1ns $end
+$scope module tb $end
+$var reg 1 ! clk $end
+$var reg 1 a go $end
+$var wire 2 b out [1:0] $end
+$scope module u $end
+$var wire 1 a go $end
+$var reg 2 c out [1:0] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0a
+b0 b
+b0 c
+#5
+1!
+#10
+0!
+1a
+#20
+b11 b
+b11 c
+#30
+1!
+";
+
+    // mutation：播放不看有沒有放游標 → 第一步不是 10；停了不回 stop → 畫面一直按下一步
+    #[test]
+    fn 板子一步一步走_走完會停_點零件選那條() {
+        let _g = crate::test_global();
+        forget();
+        let dir = std::env::temp_dir().join(format!("nook-board-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lamp_tb.vcd");
+        std::fs::write(&path, LAMP).unwrap();
+        let body = load(&path).unwrap();
+        lock(&STATE).doc = Some(Doc {
+            ex: None,
+            path,
+            body,
+        });
+        assert_eq!(view()["wave"]["board"], json!(["go", "out"]));
+        let png = board_png(360., 2.).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        let at = |v: &Value| v["wave"]["cursor"].as_str().map(str::to_owned);
+        // 時脈在 5 變過，板子上沒有它：第一步就到 10
+        let v = act("board-play", 1., 0.);
+        assert_eq!((at(&v).as_deref(), v.get("stop")), (Some("10 ns"), None));
+        assert_eq!(at(&act("board-play", 0., 0.)).as_deref(), Some("20 ns"));
+        let v = act("board-play", 0., 0.);
+        assert_eq!(
+            (at(&v).as_deref(), &v["stop"]),
+            (Some("20 ns"), &json!(true))
+        );
+        // 停在最後再按播放：從頭來
+        assert_eq!(at(&act("board-play", 1., 0.)).as_deref(), Some("0 ns"));
+        // 點開關：沒勾的加進波形，選起那條
+        let (go, x, y) = {
+            let mut g = lock(&STATE);
+            let Some(Body::Wave(o)) = g.doc.as_mut().map(|d| &mut d.body) else {
+                panic!("不是波形");
+            };
+            o.picked.clear();
+            let (b, w) = o.board.as_ref().unwrap();
+            let hit = (0..90).find_map(|y| {
+                (0..360)
+                    .find(|&x| b.hit(*w, x.into(), y.into()).is_some_and(|h| h.0 == 0))
+                    .map(|x| (x, y))
+            });
+            let (x, y) = hit.unwrap();
+            (o.slots[0].sigs[0], x, y)
+        };
+        act("board-tap", x.into(), y.into());
+        if let Some(Body::Wave(o)) = lock(&STATE).doc.as_ref().map(|d| &d.body) {
+            assert_eq!((o.sel, &o.picked), (Some(go), &vec![go]));
+        }
+        forget();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

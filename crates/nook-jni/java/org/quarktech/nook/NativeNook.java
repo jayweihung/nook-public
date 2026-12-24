@@ -304,18 +304,50 @@ public final class NativeNook {
     /** 晶片頁現在的樣子（不連網）：kind 是 none、wave、src、later，欄位見 nook-jni chip.rs 的 view_of */
     public static native String chipView();
     /** 波形的操作（不連網）：zoom（a=x、b=倍數）、pan（a=往右拖）、full、tap（a=x、b=y）、scroll（a=列）、toggle（a=訊號 id）、
-     *  edge（a=1 往後、0 往前）、close。座標是 CSS 像素（dp）。回的同 chipView */
+     *  edge（a=1 往後、0 往前）、close；會亮的板子：board-edge（同 edge）、board-play（a=1 是剛按播放；沒有下一步回的多 stop:true）、
+     *  board-first、board-tap（a=x、b=y）。座標是 CSS 像素（dp）。回的同 chipView */
     public static native String chipDo(String what, double a, double b);
     /** 波形畫進 w×h（dp）、dpr 倍的 PNG；沒開波形是 null（不連網，但要一點時間） */
     public static native byte[] chipWave(double w, double h, double dpr);
+    /** 會亮的板子畫成 w 寬（dp）、dpr 倍的 PNG，多高看圖；這個檔接不出板子是 null（不連網，但要一點時間） */
+    public static native byte[] chipBoard(double w, double dpr);
+    /** 一顆晶片的旅程（#1148，會連網）：回的同 journeyView；{"error","login"} */
+    public static native String journeyLoad();
+    /** 十二站現在的樣子（不連網）；後端還沒有這塊是 {}：
+     *  {open,at,progress,today:{line,title,one},stations:[{label,done}],due:[{at,label}],next,st:{title,one,goal,myth,note,break:{do,see,fix},
+     *  game:{kind,head,how,now,moved,step,all},labs:[{id,kind,q,unit,hint,options:[{text,mark}],told:{ok,head,why}}],read:[{slug,title}],missing}} */
+    public static native String journeyView();
+    /** 不連網：open（a＝第幾站，-1 是今天接著的那站；接著叫 journeyMark）、close、tap（a、b＝棋盤上的座標，w＝棋盤多寬，dp）、place-new、maze（a＝第幾步）。回的同 journeyView */
+    public static native String journeyDo(String what, double a, double b, double w);
+    /** 後端記下看到開著的這一站（會連網）；回的同 journeyView，{"error","login"} */
+    public static native String journeyMark();
+    /** 答一題（會連網）：fill 是填的字，null 就是選第 pick 個。回的同 journeyView；沒送成、填的不是數字是 {"error","login"} */
+    public static native String journeyAnswer(String lab, int pick, String fill);
+    /** 「跟 Natasha 討論今天的」問的那句；她看得到什麼由 Rust 補 */
+    public static native String journeyAsk();
+    /** 動手的圖：kind 是 place、maze，w 寬（dp）、dpr 倍的 PNG，多高看圖；沒有是 null（不連網，但要一點時間） */
+    public static native byte[] journeyPicture(String kind, double w, double dpr);
     /** 第 n 張黑板的圖，等比放進 w×h 像素的 PNG；沒有是 null（不連網，但要一點時間） */
     public static native byte[] lessonFigure(int n, int w, int h);
     /** 第 n 張黑板那張圖的深度圖（原檔，灰階、越亮越近；會連網）；沒有是 null */
     public static native byte[] lessonDepth(int n);
-    /** 圖和深度圖的像素（allocateDirect(w×h×4)，ARGB_8888 的 Bitmap 直接 copyPixelsToBuffer）→ 編號；尺寸不合是 0。full 是縮之前多寬。一次只留最後開的那張 */
-    public static native int deepOpen(int w, int h, int full, java.nio.ByteBuffer pic, java.nio.ByteBuffer depth);
+    /** 領景深的下一個編號（UI 執行緒叫）：一次只留最後領的那張，先領的後到也不收 */
+    public static native int deepNext();
+    /** 圖和深度圖的像素（allocateDirect(w×h×4)，ARGB_8888 的 Bitmap 直接 copyPixelsToBuffer）放成第 no 張；尺寸不合、no 不是最後領的是 false。full 是縮之前多寬 */
+    public static native boolean deepOpen(int no, int w, int h, int full, java.nio.ByteBuffer pic, java.nio.ByteBuffer depth);
     /** 第 no 張偏 x、y（各 -1～1）畫進 out（同尺寸 RGBA）；已經換張是 false。要幾毫秒，不要在 UI 執行緒叫 */
     public static native boolean deepDraw(int no, float x, float y, java.nio.ByteBuffer out);
+
+    /** 領立體模型的下一個編號，規矩同 deepNext */
+    public static native int propNext();
+    /** 第 n 張黑板旁邊的立體模型（會連網、開 GPU）放成第 no 個，畫成一邊 side 像素的正方形；拿不到、畫不出來、no 不是最後領的是 false */
+    public static native boolean propOpen(int no, int n, int side);
+
+    /** 模型墊的底色（ARGB） */
+    public static native int propPaper();
+
+    /** 轉到 yaw（左右）、pitch（上下）弧度畫一張 RGBA 進 out（side×side×4）；已經換掉是 false */
+    public static native boolean propDraw(int no, float yaw, float pitch, java.nio.ByteBuffer out);
     /** 舉手那題（id）的回答裡老師畫的圖，同 lessonFigure */
     public static native byte[] lessonHandFigure(long id, int w, int h);
     /** 她的回答切成幾塊（不連網，UI 執行緒可叫）：{"blocks":[{"text","spans":[[開始,結束,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]} */

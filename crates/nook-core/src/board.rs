@@ -1,0 +1,534 @@
+//! 會亮的板子（#1147）：從波形檔看出哪條訊號接哪種零件，和某一刻每個零件的值。
+//! 畫由 nook-draw 的 `board::Board` 做（core 不依賴 nook-draw），桌面、手機一對一換過去。
+//! 配不準的不出現：分不出哪條是輸入、哪條是輸出的檔就沒有板子，不亂接。
+
+use std::collections::{HashMap, HashSet};
+
+use wellen::{SignalRef, VarDirection, VarType};
+
+use crate::wave::{Module, SigId, Wave};
+
+/// 一塊板子最多幾個零件（再多一眼看不完）：開關和燈都照檔裡的順序取前面的，兩邊至少各留一半的位置
+pub const MAX_PARTS: usize = 12;
+/// 一排最多幾顆燈；更寬的（記憶體、註解字串）不放
+pub const MAX_BITS: u32 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Led,
+    Leds,
+    Switch,
+    SevenSeg,
+    Traffic,
+}
+
+/// 一個零件接到哪裡：`sigs` 高位在前，每條取 `take` 位（從最低位算起；None 是整條）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slot {
+    pub kind: Kind,
+    pub name: String,
+    pub sigs: Vec<SigId>,
+    pub take: Option<u32>,
+}
+
+/// 播放最多走幾步：變化更多的（時脈接在開關上）一次跳一段，不然播幾分鐘燈都還沒動
+pub const PLAY_STEPS: u64 = 60;
+
+/// 判斷要用的一條訊號
+struct Pin<'a> {
+    id: SigId,
+    name: &'a str,
+    width: u32,
+    out: bool,
+}
+
+/// 時脈一直在跳，當開關沒有意義
+fn is_clock(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(n.as_str(), "clk" | "clock" | "ck" | "tick")
+        || n.ends_with("_clk")
+        || n.ends_with("clock")
+}
+
+/// 名字像測試平台：tb、adder_tb、tb_adder、test_adder、testbench
+fn like_bench(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    (n.split('_')).any(|p| p.starts_with("tb") || p.ends_with("tb"))
+        || n.contains("testbench")
+        || n.starts_with("test")
+        || n.ends_with("_test")
+}
+
+/// 這層是測試平台嗎：`reg` 是餵進去的、`wire` 是接出來的，只在那層成立，設計自己的 `reg` 常常是輸出。
+/// 名字看得出來的算；最外層的還看是不是自己產生時脈（時脈只有 `reg`）、檔名像不像（範例的測試平台叫 Top）
+fn is_bench(w: &Wave, m: &Module, file: &str) -> bool {
+    let above = |a: &Module| (m.path.strip_prefix(&*a.path)).is_some_and(|r| r.starts_with('.'));
+    if w.tree().iter().any(above) {
+        return false;
+    }
+    let clock = |ty: VarType| {
+        (m.signals.iter())
+            .filter(|s| s.width == 1 && is_clock(&s.name))
+            .any(|s| w.pin(s.id).is_some_and(|p| p.1 == ty))
+    };
+    let stem = file.rsplit_once('.').map_or(file, |f| f.0);
+    match m.path.rsplit_once('.') {
+        Some((_, name)) => like_bench(name),
+        None if like_bench(&m.path) => true,
+        None if clock(VarType::Wire) => false,
+        None => clock(VarType::Reg) || like_bench(stem),
+    }
+}
+
+/// 這個檔接得出什麼板子；接不出來是空的。`file` 是檔名
+pub fn slots(w: &Wave, file: &str) -> Vec<Slot> {
+    let mut tree: Vec<&Module> = w.tree().iter().collect();
+    // 淺的先看：最外面那層才是使用者碰得到的接腳
+    tree.sort_by_key(|m| m.path.matches('.').count());
+    if let Some(s) = tree.iter().find_map(|m| tiny_tapeout(m)) {
+        return s;
+    }
+    tree.iter()
+        .find_map(|m| by_pins(w, m, file))
+        .unwrap_or_default()
+}
+
+/// Tiny Tapeout 的專案接腳都一樣：8 個開關、8 顆燈，下面 7 條同時接七段顯示器（早期兩梯叫 io_in、io_out）
+fn tiny_tapeout(m: &Module) -> Option<Vec<Slot>> {
+    let find = |n: &str| {
+        (m.signals.iter())
+            .find(|s| s.width == 8 && s.name == n)
+            .map(|s| s.id)
+    };
+    let pair = |a: &'static str, b: &'static str| Some((find(a)?, find(b)?, a, b));
+    let (i, o, ni, no) = pair("ui_in", "uo_out").or_else(|| pair("io_in", "io_out"))?;
+    let slot = |kind, name: &str, sig, take| Slot {
+        kind,
+        name: name.into(),
+        sigs: vec![sig],
+        take,
+    };
+    Some(vec![
+        slot(Kind::Switch, &format!("輸入 {ni}"), i, None),
+        slot(Kind::Leds, &format!("輸出 {no}"), o, None),
+        slot(Kind::SevenSeg, "七段顯示", o, Some(7)),
+    ])
+}
+
+/// 照接腳方向配：有寫 input／output 的照寫的；VCD 沒寫，只有測試平台那層（[`is_bench`]）分得出來，
+/// 而且要真的接到下一層模組，不收計錯數、期望值那些
+fn by_pins(w: &Wave, m: &Module, file: &str) -> Option<Vec<Slot>> {
+    // 下一層把這條叫什麼
+    let mut below: HashMap<SignalRef, Vec<&str>> = HashMap::new();
+    // Icarus 常把上下兩層的同一條線寫成不同代號：緊接的下一層同名同寬也算接到
+    let mut same: HashSet<(&str, u32)> = HashSet::new();
+    for x in w.tree() {
+        let Some(rest) = (x.path.strip_prefix(m.path.as_str())).and_then(|r| r.strip_prefix('.'))
+        else {
+            continue;
+        };
+        for s in &x.signals {
+            if let Some((sig, ..)) = w.pin(s.id) {
+                below.entry(sig).or_default().push(&s.name);
+            }
+            if !rest.contains('.') {
+                same.insert((&s.name, s.width));
+            }
+        }
+    }
+    // 測試平台用 assign 接進去的輸入也是 `wire`，看得出來的不當輸出
+    let fed = |n: &&str| {
+        let n = n.to_ascii_lowercase();
+        n.ends_with("_in") || n.ends_with("_i") || n.starts_with("in_") || n.starts_with("i_")
+    };
+    let bench = is_bench(w, m, file);
+    let pins: Vec<Pin> = (m.signals.iter())
+        .filter(|s| (1..=MAX_BITS).contains(&s.width) && !is_clock(&s.name))
+        .filter_map(|s| {
+            let (sig, ty, dir) = w.pin(s.id)?;
+            let named = same.contains(&(s.name.as_str(), s.width));
+            let joined = named || below.contains_key(&sig);
+            let out = match (dir, ty) {
+                (VarDirection::Input, _) => false,
+                (VarDirection::Output, _) => true,
+                (_, VarType::Reg) if bench && joined => false,
+                (_, VarType::Wire) if bench && joined => {
+                    let names = below.get(&sig).into_iter().flatten();
+                    if names.chain([&s.name.as_str()]).any(fed) {
+                        return None;
+                    }
+                    true
+                }
+                _ => return None,
+            };
+            Some(Pin {
+                id: s.id,
+                name: &s.name,
+                width: s.width,
+                out,
+            })
+        })
+        .collect();
+    // 只有一邊的多半是分不出方向（全部寫成 wire）：不配
+    if !pins.iter().any(|p| p.out) || pins.iter().all(|p| p.out) {
+        return None;
+    }
+    let mut slots: Vec<Slot> = (pins.iter().filter(|p| !p.out))
+        .map(|p| Slot {
+            kind: Kind::Switch,
+            name: p.name.into(),
+            sigs: vec![p.id],
+            take: None,
+        })
+        .collect();
+    let light = |names: &[&str]| {
+        (pins.iter())
+            .find(|p| p.out && p.width == 1 && names.iter().any(|n| p.name.eq_ignore_ascii_case(n)))
+    };
+    let lamp = (|| {
+        Some([
+            light(&["red"])?.id,
+            light(&["yellow", "amber"])?.id,
+            light(&["green"])?.id,
+        ])
+    })();
+    if let Some(ids) = lamp {
+        slots.push(Slot {
+            kind: Kind::Traffic,
+            name: "紅綠燈".into(),
+            sigs: ids.to_vec(),
+            take: None,
+        });
+    }
+    let ins = slots.len() - usize::from(lamp.is_some());
+    slots.extend(
+        (pins.iter())
+            .filter(|p| p.out && !lamp.is_some_and(|l| l.contains(&p.id)))
+            .map(|p| Slot {
+                kind: if p.width == 1 { Kind::Led } else { Kind::Leds },
+                name: p.name.into(),
+                sigs: vec![p.id],
+                take: None,
+            }),
+    );
+    let outs = slots.len() - ins;
+    slots.drain(ins.min(MAX_PARTS.saturating_sub(outs).max(MAX_PARTS / 2))..ins);
+    slots.truncate(MAX_PARTS);
+    Some(slots)
+}
+
+impl Slot {
+    /// 把各條訊號的位元接起來（都是高位在前）；那一刻還沒有值的補 x
+    fn bits(&self, w: &Wave, t: u64) -> String {
+        (self.sigs.iter())
+            .map(|&s| {
+                let (v, n) = (w.bits_at(s, t), w.width(s) as usize);
+                let v = v.unwrap_or_else(|| "x".repeat(n));
+                let from = self.take.map_or(0, |k| v.len().saturating_sub(k as usize));
+                v[from..].to_string()
+            })
+            .collect()
+    }
+}
+
+/// 每個零件在 `t` 那一刻的值（0、1、x、z，高位在前），順序同 `slots`
+pub fn values(w: &mut Wave, slots: &[Slot], t: u64) -> Result<Vec<String>, String> {
+    w.load(&ids(slots))?;
+    Ok(slots.iter().map(|s| s.bits(w, t)).collect())
+}
+
+/// 板子用到的訊號，不重複（「下一步」跳到其中一條變的地方）
+pub fn ids(slots: &[Slot]) -> Vec<SigId> {
+    let mut v: Vec<SigId> = slots.iter().flat_map(|s| s.sigs.iter().copied()).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// 播放的下一步：板子上下一個有變化的時刻；變化多於 [`PLAY_STEPS`] 的檔一次至少跳一段，
+/// 最後一個變化一定會停到。後面沒有了是 None
+pub fn play(
+    w: &mut Wave,
+    ids: &[SigId],
+    from: u64,
+    (t0, t1): (u64, u64),
+) -> Result<Option<u64>, String> {
+    let (mut n, mut t) = (0, t0);
+    while n <= PLAY_STEPS {
+        let Some(next) = w.edge(ids, t, true)? else {
+            break;
+        };
+        (n, t) = (n + 1, next);
+    }
+    if n <= PLAY_STEPS {
+        return w.edge(ids, from, true);
+    }
+    let jump = (t1.saturating_sub(t0) / PLAY_STEPS).saturating_sub(1);
+    match w.edge(ids, from.saturating_add(jump), true)? {
+        Some(t) => Ok(Some(t)),
+        None => Ok(w
+            .edge(ids, t1.saturating_add(1), false)?
+            .filter(|&t| t > from)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wave(vcd: &str) -> Wave {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("nook-board-{}-{n}.vcd", std::process::id()));
+        std::fs::write(&p, vcd).unwrap();
+        let w = Wave::open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        w
+    }
+
+    /// 從頭播到停，停在哪些時刻
+    fn played(changes: u64) -> Vec<u64> {
+        let mut vcd = String::from(
+            "$timescale 1ns $end\n$scope module tb $end\n$var reg 1 a a $end\n$upscope $end\n$enddefinitions $end\n#0\n0a\n",
+        );
+        for i in 1..=changes {
+            vcd += &format!("#{}\n{}a\n", i * 10, i % 2);
+        }
+        let mut w = wave(&vcd);
+        let (r, mut t, mut out) = (w.range(), 0, vec![]);
+        while let Some(n) = play(&mut w, &[0], t, r).unwrap() {
+            t = n;
+            out.push(t);
+        }
+        out
+    }
+
+    // mutation：不跳段 → 1003 步；跳過頭就算播完 → 沒停在 10030
+    #[test]
+    fn 變化少的每個都停_太多的跳著走也停在最後() {
+        assert_eq!(played(60), (1..=60).map(|i| i * 10).collect::<Vec<_>>());
+        let v = played(1003);
+        assert!((50..=61).contains(&v.len()), "{}", v.len());
+        assert_eq!(v.last(), Some(&10030));
+    }
+
+    fn kinds(s: &[Slot]) -> Vec<(Kind, &str)> {
+        s.iter().map(|s| (s.kind, s.name.as_str())).collect()
+    }
+
+    const LIGHT: &str = "$timescale 1ns $end
+$scope module Top $end
+$var wire 1 ! yellow $end
+$var wire 1 \" red $end
+$var wire 1 # green $end
+$var wire 4 * count [3:0] $end
+$var wire 1 + other $end
+$var reg 1 $ clk $end
+$var reg 1 % go $end
+$var reg 1 & YEXPECTED $end
+$var integer 32 ) errors [31:0] $end
+$scope module t $end
+$var wire 1 $ clk $end
+$var wire 1 % go $end
+$var wire 1 \" red $end
+$var wire 1 ! yellow $end
+$var wire 1 # green $end
+$var reg 4 ( count [3:0] $end
+$var reg 2 ' state [1:0] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+1\"
+0!
+0#
+0%
+0$
+bx (
+bx *
+0+
+#10
+1%
+0\"
+1#
+b0101 (
+b0101 *
+#20
+bz1 (
+bz1 *
+";
+
+    // mutation：不看有沒有接到下一層 → 多出 YEXPECTED、other；不認同名同寬 → 少了 count；時脈不擋 → 多出 clk
+    #[test]
+    fn 測試平台的接腳配成開關燈和紅綠燈() {
+        let mut w = wave(LIGHT);
+        let s = slots(&w, "a.vcd");
+        assert_eq!(
+            kinds(&s),
+            [
+                (Kind::Switch, "go"),
+                (Kind::Traffic, "紅綠燈"),
+                (Kind::Leds, "count")
+            ]
+        );
+        // 紅黃綠的順序照燈，不照檔裡的順序；那一刻變完之後的值
+        assert_eq!(values(&mut w, &s, 0).unwrap(), ["0", "100", "xxxx"]);
+        assert_eq!(values(&mut w, &s, 9).unwrap(), ["0", "100", "xxxx"]);
+        assert_eq!(values(&mut w, &s, 10).unwrap(), ["1", "001", "0101"]);
+        assert_eq!(values(&mut w, &s, 99).unwrap()[2], "zzz1");
+        assert_eq!(ids(&s).len(), 5);
+    }
+
+    // mutation：七段顯示拿整條 8 位 → 多一位、整個錯位
+    #[test]
+    fn tiny_tapeout_共用一塊板子() {
+        for (i, o) in [("ui_in", "uo_out"), ("io_in", "io_out")] {
+            let mut w = wave(&format!(
+                "$timescale 1ns $end
+$scope module tb $end
+$var reg 1 ! clk $end
+$scope module user $end
+$var wire 8 # {i} [7:0] $end
+$var wire 8 $ {o} [7:0] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+b11 #
+b10000110 $
+"
+            ));
+            let s = slots(&w, "a.vcd");
+            assert_eq!(
+                s.iter().map(|s| s.kind).collect::<Vec<_>>(),
+                [Kind::Switch, Kind::Leds, Kind::SevenSeg]
+            );
+            assert_eq!(
+                values(&mut w, &s, 0).unwrap(),
+                ["00000011", "10000110", "0000110"]
+            );
+        }
+    }
+
+    /// 種類, 代號, 名字, 寬
+    type Var<'a> = (&'a str, &'a str, &'a str, u32);
+
+    /// 一層模組一段（名字和它的訊號），一層包一層
+    fn nested(scopes: &[(&str, &[Var<'_>])]) -> Wave {
+        let mut s = String::from("$timescale 1ns $end\n");
+        for (m, vars) in scopes {
+            s += &format!("$scope module {m} $end\n");
+            for (ty, id, name, n) in *vars {
+                s += &format!("$var {ty} {n} {id} {name} $end\n");
+            }
+        }
+        s += &"$upscope $end\n".repeat(scopes.len());
+        let first = scopes.iter().find_map(|x| x.1.first()).unwrap().1;
+        wave(&format!("{s}$enddefinitions $end\n#0\n0{first}\n"))
+    }
+
+    // mutation：每一層都當測試平台 → 設計的 reg 輸出變成開關、輸入變成燈
+    #[test]
+    fn 最外層就是設計本身_不猜方向() {
+        let top = [
+            ("wire", "k", "clk", 1),
+            ("wire", "a", "en", 1),
+            ("wire", "b", "din", 4),
+            ("reg", "c", "q", 4),
+        ];
+        let sub = [
+            ("wire", "a", "en", 1),
+            ("wire", "b", "din", 4),
+            ("wire", "c", "q", 4),
+        ];
+        assert_eq!(slots(&nested(&[("top", &top), ("sub", &sub)]), "a.vcd"), []);
+        assert_eq!(
+            slots(&nested(&[("top", &top[1..]), ("sub", &sub)]), "a.vcd"),
+            []
+        );
+        // 測試平台那層只有時脈：不拿下面設計那層來猜
+        let tb = [("reg", "k", "clk", 1)];
+        let v = nested(&[("tb", &tb), ("top", &top), ("sub", &sub)]);
+        assert_eq!(slots(&v, "a.vcd"), []);
+        // 沒有時脈的測試平台看名字
+        let (io, dut) = (
+            [("reg", "a", "en", 1), ("wire", "c", "q", 4)],
+            [("wire", "a", "en", 1), ("reg", "c", "q", 4)],
+        );
+        let want = [(Kind::Switch, "en"), (Kind::Leds, "q")];
+        for tb in ["adder_tb", "tb_adder", "test_adder", "testbench"] {
+            let v = nested(&[(tb, &io), ("dut", &dut)]);
+            assert_eq!(kinds(&slots(&v, "a.vcd")), want, "{tb}");
+        }
+        // 範例的測試平台叫 Top：看檔名
+        let v = nested(&[("Top", &io), ("dut", &dut)]);
+        assert_eq!(slots(&v, "a.vcd"), []);
+        assert_eq!(kinds(&slots(&v, "adder_tb.vcd")), want);
+        // 檔名像，最外層卻是設計（時脈是接進來的），或測試平台那層沒有自己的訊號：照樣不猜
+        let v = nested(&[("top", &top), ("sub", &sub)]);
+        assert_eq!(slots(&v, "top_tb.vcd"), []);
+        let v = nested(&[("tb", &[]), ("top", &top[1..]), ("sub", &sub)]);
+        assert_eq!(slots(&v, "top_tb.vcd"), []);
+    }
+
+    // mutation：先排開關再砍 → 一顆燈都沒有
+    #[test]
+    fn 接腳太多_開關和燈都留得下() {
+        let count = |ins: usize, outs: usize| {
+            let names: Vec<(String, String)> = (0..ins + outs)
+                .map(|i| (format!("s{i}"), format!("p{i}")))
+                .collect();
+            let var = |ty: [&'static str; 2]| {
+                (names.iter().enumerate())
+                    .map(|(i, (id, n))| (ty[usize::from(i >= ins)], &**id, &**n, 1))
+                    .collect::<Vec<_>>()
+            };
+            let (io, dut) = (var(["reg", "wire"]), var(["wire", "reg"]));
+            let s = slots(&nested(&[("tb", &io), ("dut", &dut)]), "a.vcd");
+            let n = s.iter().filter(|s| s.kind == Kind::Switch).count();
+            assert_eq!(s[0].name, "p0", "照檔裡的順序");
+            (n, s.len() - n)
+        };
+        assert_eq!(count(14, 2), (10, 2));
+        assert_eq!(count(2, 14), (2, 10));
+        assert_eq!(count(14, 14), (6, 6));
+        assert_eq!(count(3, 4), (3, 4));
+    }
+
+    // mutation：全部寫成 wire 的也硬配 → 輸入被畫成燈
+    #[test]
+    fn 分不出方向就沒有板子() {
+        let w = wave(
+            "$timescale 1ns $end
+$scope module SystemC $end
+$var wire 1 a clk $end
+$var wire 1 b en $end
+$var wire 4 c count [3:0] $end
+$upscope $end
+$enddefinitions $end
+#0
+0a
+0b
+b0 c
+",
+        );
+        assert_eq!(slots(&w, "a.vcd"), []);
+        let w = wave(
+            "$timescale 1ns $end
+$scope module tb $end
+$var wire 8 a inputs [7:0] $end
+$var wire 8 b outputs [7:0] $end
+$scope module u $end
+$var wire 8 a data_in [7:0] $end
+$var wire 8 b q [7:0] $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+b0 a
+b0 b
+",
+        );
+        assert_eq!(slots(&w, "a.vcd"), []);
+    }
+}

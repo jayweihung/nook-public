@@ -39,8 +39,8 @@ internal class Deep private constructor(val no: Int, private val w: Int, private
         private const val WIDE = 720
         val DRAW = Executors.newSingleThreadExecutor { Thread(it, "nook-deep") }
 
-        /** 要一點時間，不要在 UI 執行緒叫；壞檔、兩張尺寸不一樣是 null */
-        fun open(pic: Bitmap, depth: ByteArray): Deep? {
+        /** no 先在 UI 執行緒領好（deepNext）。要一點時間，不要在 UI 執行緒叫；壞檔、兩張尺寸不一樣、又領了新的是 null */
+        fun open(no: Int, pic: Bitmap, depth: ByteArray): Deep? {
             val d = BitmapFactory.decodeByteArray(depth, 0, depth.size) ?: return null
             if (d.width != pic.width || d.height != pic.height) return null
             // 縮小再畫：黑板上本來就沒這麼大，點少一半才跟得上手
@@ -50,8 +50,7 @@ internal class Deep private constructor(val no: Int, private val w: Int, private
                 val c = if (b.config == Bitmap.Config.ARGB_8888) b else b.copy(Bitmap.Config.ARGB_8888, false)
                 return ByteBuffer.allocateDirect(c.width * c.height * 4).also(c::copyPixelsToBuffer)
             }
-            val no = NativeNook.deepOpen(w, h, pic.width, px(pic), px(d))
-            return if (no == 0) null else Deep(no, w, h)
+            return if (NativeNook.deepOpen(no, w, h, pic.width, px(pic), px(d))) Deep(no, w, h) else null
         }
     }
 }

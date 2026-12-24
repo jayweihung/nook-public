@@ -17,6 +17,8 @@ const MAX_PARTS: usize = 64;
 const MAX_TEX: u32 = 1024;
 /// 縮到外接球這麼大：人物的鏡頭（離 2.0、垂直 24 度）剛好整個看得到，轉到哪都不出框
 const RADIUS: f32 = 0.4;
+/// 畫面上墊的底色，深淺色都一樣：黑鍋子放在深色黑板上會看不見
+pub const PAPER: u32 = 0xf3f0e8;
 /// 暗面是亮面的幾成
 const SHADE: f32 = 0.55;
 

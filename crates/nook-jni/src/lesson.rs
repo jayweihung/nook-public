@@ -16,7 +16,7 @@ use nook_core::cache::BookKind;
 use nook_core::hand::{self, Hand};
 use nook_core::lesson::{
     end_words, lecture_lines, lecture_marks, line_ms, seg_of, segments, skill_words, streak_parts,
-    tpe_day, with_today, Answer, SelfGrade, Slide,
+    tpe_day, with_today, Answer, Prop, SelfGrade, Slide,
 };
 use nook_core::seat::{self, Seat};
 use resvg::{tiny_skia, usvg};
@@ -47,7 +47,7 @@ struct Sitting {
     hand: Hand,
     /// 送不出去的那一題（「再送一次」）
     hand_retry: Option<String>,
-    /// 這堂拿過的點陣圖（網址 → 內容）：翻回來不用再等
+    /// 這堂拿過的點陣圖、立體模型（網址 → 內容）：翻回來不用再等
     paints: HashMap<String, Vec<u8>>,
 }
 
@@ -57,6 +57,7 @@ pub(crate) fn forget() {
     NO.fetch_add(1, Ordering::SeqCst);
     *g = None;
     crate::deep::close();
+    crate::prop::close();
 }
 
 /// 給 Natasha：開著的課在哪一張、講到第幾句（沒在上課是 None）
@@ -117,6 +118,8 @@ impl Sitting {
             // 有深度圖：跟著手機傾斜偏一點（[`depth`] 拿）
             "deep": slide.figure.as_ref().is_some_and(|f| f.svg.is_none() && f.url.is_some() && f.depth.is_some()),
             "what": slide.figure.as_ref().and_then(|f| f.what.as_ref()),
+            // 可以轉的立體模型：這句寫在旁邊（[`prop`] 拿）
+            "prop": slide.prop.as_ref().map(Prop::told),
             // 老師的動畫：按「播動畫」才開
             "anim": slide.anim.as_ref().and_then(|a| {
                 Some(json!({ "url": crate::api().ok()?.media_url(&a.src)?, "caption": a.caption }))
@@ -407,6 +410,23 @@ pub fn load(tutor: &str) -> Value {
 
 /// 這堂的點陣圖（會連網）；拿不到、不是圖檔、換了課都是 None
 fn paint(no: u64, url: &str) -> Option<Vec<u8>> {
+    kept(no, url, |api| {
+        api.lesson_paint(url).ok().filter(|b| crate::raster(b))
+    })
+}
+
+/// 第 n 張黑板旁邊的立體模型（GLB，要連網）
+pub(crate) fn prop(n: usize) -> Option<Vec<u8>> {
+    let (no, url) = {
+        let g = lock(&SEAT);
+        let s = g.as_ref()?;
+        (s.no, s.seat.slides.get(n)?.prop.as_ref()?.url.clone())
+    };
+    kept(no, &url, |api| api.lesson_prop(&url).ok())
+}
+
+/// 這堂拿過的就用留著的
+fn kept(no: u64, url: &str, get: impl FnOnce(&Client) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
     let api = {
         let g = sitting(no)?;
         let s = g.as_ref()?;
@@ -415,7 +435,7 @@ fn paint(no: u64, url: &str) -> Option<Vec<u8>> {
         }
         s.api.clone()
     };
-    let got = api.lesson_paint(url).ok().filter(|b| crate::raster(b))?;
+    let got = get(&api)?;
     let mut g = sitting(no)?;
     g.as_mut()?.paints.insert(url.into(), got.clone());
     Some(got)
@@ -533,6 +553,7 @@ pub fn close() -> Value {
         NO.fetch_add(1, Ordering::SeqCst);
         *g = None;
         crate::deep::close();
+        crate::prop::close();
     }
     r
 }

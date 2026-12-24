@@ -33,6 +33,7 @@ gpui_kit::assets::icon_assets!(
         Radio,
         Repeat1,
         Rss,
+        SkipBack,
         Telescope,
         Trash,
         Volume2,
