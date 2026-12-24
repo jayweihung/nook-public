@@ -428,14 +428,16 @@ internal class Chip(private val act: NookActivity) {
         }
         val wasX = code?.takeIf { drawn === doc }?.parent as? HorizontalScrollView
         val wasY = wasX?.parent as? ScrollView
-        code = tv; drawn = doc
+        // 要捲到指定那行的，捲好才算畫過：還沒捲又重畫，下一次照樣捲
+        val jump = wasY == null && goto in 1..lines.length()
+        code = tv; drawn = doc.takeIf { !jump }
         return ScrollView(act).apply {
             // 長行不折：左右捲（原始碼折行對不齊）
             val across = HorizontalScrollView(act).apply { addView(tv) }
             addView(across)
             if (wasY != null) { val (x, y) = wasX.scrollX to wasY.scrollY; post { scrollTo(0, y); across.scrollTo(x, 0) } }
             // 不折行，第幾行就是版面的第幾行；捲到畫面上三分之一
-            else if (goto in 1..lines.length()) post { tv.layout?.let { l -> scrollTo(0, (tv.top + tv.paddingTop + l.getLineTop(goto - 1) - height / 3).coerceAtLeast(0)) } }
+            else if (jump) post { drawn = doc; tv.layout?.let { l -> scrollTo(0, (tv.top + tv.paddingTop + l.getLineTop(goto - 1) - height / 3).coerceAtLeast(0)) } }
         }
     }
 

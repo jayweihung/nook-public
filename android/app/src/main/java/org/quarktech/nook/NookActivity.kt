@@ -796,7 +796,7 @@ class NookActivity : Activity() {
         wikiWeb?.destroy() // 重建（換外觀、深淺色）時舊的才不會連同舊 Activity 留在記憶體
         hot.destroy(); classroom.destroy(); links.destroy(); wikiSrc.destroy()
         net.shutdown() // 排著的（存進度）跑完才停
-        pics.shutdownNow(); fetch.shutdown()
+        pics.shutdownNow(); fetch.shutdown(); stats.destroy()
         if (natSpeaker.isInitialized()) speaker.close()
         wikiSpeaker?.close()
         talkNet.shutdownNow(); pictures.close()
@@ -2366,6 +2366,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 
     private fun natHide() {
         if (natSheet) natQuiet()
+        natBlur()
         natSheet = false; natSide = false; natDock = false; natMoved = false; render()
     }
 
@@ -2423,9 +2424,12 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun closeTalk() {
         if (natCue < 0) return
         dropTalk()
-        natBox?.let { b -> if (b.hasFocus()) { getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(b.windowToken, 0); b.clearFocus() } }
+        natBlur()
         cueAdapter.notifyDataSetChanged(); render()
     }
+
+    /** 她收起來時鍵盤一起收：不然還佔著半個畫面 */
+    private fun natBlur() = natBox?.let { b -> if (b.hasFocus()) { getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(b.windowToken, 0); b.clearFocus() } }
 
     /** 只收狀態，不重畫 */
     private fun dropTalk() { natHush(); natCue = -1; cueTalk = null; cueChat = null }
