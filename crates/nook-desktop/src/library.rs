@@ -14,7 +14,10 @@ use crate::web;
 /// 用這把金鑰連後端
 pub fn client(token: Token) -> Option<Arc<Client>> {
     match Client::new(&crate::login::site(), Some(token)) {
-        Ok(c) => Some(Arc::new(c)),
+        Ok(c) => Some(Arc::new(match web::books() {
+            Some(b) => c.keep_in(b.kept()),
+            None => c,
+        })),
         Err(e) => {
             eprintln!("nook: 後端網址不能用：{e}");
             None

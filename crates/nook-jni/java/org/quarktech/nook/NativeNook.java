@@ -76,6 +76,8 @@ public final class NativeNook {
     public static native String loginStart(String site, String client, String device);
     /** {"key":"qtk_…"} 或 {"error"} */
     public static native String loginExchange(String site, String code, String verifier);
+    /** 上次存的那份，不連網（page：books、domains、media、classroom〔arg 是老師，null 是整頁〕、vocab）；樣子同拿新的那支，沒存過 {"error"} */
+    public static native String last(String page, String arg, float width);
     /** 連網拿書架（分類另外用 shelfDomains；catchUp：先補送沒送成的讀到哪，只在 net 那條用）：{"books":[{"id","title","author","kind","percent","done","wiki":徽章的字,"page":wiki 頁}],"resume":[…],"total","sorts":[{key,label}],"poll":過幾毫秒再拿一次（0 不用）} */
     public static native String books(boolean catchUp);
     /** 書架篩選列的分類（連網）：{"domains":{"top":[{id,name,count,subs}],"levels":[{key,label,count}],"natures":[…],"total"}|null} */
@@ -312,6 +314,8 @@ public final class NativeNook {
     public static native String natashaSentences(String body, String moods);
     /** Natasha 對話串（舊的在前），here 那一頁的那一串（#870）：{"lines":[{"mine","body"}],"job":還在寫的那輪|null,"topic","label"} */
     public static native String natashaChat(String here);
+    /** 這一串還沒說過話時列的幾句 ["…"]；topic 空的是一般那串 */
+    public static native String natashaStarters(String topic);
     /** 這一頁（natHere 那份）歸哪一串對話，不連網：{"topic":鍵|null,"label"}（#870） */
     public static native String natashaTopic(String here);
     /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補；pictures 是 natashaSendPicture 給的 id：{"job"|null} */

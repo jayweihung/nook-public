@@ -16,12 +16,12 @@ use gpui_kit::{
     div, prelude::*, relative, rgb, uniform_list, AnyElement, ClipboardItem, Context, Entity,
     FontWeight, SharedString, Subscription, UniformListScrollHandle, Window,
 };
-use nook_core::api::ApiError;
+use nook_core::api::{ApiError, Client};
 use nook_core::quiz::{self, Quiz, VocabWord, LEVELS, MAX_QUESTIONS};
 
 use crate::media::{card_cols, width_probe, WRONG};
 use crate::theme::{self, px, tx, Tokens};
-use crate::{now_ms, ui, Root};
+use crate::{late, now_ms, ui, Root};
 
 /// 單字卡多高、間隔
 const WORD_H: f32 = 84.;
@@ -137,8 +137,25 @@ impl Root {
         let s = &mut self.media.study;
         s.words_loading = true;
         s.words_note = None;
+        let first = s.words.is_none();
         cx.notify();
         cx.spawn(async move |this, cx| {
+            if first {
+                late::show_last(
+                    &this,
+                    cx,
+                    &api,
+                    "words",
+                    n,
+                    Client::vocab_words,
+                    |r, w, cx| {
+                        r.media.study.sources = quiz::vocab_sources(&w);
+                        r.media.study.words = Some(w);
+                        r.vocab_refilter(cx);
+                    },
+                )
+                .await;
+            }
             let a = api.clone();
             let got = cx
                 .background_executor()
@@ -151,10 +168,12 @@ impl Root {
                 r.media.study.words_loading = false;
                 match got {
                     Ok(w) => {
+                        r.old.remove("words");
                         r.media.study.sources = quiz::vocab_sources(&w);
                         r.media.study.words = Some(w);
                     }
                     Err(ApiError::Unauthorized) => r.expired(),
+                    Err(e) if r.old_kept("words", &e) => {}
                     Err(e) => r.media.study.words_note = Some(e.to_string().into()),
                 }
                 r.vocab_refilter(cx);
@@ -391,7 +410,7 @@ impl Root {
                         .on_click(cx.listener(|r, _, _, cx| r.load_words(cx))),
                 )
                 .into_any_element()
-        } else if s.words.is_none() || s.words_loading {
+        } else if s.words.is_none() || (s.words_loading && !self.old.contains_key("words")) {
             let cols = card_cols(s.width.get());
             let cards = div()
                 .grid()
@@ -464,6 +483,7 @@ impl Root {
             .flex_col()
             .gap(px(16.))
             .child(div().child(toolbar).child(width_probe(s.width.clone())))
+            .children(self.old_line("words", t, cx, Self::load_words))
             .child(body)
             .into_any_element()
     }

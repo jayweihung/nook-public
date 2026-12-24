@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use jni::objects::{JClass, JIntArray, JString};
 use jni::sys::{jint, jintArray, jstring};
 use jni::JNIEnv;
+use nook_core::api::Client;
 use nook_core::quiz::{self, Quiz, VocabWord, LEVELS, MAX_QUESTIONS};
 use serde_json::{json, Value};
 
@@ -29,8 +30,15 @@ pub fn forget() {
 
 /// 連網拿單字庫：`{"words":[[字,詞性,等級,來源]],"sources":[來源]}`，搜尋用 [`vocab_pick`]
 pub fn vocab() -> Value {
+    match api() {
+        Ok(a) => vocab_of(&a),
+        Err(e) => api_err(e),
+    }
+}
+
+pub(crate) fn vocab_of(a: &Client) -> Value {
     let round = ROUND.load(Ordering::SeqCst);
-    let got = match api().and_then(|a| a.vocab_words()) {
+    let got = match a.vocab_words() {
         Ok(w) => w,
         Err(e) => return api_err(e),
     };

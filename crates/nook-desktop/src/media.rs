@@ -27,7 +27,7 @@ use gpui_kit::{
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, ScrollHandle, SharedString, Subscription,
     Task, Window,
 };
-use nook_core::api::ApiError;
+use nook_core::api::{ApiError, Client};
 use nook_core::items::{Item, Pick};
 use nook_core::look;
 use nook_core::media::{
@@ -37,7 +37,7 @@ use nook_core::media::{
 use nook_core::natasha::VISIBLE_MAX;
 
 use crate::theme::{self, px, tx, Tokens};
-use crate::{now_ms, ui, web, Root, Section};
+use crate::{late, now_ms, ui, web, Root, Section};
 
 /// 倍速（同網頁）
 const RATES: [f32; 3] = [0.75, 1., 1.25];
@@ -486,8 +486,17 @@ impl Root {
         let n = self.wait("media", cx);
         self.media.loading = true;
         self.media.note = None;
+        let first = self.media.list.is_none();
         cx.notify();
         cx.spawn(async move |this, cx| {
+            if first {
+                let get = |a: &Client| Ok((a.media_list()?, a.media_playbacks()?));
+                late::show_last(&this, cx, &api, "media", n, get, |r, (list, played), _| {
+                    r.media.list = Some(list);
+                    r.media.played = played;
+                })
+                .await;
+            }
             let a = api.clone();
             let (list, played) = cx
                 .background_executor()
@@ -511,14 +520,20 @@ impl Root {
                     cx.notify();
                     return;
                 }
-                let m = &mut r.media;
                 let mut bad = Vec::new();
                 match list {
-                    Ok(l) => m.list = Some(l),
+                    Ok(l) => {
+                        r.old.remove("media");
+                        r.media.list = Some(l)
+                    }
+                    Err(e) if r.old_kept("media", &e) => {}
                     Err(e) => bad.push(format!("拿不到清單：{e}")),
                 }
+                let old = r.old.contains_key("media");
+                let m = &mut r.media;
                 match played {
                     Ok(p) => m.played = p,
+                    Err(_) if old => {} // 上面那行已經說沒更新成
                     Err(e) => bad.push(format!("拿不到播放紀錄：{e}")),
                 }
                 m.note = (!bad.is_empty()).then(|| bad.join("；").into());
@@ -543,7 +558,10 @@ impl Root {
                     return;
                 }
                 match list {
-                    Ok(l) => r.media.list = Some(l),
+                    Ok(l) => {
+                        r.old.remove("media");
+                        r.media.list = Some(l)
+                    }
                     Err(ApiError::Unauthorized) => r.expired(),
                     Err(e) => eprintln!("nook: 影音清單沒更新：{e}"),
                 }
@@ -1683,6 +1701,7 @@ impl Root {
                     .filter(|_| m.list.is_some())
                     .map(|n| ui::alert(n, t)),
             )
+            .children(self.old_line("media", t, cx, Self::load_media))
             .children(resume.map(|a| self.resume_card(a, t, cx)))
             .children(self.picks_view(picks, t, cx))
             .children(self.suggest_view(t, cx))

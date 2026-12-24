@@ -42,7 +42,6 @@ use crate::{late, ui, Root, Section};
 const ME: &str = "me";
 const LOADING: &str = "載入中…";
 /// 整頁時對話那欄最寬
-const CHAT_W: f32 = 900.;
 
 #[derive(Default)]
 pub struct Natasha {
@@ -1562,6 +1561,21 @@ impl Root {
         let said = self.natasha_reading();
         let (follow, scroll) = (!self.natasha.away, &self.natasha.scroll);
         // src 是 None：你自己打的，網址照樣點得開；其他誰寫的都只開出處裡有的
+        // 還沒說過話：列幾句可以直接點。還在讀、讀不到時不列：點了會接在還沒拿到的那串後面
+        let mut starts =
+            (self.natasha.lines.is_empty() && self.natasha.note.is_none()).then(|| {
+                let starts = nook_core::natasha::starters(self.natasha.topic.as_deref());
+                let one = |(i, q): (usize, &'static str)| {
+                    ui::chip(("natasha-start", i), q, false, t)
+                        .border_1()
+                        .border_color(rgb(t.line))
+                        .on_click(cx.listener(move |r, _, _, cx| {
+                            r.natasha_tell(q.into(), cx);
+                        }))
+                };
+                (div().flex().flex_col().items_center().gap(px(6.)))
+                    .children(starts.iter().copied().enumerate().map(one))
+            });
         let mut bubble = |i: usize, body: &str, hers: bool, src: Option<&[Source]>, redo: bool| {
             let sources = src.map(<[Source]>::to_vec);
             let again = redo.then(|| {
@@ -1612,10 +1626,10 @@ impl Root {
             div()
                 .flex()
                 .flex_col()
-                .when(!hers, |d| d.items_end())
+                .map(|d| if hers { d.items_start() } else { d.items_end() })
                 .child(
                     div()
-                        .max_w(px((w * 0.85).min(640.)))
+                        .max_w(px((w * 0.85).min(820.)))
                         .px(px(14.))
                         .py(px(9.))
                         .rounded(px(18.))
@@ -1658,6 +1672,7 @@ impl Root {
                         _ => "問我正在看的這頁，或按住說話",
                     }),
             );
+            list = list.children(starts.take());
         }
         for (i, l) in n.lines.iter().enumerate() {
             if !l.pictures.is_empty() {
@@ -1748,14 +1763,8 @@ impl Root {
         }
         let big = w >= stage::BESIDE_W;
         let figure = self.natasha_figure(big, t, window);
-        // 話一行太長不好讀：整頁時對話最寬 CHAT_W，放中間
-        let chat_w = if big {
-            (w - stage::corner_size(true).0 - 24.).min(CHAT_W)
-        } else {
-            w
-        };
         let input = self.natasha_input(window, cx);
-        let chat = self.natasha_chat(chat_w, t, window, cx);
+        let chat = self.natasha_chat(w, t, window, cx);
         let say_bar = self.natasha_say_bar(t, cx);
         let label = self.natasha_topic_label();
         let n = &self.natasha;
@@ -1910,33 +1919,29 @@ impl Root {
                 })
         });
         let col = || div().min_w_0().flex().flex_col();
-        let talk = if big {
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(
-                    div().flex_1().min_w_0().flex().justify_center().child(
-                        col()
-                            .w_full()
-                            .max_w(px(CHAT_W))
-                            .h_full()
-                            .child(chat)
-                            .children(note)
-                            .children(say_bar),
-                    ),
-                )
-                .children(figure.map(|f| div().flex().items_end().px(px(12.)).child(f)))
+        // 對話用整個寬度，只有最下面這一段讓給她：念稿、輸入列就在她旁邊。
+        // 窄的時候輸入列擺她底下，不然太短
+        let shots = shots.map(IntoElement::into_any_element);
+        let (inner, outer) = if big && figure.is_some() {
+            ((shots, Some(composer)), (None, None))
         } else {
-            col().flex_1().min_h_0().child(chat).child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_end()
-                    .child(col().flex_1().children(note).children(say_bar))
-                    .children(figure.map(|f| f.mr(px(12.)))),
-            )
+            ((None, None), (shots, Some(composer)))
         };
+        let talk = col().flex_1().min_h_0().child(chat).child(
+            div()
+                .flex_none()
+                .flex()
+                .items_end()
+                .child(
+                    col()
+                        .flex_1()
+                        .children(note)
+                        .children(say_bar)
+                        .children(inner.0)
+                        .children(inner.1),
+                )
+                .children(figure.map(|f| f.mr(px(12.)))),
+        );
         div()
             .flex_1()
             .min_h_0()
@@ -1961,8 +1966,8 @@ impl Root {
                     .child(format!("在聊：{label}")),
             )
             .child(talk)
-            .children(shots)
-            .child(composer)
+            .children(outer.0)
+            .children(outer.1)
             .into_any_element()
     }
 

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
 
 use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jbyteArray, jlong, jstring};
+use jni::sys::{jboolean, jbyteArray, jfloat, jlong, jstring};
 use jni::JNIEnv;
 use nook_core::api::{
     Annotation, ApiError, AppRelease, Book, BookFormat, Bookmark, Client, Domain, Domains, Got,
@@ -151,9 +151,13 @@ pub fn init(dir: &str) -> Result<(), String> {
 pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
     forget_shelf(); // 換金鑰或登出：上一個金鑰拿到的書不留
     let c = match token {
-        Some(t) => Some(Arc::new(
-            Client::new(site, Some(Token(t))).map_err(|e| e.to_string())?,
-        )),
+        Some(t) => Some(Arc::new({
+            let c = Client::new(site, Some(Token(t))).map_err(|e| e.to_string())?;
+            match CACHE.get() {
+                Some(b) => c.keep_in(b.kept()),
+                None => c,
+            }
+        })),
         None => {
             media::forget();
             natasha::forget();
@@ -265,12 +269,42 @@ pub fn books(catch_up: bool) -> Value {
         Ok(l) => l,
         Err(e) => return api_err(e),
     };
+    shelf_put(list, ask, round)
+}
+
+/// 開頁先放上次存的那份（`page`：books、domains、media、classroom〔`arg` 是老師，沒有就是整頁〕、vocab），
+/// 樣子跟拿新的那支一樣；沒存過是 `{"error"}`，Kotlin 就照舊等。不連網
+pub fn last(page: &str, arg: Option<&str>, width: f32) -> Value {
+    let round = SHELF_ROUND.load(Ordering::SeqCst);
+    let a = match api() {
+        Ok(a) => a.last(),
+        Err(e) => return api_err(e),
+    };
+    match page {
+        "books" => match a.list_books() {
+            Ok(l) => shelf_put(l, 0, round),
+            Err(e) => api_err(e),
+        },
+        "domains" => json!({ "domains": a.shelf_domains().ok().as_ref().map(domains_json) }),
+        "media" => media::list_of(&a),
+        "classroom" => classroom::classroom_of(&a, arg, width),
+        "vocab" => study::vocab_of(&a),
+        _ => fail("沒有這一頁"),
+    }
+}
+
+/// 拿到的書寫進 [`SHELF`]，回 [`books`] 那份。`ask` 0 是上次存的：已經有書就不蓋
+fn shelf_put(list: Vec<Book>, ask: u64, round: u64) -> Value {
     {
         let mut g = lock(&SHELF);
         if SHELF_ROUND.load(Ordering::SeqCst) != round {
             return fail("拿書架的途中換了帳號，請重新整理"); // 不寫回上一個金鑰拿到的書
         }
-        if ask > SHELF_GOT.load(Ordering::SeqCst) {
+        if ask == 0 {
+            if g.is_empty() {
+                *g = list;
+            }
+        } else if ask > SHELF_GOT.load(Ordering::SeqCst) {
             SHELF_GOT.store(ask, Ordering::SeqCst);
             *g = list;
         }
@@ -997,6 +1031,20 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_books<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_last<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    page: JString<'l>,
+    arg: JString<'l>,
+    width: jfloat,
+) -> jstring {
+    call(env, |env| {
+        let (p, a) = (string(env, &page)?, opt_string(env, &arg)?);
+        Ok(text(last(&p, a.as_deref(), width)))
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_shelfDomains<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -1471,6 +1519,38 @@ mod tests {
         assert!(old.join().unwrap()["error"].is_string());
         assert_eq!(wiki::title_of("fast").as_deref(), Some("快"));
         set_token("https://x.org", None).unwrap();
+    }
+
+    /// 開頁先放上次的內容：重開 App（書架清空）也拿得到，已經有新的就不蓋；登出後沒有
+    #[test]
+    fn 上次的內容先出來_有新的不蓋_登出就沒有() {
+        let _g = test_global();
+        test_cache();
+        let site = serve_slow(|_, line| {
+            let body = if line.contains("/knowledge/documents") {
+                r#"[{"id":1,"filename":"甲.pdf","file_type":"pdf"}]"#
+            } else {
+                "[]"
+            };
+            (0, body)
+        });
+        set_token(&site, Some("k".into())).unwrap();
+        let none = |v: Value| assert!(v["error"].is_string() && v["login"] != true, "{v}");
+        none(last("books", None, 0.));
+        assert_eq!(books(false)["books"][0]["id"], 1);
+        lock(&SHELF).clear();
+        assert_eq!(last("books", None, 0.)["books"][0]["id"], 1);
+        lock(&SHELF)[0].id = 9;
+        assert_eq!(last("books", None, 0.)["books"][0]["id"], 9, "手上的不蓋");
+        for p in ["media", "classroom", "vocab", "別的"] {
+            none(last(p, None, 0.));
+        }
+        assert!(last("domains", None, 0.)["domains"].is_null());
+        set_token(&site, None).unwrap();
+        assert_eq!(last("books", None, 0.)["login"], true);
+        set_token(&site, Some("k".into())).unwrap();
+        none(last("books", None, 0.));
+        set_token(&site, None).unwrap();
     }
 
     /// 書的快取、bridge、/book/、存進度和劃線串起來走一次（假後端）

@@ -9,9 +9,12 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use ureq::http::Response;
 use ureq::Body;
+
+use crate::kept::Kept;
 
 /// 書檔下載上限
 pub const MAX_BOOK_BYTES: u64 = 300 * 1024 * 1024;
@@ -804,6 +807,10 @@ pub struct Client {
     base: String,
     agent: ureq::Agent,
     token: Option<Token>,
+    /// 各頁上次拿到的內容存在哪、這個 Client 建的時候清過幾次
+    kept: Option<(Arc<Kept>, u64)>,
+    /// [`Client::last`] 給的那個：只讀存著的，不連網路
+    only_kept: bool,
 }
 
 impl Client {
@@ -852,7 +859,30 @@ impl Client {
             base: base.to_string(),
             agent,
             token,
+            kept: None,
+            only_kept: false,
         })
+    }
+
+    /// 開頁要的那幾支（[`Client::get_kept`]）拿到就存一份在這裡，下次開頁先放
+    pub fn keep_in(mut self, kept: &Arc<Kept>) -> Client {
+        self.kept = Some((kept.clone(), kept.round()));
+        self
+    }
+
+    /// 只回上次存的那份，不連網路；沒存過、別支都是 [`ApiError::Network`]
+    pub fn last(&self) -> Client {
+        Client {
+            base: self.base.clone(),
+            agent: self.agent.clone(),
+            token: self.token.clone(),
+            kept: self.kept.clone(),
+            only_kept: true,
+        }
+    }
+
+    pub(crate) fn only_kept(&self) -> bool {
+        self.only_kept
     }
 
     pub fn set_token(&mut self, token: Option<Token>) {
@@ -860,12 +890,12 @@ impl Client {
     }
 
     pub fn list_books(&self) -> Result<Vec<Book>> {
-        self.get_json("/knowledge/documents", &[("shelf", "true".into())])
+        self.get_kept("/knowledge/documents", &[("shelf", "true".into())])
     }
 
     /// 書架的領域、難度、類型和本數（網頁書架的篩選列同一支）
     pub fn shelf_domains(&self) -> Result<Domains> {
-        self.get_json("/knowledge/domains", &[("shelf", "true".into())])
+        self.get_kept("/knowledge/domains", &[("shelf", "true".into())])
     }
 
     /// 圖書館書目，跟網頁 Library 分頁同一支：只看策展收進來的（status=auto），搜尋、篩選、排序都在後端。
@@ -1258,6 +1288,9 @@ impl Client {
     }
 
     pub(crate) fn bearer(&self) -> Result<String> {
+        if self.only_kept {
+            return Err(ApiError::Network("沒有上次的內容".into()));
+        }
         self.token
             .as_ref()
             .map(|t| format!("Bearer {}", t.0))
@@ -1334,6 +1367,42 @@ impl Client {
             .get_in(path, query, JSON_BODY)?
             .body_mut()
             .read_json()?)
+    }
+
+    /// 同 [`Client::get_json`]，讀得懂的存一份給 [`Client::last`]
+    pub(crate) fn get_kept<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<T> {
+        let Some((kept, round)) = &self.kept else {
+            return self.get_json(path, query);
+        };
+        let token = self.token.as_ref().ok_or(ApiError::Unauthorized)?;
+        let mut parts = vec![self.base.as_str(), &token.0, path];
+        parts.extend(query.iter().flat_map(|(k, v)| [*k, v.as_str()]));
+        let name = crate::kept::name(&parts);
+        let parse =
+            |b: &[u8]| serde_json::from_slice(b).map_err(|e| ApiError::Parse(e.to_string()));
+        if self.only_kept {
+            let b = (kept.get(&name)).ok_or(ApiError::Network("沒有上次的內容".into()))?;
+            return parse(&b);
+        }
+        let read = || {
+            Ok::<_, ApiError>(
+                self.get_in(path, query, JSON_BODY)?
+                    .body_mut()
+                    .read_to_vec(),
+            )
+        };
+        let body = match read()? {
+            // 內容收到一半才斷：整個重拿一次
+            Err(ureq::Error::Io(_)) => read()??,
+            r => r?,
+        };
+        let got = parse(&body)?;
+        kept.put(&name, *round, &body);
+        Ok(got)
     }
 }
 

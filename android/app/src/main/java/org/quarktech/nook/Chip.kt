@@ -165,14 +165,19 @@ internal class Chip(private val act: NookActivity) {
                 })
                 if (!open) continue
                 val items = sec.optJSONArray("items") ?: JSONArray()
-                for (i in 0 until items.length())
-                    box0.addView(card(items.getJSONObject(i)), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), dp(4), dp(16), dp(4)) })
+                // 寬的一排放兩、三個，同一排一樣高
+                val row = (act.roomW / 340).coerceIn(1, 3)
+                for (r in 0 until items.length() step row) box0.addView(LinearLayout(act).apply {
+                    setPadding(dp(12), 0, dp(12), 0)
+                    for (i in r until r + row) addView(if (i < items.length()) card(items.getJSONObject(i)) else View(act),
+                        LinearLayout.LayoutParams(0, if (row == 1) WRAP_CONTENT else MATCH_PARENT, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
+                })
                 val more = sec.optInt("more")
                 if (more > 0) box0.addView(act.button("再載入（還有 $more 個）", false) { ask { NativeNook.chipExMore(lv) } },
                     LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins(dp(8), dp(4), 0, 0) })
             }
         }
-        return act.keepPage("晶片", head, act.narrow(box0, 760))
+        return act.keepPage("晶片", head, box0)
     }
 
     /** JSON 的字串欄位；null 或空的是 null（org.json 的 optString 會把 null 寫成 "null"） */
@@ -290,6 +295,12 @@ internal class Chip(private val act: NookActivity) {
 
     private fun wideNow() = act.wide
 
+    private val prefs by lazy { act.getSharedPreferences("chip", android.content.Context.MODE_PRIVATE) }
+    /** 內螢幕的訊號欄開著嗎，記在這台 */
+    private var sideOpen: Boolean
+        get() = wideNow() && !prefs.getBoolean("fold", false)
+        set(on) { prefs.edit().putBoolean("fold", !on).apply() }
+
     private fun waveView(): View {
         val bar = LinearLayout(act).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), 0, dp(8), 0) }
         info = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), 0, dp(8), 0) }
@@ -297,13 +308,13 @@ internal class Chip(private val act: NookActivity) {
         bar.addView(act.iconButton(R.drawable.ic_chevron_left, "上一個變化") { got(NativeNook.chipDo("edge", 0.0, 0.0)) })
         bar.addView(act.iconButton(R.drawable.ic_chevron_right, "下一個變化") { got(NativeNook.chipDo("edge", 1.0, 0.0)) })
         bar.addView(act.soft("全部") { got(NativeNook.chipDo("full", 0.0, 0.0)) })
-        if (!wideNow()) bar.addView(act.soft("訊號") { pickDialog() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(4) })
+        bar.addView(act.soft(if (sideOpen) "收起訊號" else "訊號") { if (wideNow()) { sideOpen = !sideOpen; act.render() } else pickDialog() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(4) })
         fillInfo()
         val img = WaveImg().also { wave = it }
         val body = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
         body.addView(bar)
-        if (wideNow()) {
-            // 內螢幕、平板：左邊一欄勾訊號
+        if (sideOpen) {
+            // 內螢幕、平板：左邊一欄勾訊號，可以收起來
             val list = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), 0, dp(8), dp(16)) }
             side = list
             fillSide()

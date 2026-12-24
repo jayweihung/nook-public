@@ -97,6 +97,8 @@ internal class Lesson(private val act: NookActivity) {
     private val askPics = HashMap<String, Bitmap?>()
     /** 舉手區（#643）：老師邊寫邊更新只重畫問過的那幾題；輸入列不動（焦點、打到一半的字都留著） */
     private var handBox: LinearLayout? = null
+    /** 延伸問題那一排（內螢幕）；外螢幕接在問過的題下面，是 null */
+    private var handMore: LinearLayout? = null
     private var handDrawn = ""
     /** 上次畫了幾題、最後一題寫到哪（要不要跟著捲） */
     private var handAsks = 0
@@ -423,13 +425,20 @@ internal class Lesson(private val act: NookActivity) {
         ask(q)
     }
 
-    /** 舉手區：上面是問過的題（每次重畫），最下面一列輸入框（只建一次） */
+    /** 舉手區：問過的題（每次重畫）；外螢幕的輸入框也接在下面 */
     private fun handArea(v: JSONObject) = box(10).apply {
         handBox = box(10).also { addView(it) }
         handDrawn = ""
         if (answerFor != v.optInt("at")) answer.clear()
         answerBox = box().apply { background = act.round(16, act.tone("card")); setPadding(dp(16), dp(8), dp(8), dp(4)) }.also { addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) }
         answerDrawn = null; answerFill()
+        if (!act.wide) addView(askRow())
+        drawMic()
+        drawHand(v)
+    }
+
+    /** 問老師的那一列：打字、按住說話、送出。輸入框只建一次，重畫時打到一半的字還在 */
+    private fun askRow(): View {
         val q = handQ ?: EditText(act).apply {
             hint = "看不懂哪裡？直接問老師"
             imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI
@@ -440,7 +449,7 @@ internal class Lesson(private val act: NookActivity) {
             setOnEditorActionListener { _, action, _ -> if (action == EditorInfo.IME_ACTION_SEND) { askTyped(); true } else false }
         }.also { handQ = it }
         (q.parent as? ViewGroup)?.removeView(q)
-        addView(LinearLayout(act).apply {
+        return LinearLayout(act).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), 0, dp(4), 0)
             background = act.round(24, act.tone("card"))
@@ -453,9 +462,7 @@ internal class Lesson(private val act: NookActivity) {
                 act.onHold(this, ::micDown, { c -> if (rec != null && c != recCancel) { recCancel = c; drawMic() } }) { micUp(it || recCancel) }
             }.also(::addView)
             addView(act.button("送出", true) { askTyped() }.also { handGo = it })
-        })
-        drawMic()
-        drawHand(v)
+        }
     }
 
     private fun drawHand(v: JSONObject) {
@@ -491,7 +498,9 @@ internal class Lesson(private val act: NookActivity) {
         })
         // 最新答完那題的延伸問題：橫著一排，點了直接問
         val more = h.optJSONArray("follow")?.let { f -> (0 until f.length()).map(f::getString) }.orEmpty()
-        if (more.isNotEmpty()) b.addView(act.sideRow(more.map { q ->
+        // 內螢幕就排在輸入框上面（老師旁邊）
+        val at = handMore?.also { it.removeAllViews() } ?: b
+        if (more.isNotEmpty()) at.addView(act.sideRow(more.map { q ->
             act.soft(q) { ask(q) }.apply { isEnabled = !asking; if (asking) alpha = .5f }
         }, 0, 8))
         str(h, "note")?.let { n ->
@@ -607,19 +616,28 @@ internal class Lesson(private val act: NookActivity) {
         val wide = act.roomW >= 800
         talkBox = null
         val talk = v.optJSONObject("explain")?.let(::explain)
-        val left = box(12).apply { setPadding(dp(16), 0, dp(if (wide && talk != null) 8 else 16), dp(12)); addView(board(v, wide, fresh)); v.optJSONObject("end")?.let { addView(end(it)) } }
+        // 橫放時矮：問過的題也放右邊，不用往下捲；直放的放黑板下面
+        val lying = wide && act.roomW > act.resources.configuration.screenHeightDp
+        val left = box(12).apply { setPadding(dp(16), 0, dp(if (wide && (talk != null || lying && v.has("hand"))) 8 else 16), dp(12)); addView(board(v, wide, fresh)); v.optJSONObject("end")?.let { addView(end(it)) } }
         // 頂列、黑板、解釋整頁一起捲；寬的解釋在黑板右邊
         val body = LinearLayout(act)
         body.addView(left, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.8f))
-        if (wide) talk?.let { x -> body.addView(box().apply { setPadding(dp(8), 0, dp(16), dp(12)); addView(x) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)) }
-        else talk?.let(left::addView)
-        if (v.has("hand")) left.addView(handArea(v))
+        if (!wide) talk?.let(left::addView)
+        // 內螢幕：問老師的那一列就在老師旁邊，捲到哪都看得到；外螢幕窄，跟著問過的題捲
+        val ask = if (act.wide && v.has("hand")) askRow() else null
+        // 先換成這次的框：handArea 就會把延伸問題畫進去
+        handMore = if (act.wide) box().apply { setPadding(dp(16), 0, dp(8), 0) } else null
+        val hand = if (v.has("hand")) handArea(v) else null
+        if (!lying) hand?.let(left::addView)
+        val side = listOfNotNull(talk.takeIf { wide }, hand.takeIf { lying })
+        if (side.isNotEmpty()) body.addView(box(12).apply { setPadding(dp(8), 0, dp(16), dp(12)); side.forEach(::addView) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, if (talk == null) 1.4f else 1f))
         if (fresh) writingTill = if (ValueAnimator.areAnimatorsEnabled()) SystemClock.uptimeMillis() + WRITE_MS * (v.optJSONArray("items")?.length() ?: 0) else 0
         val low = box().apply { warn?.let(::addView); caption(this, v) }
         ctl = box().apply { setPadding(dp(16), 0, dp(8), 0); lineBar(this, v) }.also(low::addView)
+        handMore?.let(low::addView)
         val f = teacher()
         act.kbHide = listOfNotNull(f)
-        h.addView(act.besideFigure(act.scrollPage(head, body).also { main = it }, low, f, act.wide), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        h.addView(act.besideFigure(act.scrollPage(head, body).also { main = it }, low, f, act.wide, ask), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         h.addView(bar(v))
         h.post { main?.scrollTo(0, keep) }
         tick()
@@ -703,7 +721,7 @@ internal class Lesson(private val act: NookActivity) {
     private fun board(v: JSONObject, wide: Boolean, fresh: Boolean) = box(10).apply {
         background = act.round(16, ink("bg")).apply { if (!act.look.getBoolean("dark")) setStroke(dp(1), ink("rule")) }
         val pad = dp(if (wide) 22 else 16)
-        setPadding(pad, pad, pad, pad); minimumHeight = dp(260)
+        setPadding(pad, pad, pad, pad); minimumHeight = dp(if (act.wide) 180 else 260)
         v.optJSONArray("place")?.let { p -> addView(text(p.optString(if (wide) 1 else 2), 12f, ink("faint"))) }
         addView(row(text(v.optString("tag"), 13f, ink("tag")), text(str(v, "seg") ?: "", 12f, ink("faint"))))
         addView(chalk(v.getJSONObject("head"), 22f).apply { setTypeface(typeface, android.graphics.Typeface.BOLD) })

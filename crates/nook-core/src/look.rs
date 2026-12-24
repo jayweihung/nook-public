@@ -2,7 +2,7 @@
 //! 只存這台，登出不刪（不是帳號的東西）。
 //! 十一種主題的底色、字色、六色跟 Herdr 的設定頁一樣；「Nook」兩種是原本的暖棕。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -294,6 +294,8 @@ pub struct Look {
     pub figure: Figure,
     /// 拖過的欄寬（電腦版的分隔線；名字見 nook-desktop 的 split.rs），沒拖過的用預設
     pub widths: BTreeMap<String, u32>,
+    /// 收起來的左欄（電腦版；名字同 widths）
+    pub folded: BTreeSet<String>,
 }
 
 impl Default for Look {
@@ -310,11 +312,19 @@ impl Default for Look {
             voice: true,
             figure: Figure::Fine,
             widths: BTreeMap::new(),
+            folded: BTreeSet::new(),
         }
     }
 }
 
 impl Look {
+    /// 收起一欄，收著的打開
+    pub fn fold(&mut self, key: &str) {
+        if !self.folded.remove(key) {
+            self.folded.insert(key.to_owned());
+        }
+    }
+
     /// 沒有檔、壞掉、值不認得都用預設
     pub fn load(p: &Path) -> Self {
         let mut l: Look = std::fs::read(p)
@@ -423,6 +433,10 @@ mod tests {
         let p = std::env::temp_dir().join(format!("nook-look-{}.json", std::process::id()));
         let mut l = Look::default();
         l.zoom_by(2);
+        l.fold("wiki");
+        l.fold("sidebar");
+        l.fold("sidebar");
+        assert!(l.folded.contains("wiki") && l.folded.len() == 1);
         l.text = TextSize::Large;
         (l.reopen, l.notify, l.figure) = (false, false, Figure::Off);
         l.save(&p).unwrap();

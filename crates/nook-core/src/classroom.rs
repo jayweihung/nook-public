@@ -463,6 +463,16 @@ pub struct Syllabus {
 }
 
 impl Syllabus {
+    /// 上次存的那份只看現行的地圖：草稿可能已經換了一份，不能拿舊的去按核可；沒有現行的是 None
+    fn only_current(self) -> Option<Syllabus> {
+        self.current()?;
+        Some(Syllabus {
+            draft: None,
+            building: false,
+            ..self
+        })
+    }
+
     /// 看得到的草稿
     pub fn draft_shown(&self) -> Option<&Draft> {
         self.draft.as_ref().filter(|d| d.shown())
@@ -781,26 +791,29 @@ impl Client {
 
     /// 老師名冊和學院
     pub fn tutor_roster(&self) -> Result<Roster> {
-        self.get_json("/knowledge/agents/tutor/roster", &[])
+        self.get_kept("/knowledge/agents/tutor/roster", &[])
     }
 
     /// 每位有新課綱的老師的課（tutor id → 課）
     pub fn tutor_courses(&self) -> Result<HashMap<String, Course>> {
-        self.get_json("/knowledge/agents/tutor/courses", &[])
+        self.get_kept("/knowledge/agents/tutor/courses", &[])
     }
 
     /// 進行中的線，上次上課新的在前，最多 8 列（後端排好、截好）
     pub fn tutor_courses_mine(&self) -> Result<Vec<MineRow>> {
-        self.get_json("/knowledge/agents/tutor/courses/mine", &[])
+        self.get_kept("/knowledge/agents/tutor/courses/mine", &[])
     }
 
     /// 一位老師的課綱；不排課綱的老師（404）是空的。tutor 只能是名冊裡的 id，網址裡不會有別的字
     pub fn tutor_syllabus(&self, tutor: &str) -> Result<Syllabus> {
         let path = format!("/knowledge/agents/tutor/{}/syllabus", url_seg(tutor));
-        let mut s: Syllabus = match self.get_json(&path, &[]) {
+        let mut s: Syllabus = match self.get_kept(&path, &[]) {
             Err(ApiError::Http(404)) => return Ok(Syllabus::default()),
             got => got?,
         };
+        if self.only_kept() {
+            s = (s.only_current()).ok_or(ApiError::Network("沒有上次的內容".into()))?;
+        }
         if let Some(d) = &mut s.draft {
             d.outline.state = std::mem::take(&mut d.state);
         }
@@ -1639,6 +1652,9 @@ mod tests {
             dr.headline(),
             "新課綱由老師排（角色自報），你核可後才會照它上"
         );
+        // 上次存的那份：草稿拿掉（不能拿舊的去按核可），現行的留著
+        let old = s.only_current().unwrap();
+        assert!(old.current().is_some() && old.draft.is_none());
         // 還沒有現行的：直接看草稿；檢查沒過的看得到、不能核可
         let s = of(
             serde_json::json!({"active": null, "draft": {"id": 8, "status": "needs_redo",
@@ -1647,6 +1663,7 @@ mod tests {
         assert!(s.outline(false).unwrap().preview);
         let dr = s.draft_shown().unwrap();
         assert_eq!((dr.approvable(), dr.remarks().count()), (None, 7));
+        assert!(s.only_current().is_none());
         // 還在排的不給看；缺欄位的當沒有，現行照樣打得開
         for d in [
             serde_json::json!({"id": 9, "status": "building", "outline": {"tracks": one("半份")}}),

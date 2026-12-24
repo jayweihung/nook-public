@@ -283,6 +283,23 @@ impl Seeing {
     }
 }
 
+/// 這一串還沒說過話時，列出來點了就問的幾句（電腦和手機同一份）
+pub fn starters(topic: Option<&str>) -> &'static [&'static str] {
+    match topic.and_then(|t| t.split_once(':')).map(|(k, _)| k) {
+        None => &[
+            "我最近在讀的書，幫我接著講重點",
+            "我的 Wiki 裡有哪些主題？",
+            "從我讀過的內容考我三題",
+        ],
+        Some("chip") => &[
+            "這個設計在做什麼？",
+            "帶我一步一步看懂它",
+            "這裡最容易出錯的是哪裡？",
+        ],
+        Some(_) => &["這在講什麼？", "最重要的三點是什麼？", "考我三題"],
+    }
+}
+
 /// 對話串上方寫在聊哪個（#870）：晶片寫範例名、Wiki 寫頁名（`name_of(種類, 鍵)` 找得到的話，找不到寫鍵）、
 /// 本機檔寫檔名；上課、書、影片寫名字，找不到寫「這堂課」「這本書」「這支影片」
 pub fn topic_label(topic: Option<&str>, name_of: impl Fn(&str, &str) -> Option<String>) -> String {
@@ -373,6 +390,16 @@ pub struct Chat {
 #[derive(Debug, Clone, Deserialize)]
 pub struct LiveJob {
     pub job: Option<i64>,
+    /// 哪一串的（一般那串是 null）；舊的後端沒有這欄，是 None
+    #[serde(default, deserialize_with = "given")]
+    topic: Option<Option<String>>,
+}
+
+/// 有給（null 也算）才是 Some
+fn given<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -431,10 +458,14 @@ impl Live {
 }
 
 impl Client {
-    /// 對話串和還在寫的那一輪（chief 整頁；其他欄位不收）。`topic` 是 [`Seeing::topic`]：只拿那一串，None 是一般那串
+    /// 對話串和還在寫的那一輪（`fields`：不必等後端把案件、報告整套算完）。`topic` 是 [`Seeing::topic`]：只拿那一串，None 是一般那串
     pub fn chat(&self, topic: Option<&str>) -> Result<Chat> {
-        let q: Vec<(&str, String)> = topic.map(|t| ("topic", t.to_owned())).into_iter().collect();
-        self.get_json("/knowledge/agents/chief", &q)
+        let mut q = vec![("fields", "chat,live".to_owned())];
+        q.extend(topic.map(|t| ("topic", t.to_owned())));
+        let mut c: Chat = self.get_json("/knowledge/agents/chief", &q)?;
+        // 後端給的是她正在寫的那一輪，不分哪一串：別串的不接進來
+        c.live = (c.live).filter(|l| l.topic.as_ref().is_none_or(|t| t.as_deref() == topic));
+        Ok(c)
     }
 
     /// 說一句；她還在回上一句的話後端先打斷那句。`pictures` 是附的圖（[`Client::send_picture`] 給的 id）
@@ -869,6 +900,57 @@ mod tests {
         assert!(heads[1].contains("if-none-match: \"a\""), "{}", heads[1]);
         assert!(heads[1].contains("/knowledge/agents/tutor.math/avatar"));
         assert!(!heads[3].contains("if-none-match"));
+    }
+
+    /// 只要對話那兩塊（整頁要等案件、報告算完）；看著東西的時候照舊帶那一串
+    #[test]
+    fn 讀對話只要對話那兩塊() {
+        use crate::api::tests::{client, reply, serve_many};
+        let body = br#"{"chat":[],"live":{"job":7}}"#;
+        let (base, h) = serve_many(vec![reply("200 OK", "", body), reply("200 OK", "", body)]);
+        let c = client(&base);
+        assert_eq!(c.chat(None).unwrap().live.and_then(|l| l.job), Some(7));
+        c.chat(Some("wiki:a")).unwrap();
+        let heads = h.join().unwrap();
+        let one = |i: usize| {
+            heads[i]
+                .lines()
+                .next()
+                .unwrap()
+                .replace("%2c", ",")
+                .replace("%3a", ":")
+        };
+        assert!(one(0).contains("/chief?fields=chat,live "), "{}", one(0));
+        assert!(
+            one(1).contains("/chief?fields=chat,live&topic=wiki:a "),
+            "{}",
+            one(1)
+        );
+    }
+
+    /// 她在別串寫的那句不接到這串；舊的後端沒寫是哪一串，照舊接
+    #[test]
+    fn 只接自己這串正在寫的() {
+        use crate::api::tests::{client, reply, serve_many};
+        let of = |topic: &str| format!(r#"{{"chat":[],"live":{{"job":7{topic}}}}}"#);
+        let cases = [
+            (None, r#","topic":null"#, true),
+            (None, r#","topic":"wiki:a""#, false),
+            (Some("wiki:a"), r#","topic":"wiki:a""#, true),
+            (Some("wiki:a"), r#","topic":null"#, false),
+            (Some("wiki:a"), "", true),
+        ];
+        let (base, h) = serve_many(
+            cases
+                .iter()
+                .map(|c| reply("200 OK", "", of(c.1).as_bytes()))
+                .collect(),
+        );
+        let c = client(&base);
+        for (at, live, take) in cases {
+            assert_eq!(c.chat(at).unwrap().live.is_some(), take, "{at:?} {live}");
+        }
+        h.join().unwrap();
     }
 
     fn chip(design: &str, file: &str) -> Seeing {

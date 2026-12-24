@@ -723,7 +723,7 @@ pub(crate) fn seg(s: &str) -> Result<String> {
 impl Client {
     /// 全部的集，新的在前（同網頁 VideoGrid：limit 2000）
     pub fn media_list(&self) -> Result<Vec<Asset>> {
-        self.get_json("/knowledge/video_assets", &[("limit", "2000".into())])
+        self.get_kept("/knowledge/video_assets", &[("limit", "2000".into())])
     }
 
     /// 一集，連字幕 cues；沒有這集是 None
@@ -809,7 +809,7 @@ impl Client {
 
     /// 每集播到哪（video_id → 位置；同網頁 VideoGrid）
     pub fn media_playbacks(&self) -> Result<HashMap<String, Playback>> {
-        self.get_json("/knowledge/video_assets/playback", &[])
+        self.get_kept("/knowledge/video_assets/playback", &[])
     }
 
     /// 近一年每天聽看了幾秒（台北的日子，舊到新，最後一筆是今天，沒聽的天是 0）；影音頁「統計」

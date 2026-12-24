@@ -9,10 +9,11 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// 一本書的上限跟下載同一個（api.rs），寫入器自己也擋
 pub use crate::api::MAX_BOOK_BYTES;
+use crate::kept::Kept;
 use crate::place::Places;
 
 /// id 最大值（12 位數）
@@ -100,6 +101,8 @@ pub struct BookCache {
     round: AtomicU64,
     /// 每本讀到哪（這台記的那份）
     places: Places,
+    /// 各頁上次拿到的內容
+    kept: Arc<Kept>,
 }
 
 /// 下載中的暫存檔；`commit` 之前掉了（下載失敗、超過上限）就刪掉
@@ -136,6 +139,7 @@ impl BookCache {
         };
         Ok(BookCache {
             places: Places::open(&dir),
+            kept: Arc::new(Kept::new(&dir)),
             dir,
             index: Mutex::new(index),
             round: AtomicU64::new(0),
@@ -148,6 +152,10 @@ impl BookCache {
 
     pub fn places(&self) -> &Places {
         &self.places
+    }
+
+    pub fn kept(&self) -> &Arc<Kept> {
+        &self.kept
     }
 
     /// 開一個暫存檔給下載寫；寫完交給 `commit`
@@ -207,12 +215,13 @@ impl BookCache {
         path.is_file().then_some((path, kind))
     }
 
-    /// 登出：刪掉所有下載過的書和讀到哪（資料夾留著）
+    /// 登出：刪掉所有下載過的書、讀到哪和各頁上次的內容（資料夾留著）
     pub fn clear(&self) -> io::Result<()> {
         // 先加：刪檔中途出錯，下載中的那本也不准再存進來
         self.round.fetch_add(1, Ordering::SeqCst);
+        let kept = self.kept.clear();
         let places = self.places.clear();
-        self.clear_but(None).and(places)
+        self.clear_but(None).and(places).and(kept)
     }
 
     /// 設定頁「清掉」：開著（或正在下載）的那本留著，其他都刪；要看時再下載

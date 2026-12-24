@@ -262,6 +262,7 @@ struct Root {
     section: Section,
     /// 各頁等多久了、第幾次拿
     waits: late::Waits,
+    old: late::Old,
     /// 從別的區（教室、Natasha、搜尋）開的書：關書回那一區（同手機版）
     book_from: Option<Section>,
     /// 書庫切到「我的劃線」；None 是書架
@@ -534,6 +535,7 @@ impl Root {
             mine: None,
             wiki: wiki::Wiki::default(),
             waits: Default::default(),
+            old: Default::default(),
             natasha: natasha::Natasha::default(),
             signing_in: false,
             _inbox,
@@ -653,11 +655,27 @@ impl Root {
     /// 拿書架，再一本一本拿封面
     fn load_shelf(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
-        self.shelf = Shelf::Loading;
+        // 放著上次的內容再試一次：內容留著
+        let first = !self.old.contains_key("shelf");
+        if first {
+            self.shelf = Shelf::Loading;
+        }
         self.load_domains(cx);
         let n = self.wait("shelf", cx);
         let open = self.reading.as_ref().map(|b| b.id);
         cx.spawn(async move |this, cx| {
+            if first {
+                late::show_last(
+                    &this,
+                    cx,
+                    &api,
+                    "shelf",
+                    n,
+                    Client::list_books,
+                    |r, b, _| r.shelf = Shelf::Ready(b),
+                )
+                .await;
+            }
             let a = api.clone();
             let got = cx
                 .background_executor()
@@ -675,8 +693,12 @@ impl Root {
                     return false; // 拿的途中登出或換了金鑰：不放回上一個金鑰的書
                 }
                 match got {
-                    Ok(b) => r.shelf = Shelf::Ready(b),
+                    Ok(b) => {
+                        r.old.remove("shelf");
+                        r.shelf = Shelf::Ready(b)
+                    }
                     Err(ApiError::Unauthorized) => r.expired(),
+                    Err(e) if r.old_kept("shelf", &e) => {}
                     Err(e) => r.shelf = Shelf::Failed(e.to_string()),
                 }
                 r.poll_shelf_wiki(cx);
@@ -1475,6 +1497,7 @@ impl Root {
 
     /// 收掉這個帳號的畫面和資料（登出、換金鑰、金鑰過期都走這裡，換帳號才不會看到上一個的）
     fn drop_account(&mut self) {
+        self.old.clear();
         self.last_forget();
         self.media_reset();
         if self.reading.take().is_some() {
@@ -2030,6 +2053,13 @@ impl Render for Root {
         self.view_w = view_w;
         // 右欄並排（擠窄內容）還是浮在上面：寬的、或中寬但還有 1000 寬時並排，不蓋住 Wiki 的搜尋框和右欄
         let dock = lay == Layout::Wide || view_w >= DOCK_MIN_W;
+        // 主選單收起來：跟中寬一樣只剩圖示
+        let can_fold = lay == Layout::Wide;
+        let lay = if can_fold && split::folded(split::SIDEBAR.key) {
+            Layout::Mid
+        } else {
+            lay
+        };
 
         // Mac：標題列跟工具列合成一條（左邊讓紅綠燈）；Windows：gpui-kit 預設的標題列（右邊最小化、放大、關閉）
         let bar = TitleBar::new()
@@ -2052,6 +2082,9 @@ impl Render for Root {
                                     cx.notify();
                                 })),
                         )
+                    })
+                    .when(can_fold, |d| {
+                        d.child(split::fold_button(split::SIDEBAR.key, "主選單", cx))
                     })
                     .child(div().text_color(rgb(t.fg)).child("Nook")),
             )

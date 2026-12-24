@@ -29,7 +29,7 @@ use nook_core::seat::{
 };
 
 use crate::media::BLEED;
-use crate::stage::{corner, corner_size, BESIDE_W};
+use crate::stage::{corner, BESIDE_W};
 use crate::theme::{px, tx, Tokens};
 use crate::voice::{Recorder, Speaker};
 use crate::{theme, ui, Root};
@@ -38,6 +38,8 @@ use crate::{theme, ui, Root};
 pub(crate) const WRITE: f32 = 0.35;
 /// 一行字最寬：再寬眼睛找不到下一行
 pub(crate) const LINE_W: f32 = 820.;
+/// 上課頁這麼寬就分兩欄（黑板、講解和舉手問過的）
+const TWO_W: f32 = 960.;
 /// 念稿時多久看一次念完沒
 const LECTURE_POLL_MS: u64 = 200;
 const NOT_ON_SHELF: &str = "這本不在書架上，請先到書庫把它加進書架";
@@ -861,11 +863,11 @@ impl Root {
         let teacher = (self.classroom.teacher.as_ref()).filter(|x| !x.failed());
         // width 不含頁面左右各 32 的留白，Natasha 頁的有：加回去，同一個視窗兩人一樣大
         let big = width + 64. >= BESIDE_W;
-        let text = if teacher.is_some() {
-            width - corner_size(big).0 - 16.
-        } else {
-            width
-        };
+        // 夠寬就分兩欄：講解、舉手問過的在黑板右邊；沒有東西放右邊時黑板用滿
+        let talk = explain(s, slide, t, cx);
+        let hand = self.hand_view(s, t, cx);
+        let two = width >= TWO_W && (talk.is_some() || hand.is_some());
+        let text = if two { (width - 24.) * 0.6 } else { width };
         let loud = (self.classroom.speaker.as_ref()).map_or(0., |s| (s.level() * 6.).min(1.));
         if s.follow {
             s.page.scroll_to_bottom();
@@ -886,18 +888,20 @@ impl Root {
             .pl(px(BLEED))
             .pt(px(2.))
             .pr(px(4.))
-            .child(
-                div()
-                    .min_h_full()
-                    .pb(px(24.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
+            .child({
+                let col = || div().flex().flex_col().gap(px(16.));
+                let left = col()
                     .children(s.end.as_ref().map(|e| end_line(e, t, cx)))
-                    .child(self.board(s, slide, text, t, cx))
-                    .children(explain(s, slide, t, cx))
-                    .child(self.hand_view(s, t, cx)),
-            );
+                    .child(self.board(s, slide, text, t, cx));
+                let page = div().min_h_full().pb(px(24.)).flex();
+                if two {
+                    page.gap(px(24.))
+                        .child(left.flex_none().w(px(text)))
+                        .child(col().flex_1().min_w_0().children(talk).children(hand))
+                } else {
+                    page.child(left.flex_1().min_w_0().children(talk).children(hand))
+                }
+            });
         div()
             .flex_1()
             .min_h_0()
@@ -905,31 +909,26 @@ impl Root {
             .flex_col()
             .gap(px(16.))
             .child(self.seg_bar(s, t, cx))
+            .child(page)
+            // 只有最下面這一段讓給老師：字幕、舉手那列就在她旁邊
             .child(
                 div()
-                    .flex_1()
-                    .min_h_0()
+                    .flex_none()
                     .flex()
+                    .items_end()
                     .gap(px(16.))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h_full()
                             .flex()
                             .flex_col()
                             .gap(px(12.))
-                            .child(page)
-                            .child(self.hand_bar(s, t, cx)),
+                            .child(self.hand_bar(s, t, cx))
+                            .children(self.lecture_bar(s, slide, t, cx)),
                     )
-                    .children(teacher.map(|x| {
-                        div()
-                            .flex()
-                            .items_end()
-                            .child(corner(x.frame(), "師", loud, big, t))
-                    })),
+                    .children(teacher.map(|x| corner(x.frame(), "師", loud, big, t))),
             )
-            .children(self.lecture_bar(s, slide, t, cx))
             .into_any_element()
     }
 

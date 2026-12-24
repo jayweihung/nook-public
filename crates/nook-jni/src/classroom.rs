@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring};
 use jni::JNIEnv;
-use nook_core::api::ApiError;
+use nook_core::api::{ApiError, Client};
 use nook_core::classroom::{
     approve_warning, chapter_state, draft_note, drafted_text, map_of, pick_failure, picked_text,
     rebuilt_text, sent_failure, sent_lines, written_text, Active, ChapterState, Course, Detail,
@@ -363,7 +363,14 @@ fn map(a: &Active, g: Option<&Gaps>, width: f32) -> Value {
 /// tutor 是 null：整頁（名冊、課程、進行中三支一起拿；想學的、討論結論、建議的書另外由 [`extras`] 補，不擋整頁）；
 /// 不然是那位老師的課程地圖
 pub fn classroom(tutor: Option<&str>, width: f32) -> Value {
-    let got = api().and_then(|a| match tutor {
+    match api() {
+        Ok(a) => classroom_of(&a, tutor, width),
+        Err(e) => err(e),
+    }
+}
+
+pub(crate) fn classroom_of(a: &Client, tutor: Option<&str>, width: f32) -> Value {
+    let got: Result<Value, ApiError> = (|| match tutor {
         // 缺口帳拿不到就不畫那幾塊，地圖照樣出來
         Some(t) => {
             let mut v = syllabus(&a.tutor_syllabus(t)?, a.tutor_gaps(t).ok().as_ref(), width);
@@ -381,7 +388,7 @@ pub fn classroom(tutor: Option<&str>, width: f32) -> Value {
             );
             Ok(page(&r?, &c?, &m?))
         }),
-    });
+    })();
     got.unwrap_or_else(err)
 }
 

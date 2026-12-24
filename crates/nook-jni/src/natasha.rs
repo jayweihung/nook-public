@@ -429,6 +429,20 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaTopic<'l>(
     call(env, |env| Ok(text(topic(&string(env, &here)?))))
 }
 
+/// 這一串還沒說過話時列的幾句；`topic` 空的是一般那串
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaStarters<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    topic: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let t = string(env, &topic)?;
+        let l = nook_core::natasha::starters((!t.is_empty()).then_some(t.as_str()));
+        Ok(text(json!(l)))
+    })
+}
+
 /// 以前的一則重念：自己切一份，不動正在跟的那輪（`SPEECH`）；`moods` 是 [`lines`] 給的那則的原樣 JSON
 fn sentences(body: &str, moods: &str) -> Value {
     let moods: Vec<MoodAt> = serde_json::from_str(moods).unwrap_or_default();

@@ -52,11 +52,15 @@ internal class Classroom(private val act: NookActivity) {
     private var j: JSONObject? = null
     private var note: String? = null
     private var loading = false
+    /** 放著的是上次存的那份，新的還沒到 */
+    private var old = false
     private var tutor: String? = null
     /** 這位老師的課程地圖，照 mapW（dp）排的 */
     private var map: JSONObject? = null
     private var mapNote: String? = null
     private var mapW = 0
+    /** 放著的地圖是上次存的那份，新的還沒到 */
+    private var mapOld = false
     /** 地圖上點開的那一章（第幾格）；章不會因為換寬而換位置 */
     private var open: Int? = null
     /** 圖例點的那一種（色的名字）：只亮有這種的章，再點取消 */
@@ -141,7 +145,7 @@ internal class Classroom(private val act: NookActivity) {
     private fun objs(a: JSONArray?): List<JSONObject> = a?.let { (0 until it.length()).map(it::getJSONObject) } ?: emptyList()
     private fun arrs(a: JSONArray): List<JSONArray> = (0 until a.length()).map(a::getJSONArray)
 
-    fun reset() { epoch++; extras++; loads++; j = null; note = null; loading = false; late = false; tutor = null; map = null; mapNote = null; want = null; open = null; kind = null; section = null; picking = false; said = null; noDraft(); noBulk(); findBusy = false; findSaid = emptyList(); findAll = false; noBooks(); noSkip(); noGame(); bookBusy = null; needsAll = false; talksAll = false; talk = null; lesson.reset() }
+    fun reset() { epoch++; extras++; loads++; j = null; old = false; note = null; loading = false; late = false; tutor = null; map = null; mapNote = null; want = null; open = null; kind = null; section = null; picking = false; said = null; noDraft(); noBulk(); findBusy = false; findSaid = emptyList(); findAll = false; noBooks(); noSkip(); noGame(); bookBusy = null; needsAll = false; talksAll = false; talk = null; lesson.reset() }
     fun destroy() { net.shutdown(); lesson.destroy() }
 
     private fun ask(id: String?, width: Int, done: (JSONObject) -> Unit) = call({ NativeNook.classroom(id, width.toFloat()) }, act.load, done)
@@ -163,11 +167,19 @@ internal class Classroom(private val act: NookActivity) {
         val n = ++loads
         loading = true; late = false; note = null; booksFor = null; fill()
         act.ui.postDelayed({ if (n == loads && loading && !act.isDestroyed) { late = true; fill() } }, 8_000)
+        if (j == null) call({ NativeNook.last("classroom", null, 0f) }, act.load) {
+            if (n != loads || j != null || it.has("error")) return@call
+            j = it; old = true
+            if (tutor == null) tutor = act.str(it, "first")
+        }
         call({ NativeNook.classroom(null, 0f) }, act.load) {
             if (n != loads) return@call
             loading = false; late = false
-            if (it.has("error")) { note = it.optString("error"); return@call }
-            put(it); map = null; open = null
+            if (it.has("error")) { note = it.optString("error") + if (j != null) "，先看上次的內容" else ""; return@call }
+            val was = old
+            put(it)
+            // 放著上次的那段時間，地圖已經另外去拿新的了；那次沒拿成的跟著這次再拿
+            if (!was) { map = null; open = null } else if (mapOld && want == null) { mapNote = null; mapW = 0 }
             if (tutor == null) tutor = act.str(it, "first")
         }
     }
@@ -175,7 +187,7 @@ internal class Classroom(private val act: NookActivity) {
     /** 換上新的整頁。想學的、討論結論、建議的書另外拿，慢了也不擋這一頁；還沒到就留著原本的。
      *  先前按的重新整理還沒回來就不等了：那份比這份舊，晚到會蓋回去（剛核可的又變成等你核可） */
     private fun put(p: JSONObject) {
-        loads++; loading = false; late = false
+        loads++; loading = false; late = false; old = false
         j?.let { old -> for (k in EXTRAS) if (!p.has(k) && old.has(k)) p.put(k, old.get(k)) }
         j = p
         val n = ++extras
@@ -284,10 +296,13 @@ internal class Classroom(private val act: NookActivity) {
         if (width <= 0 || mapNote != null || want == id to width || (map != null && mapW == width)) return
         want = id to width; act.wait("map")
         val n = ++mapAsk
+        if (map == null) call({ NativeNook.last("classroom", id, width.toFloat()) }, act.load) {
+            if (n == mapAsk && tutor == id && map == null && !it.has("error")) { map = it; mapW = width; mapOld = true }
+        }
         ask(id, width) {
             if (n != mapAsk || tutor != id) return@ask
             want = null
-            if (it.has("error")) { if (map == null) mapNote = it.optString("error") else mapW = width } else { map = it; mapW = width }
+            if (it.has("error")) { if (map == null || mapOld) mapNote = it.optString("error") else mapW = width } else { map = it; mapW = width; mapOld = false }
         }
     }
 
@@ -775,7 +790,7 @@ internal class Classroom(private val act: NookActivity) {
         val y = page?.scrollY ?: 0
         val inner = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(24)) }
         box = inner
-        addView(act.scrollPage(act.topBar(act.title("教室"), act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { mapNote = null; load() }), inner).apply {
+        addView(act.scrollPage(act.topBar(act.title("教室"), act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { mapNote = null; if (mapOld) mapW = 0; load() }), inner).apply {
             page = this
             post { scrollTo(0, y) }
             // 地圖照這一頁多寬排
@@ -810,8 +825,12 @@ internal class Classroom(private val act: NookActivity) {
         }
         if (o == null) return b.addView(line("讀取中…"))
         // 要你動手的放最上面：放在老師那裡要往下捲才看得到
-        bulkBar(b, o)
-        findBar(b, o.optJSONObject("suggest"))
+        val todo = List(2) { LinearLayout(act).apply { orientation = LinearLayout.VERTICAL } }
+        bulkBar(todo[0], o)
+        findBar(todo[1], o.optJSONObject("suggest"))
+        // 內螢幕兩件並排，不留右半邊空白；只有一件或外螢幕照舊從上往下
+        if (act.wide && todo.all { it.childCount > 0 }) b.addView(LinearLayout(act).apply { todo.forEach { addView(it, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)) } })
+        else todo.filter { it.childCount > 0 }.forEach(b::addView)
         val mine = objs(o.optJSONArray("mine"))
         if (mine.isNotEmpty()) {
             b.addView(head("進行中"))
@@ -952,6 +971,10 @@ internal class Classroom(private val act: NookActivity) {
             if (two.size == 1 && width >= 600) addView(View(context), LinearLayout.LayoutParams(0, 1, 1f).apply { setMargins(dp(4), 0, dp(4), 0) })
         })
         b.addView(head("課程地圖"))
+        mapNote?.let {
+            b.addView(line(if (map == null) it else "沒更新成（$it），先看上次的內容"))
+            b.addView(side(gapped(act.button("再試一次", false) { mapNote = null; mapW = 0; fill() })))
+        }
         val d = map?.optJSONObject("draft")
         val viewing = d != null && (seeDraft || map!!.has("note"))
         val m = if (viewing) d!!.getJSONObject("map") else map
@@ -961,11 +984,7 @@ internal class Classroom(private val act: NookActivity) {
         map?.optJSONObject("gaps")?.let { gapsBlock(b, it) }
         map?.optJSONObject("teacher")?.let { teacherBlock(b, it) }
         when {
-            mapNote != null -> {
-                b.addView(line(mapNote!!))
-                b.addView(side(gapped(act.button("再試一次", false) { mapNote = null; fill() })))
-            }
-            m == null -> b.addView(act.say("map", "讀取中…") { want = null; fill() })
+            m == null -> if (mapNote == null) b.addView(act.say("map", "讀取中…") { want = null; fill() })
             m.has("note") -> b.addView(line(m.optString("note")))
             else -> {
                 b.addView(side(*arrs(m.getJSONArray("legend")).flatMap { l ->

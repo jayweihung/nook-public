@@ -230,6 +230,10 @@ class NookActivity : Activity() {
     private var wikiWeb: WebView? = null
     /** Wiki 內文字級（百分比，同桌面、網頁的 A-／A+：80–160、一次 10）；存在這支手機，不跨裝置 */
     private val wikiPrefs by lazy { getSharedPreferences("wiki", MODE_PRIVATE) }
+    /** 內螢幕的分類欄：開著嗎。收起來內容用滿整個寬度，記在這台 */
+    private var wikiSide: Boolean
+        get() = wide && !wikiPrefs.getBoolean("fold", false)
+        set(on) { wikiPrefs.edit().putBoolean("fold", !on).apply(); render() }
     private var wikiScale = -1
     /** 這個 WebView 套字級前的 textZoom（系統字大小 × App 字大小） */
     private var wikiZoom0 = 100
@@ -244,6 +248,8 @@ class NookActivity : Activity() {
     /** natLines 是哪一串（#870）：每個在看的東西一串，換頁就換；null 是一般那串 */
     private var natTopic: String? = null
     private var natLabel = "一般"
+    /** 這串還沒說過話時點了就問的幾句（照在聊什麼，Rust 給） */
+    private val natStarts get() = JSONArray(NativeNook.natashaStarters(natTopic ?: "")).let { a -> (0 until a.length()).map(a::getString) }
     private var natNote: String? = null
     /** 沒送出去的那句（字、當時在看的、附的圖）：「再送一次」用 */
     private var natUnsent: Triple<String, String, List<Pictures.Shot>>? = null
@@ -1091,7 +1097,7 @@ class NookActivity : Activity() {
     /** keepPage 記的：哪一頁捲到哪；登出清掉 */
     internal val scrolledTo = HashMap<String, Int>()
 
-    private fun settingsView() = keepPage("設定", topBar(title("設定")), narrow(settingsBody()))
+    private fun settingsView() = keepPage("設定", topBar(title("設定")), settingsBody().let { b -> if (settingsTwo) b else narrow(b) })
 
     /** 設定的一組：小標，底下一張卡片放幾列 */
     private fun LinearLayout.group(s: String, vararg rows: View) {
@@ -1166,11 +1172,13 @@ class NookActivity : Activity() {
     }
 
     /** 設定：外觀（#544）、這支 App 的版本、網站上有新版就下載（#538） */
+    /** 內螢幕橫的、直的都放得下兩欄：版本和外觀在左，其他在右 */
+    private val settingsTwo get() = roomW >= 800
     private fun settingsBody() = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(0, 0, 0, dp(24))
         val keys = look.getJSONArray("keys")
-        val low = !wide
+        val low = !wide || settingsTwo // 兩欄時一欄只有半寬
         fun pick(key: String, vararg xs: Pair<String, String>, set: (String) -> Unit) = segments(xs.toList(), key, set)
         versionCard()
         links.rows()?.let { (name, rows) -> group(name, *rows.toTypedArray()) }
@@ -1179,6 +1187,7 @@ class NookActivity : Activity() {
             themes("淺色主題", themeRow(false, keys.getString(1))),
             themes("深色主題", themeRow(true, keys.getString(0))),
             row("字大小", null, pick(look.getString("text"), "small" to "小", "medium" to "中", "large" to "大") { setLook("text:$it") }, low))
+        val cut = childCount
         group("開啟時", row("打開 Nook 先到", null, pick(look.getBoolean("reopen").toString(), "false" to "館藏", "true" to "上次的地方") { setPref("reopen:$it") }, low))
         group("Natasha",
             row("念出回覆", null, android.widget.Switch(this@NookActivity).apply {
@@ -1201,6 +1210,11 @@ class NookActivity : Activity() {
                 android.app.AlertDialog.Builder(this@NookActivity).setMessage("登出這支手機？要再用得重新連結")
                     .setPositiveButton("登出") { _, _ -> signOut(null) }.setNegativeButton("不要", null).show()
             }))
+        if (settingsTwo) {
+            val sides = listOf((0 until cut), (cut until childCount)).map { it.map(::getChildAt) }
+            removeAllViews(); orientation = LinearLayout.HORIZONTAL
+            sides.forEach { l -> addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; l.forEach(::addView) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)) }
+        }
     }
 
     /** 這支的版本、網站上的新版（放最上面：最常來按的是更新） */
@@ -1848,9 +1862,9 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             if (wikiCanBack()) iconButton(R.drawable.ic_chevron_left, back, col(R.color.fg)) { wikiBack() } else null,
             title(title, wikiCanBack()),
             wiki?.optJSONArray("toc")?.takeIf { it.length() >= 2 && page }?.let { t -> iconButton(R.drawable.ic_table_of_contents, "目錄") { showToc(t) } },
-            // 內螢幕左欄已經有樹，這顆開整頁（探索／書目）；手機直的放不下左欄，從左邊浮出樹（同分頁的浮動選單）
-            iconButton(R.drawable.ic_folder_tree, "分類", if (wikiShowBooks) col(R.color.accent) else col(R.color.muted)) {
-                if (wide || wikiShowBooks || wikiHits != null) showWikiList(wikiByBook) else wikiTreePop()
+            // 看一頁時：內螢幕這顆收起、打開左欄；手機直的放不下左欄，從左邊浮出樹（同分頁的浮動選單）。清單、搜尋結果上開整頁（探索／書目）
+            iconButton(R.drawable.ic_folder_tree, if (!wide || !page) "分類" else if (wikiSide) "收起分類" else "打開分類", if (wikiShowBooks || page && wikiSide) col(R.color.accent) else col(R.color.muted)) {
+                if (wide && page) wikiSide = !wikiSide else if (wide || wikiShowBooks || wikiHits != null) showWikiList(wikiByBook) else wikiTreePop()
             },
             // 同電腦版標題列那顆：再按一次收起來
             iconButton(R.drawable.ic_layers, "每日複習、閱讀紀錄", if (wikiReview) col(R.color.accent) else col(R.color.muted)) {
@@ -1978,12 +1992,20 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 }.also { wikiWeb = it; if (wiki != null) it.loadUrl(wikiAt()) }
                 if (wikiTopIn.isNotEmpty() && wikiTopIn != wikiTop) w.reload()
                 wikiHead = head
-                if (!wide) webPage(w, head).also(::wikiWaveIn)
-                // 內螢幕：左欄常駐分類樹（同桌面的「探索」），右邊是這頁；點分類就換頁、樹跟著標出來
+                if (!wikiSide) webPage(w, head).also(::wikiWaveIn)
+                // 內螢幕：左欄放分類樹（同桌面的「探索」，可以收起來），右邊是這頁；點分類就換頁、樹跟著標出來
                 else LinearLayout(this).apply {
                     val side = LinearLayout(context).apply {
                         orientation = LinearLayout.VERTICAL
-                        addView(text("分類", 15f, col(R.color.muted), true).apply { setPadding(dp(20), dp(22), dp(16), dp(8)) })
+                        addView(LinearLayout(context).apply {
+                            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(20), dp(10), dp(4), 0)
+                            addView(text("分類", 15f, col(R.color.muted), true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                            addView(text("書目", 15f, col(R.color.accent)).apply {
+                                setPadding(dp(12), dp(10), dp(12), dp(10)); background = ripple(12)
+                                setOnClickListener { showWikiList(true) }
+                            })
+                            addView(iconButton(R.drawable.ic_panel_left, "收起分類") { wikiSide = false })
+                        })
                         wikiTree.note?.let { addView(say("tree", it) { wikiTreeAgain() }) }
                     }
                     addView(wikiTree.view(wiki?.optString("slug") ?: "", side).apply { setBackgroundColor(col(R.color.panel)) },
@@ -2621,7 +2643,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             wikiReview -> {}
             wikiHits != null -> j.put("visible", seenTitles(wikiHits, "label"))
             wikiShowBooks && wikiByBook -> j.put("visible", seenTitles(wikiBooks, "title"))
-            wikiShowBooks || (wide && slug == "") -> j.put("list", "tree") // 首頁：內螢幕左欄的分類樹
+            wikiShowBooks || (wikiSide && slug == "") -> j.put("list", "tree") // 首頁：內螢幕左欄的分類樹
         }
         return j
     }
@@ -3013,6 +3035,10 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 setOnClickListener { natReplay(i, body, l.optString("moods", "[]")) }
             })
         } }
+        // 這串還沒說過話：列幾句點了就問，不留一片空白
+        if (!here && natLoad == 2 && natNote == null && natLines?.length() == 0 && natPartial.isEmpty() && !natAsking && natJob < 0) natStarts.forEach { q ->
+            c.addView(soft(q) { natTell(q) }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+        }
         when {
             natPartial.isNotEmpty() -> c.addView(bubble(natPartial, false).also { natLive = it })
             natAsking || natJob >= 0 -> c.addView(bubble("…", false))
@@ -3078,22 +3104,20 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         }.apply { contentDescription = told; setOnClickListener { tap() } }
     }
 
-    /** 文字是主角、人物在右下角（站長 #1050），Natasha 和上課同一種排法。big：文字一直到底、人物在旁邊；
-     *  窄的時候文字用整個寬度，人物旁邊是字幕和念稿的鈕 */
-    internal fun besideFigure(main: View, bar: View, fig: View?, big: Boolean) = LinearLayout(this).apply {
-        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; addView(main, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)) }
-        val w = dp(if (big) 150 else 112)
-        val h = dp(if (big) 170 else 126)
+    /** 文字是主角、人物在右下角（站長 #1050），Natasha 和上課同一種排法：文字用整個寬度，只有最下面人物旁邊那一段讓開，
+     *  放字幕、念稿的鈕；big（內螢幕）人物大一點，輸入框（ask）也排在她旁邊，不留白 */
+    internal fun besideFigure(main: View, bar: View, fig: View?, big: Boolean, ask: View? = null) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(main, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         (fig?.parent as? ViewGroup)?.removeView(fig)
-        gravity = Gravity.BOTTOM
-        addView(col, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
-        if (big) {
-            col.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-            fig?.let { addView(it, LinearLayout.LayoutParams(w, h).apply { marginEnd = dp(12) }) }
-        } else col.addView(LinearLayout(context).apply {
+        addView(LinearLayout(context).apply {
             gravity = Gravity.BOTTOM or Gravity.END // 沒在念時 bar 收起來，人物還是在右邊
-            addView(bar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            fig?.let { addView(it, LinearLayout.LayoutParams(w, h).apply { marginEnd = dp(12) }) }
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                ask?.let { addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), dp(8), dp(12), dp(12)) }) }
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            fig?.let { addView(it, LinearLayout.LayoutParams(dp(if (big) 150 else 112), dp(if (big) 170 else 126)).apply { marginEnd = dp(12) }) }
         })
     }
 
@@ -3127,9 +3151,11 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         // 念稿像字幕接在她旁邊，不加底色：字和人在同一個畫面裡
         val bar = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(8), 0); natBar = this; natBarDrawn = null }
         natTight = fig != null && (side || !wide)
-        addView(besideFigure(scroll, bar, fig, !side && wide), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        val big = !side && wide
+        val ask = natComposer("跟 Natasha 說…")
+        addView(besideFigure(scroll, bar, fig, big, ask.takeIf { big }), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         kbHide = listOfNotNull(fig)
-        addView(natComposer("跟 Natasha 說…"), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), 0, dp(12), dp(12)) })
+        if (!big) addView(ask, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), 0, dp(12), dp(12)) })
         natFill()
         natBarTick()
     }
@@ -3318,6 +3344,16 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val n = ++shelfAsks
         // 上次沒拿到的封面（斷線）再試一次
         if (!quiet) { covers.values.removeAll { it == null }; note = "載入中…"; wait("shelf"); render() }
+        if (shelfTotal == 0) load.execute {
+            val old = JSONObject(NativeNook.last("books", null, 0f))
+            val d = JSONObject(NativeNook.last("domains", null, 0f)).optJSONObject("domains")
+            ui.post {
+                if (isDestroyed || !signedIn || !old.has("books") || shelfTotal > 0 || n != shelfAsks) return@post
+                shelfSorts = old.optJSONArray("sorts") ?: JSONArray()
+                if (domains == null) domains = d
+                pickShelf(); render()
+            }
+        }
         // 分類另外拿：慢了書先出來，到了才多出篩選列
         if (domains == null || now) load.execute {
             val d = JSONObject(NativeNook.shelfDomains()).optJSONObject("domains") ?: return@execute
@@ -3334,7 +3370,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     pickShelf() // 照現在的篩選重排剛拿到的書
                     note = if (shelfTotal == 0) "書架上還沒有書" else null
                     shelfPoll = j.optLong("poll")
-                } else if (!quiet) note = "拿不到書架：" + j.optString("error")
+                } else if (!quiet) note = "拿不到書架：" + j.optString("error") + if (shelfTotal > 0) "，先看上次的內容" else ""
                 if (shelfPoll > 0) ui.postDelayed(pollShelf, shelfPoll)
                 if (!quiet) render()
             }
@@ -3740,6 +3776,14 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         ui.removeCallbacks(pollMedia)
         val n = ++mediaAsks
         if (!quiet) { thumbBad.clear(); mediaNote = "載入中…"; wait("media"); render() }
+        if (media == null) load.execute {
+            val old = JSONObject(NativeNook.last("media", null, 0f))
+            ui.post {
+                if (isDestroyed || !signedIn || !old.has("items") || media != null || n != mediaAsks) return@post
+                media = old; pickMedia()
+                if (tab == 1 && ep == null && reading == null) refresh()
+            }
+        }
         (if (after) net else load).execute {
             val j = JSONObject(NativeNook.mediaList())
             ui.post {
@@ -3753,7 +3797,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     // 上次選的來源或分類不見了就回全部
                     if (mediaSrc != null && j.optJSONObject("cats")?.has(mediaSrc) != true) { mediaSrc = null; mediaCat = null }
                     if (mediaCat != null && j.optJSONObject("cats")?.optJSONArray(mediaSrc)?.let { a -> (0 until a.length()).any { a.optString(it) == mediaCat } } != true) mediaCat = null
-                } else if (!quiet) mediaNote = "拿不到影音：" + j.optString("error")
+                } else if (!quiet) mediaNote = "拿不到影音：" + j.optString("error") + if (media != null) "，先看上次的內容" else ""
                 pickMedia()
                 if (tab == 1 && ep == null && reading == null) refresh() // 看不到清單時不重畫
                 find.refresh() // 搜尋開著：影音到了，列表跟著多
@@ -4608,12 +4652,20 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun loadVocab() {
         vocNote = "載入中…"; wait("voc"); render()
         val n = ++vocAsks
+        if (voc == null) load.execute {
+            val old = JSONObject(NativeNook.last("vocab", null, 0f))
+            ui.post {
+                if (isDestroyed || !signedIn || !old.has("words") || voc != null || n != vocAsks) return@post
+                voc = old; pickVocab()
+                if (tab == 1 && study == 2) render()
+            }
+        }
         load.execute {
             val j = JSONObject(NativeNook.vocab())
             ui.post {
                 if (isDestroyed || !signedIn || n != vocAsks) return@post
                 if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
-                if (j.has("words")) { voc = j; vocNote = null } else vocNote = "無法載入單字資料：" + j.optString("error")
+                if (j.has("words")) { voc = j; vocNote = null } else vocNote = "無法載入單字資料：" + j.optString("error") + if (voc != null) "，先看上次的內容" else ""
                 pickVocab()
                 if (tab == 1 && study == 2) render()
             }

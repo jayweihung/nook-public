@@ -193,7 +193,10 @@ impl Root {
                     return;
                 }
                 match got {
-                    Ok(b) => r.shelf = Shelf::Ready(b),
+                    Ok(b) => {
+                        r.old.remove("shelf");
+                        r.shelf = Shelf::Ready(b)
+                    }
                     Err(ApiError::Unauthorized) => r.expired(),
                     Err(e) => eprintln!("nook: 書單沒更新：{e}"),
                 }
@@ -481,6 +484,10 @@ impl Root {
                 .flex()
                 .flex_col()
                 .gap(px(24.))
+                .children(
+                    self.old_line("shelf", t, cx, Self::load_shelf)
+                        .map(|d| d.px(px(INSET))),
+                )
                 .children(tools)
                 .when(!resume.is_empty(), |d| {
                     d.child(

@@ -393,11 +393,16 @@ impl Root {
     }
 
     /// 黑板下面那一區：問過的、正在答的。還沒問過就沒有
-    pub(crate) fn hand_view(&self, s: &Seat, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn hand_view(
+        &self,
+        s: &Seat,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let h = &s.hand;
         let past = h.past_line();
         if h.asks.is_empty() && past.is_none() {
-            return div().into_any_element();
+            return None;
         }
         let now = now_ms() as i64;
         let mut d = div()
@@ -441,7 +446,7 @@ impl Root {
                 }),
             ));
         }
-        d.into_any_element()
+        Some(d.into_any_element())
     }
 
     /// 舉手那一列：不跟著黑板捲，問過很多題也一直看得到

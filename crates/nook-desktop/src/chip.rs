@@ -37,12 +37,14 @@ use nook_draw::chip_theme;
 use nook_draw::wave as dw;
 
 use crate::theme::{px, tx, unpx, zoom, Tokens};
-use crate::{ui, Root};
+use crate::{split, ui, Root};
 
 /// 拖超過這麼多像素才算拖曳（不然是點一下放游標）
 const DRAG_PX: f32 = 3.;
 /// 內容區窄於這個：開了檔就收起左邊的清單（開檔、模擬、範例），按「返回」回去
 const SIDE_MIN_W: f32 = 1000.;
+/// 還沒開檔時右邊放範例卡，這麼寬就放得下清單和一欄卡
+const CARDS_MIN_W: f32 = 640.;
 /// 內容區窄於這個：訊號樹（圖層、同設計的檔）不跟圖並排，改成上面一顆鈕切換
 const LEFT_MIN_W: f32 = 720.;
 
@@ -973,7 +975,13 @@ impl Root {
     pub(crate) fn chip_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let c = &self.chip;
         // 窄視窗：沒開檔只放清單（佔滿），開了檔只放圖
-        let roomy = self.main_w >= SIDE_MIN_W;
+        let least = if c.cur.is_none() {
+            CARDS_MIN_W
+        } else {
+            SIDE_MIN_W
+        };
+        let roomy =
+            self.main_w >= least && !(c.cur.is_some() && split::folded(split::CHIP_LIST.key));
         let side = div()
             .id("chip-side")
             .map(|d| {
@@ -1046,7 +1054,10 @@ impl Root {
                     }))
             }));
         let main = match &c.cur {
-            None => ui::empty(
+            None => {
+                let w = self.main_w - self.pane_w(&crate::split::CHIP_LIST) - 14.;
+                self.ex_cards(w, t, cx).unwrap_or_else(|| {
+                    ui::empty(
                 Lucide::Cpu,
                 "開一個晶片設計檔，或在左邊選設計送模擬",
                 Some(
@@ -1055,7 +1066,9 @@ impl Root {
                 ),
                 t,
             )
-            .into_any_element(),
+            .into_any_element()
+                })
+            }
             Some(d) => self.chip_main(d, t, cx),
         };
         let (side, main) = match (roomy, c.cur.is_some()) {
@@ -1235,7 +1248,9 @@ impl Root {
             _ => "檔案",
         };
         let has_left = left.is_some();
+        let left = left.filter(|_| tight || !split::folded(split::CHIP_LEFT.key));
         let cover = tight && has_left && self.chip.left_open;
+        let line = !tight && left.is_some();
         let left = left.filter(|_| !tight || cover).map(|x| {
             div()
                 .id("chip-left")
@@ -1261,6 +1276,9 @@ impl Root {
             .items_center()
             .gap(px(8.))
             .pb(px(12.))
+            .when(self.main_w >= SIDE_MIN_W, |d| {
+                d.child(split::fold_button(split::CHIP_LIST.key, "範例清單", cx))
+            })
             .child(
                 Button::new("chip-back")
                     .ghost()
@@ -1280,6 +1298,9 @@ impl Root {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.chip.title(d.path())),
             )
+            .when(!tight && has_left, |bar| {
+                bar.child(split::fold_button(split::CHIP_LEFT.key, left_label, cx))
+            })
             .when(tight && has_left, |bar| {
                 bar.child(
                     Button::new("chip-left-toggle")
@@ -1405,7 +1426,7 @@ impl Root {
                     .min_h_0()
                     .flex()
                     .children(left)
-                    .when(has_left && !cover && !tight, |d| {
+                    .when(line, |d| {
                         d.child((div().flex_none().h_full().px(px(8.))).child(self.splitter(
                             &crate::split::CHIP_LEFT,
                             t,

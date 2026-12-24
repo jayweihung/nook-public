@@ -581,14 +581,16 @@ pub fn slides_v2(lesson_title: &str, c: &Content, st: &State) -> Vec<Slide> {
 
     let mut deck: Vec<Deck> = Vec::new();
     let mut intro: Vec<String> = c.own_note.iter().cloned().collect();
-    intro.push(match &c.goal.at {
-        Some(a) => format!(
+    match &c.goal.at {
+        Some(a) => intro.push(format!(
             "位置：{}（這一章你過關 {} 節）",
             where_lines(a, "")[0],
             a.passed
-        ),
-        None => format!("位置：{}（{}）", c.goal.place, c.goal.no),
-    });
+        )),
+        // 後端沒給位置就不寫，不留一對空括號
+        None if c.goal.place.is_empty() => {}
+        None => intro.push(format!("位置：{}（{}）", c.goal.place, c.goal.no)),
+    }
     if let Some(t) = &c.goal.intro {
         intro.push(format!("老師說這一章：{t}"));
     }

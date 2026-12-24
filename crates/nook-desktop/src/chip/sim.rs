@@ -691,7 +691,9 @@ impl Root {
         use nook_core::chip_text::{sim, Console, Sim};
         let c = &self.chip;
         let s = &c.sim;
-        let side = c.cur.is_none() || self.main_w >= super::SIDE_MIN_W;
+        let side = c.cur.is_none()
+            || self.main_w >= super::SIDE_MIN_W
+                && !crate::split::folded(crate::split::CHIP_LIST.key);
         let pick = s.pick.as_deref().filter(|p| {
             *p == design || side && (self.ex_shows_sim(p) || !self.ex_designs().contains(p))
         });

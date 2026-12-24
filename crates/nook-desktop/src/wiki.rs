@@ -32,7 +32,7 @@ use nook_core::wiki_read;
 
 use self::peek::Peeks;
 use crate::theme::{px, tx, Tokens};
-use crate::{late, ui, Root};
+use crate::{late, split, ui, Root};
 pub(crate) use tall::Body;
 
 /// 段落之間空多少
@@ -263,6 +263,11 @@ pub(crate) fn image_format(b: &[u8]) -> Option<gpui_kit::ImageFormat> {
 pub(crate) const PAGE_MAX_W: f32 = 656.;
 /// 內容區至少這麼寬才排三欄（左右欄以外，正文還有約 520）
 pub(crate) const THREE_COLS_W: f32 = 1040.;
+
+/// 要這麼寬目錄才放右邊；分類欄收起來（`shut`）就少算那一欄
+pub(crate) fn cols_min(shut: bool) -> f32 {
+    THREE_COLS_W - if shut { 236. } else { 0. }
+}
 
 /// 有探索樹的畫面：收合一個資料夾、開一頁
 pub(crate) trait Tree: Sized + 'static {
@@ -545,7 +550,8 @@ impl Root {
             let hits = hits.iter().take(VISIBLE_MAX);
             return hits.map(|h| h.label().to_owned()).collect();
         }
-        if !self.wiki_page_shown().is_some_and(|p| p.slug.is_empty()) {
+        if split::folded(split::WIKI) || !self.wiki_page_shown().is_some_and(|p| p.slug.is_empty())
+        {
             return Vec::new();
         }
         (wiki::tree_rows(&w.tree, &w.open).into_iter())
@@ -1096,6 +1102,7 @@ impl Root {
                 .into_any_element()
         });
         let mut bar = vec![
+            split::fold_button(split::WIKI, "分類", cx).into_any_element(),
             Button::new("wiki-back")
                 .ghost()
                 .small()
@@ -1163,7 +1170,8 @@ impl Root {
             return self.shelf_view(t, cx);
         }
         let w = &self.wiki;
-        let tree = self.wiki_tree(t, cx);
+        let shut = split::folded(split::WIKI);
+        let tree = (!shut).then(|| self.wiki_tree(t, cx));
         let (mut toc, mut strip) = (None, None);
         let body = if let Some((q, hits)) = &w.hits {
             self.wiki_hits(q, hits, t, cx)
@@ -1177,7 +1185,7 @@ impl Root {
             div().into_any_element()
         };
         // 正文優先：放不下三欄時，這頁的目錄接在左欄的樹下面
-        let (left_toc, right_toc) = if self.main_w < THREE_COLS_W {
+        let (left_toc, right_toc) = if self.main_w < cols_min(shut) {
             (toc, None)
         } else {
             (None, toc)
@@ -1199,7 +1207,7 @@ impl Root {
                     .min_h_0()
                     .flex()
                     .gap(px(28.))
-                    .child(
+                    .children(tree.map(|tree| {
                         div()
                             .flex_none()
                             // 窄視窗左欄跟著縮，讓正文有地方
@@ -1216,8 +1224,8 @@ impl Root {
                                     .flex()
                                     .flex_col()
                                     .child(c)
-                            })),
-                    )
+                            }))
+                    }))
                     // min_w_0：不然長的內容把右欄擠出畫面
                     .child(
                         div()

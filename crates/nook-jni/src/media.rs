@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard};
 use jni::objects::{JClass, JIntArray, JString};
 use jni::sys::{jboolean, jbyteArray, jdouble, jint, jlong, jstring};
 use jni::JNIEnv;
-use nook_core::api::ApiError;
+use nook_core::api::{ApiError, Client};
 use nook_core::items::{Item, Pick};
 use nook_core::media::{
     self, Asset, ClozeLevel, Cue, Lesson, Loop, Playback, Saver, Sentence, Shadow,
@@ -61,10 +61,13 @@ fn dur(ms: i64) -> Option<f64> {
 /// "busy":有集在整理中（畫面隔一陣子重拿）,"suggest":[{"id","name"}] 選集員挑的,"picks":[{"i":第幾筆,"reason","page":wiki 頁|null}] 選集員推薦的,"sources":[{"key","label","n"}],"cats":{來源:[分類]}}`（sub 是「來源 · 長度 · 聽到 x%」，date 是 MM/DD；
 /// sources、cats 是 nook_core::media::sources／categories，篩選只比 source、category 相等，同 media::pick）
 pub fn list() -> Value {
-    let api = match api() {
-        Ok(a) => a,
-        Err(e) => return api_err(e),
-    };
+    match api() {
+        Ok(a) => list_of(&a),
+        Err(e) => api_err(e),
+    }
+}
+
+pub(crate) fn list_of(api: &Client) -> Value {
     let all = match api.media_list() {
         Ok(l) => l,
         Err(e) => return api_err(e),

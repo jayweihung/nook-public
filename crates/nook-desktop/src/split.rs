@@ -7,6 +7,9 @@ use gpui_kit::{
     MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, Window,
 };
 
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{IconName, Sizable};
+
 use crate::theme::{self, px, Tokens};
 use crate::Root;
 
@@ -61,6 +64,33 @@ pub(crate) const CHIP_LEFT: Pane = Pane {
     inner: true,
     right: true,
 };
+
+/// Wiki 的分類欄（寬度照視窗，不能拖）；家裡的和這台電腦的一起收
+pub(crate) const WIKI: &str = "wiki";
+
+/// 這欄收起來了
+pub(crate) fn folded(key: &str) -> bool {
+    theme::look().folded.contains(key)
+}
+
+/// 收起、打開左欄的鈕；記在這台，下次打開照舊
+pub(crate) fn fold_button<V: 'static>(
+    key: &'static str,
+    what: &str,
+    cx: &mut Context<V>,
+) -> Button {
+    let tip = format!("{}{what}", if folded(key) { "打開" } else { "收起" });
+    Button::new(SharedString::from(format!("fold-{key}")))
+        .ghost()
+        .small()
+        .icon(IconName::PanelLeft)
+        .tooltip(tip.clone())
+        .accessibility_label(tip)
+        .on_click(cx.listener(move |_, _, window, cx| {
+            theme::change(|l| l.fold(key), window, cx);
+            cx.notify();
+        }))
+}
 
 fn cap(p: &Pane, w: f32) -> f32 {
     if w <= 0. {

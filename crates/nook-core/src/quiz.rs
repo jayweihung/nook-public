@@ -56,7 +56,7 @@ pub struct QuizItem {
 impl Client {
     /// 單字庫全部（同網頁：limit 20000，後端最多也只給這麼多）
     pub fn vocab_words(&self) -> Result<Vec<VocabWord>> {
-        self.get_json("/knowledge/words", &[("limit", "20000".into())])
+        self.get_kept("/knowledge/words", &[("limit", "20000".into())])
     }
 
     /// 聽力測驗全部題目；讀不懂的那題跳過

@@ -15,6 +15,7 @@ pub mod gds;
 pub mod hand;
 pub mod hot;
 pub mod items;
+pub mod kept;
 pub mod lesson;
 pub mod links;
 pub mod look;

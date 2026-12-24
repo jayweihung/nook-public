@@ -237,8 +237,19 @@ impl Root {
         let n = self.wait("class", cx);
         self.classroom.loading = true;
         self.classroom.note = None;
+        let first = self.classroom.roster.is_none();
         cx.notify();
         cx.spawn(async move |this, cx| {
+            if first {
+                let get = |a: &Client| {
+                    Ok((
+                        a.tutor_roster()?,
+                        a.tutor_courses()?,
+                        a.tutor_courses_mine()?,
+                    ))
+                };
+                late::show_last(&this, cx, &api, "class", n, get, Self::put_classroom).await;
+            }
             let a = api.clone();
             let got = cx
                 .background_executor()
@@ -259,27 +270,38 @@ impl Root {
                 let c = &mut r.classroom;
                 c.loading = false;
                 match got {
-                    Ok((roster, courses, mine)) => {
-                        // 先選進行中的第一位，沒有就選第一位有課的
-                        let first = (mine.first().map(|m| m.tutor.clone())).or_else(|| {
-                            (roster.ordered().into_iter())
-                                .find(|t| courses.contains_key(*t))
-                                .map(str::to_owned)
-                        });
-                        c.roster = Some(roster);
-                        c.courses = courses;
-                        c.mine = mine;
-                        if let Some(t) = first.filter(|_| c.tutor.is_none()) {
-                            r.pick_tutor(t, cx);
-                        }
+                    Ok(all) => {
+                        r.old.remove("class");
+                        r.put_classroom(all, cx);
                     }
                     Err(ApiError::Unauthorized) => r.expired(),
-                    Err(e) => c.note = Some(failure(&e)),
+                    Err(e) if r.old_kept("class", &e) => {}
+                    Err(e) => r.classroom.note = Some(failure(&e)),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn put_classroom(
+        &mut self,
+        (roster, courses, mine): (Roster, HashMap<String, Course>, Vec<MineRow>),
+        cx: &mut Context<Self>,
+    ) {
+        let c = &mut self.classroom;
+        // 先選進行中的第一位，沒有就選第一位有課的
+        let first = (mine.first().map(|m| m.tutor.clone())).or_else(|| {
+            (roster.ordered().into_iter())
+                .find(|t| courses.contains_key(*t))
+                .map(str::to_owned)
+        });
+        c.roster = Some(roster);
+        c.courses = courses;
+        c.mine = mine;
+        if let Some(t) = first.filter(|_| c.tutor.is_none()) {
+            self.pick_tutor(t, cx);
+        }
     }
 
     fn pick_tutor(&mut self, tutor: String, cx: &mut Context<Self>) {
@@ -312,8 +334,20 @@ impl Root {
         };
         let n = self.wait("syllabus", cx);
         self.classroom.syl_note = None;
+        let first = self.classroom.syllabus.is_none();
+        if first {
+            self.old.remove("syllabus"); // 上一位老師的
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
+            if first {
+                let (t, who) = (tutor.clone(), tutor.clone());
+                let get = move |a: &Client| a.tutor_syllabus(&t);
+                late::show_last(&this, cx, &api, "syllabus", n, get, |r, s, _| {
+                    r.classroom.syllabus = Some((who, s));
+                })
+                .await;
+            }
             let (a, t) = (api.clone(), tutor.clone());
             let got = cx
                 .background_executor()
@@ -324,10 +358,10 @@ impl Root {
                 if !r.same_api(&api) || !r.newest("syllabus", n) {
                     return;
                 }
-                let c = &mut r.classroom;
                 match got {
                     Ok(s) => {
-                        c.syllabus = Some((tutor, s));
+                        r.old.remove("syllabus");
+                        r.classroom.syllabus = Some((tutor, s));
                         // 測試用：NOOK_OPEN=classroom:<第幾格>[:<節的 key>] 開 App 就點開地圖的那一章（那一節）
                         #[cfg(debug_assertions)]
                         if let Some((n, sec)) = std::env::var("NOOK_OPEN").ok().and_then(|s| {
@@ -342,7 +376,8 @@ impl Root {
                         }
                     }
                     Err(ApiError::Unauthorized) => r.expired(),
-                    Err(e) => c.syl_note = Some(failure(&e)),
+                    Err(e) if r.old_kept("syllabus", &e) => {}
+                    Err(e) => r.classroom.syl_note = Some(failure(&e)),
                 }
                 cx.notify();
             });
@@ -1647,8 +1682,24 @@ impl Root {
             ),
             // 要你動手的放最上面：放在老師那裡要往下捲才看得到
             (Some(roster), None) => body
-                .children(self.bulk_view(roster, t, cx))
-                .children(self.find_view(roster, t, cx))
+                .children(self.old_line("class", t, cx, Self::load_classroom))
+                .children({
+                    // 夠寬就兩件並排，不留右半邊空白
+                    let todo = [self.bulk_view(roster, t, cx), self.find_view(roster, t, cx)];
+                    let wide = c.width.get() >= 720.;
+                    let both = wide && todo.iter().all(Option::is_some);
+                    let todo = todo.into_iter().flatten().collect::<Vec<_>>();
+                    (!todo.is_empty()).then(|| {
+                        div()
+                            .flex()
+                            .gap(px(32.))
+                            .when(!both, |d| d.flex_col())
+                            .children(
+                                todo.into_iter()
+                                    .map(|x| div().min_w_0().when(both, |d| d.flex_1()).child(x)),
+                            )
+                    })
+                })
                 .children((!c.mine.is_empty()).then(|| self.mine_row(roster, t, cx)))
                 .children((!c.needs.is_empty()).then(|| self.needs_view(roster, t, cx)))
                 .children((!c.talks.is_empty()).then(|| self.talks_view(t, cx)))
@@ -2321,7 +2372,13 @@ impl Root {
                 .unwrap_or_else(|| div().text_color(rgb(t.muted)).child("讀取中…"))
                 .into_any_element(),
             (Some((_, s)), None) => match self.course_map() {
-                Some((a, m)) => self.map_view(a, m, t, cx),
+                Some((a, m)) => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.))
+                    .children(self.old_line("syllabus", t, cx, Self::load_map))
+                    .child(self.map_view(a, m, t, cx))
+                    .into_any_element(),
                 None => div()
                     .text_color(rgb(t.muted))
                     .child(s.empty_text())

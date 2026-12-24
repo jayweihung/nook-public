@@ -14,7 +14,7 @@ use gpui_kit::{
     Window,
 };
 use nook_core::api::ApiError;
-use nook_core::eda::{self, ExBrowse, ExPage, ExQuery, Example, EX_PAGE};
+use nook_core::eda::{self, ExBrowse, ExPage, ExQuery, ExSection, Example, EX_PAGE};
 use nook_core::natasha::design_query;
 
 use std::borrow::Cow;
@@ -588,6 +588,80 @@ impl Root {
                 .flex_wrap()
                 .gap(px(2.))
                 .children(chips)
+                .into_any_element(),
+        )
+    }
+
+    /// 還沒開檔時右邊那一大塊：左邊展開的那幾級範例，一個一張卡，看得到在講什麼；沒有範例可列回 None
+    pub(super) fn ex_cards(
+        &self,
+        w: f32,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let e = &self.chip.ex;
+        let sections = e.browse.sections.as_ref()?;
+        let mut open = (sections.iter())
+            .filter(|s| s.open && !s.items.is_empty())
+            .peekable();
+        open.peek()?;
+        let busy = e.fetching.is_some() || self.chip.loading;
+        let cols = ((w / 280.) as u16).clamp(1, 4);
+        let muted = |s: String| div().text_size(tx(13.)).text_color(rgb(t.muted)).child(s);
+        let level = |s: &ExSection, cx: &mut Context<Self>| {
+            let cards = s.items.iter().map(|x| {
+                let x0 = x.clone();
+                div()
+                    .id(SharedString::from(format!("ex-card-{}", x.id)))
+                    .min_w_0()
+                    .p(px(14.))
+                    .rounded(px(10.))
+                    .bg(rgb(t.card))
+                    .border_1()
+                    .border_color(rgb(t.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(x.title.clone()))
+                    .children((!x.story.is_empty()).then(|| muted(x.story.clone()).line_clamp(3)))
+                    .when(e.fetching.as_ref() == Some(&x.id), |d| {
+                        d.child(muted("下載中…".into()))
+                    })
+                    .when(!busy, |d| {
+                        d.cursor_pointer().hover(|d| d.bg(rgb(t.hover))).on_click(
+                            cx.listener(move |r, _, _, cx| r.ex_open(x0.clone(), None, cx)),
+                        )
+                    })
+            });
+            let cards = cards.collect::<Vec<_>>();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(muted(s.level.clone()))
+                .child(div().grid().grid_cols(cols).gap(px(12.)).children(cards))
+        };
+        let list = open.map(|s| level(s, cx)).collect::<Vec<_>>();
+        Some(
+            div()
+                .id("ex-cards")
+                .size_full()
+                .overflow_y_scroll()
+                .pb(px(24.))
+                .flex()
+                .flex_col()
+                .gap(px(20.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().text_size(tx(16.)).font_weight(FontWeight::MEDIUM).child("挑一個範例開始"))
+                        .child(muted(
+                            "也可以按左上「開檔」看自己的：波形 .vcd、.fst、.ghw（上限 256MB），版圖 .gds（上限 1GB），電路圖 .sch（xschem），原始碼 .v、.sv".into(),
+                        )),
+                )
+                .children(list)
                 .into_any_element(),
         )
     }

@@ -33,10 +33,10 @@ use crate::theme::{self, px, tx, Tokens};
 use crate::wiki::peek::Peeks;
 use crate::wiki::tall::Tall;
 use crate::wiki::{
-    column, image_format, load_scale, save_scale, svg_images, toc, tree_list, Body, Maths, Tree,
-    PAGE_MAX_W, SCALE_MAX, SCALE_MIN, SCALE_STEP, THREE_COLS_W,
+    cols_min, column, image_format, load_scale, save_scale, svg_images, toc, tree_list, Body,
+    Maths, Tree, PAGE_MAX_W, SCALE_MAX, SCALE_MIN, SCALE_STEP,
 };
-use crate::{ui, Root, Section};
+use crate::{split, ui, Root, Section};
 
 /// 本機編纂隨時會寫檔：看得到的時候隔幾秒看一次有沒有變
 const EVERY: Duration = Duration::from_secs(5);
@@ -932,6 +932,7 @@ impl LocalWiki {
             }
         };
         let scale = self.scale;
+        let fold = split::fold_button(split::WIKI, "分類", cx);
         let zoom = |id: &'static str, icon, tip: &'static str, up: bool, can: bool| {
             Button::new(id)
                 .ghost()
@@ -946,6 +947,7 @@ impl LocalWiki {
             .flex()
             .items_center()
             .gap(px(8.))
+            .child(fold)
             .child(
                 Button::new("local-back")
                     .ghost()
@@ -1207,8 +1209,9 @@ impl Render for LocalWiki {
             (None, None) => (div().into_any_element(), None),
         };
         let cur = self.page.as_ref().map(|p| p.slug.as_str());
-        let tree = tree_list(&self.tree, cur, &self.open, None, t, cx);
-        let (left, right) = if self.main_w < THREE_COLS_W {
+        let shut = split::folded(split::WIKI);
+        let tree = (!shut).then(|| tree_list(&self.tree, cur, &self.open, None, t, cx));
+        let (left, right) = if self.main_w < cols_min(shut) {
             (contents, None)
         } else {
             (None, contents)
@@ -1266,7 +1269,7 @@ impl Render for LocalWiki {
                     .min_h_0()
                     .flex()
                     .gap(px(28.))
-                    .child(
+                    .children(tree.map(|tree| {
                         div()
                             .flex_none()
                             .w(px((self.main_w * 0.3).clamp(132., 208.)))
@@ -1282,8 +1285,8 @@ impl Render for LocalWiki {
                                     .flex()
                                     .flex_col()
                                     .child(c)
-                            })),
-                    )
+                            }))
+                    }))
                     .child(div().flex_1().min_w_0().child(body))
                     .children(
                         right.map(|c| div().flex_none().w(px(200.)).flex().flex_col().child(c)),
