@@ -1172,6 +1172,16 @@ mod tests {
     }
 
     #[test]
+    fn 登出後晚到的清單不放回去() {
+        let _g = crate::test_global();
+        let login = LOGIN.load(Ordering::SeqCst);
+        assert!(browsing(login, |_| ()).is_ok());
+        forget();
+        assert!(browsing(login, |_| ()).is_err());
+        assert!(lock(&STATE).browse.is_none());
+    }
+
+    #[test]
     fn 原始碼上色_拼回去跟原文一樣() {
         let src = "module top; // 註解\n  assign y = 8'hff;\nendmodule";
         let lines = colored(src);

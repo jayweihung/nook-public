@@ -190,7 +190,7 @@ enum Shelf {
 }
 
 /// 開書時要閱讀器找的地方：原句、EPUB 的章（書裡的檔）
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Seek {
     pub quote: Option<String>,
     pub href: Option<String>,
@@ -904,7 +904,7 @@ impl Root {
             title,
             status: Some(OPENING.into()),
             gone: false,
-            failed: None,
+            failed: Some((jump.clone(), seek.clone())),
             notice: None,
             notes: Vec::new(),
             marks: Vec::new(),
@@ -915,6 +915,7 @@ impl Root {
             at: None,
             seq: 0,
         });
+        let n = self.wait("book", cx);
         cx.notify();
         let seen = Arc::new(Got::default());
         let look = Arc::downgrade(&seen);
@@ -956,6 +957,10 @@ impl Root {
                             })
                             .detach();
                     }
+                    return;
+                }
+                // 再試一次之後，晚回來的那次丟掉
+                if !r.newest("book", n) {
                     return;
                 }
                 let Some(book) = r.reading.as_mut().filter(|b| b.id == id) else {
@@ -2270,11 +2275,12 @@ impl Render for Root {
                                 )
                                 .child(book.title.clone()),
                         )
-                        .children(
-                            (book.status.clone())
-                                .filter(|s| s == OPENING)
-                                .map(|s| div().min_w_0().text_color(rgb(t.muted)).child(s)),
-                        )
+                        .children((book.status.clone()).filter(|s| s == OPENING).map(|s| {
+                            match self.late("book", t, cx, Self::reopen_page) {
+                                Some(d) => d.min_w_0(),
+                                None => div().min_w_0().text_color(rgb(t.muted)).child(s),
+                            }
+                        }))
                         .children(
                             book.notice
                                 .clone()
@@ -2396,11 +2402,12 @@ impl Render for Root {
                                     .accessibility_label("重新載入報告")
                                     .on_click(cx.listener(|r, _, _, cx| r.reload_report(cx))),
                             )
-                            .children(
-                                rep.status
-                                    .clone()
-                                    .map(|s| div().text_color(rgb(t.muted)).child(s)),
-                            ),
+                            .children(rep.status.clone().map(|s| {
+                                (s == OPENING)
+                                    .then(|| self.late("report", t, cx, Self::reload_report))
+                                    .flatten()
+                                    .unwrap_or_else(|| div().text_color(rgb(t.muted)).child(s))
+                            })),
                     )
                 }
                 // 上課時只留課名那一行
@@ -2519,7 +2526,8 @@ impl Render for Root {
                     .filter(|_| in_library)
                     .and_then(|b| {
                         let s = b.status.clone().filter(|s| s != OPENING)?;
-                        Some((s, b.gone || b.failed.is_some()))
+                        let again = !s.starts_with("下載中") && (b.gone || b.failed.is_some());
+                        Some((s, again))
                     }),
                 |d, (s, again)| {
                     let wait = s.starts_with("下載中");

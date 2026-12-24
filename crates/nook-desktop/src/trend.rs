@@ -26,7 +26,7 @@ use nook_core::natasha::{MediaAt, TRANSCRIPT_MAX};
 use nook_core::{trend, yt};
 
 use crate::theme::{px, tx, unpx, Tokens};
-use crate::{late, library, login, media, now_ms, tz_min, ui, web, Root, Section};
+use crate::{late, library, login, media, now_ms, tz_min, ui, web, Root, Section, OPENING};
 
 /// 熱門頁的三個分頁
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -1285,10 +1285,11 @@ impl Root {
         h.report = Some(OpenReport {
             name: name.clone(),
             title,
-            status: Some("打開中…".into()),
+            status: Some(OPENING.into()),
         });
         h.prefs.report = name.clone();
         h.save();
+        let nth = self.wait("report", cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (a, n) = (api.clone(), name.clone());
@@ -1298,7 +1299,7 @@ impl Root {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 // 等的時候換了帳號：舊金鑰已撤銷會回 401，不能拿它把新帳號登出
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || !r.newest("report", nth) {
                     return;
                 }
                 if matches!(got, Err(ApiError::Unauthorized)) {

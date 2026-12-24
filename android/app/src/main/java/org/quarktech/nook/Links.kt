@@ -23,6 +23,8 @@ internal class Links(private val act: NookActivity) {
     /** 展開紀錄的那筆、它的紀錄（null 是讀取中） */
     private var open: String? = null
     private var log: List<String>? = null
+    /** 第幾次讀紀錄：晚回來的丟掉 */
+    private var logs = 0
     /** 登出一次加一：上一個帳號送出去的晚回來就丟掉 */
     private var epoch = 0
     private val poll = Runnable { check() }
@@ -91,12 +93,17 @@ internal class Links(private val act: NookActivity) {
 
     private fun showLog(id: String) {
         if (open == id) { open = null; return act.render() }
-        open = id; log = null; act.render()
-        val e = epoch
-        net.execute {
+        loadLog(id)
+    }
+
+    /** 每次自己一條：上一次卡著，再試一次照樣送出去 */
+    private fun loadLog(id: String) {
+        open = id; log = null; act.wait("linkLog"); act.render()
+        val (e, n) = epoch to ++logs
+        act.load.execute {
             val j = JSONObject(NativeNook.linkLog(id))
             act.ui.post {
-                if (e != epoch || open != id || act.isDestroyed) return@post
+                if (e != epoch || n != logs || open != id || act.isDestroyed) return@post
                 log = j.optJSONArray("lines")?.let { a -> (0 until a.length()).map(a::getString) } ?: emptyList()
                 if (act.tab == 5) act.render()
             }
@@ -118,7 +125,8 @@ internal class Links(private val act: NookActivity) {
                 }
                 addView(act.text(r.getString("times"), 13f, col(R.color.muted)))
                 if (!r.isNull("note")) addView(act.text(r.getString("note"), 13f, col(R.color.warn)))
-                if (open == id) (log ?: listOf(j.getString("loading"))).forEach { addView(act.text(it, 13f, col(R.color.muted))) }
+                if (open == id) log?.forEach { addView(act.text(it, 13f, col(R.color.muted))) }
+                    ?: addView(act.say("linkLog", j.getString("loading")) { loadLog(id) })
                 addView(LinearLayout(act).apply {
                     gravity = Gravity.END
                     addView(act.button(j.getString(if (open == id) "hide" else "log"), false) { showLog(id) })

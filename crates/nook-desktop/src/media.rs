@@ -37,7 +37,7 @@ use nook_core::media::{
 use nook_core::natasha::VISIBLE_MAX;
 
 use crate::theme::{self, px, tx, Tokens};
-use crate::{late, now_ms, ui, web, Root, Section};
+use crate::{late, now_ms, ui, web, Root, Section, OPENING};
 
 /// 倍速（同網頁）
 const RATES: [f32; 3] = [0.75, 1., 1.25];
@@ -336,6 +336,8 @@ struct Player {
     study_scroll: ScrollHandle,
     /// 打開中、播不了這類的一行；None 就是好了
     status: Option<SharedString>,
+    /// 連結指定從哪播（毫秒）：再試一次還要用
+    jump: Option<i64>,
     /// 位置沒存到
     notice: Option<SharedString>,
     /// 叫播放器頁播了；之前收到的回報是上一集的，不算
@@ -800,7 +802,8 @@ impl Root {
             at_line: None,
             placed: None,
             rough: false,
-            status: Some("打開中…".into()),
+            status: Some(OPENING.into()),
+            jump,
             notice: None,
             armed: false,
             pos_ms: 0,
@@ -854,6 +857,19 @@ impl Root {
             });
         })
         .detach();
+        self.episode_load(cx);
+    }
+
+    /// 拿開著的這集的音檔網址、字幕、上次的位置，好了就播；再試一次也走這裡
+    fn episode_load(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let n = self.wait("episode", cx);
+        let Some(p) = self.media.player.as_mut() else {
+            return;
+        };
+        (p.loading, p.status) = (true, Some(OPENING.into()));
+        let (seq, vid, jump) = (p.seq, p.asset.video_id.clone(), p.jump);
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let (one, pb) = cx
@@ -861,7 +877,7 @@ impl Root {
                 .spawn(async move { (a.media_one(&vid), a.playback(&vid)) })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                if r.media.player.as_ref().is_none_or(|p| p.seq != seq) {
+                if r.media.player.as_ref().is_none_or(|p| p.seq != seq) || !r.newest("episode", n) {
                     return;
                 }
                 if matches!(one, Err(ApiError::Unauthorized))
@@ -2259,6 +2275,9 @@ impl Root {
                 media::clock(b)
             )),
         };
+        let slow = (p.status.as_ref().is_some_and(|s| s == OPENING))
+            .then(|| self.late("episode", t, cx, Self::episode_load))
+            .flatten();
         let rates = RATES.iter().map(|&x| {
             ui::tab(
                 SharedString::from(format!("rate-{x}")),
@@ -2315,15 +2334,15 @@ impl Root {
                         div()
                             .flex()
                             .flex_wrap()
+                            .items_center()
                             .gap_x(px(12.))
                             .text_size(tx(12.))
                             .text_color(rgb(t.muted))
                             .child(Self::episode_meta(&p.asset))
                             // 不跟片名搶位子：窄的時候片名會被擠成「…」
-                            .children(
-                                (p.status.clone())
-                                    .map(|s| div().text_color(rgb(t.accent)).child(s)),
-                            ),
+                            .children(slow.or_else(|| {
+                                (p.status.clone()).map(|s| div().text_color(rgb(t.accent)).child(s))
+                            })),
                     ),
             )
             // 這集自己的 Wiki 頁（下面「聽力教材」只有單字、重點句）

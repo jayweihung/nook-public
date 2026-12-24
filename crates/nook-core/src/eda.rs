@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -2130,7 +2131,10 @@ impl Client {
         let resp = self
             .get_big(url)
             .map_err(|e| format!("下載失敗：{}", error_text(&e)))?;
-        let part = dir.join(format!("{name}.part"));
+        // 等太久按了再試一次：上一次還卡著，兩次各寫各的
+        static NTH: AtomicU64 = AtomicU64::new(0);
+        let nth = NTH.fetch_add(1, Ordering::Relaxed);
+        let part = dir.join(format!("{name}.{nth}.part"));
         let mut f = std::fs::File::create(&part).map_err(save)?;
         let mut out = Hashing(&mut f, Sha256::new());
         let got = copy_limited(resp, &mut out, crate::wave::MAX_BYTES)

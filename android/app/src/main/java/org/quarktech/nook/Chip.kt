@@ -38,7 +38,6 @@ import java.util.concurrent.Executors
  */
 internal class Chip(private val act: NookActivity) {
     /** 下載、開檔照順序跑；畫波形另一條（畫的時候拖動照樣收） */
-    private val net = Executors.newSingleThreadExecutor { Thread(it, "nook-chip") }
     private val draw = Executors.newSingleThreadExecutor { Thread(it, "nook-chip-draw") }
     /** 範例清單（chipExamples 回的）：sections 各級一段，打開才拿、按「再載入」拿下一頁（#854） */
     private var list: JSONObject? = null
@@ -62,6 +61,8 @@ internal class Chip(private val act: NookActivity) {
     /** chipView／chipDo 回的；kind 是 none 就是看清單 */
     private var doc: JSONObject? = null
     private var busy: String? = null
+    /** 最後一次打開的那步，再試一次用 */
+    private var retry: (() -> Unit)? = null
     /** 原始碼要亮、捲到的那行（從 1 起），0 是沒有 */
     private var goto = 0
     /** 登出一次加一：上一個帳號的晚回來就丟掉 */
@@ -191,8 +192,7 @@ internal class Chip(private val act: NookActivity) {
                 box0.addView(act.sideRow(chips))
             }
         }
-        // 打開某一步的（OPEN_NOTE、「打不開：」）按那一步再試，這裡的是清單
-        busy?.let { box0.addView(if (it == "讀取中…") act.say("chip", it, calm && list != null) { load() } else line(it)) }
+        busy?.let { box0.addView(if (it == "讀取中…") act.say("chip", it, calm && list != null) { load() } else opening(it)) }
         note?.let { box0.addView(act.say("chip", it) { load() }) }
         val secs = l?.optJSONArray("sections")
         l?.takeIf { !it.optBoolean("old") }?.let { str(it, "note") }?.let { box0.addView(line(it)) }
@@ -263,10 +263,15 @@ internal class Chip(private val act: NookActivity) {
     /** 從 Natasha 的連結來：哪個設計的哪個檔、亮第幾行（0 是沒說）、波形的哪一刻和哪條訊號（null 是沒說） */
     fun openAt(design: String, file: String, line: Int, time: String?, sig: String?) = open(line) { NativeNook.chipOpenAt(design, file, time, sig) }
 
+    /** 打開某一步的那句（OPEN_NOTE、「打不開：」）：等太久、打不開都能再試一次 */
+    private fun opening(s: String) = act.say("chipOpen", s) { retry?.invoke() }
+
+    /** 每次自己一條：上一次卡著也送得出去，晚回來的那次 Rust 回 stale */
     private fun open(line: Int, what: () -> String) {
         val e = epoch
-        busy = OPEN_NOTE; act.render()
-        net.execute {
+        retry = { open(line, what) }
+        busy = OPEN_NOTE; act.wait("chipOpen"); act.render()
+        act.load.execute {
             val j = JSONObject(what())
             act.ui.post {
                 if (e != epoch || act.isDestroyed || j.optBoolean("stale")) return@post
@@ -332,7 +337,7 @@ internal class Chip(private val act: NookActivity) {
                 })
             }
         }
-        busy?.let { root.addView(line(it)) }
+        busy?.let { root.addView(opening(it)) }
         val body: View = when (d.optString("kind")) {
             "wave" -> waveView()
             "src" -> srcView(d.optJSONArray("lines") ?: JSONArray())

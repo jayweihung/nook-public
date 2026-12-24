@@ -1554,6 +1554,12 @@ pub(crate) fn copy_limited(
 pub(crate) mod tests {
     use super::*;
 
+    /// 資料夾裡沒有留下下載到一半的檔
+    fn no_part(dir: &std::path::Path) -> bool {
+        !(std::fs::read_dir(dir).unwrap())
+            .any(|e| e.unwrap().file_name().to_string_lossy().ends_with(".part"))
+    }
+
     /// 新版：版號只收 x.y.z 數字、sha256 64 碼，下載路徑用核過的版號自己組
     #[test]
     fn app_release_checks_version_and_sha() {
@@ -1767,7 +1773,7 @@ pub(crate) mod tests {
         std::fs::write(&p, b"zzz").unwrap();
         let e = c.eda_artifact(&done, "wave.vcd", &dir).unwrap_err();
         assert_eq!(e, "下載的 wave.vcd 對不上（sha256）");
-        assert!(!dir.join("r-1").join("wave.vcd.part").exists());
+        assert!(no_part(&dir.join("r-1")));
         let _ = std::fs::remove_dir_all(&dir);
 
         let heads = h.join().unwrap();
@@ -1840,7 +1846,7 @@ pub(crate) mod tests {
         std::fs::write(at.join("inv.sch"), b"zzz").unwrap();
         let e = c.eda_example(&ex, &dir).unwrap_err();
         assert_eq!(e, "下載的 inv.sch 對不上（sha256）");
-        assert!(!at.join("inv.sch.part").exists());
+        assert!(no_part(&at));
         assert_eq!(std::fs::read(at.join("inv.sch")).unwrap(), b"zzz");
 
         // 下面都不發請求（假伺服器只剩 0 個回應，發了會連不上變成「下載失敗」）

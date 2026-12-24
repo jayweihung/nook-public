@@ -124,8 +124,13 @@ impl Root {
             cx.notify();
             return;
         }
+        self.links_log_load(id, cx);
+    }
+
+    fn links_log_load(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         self.links.open = Some((id.clone(), None));
+        let n = self.wait("link-log", cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (a, i) = (api.clone(), id.clone());
@@ -135,8 +140,8 @@ impl Root {
                 .await;
             let lines = links::log_lines(got);
             let _ = this.update(cx, |r, cx| {
-                // 中間收起、換開別筆、換帳號就不放
-                if !r.same_api(&api) {
+                // 中間收起、換開別筆、換帳號、又試了一次就不放
+                if !r.same_api(&api) || !r.newest("link-log", n) {
                     return;
                 }
                 if let Some((_, l)) = r.links.open.as_mut().filter(|(o, _)| *o == id) {
@@ -193,6 +198,16 @@ impl Root {
                         .children(log.map(|v| {
                             let lines =
                                 v.clone().unwrap_or_else(|| vec![links::LOG_LOADING.into()]);
+                            let id = l.id.clone();
+                            let again = move |r: &mut Root, cx: &mut Context<Root>| {
+                                r.links_log_load(id.clone(), cx)
+                            };
+                            if let Some(d) = (v.is_none())
+                                .then(|| self.late("link-log", t, cx, again))
+                                .flatten()
+                            {
+                                return d.text_size(tx(12.));
+                            }
                             div()
                                 .pt(px(4.))
                                 .text_size(tx(12.))

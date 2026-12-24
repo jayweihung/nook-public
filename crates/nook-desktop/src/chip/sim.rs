@@ -62,6 +62,8 @@ pub(crate) struct Sim {
 
 /// 歷史先列幾筆
 const RECENT: usize = 3;
+/// 打開波形、示波器等太久時鈕上寫的
+const AGAIN: &str = "比平常久，再試一次";
 /// 主控台只畫最後幾行（整份 64K 字都在，畫太多行會慢）
 const CONSOLE_LINES: usize = 400;
 /// 選的設計底下先列幾個原始碼檔
@@ -885,6 +887,7 @@ impl Root {
         };
         self.chip.sim.fetching = Some(run.id.clone());
         self.chip.sim.note = None;
+        let n = self.wait("sim-open", cx);
         let title = SharedString::from(run.title());
         let design = run.design.clone();
         cx.notify();
@@ -900,6 +903,10 @@ impl Root {
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
+                // 再試一次之後，晚回來的那次丟掉
+                if !r.newest("sim-open", n) {
+                    return;
+                }
                 r.chip.sim.fetching = None;
                 if !r.same_api(&api) {
                     return cx.notify();
@@ -930,6 +937,7 @@ impl Root {
         };
         self.chip.sim.fetching = Some(run.id.clone());
         self.chip.sim.note = None;
+        let n = self.wait("sim-open", cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (a, id) = (api.clone(), run.id.clone());
@@ -938,6 +946,10 @@ impl Root {
                 .spawn(async move { a.eda_scope(&id, &dir) })
                 .await;
             let _ = this.update(cx, |r, cx| {
+                // 再試一次之後，晚回來的那次丟掉
+                if !r.newest("sim-open", n) {
+                    return;
+                }
                 r.chip.sim.fetching = None;
                 if !r.same_api(&api) {
                     return cx.notify();
@@ -1240,6 +1252,7 @@ impl Root {
                     .on_click(cx.listener(move |r, _, _, cx| r.sim_cancel(i.clone(), cx))),
             );
         }
+        let late = self.waits.late("sim-open");
         if run.wave().is_some() {
             let busy = s.fetching.is_some();
             let mine = s.fetching.as_deref() == Some(id.as_str());
@@ -1248,8 +1261,12 @@ impl Root {
                 Button::new(tag("wave"))
                     .ghost()
                     .xsmall()
-                    .label(if mine { "下載中…" } else { "打開波形" })
-                    .disabled(busy || self.chip.loading)
+                    .label(match (mine, late) {
+                        (true, true) => AGAIN,
+                        (true, false) => "下載中…",
+                        _ => "打開波形",
+                    })
+                    .disabled(busy && !(mine && late) || self.chip.loading)
                     .on_click(cx.listener(move |r, _, _, cx| r.sim_wave(r0.clone(), cx))),
             );
         }
@@ -1260,12 +1277,12 @@ impl Root {
                 Button::new(tag("scope"))
                     .ghost()
                     .xsmall()
-                    .label(if mine {
-                        "下載中…"
-                    } else {
-                        "打開示波器"
+                    .label(match (mine, late) {
+                        (true, true) => AGAIN,
+                        (true, false) => "下載中…",
+                        _ => "打開示波器",
                     })
-                    .disabled(s.fetching.is_some() || self.chip.loading)
+                    .disabled(s.fetching.is_some() && !(mine && late) || self.chip.loading)
                     .on_click(cx.listener(move |r, _, _, cx| r.sim_scope(r0.clone(), cx))),
             );
         }

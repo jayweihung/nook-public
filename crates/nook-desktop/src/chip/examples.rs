@@ -50,6 +50,8 @@ pub(crate) struct Examples {
     shown: HashMap<PathBuf, String>,
     /// 正在下載的那個
     fetching: Option<String>,
+    /// 最後一次要開的（哪個檔、指到哪）：再試一次照它
+    asked: Option<(Example, Option<InChip>)>,
     note: Option<SharedString>,
     /// 按過標題收合、展開；None 照預設（沒開檔或正在看範例才展開）
     open: Option<bool>,
@@ -232,6 +234,7 @@ impl Root {
         let Some(api) = self.api.clone() else { return };
         let b = &self.chip.ex.browse;
         let (gen, (q, offset)) = (b.gen, b.page_query(&level));
+        self.wait("ex-page", cx);
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let got = cx
@@ -371,6 +374,8 @@ impl Root {
             return cx.notify();
         };
         e.fetching = Some(id.clone());
+        e.asked = Some((ex.clone(), at.clone()));
+        let n = self.wait("ex-open", cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
@@ -388,6 +393,10 @@ impl Root {
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
+                // 再試一次之後，晚回來的那次丟掉
+                if !r.newest("ex-open", n) {
+                    return;
+                }
                 r.chip.ex.fetching = None;
                 if !r.same_api(&api) {
                     return cx.notify();
@@ -599,7 +608,17 @@ impl Root {
                 col = col.child(self.ex_item(x, t, cx));
             }
             if sec.loading {
-                col = col.child(div().px(px(8.)).child(small("讀取中…".into())));
+                let level = sec.level.clone();
+                let again =
+                    move |r: &mut Root, cx: &mut Context<Root>| r.ex_page(level.clone(), cx);
+                col = col.child(
+                    div()
+                        .px(px(8.))
+                        .child(match self.late("ex-page", t, cx, again) {
+                            Some(d) => d.into_any_element(),
+                            None => small("讀取中…".into()).into_any_element(),
+                        }),
+                );
             } else if sec.more() > 0 {
                 let level = sec.level.clone();
                 col = col.child(
@@ -688,7 +707,7 @@ impl Root {
                     .child(div().font_weight(FontWeight::MEDIUM).child(x.title.clone()))
                     .children((!x.story.is_empty()).then(|| muted(x.story.clone()).line_clamp(3)))
                     .when(e.fetching.as_ref() == Some(&x.id), |d| {
-                        d.child(muted("下載中…".into()))
+                        d.child(self.ex_waiting(t, cx))
                     })
                     .when(!busy, |d| {
                         d.cursor_pointer().hover(|d| d.bg(rgb(t.hover))).on_click(
@@ -727,6 +746,23 @@ impl Root {
                 .children(list)
                 .into_any_element(),
         )
+    }
+
+    /// 正在下載的那個底下那行：等太久就說、給「再試一次」
+    fn ex_waiting(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let again = |r: &mut Root, cx: &mut Context<Root>| {
+            if let Some((x, at)) = r.chip.ex.asked.clone() {
+                r.ex_open(x, at, cx);
+            }
+        };
+        match self.late("ex-open", t, cx, again) {
+            Some(d) => d.into_any_element(),
+            None => div()
+                .text_size(tx(12.))
+                .text_color(rgb(t.muted))
+                .child("下載中…")
+                .into_any_element(),
+        }
     }
 
     /// 一個範例：標題一列；下載中底下寫一行（說明在「說明」分頁，見 ex_card）
@@ -770,7 +806,7 @@ impl Root {
         };
         let mut col = div().flex().flex_col().gap(px(4.)).child(row);
         if fetching {
-            col = col.child(small("下載中…".into()));
+            col = col.child(div().px(px(8.)).child(self.ex_waiting(t, cx)));
         }
         if !on {
             return col.into_any_element();
