@@ -36,6 +36,24 @@ pub struct Node {
     pub s: Vec3,
 }
 
+/// 作者沒做頭髮陰影時用的暗面顏色（線性色）
+const HAIR_SHADE: [f32; 3] = [0.62, 0.50, 0.52];
+
+/// 暗面顏色：照檔案；只有頭髮的暗面設得跟亮面一模一樣（整頭一片平的色塊）時補一點暖色陰影
+fn shade_color(
+    name: Option<&str>,
+    factor: [f32; 3],
+    shade_tex: Option<usize>,
+    base_tex: Option<usize>,
+) -> [f32; 3] {
+    let flat = factor == [1.0; 3] && shade_tex.is_none_or(|t| Some(t) == base_tex);
+    if flat && name.is_some_and(|n| n.contains("HAIR")) {
+        HAIR_SHADE
+    } else {
+        factor
+    }
+}
+
 /// 一個 primitive 的頂點（蒙皮前、表情前）
 pub struct Prim {
     pub positions: Vec<[f32; 3]>,
@@ -260,17 +278,25 @@ impl Model {
                 let mt = mt.unwrap_or(&Value::Null);
                 let outline =
                     mt.get("outlineWidthMode").and_then(Value::as_str) == Some("worldCoordinates");
+                let base_tex = pbr
+                    .base_color_texture()
+                    .map(|t| t.texture().source().index());
+                let shade_tex = mt
+                    .pointer("/shadeMultiplyTexture/index")
+                    .and_then(Value::as_u64)
+                    .and_then(|i| doc.textures().nth(i as usize))
+                    .map(|t| t.source().index());
+                let shade_color = shade_color(
+                    m.name(),
+                    f32s(mt.get("shadeColorFactor"), [1.0; 3]),
+                    shade_tex,
+                    base_tex,
+                );
                 Material {
                     base_color: pbr.base_color_factor(),
-                    base_tex: pbr
-                        .base_color_texture()
-                        .map(|t| t.texture().source().index()),
-                    shade_color: f32s(mt.get("shadeColorFactor"), [1.0; 3]),
-                    shade_tex: mt
-                        .pointer("/shadeMultiplyTexture/index")
-                        .and_then(Value::as_u64)
-                        .and_then(|i| doc.textures().nth(i as usize))
-                        .map(|t| t.source().index()),
+                    base_tex,
+                    shade_color,
+                    shade_tex,
                     shading_shift: mt
                         .get("shadingShiftFactor")
                         .and_then(Value::as_f64)
@@ -673,5 +699,18 @@ pub(crate) mod tests {
             (h.width, h.height, h.rgba),
             (2, 1, [[5u8; 4], [30; 4]].concat())
         );
+    }
+
+    #[test]
+    fn only_unshaded_hair_gets_a_shade() {
+        let hair = Some("N00_000_Hair_00_HAIR (Instance)");
+        let white = [1.0; 3];
+        assert_eq!(shade_color(hair, white, Some(3), Some(3)), HAIR_SHADE);
+        assert_eq!(shade_color(hair, white, None, Some(3)), HAIR_SHADE);
+        // 作者有做暗面（另一張貼圖或另一個顏色）照作者的
+        assert_eq!(shade_color(hair, white, Some(4), Some(3)), white);
+        assert_eq!(shade_color(hair, [0.5; 3], Some(3), Some(3)), [0.5; 3]);
+        // 臉和衣服不動
+        assert_eq!(shade_color(Some("Face_00_SKIN"), white, None, None), white);
     }
 }

@@ -878,20 +878,25 @@ impl Point {
             Some(at?.clamp(range.0, range.1))
         });
         let sig = self.sig.as_ref().and_then(|n| {
-            let all = || {
-                tree.iter()
-                    .flat_map(|m| m.signals.iter().map(move |s| (m, s)))
-            };
-            // 只有名字的拿第一條（上層的先：testbench 那條跟 dut 的值一樣）
-            let hit = (all().find(|(m, s)| path_is(&m.path, &s.name, n)))
-                .or_else(|| all().find(|(_, s)| s.name == *n));
+            let hit = sig_at(tree, n);
             if hit.is_none() {
                 miss.push(format!("波形裡沒有 {n}"));
             }
-            Some(hit?.1.id)
+            hit
         });
         (at, sig, (!miss.is_empty()).then(|| miss.join("，")))
     }
+}
+
+/// 名字（`count`）或完整路徑（`Top.dut.count`）是哪一條。只有名字的拿第一條（上層的先：testbench 那條跟 dut 的值一樣）
+pub fn sig_at(tree: &[Module], name: &str) -> Option<SigId> {
+    let all = || {
+        tree.iter()
+            .flat_map(|m| m.signals.iter().map(move |s| (m, s)))
+    };
+    (all().find(|(m, s)| path_is(&m.path, &s.name, name)))
+        .or_else(|| all().find(|(_, s)| s.name == name))
+        .map(|(_, s)| s.id)
 }
 
 fn path_is(module: &str, name: &str, full: &str) -> bool {

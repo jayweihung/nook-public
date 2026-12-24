@@ -93,22 +93,34 @@ internal class Chip(private val act: NookActivity) {
     private fun text(s: String, size: Float, c: Int, bold: Boolean = false) = act.text(s, size, c, bold)
 
     /** 一顆晶片的旅程（#1148）：清單最上面那塊和十二站的頁 */
-    private val journey = Journey(act)
+    private val journey = Journey(act, { ex, lab -> open(0) { NativeNook.chipLabs(ex, lab) } }) {
+        // 答完停在那一刻；底下是對錯和接著做什麼
+        if (drill != null) { doc = JSONObject(NativeNook.chipDo("lab-look", 0.0, 0.0)); labEnd = true }
+    }
+    /** 開著的動手題（#1147，nook-jni journey.rs 的 drill_view） */
+    private val drill get() = doc?.optJSONObject("drill")
+    /** 外螢幕一次一頁：動手題現在看的是波形 */
+    private var labWave = false
+    /** 剛答完：捲到底看結果 */
+    private var labEnd = false
     /** 開著一個檔 */
     private val opened get() = doc?.optString("kind")?.let { it != "none" } == true
     /** 不在清單上：開著檔或十二站 */
     val shown get() = opened || journey.shown
 
     fun reset() {
-        epoch++; list = null; note = null; doc = null; busy = null; wave = null; board = null; playing = 0; code = null; drawn = null; picked = null
+        epoch++; list = null; note = null; doc = null; busy = null; wave = null; board = null; playing = 0; code = null; drawn = null; picked = null; labWave = false; labEnd = false
         box.setText(""); journey.reset()
     }
 
-    /** 十二站沒開著檔就退那一頁。回清單；還在下載別步的作廢（Rust 會回 stale），「下載、打開中…」也收掉 */
+    /** 十二站沒開著檔就退那一頁；外螢幕看著動手題的波形就回題目。回清單；還在下載別步的作廢（Rust 會回 stale），「下載、打開中…」也收掉 */
     fun back() {
         if (!opened) return journey.back()
         busy = null; playing = 0
-        got(NativeNook.chipDo("close", 0.0, 0.0))
+        if (drill != null && labWave && !two) { labWave = false; act.render(); return }
+        val s = NativeNook.chipDo("close", 0.0, 0.0)
+        journey.sync()
+        got(s)
     }
 
     fun page(): View = if (opened) docView() else if (journey.shown) journey.page() else list()
@@ -261,15 +273,15 @@ internal class Chip(private val act: NookActivity) {
     }
 
     /** 五步一排：有檔的點了開（cur 是現在開的檔索引，null 是在清單上），缺的灰掉、點了說原因 */
-    private fun steps(id: String, st: JSONArray, cur: Int?, x0: Int) = act.sideRow((0 until st.length()).map { k ->
+    private fun steps(id: String, st: JSONArray, cur: Int?, x0: Int, labs: Boolean = false) = act.sideRow((0 until st.length()).map { k ->
         val s = st.getJSONObject(k)
         val f = s.optInt("file", -1)
         val label = "${k + 1} ${s.optString("label")}"
-        if (f >= 0) act.chip(label, f == cur) { if (f != cur) open(id, f) }
+        if (f >= 0) act.chip(label, f == cur && drill == null) { if (f != cur) open(id, f) else if (drill != null) labDo("lab-off") }
         else act.chip(label, false) { act.toast(s.optString("label") + "：" + s.optString("why")) }.apply {
             alpha = 0.45f; contentDescription = label + "，" + s.optString("why")
         }
-    }, x0)
+    } + if (labs) listOf(act.chip("動手題", drill != null) { if (drill == null) open(0) { NativeNook.chipLabs(id, null) } }) else emptyList(), x0)
 
     private fun open(id: String, file: Int) = open(0) { NativeNook.chipOpen(id, file) }
 
@@ -296,7 +308,7 @@ internal class Chip(private val act: NookActivity) {
                     if (opened || list != null) busy = why else act.toast(why)
                     act.render(); return@post
                 }
-                doc = j; playing = 0
+                doc = j; playing = 0; labWave = false
                 str(j, "note")?.let(act::toast)
                 goto = line
                 picked = null
@@ -332,16 +344,18 @@ internal class Chip(private val act: NookActivity) {
         val fs = d.optJSONArray("files")
         if (ex != null) d.optJSONArray("steps")?.let { st ->
             val cur = (0 until (fs?.length() ?: 0)).firstOrNull { fs!!.getJSONObject(it).optString("name") == d.optString("file") } ?: -1
-            root.addView(steps(ex, st, cur, 8))
+            root.addView(steps(ex, st, cur, 8, d.optBoolean("labs")))
         }
-        str(d, "look_at")?.let { s ->
+        val dr = drill
+        // 做題時把地方留給題目和波形
+        if (dr == null) str(d, "look_at")?.let { s ->
             root.addView(text("看哪裡：$s", 13f, col(R.color.muted)).apply {
                 maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(16), dp(2), dp(16), dp(6))
                 setOnClickListener { maxLines = if (maxLines == 2) 40 else 2 } // 點一下看全文
             })
         }
         // 出處：來源 · 作者 · 授權；有原網址就點了用瀏覽器開
-        d.optJSONObject("credit")?.let { c ->
+        if (dr == null) d.optJSONObject("credit")?.let { c ->
             val url = str(c, "url")
             str(c, "line")?.let { s ->
                 root.addView(text("出處：$s" + (if (url != null) "　↗" else ""), 12f, col(if (url != null) R.color.accent else R.color.muted)).apply {
@@ -351,7 +365,7 @@ internal class Chip(private val act: NookActivity) {
             }
         }
         busy?.let { root.addView(opening(it)) }
-        val body: View = when (d.optString("kind")) {
+        val body: View = if (dr != null) drillView(dr) else when (d.optString("kind")) {
             "wave" -> waveView()
             "src" -> srcView(d.optJSONArray("lines") ?: JSONArray())
             else -> act.blank(R.drawable.ic_cpu, str(d, "later") ?: "這個檔這版還不能看")
@@ -360,12 +374,105 @@ internal class Chip(private val act: NookActivity) {
         return root
     }
 
+    // ---- 動手題 ----
+
+    /** 內螢幕左邊題目、右邊波形；外螢幕不硬分割，一次一頁 */
+    private val two get() = act.roomW >= 640
+
+    private fun labDo(what: String, a: Int = 0) { playing = 0; doc = JSONObject(NativeNook.chipDo(what, a.toDouble(), 0.0)); act.render() }
+
+    /** 換題：要看的是別的波形檔就打開它 */
+    private fun labGo(o: JSONObject) {
+        labWave = false
+        val ex = drill?.optString("ex") ?: return
+        if (o.optBoolean("here")) labDo("lab-go", o.optInt("at")) else open(0) { NativeNook.chipLabs(ex, o.optString("lab")) }
+    }
+
+    private fun drillView(dr: JSONObject): View {
+        // 畫面上沒有波形時，舊的那張不要再畫
+        fun without(v: View) = v.also { wave = null; board = null; info = null; side = null; playing = 0 }
+        val covered = dr.optBoolean("covered")
+        if (two) return LinearLayout(act).apply {
+            isBaselineAligned = false
+            addView(drillPanel(dr), LinearLayout.LayoutParams(0, MATCH_PARENT, 45f))
+            addView(if (covered) without(cover(dr)) else waveView(), LinearLayout.LayoutParams(0, MATCH_PARENT, 55f))
+        }
+        if (covered || !labWave) return without(drillPanel(dr))
+        return LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(LinearLayout(act).apply {
+                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), 0, dp(8), dp(4))
+                addView(text(dr.optJSONObject("lab")?.optString("q") ?: "", 14f, col(R.color.fg)).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(act.soft("回題目") { labWave = false; act.render() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
+            })
+            addView(waveView(), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        }
+    }
+
+    /** 先猜的題蓋住波形：答案就在波形上 */
+    private fun cover(dr: JSONObject) = LinearLayout(act).apply {
+        orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
+        background = act.round(14, act.tone("card")); setPadding(dp(16), dp(16), dp(16), dp(16))
+        addView(text(dr.optString("cover"), 15f, col(R.color.muted)).apply { gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(8)) })
+        addView(act.soft("先看波形") { labDo("lab-peek") }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+    }.let { c -> android.widget.FrameLayout(act).apply { setPadding(0, 0, dp(16), dp(16)); addView(c, MATCH_PARENT, MATCH_PARENT) } }
+
+    /** 第幾題、題目；答完了給「請 Natasha 講那一刻」「看那一刻」「下一題」和複習的 Wiki */
+    private fun drillPanel(dr: JSONObject): View {
+        val l = dr.getJSONObject("lab")
+        val box = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(16), dp(24)) }
+        fun put(v: View, top: Int, w: Int = WRAP_CONTENT) = box.addView(v, LinearLayout.LayoutParams(w, WRAP_CONTENT).apply { topMargin = dp(top) })
+        val (prev, next) = dr.optJSONObject("prev") to dr.optJSONObject("next")
+        val head = LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), 0, dp(16), 0)
+            addView(text("動手題　" + dr.optString("place"), 13f, col(R.color.muted)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            fun key(icon: Int, tip: String, o: JSONObject?) = addView(act.iconButton(icon, tip) { o?.let(::labGo) }.apply { if (o == null) { isEnabled = false; alpha = .35f } })
+            key(R.drawable.ic_chevron_left, "上一題", prev); key(R.drawable.ic_chevron_right, "下一題", next)
+        }
+        put(journey.lab(l), 0, MATCH_PARENT)
+        if (dr.optBoolean("settled")) {
+            put(act.button("請 Natasha 講那一刻", true) {
+                NativeNook.chipDo("lab-look", 0.0, 0.0)
+                str(dr, "ask")?.let { act.natGo(); act.natSay(it) }
+            }, 12)
+            put(LinearLayout(act).apply {
+                if (dr.optBoolean("look")) addView(act.soft("看那一刻") { labWave = true; labDo("lab-look") }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
+                if (next != null) addView(act.soft("下一題") { labGo(next) })
+            }, 4)
+            dr.optJSONObject("wiki")?.let { w ->
+                put(text("Wiki：" + w.optString("title"), 15f, col(R.color.accent)).apply {
+                    gravity = Gravity.CENTER_VERTICAL; minHeight = dp(44); background = act.ripple(8)
+                    setOnClickListener { act.openWikiTab(w.optString("slug")) }
+                }, 4, MATCH_PARENT)
+            }
+        } else if (!two) {
+            val covered = dr.optBoolean("covered")
+            if (covered) put(text(dr.optString("cover"), 14f, col(R.color.muted)), 12)
+            put(act.soft(if (covered) "先看波形" else "看波形") { labWave = true; labDo(if (covered) "lab-peek" else "lab-look") }, 8)
+        }
+        val key = "動手題 " + l.optString("id")
+        val page = ScrollView(act).apply {
+            addView(box)
+            val end = labEnd
+            labEnd = false
+            post {
+                scrollTo(0, act.scrolledTo[key] ?: 0)
+                setOnScrollChangeListener { _, _, y, _, _ -> act.scrolledTo[key] = y }
+                if (end) smoothScrollTo(0, box.height)
+            }
+        }
+        return LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(head); addView(page, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        }
+    }
+
     private fun wideNow() = act.wide
 
     private val prefs by lazy { act.getSharedPreferences("chip", android.content.Context.MODE_PRIVATE) }
     /** 內螢幕的訊號欄開著嗎，記在這台 */
     private var sideOpen: Boolean
-        get() = wideNow() && !prefs.getBoolean("fold", false)
+        get() = wideNow() && drill == null && !prefs.getBoolean("fold", false)
         set(on) { prefs.edit().putBoolean("fold", !on).apply() }
 
     private fun waveView(): View {
@@ -375,7 +482,7 @@ internal class Chip(private val act: NookActivity) {
         bar.addView(act.iconButton(R.drawable.ic_chevron_left, "上一個變化") { got(NativeNook.chipDo("edge", 0.0, 0.0)) })
         bar.addView(act.iconButton(R.drawable.ic_chevron_right, "下一個變化") { got(NativeNook.chipDo("edge", 1.0, 0.0)) })
         bar.addView(act.soft("全部") { got(NativeNook.chipDo("full", 0.0, 0.0)) })
-        bar.addView(act.soft(if (sideOpen) "收起訊號" else "訊號") { if (wideNow()) { sideOpen = !sideOpen; act.render() } else pickDialog() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(4) })
+        bar.addView(act.soft(if (sideOpen) "收起訊號" else "訊號") { if (wideNow() && drill == null) { sideOpen = !sideOpen; act.render() } else pickDialog() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(4) })
         fillInfo()
         val img = WaveImg().also { wave = it }
         val graphs = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }

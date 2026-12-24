@@ -473,8 +473,9 @@ impl Client {
         Ok(c)
     }
 
-    /// 說一句；她還在回上一句的話後端先打斷那句。`pictures` 是附的圖（[`Client::send_picture`] 給的 id）
-    pub fn say(&self, text: &str, seeing: Seeing, pictures: &[i64]) -> Result<Said> {
+    /// 說一句；她還在回上一句的話後端先打斷那句。`pictures` 是附的圖（[`Client::send_picture`] 給的 id）；
+    /// `spoken`：用講的、等著聽回答，她會先回一句短的
+    pub fn say(&self, text: &str, seeing: Seeing, pictures: &[i64], spoken: bool) -> Result<Said> {
         let text = text.trim();
         if text.is_empty() || text.chars().count() > SAY_MAX {
             return Err(ApiError::Parse(format!("一句要 1–{SAY_MAX} 字")));
@@ -487,6 +488,9 @@ impl Client {
         }
         if !pictures.is_empty() {
             body["attachment_ids"] = pictures.into();
+        }
+        if spoken {
+            body["spoken"] = true.into();
         }
         Ok(
             check_detail(self.post("/knowledge/agents/chief/say", &body)?)?
@@ -585,7 +589,13 @@ impl Client {
             .and_then(|r| r.trim().parse().ok())
             .filter(|r| (8_000..=96_000).contains(r))
             .unwrap_or(24_000);
-        Ok((rate, Box::new(resp.into_body().into_reader())))
+        Ok((
+            rate,
+            Box::new(crate::ear::Prompt::new(
+                resp.into_body().into_reader(),
+                rate,
+            )),
+        ))
     }
 
     /// 人物模型（VRM；tutor 給老師 id，None＝Natasha）和它的 ETag：授權不可再散佈，只存 App 私人資料夾，不匯出

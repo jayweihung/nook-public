@@ -18,6 +18,7 @@ use nook_core::board as cb;
 use nook_core::chip_text;
 use nook_core::eda::{self, ExBrowse, ExQuery, Example, Tok, EX_PAGE};
 use nook_core::gds::Layout;
+use nook_core::journey::Drill;
 use nook_core::natasha::{design_query, ChipAt};
 use nook_core::sch::SchView;
 use nook_core::wave::{self as cw, Module, Radix, Scale, SigId, Wave};
@@ -29,7 +30,7 @@ use qt_chart::render::svg::{svg, Layer};
 use qt_chart::render::Prim;
 use serde_json::{json, Value};
 
-use crate::{api, api_err, call, fail, guard, lock, opt_string, string, text, LATE};
+use crate::{api, api_err, call, fail, guard, journey, lock, opt_string, string, text, LATE};
 
 /// 範例下載到哪（App 私人資料夾旁邊的 eda/）；init 時設
 static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -361,6 +362,7 @@ fn kind_of(name: &str) -> &'static str {
 /// Natasha 連結的設計、檔（設計名照 [`seen`] 給她的那個）→ 開那個範例的那個檔。
 /// 點開過的先找，找不到用設計名搜清單、拿代號或設計名對得上的那個（連網）
 pub fn open_at(design: &str, file: &str, at: &cw::Point) -> Value {
+    journey::drill_do("lab-off", 0.);
     let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
     if *at == cw::Point::default() {
         return unless_stale(round, find_at(design, file, round));
@@ -441,8 +443,64 @@ fn remember(x: Example) {
 
 /// 開範例 `id` 的第 `file` 個檔（-1 是範例說先開的那個）：還沒拿過完整內容就先拿，再下載那個檔打開（連網、讀檔）
 pub fn open_example(id: &str, file: i64) -> Value {
+    journey::drill_do("lab-off", 0.);
     let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
     unless_stale(round, open_in(id, file, round))
+}
+
+/// 開範例 `id` 的動手題（#1147；`lab` 是指定哪一題）：要看的波形開著就留著，沒開就下載、打開；答完的停在那一刻（連網、讀檔）
+pub fn open_labs(id: &str, lab: Option<&str>) -> Value {
+    let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
+    unless_stale(round, labs_in(id, lab, round))
+}
+
+fn labs_in(id: &str, lab: Option<&str>, round: u64) -> Value {
+    let ex = match whole(id) {
+        Ok(x) => x,
+        Err(e) => return e,
+    };
+    if ROUND.load(Ordering::SeqCst) != round {
+        return json!({ "stale": true });
+    }
+    let wave = journey::drill(&ex, lab);
+    let Some(k) = wave.and_then(|w| ex.files.iter().position(|f| f.name == w)) else {
+        return fail("這個範例還沒有動手題");
+    };
+    let here = {
+        let g = lock(&STATE);
+        let name = |d: &Doc| d.path.file_name().is_some_and(|n| *n == *ex.files[k].name);
+        (g.doc.as_ref()).is_some_and(|d| {
+            d.ex.as_deref() == Some(id) && name(d) && matches!(d.body, Body::Wave(_))
+        })
+    };
+    if !here {
+        remember(ex);
+        let v = open_in(id, k as i64, round);
+        if v["kind"] != "wave" {
+            return v;
+        }
+    }
+    act("lab-look", 0., 0.)
+}
+
+/// 範例的完整內容：點開過的、清單裡就帶著的，沒有就拿（連網）
+fn whole(id: &str) -> Result<Example, Value> {
+    let have = {
+        let g = lock(&STATE);
+        (g.full.iter().find(|e| e.id == id).cloned()).or_else(|| {
+            g.browse
+                .as_ref()?
+                .find(id)
+                .filter(|e| !e.is_summary())
+                .cloned()
+        })
+    };
+    match have {
+        Some(e) => Ok(e),
+        None => api()
+            .and_then(|a| a.eda_example_detail(id))
+            .map_err(api_err),
+    }
 }
 
 /// 下載時按了返回、又點了別的：那次失敗也不用說（登入過期照說）
@@ -461,22 +519,9 @@ fn open_in(id: &str, file: i64, round: u64) -> Value {
         Ok(a) => a,
         Err(e) => return api_err(e),
     };
-    let have = {
-        let g = lock(&STATE);
-        (g.full.iter().find(|e| e.id == id).cloned()).or_else(|| {
-            g.browse
-                .as_ref()?
-                .find(id)
-                .filter(|e| !e.is_summary())
-                .cloned()
-        })
-    };
-    let ex = match have {
-        Some(e) => e,
-        None => match api.eda_example_detail(id) {
-            Ok(e) => e,
-            Err(e) => return api_err(e),
-        },
+    let ex = match whole(id) {
+        Ok(e) => e,
+        Err(e) => return e,
     };
     // 沒指定第幾個就開 eda_example 挑的（範例說的，或五步第一個有檔的）
     let pick = usize::try_from(file).ok().and_then(|k| ex.with_open(k));
@@ -500,7 +545,7 @@ fn open_in(id: &str, file: i64, round: u64) -> Value {
         },
         Err(e) => return fail(e),
     };
-    let body = load(&path);
+    let body = load(&path, ex.board.as_ref());
     let id = ex.id.clone();
     remember(ex);
     let mut g = lock(&STATE);
@@ -532,8 +577,8 @@ fn later(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// 照副檔名讀檔
-fn load(path: &Path) -> Result<Body, String> {
+/// 照副檔名讀檔；`spec` 是範例自己寫的板子
+fn load(path: &Path, spec: Option<&cb::Spec>) -> Result<Body, String> {
     if let Some(why) = later(path) {
         return Ok(Body::Later(why));
     }
@@ -549,7 +594,7 @@ fn load(path: &Path) -> Result<Body, String> {
             let picked = (tree.iter().find(|m| !m.signals.is_empty()))
                 .map(|m| m.signals.iter().take(FIRST_PICK).map(|s| s.id).collect())
                 .unwrap_or_default();
-            let slots = cb::slots(&w, &name);
+            let slots = cb::slots(&w, &name, spec);
             Ok(Body::Wave(Box::new(Opened {
                 wave: w,
                 tree,
@@ -715,7 +760,7 @@ fn view_of(g: &mut Chip) -> Value {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut v = json!({
-        "file": name,
+        "file": name.as_str(),
         "example": d.ex,
         "title": ex.map(|e| e.title.clone()),
         "story": ex.map(|e| e.story.clone()),
@@ -724,6 +769,8 @@ fn view_of(g: &mut Chip) -> Value {
         "credit": ex.map(|e| { let c = e.credit(); json!({ "line": c.line(), "url": c.url }) }),
         "files": ex.map(|e| e.files.iter().map(|f| json!({ "name": f.name, "kind": kind_of(&f.name) })).collect::<Vec<_>>()),
         "steps": ex.map(steps_json),
+        "labs": ex.is_some_and(|e| Drill::new(e, None).is_some()),
+        "drill": ex.map(|e| journey::drill_view(&e.id, &name)),
         "note": note,
     });
     match &d.body {
@@ -870,9 +917,13 @@ pub fn board_png(w: f64, dpr: f64) -> Option<Vec<u8>> {
 /// - `board-play` a=1 是剛按播放：往後一步，已經在最後就從頭；沒有下一步時回的多一個 `stop`
 /// - `board-first` 游標回到檔頭
 /// - `board-tap` a=x、b=y：點零件，那幾條加進波形、選起來
+/// - 動手題：`lab-go` a=第幾題、`lab-peek` 先看波形、`lab-off` 回一般的波形、`lab-look` 停到那一刻（答完了的）
 /// - `close` 關掉檔
 pub fn act(what: &str, a: f64, b: f64) -> Value {
     let mut g = lock(&STATE);
+    if what == "close" || what.starts_with("lab-") {
+        journey::drill_do(if what == "close" { "lab-off" } else { what }, a);
+    }
     if what == "close" {
         // 還在下載別步的也不要了：回清單後不會又被拉回去
         ROUND.fetch_add(1, Ordering::SeqCst);
@@ -947,6 +998,14 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
             if let Some(t) = to {
                 o.cursor = Some(t);
                 o.win = cw::show(o.win, t, o.range);
+            }
+        }
+        "lab-look" | "lab-go" => {
+            if let Some(look) = journey::drill_look() {
+                let (t, sigs) = look.at(&o.tree, o.range);
+                o.cursor = Some(t);
+                o.win = cw::show(o.win, t, o.range);
+                sigs.into_iter().for_each(|id| o.show(id));
             }
         }
         "board-first" => {
@@ -1128,6 +1187,19 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipOpen<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipLabs<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: JString<'l>,
+    lab: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let (id, lab) = (string(env, &id)?, opt_string(env, &lab)?);
+        Ok(text(open_labs(&id, lab.as_deref())))
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipView<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -1281,7 +1353,7 @@ b11 c
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("lamp_tb.vcd");
         std::fs::write(&path, LAMP).unwrap();
-        let body = load(&path).unwrap();
+        let body = load(&path, None).unwrap();
         lock(&STATE).doc = Some(Doc {
             ex: None,
             path,
@@ -1323,6 +1395,74 @@ b11 c
             assert_eq!((o.sel, &o.picked), (Some(go), &vec![go]));
         }
         forget();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // mutation：沒答完就給那一刻 → 答案先被看到；關掉檔題目還開著 → 開別的波形也冒出題目
+    #[test]
+    fn 動手題_先蓋著_答完停在那一刻_換別的檔就沒有() {
+        let _g = crate::test_global();
+        forget();
+        journey::forget();
+        let dir = std::env::temp_dir().join(format!("nook-labs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lamp_tb.vcd");
+        std::fs::write(&path, LAMP).unwrap();
+        let ex: Example = serde_json::from_value(json!({
+            "id": "lamp", "title": "燈", "files": [{"name": "lamp.v"}, {"name": "lamp_tb.vcd"}],
+            "labs": [
+                {"id": "on", "kind": "predict", "wave": "lamp_tb.vcd", "q": "會亮嗎？", "options": ["會", "不會"],
+                 "look": {"t": 20, "sigs": ["tb.out"]}, "wiki": "a/燈"},
+                {"id": "fix", "kind": "debug", "wave": "lamp_tb.vcd", "q": "哪一行？", "code": "a\nb", "options": ["1", "2"]}
+            ]
+        }))
+        .unwrap();
+        let body = load(&path, None).unwrap();
+        *lock(&STATE) = Chip {
+            browse: None,
+            full: vec![ex],
+            doc: Some(Doc {
+                ex: Some("lamp".into()),
+                path,
+                body,
+            }),
+            note: None,
+        };
+        let v = view();
+        assert_eq!((&v["labs"], &v["drill"]), (&json!(true), &Value::Null));
+
+        let d = &open_labs("lamp", None)["drill"];
+        assert_eq!(
+            (&d["covered"], &d["settled"]),
+            (&json!(true), &json!(false))
+        );
+        assert_eq!(d["wiki"], json!({"slug": "a/燈", "title": "燈"}));
+        assert_eq!(d["next"], json!({"at": 1, "lab": "fix", "here": true}));
+        assert!(d["prev"].is_null() && d["ask"].is_null());
+        assert!(act("lab-look", 0., 0.)["wave"]["cursor"].is_null());
+        assert_eq!(act("lab-peek", 0., 0.)["drill"]["covered"], false);
+
+        journey::tests::judged("on", 0, true);
+        let v = act("lab-look", 0., 0.);
+        assert_eq!(v["wave"]["cursor"], "20 ns");
+        assert_eq!(v["drill"]["lab"]["options"][0]["mark"], true);
+        assert!(v["drill"]["ask"].as_str().unwrap().contains("我答「會」"));
+
+        let d = &act("lab-go", 1., 0.)["drill"];
+        assert_eq!(
+            (&d["lab"]["code"], &d["covered"]),
+            (&json!("a\nb"), &json!(false))
+        );
+        assert!(act("lab-off", 0., 0.)["drill"].is_null());
+        assert_eq!(
+            open_labs("lamp", None)["drill"]["place"],
+            "第 2／2 題",
+            "從上次那題接"
+        );
+        act("close", 0., 0.);
+        assert!(journey::drill_view("lamp", "lamp_tb.vcd").is_null());
+        forget();
+        journey::forget();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1389,8 +1529,11 @@ b11 c
         assert_eq!(kind_of("inv.sym"), "sch");
         assert_eq!(kind_of("LICENSE"), "other");
         // 手機不畫的檔還沒下載也先開得了；要畫的不行
-        assert!(matches!(load(Path::new("/x/inv.gds")), Ok(Body::Later(_))));
-        assert!(load(Path::new("/x/top.sv")).is_err());
+        assert!(matches!(
+            load(Path::new("/x/inv.gds"), None),
+            Ok(Body::Later(_))
+        ));
+        assert!(load(Path::new("/x/top.sv"), None).is_err());
     }
 
     #[test]
@@ -1429,7 +1572,7 @@ b11 c
              #0\n0!\nb0000 \"\n#5\n1!\n#10\n0!\nb0001 \"\n#15\n1!\n#20\n0!\nb0010 \"\n",
         )
         .unwrap();
-        let body = load(&p).unwrap();
+        let body = load(&p, None).unwrap();
         {
             let mut g = lock(&STATE);
             g.doc = Some(Doc {

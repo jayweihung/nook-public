@@ -9,6 +9,7 @@
 mod board;
 mod decode;
 mod examples;
+mod flow;
 mod gds;
 mod journey;
 mod sch;
@@ -414,6 +415,8 @@ impl Root {
             }
         }
         self.chip_loading(cx);
+        // 範例自己說好的板子
+        let said = self.ex_of(&path).and_then(|x| x.board.clone());
         cx.spawn(async move |this, cx| {
             let p = path.clone();
             let got = cx
@@ -422,7 +425,7 @@ impl Root {
                     let name = file_name(&p);
                     Wave::open(&p).map_err(|e| format!("{name}：{e}")).map(|w| {
                         let (tree, range, scale) = (w.tree().to_vec(), w.range(), w.scale());
-                        let slots = nook_core::board::slots(&w, &name);
+                        let slots = nook_core::board::slots(&w, &name, said.as_ref());
                         (w, tree, range, scale, slots)
                     })
                 })
@@ -525,6 +528,7 @@ impl Root {
                 c.dirty = true;
                 c.about = false;
                 c.cur = Some(d);
+                self.jr_look(cx);
             }
             Err(e) => c.note = Some(e.into()),
         }
@@ -995,8 +999,11 @@ impl Root {
         } else {
             SIDE_MIN_W
         };
-        let roomy =
-            self.main_w >= least && !(c.cur.is_some() && split::folded(split::CHIP_LIST.key));
+        // 做動手題時清單先讓開：題目和波形要一起看
+        let drill = self.drilling().is_some();
+        let roomy = self.main_w >= least
+            && !drill
+            && !(c.cur.is_some() && split::folded(split::CHIP_LIST.key));
         let side = div()
             .id("chip-side")
             .map(|d| {
@@ -1184,6 +1191,10 @@ impl Root {
     /// 上面一排（返回、標題、切換鈕、全部）；中間左邊訊號樹或圖層、畫圖、右邊範例說明；最下面一行游標讀數和操作提示
     fn chip_main(&self, d: &Doc, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let about = self.chip.about;
+        let drill = self.drilling().filter(|_| !about);
+        // 要他先猜的題：波形、板子、讀數都先蓋著
+        let covered = drill.is_some_and(|d| d.covered(&self.chip.jr.study));
+        let bare = about || covered;
         let (info, hint, body) = match d {
             Doc::Wave(o) => (
                 {
@@ -1248,6 +1259,8 @@ impl Root {
         // 說明分頁不顯示主畫面的讀數和按鍵（那些鍵在說明分頁不動）
         let (info, hint) = if about {
             (None, "Tab 換分頁 · Esc 回到主畫面")
+        } else if covered {
+            (None, "Tab 換分頁")
         } else {
             (info, hint)
         };
@@ -1260,6 +1273,8 @@ impl Root {
         };
         let left = match d {
             _ if about && !matches!(d, Doc::Src(_)) => None,
+            // 動手題的題目放這一邊
+            _ if drill.is_some() => None,
             Doc::Wave(o) => Some(self.chip_tree(o, t, cx)),
             Doc::Gds(g) => Some(self.chip_layers(g, t, cx)),
             Doc::Scope(s) => Some(self.chip_measures(s, t, cx)),
@@ -1303,7 +1318,7 @@ impl Root {
             .items_center()
             .gap(px(8.))
             .pb(px(12.))
-            .when(self.main_w >= SIDE_MIN_W, |d| {
+            .when(self.main_w >= SIDE_MIN_W && drill.is_none(), |d| {
                 d.child(split::fold_button(split::CHIP_LIST.key, "範例清單", cx))
             })
             .child(
@@ -1346,7 +1361,7 @@ impl Root {
                 )
             })
             .children(match d {
-                Doc::Wave(o) if !about => Some(self.chip_wave_buttons(o, cx)),
+                Doc::Wave(o) if !bare => Some(self.chip_wave_buttons(o, cx)),
                 _ => None,
             })
             .when(!about && matches!(d, Doc::Src(_)), |bar| {
@@ -1369,7 +1384,7 @@ impl Root {
                         .on_click(cx.listener(|r, _, _, cx| r.chip_copy_src(cx))),
                 )
             })
-            .when(!about && !matches!(d, Doc::Src(_)), |bar| {
+            .when(!bare && !matches!(d, Doc::Src(_)), |bar| {
                 bar.child(
                     Button::new("chip-out")
                         .ghost()
@@ -1398,11 +1413,13 @@ impl Root {
             });
         let tabs = self.chip_tabs(d, t, cx);
         let board = match d {
-            Doc::Wave(o) if !about => self.board_view(o, t, cx),
+            Doc::Wave(o) if !bare => self.board_view(o, t, cx),
             _ => None,
         };
         let body = if about {
             self.chip_about(d, t, cx)
+        } else if covered {
+            self.jr_cover(t, cx)
         } else {
             body
         };
@@ -1444,11 +1461,11 @@ impl Root {
             .child(bar)
             .children(tabs)
             .children(match d {
-                Doc::Wave(o) if !about && self.chip.trig.open => Some(self.trig_bar(o, t, cx)),
+                Doc::Wave(o) if !bare && self.chip.trig.open => Some(self.trig_bar(o, t, cx)),
                 _ => None,
             })
             .children(match d {
-                Doc::Wave(o) if !about && self.chip.dec.open => Some(self.dec_bar(o, t, cx)),
+                Doc::Wave(o) if !bare && self.chip.dec.open => Some(self.dec_bar(o, t, cx)),
                 _ => None,
             })
             .child(
@@ -1456,6 +1473,16 @@ impl Root {
                     .flex_1()
                     .min_h_0()
                     .flex()
+                    // 窄視窗題目在上、波形在下
+                    .when(tight && drill.is_some(), |d| d.flex_col())
+                    .children(drill.map(|x| self.jr_drill_view(x, tight, t, cx)))
+                    .when(!tight && drill.is_some(), |d| {
+                        d.child((div().flex_none().h_full().px(px(8.))).child(self.splitter(
+                            &crate::split::CHIP_DRILL,
+                            t,
+                            cx,
+                        )))
+                    })
                     .children(left)
                     .when(line, |d| {
                         d.child((div().flex_none().h_full().px(px(8.))).child(self.splitter(
@@ -1469,7 +1496,8 @@ impl Root {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .h_full()
+                                .min_h_0()
+                                .when(!tight || drill.is_none(), |d| d.h_full())
                                 .flex()
                                 .flex_col()
                                 .children(board)
@@ -1486,7 +1514,7 @@ impl Root {
                                                 .min_h(
                                                     px(dw::AXIS_H as f32 + 2. * dw::ROW_H as f32),
                                                 )
-                                                .when_some(wave_h.filter(|_| !about), |d, h| {
+                                                .when_some(wave_h.filter(|_| !bare), |d, h| {
                                                     d.max_h(px(h))
                                                 })
                                                 .flex()

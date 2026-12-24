@@ -34,6 +34,7 @@ use nook_core::wiki_read;
 use self::peek::Peeks;
 use crate::theme::{px, tx, Tokens};
 use crate::{askpick, late, split, ui, Root};
+pub(crate) use read::today;
 pub(crate) use tall::Body;
 
 /// 段落之間空多少

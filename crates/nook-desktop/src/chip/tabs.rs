@@ -25,6 +25,8 @@ pub(super) enum Tab {
     Fetch(String),
     /// 同一個範例的另一步：範例的 id、第幾個檔
     Step(String, usize),
+    /// 這個範例的動手題（範例的 id）：題目在旁邊，波形、板子照樣看得到
+    Labs(String),
 }
 
 impl Root {
@@ -34,8 +36,10 @@ impl Root {
         let ex = self.ex_card_for(d.path());
         // 開的是範例的檔：它有的每一步都放上來，不用回清單再點
         let steps = self.ex_step_tabs(d.path());
+        let labs = (self.jr_has(d.path())).map(|id| ("動手題".into(), Tab::Labs(id)));
         if steps.len() > 1 {
             v.extend(steps);
+            v.extend(labs);
             v.push(("說明".into(), Tab::About));
             return v;
         }
@@ -50,6 +54,7 @@ impl Root {
                     v.push(("原始碼".into(), src));
                 }
                 v.push(("波形".into(), Tab::Main));
+                v.extend(labs);
                 v.push(("說明".into(), Tab::About));
             }
             Doc::Scope(_) => {
@@ -82,7 +87,20 @@ impl Root {
         v
     }
 
+    /// 現在看的是哪個分頁
+    fn chip_tab_now(&self) -> Tab {
+        match self.drilling() {
+            _ if self.chip.about => Tab::About,
+            Some(d) => Tab::Labs(d.ex.clone()),
+            None => Tab::Main,
+        }
+    }
+
     pub(super) fn chip_tab_go(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        // 說明是蓋上去看一下，關掉還在原來那頁
+        if tab != Tab::About {
+            self.chip.jr.drill_on = false;
+        }
         match tab {
             Tab::Main => self.chip.about = false,
             Tab::About => self.chip.about = true,
@@ -97,6 +115,10 @@ impl Root {
             Tab::Step(id, file) => {
                 self.chip.about = false;
                 self.ex_open_file(&id, file, cx);
+            }
+            Tab::Labs(id) => {
+                self.chip.about = false;
+                self.jr_drill(&id, None, cx);
             }
             Tab::Fetch(id) => {
                 self.chip.about = false;
@@ -115,11 +137,7 @@ impl Root {
         if list.len() < 2 {
             return false;
         }
-        let now = if self.chip.about {
-            Tab::About
-        } else {
-            Tab::Main
-        };
+        let now = self.chip_tab_now();
         let i = list.iter().position(|(_, t)| *t == now).unwrap_or(0);
         let n = list.len();
         let j = if back { (i + n - 1) % n } else { (i + 1) % n };
@@ -139,11 +157,7 @@ impl Root {
         if list.len() < 2 {
             return None;
         }
-        let now = if self.chip.about {
-            Tab::About
-        } else {
-            Tab::Main
-        };
+        let now = self.chip_tab_now();
         Some(
             div()
                 .flex()

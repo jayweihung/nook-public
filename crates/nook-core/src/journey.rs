@@ -2,12 +2,15 @@
 //! 都在後端（`GET /eda/examples/{id}?panel=journey`），這裡只有型別、送答案和兩邊共用的那幾句字；
 //! 電腦和手機畫的是同一份。進度不存在本機。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 
 use crate::api::{check, lenient, lenient_one, ApiError, Client, Result};
+use crate::eda::Example;
+use crate::flow::{self, Flow};
 use crate::links::safe_id;
+use crate::wave::{sig_at, Module, SigId};
 
 /// 走完整條流程的那顆設計（後端範例的代號）
 pub const EXAMPLE: &str = "counter-4bit";
@@ -25,6 +28,9 @@ pub struct Journey {
     pub today: Today,
     #[serde(deserialize_with = "lenient")]
     pub stations: Vec<Station>,
+    /// 範例附的那次後段流程，和旋鈕能轉到哪；後端還沒有是 None
+    #[serde(deserialize_with = "lenient_one")]
+    pub layout: Option<flow::Stages>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -95,6 +101,31 @@ pub struct Lab {
     pub options: Vec<String>,
     pub unit: String,
     pub hint: String,
+    /// 範例的動手題（#1147）才有：看哪個波形檔、找錯題的那段程式、答完看哪一刻、複習哪頁 Wiki
+    pub wave: String,
+    pub code: String,
+    #[serde(deserialize_with = "lenient_one")]
+    pub look: Option<Look>,
+    pub wiki: String,
+}
+
+/// 答完要看的那一刻和那幾條訊號
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Look {
+    /// 波形檔裡的時間（原始刻度）
+    pub t: u64,
+    /// 完整路徑，`Top.count`
+    #[serde(deserialize_with = "lenient")]
+    pub sigs: Vec<String>,
+}
+
+impl Look {
+    /// 在這個檔裡是哪一刻、哪幾條（檔裡沒有的略過）
+    pub fn at(&self, tree: &[Module], range: (u64, u64)) -> (u64, Vec<SigId>) {
+        let sigs = self.sigs.iter().filter_map(|s| sig_at(tree, s)).collect();
+        (self.t.clamp(range.0, range.1), sigs)
+    }
 }
 
 impl Lab {
@@ -105,6 +136,11 @@ impl Lab {
             "calc" => "算算看",
             _ => "題目",
         }
+    }
+
+    /// 複習那頁的名字：路徑最後一段
+    pub fn wiki_title(&self) -> &str {
+        self.wiki.rsplit('/').next().unwrap_or_default()
     }
 }
 
@@ -172,7 +208,7 @@ pub fn not_sent(e: &ApiError) -> String {
 
 /// 第 8 站自己擺元件：怎麼玩。`goal` 是總線長的目標
 pub fn place_how(goal: usize) -> String {
-    format!("點一顆元件拿起來，再點一格放下（那格有別的就交換）。把總線長做到 {goal} 以內")
+    format!("點一顆元件拿起來，再點一格放下（那格有別的就交換）。把總線長做到 {goal} 以內。接線是簡化過的")
 }
 
 /// 擺到目標了說一句
@@ -246,7 +282,7 @@ impl Journey {
 
     /// 晶片首頁那塊上面的小字
     pub fn line(&self) -> String {
-        let due = self.due().len();
+        let due = self.due().len() + self.own().len();
         let again = if due > 0 {
             format!(" · 今天再考 {due} 題")
         } else {
@@ -262,6 +298,18 @@ impl Journey {
                 (self.stations.iter().enumerate())
                     .find_map(|(i, s)| Some((i, s.labs.iter().find(|l| &l.id == id)?)))
             })
+            .collect()
+    }
+
+    /// 該再考的題裡，不在任何一站的：[`EXAMPLE`] 那個範例自己的動手題
+    pub fn own(&self) -> Vec<&str> {
+        let here = |id: &str| {
+            (self.stations.iter())
+                .flat_map(|s| &s.labs)
+                .any(|l| l.id == id)
+        };
+        (self.again.iter().map(String::as_str))
+            .filter(|id| !here(id))
             .collect()
     }
 
@@ -305,25 +353,62 @@ impl Journey {
     }
 }
 
-/// 一次學習的狀態：開著哪一站、這次答了哪些。電腦、手機同一份
+/// 一次學習的狀態：開著哪一站、這次答了哪些（十二站的題和範例的動手題都在這）。電腦、手機同一份
 #[derive(Debug, Clone, Default)]
 pub struct Study {
+    /// 還沒拿到、後端沒有是空的
     pub all: Journey,
     pub at: usize,
     /// 這次答過的題 → 答了什麼、結果
     pub told: HashMap<String, (Answer, Verdict)>,
+    /// 先看過波形的題
+    peeked: HashSet<String>,
     /// 送出去第幾次、進度換到第幾次的：先送的晚回來，不蓋掉後送的
     sent: u64,
     seen: u64,
+    /// 後段流程跑過的、在跑的
+    pub flow: Flow,
 }
 
 impl Study {
-    pub fn new(all: Journey) -> Study {
-        Study {
-            at: all.here(),
-            all,
-            ..Study::default()
+    /// 開著的這一站裡，後段流程那塊；這一站沒有是 None
+    pub fn flow_view(&self) -> Option<flow::View> {
+        (self.flow).view(self.all.layout.as_ref()?, &self.station()?.key)
+    }
+
+    /// 「跟 Natasha 討論今天的」：[`Journey::ask`] 加上這一站跑出來的數字
+    pub fn ask(&self) -> Option<(String, Vec<String>)> {
+        let (ask, mut say) = self.all.ask(self.at)?;
+        say.extend(self.flow_view().iter().flat_map(flow::View::say));
+        Some((ask, say))
+    }
+
+    /// 十二站拿到了（`n` 是開始拿時的 [`Study::send`]）；`stay` 留在開著的那一站
+    pub fn load(&mut self, n: u64, all: Journey, stay: bool) {
+        // 拿的時候又答了題、換了站：這份進度是舊的
+        if n < self.seen && !self.all.stations.is_empty() {
+            return;
         }
+        let key = self.station().filter(|_| stay).map(|s| s.key.clone());
+        self.at = key.and_then(|k| all.find(&k)).unwrap_or_else(|| all.here());
+        self.all = all;
+        if n > self.seen {
+            self.seen = n;
+            self.renew();
+        }
+    }
+
+    /// 後端說今天該再考的，之前答的就不算：能再答、先猜的波形蓋回去。
+    /// 剛答完的不會在裡面（後端排到之後的日子了）
+    fn renew(&mut self) {
+        let again = &self.all.again;
+        self.told.retain(|id, _| !again.contains(id));
+        self.peeked.retain(|id| !again.contains(id));
+    }
+
+    /// 答完了：答對，或給過提示又答錯、解說已經出來
+    pub fn settled(&self, lab: &str) -> bool {
+        self.told.get(lab).is_some_and(|(_, v)| !v.hint)
     }
 
     pub fn station(&self) -> Option<&Station> {
@@ -346,22 +431,97 @@ impl Study {
         if n > self.seen {
             self.seen = n;
             self.all.apply(p);
+            self.renew();
         }
     }
 
+    /// 不猜了，先看波形
+    pub fn peek(&mut self, lab: &str) {
+        self.peeked.insert(lab.to_owned());
+    }
+
     /// 一題的結果回來了
-    pub fn got(&mut self, n: u64, lab: &str, a: Answer, mut v: Verdict) {
+    pub fn got(&mut self, n: u64, lab: &Lab, a: Answer, mut v: Verdict) {
         if let Some(p) = v.journey.take() {
             self.moved(n, p);
         }
-        let first = self.told.get(lab).is_none_or(|(_, old)| old.ok);
-        let hint = (self.all.stations.iter().flat_map(|s| &s.labs))
-            .find(|l| l.id == lab && !l.hint.is_empty())
-            .filter(|_| first && !v.ok);
-        if let Some(l) = hint {
-            (v.why, v.hint) = (l.hint.clone(), true);
+        let first = self.told.get(&lab.id).is_none_or(|(_, old)| old.ok);
+        if first && !v.ok && !lab.hint.is_empty() {
+            (v.why, v.hint) = (lab.hint.clone(), true);
         }
-        self.told.insert(lab.to_owned(), (a, v));
+        self.told.insert(lab.id.clone(), (a, v));
+    }
+}
+
+/// 先猜的題蓋住波形時說的
+pub const COVER: &str = "先猜猜看。答完就打開波形，停在那一刻";
+
+/// 範例的動手題（#1147）：波形旁邊一次一題，答完跳到那一刻對給他看。答了什麼在 [`Study`]
+#[derive(Debug, Clone, Default)]
+pub struct Drill {
+    /// 哪個範例
+    pub ex: String,
+    pub labs: Vec<Lab>,
+    pub at: usize,
+}
+
+impl Drill {
+    /// 這個範例的動手題，從 `lab` 那題開始；沒有題、要看的波形不在檔裡是 None
+    pub fn new(ex: &Example, lab: Option<&str>) -> Option<Drill> {
+        let labs: Vec<Lab> = (ex.labs.iter())
+            .filter(|l| ex.files.iter().any(|f| f.name == l.wave))
+            .cloned()
+            .collect();
+        let at = lab.and_then(|id| labs.iter().position(|l| l.id == id));
+        (!labs.is_empty()).then(|| Drill {
+            ex: ex.id.clone(),
+            labs,
+            at: at.unwrap_or(0),
+        })
+    }
+
+    pub fn lab(&self) -> Option<&Lab> {
+        self.labs.get(self.at)
+    }
+
+    /// 換到第幾題
+    pub fn go(&mut self, at: usize) {
+        self.at = at.min(self.labs.len().saturating_sub(1));
+    }
+
+    /// `第 1／3 題`
+    pub fn place(&self) -> String {
+        format!("第 {}／{} 題", self.at + 1, self.labs.len())
+    }
+
+    /// 波形先蓋著：要他猜的題，答案就在波形上
+    pub fn covered(&self, s: &Study) -> bool {
+        self.lab().is_some_and(|l| {
+            let seen = s.settled(&l.id) || s.peeked.contains(&l.id);
+            l.kind == "predict" && l.look.is_some() && !seen
+        })
+    }
+
+    /// 答完了要看的那一刻
+    pub fn look(&self, s: &Study) -> Option<&Look> {
+        self.lab()
+            .filter(|l| s.settled(&l.id))
+            .and_then(|l| l.look.as_ref())
+    }
+
+    /// 「請 Natasha 講那一刻」問的那句；波形、游標停在哪另外跟著送
+    pub fn ask(&self, s: &Study) -> Option<String> {
+        let l = self.lab()?;
+        let (a, v) = s.told.get(&l.id)?;
+        let mine = match a {
+            Answer::Pick(i) => l.options.get(*i).cloned().unwrap_or_default(),
+            Answer::Num(n) => format!("{n} {}", l.unit).trim_end().to_owned(),
+        };
+        let ok = if v.ok { "答對了" } else { "答錯了" };
+        Some(format!(
+            "講一下波形上游標停的那一刻。題目是「{}」，我答「{mine}」，{ok}。先打個比方，再照波形一步一步說每條訊號為什麼是這個值，最後問我一題，看我有沒有真的懂",
+            l.q
+        ))
     }
 }
 
@@ -382,14 +542,15 @@ impl Client {
         }
     }
 
-    /// 答一題：對錯、進度都由後端算
-    pub fn eda_answer(&self, lab: &str, a: Answer) -> Result<Verdict> {
+    /// 答一題：對錯、進度都由後端算。`ex` 是哪個範例，十二站的題是 [`EXAMPLE`]
+    pub fn eda_answer(&self, ex: &str, lab: &str, a: Answer) -> Result<Verdict> {
+        safe_id(ex)?;
         safe_id(lab)?;
         let body = match a {
             Answer::Pick(i) => serde_json::json!({ "answer": i }),
             Answer::Num(n) => serde_json::json!({ "answer": n }),
         };
-        let path = format!("/api/v1/eda/examples/{EXAMPLE}/labs/{lab}");
+        let path = format!("/api/v1/eda/examples/{ex}/labs/{lab}");
         Ok(check(self.post(&path, &body)?)?.body_mut().read_json()?)
     }
 
@@ -406,9 +567,20 @@ impl Client {
 mod tests {
     use super::*;
 
+    fn study() -> Study {
+        let mut s = Study::default();
+        s.load(0, sample(), false);
+        s
+    }
+
+    fn lab_of(s: &Study, id: &str) -> Lab {
+        let mut labs = s.all.stations.iter().flat_map(|s| &s.labs);
+        labs.find(|l| l.id == id).unwrap().clone()
+    }
+
     fn sample() -> Journey {
         serde_json::from_value(serde_json::json!({
-            "now": "synth", "again": ["t-hold", "沒有這題"],
+            "now": "synth", "again": ["t-hold", "counter-hold"],
             "today": {"seen": ["synth", "timing"], "wrong": ["s-tool"]},
             "stations": [
                 {"key": "synth", "no": 5, "title": "合成", "one": "換成真的元件", "goal": "說得出三步", "myth": "只有一種答案",
@@ -438,6 +610,7 @@ mod tests {
             (due.len(), due[0].0, due[0].1.id.as_str()),
             (1, 1, "t-hold")
         );
+        assert_eq!(j.own(), ["counter-hold"], "範例自己的題");
         let bad: Journey =
             serde_json::from_value(serde_json::json!({"now": 3, "today": null, "again": null}))
                 .unwrap();
@@ -458,14 +631,15 @@ mod tests {
 
     #[test]
     fn 答完換上後端算的進度() {
-        let mut s = Study::new(sample());
+        let mut s = study();
+        let tool = lab_of(&s, "s-tool");
         let v: Verdict = serde_json::from_value(serde_json::json!({
             "ok": true, "why": "因為",
             "journey": {"now": "timing", "again": [], "today": {"seen": ["synth"], "wrong": []}, "done": ["synth"]}
         }))
         .unwrap();
         let (old, n) = (s.send(), s.send());
-        s.got(n, "s-tool", Answer::Pick(1), v);
+        s.got(n, &tool, Answer::Pick(1), v);
         assert!(s.all.stations[0].done);
         assert!(!s.all.stations[2].done, "後端沒列的就不是做完");
         assert!(s.all.due().is_empty());
@@ -473,24 +647,68 @@ mod tests {
         assert_eq!(s.told["s-tool"].1.why, "因為");
         // 沒帶進度的（舊後端）不動原本的
         let n = s.send();
-        s.got(n, "s-tool", Answer::Pick(0), Verdict::default());
+        s.got(n, &tool, Answer::Pick(0), Verdict::default());
         assert!(s.all.stations[0].done);
         // 先送的晚回來：不把做完的改回去
         s.moved(old, Progress::default());
         assert!(s.all.stations[0].done);
     }
 
+    // mutation：拿掉 renew → 隔天該再考的題還寫著答對了，點不了；連剛答的也清 → 答完看不到結果
+    #[test]
+    fn 隔天該再考的_之前答的不算() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let due = |v: &[&str]| Progress {
+            again: ids(v),
+            ..Default::default()
+        };
+        let day = |v: &[&str]| Journey {
+            again: ids(v),
+            ..sample()
+        };
+        let mut s = study();
+        let hold = lab_of(&s, "t-hold");
+        let done = |s: &mut Study| {
+            let n = s.send();
+            let v = Verdict {
+                ok: true,
+                journey: Some(due(&["s-tool"])),
+                ..Default::default()
+            };
+            s.got(n, &hold, Answer::Num(1.), v);
+            assert!(s.settled("t-hold"), "剛答完的留著");
+        };
+        // 答別題、換站帶回來的進度
+        done(&mut s);
+        let n = s.send();
+        s.moved(n, due(&["t-hold"]));
+        assert!(!s.told.contains_key("t-hold"));
+        // 重新整理；開著的那一站留著
+        done(&mut s);
+        s.at = 1;
+        let n = s.send();
+        s.load(n, day(&["t-hold"]), true);
+        assert!(!s.told.contains_key("t-hold"));
+        assert_eq!(s.at, 1);
+        // 重新整理的時候答完了：晚回來的那份是舊的，不清
+        let n = s.send();
+        done(&mut s);
+        s.load(n, day(&["t-hold"]), false);
+        assert!(s.settled("t-hold"));
+        assert_eq!(s.at, 1);
+    }
+
     // mutation：不換成提示 → 第一次答錯就把答案講出來
     #[test]
     fn 第一次答錯給提示_第二次才給解說() {
-        let mut s = Study::new(sample());
+        let mut s = study();
         let no = || Verdict {
             why: "答案是不一定，因為…".into(),
             ..Verdict::default()
         };
         let say = |s: &mut Study, lab: &str, v: Verdict| {
             let n = s.send();
-            s.got(n, lab, Answer::Pick(0), v);
+            s.got(n, &lab_of(s, lab), Answer::Pick(0), v);
             let v = &s.told[lab].1;
             (v.head(), v.why.clone())
         };
@@ -529,24 +747,97 @@ mod tests {
             (p.now.as_deref(), &p.done[..]),
             (Some("timing"), &["synth".to_owned()][..])
         );
-        let v = c.eda_answer("t", Answer::Num(2.5)).unwrap();
+        let v = c.eda_answer("adder", "t", Answer::Num(2.5)).unwrap();
         assert_eq!(v.journey, Some(p));
         let sent = h.join().unwrap();
         assert!(sent[0].starts_with("post /api/v1/eda/examples/counter-4bit/journey "));
         assert!(sent[0].contains(r#""at": "timing""#));
-        assert!(sent[1].starts_with("post /api/v1/eda/examples/counter-4bit/labs/t "));
+        assert!(sent[1].starts_with("post /api/v1/eda/examples/adder/labs/t "));
         assert!(sent[1].contains(r#""answer": 2.5"#));
     }
 
     #[test]
     fn 首頁那句_迷宮和擺元件那句() {
         let j = sample();
-        assert_eq!(j.line(), "一顆晶片的旅程 · 做完 1／4 站 · 今天再考 1 題");
+        assert_eq!(j.line(), "一顆晶片的旅程 · 做完 1／4 站 · 今天再考 2 題");
         assert_eq!(maze_line(0, 9, 19), None);
         assert!(maze_line(9, 9, 19).unwrap().starts_with("第 9 圈"));
         assert!(maze_line(10, 9, 19).unwrap().starts_with("碰到終點"));
         assert_eq!(maze_line(19, 9, 19).unwrap(), "走完了：這條線最短要 9 步");
         assert!(place_done(15, 14).is_none() && place_done(14, 14).is_some());
+    }
+
+    fn example() -> Example {
+        serde_json::from_value(serde_json::json!({
+            "id": "counter-4bit", "files": [{"name": "c.v"}, {"name": "c_tb.vcd"}],
+            "board": {"wave": "c_tb.vcd", "clock": "Top.clk", "parts": [{"kind": "switch", "sig": "Top.en", "name": "允許"}]},
+            "labs": [
+                {"id": "hold", "kind": "predict", "wave": "c_tb.vcd", "q": "是多少？", "options": ["5", "6"], "answer": 0,
+                 "look": {"t": 26, "sigs": ["Top.count", "沒有"]}, "hint": "看條件", "wiki": "a/b/計數器"},
+                {"id": "gone", "kind": "predict", "wave": "別的.vcd", "q": "？"},
+                {"id": "bug", "kind": "debug", "wave": "c_tb.vcd", "q": "哪一行？", "code": "a\nb", "options": ["1"], "look": "壞的"}
+            ]
+        }))
+        .unwrap()
+    }
+
+    // mutation：沒答完就不蓋 → 答案直接看得到；第一次答錯就打開 → 提示白給了
+    #[test]
+    fn 動手題_先猜的蓋著波形_答完才看那一刻() {
+        let ex = example();
+        assert_eq!(ex.board.as_ref().unwrap().parts[0].sig, "Top.en");
+        assert!(Drill::new(&Example::default(), None).is_none());
+        let mut d = Drill::new(&ex, Some("bug")).unwrap();
+        assert_eq!((d.labs.len(), d.place()), (2, "第 2／2 題".to_owned()));
+        let mut s = Study::default();
+        assert!(!d.covered(&s), "找錯題看得到波形");
+        d.go(0);
+        assert!(d.covered(&s) && d.look(&s).is_none() && d.ask(&s).is_none());
+        assert_eq!(d.lab().unwrap().wiki_title(), "計數器");
+        let answer = |s: &mut Study, d: &Drill, i, ok| {
+            let n = s.send();
+            let v = Verdict {
+                ok,
+                ..Verdict::default()
+            };
+            s.got(n, d.lab().unwrap(), Answer::Pick(i), v);
+        };
+        answer(&mut s, &d, 1, false);
+        assert!(d.covered(&s) && d.look(&s).is_none(), "還在想");
+        assert_eq!(s.told["hold"].1.why, "看條件");
+        let mut peek = s.clone();
+        peek.peek(&d.lab().unwrap().id);
+        assert!(!d.covered(&peek));
+        answer(&mut s, &d, 0, true);
+        assert!(!d.covered(&s));
+        assert_eq!(d.look(&s).unwrap().t, 26);
+        assert!(d.ask(&s).unwrap().contains("我答「5」，答對了"));
+        d.go(9);
+        assert_eq!(d.at, 1);
+        assert_eq!(d.lab().unwrap().look, None, "讀不懂的那刻當沒有");
+    }
+
+    #[test]
+    fn 那一刻_檔裡沒有的訊號略過_時間不超出檔() {
+        let look = |t| Look {
+            t,
+            sigs: vec!["Top.c.count".into(), "Top.沒有".into(), "en".into()],
+        };
+        let sig = |id, name: &str| crate::wave::SigInfo {
+            id,
+            name: name.into(),
+            width: 1,
+        };
+        let m = |path: &str, signals| Module {
+            path: path.into(),
+            signals,
+        };
+        let tree = [
+            m("Top", vec![sig(0, "count"), sig(1, "en")]),
+            m("Top.c", vec![sig(2, "count"), sig(3, "en")]),
+        ];
+        assert_eq!(look(26).at(&tree, (0, 90)), (26, vec![2, 1]));
+        assert_eq!(look(99).at(&tree, (0, 90)).0, 90);
     }
 
     #[test]

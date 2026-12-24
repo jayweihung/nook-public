@@ -64,6 +64,16 @@ pub(crate) const CHIP_LEFT: Pane = Pane {
     inner: true,
     right: true,
 };
+/// 晶片動手題：題目在波形左邊
+pub(crate) const CHIP_DRILL: Pane = Pane {
+    key: "chip-drill",
+    def: 360.,
+    min: 280.,
+    max: 560.,
+    share: 0.45,
+    inner: true,
+    right: true,
+};
 
 /// Wiki 的分類欄（寬度照視窗，不能拖）；家裡的和這台電腦的一起收
 pub(crate) const WIKI: &str = "wiki";

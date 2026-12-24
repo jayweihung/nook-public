@@ -4,9 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use serde::Deserialize;
 use wellen::{SignalRef, VarDirection, VarType};
 
-use crate::wave::{Module, SigId, Wave};
+use crate::api::lenient;
+use crate::wave::{sig_at, Module, SigId, Wave};
 
 /// 一塊板子最多幾個零件（再多一眼看不完）：開關和燈都照檔裡的順序取前面的，兩邊至少各留一半的位置
 pub const MAX_PARTS: usize = 12;
@@ -29,6 +31,27 @@ pub struct Slot {
     pub name: String,
     pub sigs: Vec<SigId>,
     pub take: Option<u32>,
+}
+
+/// 範例自己說好的板子（後端 `GET /eda/examples/{id}` 的 `board`）：訊號寫完整路徑
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Spec {
+    /// 哪個波形檔
+    pub wave: String,
+    #[serde(deserialize_with = "lenient")]
+    pub parts: Vec<Part>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Part {
+    /// switch、button、led、leds、traffic、seg7
+    pub kind: String,
+    pub name: String,
+    pub sig: String,
+    /// 紅綠燈：red、yellow、green 各接哪條
+    pub sigs: HashMap<String, String>,
 }
 
 /// 播放最多走幾步：變化更多的（時脈接在開關上）一次跳一段，不然播幾分鐘燈都還沒動
@@ -80,8 +103,15 @@ fn is_bench(w: &Wave, m: &Module, file: &str) -> bool {
     }
 }
 
-/// 這個檔接得出什麼板子；接不出來是空的。`file` 是檔名
-pub fn slots(w: &Wave, file: &str) -> Vec<Slot> {
+/// 這個檔接得出什麼板子；接不出來是空的。`file` 是檔名；範例自己說好的（`spec`）先照它，照不出來才自己配
+pub fn slots(w: &Wave, file: &str, spec: Option<&Spec>) -> Vec<Slot> {
+    let said: Vec<Slot> = (spec.filter(|s| s.wave == file).into_iter())
+        .flat_map(|s| s.parts.iter().filter_map(|p| said(w, p)))
+        .take(MAX_PARTS)
+        .collect();
+    if !said.is_empty() {
+        return said;
+    }
     let mut tree: Vec<&Module> = w.tree().iter().collect();
     // 淺的先看：最外面那層才是使用者碰得到的接腳
     tree.sort_by_key(|m| m.path.matches('.').count());
@@ -91,6 +121,36 @@ pub fn slots(w: &Wave, file: &str) -> Vec<Slot> {
     tree.iter()
         .find_map(|m| by_pins(w, m, file))
         .unwrap_or_default()
+}
+
+/// 範例說好的一個零件；檔裡沒有那條訊號、太寬、沒看過的零件都略過
+fn said(w: &Wave, p: &Part) -> Option<Slot> {
+    let find = |n: &str| sig_at(w.tree(), n).filter(|&s| (1..=MAX_BITS).contains(&w.width(s)));
+    let (kind, sigs) = match p.kind.as_str() {
+        "traffic" => {
+            let lamp = |k| find(p.sigs.get(k)?).filter(|&s| w.width(s) == 1);
+            let sigs = vec![lamp("red")?, lamp("yellow")?, lamp("green")?];
+            (Kind::Traffic, sigs)
+        }
+        k => {
+            let s = find(&p.sig)?;
+            let kind = match (k, w.width(s)) {
+                // 按鈕也畫成開關：這裡是看，不是按
+                ("switch" | "button", _) => Kind::Switch,
+                ("seg7", 7) => Kind::SevenSeg,
+                ("led" | "leds" | "seg7", 1) => Kind::Led,
+                ("led" | "leds" | "seg7", _) => Kind::Leds,
+                _ => return None,
+            };
+            (kind, vec![s])
+        }
+    };
+    Some(Slot {
+        kind,
+        name: p.name.clone(),
+        sigs,
+        take: None,
+    })
 }
 
 /// Tiny Tapeout 的專案接腳都一樣：8 個開關、8 顆燈，下面 7 條同時接七段顯示器（早期兩梯叫 io_in、io_out）
@@ -362,7 +422,7 @@ bz1 *
     #[test]
     fn 測試平台的接腳配成開關燈和紅綠燈() {
         let mut w = wave(LIGHT);
-        let s = slots(&w, "a.vcd");
+        let s = slots(&w, "a.vcd", None);
         assert_eq!(
             kinds(&s),
             [
@@ -377,6 +437,44 @@ bz1 *
         assert_eq!(values(&mut w, &s, 10).unwrap(), ["1", "001", "0101"]);
         assert_eq!(values(&mut w, &s, 99).unwrap()[2], "zzz1");
         assert_eq!(ids(&s).len(), 5);
+    }
+
+    // mutation：不看範例說的 → 名字變回 go、開關在前；配不到還硬用 → 空板子
+    #[test]
+    fn 範例說好的板子先照它_配不到才自己配() {
+        let spec = |wave: &str, parts: serde_json::Value| -> Spec {
+            serde_json::from_value(
+                serde_json::json!({"wave": wave, "clock": "Top.clk", "parts": parts}),
+            )
+            .unwrap()
+        };
+        let mut w = wave(LIGHT);
+        let said = spec(
+            "a.vcd",
+            serde_json::json!([
+                {"kind": "traffic", "sigs": {"red": "Top.red", "yellow": "Top.yellow", "green": "Top.green"}, "name": "路口"},
+                {"kind": "traffic", "sigs": {"red": "Top.red"}, "name": "少兩盞"},
+                {"kind": "button", "sig": "Top.go", "name": "放行"},
+                {"kind": "leds", "sig": "Top.errors", "name": "太寬"},
+                {"kind": "leds", "sig": "Top.沒有", "name": "沒這條"},
+                {"kind": "蜂鳴器", "sig": "Top.go", "name": "沒看過的"},
+                {"kind": "leds", "sig": "Top.t.state", "name": "狀態"}, 7
+            ]),
+        );
+        let s = slots(&w, "a.vcd", Some(&said));
+        assert_eq!(
+            kinds(&s),
+            [
+                (Kind::Traffic, "路口"),
+                (Kind::Switch, "放行"),
+                (Kind::Leds, "狀態")
+            ]
+        );
+        assert_eq!(values(&mut w, &s, 10).unwrap()[..2], ["001", "1"]);
+        let own = slots(&w, "a.vcd", None);
+        assert_eq!(slots(&w, "b.vcd", Some(&said)), own, "說的是別的檔");
+        let none = spec("a.vcd", serde_json::json!([{"kind": "led", "sig": "x"}]));
+        assert_eq!(slots(&w, "a.vcd", Some(&none)), own);
     }
 
     // mutation：七段顯示拿整條 8 位 → 多一位、整個錯位
@@ -398,7 +496,7 @@ b11 #
 b10000110 $
 "
             ));
-            let s = slots(&w, "a.vcd");
+            let s = slots(&w, "a.vcd", None);
             assert_eq!(
                 s.iter().map(|s| s.kind).collect::<Vec<_>>(),
                 [Kind::Switch, Kind::Leds, Kind::SevenSeg]
@@ -441,15 +539,18 @@ b10000110 $
             ("wire", "b", "din", 4),
             ("wire", "c", "q", 4),
         ];
-        assert_eq!(slots(&nested(&[("top", &top), ("sub", &sub)]), "a.vcd"), []);
         assert_eq!(
-            slots(&nested(&[("top", &top[1..]), ("sub", &sub)]), "a.vcd"),
+            slots(&nested(&[("top", &top), ("sub", &sub)]), "a.vcd", None),
+            []
+        );
+        assert_eq!(
+            slots(&nested(&[("top", &top[1..]), ("sub", &sub)]), "a.vcd", None),
             []
         );
         // 測試平台那層只有時脈：不拿下面設計那層來猜
         let tb = [("reg", "k", "clk", 1)];
         let v = nested(&[("tb", &tb), ("top", &top), ("sub", &sub)]);
-        assert_eq!(slots(&v, "a.vcd"), []);
+        assert_eq!(slots(&v, "a.vcd", None), []);
         // 沒有時脈的測試平台看名字
         let (io, dut) = (
             [("reg", "a", "en", 1), ("wire", "c", "q", 4)],
@@ -458,17 +559,17 @@ b10000110 $
         let want = [(Kind::Switch, "en"), (Kind::Leds, "q")];
         for tb in ["adder_tb", "tb_adder", "test_adder", "testbench"] {
             let v = nested(&[(tb, &io), ("dut", &dut)]);
-            assert_eq!(kinds(&slots(&v, "a.vcd")), want, "{tb}");
+            assert_eq!(kinds(&slots(&v, "a.vcd", None)), want, "{tb}");
         }
         // 範例的測試平台叫 Top：看檔名
         let v = nested(&[("Top", &io), ("dut", &dut)]);
-        assert_eq!(slots(&v, "a.vcd"), []);
-        assert_eq!(kinds(&slots(&v, "adder_tb.vcd")), want);
+        assert_eq!(slots(&v, "a.vcd", None), []);
+        assert_eq!(kinds(&slots(&v, "adder_tb.vcd", None)), want);
         // 檔名像，最外層卻是設計（時脈是接進來的），或測試平台那層沒有自己的訊號：照樣不猜
         let v = nested(&[("top", &top), ("sub", &sub)]);
-        assert_eq!(slots(&v, "top_tb.vcd"), []);
+        assert_eq!(slots(&v, "top_tb.vcd", None), []);
         let v = nested(&[("tb", &[]), ("top", &top[1..]), ("sub", &sub)]);
-        assert_eq!(slots(&v, "top_tb.vcd"), []);
+        assert_eq!(slots(&v, "top_tb.vcd", None), []);
     }
 
     // mutation：先排開關再砍 → 一顆燈都沒有
@@ -484,7 +585,7 @@ b10000110 $
                     .collect::<Vec<_>>()
             };
             let (io, dut) = (var(["reg", "wire"]), var(["wire", "reg"]));
-            let s = slots(&nested(&[("tb", &io), ("dut", &dut)]), "a.vcd");
+            let s = slots(&nested(&[("tb", &io), ("dut", &dut)]), "a.vcd", None);
             let n = s.iter().filter(|s| s.kind == Kind::Switch).count();
             assert_eq!(s[0].name, "p0", "照檔裡的順序");
             (n, s.len() - n)
@@ -512,7 +613,7 @@ $enddefinitions $end
 b0 c
 ",
         );
-        assert_eq!(slots(&w, "a.vcd"), []);
+        assert_eq!(slots(&w, "a.vcd", None), []);
         let w = wave(
             "$timescale 1ns $end
 $scope module tb $end
@@ -529,6 +630,6 @@ b0 a
 b0 b
 ",
         );
-        assert_eq!(slots(&w, "a.vcd"), []);
+        assert_eq!(slots(&w, "a.vcd", None), []);
     }
 }

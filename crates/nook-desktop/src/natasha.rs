@@ -1,4 +1,4 @@
-//! Natasha（第 5 步，桌面）：右欄（或側欄點 Natasha 時整塊）上面是人物，下面對話串，最底下輸入框和按住說話。
+//! Natasha（第 5 步，桌面）：右欄（或側欄點 Natasha 時整塊）上面是人物，下面對話串，最底下輸入框和說話鍵。
 //! 對話、切句、context 的規則在 nook_core::natasha；錄音、念稿在 voice，人物在 stage。
 //! 按住 ⌥Space（Windows Ctrl+Space）或按住麥克風鈕說話，放開送出；她在念、在寫時再說話就是插話。
 
@@ -167,13 +167,17 @@ fn said_view(
     md
 }
 
-/// 「按住說話」鈕的樣子（Natasha、上課舉手共用）；按下、放開由呼叫端接
+/// 說話鍵的樣子（Natasha、上課舉手共用）；按下、放開由呼叫端接
 pub(crate) fn talk_pill(
     id: &'static str,
-    recording: bool,
+    rec: Option<&Recorder>,
     hearing: bool,
     t: &Tokens,
 ) -> Stateful<Div> {
+    let recording = rec.is_some();
+    if let Some(r) = rec {
+        r.seen();
+    }
     div()
         .id(id)
         .flex_none()
@@ -189,12 +193,14 @@ pub(crate) fn talk_pill(
         .text_size(tx(13.))
         .cursor_pointer()
         .child(Icon::new(IconName::Mic).small())
-        .child(if recording {
+        .child(if rec.is_some_and(Recorder::free) {
+            "講完自動送出"
+        } else if recording {
             "放開送出"
         } else if hearing {
             "聽寫中 · 取消"
         } else {
-            "按住說話"
+            "說話"
         })
 }
 
@@ -610,7 +616,7 @@ impl Root {
             visible,
             ..self.seeing(cx)
         };
-        self.natasha_say_with(ask, seeing, Vec::new(), cx);
+        self.natasha_say_with(ask, seeing, Vec::new(), false, cx);
     }
 
     /// 晶片原始碼的「請 Natasha 解釋」：選了行就講那一行附近，沒選講整個檔；內容跟著 chip_at 送
@@ -632,7 +638,7 @@ impl Root {
         }
         self.natasha_open(cx);
         let seeing = self.seeing(cx);
-        self.natasha_say_with(ask, seeing, Vec::new(), cx);
+        self.natasha_say_with(ask, seeing, Vec::new(), false, cx);
     }
 
     /// 閱讀器工具列的「講解」：講選的（或點到的劃線）那段
@@ -662,7 +668,7 @@ impl Root {
         if let Some(w) = &mut seeing.wiki {
             w.selection = (!text.trim().is_empty()).then_some(text);
         }
-        self.natasha_say_with(ask, seeing, Vec::new(), cx);
+        self.natasha_say_with(ask, seeing, Vec::new(), false, cx);
     }
 
     /// 影片頁的「問這支影片」：打開右欄、游標放進輸入框；播到哪、那一段字幕由 [`Root::seeing`] 帶
@@ -705,7 +711,7 @@ impl Root {
             m.selection = None;
             m.transcript = Some(transcript);
         }
-        self.natasha_say_with(ask, seeing, Vec::new(), cx);
+        self.natasha_say_with(ask, seeing, Vec::new(), false, cx);
         self.natasha.notes_for = Some(id);
     }
 
@@ -717,12 +723,12 @@ impl Root {
     /// 說一句：她還在念、在寫就先停（後端也會打斷上一輪）
     pub(crate) fn natasha_say(&mut self, text: String, cx: &mut Context<Self>) {
         let seeing = self.seeing(cx);
-        self.natasha_say_with(text, seeing, Vec::new(), cx);
+        self.natasha_say_with(text, seeing, Vec::new(), false, cx);
     }
 
     /// 自己打的、說的一句：附著的圖跟著送（講解、整理重點那些鈕走 [`Self::natasha_say`]，不帶圖）。
-    /// 沒送的回 false，打的字留在輸入框
-    fn natasha_tell(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+    /// 沒送的回 false，打的字留在輸入框。`spoken`：用講的、等著聽，她先回一句短的
+    fn natasha_tell(&mut self, text: String, spoken: bool, cx: &mut Context<Self>) -> bool {
         if self.natasha_api().is_none() {
             return false;
         }
@@ -743,7 +749,7 @@ impl Root {
         }
         let shots = std::mem::take(&mut self.natasha.shots);
         let seeing = self.seeing(cx);
-        self.natasha_say_with(text, seeing, shots, cx);
+        self.natasha_say_with(text, seeing, shots, spoken, cx);
         true
     }
 
@@ -863,6 +869,7 @@ impl Root {
         text: String,
         seeing: Seeing,
         shots: Vec<Shot>,
+        spoken: bool,
         cx: &mut Context<Self>,
     ) {
         let text = text.trim().to_string();
@@ -914,7 +921,7 @@ impl Root {
                     .spawn(async move {
                         let ids = (shots.iter().map(|s| api.send_picture(&s.full)))
                             .collect::<Result<Vec<i64>, _>>()?;
-                        api.say(&text, seeing, &ids).map(|said| (said, ids))
+                        api.say(&text, seeing, &ids, spoken).map(|said| (said, ids))
                     })
                     .await;
             let _ = this.update(cx, |r, cx| {
@@ -957,7 +964,7 @@ impl Root {
             return;
         };
         self.natasha.lines.retain(|l| l.id != id);
-        self.natasha_say_with(text, seeing, shots, cx);
+        self.natasha_say_with(text, seeing, shots, false, cx);
     }
 
     /// 跟她說話時老師和影片先停，不跟她的聲音疊在一起、也不會錄進去
@@ -1289,7 +1296,7 @@ impl Root {
 
     /// 聽寫到的一句：送出；圖還在縮、沒送就留到輸入框，不用再說一次
     pub(crate) fn natasha_heard(&mut self, text: String, cx: &mut Context<Self>) {
-        if !self.natasha_tell(text.clone(), cx) {
+        if !self.natasha_tell(text.clone(), theme::look().voice, cx) {
             self.natasha.unsaid = Some(text);
         }
     }
@@ -1299,6 +1306,10 @@ impl Root {
         if std::mem::take(&mut self.natasha.hearing) {
             self.natasha.hears += 1;
             return cx.notify();
+        }
+        // 再按一下：不等安靜，現在就送
+        if self.natasha.rec.as_ref().is_some_and(Recorder::free) {
+            return self.natasha_talk_up(cx);
         }
         if self.natasha_api().is_none() || self.natasha.rec.is_some() {
             return;
@@ -1311,8 +1322,57 @@ impl Root {
         cx.notify();
     }
 
-    /// 放開：停錄、聽寫、送出；聽寫 GPU 掛了就叫你打字
-    pub(crate) fn natasha_talk_up(&mut self, cx: &mut Context<Self>) {
+    /// 放開說話鍵：按住說的就送；只按了一下的接著聽，講完自己送
+    pub(crate) fn natasha_talk_go(&mut self, cx: &mut Context<Self>) {
+        match &self.natasha.rec {
+            Some(rec) if rec.free() => {}
+            Some(rec) if rec.let_go() => {
+                cx.notify();
+                self.talk_wait(|r| Some(&mut r.natasha.rec), Self::natasha_talk_up, cx);
+            }
+            _ => self.natasha_talk_up(cx),
+        }
+    }
+
+    /// 按了一下的那句：講完就 `up`；說話鍵不在畫面上、切到別的視窗就關麥克風、不送
+    pub(crate) fn talk_wait(
+        &mut self,
+        rec: fn(&mut Root) -> Option<&mut Option<Recorder>>,
+        up: fn(&mut Root, &mut Context<Root>),
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let more = this.update(cx, |r, cx| {
+                // 切到別的視窗也一樣：不在前面就不聽
+                let away = cx.active_window().is_none();
+                let Some(slot) = rec(r) else {
+                    return false;
+                };
+                let Some(now) = slot.as_ref().filter(|s| s.free()) else {
+                    return false;
+                };
+                if away || now.hidden() {
+                    *slot = None;
+                    cx.notify();
+                } else if now.over() {
+                    up(r, cx);
+                } else {
+                    return true;
+                }
+                false
+            });
+            if !more.unwrap_or(false) {
+                return;
+            }
+        })
+        .detach();
+    }
+
+    /// 停錄、聽寫、送出；聽寫 GPU 掛了就叫你打字
+    fn natasha_talk_up(&mut self, cx: &mut Context<Self>) {
         let Some(rec) = self.natasha.rec.take() else {
             return;
         };
@@ -1350,7 +1410,7 @@ impl Root {
         .detach();
     }
 
-    /// 按住說話的鍵：Mac ⌥Space、Windows Ctrl+Space（先攔下來，輸入框才不會打進空白）
+    /// 說話的快捷鍵（同說話鍵：按住說，或按一下）：Mac ⌥Space、Windows Ctrl+Space（先攔下來，輸入框才不會打進空白）
     pub(crate) fn natasha_key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let m = &ev.keystroke.modifiers;
         let held = if cfg!(target_os = "macos") {
@@ -1370,8 +1430,8 @@ impl Root {
     }
 
     pub(crate) fn natasha_key_up(&mut self, ev: &KeyUpEvent, cx: &mut Context<Self>) -> bool {
-        if ev.keystroke.key == "space" && self.natasha.rec.is_some() {
-            self.natasha_talk_up(cx);
+        if ev.keystroke.key == "space" && self.natasha.rec.as_ref().is_some_and(|r| !r.free()) {
+            self.natasha_talk_go(cx);
             return true;
         }
         false
@@ -1460,7 +1520,7 @@ impl Root {
             } = ev
             {
                 let text = q.read(cx).value().to_string();
-                if root.natasha_tell(text, cx) {
+                if root.natasha_tell(text, false, cx) {
                     q.update(cx, |s, cx| s.set_value("", window, cx));
                 }
             }
@@ -1480,7 +1540,7 @@ impl Root {
     fn natasha_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(q) = self.natasha.input.clone() {
             let text = q.read(cx).value().to_string();
-            if self.natasha_tell(text, cx) {
+            if self.natasha_tell(text, false, cx) {
                 q.update(cx, |s, cx| s.set_value("", window, cx));
             }
         }
@@ -1601,7 +1661,7 @@ impl Root {
                         .border_1()
                         .border_color(rgb(t.line))
                         .on_click(cx.listener(move |r, _, _, cx| {
-                            r.natasha_tell(q.into(), cx);
+                            r.natasha_tell(q.into(), false, cx);
                         }))
                 };
                 (div().flex().flex_col().items_center().gap(px(6.)))
@@ -1699,8 +1759,10 @@ impl Root {
                     .text_center()
                     // 她自己那頁、設定沒有「在看的這頁」
                     .child(match self.section {
-                        Section::Natasha | Section::Settings => "想問什麼都可以，或按住說話",
-                        _ => "問我正在看的這頁，或按住說話",
+                        Section::Natasha | Section::Settings => {
+                            "想問什麼都可以，用打的或按「說話」"
+                        }
+                        _ => "問我正在看的這頁，用打的或按「說話」",
                     }),
             );
             list = list.children(starts.take());
@@ -1835,13 +1897,12 @@ impl Root {
         let say_bar = self.natasha_say_bar(t, cx);
         let label = self.natasha_topic_label();
         let n = &self.natasha;
-        let recording = n.rec.is_some();
-        let talk = talk_pill("natasha-talk", recording, n.hearing, t)
+        let talk = talk_pill("natasha-talk", n.rec.as_ref(), n.hearing, t)
             .tooltip(|w, cx| {
                 Tooltip::new(if cfg!(target_os = "macos") {
-                    "按住滑鼠或 ⌥Space 說話，放開送出"
+                    "按一下（或 ⌥Space）就開始聽，講完自動送出；也可以按住說、放開送出"
                 } else {
-                    "按住滑鼠或 Ctrl+Space 說話，放開送出"
+                    "按一下（或 Ctrl+Space）就開始聽，講完自動送出；也可以按住說、放開送出"
                 })
                 .build(w, cx)
             })
@@ -1851,11 +1912,11 @@ impl Root {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|r, _, _, cx| r.natasha_talk_up(cx)),
+                cx.listener(|r, _, _, cx| r.natasha_talk_go(cx)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|r, _, _, cx| r.natasha_talk_up(cx)),
+                cx.listener(|r, _, _, cx| r.natasha_talk_go(cx)),
             );
         let focused = input.read(cx).focus_handle(cx).is_focused(window);
         let composer = div()

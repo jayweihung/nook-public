@@ -915,6 +915,9 @@ class NookActivity : Activity() {
         syncBack()
         if (natW > 0 || natSheet || tab == 4 || (reading != null && natSide)) natOpen() // 重建後她還在旁邊：對話再拿一次；換了頁換那一串（#870）
         syncFrame()
+        // 不管從哪條路換頁：說話鍵不在畫面上了就關麥克風、不送；她還在旁邊、看得到鍵的照樣聽
+        if (natTalk?.isAttachedToWindow != true) talkDrop()
+        classroom.lesson.micSeen()
     }
 
     /** 背景拿到的結果要重畫：正在打的字不掉焦點；按著說話時等放開再畫，不然會被當成取消 */
@@ -2432,9 +2435,10 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     }
 
     /** 浮窗收起來就沒有念稿的鈕了：她停下來。在整理重點的照樣整理完 */
-    private fun natQuiet() { if (natNotes == null) natHush() else speaker.stop() }
+    private fun natQuiet() { talkDrop(); if (natNotes == null) natHush() else speaker.stop() }
 
     private fun natHide() {
+        talkDrop()
         if (natSheet) natQuiet()
         natBlur()
         natSheet = false; natSide = false; natDock = false; natMoved = false; render()
@@ -2658,23 +2662,24 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         if (natTell(b.text.toString().trim())) b.setText("")
     }
 
-    /** 自己打的、說的一句：附著的圖跟著送（講解、整理重點那些鈕走 [natSay]，不帶圖）。沒送的回 false，打的字留著 */
-    private fun natTell(s: String): Boolean {
+    /** 自己打的、說的一句：附著的圖跟著送（講解、整理重點那些鈕走 [natSay]，不帶圖）。沒送的回 false，打的字留著。
+     *  spoken：用講的、等著聽，她先回一句短的 */
+    private fun natTell(s: String, spoken: Boolean = false): Boolean {
         val why = if (pictures.fitting > 0) Pictures.FITTING else if (s.isEmpty() && pictures.any) Pictures.NEED_WORDS else null
         if (why != null) { natNote = why; natFill() }
         if (why != null || s.isEmpty()) return false
-        natSay(s, shots = pictures.take())
+        natSay(s, shots = pictures.take(), spoken = spoken)
         return true
     }
 
     /** 說一句：她還在念、在寫就先停（後端也會打斷上一輪） */
-    internal fun natSay(t: String, visible: JSONArray? = null, notes: String? = null, shots: List<Pictures.Shot> = emptyList()) {
+    internal fun natSay(t: String, visible: JSONArray? = null, notes: String? = null, shots: List<Pictures.Shot> = emptyList(), spoken: Boolean = false) {
         val here = natHere(visible, notes != null)
         natWikiSel = null; wikiSel = null
-        natPut(t, here, notes, shots)
+        natPut(t, here, notes, shots, spoken)
     }
 
-    private fun natPut(t: String, here: String, notes: String? = null, shots: List<Pictures.Shot> = emptyList()) {
+    private fun natPut(t: String, here: String, notes: String? = null, shots: List<Pictures.Shot> = emptyList(), spoken: Boolean = false) {
         natHush()
         if (tab == 6) classroom.lesson.hold() // 上課時在旁邊問她：老師先停
         if (notes == null) hot.still() // 整理重點不念出來，影片照播
@@ -2698,7 +2703,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         talkNet.execute {
             val up = pictures.send(shots)
             val ids = up.optJSONArray("ids")
-            val j = if (ids == null) up else JSONObject(NativeNook.natashaSay(t, here, LongArray(ids.length(), ids::getLong)))
+            val j = if (ids == null) up else JSONObject(NativeNook.natashaSay(t, here, LongArray(ids.length(), ids::getLong), spoken))
             ui.post {
                 if (isDestroyed || natSeq != seq) return@post
                 natAsking = false
@@ -2883,7 +2888,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun natReset() {
         speaker.stop(); natNotes = null
         natUnscript(); natAway = false
-        rec?.let { r -> rec = null; talkNet.execute { r.stop(true) } }
+        rec?.let { r -> rec = null; load.execute { r.stop(true) } } // 不排在 talkNet：前一句卡在網路時麥克風會晚關
         natLines = null; natTopic = null; natLabel = "一般"; natNote = null; natUnsent = null; natPartial = ""; natLooking = null; natJob = -1; natAsking = false; natHearing = false; natMood = null
         // 模型授權不可再散佈：登出就刪。排在畫圖執行緒，下載到一半的存完才刪（跟 avatarModel 同一條）；背景在抓新外型的由 avatarForget 先停掉
         avFailed = 0L
@@ -2893,10 +2898,11 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     }
 
     private fun talkLabel() = when {
+        rec?.free == true -> "講完自動送出"
         rec != null && recCancel -> "放開取消"
         rec != null -> "放開送出"
         natHearing -> "聽寫中 · 取消"
-        else -> "按住說話"
+        else -> "說話"
     }
 
     /** 能不能錄音；第一次按才要權限，這次先不錄 */
@@ -2906,16 +2912,18 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         return false
     }
 
-    /** 按住說話的手勢（Natasha、上課舉手共用）：slide 給現在是不是滑到上面（要取消），up 的 true 是被系統打斷 */
+    /** 說話鍵的手勢（Natasha、上課舉手共用）：按住的放開叫 up（true 是被系統打斷），slide 給現在是不是滑到上面（要取消）；
+     *  只點一下（不到 0.35 秒）叫 tap。朗讀操作的點兩下也是點一下 */
     @SuppressLint("ClickableViewAccessibility") // 放開時有叫 performClick
-    internal fun onHold(v: View, down: () -> Unit, slide: (Boolean) -> Unit, up: (Boolean) -> Unit) {
-        v.setOnClickListener { } // 無障礙：讀得出是按鈕
+    internal fun onHold(v: View, down: () -> Unit, slide: (Boolean) -> Unit, tap: () -> Unit, up: (Boolean) -> Unit) {
+        var finger = false
+        v.setOnClickListener { if (!finger) { down(); tap() } }
         v.setOnTouchListener { b, e ->
             when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> down()
+                MotionEvent.ACTION_DOWN -> { finger = true; down() }
                 MotionEvent.ACTION_MOVE -> slide(e.y < -dp(48))
-                MotionEvent.ACTION_UP -> { up(false); b.performClick() }
-                MotionEvent.ACTION_CANCEL -> up(true)
+                MotionEvent.ACTION_UP -> { if (e.eventTime - e.downTime < 350 && e.y >= -dp(48)) tap() else up(false); b.performClick(); finger = false }
+                MotionEvent.ACTION_CANCEL -> { finger = false; up(true) }
             }
             true
         }
@@ -2928,15 +2936,24 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     /** 按下說話鍵：她在念、在寫就插話；第一次按才要麥克風權限（設計稿 §6） */
     private fun talkDown() {
         if (natHearing) { natHears++; natHearing = false; return natFill() }
+        if (rec?.free == true) return talkUp(false) // 再按一下：不等安靜，現在就送
         if (!signedIn || rec != null) return
         if (!micReady()) { natNote = MIC_ASK; natFill(); return }
         natOpen()
         natHush()
         if (tab == 6) classroom.lesson.hold()
         natNote = null; recCancel = false
-        rec = Recorder(audio)
+        rec = Recorder(audio) { r, why -> ui.post {
+            if (rec === r) { talkUp(why != null); if (why != null) { natNote = why; natFill() } }
+        } }
         natFill()
     }
+
+    /** 只點一下：放開也接著聽，講完自己送 */
+    private fun talkTap() { rec?.letGo(); natFill() }
+
+    /** 收起她、切走：看不到說話鍵了，麥克風不能還開著，錄到的不送（換頁由 render 看） */
+    private fun talkDrop() { if (rec != null) talkUp(true) }
 
     /** 放開：送去聽寫，聽到的字直接說給她（cancel：往上滑或被系統打斷，丟掉） */
     private fun talkUp(cancel: Boolean) {
@@ -2957,7 +2974,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 if (j == null || natSeq != seq) { natFill(); return@post }
                 if (natErr(j, "")) return@post
                 val said = j.optString("text")
-                if (!natTell(said)) natBox?.append(said) // 圖還在縮、沒送：說的字留在輸入框
+                if (!natTell(said, look.getBoolean("voice"))) natBox?.append(said) // 圖還在縮、沒送：說的字留在輸入框
             }
         }
     }
@@ -3078,8 +3095,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             compoundDrawablePadding = dp(6); compoundDrawableTintList = ColorStateList.valueOf(col(R.color.muted))
             minHeight = dp(48); minWidth = dp(48)
             setPadding(dp(10), 0, dp(10), 0)
-            contentDescription = "按住說話，放開送出，往上滑取消"
-            onHold(this, ::talkDown, { c -> if (rec != null && c != recCancel) { recCancel = c; natFill() } }) { talkUp(it || recCancel) }
+            contentDescription = "按一下說話，講完自動送出；也可以按住說、放開送出，往上滑取消"
+            onHold(this, ::talkDown, { c -> if (rec != null && c != recCancel) { recCancel = c; natFill() } }, ::talkTap) { talkUp(it || recCancel) }
         }
         natTalk = talk
         val row = LinearLayout(this).apply {

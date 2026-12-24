@@ -98,8 +98,8 @@ mod tests {
             screen: "natasha",
             ..Default::default()
         };
-        c.say("這張在講什麼", see.clone(), &[id]).unwrap();
-        c.say("沒有圖", see, &[]).unwrap();
+        c.say("這張在講什麼", see.clone(), &[id], false).unwrap();
+        c.say("沒有圖", see, &[], true).unwrap();
         let got = h.join().unwrap();
         assert!(got[0].starts_with("post /chat/attachments"), "{}", got[0]);
         assert!(got[0].contains("multipart/form-data; boundary=nook-"));
@@ -108,6 +108,10 @@ mod tests {
         assert!(body.contains(r#""attachment_ids":[7]"#), "{body}");
         // 沒附圖的照舊，不多帶欄位
         assert!(!got[2].contains("attachment_ids"), "{}", got[2]);
+        // 打字的不帶 spoken，用講的才帶
+        assert!(!body.contains("spoken"), "{body}");
+        let spoken = got[2].split_whitespace().collect::<String>();
+        assert!(spoken.contains(r#""spoken":true"#), "{spoken}");
     }
 
     #[test]

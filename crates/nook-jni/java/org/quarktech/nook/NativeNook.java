@@ -301,11 +301,15 @@ public final class NativeNook {
     public static native String chipOpen(String id, int file);
     /** 同上，照設計名和檔名開；time、sig 是波形要指到的時間和訊號（null 是沒說） */
     public static native String chipOpenAt(String design, String file, String time, String sig);
+    /** 開範例 id 的動手題（會連網、讀檔）：lab 是指定哪一題，null 是從上次那題接。回的同 chipView，drill 是
+     *  {ex,place,covered,cover,lab（同 journeyView 的 labs，多 code）,settled,look,ask,wiki:{slug,title},prev:{at,lab,here},next}；
+     *  here 是不用另外打開檔，用 chipDo("lab-go") 換題就好。答題用 journeyAnswer，答完叫 chipDo("lab-look") */
+    public static native String chipLabs(String id, String lab);
     /** 晶片頁現在的樣子（不連網）：kind 是 none、wave、src、later，欄位見 nook-jni chip.rs 的 view_of */
     public static native String chipView();
     /** 波形的操作（不連網）：zoom（a=x、b=倍數）、pan（a=往右拖）、full、tap（a=x、b=y）、scroll（a=列）、toggle（a=訊號 id）、
      *  edge（a=1 往後、0 往前）、close；會亮的板子：board-edge（同 edge）、board-play（a=1 是剛按播放；沒有下一步回的多 stop:true）、
-     *  board-first、board-tap（a=x、b=y）。座標是 CSS 像素（dp）。回的同 chipView */
+     *  board-first、board-tap（a=x、b=y）；動手題：lab-go（a=第幾題）、lab-peek（先看波形）、lab-off、lab-look（停到那一刻）。座標是 CSS 像素（dp）。回的同 chipView */
     public static native String chipDo(String what, double a, double b);
     /** 波形畫進 w×h（dp）、dpr 倍的 PNG；沒開波形是 null（不連網，但要一點時間） */
     public static native byte[] chipWave(double w, double h, double dpr);
@@ -314,18 +318,23 @@ public final class NativeNook {
     /** 一顆晶片的旅程（#1148，會連網）：回的同 journeyView；{"error","login"} */
     public static native String journeyLoad();
     /** 十二站現在的樣子（不連網）；後端還沒有這塊是 {}：
-     *  {open,at,progress,today:{line,title,one},stations:[{label,done}],due:[{at,label}],next,st:{title,one,goal,myth,note,break:{do,see,fix},
-     *  game:{kind,head,how,now,moved,step,all},labs:[{id,kind,q,unit,hint,options:[{text,mark}],told:{ok,head,why}}],read:[{slug,title}],missing}} */
+     *  {open,at,progress,today:{line,title,one},stations:[{label,done}],due:[{at,label}],own:{ex,lab,label},next,st:{title,one,goal,myth,note,break:{do,see,fix},
+     *  game:{kind,head,how,now,moved,step,all},labs:[{id,kind,q,code,unit,hint,options:[{text,mark}],told:{ok,head,why}}],read:[{slug,title}],missing,flow}}。
+     *  flow 是後段流程（nook_core::flow::View，這一站沒有是 null）：{how,clocks:[{value,label,on}],utils:[同],can,sending,busy:{line,steps:[{name,state 是 done、now、todo}],stopping},
+     *  bad,again,now,was,stopped,tip,here,rows:[{name,now,was,diff}],notes,pic 是 path、clock、jam,shapes:[{label}],stale 該讀一輪,every 有在跑時隔幾秒再讀,layout 拿好的版圖標題} */
     public static native String journeyView();
-    /** 不連網：open（a＝第幾站，-1 是今天接著的那站；接著叫 journeyMark）、close、tap（a、b＝棋盤上的座標，w＝棋盤多寬，dp）、place-new、maze（a＝第幾步）。回的同 journeyView */
+    /** 不連網：open（a＝第幾站，-1 是今天接著的那站；接著叫 journeyMark）、close、tap（a、b＝棋盤上的座標，w＝棋盤多寬，dp）、place-new、maze（a＝第幾步）；
+     *  後段流程：clock、util（a＝轉到多少）、run、stop（接著叫 journeyFlow 同一個字）、again（再讀一次，接著叫 journeyFlow("read")）。回的同 journeyView */
     public static native String journeyDo(String what, double a, double b, double w);
     /** 後端記下看到開著的這一站（會連網）；回的同 journeyView，{"error","login"} */
     public static native String journeyMark();
+    /** 後段流程（會連網）：read 讀一輪、run 送跑、stop 取消、shape 拿第 i 份版圖（接著 journeyPicture("layout")）。回的同 journeyView，沒讀到、沒送成寫在 flow.bad；登入過期、版圖打不開是 {"error","login"} */
+    public static native String journeyFlow(String what, int i);
     /** 答一題（會連網）：fill 是填的字，null 就是選第 pick 個。回的同 journeyView；沒送成、填的不是數字是 {"error","login"} */
     public static native String journeyAnswer(String lab, int pick, String fill);
     /** 「跟 Natasha 討論今天的」問的那句；她看得到什麼由 Rust 補 */
     public static native String journeyAsk();
-    /** 動手的圖：kind 是 place、maze，w 寬（dp）、dpr 倍的 PNG，多高看圖；沒有是 null（不連網，但要一點時間） */
+    /** 動手的圖：kind 是 place、maze，後段流程的 path、clock、jam、layout（拿好的那份版圖），w 寬（dp）、dpr 倍的 PNG，多高看圖；沒有是 null（不連網，但要一點時間） */
     public static native byte[] journeyPicture(String kind, double w, double dpr);
     /** 第 n 張黑板的圖，等比放進 w×h 像素的 PNG；沒有是 null（不連網，但要一點時間） */
     public static native byte[] lessonFigure(int n, int w, int h);
@@ -361,8 +370,8 @@ public final class NativeNook {
     public static native String natashaStarters(String topic);
     /** 這一頁（natHere 那份）歸哪一串對話，不連網：{"topic":鍵|null,"label"}（#870） */
     public static native String natashaTopic(String here);
-    /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補；pictures 是 natashaSendPicture 給的 id：{"job"|null} */
-    public static native String natashaSay(String text, String here, long[] pictures);
+    /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補；pictures 是 natashaSendPicture 給的 id，spoken：用講的、等著聽回答：{"job"|null} */
+    public static native String natashaSay(String text, String here, long[] pictures, boolean spoken);
     /** 上傳要附的一張（PNG 或 JPEG，已經縮小、重新編過）：{"id"} 或 {"error"} */
     public static native String natashaSendPicture(byte[] image);
     /** 附過的圖；過期清掉的回空的陣列，這次拿不到回 null */
@@ -373,6 +382,10 @@ public final class NativeNook {
     public static native String natashaFinish(long job);
     /** 插話（job < 0：只停念稿）；錯誤或 null */
     public static native String natashaInterrupt(long job);
+    /** 錄音中一段一段給（前 len 個 byte；start：新的一句）：0 還沒開口、1 在講、2 講完了、3 一直沒人講話。不連網 */
+    public static native int voiceHear(byte[] pcm, int len, boolean start);
+    /** 整段錄音裡有人講話的那一段（同一句的 voiceHear 都給過才準）；沒人講話是空的。不連網 */
+    public static native byte[] voiceCut(byte[] pcm);
     /** 聽寫（16kHz 單聲道 s16le）：{"text"} */
     public static native String natashaListen(byte[] pcm);
     /** 念一句：{"rate"}，接著 natashaTtsRead 讀 s16le 單聲道；{"error","busy"} */

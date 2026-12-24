@@ -4,7 +4,7 @@
     <!-- 影音在背景播（PlayerService）；媒體播放的通知不用另外要通知權限 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
-    <!-- Natasha 按住說話：第一次按才問；只在按著時錄、存在記憶體，不寫檔（設計稿 §6） -->
+    <!-- Natasha 說話鍵：第一次按才問；只在按著時、或按一下到講完為止錄，存在記憶體，不寫檔（設計稿 §6） -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <!-- allowBackup=false：金鑰（Keystore 加密的密文）和書的快取不進雲端備份 -->

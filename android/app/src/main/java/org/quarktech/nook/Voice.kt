@@ -16,12 +16,17 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.sqrt
 
 /** 還沒有麥克風權限時說的 */
-internal const val MIC_ASK = "允許用麥克風後，再按住說話"
+internal const val MIC_ASK = "允許用麥克風後，再按一次說話"
+/** 按一下說話，等了 6 秒沒聲音（麥克風開不了也是） */
+private const val MIC_NOBODY = "沒聽到聲音，再按一次說話"
+/** 來電話、別的 App 出聲 */
+private const val MIC_LOST = "別的 App 要用聲音，剛剛那句沒送"
 
 /** 念稿、錄音時拿短暫的音訊焦點：影音（PlayerService 讓 ExoPlayer 管焦點）先停，放掉後接著播；別的 App 的音樂也一樣 */
-private class Focus(private val am: AudioManager, usage: Int) {
+private class Focus(private val am: AudioManager, usage: Int, lost: () -> Unit = {}) {
     private val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-        .setAudioAttributes(AudioAttributes.Builder().setUsage(usage).build()).build()
+        .setAudioAttributes(AudioAttributes.Builder().setUsage(usage).build())
+        .setOnAudioFocusChangeListener { if (it < 0) lost() }.build()
     fun take() { am.requestAudioFocus(req) }
     fun drop() { am.abandonAudioFocusRequest(req) }
 }
@@ -44,47 +49,74 @@ private fun level(b: ByteArray, n: Int): Float {
 }
 
 /**
- * 按住說話：16kHz 單聲道 s16le 錄在記憶體，最長 60 秒，放開交出去就丟（設計稿 §6：不寫檔）。
+ * 說話鍵：16kHz 單聲道 s16le 錄在記憶體，最長 60 秒，交出去就丟（設計稿 §6：不寫檔）。
+ * 按住的放開才停；只按一下的（[letGo]）講完自己停。停了叫 [onEnd]（錄音執行緒）：null 是講完了，不然是為什麼不送（沒人講話、來電話、別的 App 要出聲）。
  * 呼叫前要先拿到 RECORD_AUDIO。
  */
-class Recorder(am: AudioManager) {
-    private val focus = Focus(am, AudioAttributes.USAGE_ASSISTANT)
+class Recorder(am: AudioManager, private val onEnd: (Recorder, String?) -> Unit) {
+    private val focus = Focus(am, AudioAttributes.USAGE_ASSISTANT) { lost = true }
+    /** 音訊焦點被拿走（來電）：這段不要了 */
+    @Volatile private var lost = false
+    /** 只按了一下：等講完自己停 */
+    @Volatile var free = false; private set
+    private val ended = java.util.concurrent.atomic.AtomicBoolean()
     private val buf = ByteArrayOutputStream()
     @Volatile private var on = true
+    /** 錄音執行緒走完了：講完了沒 */
+    @Volatile private var over = false
     @Volatile var level = 0f; private set
     private val thread: Thread
 
     init {
-        thread = Thread({ run() }, "nook-rec").apply { start() }
+        thread = Thread({ val ok = run(); over = true; if (free || lost) end(ok) }, "nook-rec").apply { start() }
     }
 
     @SuppressLint("MissingPermission") // 呼叫端先拿權限
-    private fun run() {
+    private fun run(): Boolean {
         val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val rec = try {
             AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 8192))
-        } catch (e: Exception) { Log.w("nook", "開不了麥克風", e); return }
-        if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return }
+        } catch (e: Exception) { Log.w("nook", "開不了麥克風", e); return false }
+        if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return false }
         val chunk = ByteArray(3200) // 0.1 秒
         try {
             focus.take() // 錄音時影音先停，才不會錄進去
             rec.startRecording()
-            while (on && buf.size() < MAX) {
+            var first = true
+            while (on && !lost && buf.size() < MAX) {
                 val n = rec.read(chunk, 0, chunk.size)
                 if (n <= 0) break
                 buf.write(chunk, 0, minOf(n, MAX - buf.size()))
                 level = level(chunk, n)
+                val h = NativeNook.voiceHear(chunk, n, first)
+                first = false
+                if (free && h >= 2) return h == 2
             }
+            return !lost
         } finally {
             rec.stop(); rec.release(); level = 0f; focus.drop()
         }
     }
 
-    /** 放開：錄到的（cancel 時丟掉回 null）；會等錄音執行緒停 */
+    /** 只按了一下就放開：接著聽，講完自己停 */
+    fun letGo() {
+        free = true
+        if (over) end(false) // 麥克風開不了，早就停了
+    }
+
+    private fun end(ok: Boolean) { if (on && ended.compareAndSet(false, true)) onEnd(this, if (lost) MIC_LOST else MIC_NOBODY.takeIf { !ok }) }
+
+    /** 停：錄到的（cancel 時丟掉回 null；只按一下的把前後沒人講話的切掉）；會等錄音執行緒停 */
     fun stop(cancel: Boolean = false): ByteArray? {
         on = false
         thread.join(1000)
-        return if (cancel) null else buf.toByteArray()
+        val all = buf.toByteArray()
+        return when {
+            cancel || lost -> null
+            // 他自己再按一下送的：聲音小到沒算成開口，也整段送去聽寫
+            free -> NativeNook.voiceCut(all).let { if (it.isEmpty() && !ended.get()) all else it }
+            else -> all
+        }
     }
 
     companion object {

@@ -1,6 +1,6 @@
 //! 晶片模擬（#680）：家裡的 eda-worker 回報設計、領工作跑 Icarus／Verilator，Nook 電腦版晶片頁只送跑、看狀態、拿波形。
 //! 後端 `/api/v1/eda`（quarktech #6082）只認站長的 Nook 登入；qtk_ 金鑰、link token 會 401/403。
-//! 型別欄位都 serde(default)：後端多給、少給都不壞。下載的檔核過 sha256 才交出去，名字只收三個。
+//! 型別欄位都 serde(default)：後端多給、少給都不壞。下載的檔核過 sha256 才交出去，名字只收 [`ARTIFACTS`] 那幾個。
 //! 範例（#687）：後端固定的教學案例，檔案鏡像在本站；一個案例的檔下載到同一個資料夾，核過 sha256 再打開。
 
 use std::borrow::Cow;
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::api::{check, copy_limited, lenient, ApiError, Client, Hashing, Result};
+use crate::api::{check, copy_limited, lenient, lenient_one, ApiError, Client, Hashing, Result};
 use crate::links::{safe_id, tpe_md_hm};
 use crate::natasha::{design_key, NO_FILE};
 use crate::scope::Spice;
@@ -30,8 +30,18 @@ pub const FLOWS: [(&str, &str); 6] = [
 ];
 /// 示波器只有這兩顆閘有電晶體的電路圖可以算
 const SPICE: [&str; 2] = ["inv", "nand2"];
-/// 後端只給這三個檔，下載也只收這三個
-pub const ARTIFACTS: [&str; 3] = ["wave.fst", "wave.vcd", "run.log"];
+/// 後端只給這幾個檔，下載也只收這幾個；stage-*.gds 是後段流程（見 [`crate::flow`]）每一站的版圖
+pub const ARTIFACTS: [&str; 9] = [
+    "wave.fst",
+    "wave.vcd",
+    "run.log",
+    "stage-floorplan.gds",
+    "stage-power.gds",
+    "stage-place.gds",
+    "stage-cts.gds",
+    "stage-route.gds",
+    "stage-signoff.gds",
+];
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -227,6 +237,12 @@ pub struct Run {
     pub compare: Option<Compare>,
     /// 只有 GET /runs/{id}、spice 跑完才有（#936）
     pub spice: Option<Spice>,
+    /// 後段流程（flow 是 layout）才有：這次的旋鈕
+    #[serde(deserialize_with = "lenient_one")]
+    pub knobs: Option<crate::flow::Knobs>,
+    /// 只有 GET /runs/{id}、後段流程跑完才有：每一站的結果
+    #[serde(deserialize_with = "lenient_one")]
+    pub stages: Option<crate::flow::Stages>,
 }
 
 /// SystemC 模型和 Verilog 跑同一組輸入，輸入不變的每一段比一次最後穩定的值（後端比的）
@@ -422,8 +438,8 @@ impl Run {
     }
 
     fn flow_label(&self) -> &str {
-        FLOWS
-            .iter()
+        (FLOWS.iter())
+            .chain(&[(crate::flow::FLOW, "後段流程")])
             .find(|(f, _)| *f == self.flow)
             .map_or(self.flow.as_str(), |(_, l)| l)
     }
@@ -520,6 +536,12 @@ pub struct Example {
     /// 摘要清單（fields=summary）才有：授權和出處（完整內容在每個檔上）
     pub license: String,
     pub source: String,
+    /// 會亮的板子：這個範例說好哪條訊號接哪種零件（#1147）
+    #[serde(deserialize_with = "lenient_one")]
+    pub board: Option<crate::board::Spec>,
+    /// 動手題（#1147）；只有完整內容才有
+    #[serde(deserialize_with = "lenient")]
+    pub labs: Vec<crate::journey::Lab>,
 }
 
 impl Example {

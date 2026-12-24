@@ -731,6 +731,11 @@ impl Root {
         })
     }
 
+    /// 這個檔是後端的設計 `design` 跑出來的（後段流程的版圖），`what` 是哪一份
+    pub(super) fn sim_from(&mut self, p: PathBuf, design: &str, what: String) {
+        self.chip.sim.src_of.insert(p, (design.to_owned(), what));
+    }
+
     /// 這個原始碼檔所屬設計開過的波形（沒有就不能點訊號名）
     pub(super) fn sim_wave_of(&self, src: &Path) -> Option<PathBuf> {
         let (design, _) = self.chip.sim.src_of.get(src)?;

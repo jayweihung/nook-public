@@ -4,25 +4,36 @@
 use std::collections::{HashMap, HashSet};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::ActiveTheme;
 use gpui_kit::{Entity, Subscription};
 use nook_core::api::Client;
 use nook_core::journey::{
-    maze_line, not_sent, number, place_done, place_how, Answer, Game, Lab, Station, Study,
-    MAZE_HOW, NOT_NUMBER,
+    maze_line, not_sent, number, place_done, place_how, Answer, Drill, Game, Lab, Station, Study,
+    COVER, EXAMPLE, MAZE_HOW, NOT_NUMBER,
 };
 use nook_draw::play::{Maze, Placing, PLACE_GOAL};
 
 use super::*;
 use crate::media::WRONG;
+use crate::wiki::today;
 
 /// 一行字最寬到這裡，再寬眼睛要找下一行
 const PAGE_W: f32 = 720.;
+/// 內容區這麼寬就分兩欄
+const TWO_W: f32 = 1040.;
 
 #[derive(Default)]
 pub(super) struct Panel {
-    study: Option<Study>,
-    /// 問過後端了（還沒有這塊就不再問）
-    asked: bool,
+    pub(super) study: Study,
+    /// 範例的動手題（#1147）做到哪；`drill_on` 是分頁開著，切走再回來從原來那題接
+    drill: Option<Drill>,
+    pub(super) drill_on: bool,
+    /// 從十二站開範例的動手題：正在拿、拿不到的原因
+    own: Option<SharedString>,
+    /// 哪一天問過後端（還沒有這塊，當天就不再問；開著過夜，隔天要再考的題才會出來）
+    asked: Option<i64>,
+    /// 答過的題：要再考時提示和填的字從頭來
+    done: HashSet<String>,
     loading: bool,
     /// 讀不到的原因
     note: Option<SharedString>,
@@ -40,23 +51,46 @@ pub(super) struct Panel {
     maze: usize,
     area: Rc<Cell<Bounds<Pixels>>>,
     scroll: gpui_kit::ScrollHandle,
+    /// 動手題那一欄：答完捲到底看結果，換題回到頂
+    drill_scroll: gpui_kit::ScrollHandle,
+    /// 後段流程那塊
+    pub(super) flow: super::flow::Panel,
+}
+
+impl Panel {
+    /// 這一題，和它是哪個範例的
+    fn lab(&self, id: &str) -> Option<(String, Lab)> {
+        let drill = self.drill.iter().flat_map(|d| {
+            let ex = d.ex.as_str();
+            d.labs.iter().map(move |l| (ex, l))
+        });
+        let stations = self.study.all.stations.iter().flat_map(|s| &s.labs);
+        (drill.chain(stations.map(|l| (EXAMPLE, l))))
+            .find(|(_, l)| l.id == id)
+            .map(|(ex, l)| (ex.to_owned(), l.clone()))
+    }
 }
 
 impl Root {
     /// 每次畫晶片頁：還沒問過就問；開著的這一站有要填數字的題就建輸入框
     pub(super) fn jr_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let j = &self.chip.jr;
-        if !j.asked && self.api.is_some() {
+        if self.chip.jr.asked != Some(today()) && self.api.is_some() {
             self.jr_load(cx);
         }
-        let j = &self.chip.jr;
-        if !j.open {
-            return;
+        self.fl_prepare(cx);
+        let j = &mut self.chip.jr;
+        let told = &j.study.told;
+        for id in (j.done).extract_if(|id| !told.contains_key(id)) {
+            j.inputs.remove(&id);
+            j.hints.remove(&id);
         }
-        let new: Vec<Lab> = (j.study.as_ref().and_then(Study::station))
-            .map(|s| s.labs.iter())
-            .into_iter()
-            .flatten()
+        if j.done.len() < told.len() {
+            j.done = told.keys().cloned().collect();
+        }
+        let j = &self.chip.jr;
+        let station = j.study.station().filter(|_| j.open);
+        let new: Vec<Lab> = (self.drilling().and_then(Drill::lab).into_iter())
+            .chain(station.into_iter().flat_map(|s| &s.labs))
             .filter(|l| l.options.is_empty() && !j.inputs.contains_key(&l.id))
             .cloned()
             .collect();
@@ -76,7 +110,8 @@ impl Root {
         let Some(api) = self.api.clone() else { return };
         let n = self.wait("journey", cx);
         let j = &mut self.chip.jr;
-        (j.asked, j.loading, j.note) = (true, true, None);
+        (j.asked, j.loading, j.note) = (Some(today()), true, None);
+        let sent = j.study.send();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let got = (cx.background_executor())
@@ -89,7 +124,7 @@ impl Root {
                 let j = &mut r.chip.jr;
                 j.loading = false;
                 match got {
-                    Ok(all) => j.study = all.map(Study::new),
+                    Ok(all) => j.study.load(sent, all.unwrap_or_default(), j.open),
                     Err(e) => j.note = Some(nook_core::eda::error_text(&e).into()),
                 }
                 // 測試用：NOOK_OPEN=chip:journey[:<站 key>] 直接開那一站
@@ -97,11 +132,8 @@ impl Root {
                 if let Some(k) = (std::env::var("NOOK_OPEN").ok())
                     .and_then(|s| s.strip_prefix("chip:journey").map(str::to_owned))
                 {
-                    let at = (r.chip.jr.study.as_ref())
-                        .map(|s| s.all.find(k.trim_start_matches(':')).unwrap_or(s.at));
-                    if let Some(at) = at {
-                        r.jr_open(at, cx);
-                    }
+                    let s = &r.chip.jr.study;
+                    r.jr_open(s.all.find(k.trim_start_matches(':')).unwrap_or(s.at), cx);
                 }
                 cx.notify();
             });
@@ -113,11 +145,11 @@ impl Root {
     fn jr_send<T: Send + 'static>(
         &mut self,
         send: impl FnOnce(&Client) -> nook_core::api::Result<T> + Send + 'static,
-        back: impl FnOnce(&mut Panel, u64, nook_core::api::Result<T>) + 'static,
+        back: impl FnOnce(&mut Self, u64, nook_core::api::Result<T>, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> Option<u64> {
         let api = self.api.clone()?;
-        let n = self.chip.jr.study.as_mut().map(Study::send)?;
+        let n = self.chip.jr.study.send();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let got = (cx.background_executor())
@@ -125,7 +157,7 @@ impl Root {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if r.same_api(&api) {
-                    back(&mut r.chip.jr, n, got);
+                    back(r, n, got, cx);
                     cx.notify();
                 }
             });
@@ -137,21 +169,23 @@ impl Root {
     /// 開第幾站；後端記下看到這裡，下次從這站接
     fn jr_open(&mut self, at: usize, cx: &mut Context<Self>) {
         let j = &mut self.chip.jr;
-        let Some(s) = j.study.as_mut() else { return };
-        s.at = at;
-        let Some(key) = s.station().map(|s| s.key.clone()) else {
+        j.study.at = at;
+        let Some(key) = j.study.station().map(|s| s.key.clone()) else {
             return;
         };
+        if !j.open {
+            j.study.flow.reopen();
+        }
         j.open = true;
-        (j.place, j.maze) = (None, 0);
+        (j.place, j.maze, j.own, j.flow.note) = (None, 0, None, None);
         j.scroll.set_offset(gpui_kit::point(px(0.), px(0.)));
         cx.notify();
         // 沒記成不吵：下次開回上次記到的那一站
         self.jr_send(
             move |a| a.eda_station(&key),
-            |j, n, got| {
-                if let (Some(s), Ok(p)) = (j.study.as_mut(), got) {
-                    s.moved(n, p);
+            |r, n, got, _| {
+                if let Ok(p) = got {
+                    r.chip.jr.study.moved(n, p);
                 }
             },
             cx,
@@ -172,24 +206,31 @@ impl Root {
         }
     }
 
-    fn jr_answer(&mut self, lab: String, a: Answer, cx: &mut Context<Self>) {
-        self.chip.jr.failed.remove(&lab);
+    fn jr_answer(&mut self, id: String, a: Answer, cx: &mut Context<Self>) {
+        let Some((ex, lab)) = self.chip.jr.lab(&id) else {
+            return;
+        };
+        self.chip.jr.failed.remove(&id);
         self.wait("jr-lab", cx);
         cx.notify();
-        let (id, mine) = (lab.clone(), lab.clone());
+        let mine = id.clone();
         let n = self.jr_send(
-            move |c| c.eda_answer(&id, a),
-            move |j, n, got| {
+            move |c| c.eda_answer(&ex, &id, a),
+            move |r, n, got, cx| {
+                let j = &mut r.chip.jr;
                 if j.sending.as_ref().is_none_or(|s| s.2 != n) {
                     return;
                 }
                 j.sending = None;
-                match (j.study.as_mut(), got) {
-                    (Some(s), Ok(v)) => s.got(n, &lab, a, v),
-                    (_, Err(e)) => {
-                        j.failed.insert(lab, not_sent(&e).into());
+                match got {
+                    Ok(v) => {
+                        j.study.got(n, &lab, a, v);
+                        j.drill_scroll.scroll_to_bottom();
+                        r.jr_look(cx);
                     }
-                    (None, Ok(_)) => {}
+                    Err(e) => {
+                        j.failed.insert(lab.id, not_sent(&e).into());
+                    }
                 }
             },
             cx,
@@ -211,12 +252,11 @@ impl Root {
         if !j.open || self.chip.cur.is_some() {
             return None;
         }
-        let s = j.study.as_ref()?;
-        s.all.ask(s.at).map(|(_, say)| say)
+        j.study.ask().map(|(_, say)| say)
     }
 
     fn jr_ask(&mut self, cx: &mut Context<Self>) {
-        let ask = (self.chip.jr.study.as_ref()).and_then(|s| s.all.ask(s.at));
+        let ask = self.chip.jr.study.ask();
         // 看到哪一站、答錯哪題由 [`Root::jr_seen`] 一起帶
         if let Some((ask, _)) = ask {
             self.natasha_ask_chip(ask, cx);
@@ -226,7 +266,8 @@ impl Root {
     /// 晶片首頁上面那塊：今天接著哪一站
     pub(super) fn jr_today(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let j = &self.chip.jr;
-        if j.study.is_none() {
+        let s = &j.study;
+        if s.all.stations.is_empty() {
             let again = |r: &mut Root, cx: &mut Context<Root>| r.jr_load(cx);
             return match &j.note {
                 Some(e) => Some(
@@ -243,7 +284,6 @@ impl Root {
                 None => None,
             };
         }
-        let s = j.study.as_ref()?;
         let at = s.all.here();
         let now = s.all.stations.get(at)?;
         Some(
@@ -272,12 +312,12 @@ impl Root {
     /// 十二站那頁
     pub(super) fn jr_view(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let j = &self.chip.jr;
-        let s = j.study.as_ref().filter(|_| j.open)?;
-        let st = s.station()?;
+        let s = &j.study;
+        let st = s.station().filter(|_| j.open)?;
         let due: Vec<(usize, String)> = (s.all.due().into_iter())
             .map(|(i, l)| (i, l.id.clone()))
             .collect();
-        let steps = s.all.stations.iter().enumerate().map(|(i, x)| {
+        let steps = (s.all.stations.iter().enumerate()).map(|(i, x)| {
             let b = ui::chip(("jr-st", i), format!("{} {}", x.no, x.title), i == s.at, t);
             if x.done {
                 b.icon(Icon::new(Lucide::Check).text_color(rgb(t.ok)))
@@ -286,6 +326,7 @@ impl Root {
             }
             .on_click(cx.listener(move |r, _, _, cx| r.jr_open(i, cx)))
         });
+        let steps: Vec<_> = steps.collect();
         let top = div()
             .flex()
             .flex_none()
@@ -313,7 +354,8 @@ impl Root {
                 .label(format!("下一站：{}", n.title))
                 .on_click(cx.listener(move |r, _, _, cx| r.jr_open(at, cx)))
         });
-        let due_line = (!due.is_empty()).then(|| {
+        let own = s.all.own().first().map(|id| (*id).to_owned());
+        let due_line = (!due.is_empty() || own.is_some()).then(|| {
             (div().flex().flex_wrap().items_center().gap(px(4.)))
                 .child(
                     (div().text_size(tx(13.)).text_color(rgb(t.muted)))
@@ -324,13 +366,23 @@ impl Root {
                     ui::chip(("jr-due", k), format!("第 {} 站的題", st.no), false, t)
                         .on_click(cx.listener(move |r, _, _, cx| r.jr_open(i, cx)))
                 }))
+                .children(own.map(|id| {
+                    ui::chip("jr-own", "計數器的動手題", false, t)
+                        .on_click(cx.listener(move |r, _, _, cx| r.jr_own(id.clone(), cx)))
+                }))
+                .children(
+                    self.jr_own_note()
+                        .map(|e| (div().text_size(tx(13.)).text_color(rgb(t.muted))).child(e)),
+                )
         });
-        let body = div()
+        let flow = (s.flow_view()).map(|v| self.fl_view(v, t, cx));
+        // 放得下就兩欄：左邊講解和題目，右邊跑出來的結果
+        let two = flow.is_some() && self.main_w >= TWO_W;
+        let column = || div().flex().flex_col().gap(px(20.));
+        let (flow, side) = if two { (None, flow) } else { (flow, None) };
+        let words = column()
             .max_w(px(PAGE_W))
-            .flex()
-            .flex_col()
-            .gap(px(20.))
-            .child(div().flex().flex_wrap().gap(px(4.)).children(steps))
+            .when(two, |d| d.flex_1().min_w_0())
             .children(due_line)
             .child(
                 div()
@@ -348,6 +400,7 @@ impl Root {
             .children((!st.goal.is_empty()).then(|| part("學完要會", &st.goal, t)))
             .children((!st.myth.is_empty()).then(|| part("常聽到、但不對的說法", &st.myth, t)))
             .children((!st.note.is_empty()).then(|| part("先知道", &st.note, t)))
+            .children(flow)
             .children(st.game.map(|g| match g {
                 Game::Place => self.jr_placing(t, cx),
                 Game::Maze => self.jr_maze(t, cx),
@@ -364,7 +417,7 @@ impl Root {
                     .child(ui::heading("題目"))
                     .children((st.labs.iter()).map(|l| {
                         let again = due.iter().any(|(_, id)| *id == l.id);
-                        self.jr_lab(s, l, again, t, cx)
+                        self.jr_lab(l, again, t, cx)
                     }))
             }))
             .children(self.jr_read(st, t, cx))
@@ -383,6 +436,18 @@ impl Root {
                             .on_click(cx.listener(|r, _, _, cx| r.jr_ask(cx))),
                     )
                     .children(next),
+            );
+        let body = column()
+            .child(
+                (div().flex().flex_wrap().gap(px(4.)))
+                    .when(!two, |d| d.max_w(px(PAGE_W)))
+                    .children(steps),
+            )
+            .child(
+                (div().flex().items_start().gap(px(32.)))
+                    .when(!two, |d| d.flex_col())
+                    .child(words)
+                    .children(side.map(|f| div().flex_1().min_w_0().max_w(px(PAGE_W)).child(f))),
             );
         Some(
             div()
@@ -437,15 +502,9 @@ impl Root {
     }
 
     /// 一題：選了（填了）就送後端判，對錯和為什麼寫在底下；答錯可以再答
-    fn jr_lab(
-        &self,
-        s: &Study,
-        l: &Lab,
-        again: bool,
-        t: &Tokens,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn jr_lab(&self, l: &Lab, again: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let j = &self.chip.jr;
+        let s = &j.study;
         let told = s.told.get(&l.id);
         let right = told.is_some_and(|(_, v)| v.ok);
         let busy = j.sending.is_some();
@@ -571,6 +630,7 @@ impl Root {
                     .font_weight(FontWeight::MEDIUM)
                     .child(l.q.clone()),
             )
+            .children((!l.code.is_empty()).then(|| code(&l.code, t, cx)))
             .child(
                 div()
                     .flex()
@@ -582,6 +642,270 @@ impl Root {
             .children(tail)
             .children(hint)
             .into_any_element()
+    }
+
+    /// 這個檔的範例有動手題：範例的 id（分頁列要不要出「動手題」）
+    pub(super) fn jr_has(&self, path: &Path) -> Option<String> {
+        Some(Drill::new(self.ex_of(path)?, None)?.ex)
+    }
+
+    /// 動手題開著、畫面上就是它要看的那個波形
+    pub(super) fn drilling(&self) -> Option<&Drill> {
+        let j = &self.chip.jr;
+        let d = j.drill.as_ref().filter(|_| j.drill_on)?;
+        let Some(Doc::Wave(o)) = &self.chip.cur else {
+            return None;
+        };
+        let here = self.ex_of(&o.path)?.id == d.ex && file_name(&o.path) == d.lab()?.wave;
+        here.then_some(d)
+    }
+
+    /// 開範例 `ex` 的動手題：同一個範例從上次那題接，`lab` 是指定哪一題。波形沒開著就下載、打開
+    pub(super) fn jr_drill(&mut self, ex: &str, lab: Option<&str>, cx: &mut Context<Self>) {
+        let Some(x) = self.chip.ex.get(ex) else {
+            return;
+        };
+        let j = &mut self.chip.jr;
+        if lab.is_some() || j.drill.as_ref().is_none_or(|d| d.ex != ex) {
+            j.drill = Drill::new(x, lab);
+        }
+        j.drill_on = j.drill.is_some();
+        j.drill_scroll.set_offset(Default::default());
+        self.jr_drill_wave(cx);
+    }
+
+    /// 這一題要看的波形：開著就跳到那一刻（答完了的），沒開就打開
+    fn jr_drill_wave(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        if self.drilling().is_some() {
+            return self.jr_look(cx);
+        }
+        let j = &self.chip.jr;
+        let Some((d, l)) = (j.drill.as_ref()).and_then(|d| Some((d, d.lab()?))) else {
+            return;
+        };
+        let file =
+            (self.chip.ex.get(&d.ex)).and_then(|x| x.files.iter().position(|f| f.name == l.wave));
+        if let Some(i) = file {
+            let id = d.ex.clone();
+            self.ex_open_file(&id, i, cx);
+        }
+    }
+
+    /// 答完了：游標停到那一刻，要看的訊號都勾起來、選最後一條
+    pub(super) fn jr_look(&mut self, cx: &mut Context<Self>) {
+        let look = (self.drilling()).and_then(|d| d.look(&self.chip.jr.study).cloned());
+        let (Some(look), Some(Doc::Wave(o))) = (look, self.chip.cur.as_mut()) else {
+            return;
+        };
+        let (at, sigs) = look.at(&o.tree, o.range);
+        o.cursor = Some(at);
+        o.win = cw::show(o.win, at, o.range);
+        o.sel = sigs.last().copied().or(o.sel);
+        for id in sigs {
+            if !o.picked.contains(&id) {
+                o.picked.push(id);
+            }
+        }
+        self.chip_changed(cx);
+    }
+
+    /// 十二站那頁點「計數器的動手題」：範例還沒拿過就先拿
+    fn jr_own(&mut self, lab: String, cx: &mut Context<Self>) {
+        self.chip.jr.own = None;
+        if (self.chip.ex.get(EXAMPLE)).is_some_and(|x| !x.is_summary()) {
+            return self.jr_drill(EXAMPLE, Some(&lab), cx);
+        }
+        let Some(api) = self.api.clone() else { return };
+        self.chip.jr.own = Some("打開中…".into());
+        let n = self.wait("jr-own", cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = (cx.background_executor())
+                .spawn(async move { a.eda_example_detail(EXAMPLE) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) || !r.newest("jr-own", n) {
+                    return;
+                }
+                match got {
+                    Ok(x) => {
+                        r.chip.jr.own = None;
+                        r.ex_keep(x);
+                        r.jr_drill(EXAMPLE, Some(&lab), cx);
+                    }
+                    Err(e) => {
+                        let e = nook_core::eda::error_text(&e);
+                        r.chip.jr.own = Some(format!("打不開（{e}），再按一次").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn jr_own_note(&self) -> Option<SharedString> {
+        let j = &self.chip.jr;
+        let file = || {
+            j.drill_on.then_some(())?;
+            if self.ex_busy() {
+                return Some("打開中…".into());
+            }
+            self.ex_note().map(|e| SharedString::from(e.to_owned()))
+        };
+        j.own.clone().or_else(file)
+    }
+
+    /// 波形那邊先蓋著：答案就在波形上
+    pub(super) fn jr_cover(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .rounded(px(ui::CARD_R))
+            .bg(rgb(t.panel))
+            .child(
+                (div()
+                    .px(px(16.))
+                    .text_size(tx(15.))
+                    .text_color(rgb(t.muted)))
+                .child(COVER),
+            )
+            .child(
+                Button::new("jr-peek")
+                    .ghost()
+                    .small()
+                    .label("先看波形")
+                    .on_click(cx.listener(|r, _, _, cx| {
+                        let j = &mut r.chip.jr;
+                        if let Some(l) = j.drill.as_ref().and_then(Drill::lab) {
+                            j.study.peek(&l.id);
+                        }
+                        r.chip_changed(cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// 動手題那一欄：第幾題、題目，答完了給「看那一刻」「請 Natasha 講那一刻」、複習的 Wiki、下一題
+    pub(super) fn jr_drill_view(
+        &self,
+        d: &Drill,
+        tight: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let s = &self.chip.jr.study;
+        let to = |id: &'static str,
+                  icon,
+                  tip: &'static str,
+                  at: Option<usize>,
+                  cx: &mut Context<Self>| {
+            (Button::new(id).ghost().small().icon(icon).tooltip(tip))
+                .disabled(at.is_none())
+                .on_click(cx.listener(move |r, _, _, cx| r.jr_drill_go(at, cx)))
+        };
+        let next = Some(d.at + 1).filter(|&i| i < d.labs.len());
+        let top = (div().flex().items_center().gap(px(4.)))
+            .child(ui::heading("動手題"))
+            .child(
+                (div().flex_1().min_w_0().pl(px(4.)))
+                    .text_size(tx(12.))
+                    .text_color(rgb(t.muted))
+                    .child(d.place()),
+            )
+            .child(to(
+                "jr-lab-prev",
+                Lucide::ChevronLeft,
+                "上一題",
+                d.at.checked_sub(1),
+                cx,
+            ))
+            .child(to("jr-lab-next", Lucide::ChevronRight, "下一題", next, cx));
+        let lab = d.lab();
+        let done = lab.filter(|l| s.settled(&l.id)).map(|l| {
+            let wiki = (!l.wiki.is_empty()).then(|| {
+                let slug = l.wiki.clone();
+                Button::new("jr-lab-wiki")
+                    .ghost()
+                    .small()
+                    .icon(Lucide::BookOpen)
+                    .label(format!("Wiki：{}", l.wiki_title()))
+                    .on_click(cx.listener(move |r, _, _, cx| {
+                        r.open_wiki(slug.clone(), true, cx);
+                        r.go(crate::Section::Wiki, cx);
+                    }))
+            });
+            (div().flex().flex_wrap().gap(px(8.)))
+                .child(
+                    Button::new("jr-lab-ask")
+                        .primary()
+                        .small()
+                        .label("請 Natasha 講那一刻")
+                        .on_click(cx.listener(|r, _, _, cx| r.jr_lab_ask(cx))),
+                )
+                .children(l.look.is_some().then(|| {
+                    Button::new("jr-lab-look")
+                        .secondary()
+                        .small()
+                        .label("看那一刻")
+                        .on_click(cx.listener(|r, _, _, cx| r.jr_look(cx)))
+                }))
+                .children(next.map(|_| {
+                    Button::new("jr-lab-more")
+                        .secondary()
+                        .small()
+                        .label("下一題")
+                        .on_click(cx.listener(move |r, _, _, cx| r.jr_drill_go(next, cx)))
+                }))
+                .children(wiki)
+        });
+        let body = (div().id("jr-drill").min_h_0())
+            .overflow_y_scroll()
+            .track_scroll(&self.chip.jr.drill_scroll)
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .children(lab.map(|l| {
+                let again = s.all.own().contains(&l.id.as_str());
+                self.jr_lab(l, again, t, cx)
+            }))
+            .children(done);
+        div()
+            .flex_none()
+            .map(|e| {
+                if tight {
+                    e.w_full().max_h(gpui_kit::relative(0.6)).pb(px(12.))
+                } else {
+                    e.h_full().w(px(self.pane_w(&crate::split::CHIP_DRILL)))
+                }
+            })
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(top)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn jr_drill_go(&mut self, at: Option<usize>, cx: &mut Context<Self>) {
+        if let (Some(d), Some(at)) = (&mut self.chip.jr.drill, at) {
+            d.go(at);
+        }
+        self.chip.jr.drill_scroll.set_offset(Default::default());
+        self.jr_drill_wave(cx);
+    }
+
+    fn jr_lab_ask(&mut self, cx: &mut Context<Self>) {
+        self.jr_look(cx);
+        if let Some(ask) = self.drilling().and_then(|d| d.ask(&self.chip.jr.study)) {
+            self.natasha_ask_chip(ask, cx);
+        }
     }
 
     /// 動手的那塊：標題、怎麼玩、圖、鈕；會變的那句放最下面，按的時候鈕不會跳位置
@@ -679,4 +1003,27 @@ impl Root {
             .child(to("jr-maze-new", "重來", (step > 0).then_some(0), cx));
         self.jr_play("動手：找一條路", MAZE_HOW.into(), now, picture, buttons, t)
     }
+}
+
+/// 找錯題的那段程式：有行號，題目的選項照行號講
+fn code(s: &str, t: &Tokens, cx: &mut Context<Root>) -> AnyElement {
+    div()
+        .id("jr-code")
+        .overflow_x_scroll()
+        .rounded(px(6.))
+        .bg(rgb(t.panel))
+        .px(px(12.))
+        .py(px(8.))
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_size(tx(12.))
+        .line_height(tx(19.))
+        .children(s.lines().enumerate().map(|(i, l)| {
+            (div().flex().whitespace_nowrap())
+                .child(
+                    (div().flex_none().w(px(22.)).text_color(rgb(t.muted)))
+                        .child((i + 1).to_string()),
+                )
+                .child(l.to_owned())
+        }))
+        .into_any_element()
 }

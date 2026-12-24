@@ -82,7 +82,7 @@ pub(super) struct Read {
     toc: Option<(String, Vec<TocEntry>)>,
 }
 
-fn today() -> i64 {
+pub(crate) fn today() -> i64 {
     core::taipei_day(now_ms())
 }
 

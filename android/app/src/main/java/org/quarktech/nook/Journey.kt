@@ -3,7 +3,13 @@ package org.quarktech.nook
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Rect
+import android.graphics.Typeface
+import android.os.SystemClock
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
@@ -14,21 +20,26 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.LocalDate
+import java.time.ZoneId
 import java.util.concurrent.Executors
 
 /**
  * 一顆晶片的旅程（#1148，同電腦版 chip/journey.rs）：晶片清單上面一塊「今天這一站」，點進去一站一頁：這站做什麼、動手玩、
  * 題目、去 Wiki 看，最後找 Natasha 討論。內容、對錯、進度都在 nook-jni journey.rs 和後端，這裡只畫。
+ * 範例的動手題（#1147）也用這裡的 lab() 畫、從這裡送：openLabs 開哪個範例的哪一題，answered 是有一題判好了。
  */
-internal class Journey(private val act: NookActivity) {
+internal class Journey(private val act: NookActivity, private val openLabs: (String, String) -> Unit, private val answered: () -> Unit) {
     private val draw = Executors.newSingleThreadExecutor { Thread(it, "nook-journey-draw") }
     /** journeyView 回的；null 是還沒問過，後端沒有這塊是空的 */
     private var j: JSONObject? = null
-    private var asked = false
+    /** 哪一天問過後端：開著過夜，隔天要再考的題才會出來 */
+    private var asked: LocalDate? = null
     private var loading = false
     /** 讀不到的原因 */
     private var note: String? = null
@@ -42,11 +53,27 @@ internal class Journey(private val act: NookActivity) {
     /** 沒送成的題、填的不是數字：寫在那題底下 */
     private val failed = HashMap<String, String>()
     private val hints = HashSet<String>()
+    /** 答過的題：要再考時提示和填的字從頭來 */
+    private val done = HashSet<String>()
     /** 填數字的框：重排時搬過去，打的字不掉 */
     private val boxes = HashMap<String, EditText>()
     /** 動手的圖：重排時先放上次畫的，不閃 */
-    private var last: Pair<String, Bitmap>? = null
+    private val last = HashMap<String, Bitmap>()
+    /** 後段流程：正在讀一輪（從什麼時候開始）、排好等下一輪；讀一次、開一次版圖加一，晚回來的不管 */
+    private var reading = false
+    private var armed = false
+    private var readAt = 0L
+    private var reads = 0
+    private var opens = 0
+    /** 正在拿第幾份版圖，-1 是沒有；拿不到的原因 */
+    private var opening = -1
+    private var noLayout: String? = null
+    /** 剛按了看版圖：那塊在畫面外就捲進來，捲一次就好 */
+    private var look = false
+    private var told: View? = null
+    private var card: FlowCard? = null
 
+    private fun day() = LocalDate.now(ZoneId.of("Asia/Taipei"))
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
     private fun text(s: String, size: Float, c: Int, bold: Boolean = false) = act.text(s, size, c, bold)
@@ -57,9 +84,13 @@ internal class Journey(private val act: NookActivity) {
     val shown get() = j?.optBoolean("open") == true
 
     fun reset() {
-        epoch++; j = null; asked = false; loading = false; note = null; sending = null; last = null
-        failed.clear(); hints.clear(); boxes.clear()
+        epoch++; j = null; asked = null; loading = false; note = null; sending = null; last.clear()
+        reading = false; armed = false; opening = -1; noLayout = null; card = null
+        failed.clear(); hints.clear(); done.clear(); boxes.clear()
     }
+
+    /** 動手題做完回來：上次答錯的可能少了 */
+    fun sync() { if (shown) j = JSONObject(NativeNook.journeyView()) }
 
     fun back() { j = JSONObject(NativeNook.journeyDo("close", 0.0, 0.0, 0.0)); act.render(); act.syncBack() }
 
@@ -81,7 +112,7 @@ internal class Journey(private val act: NookActivity) {
 
     fun load() {
         if (!act.signedIn) return
-        asked = true; loading = true; note = null; act.wait("journey")
+        asked = day(); loading = true; note = null; act.wait("journey")
         val n = ++loads
         ask({ n == loads }, NativeNook::journeyLoad) { r ->
             loading = false
@@ -92,7 +123,7 @@ internal class Journey(private val act: NookActivity) {
     /** 開第幾站；後端記下看到這裡，下次從這站接（沒記成不吵） */
     private fun open(at: Int) {
         j = JSONObject(NativeNook.journeyDo("open", at.toDouble(), 0.0, 0.0))
-        last = null
+        last.clear(); opens++; opening = -1; noLayout = null
         act.scrolledTo.remove(KEY)
         act.render(); act.syncBack()
         ask({ true }, NativeNook::journeyMark) { r -> if (!r.has("error") && shown) j = JSONObject(NativeNook.journeyView()) }
@@ -105,7 +136,7 @@ internal class Journey(private val act: NookActivity) {
         act.refresh()
         ask({ n == sends }, { NativeNook.journeyAnswer(lab, pick, fill) }) { r ->
             sending = null
-            if (r.has("error")) failed[lab] = r.optString("error") else j = JSONObject(NativeNook.journeyView())
+            if (r.has("error")) failed[lab] = r.optString("error") else { j = JSONObject(NativeNook.journeyView()); answered() }
         }
     }
 
@@ -113,7 +144,7 @@ internal class Journey(private val act: NookActivity) {
 
     /** 今天接著哪一站；後端還沒有這塊就不出現 */
     fun today(): View? {
-        if (!asked) load()
+        if (asked != day()) load()
         val t = j?.optJSONObject("today")
         if (t == null) return when {
             note != null -> act.say("journey", note!!) { load(); act.render() }
@@ -137,7 +168,7 @@ internal class Journey(private val act: NookActivity) {
     fun page(): View {
         val v = j!!
         val st = v.optJSONObject("st") ?: JSONObject()
-        // 放得下就兩欄：左邊講解、右邊動手和題目
+        // 放得下就兩欄：左邊講解，右邊動手、跑出來的結果、題目
         val two = act.roomW >= 760
         fun column() = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(16), dp(32)) }
         val left = column()
@@ -150,10 +181,11 @@ internal class Journey(private val act: NookActivity) {
             put(text(name, 13f, col(R.color.muted)), top)
             put(text(s, 15f, col(R.color.fg)), 2)
         }
-        val due = objs(v.optJSONArray("due"))
+        val due = objs(v.optJSONArray("due")).map { d -> act.soft(d.optString("label")) { open(d.optInt("at")) } } +
+            listOfNotNull(v.optJSONObject("own")).map { o -> act.soft(o.optString("label")) { openLabs(o.optString("ex"), o.optString("lab")) } }
         if (due.isNotEmpty()) {
             put(text("上次答錯，今天再考", 13f, col(R.color.muted)), 4)
-            put(act.sideRow(due.map { d -> act.soft(d.optString("label")) { open(d.optInt("at")) } }, 0, 6))
+            put(act.sideRow(due, 0, 6))
         }
         put(text(st.optString("title"), 20f, col(R.color.fg), true), 8)
         put(text(st.optString("one"), 15f, col(R.color.fg)), 4)
@@ -161,6 +193,7 @@ internal class Journey(private val act: NookActivity) {
         part("常聽到、但不對的說法", str(st, "myth"))
         part("先知道", str(st, "note"))
         body = right
+        st.optJSONObject("flow")?.let { f -> FlowCard(f).let { card = it; put(it, 16) }; result(f, ::put) }
         st.optJSONObject("game")?.let { g ->
             head(g.optString("head"))
             put(play(g), 4)
@@ -170,7 +203,9 @@ internal class Journey(private val act: NookActivity) {
             head("故意弄壞一次")
             part("做什麼", str(b, "do"), 6); part("會看到", str(b, "see")); part("怎麼修", str(b, "fix"))
         }
-        body = right
+        // 有後段流程的站右邊已經很長，題目和鈕放左邊
+        val rest = if (st.isNull("flow")) right else left
+        body = rest
         val labs = objs(st.optJSONArray("labs"))
         if (labs.isNotEmpty()) head("題目")
         labs.forEach { put(lab(it), 10) }
@@ -184,7 +219,7 @@ internal class Journey(private val act: NookActivity) {
             })
         }
         part("還沒有的內容", str(st, "missing"), 20)
-        body = right
+        body = rest
         put(act.button("跟 Natasha 討論今天的", true) { NativeNook.journeyAsk()?.let { act.natGo(); act.natSay(it) } }, 24, WRAP_CONTENT)
         str(v, "next")?.let { n -> put(act.soft(n) { open(v.optInt("at") + 1) }, 6, WRAP_CONTENT) }
         val bar = act.topBar(
@@ -211,15 +246,17 @@ internal class Journey(private val act: NookActivity) {
     }
 
     /** 一題：選了（填了）就送後端判，對錯和為什麼寫在底下；答錯可以再答 */
-    private fun lab(l: JSONObject): View = LinearLayout(act).apply {
+    fun lab(l: JSONObject): View = LinearLayout(act).apply {
         orientation = LinearLayout.VERTICAL
         background = act.round(14, act.tone("card")); setPadding(dp(16), dp(14), dp(16), dp(14))
         val id = l.optString("id")
         val told = l.optJSONObject("told")
+        if (told != null) done += id else if (done.remove(id)) { hints -= id; boxes.remove(id) }
         val right = told?.optBoolean("ok") == true
         fun put(x: View, top: Int, w: Int = MATCH_PARENT) = addView(x, LinearLayout.LayoutParams(w, WRAP_CONTENT).apply { topMargin = dp(top) })
         put(text(l.optString("kind"), 13f, col(R.color.muted)), 0)
         put(text(l.optString("q"), 16f, col(R.color.fg), true), 4)
+        str(l, "code")?.let { put(code(it), 8) }
         val options = objs(l.optJSONArray("options"))
         options.forEachIndexed { i, o ->
             val ok = if (o.isNull("mark")) null else o.optBoolean("mark")
@@ -258,6 +295,16 @@ internal class Journey(private val act: NookActivity) {
         }
     }
 
+    /** 找錯題的那段程式：有行號，長行左右捲 */
+    private fun code(s: String) = HorizontalScrollView(act).apply {
+        background = act.round(10, act.tone("sel"))
+        val lines = s.lines()
+        val w = lines.size.toString().length
+        addView(text(lines.withIndex().joinToString("\n") { (i, x) -> "${(i + 1).toString().padStart(w)}  $x" }, 13f, col(R.color.fg)).apply {
+            typeface = Typeface.MONOSPACE; setPadding(dp(12), dp(10), dp(12), dp(10))
+        })
+    }
+
     private fun number(id: String) = EditText(act).apply {
         hint = "填數字"; isSingleLine = true; textSize = 16f; setTextColor(col(R.color.fg)); setHintTextColor(col(R.color.muted))
         inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
@@ -271,6 +318,170 @@ internal class Journey(private val act: NookActivity) {
         b.clearFocus()
         act.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(b.windowToken, 0)
         answer(id, 0, b.text.toString())
+    }
+
+    // ---- 後段流程（同電腦版 chip/flow.rs）：放什麼、怎麼比、停在哪都在 nook_core::flow ----
+
+    private fun flow() = j?.optJSONObject("st")?.optJSONObject("flow")
+
+    /** 連網的一步；回來時同一個帳號、mine 才算。登入過期的登出，其他的錯交給 then */
+    private fun net(what: String, i: Int, mine: () -> Boolean, then: (String?) -> Unit) {
+        val e = epoch
+        act.load.execute {
+            val r = JSONObject(NativeNook.journeyFlow(what, i))
+            act.ui.post {
+                if (e != epoch || act.isDestroyed || !mine()) return@post
+                if (r.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
+                then(str(r, "error"))
+            }
+        }
+    }
+
+    /** 該讀一輪了沒：還沒讀過馬上讀，有在跑隔幾秒讀；看不到這塊（別頁、App 在背景）就停，回來再接 */
+    private fun prepare() {
+        val f = flow() ?: return
+        if (reading || armed || !f.optBoolean("stale") || card?.seen() != true) return
+        if (f.isNull("every")) return read()
+        armed = true
+        val e = epoch
+        act.ui.postDelayed({ if (e == epoch) { armed = false; if (card?.seen() == true) read() } }, f.optLong("every") * 1000)
+    }
+
+    private fun read() {
+        reading = true; readAt = SystemClock.elapsedRealtime()
+        val n = ++reads
+        act.ui.postDelayed({ if (n == reads) card?.late() }, SLOW)
+        net("read", 0, { n == reads }) { bad ->
+            reading = false; card?.late()
+            if (bad != null) return@net
+            val was = flow().toString()
+            j = JSONObject(NativeNook.journeyView())
+            // 沒變就不重排；重排後新的那塊自己接著排下一輪
+            if (flow().toString() == was) prepare() else drawNow()
+        }
+    }
+
+    private fun turn(what: String, v: Double) { j = JSONObject(NativeNook.journeyDo(what, v, 0.0, 0.0)); act.refresh() }
+
+    private fun again() { reads++; reading = false; turn("again", 0.0); prepare() }
+
+    /** run、stop：先在這台記下來（畫面馬上變），再送 */
+    private fun push(what: String) {
+        turn(what, 0.0); act.wait("flow-run")
+        net(what, 0, { true }) { j = JSONObject(NativeNook.journeyView()); drawNow() }
+    }
+
+    private fun layout(i: Int) {
+        opening = i; noLayout = null; look = true; act.wait("flow-layout")
+        val n = ++opens
+        act.refresh()
+        net("shape", i, { n == opens }) { bad ->
+            opening = -1; noLayout = bad
+            // 等的時候自己捲去看別的，就不拉回來
+            look = told?.getGlobalVisibleRect(Rect()) == true
+            last.remove("layout"); j = JSONObject(NativeNook.journeyView())
+            drawNow()
+        }
+    }
+
+    /** 旋鈕、跑、做到哪站 */
+    @SuppressLint("ViewConstructor")
+    private inner class FlowCard(f: JSONObject) : LinearLayout(act) {
+        private val slow = act.button("比平常久，再試一次", false) { again() }.apply { setPadding(0, 0, dp(14), 0); visibility = GONE }
+
+        fun seen() = isAttachedToWindow && windowVisibility == VISIBLE
+        fun late() { slow.visibility = if (reading && SystemClock.elapsedRealtime() - readAt >= SLOW) VISIBLE else GONE }
+
+        override fun onWindowVisibilityChanged(v: Int) { super.onWindowVisibilityChanged(v); if (v == VISIBLE) post { prepare() } }
+
+        private fun put(x: View, top: Int, w: Int = MATCH_PARENT) = addView(x, LayoutParams(w, WRAP_CONTENT).apply { topMargin = dp(top) })
+
+        private fun knob(name: String, what: String, all: JSONArray?) = put(LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(text(name, 13f, col(R.color.muted)), LayoutParams(dp(60), WRAP_CONTENT))
+            addView(act.sideRow(objs(all).map { p -> act.chip(p.optString("label"), p.optBoolean("on")) { turn(what, p.optDouble("value")) } }, 0),
+                LayoutParams(0, WRAP_CONTENT, 1f))
+        }, 0)
+
+        init {
+            orientation = VERTICAL
+            background = act.round(14, act.tone("card")); setPadding(dp(16), dp(14), dp(16), dp(14))
+            put(text("真的跑一次後段流程", 16f, col(R.color.fg), true), 0)
+            put(text(f.optString("how"), 13f, col(R.color.muted)).apply { setPadding(0, 0, 0, dp(6)) }, 4)
+            knob("時脈週期", "clock", f.optJSONArray("clocks"))
+            knob("塞多滿", "util", f.optJSONArray("utils"))
+            val busy = f.optJSONObject("busy")
+            when {
+                busy != null -> {
+                    put(act.soft("取消") { push("stop") }.apply { if (busy.optBoolean("stopping")) { isEnabled = false; alpha = .5f } }, 6, WRAP_CONTENT)
+                    put(text(busy.optString("line"), 15f, col(R.color.fg)), 6)
+                    put(text("", 14f, col(R.color.muted)).apply { text = steps(objs(busy.optJSONArray("steps"))) }, 4)
+                }
+                f.optBoolean("sending") -> put(act.say("flow-run", "送出中…") { again() }.apply { (this as ViewGroup).getChildAt(0).setPadding(0, 0, 0, 0) }, 10)
+                else -> put(act.button("跑一次", true) { push("run") }.apply { if (!f.optBoolean("can")) { isEnabled = false; alpha = .5f } }, 6, WRAP_CONTENT)
+            }
+            put(slow, 4, WRAP_CONTENT); late()
+            str(f, "bad")?.let { put(text(it, 14f, col(R.color.warn)), 8) }
+            if (f.optBoolean("again")) put(act.soft("再試一次") { again() }, 4, WRAP_CONTENT)
+        }
+
+        /** 做完的打勾、正在做的上色 */
+        private fun steps(all: List<JSONObject>) = SpannableStringBuilder().apply {
+            all.forEachIndexed { i, s ->
+                if (i > 0) append("   ")
+                val at = length
+                append((if (s.optString("state") == "done") "✓\u00a0" else "") + s.optString("name"))
+                if (s.optString("state") == "now") {
+                    setSpan(ForegroundColorSpan(col(R.color.accent)), at, length, 0); setSpan(StyleSpan(Typeface.BOLD), at, length, 0)
+                }
+            }
+        }
+    }
+
+    private fun View.show() { if (look) post { look = false; requestRectangleOnScreen(Rect(0, 0, width, height + dp(72))) } }
+
+    /** 這一站跑出來的：停在哪、跟上一次比、圖、版圖 */
+    private fun result(f: JSONObject, put: (View, Int, Int) -> Unit) {
+        fun line(s: String?, size: Float, c: Int, top: Int) { if (s != null) put(text(s, size, col(c)), top, MATCH_PARENT) }
+        fun strs(k: String) = f.optJSONArray(k).let { a -> (0 until (a?.length() ?: 0)).map { a!!.getString(it) } }
+        val was = str(f, "was")
+        put(text(f.optString("now") + (was?.let { "，跟${it}比" } ?: ""), 16f, col(R.color.fg), true), 20, MATCH_PARENT)
+        line(str(f, "stopped"), 15f, R.color.warn, 8)
+        strs("tip").forEach { line(it, 15f, R.color.fg, 8) }
+        line(str(f, "here"), 14f, R.color.muted, 8)
+        val rows = objs(f.optJSONArray("rows"))
+        if (rows.isNotEmpty()) put(table(rows, was != null), 10, MATCH_PARENT)
+        str(f, "pic")?.let { put(Picture(it), 12, MATCH_PARENT) }
+        strs("notes").forEach { line(it, 14f, R.color.muted, 10) }
+        val shapes = objs(f.optJSONArray("shapes")).mapIndexed { i, s -> act.soft(s.optString("label")) { layout(i) } }
+        if (shapes.isNotEmpty()) put(act.sideRow(shapes, 0, 6), 8, MATCH_PARENT)
+        told = when {
+            opening >= 0 -> act.say("flow-layout", "打開中…") { layout(opening) }.apply { (this as ViewGroup).getChildAt(0).setPadding(0, 0, 0, 0) }
+            noLayout != null -> text(noLayout!!, 14f, col(R.color.warn))
+            else -> null
+        }?.also { put(it, 6, MATCH_PARENT); it.show() }
+        str(f, "layout")?.let { t ->
+            line(t, 13f, R.color.muted, 8)
+            put(Picture("layout").apply { contentDescription = t }, 4, MATCH_PARENT)
+        }
+    }
+
+    /** 這次、之前、差多少 */
+    private fun table(rows: List<JSONObject>, two: Boolean): View = LinearLayout(act).apply {
+        orientation = LinearLayout.VERTICAL
+        fun row(name: String, cells: List<Pair<String, Int>>, size: Float, bold: Boolean) = addView(LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(6), 0, dp(6))
+            addView(text(name, size, col(if (bold) R.color.fg else R.color.muted)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            cells.forEachIndexed { i, (s, c) ->
+                addView(text(s, size, col(c), bold && i == 0).apply { gravity = Gravity.END }, LinearLayout.LayoutParams(dp(if (i == 2) 60 else 84), WRAP_CONTENT))
+            }
+        })
+        if (two) row("", listOf("這次", "之前", "差").map { it to R.color.muted }, 13f, false)
+        rows.forEach { r ->
+            addView(View(act).apply { setBackgroundColor(act.tone("sel")) }, LinearLayout.LayoutParams(MATCH_PARENT, 1))
+            val old = if (two) listOf((str(r, "was") ?: "") to R.color.muted, (str(r, "diff") ?: "") to R.color.fg) else listOf()
+            row(r.optString("name"), listOf(r.optString("now") to R.color.fg) + old, 14f, true)
+        }
     }
 
     // ---- 動手的兩塊 ----
@@ -315,8 +526,8 @@ internal class Journey(private val act: NookActivity) {
         init {
             adjustViewBounds = true; minimumHeight = dp(120)
             setBackgroundColor(Chip.BG)
-            contentDescription = "找路的圖"
-            last?.takeIf { it.first == kind }?.let { setImageBitmap(it.second) }
+            contentDescription = when (kind) { "path" -> "最慢的一條路"; "clock" -> "時脈樹"; "jam" -> "擁擠圖"; "layout" -> "版圖"; else -> "找路的圖" }
+            last[kind]?.let { setImageBitmap(it) }
             val d = act.resources.displayMetrics.density.toDouble()
             val tap = GestureDetector(act, object : GestureDetector.SimpleOnGestureListener() {
                 override fun onDown(e: MotionEvent) = true
@@ -332,7 +543,7 @@ internal class Journey(private val act: NookActivity) {
             draw.execute {
                 if (n != asks) return@execute
                 val b = NativeNook.journeyPicture(kind, w, d)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) } ?: return@execute
-                act.ui.post { if (e == epoch && n == asks && !act.isDestroyed) { last = kind to b; setImageBitmap(b) } }
+                act.ui.post { if (e == epoch && n == asks && !act.isDestroyed) { last[kind] = b; setImageBitmap(b); if (kind == "layout") show() } }
             }
         }
 
@@ -342,5 +553,9 @@ internal class Journey(private val act: NookActivity) {
         }
     }
 
-    private companion object { const val KEY = "旅程" }
+    private companion object {
+        const val KEY = "旅程"
+        /** 讀一輪多久算久（同 act.say） */
+        const val SLOW = 8000L
+    }
 }

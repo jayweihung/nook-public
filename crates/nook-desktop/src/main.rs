@@ -2062,6 +2062,7 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        voice::frame();
         self.wiki_src_input(window, cx);
         let t = theme::tokens(window);
         let view_w = theme::unpx(window.viewport_size().width);

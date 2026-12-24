@@ -1,17 +1,18 @@
-//! 按住說話錄音、念稿播放（cpal：Mac CoreAudio、Windows WASAPI）。音訊串流不能跨執行緒，各自一條執行緒擁有它。
+//! 說話鍵錄音（按住說，或按一下、講完自己停）、念稿播放（cpal：Mac CoreAudio、Windows WASAPI）。音訊串流不能跨執行緒，各自一條執行緒擁有它。
 //! 錄音最長 60 秒，轉 16kHz 單聲道交給 `nook_core::natasha::wav`；念稿一句一句拿 audio/L16，邊收邊播，
 //! 播放中的音量（RMS）給人物的嘴。
 
 use std::collections::VecDeque;
 use std::io::Read;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 use nook_core::api::{ApiError, Client};
+use nook_core::ear::{Ear, Heard};
 use nook_core::natasha::{self, RECORD_MAX_S};
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -58,48 +59,117 @@ fn input_stream(
     Ok((stream, rate, ch))
 }
 
-/// 錄音中：`stop` 拿 16kHz 單聲道，丟掉就不送
+/// 畫面畫到第幾次：[`Recorder::seen`] 用來知道說話鍵還在不在畫面上
+static FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// 開始畫整個畫面時叫
+pub fn frame() {
+    FRAME.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 比這快就放開的算按一下：接著聽，講完自己停
+const TAP: Duration = Duration::from_millis(350);
+
+/// 錄音中：`finish` 拿 16kHz 單聲道，丟掉就不送
 pub struct Recorder {
-    stop: mpsc::Sender<bool>,
+    stop: mpsc::Sender<()>,
     done: mpsc::Receiver<Result<Vec<i16>, String>>,
+    since: Instant,
+    /// 只按了一下：講完自己停
+    free: Arc<AtomicBool>,
+    /// 該停了：講完、一直沒人講話、麥克風開不了
+    over: Arc<AtomicBool>,
+    seen: AtomicU64,
 }
 
 impl Recorder {
     pub fn start() -> Recorder {
-        let (stop, wait) = mpsc::channel::<bool>();
+        let (stop, wait) = mpsc::channel::<()>();
         let (tx, done) = mpsc::channel();
+        let (free, over): (Arc<AtomicBool>, Arc<AtomicBool>) = Default::default();
+        let (tapped, end) = (free.clone(), over.clone());
         std::thread::spawn(move || {
             let buf = Arc::new(Mutex::new(Vec::new()));
             let got = input_stream(buf.clone(), Arc::new(AtomicUsize::new(0))).map(
                 |(stream, rate, ch)| {
-                    // 放開（或 60 秒到）才停
-                    let keep = wait
-                        .recv_timeout(Duration::from_secs(RECORD_MAX_S as u64))
-                        .unwrap_or(true);
+                    // 放開（或 60 秒到、不要了）才停；一邊聽講完了沒
+                    let until = Instant::now() + Duration::from_secs(RECORD_MAX_S as u64);
+                    let (mut ear, mut at) = (Ear::default(), 0);
+                    while wait.recv_timeout(Duration::from_millis(100))
+                        == Err(mpsc::RecvTimeoutError::Timeout)
+                        && Instant::now() < until
+                    {
+                        let new = {
+                            let b = lock(&buf);
+                            let to = b.len() - b.len() % ch.max(1);
+                            natasha::to_listen(&b[std::mem::replace(&mut at, to)..to], rate, ch)
+                        };
+                        if matches!(ear.hear(&new), Heard::Done | Heard::Nobody) {
+                            end.store(true, Ordering::Relaxed);
+                        }
+                    }
                     drop(stream);
                     let b = std::mem::take(&mut *lock(&buf));
-                    if keep {
-                        natasha::to_listen(&b, rate, ch)
-                    } else {
-                        Vec::new()
+                    let mut s = natasha::to_listen(&b, rate, ch);
+                    if tapped.load(Ordering::Relaxed) {
+                        let r = ear.span(s.len());
+                        // 他自己再按一下送的：聲音小到沒算成開口，也整段送去聽寫
+                        if !r.is_empty() || end.load(Ordering::Relaxed) {
+                            s = s[r].to_vec();
+                        }
                     }
+                    s
                 },
             );
+            end.store(true, Ordering::Relaxed);
             let _ = tx.send(got);
         });
-        Recorder { stop, done }
+        Recorder {
+            stop,
+            done,
+            since: Instant::now(),
+            free,
+            over,
+            seen: AtomicU64::new(FRAME.load(Ordering::Relaxed)),
+        }
     }
 
-    /// 放開了：停錄、拿聲音（太短的當沒說）
+    /// 放開說話鍵：只按了一下就接著聽（回 true），不然該送了
+    pub fn let_go(&self) -> bool {
+        let tap = self.since.elapsed() < TAP;
+        self.free.fetch_or(tap, Ordering::Relaxed) || tap
+    }
+
+    /// 按一下的那種，在等講完
+    pub fn free(&self) -> bool {
+        self.free.load(Ordering::Relaxed)
+    }
+
+    pub fn over(&self) -> bool {
+        self.over.load(Ordering::Relaxed)
+    }
+
+    /// 說話鍵畫出來了
+    pub fn seen(&self) {
+        self.seen
+            .store(FRAME.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    /// 最近一次畫的畫面上沒有說話鍵（換頁、收起來）：麥克風不能還開著
+    pub fn hidden(&self) -> bool {
+        self.seen.load(Ordering::Relaxed) < FRAME.load(Ordering::Relaxed)
+    }
+
+    /// 停錄、拿聲音（太短的當沒說）
     pub fn finish(self) -> Result<Vec<i16>, String> {
-        let _ = self.stop.send(true);
+        let _ = self.stop.send(());
         let s = self
             .done
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "麥克風沒回應".to_string())??;
         // 不到 0.3 秒多半是誤按
         if s.len() < natasha::LISTEN_RATE as usize * 3 / 10 {
-            return Err("太短了，按住說完再放開".into());
+            return Err("沒聽到聲音，再說一次".into());
         }
         Ok(s)
     }

@@ -59,7 +59,7 @@ pub(crate) struct Examples {
 
 impl Examples {
     /// 拿過完整內容的先用，沒有用清單上的摘要
-    fn get(&self, id: &str) -> Option<&Example> {
+    pub(super) fn get(&self, id: &str) -> Option<&Example> {
         self.full.get(id).or_else(|| self.browse.find(id))
     }
 
@@ -84,6 +84,22 @@ impl Root {
         let x = e.get(e.pick.as_deref()?)?;
         let moved = !x.is_summary() && x.design.is_some() && x.design != self.chip.sim.pick;
         (!moved).then_some(x)
+    }
+
+    /// 開著的這個檔是哪個範例的（從範例打開過才認得）
+    pub(super) fn ex_of(&self, path: &Path) -> Option<&Example> {
+        let e = &self.chip.ex;
+        e.get(e.shown.get(path)?)
+    }
+
+    /// 正在下載範例的檔
+    pub(super) fn ex_busy(&self) -> bool {
+        self.chip.ex.fetching.is_some()
+    }
+
+    /// 拿到一個範例的完整內容
+    pub(super) fn ex_keep(&mut self, x: Example) {
+        self.chip.ex.full.insert(x.id.clone(), x);
     }
 
     /// 左欄點開的範例底下現在畫著這個設計的模擬
@@ -940,8 +956,7 @@ impl Root {
 
     /// 開著範例的檔時，這個範例有檔的每一步，照五步的順序（分頁列用）；不是從範例開的給空的
     pub(super) fn ex_step_tabs(&self, path: &Path) -> Vec<(SharedString, Tab)> {
-        let e = &self.chip.ex;
-        let Some(x) = e.shown.get(path).and_then(|id| e.get(id)) else {
+        let Some(x) = self.ex_of(path) else {
             return Vec::new();
         };
         let name = path.file_name().unwrap_or_default().to_string_lossy();

@@ -343,12 +343,17 @@ impl Root {
         Some(bar.view(t, cx).into_any_element())
     }
 
-    /// 按住說話舉手：老師先停下來，才不會錄進去
+    /// 說話鍵舉手：老師先停下來，才不會錄進去
     fn hand_talk_down(&mut self, cx: &mut Context<Self>) {
         if let Some(s) = (self.classroom.seat.as_mut()).filter(|s| s.hand_hearing) {
             s.hand_hearing = false;
             s.hand_hears = next_hear();
             return cx.notify();
+        }
+        // 再按一下：不等安靜，現在就送
+        let free = |s: &Seat| s.hand_rec.as_ref().is_some_and(Recorder::free);
+        if self.classroom.seat.as_ref().is_some_and(free) {
+            return self.hand_talk_up(cx);
         }
         let busy = |s: &Seat| s.hand_rec.is_some() || s.hand.asking;
         if self.api.is_none() || self.classroom.seat.as_ref().is_none_or(busy) {
@@ -363,7 +368,24 @@ impl Root {
         cx.notify();
     }
 
-    /// 放開：聽寫完直接送給老師；聽的時候翻了張就不送
+    /// 放開說話鍵：同 [`Self::natasha_talk_go`]
+    fn hand_talk_go(&mut self, cx: &mut Context<Self>) {
+        let rec = (self.classroom.seat.as_ref()).and_then(|s| s.hand_rec.as_ref());
+        match rec {
+            Some(rec) if rec.free() => {}
+            Some(rec) if rec.let_go() => {
+                cx.notify();
+                self.talk_wait(
+                    |r| r.classroom.seat.as_mut().map(|s| &mut s.hand_rec),
+                    Self::hand_talk_up,
+                    cx,
+                );
+            }
+            _ => self.hand_talk_up(cx),
+        }
+    }
+
+    /// 停錄：聽寫完直接送給老師；聽的時候翻了張就不送
     fn hand_talk_up(&mut self, cx: &mut Context<Self>) {
         let (Some(api), Some(s)) = (self.api.clone(), self.classroom.seat.as_mut()) else {
             return;
@@ -493,20 +515,23 @@ impl Root {
                     })),
             );
         }
-        let talk = talk_pill("hand-talk", s.hand_rec.is_some(), s.hand_hearing, t)
+        let talk = talk_pill("hand-talk", s.hand_rec.as_ref(), s.hand_hearing, t)
             .when(h.asking, |d| d.opacity(0.5))
-            .tooltip(|w, cx| Tooltip::new("按住滑鼠問老師，放開送出；老師會先停下來").build(w, cx))
+            .tooltip(|w, cx| {
+                Tooltip::new("按一下問老師，講完自動送出；也可以按住說、放開送出。老師會先停下來")
+                    .build(w, cx)
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|r, _, _, cx| r.hand_talk_down(cx)),
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|r, _, _, cx| r.hand_talk_up(cx)),
+                cx.listener(|r, _, _, cx| r.hand_talk_go(cx)),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|r, _, _, cx| r.hand_talk_up(cx)),
+                cx.listener(|r, _, _, cx| r.hand_talk_go(cx)),
             );
         d = match &s.hand_q {
             None => d.child(

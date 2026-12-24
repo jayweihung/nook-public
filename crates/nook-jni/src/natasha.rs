@@ -6,10 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use jni::objects::{JByteArray, JClass, JLongArray, JString};
-use jni::sys::{jbyteArray, jint, jlong, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 use nook_core::api::ApiError;
 use nook_core::avatar_file;
+use nook_core::ear::Ear;
 use nook_core::natasha::{
     self, BookAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
 };
@@ -241,8 +242,9 @@ pub fn chat(here: &str) -> Value {
     }
 }
 
-/// 說一句：`{"job":…|null}`（null：她現在排不進去，下次醒來才回）。pictures 是 [`send_picture`] 拿到的 id
-pub fn say(text: &str, here: &str, pictures: &[i64]) -> Value {
+/// 說一句：`{"job":…|null}`（null：她現在排不進去，下次醒來才回）。pictures 是 [`send_picture`] 拿到的 id；
+/// spoken：用講的、等著聽，她先回一句短的
+pub fn say(text: &str, here: &str, pictures: &[i64], spoken: bool) -> Value {
     let text = text.trim();
     if text.is_empty() {
         return fail("沒有字");
@@ -255,7 +257,7 @@ pub fn say(text: &str, here: &str, pictures: &[i64]) -> Value {
     if let Some(b) = open().as_mut() {
         b.selection = None;
     }
-    match api().and_then(|a| a.say(text, seen, pictures)) {
+    match api().and_then(|a| a.say(text, seen, pictures, spoken)) {
         Ok(s) => json!({ "job": s.job }),
         Err(e) => api_err(e),
     }
@@ -321,16 +323,35 @@ pub fn interrupt(job: Option<i64>) -> Option<Value> {
     api().and_then(|a| a.interrupt(job)).err().map(api_err)
 }
 
+/// 按一下說話的那一句：聽到哪了
+static EAR: Mutex<Option<Ear>> = Mutex::new(None);
+
+fn samples(pcm: &[u8]) -> Vec<i16> {
+    let b = pcm.as_chunks::<2>().0.iter();
+    b.map(|b| i16::from_le_bytes(*b)).collect()
+}
+
+/// 錄音中，一段一段給（start：新的一句）：0 還沒開口、1 在講、2 講完了、3 一直沒人講話
+pub fn hear(pcm: &[u8], start: bool) -> i32 {
+    let mut ear = EAR.lock().unwrap_or_else(|e| e.into_inner());
+    if start {
+        *ear = None;
+    }
+    ear.get_or_insert_with(Ear::default).hear(&samples(pcm)) as i32
+}
+
+/// 整段錄音裡有人講話的那一段是第幾到第幾個 byte；沒人講話兩個一樣
+pub fn heard(pcm: &[u8]) -> (usize, usize) {
+    let ear = EAR.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let r = ear.map_or(0..0, |e| e.span(pcm.len() / 2));
+    (r.start * 2, r.end * 2)
+}
+
 /// 聽寫：16kHz 單聲道 s16le → `{"text"}`
 pub fn listen(pcm: &[u8]) -> Value {
-    let samples: Vec<i16> = pcm
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|b| i16::from_le_bytes(*b))
-        .collect();
+    let samples = samples(pcm);
     if samples.len() < natasha::LISTEN_RATE as usize * 3 / 10 {
-        return fail("太短了，按住再說");
+        return fail("沒聽到聲音，再說一次");
     }
     match api().and_then(|a| a.listen(&natasha::wav(&samples))) {
         Ok(t) if t.trim().is_empty() => fail("沒聽到字，再說一次"),
@@ -477,12 +498,13 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaSay<'l>(
     t: JString<'l>,
     here: JString<'l>,
     pictures: JLongArray<'l>,
+    spoken: jboolean,
 ) -> jstring {
     call(env, |env| {
         let (t, here) = (string(env, &t)?, string(env, &here)?);
         let mut ids = vec![0; env.get_array_length(&pictures)? as usize];
         env.get_long_array_region(&pictures, 0, &mut ids)?;
-        Ok(text(say(&t, &here, &ids)))
+        Ok(text(say(&t, &here, &ids, spoken != 0)))
     })
 }
 
@@ -540,6 +562,33 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaInterrupt<'l>(
 ) -> jstring {
     call(env, |_| {
         Ok(interrupt((job >= 0).then_some(job)).and_then(text))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_voiceHear<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    pcm: JByteArray<'l>,
+    len: jint,
+    start: jboolean,
+) -> jint {
+    guard(&mut env, 0, |env| {
+        let b = env.convert_byte_array(&pcm)?;
+        Ok(hear(&b[..b.len().min(len.max(0) as usize)], start != 0))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_voiceCut<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    pcm: JByteArray<'l>,
+) -> jbyteArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let b = env.convert_byte_array(&pcm)?;
+        let (a, z) = heard(&b);
+        Ok(env.byte_array_from_slice(&b[a..z])?.into_raw())
     })
 }
 
@@ -757,9 +806,33 @@ mod tests {
             json!({"screen":"reader","book":{"id":7,"cfi":"epubcfi(/6/4)","selection":"選的字"}})
         );
         // 送出一句後選字就清掉（沒登入也一樣）
-        say("這段在講什麼", r#"{"screen":"reader"}"#, &[]);
+        say("這段在講什麼", r#"{"screen":"reader"}"#, &[], false);
         assert_eq!(open().as_ref().unwrap().selection, None);
         *open() = None;
+    }
+
+    /// 一段一段聽：講完回 2，切出來的只有講話那段；下一句重來
+    #[test]
+    fn hears_the_end() {
+        let _g = crate::test_global();
+        let loud = |n: usize| (0..n).flat_map(|i| [0, if i / 20 % 2 == 0 { 40 } else { 216 }]);
+        let mut pcm = vec![0u8; 32_000];
+        pcm.extend(loud(16_000));
+        pcm.extend(vec![0u8; 64_000]);
+        let mut said = Vec::new();
+        for (i, c) in pcm.chunks(3_200).enumerate() {
+            said.push(hear(c, i == 0));
+        }
+        assert_eq!((said[0], *said.last().unwrap()), (0, 2));
+        assert!(said.contains(&1));
+        let (a, z) = heard(&pcm);
+        assert!(
+            (18_000..32_000).contains(&a) && (64_000..76_000).contains(&z),
+            "{a} {z}"
+        );
+        assert_eq!(heard(&pcm), (0, 0), "拿過就沒了");
+        assert_eq!(hear(&[0; 3_200], true), 0);
+        forget();
     }
 
     #[test]
@@ -767,6 +840,6 @@ mod tests {
         assert!(listen(&[0u8; 100])["error"]
             .as_str()
             .unwrap()
-            .contains("太短"));
+            .contains("沒聽到"));
     }
 }

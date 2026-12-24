@@ -189,7 +189,7 @@ internal class Lesson(private val act: NookActivity) {
     fun pause() {
         front = false
         film?.dismiss()
-        micUp(true)
+        micDrop()
         quiet(save, again, poll, talk, handTick)
         hush()
         if (shown) net.execute { NativeNook.lessonSync(true) }
@@ -348,13 +348,21 @@ internal class Lesson(private val act: NookActivity) {
 
     private fun micDown() {
         if (hearing) { hears++; hearing = false; return drawMic() }
+        if (rec?.free == true) return micUp(false) // 再按一下：現在就送
         if (rec != null || j?.optJSONObject("hand")?.optBoolean("asking") != false) return
         if (!act.micReady()) return act.toast(MIC_ASK)
         hold() // 老師先停，才不會錄進去
         recCancel = false
-        rec = Recorder(act.audio)
+        rec = Recorder(act.audio) { r, why -> act.ui.post { if (rec === r) { micUp(why != null); why?.let(act::toast) } } }
         drawMic()
     }
+
+    private fun micTap() { rec?.letGo(); drawMic() }
+
+    /** 看不到說話鍵了：關麥克風，錄到的不送 */
+    internal fun micDrop() = micUp(true)
+    /** 畫面重建後說話鍵還在不在 */
+    internal fun micSeen() { if (handMic?.isAttachedToWindow != true) micDrop() }
 
     /** 放開：聽寫完直接送給老師；聽的時候翻了張就不送 */
     private fun micUp(cancel: Boolean) {
@@ -383,7 +391,7 @@ internal class Lesson(private val act: NookActivity) {
     private fun drawMic() {
         val on = rec != null
         handMic?.apply {
-            text = when { on && recCancel -> "放開取消"; on -> "放開送出"; hearing -> "聽寫中 · 取消"; else -> "按住說話" }
+            text = when { rec?.free == true -> "講完自動送出"; on && recCancel -> "放開取消"; on -> "放開送出"; hearing -> "聽寫中 · 取消"; else -> "說話" }
             setTextColor(col(if (on) R.color.accent else R.color.muted))
         }
     }
@@ -470,8 +478,8 @@ internal class Lesson(private val act: NookActivity) {
                 gravity = Gravity.CENTER
                 minHeight = dp(48); minWidth = dp(48)
                 setPadding(dp(8), 0, dp(8), 0)
-                contentDescription = "按住說話問老師，放開送出，往上滑取消"
-                act.onHold(this, ::micDown, { c -> if (rec != null && c != recCancel) { recCancel = c; drawMic() } }) { micUp(it || recCancel) }
+                contentDescription = "按一下問老師，講完自動送出；也可以按住說、放開送出，往上滑取消"
+                act.onHold(this, ::micDown, { c -> if (rec != null && c != recCancel) { recCancel = c; drawMic() } }, ::micTap) { micUp(it || recCancel) }
             }.also(::addView)
             addView(act.button("送出", true) { askTyped() }.also { handGo = it })
         }
@@ -613,6 +621,7 @@ internal class Lesson(private val act: NookActivity) {
         if (fresh && spin?.second == null) spin = null
         if (fresh) askPics.clear()
         drawnAt = at; main = null; words = null; ctl = null; handBox = null; answerBox = null; handGo = null; handMic = null
+        if (rec != null) act.ui.post { micSeen() } // 這張沒有舉手區就關
         h.removeAllViews()
         val head = top(v)
         // 進度沒存到：放在底部那條上面，捲到哪都看得到

@@ -81,7 +81,8 @@ fn fs_main(o: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32>
     let s = clamp((dot(n, g.light.xyz) + m.params.x - (-1.0 + toony)) / max(2.0 - 2.0 * toony, 1e-4), 0.0, 1.0);
     // MToon 1.0：暗面顏色 = shadeColorFactor × shadeMultiplyTexture（沒有貼圖是白）
     let shade = textureSample(shade_tex, samp, o.uv).rgb * m.shade.rgb;
-    var rgb = min(mix(shade, lit.rgb, s) * 0.9 + lit.rgb * 0.18, vec3<f32>(1.0));
+    // 兩項加起來是 1：亮面就是貼圖的顏色，不過曝
+    var rgb = min(mix(shade, lit.rgb, s) * 0.85 + lit.rgb * 0.15, vec3<f32>(1.0));
     // 黑鐵鍋這種幾乎全黑的道具看不出形狀：只在黑的地方照受光角度補灰，再加一圈亮邊（鏡頭沿 -z 看）
     let dark = clamp(1.0 - dot(lit.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) / 0.08, 0.0, 1.0) * m.params.w;
     let edge = 1.0 - min(abs(n.z), 1.0);
