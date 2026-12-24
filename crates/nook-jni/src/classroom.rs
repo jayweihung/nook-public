@@ -360,7 +360,8 @@ fn map(a: &Active, g: Option<&Gaps>, width: f32) -> Value {
     })
 }
 
-/// tutor 是 null：整頁（三支都拿，再加 [`needs`]、[`talks`]、[`suggest`]，這三個拿不到就沒有）；不然是那位老師的課程地圖
+/// tutor 是 null：整頁（名冊、課程、進行中三支一起拿；想學的、討論結論、建議的書另外由 [`extras`] 補，不擋整頁）；
+/// 不然是那位老師的課程地圖
 pub fn classroom(tutor: Option<&str>, width: f32) -> Value {
     let got = api().and_then(|a| match tutor {
         // 缺口帳拿不到就不畫那幾塊，地圖照樣出來
@@ -371,18 +372,49 @@ pub fn classroom(tutor: Option<&str>, width: f32) -> Value {
             Ok(v)
         }
         None => std::thread::scope(|s| {
-            let n = s.spawn(|| a.needs().unwrap_or_default());
-            let k = s.spawn(|| a.talks().unwrap_or_default());
-            let b = s.spawn(|| a.suggested_books().unwrap_or_default());
-            let r = a.tutor_roster()?;
-            let mut v = page(&r, &a.tutor_courses()?, &a.tutor_courses_mine()?);
-            v["needs"] = json!(needs(&r, &n.join().unwrap_or_default()));
-            v["talks"] = json!(talks(&k.join().unwrap_or_default()));
-            v["suggest"] = suggest(&r, &b.join().unwrap_or_default());
-            Ok(v)
+            let c = s.spawn(|| a.tutor_courses());
+            let m = s.spawn(|| a.tutor_courses_mine());
+            let r = a.tutor_roster();
+            let (c, m) = (
+                c.join().expect("拿課程的執行緒"),
+                m.join().expect("拿進行中的執行緒"),
+            );
+            Ok(page(&r?, &c?, &m?))
         }),
     });
     got.unwrap_or_else(err)
+}
+
+/// 整頁出來之後才補的三塊：[`needs`]、[`talks`]、[`suggest`]。拿不到的那塊不放（畫面留著原本的）。
+/// 建議的書那支連每位老師的最新一堂一起回，又大又慢：跟整頁一起等的話，手機會一直停在「讀取中」（#910）
+pub fn extras() -> Value {
+    let Ok(a) = api() else { return json!({}) };
+    let (r, n, k, b) = std::thread::scope(|s| {
+        let n = s.spawn(|| a.needs());
+        let k = s.spawn(|| a.talks());
+        let b = s.spawn(|| a.suggested_books());
+        (a.tutor_roster(), n.join(), k.join(), b.join())
+    });
+    let mut v = json!({});
+    let Ok(r) = r else { return v };
+    if let Ok(Ok(n)) = n {
+        v["needs"] = json!(needs(&r, &n));
+    }
+    if let Ok(Ok(k)) = k {
+        v["talks"] = json!(talks(&k));
+    }
+    if let Ok(Ok(b)) = b {
+        v["suggest"] = suggest(&r, &b);
+    }
+    v
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_classroomExtras<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(extras())))
 }
 
 #[no_mangle]

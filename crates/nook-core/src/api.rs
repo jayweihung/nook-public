@@ -17,6 +17,10 @@ use ureq::Body;
 pub const MAX_BOOK_BYTES: u64 = 300 * 1024 * 1024;
 /// 大檔整段收完的上限：300MB 在 2 小時內＝每秒約 42KB，慢的手機網路也下得完；斷在半路也不會永遠等
 pub(crate) const BIG_BODY: Duration = Duration::from_secs(2 * 3600);
+/// 沒另外寫的，內容整段收完的上限
+const BODY: Duration = Duration::from_secs(15 * 60);
+/// JSON 整段收完的上限：卡在半路就當斷線重拿，畫面才不會一直「讀取中」
+const JSON_BODY: Duration = Duration::from_secs(60);
 /// 縮圖下載上限
 const MAX_THUMB_BYTES: u64 = 10 * 1024 * 1024;
 /// YouTube 縮圖（mqdefault 約 10 KB）
@@ -841,7 +845,7 @@ impl Client {
             .timeout_recv_response(Some(Duration::from_secs(30)))
             // body 收到一半斷線（睡眠、換 Wi-Fi、對方沒送 RST）會一直等：給個上限，畫面才不會永遠「載入中」。
             // 大檔（書、安裝檔、波形）走 get_big 另給 BIG_BODY
-            .timeout_recv_body(Some(Duration::from_secs(15 * 60)))
+            .timeout_recv_body(Some(BODY))
             .build()
             .into();
         Ok(Client {
@@ -1292,12 +1296,25 @@ impl Client {
     }
 
     pub(crate) fn get(&self, path: &str, query: &[(&str, String)]) -> Result<Response<Body>> {
+        self.get_in(path, query, BODY)
+    }
+
+    /// `body`：內容整段收完最多等多久
+    fn get_in(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        body: Duration,
+    ) -> Result<Response<Body>> {
         let auth = self.bearer()?;
         check(again(|| {
             self.agent
                 .get(self.url(path))
                 .header("Authorization", &auth)
                 .query_pairs(query.iter().map(|(k, v)| (*k, v.as_str())))
+                .config()
+                .timeout_recv_body(Some(body))
+                .build()
                 .call()
         })?)
     }
@@ -1307,13 +1324,16 @@ impl Client {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T> {
-        match self.get(path, query)?.body_mut().read_json() {
+        match self.get_in(path, query, JSON_BODY)?.body_mut().read_json() {
             // 內容收到一半才斷：整個重拿一次
             Err(ureq::Error::Io(_)) => {}
             Err(ureq::Error::Json(e)) if e.is_io() => {}
             r => return Ok(r?),
         }
-        Ok(self.get(path, query)?.body_mut().read_json()?)
+        Ok(self
+            .get_in(path, query, JSON_BODY)?
+            .body_mut()
+            .read_json()?)
     }
 }
 

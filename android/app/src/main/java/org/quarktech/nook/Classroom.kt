@@ -28,8 +28,12 @@ import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
+
+/** 整頁出來之後才補的幾塊（NativeNook.classroomExtras） */
+private val EXTRAS = listOf("needs", "talks", "suggest")
 
 /**
  * 教室頁（#553，同桌面 classroom.rs）：進行中、各學院的老師、選一位看他的主題線和課程地圖（只讀）；按「上課」進 [Lesson]。
@@ -38,6 +42,13 @@ import kotlin.math.roundToInt
 internal class Classroom(private val act: NookActivity) {
     // 三支一起拿要好幾秒：自己一條，不擋書的那條 net
     private val net = Executors.newSingleThreadExecutor { Thread(it, "nook-class") }
+    /** 比較慢的（[put] 補的那幾塊、書單）：不排在 net 前面擋地圖和按鈕 */
+    private val slow = Executors.newSingleThreadExecutor { Thread(it, "nook-class-slow") }
+    /** 整頁拿到第幾次：同 [extras]；late＝這次等超過 8 秒，給「再試一次」 */
+    private var loads = 0
+    private var late = false
+    /** [EXTRAS] 拿到第幾次：只收最後一次的；登出也加一 */
+    private var extras = 0
     private var j: JSONObject? = null
     private var note: String? = null
     private var loading = false
@@ -126,14 +137,14 @@ internal class Classroom(private val act: NookActivity) {
     private fun objs(a: JSONArray?): List<JSONObject> = a?.let { (0 until it.length()).map(it::getJSONObject) } ?: emptyList()
     private fun arrs(a: JSONArray): List<JSONArray> = (0 until a.length()).map(a::getJSONArray)
 
-    fun reset() { epoch++; j = null; note = null; loading = false; tutor = null; map = null; mapNote = null; want = null; open = null; kind = null; section = null; picking = false; said = null; noDraft(); noBulk(); findBusy = false; findSaid = emptyList(); findAll = false; noBooks(); noSkip(); noGame(); bookBusy = null; needsAll = false; talksAll = false; talk = null; lesson.reset() }
-    fun destroy() { net.shutdown(); lesson.destroy() }
+    fun reset() { epoch++; extras++; loads++; j = null; note = null; loading = false; late = false; tutor = null; map = null; mapNote = null; want = null; open = null; kind = null; section = null; picking = false; said = null; noDraft(); noBulk(); findBusy = false; findSaid = emptyList(); findAll = false; noBooks(); noSkip(); noGame(); bookBusy = null; needsAll = false; talksAll = false; talk = null; lesson.reset() }
+    fun destroy() { net.shutdown(); slow.shutdown(); lesson.destroy() }
 
-    private fun ask(id: String?, width: Int, done: (JSONObject) -> Unit) = call({ NativeNook.classroom(id, width.toFloat()) }, done)
+    private fun ask(id: String?, width: Int, done: (JSONObject) -> Unit) = call({ NativeNook.classroom(id, width.toFloat()) }, done = done)
 
-    private fun call(get: () -> String, done: (JSONObject) -> Unit) {
+    private fun call(get: () -> String, on: Executor = net, done: (JSONObject) -> Unit) {
         val e = epoch
-        net.execute {
+        on.execute {
             val got = JSONObject(get())
             act.ui.post {
                 if (act.isDestroyed || e != epoch || !act.signedIn) return@post
@@ -142,15 +153,53 @@ internal class Classroom(private val act: NookActivity) {
         }
     }
 
-    private fun load() {
-        if (loading) return
-        loading = true; note = null; booksFor = null; fill()
-        ask(null, 0) {
-            loading = false
-            if (it.has("error")) { note = it.optString("error"); return@ask }
-            j = it; map = null; open = null
+    /** again：等太久按了「再試一次」，不等上一次了（它晚到就丟掉） */
+    private fun load(again: Boolean = false) {
+        if (loading && !again) return
+        val n = ++loads
+        loading = true; late = false; note = null; booksFor = null; fill()
+        act.ui.postDelayed({ if (n == loads && loading && !act.isDestroyed) { late = true; fill() } }, 8_000)
+        // 每次自己一條：上一次卡著，這次也照樣送出去
+        call({ NativeNook.classroom(null, 0f) }, { Thread(it, "nook-class-load").start() }) {
+            if (n != loads) return@call
+            loading = false; late = false
+            if (it.has("error")) { note = it.optString("error"); return@call }
+            put(it); map = null; open = null
             if (tutor == null) tutor = act.str(it, "first")
         }
+    }
+
+    /** 換上新的整頁。想學的、討論結論、建議的書另外拿，慢了也不擋這一頁；還沒到就留著原本的 */
+    private fun put(p: JSONObject) {
+        j?.let { old -> for (k in EXTRAS) if (!p.has(k) && old.has(k)) p.put(k, old.get(k)) }
+        j = p
+        val n = ++extras
+        slow.execute {
+            val got = JSONObject(NativeNook.classroomExtras())
+            act.ui.post {
+                val now = j
+                if (act.isDestroyed || n != extras || now == null) return@post
+                val new = EXTRAS.filter { got.has(it) && "${got.get(it)}" != "${now.opt(it)}" }
+                if (new.isEmpty()) return@post
+                new.forEach { now.put(it, got.get(it)) }
+                still { fill() }
+            }
+        }
+    }
+
+    /** 上面多出一塊時，正在看的那段不要被推走（在最上面就不動，新的那塊看得到） */
+    private fun still(draw: () -> Unit) {
+        val p = page; val b = box
+        fun top() = b?.findViewWithTag<View>("tutor")?.top
+        val was = top()
+        draw()
+        if (p == null || b == null || was == null || p.scrollY == 0) return
+        b.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+            override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, o: Int, ol: Int, ot: Int, or: Int, oo: Int) {
+                b.removeOnLayoutChangeListener(this)
+                top()?.let { p.scrollBy(0, it - was) }
+            }
+        })
     }
 
     private fun pick(id: String) {
@@ -167,7 +216,7 @@ internal class Classroom(private val act: NookActivity) {
     private fun loadBooks(id: String) {
         if (booksFor == id) return
         booksFor = id
-        call({ NativeNook.classroomBooks(id) }) { if (tutor == id) books = it.optJSONObject("books") }
+        call({ NativeNook.classroomBooks(id) }, slow) { if (tutor == id) books = it.optJSONObject("books") }
     }
 
     /** 對一本書送一個動作（index 是挑第幾個檔，其他 -1），再換上重拿的書單；沒成功的原因寫在那一本底下 */
@@ -247,7 +296,7 @@ internal class Classroom(private val act: NookActivity) {
         if (it.has("error")) { said = Triple(key, it.optString("error"), R.color.warn); return }
         section = null; said = Triple(key, it.optString("said"), R.color.accent)
         // 重拿失敗就留著舊的，課已經選好了
-        it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> j = p }
+        it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> put(p) }
         mapW = 0 // 地圖照新的進度再拿一張，舊的先留著
     }
 
@@ -277,7 +326,7 @@ internal class Classroom(private val act: NookActivity) {
             val n = it.optJSONArray("questions")?.length() ?: 0
             if (skipPicks.size != n) skipPicks = IntArray(n) { -1 }
             skipTest = it
-            it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> j = p; mapW = 0 }
+            it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> put(p); mapW = 0 }
             if (it.optBoolean("wait") && skipPolls >= it.optInt("poll_max")) skipErr = act.str(it, "poll_stopped")
             else if (it.optBoolean("wait")) {
                 skipPolls++
@@ -351,7 +400,7 @@ internal class Classroom(private val act: NookActivity) {
             said = Triple(at, act.str(it, "said") ?: fallback ?: "送出了", R.color.accent)
             redo = null; gapBook = null; rebuildAsk = null
             // 主題線的進度跟著換；重拿失敗就留著舊的
-            it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> j = p }
+            it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> put(p) }
             mapW = 0; booksFor = null // 地圖（含缺口）和書單照新的再拿，舊的先留著
         }
     }
@@ -601,7 +650,7 @@ internal class Classroom(private val act: NookActivity) {
         picking = true; approved = null; fill()
         call({ NativeNook.classroomApprove(id, draft) }) {
             picking = false; approveAsk = null
-            it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> j = p }
+            it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> put(p) }
             // 等的時候換了別位老師：說的話不寫在他底下，他的地圖也不動
             if (tutor != id) return@call
             val ok = it.optBoolean("ok")
@@ -675,7 +724,7 @@ internal class Classroom(private val act: NookActivity) {
         call({ NativeNook.classroomSearchAll(l.toString()) }) {
             findBusy = false
             findSaid = said(it)
-            it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> j = p }
+            it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> put(p) }
             booksFor = null // 選著的那位的書單重拿
         }
     }
@@ -700,7 +749,7 @@ internal class Classroom(private val act: NookActivity) {
         call({ NativeNook.classroomApproveAll(JSONArray(go).toString()) }) {
             noBulk()
             bulkSaid = said(it)
-            it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> j = p }
+            it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> put(p) }
             // 選著的那位可能剛核可：他的地圖重拿
             seeDraft = false; approveAsk = null; approved = null
             map = null; open = null; section = null; said = null
@@ -741,6 +790,11 @@ internal class Classroom(private val act: NookActivity) {
             b.addView(line(it))
             b.addView(act.button("再試一次", false) { load() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             if (o == null) return // 重新整理時斷線：原本的內容留著，只在上面多這一句
+        }
+        if (late) {
+            b.addView(line("比平常久，還在讀取…"))
+            b.addView(act.button("再試一次", false) { load(true) }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            if (o == null) return
         }
         if (o == null) return b.addView(line("讀取中…"))
         // 要你動手的放最上面：放在老師那裡要往下捲才看得到

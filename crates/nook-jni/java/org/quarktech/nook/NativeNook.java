@@ -29,6 +29,8 @@ public final class NativeNook {
 
     /** 教室（#553）：tutor 是 null 拿整頁，不然是那位老師的課程地圖，照 width（dp）排好。會連網 */
     public static native String classroom(String tutor, float width);
+    /** 整頁出來之後才補的（classroom(null) 不等它，這支比較慢）：{"needs","talks","suggest"}，拿不到的那個沒有。會連網 */
+    public static native String classroomExtras();
 
     /** 選一節來上（寫進帳號、後端排備課）：fromHere＝這條線從這一節往下，不然只上這一次。
      *  {"said": 選好之後那一句, "page": 重拿的整頁（同 classroom(null)）}，沒選成是 {"error"}。會連網 */
