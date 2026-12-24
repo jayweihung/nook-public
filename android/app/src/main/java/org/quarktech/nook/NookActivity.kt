@@ -1654,6 +1654,7 @@ class NookActivity : Activity() {
         // 返回沒開成時 slug 放回清單了：再試一次要先拿掉，不然返回又是同一頁
         wikiAgain = { if (back && wikiTrail.lastOrNull() == slug) wikiTrail.removeAt(wikiTrail.size - 1); openWiki(slug, push, start, back) }
         wait("wiki")
+        wikiTree.last(::wikiTreeCame)
         render()
         load.execute {
             val j = JSONObject(if (start) NativeNook.wikiStart() else NativeNook.wikiPage(slug))
@@ -1669,9 +1670,10 @@ class NookActivity : Activity() {
                 wikiHold = j.optString("jump").isNotEmpty() || wikiBackTo != null; wikiTouched = SystemClock.uptimeMillis(); wikiReadY = 0
                 val w = wikiWeb
                 if (tab == 2) refresh()
-                if (j.has("html")) { w?.loadUrl(wikiAt()); loadWikiTree() }
+                if (j.has("html")) w?.loadUrl(wikiAt())
                 // 接回來的那頁開不了（改名、刪掉了）：照平常第一次進 Wiki
-                else if (wiki == null && !start) { wikiTrail.clear(); openWiki("", false, start = true) }
+                else if (wiki == null && !start) { wikiTrail.clear(); return@post openWiki("", false, start = true) }
+                loadWikiTree() // 頁拿不到，分類照樣拿：左欄才不會空著沒說明
             }
         }
     }
@@ -1752,7 +1754,9 @@ class NookActivity : Activity() {
     /** 分類樹（麵包屑的名字、標籤、圖的資料夾也靠它）：第一次開 Wiki 才拿，到了把開著的那頁補齊 */
     private fun wikiTreeAgain() { loadWikiTree(true); render() }
 
-    private fun loadWikiTree(again: Boolean = false) = wikiTree.load(again) { p ->
+    private fun loadWikiTree(again: Boolean = false) = wikiTree.load(again, ::wikiTreeCame)
+
+    private fun wikiTreeCame(p: JSONObject?) {
         if (p != null && p.optString("slug") == wiki?.optString("slug")) { wiki = p; wikiWeb?.reload() }
         if (tab == 2 && (wikiShowBooks || wide)) refresh() // 內螢幕左欄常駐分類樹
         find.refresh() // 搜尋開著：Wiki 頁到了，列表跟著多

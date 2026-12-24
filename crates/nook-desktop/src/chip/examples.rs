@@ -248,7 +248,11 @@ impl Root {
                 let page = match got {
                     Ok(p) => Some(p),
                     Err(err) => {
-                        r.chip.ex.note = Some(eda::error_text(&err).into());
+                        // 又拿過一次、那次先到了：舊的才失敗不用說
+                        let b = &r.chip.ex.browse;
+                        if gen == b.gen && offset == b.page_query(&level).1 {
+                            r.chip.ex.note = Some(eda::error_text(&err).into());
+                        }
                         None
                     }
                 };

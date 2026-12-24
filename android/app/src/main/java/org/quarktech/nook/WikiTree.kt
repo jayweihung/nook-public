@@ -36,14 +36,7 @@ internal class WikiTree(private val act: NookActivity) {
         if ((loading && !again) || (rows != null && !old)) return
         loading = true; note = "載入分類中…"; act.wait("tree")
         val e = epoch
-        if (rows == null) act.load.execute {
-            val j = JSONObject(NativeNook.last("wiki", null, 0f))
-            act.ui.post {
-                if (act.isDestroyed || !act.signedIn || e != epoch || rows != null || j.has("error")) return@post
-                old = true; rows(""); adapter.notifyDataSetChanged()
-                done(j.optJSONObject("page"))
-            }
-        }
+        last(done)
         act.load.execute {
             val j = JSONObject(NativeNook.wikiTree())
             act.ui.post {
@@ -51,6 +44,20 @@ internal class WikiTree(private val act: NookActivity) {
                 loading = false; note = null
                 if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
                 if (j.has("error")) note = "拿不到分類：" + j.optString("error") + (if (old) "，先看上次的內容" else "") else { old = false; rows(""); adapter.notifyDataSetChanged() } // 浮出的樹開著也要補上
+                done(j.optJSONObject("page"))
+            }
+        }
+    }
+
+    /** 只放上次存的，不連網：頁還沒到，左欄先有東西 */
+    fun last(done: (JSONObject?) -> Unit) {
+        if (rows != null) return
+        val e = epoch
+        act.load.execute {
+            val j = JSONObject(NativeNook.last("wiki", null, 0f))
+            act.ui.post {
+                if (act.isDestroyed || !act.signedIn || e != epoch || rows != null || j.has("error")) return@post
+                old = true; rows(""); adapter.notifyDataSetChanged()
                 done(j.optJSONObject("page"))
             }
         }
