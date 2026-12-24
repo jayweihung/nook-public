@@ -76,8 +76,10 @@ fn price_line_under_cursor() {
 }
 
 #[test]
-fn rr_zone_red_to_stop_green_to_target() {
+fn rr_zone_up_color_to_target_down_color_to_stop() {
     let mut c = chart();
+    // 台股紅漲綠跌：停利紅、停損綠
+    c.set_up_down_colors("#ef4444", "#22c55e");
     c.set_autoscale_prices(vec![100.0, 200.0]);
     c.set_rr_zone(Some(RrZone {
         entry: 150.0,
@@ -98,11 +100,11 @@ fn rr_zone_red_to_stop_green_to_target() {
     assert_eq!(rects.len(), 2, "{rects:?}");
     // 停損：150（中間）到 120（往下 0.3 高）；停利：180（0.2 高）到 150
     let (x, y, w, rh, color) = &rects[0];
-    assert_eq!((*x, color.as_str()), (0.0, "rgba(239, 68, 68, 0.12)"));
+    assert_eq!((*x, color.as_str()), (0.0, "rgba(34, 197, 94, 0.12)"));
     assert!(near(*y, h / 2.0) && near(*rh, h * 0.3), "{y} {rh} {h}");
     assert_eq!(*w, f.layout.pane_width + f.layout.price_axis_width);
     let (_, y, _, rh, color) = &rects[1];
-    assert_eq!(color, "rgba(34, 197, 94, 0.12)");
+    assert_eq!(color, "rgba(239, 68, 68, 0.12)");
     assert!(near(*y, h * 0.2) && near(*rh, h * 0.3), "{y} {rh} {h}");
     // 清掉就沒有
     c.set_rr_zone(None);
@@ -700,6 +702,7 @@ fn rr_zone_labels_sit_in_their_blocks() {
     c.render();
     let y = |c: &Chart, p: f64| c.series_price_to_y(Source::Candles, p).unwrap();
     let (ye, ys, yt) = (y(&c, 500.0), y(&c, 480.0), y(&c, 550.0));
+    c.set_up_down_colors("#ef5350", "#26a69a");
     c.set_rr_zone(Some(RrZone {
         entry: 500.0,
         stop: Some(480.0),
@@ -710,7 +713,6 @@ fn rr_zone_labels_sit_in_their_blocks() {
         stop: "SL -6000".into(),
         target: "TP +15000".into(),
         ratio: "1:2.5".into(),
-        dark: true,
     };
     let texts = |c: &mut Chart| -> Vec<(String, f64, f64, String)> {
         c.render()
@@ -734,13 +736,13 @@ fn rr_zone_labels_sit_in_their_blocks() {
                 "SL -6000".to_string(),
                 8.0,
                 (ys + ye) / 2.0,
-                "rgb(248, 113, 113)".to_string()
+                "#26a69a".to_string()
             ),
             (
                 "TP +15000".to_string(),
                 8.0,
                 (yt + ye) / 2.0,
-                "rgb(74, 222, 128)".to_string()
+                "#ef5350".to_string()
             ),
             ("1:2.5".to_string(), 14.0, ye, "#ffffff".to_string()),
         ]
@@ -750,7 +752,7 @@ fn rr_zone_labels_sit_in_their_blocks() {
     assert!(c.render().overlay.iter().any(|p| matches!(p,
         Prim::Fill { path, color } if color == "rgba(0, 0, 0, 0.85)"
             && path[0] == PathOp::RoundRect(8.0, ye - 9.0, 45.0, 18.0, [4.0; 4]))));
-    // 淺色主題用深一點的紅綠；停損只差一點點（那塊不到 14px）就不寫
+    // 停損只差一點點（那塊不到 14px）就不寫
     let near_stop = c.series_y_to_price(Source::Candles, ye + 13.0).unwrap();
     c.set_rr_zone(Some(RrZone {
         entry: 500.0,
@@ -759,16 +761,12 @@ fn rr_zone_labels_sit_in_their_blocks() {
         series: Source::Candles,
     }));
     c.set_rr_labels(RrLabels {
-        dark: false,
         ratio: String::new(),
         ..labels.clone()
     });
     let t = texts(&mut c);
     assert_eq!(t.len(), 1);
-    assert_eq!(
-        (t[0].0.as_str(), t[0].3.as_str()),
-        ("TP +15000", "rgb(21, 128, 61)")
-    );
+    assert_eq!((t[0].0.as_str(), t[0].3.as_str()), ("TP +15000", "#ef5350"));
     // 停利在畫面上方看不到的地方：字放在看得到的那一段（進場線到上緣）中間；進場價也跑出去就不畫報酬風險比
     c.set_rr_zone(Some(RrZone {
         entry: 500.0,

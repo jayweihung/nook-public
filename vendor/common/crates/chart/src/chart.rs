@@ -637,7 +637,8 @@ pub struct Frame {
     pub overlay: Vec<Prim>,
 }
 
-/// 風險報酬區（網站模擬器 MergedChart 的 rrZone，畫在 ChartDragOverlay 的 SVG）：進場價到停損一塊紅、進場價到停利一塊綠，
+/// 風險報酬區（網站模擬器 MergedChart 的 rrZone，畫在 ChartDragOverlay 的 SVG）：進場價到停損、進場價到停利各一塊，
+/// 停利（賺）用 K 棒的漲色、停損（賠）用跌色（台股紅賺綠賠，`set_up_down_colors` 換了跟著換），多單空單一樣；
 /// 整寬（圖區＋右價格軸）、12% 不透明，疊在圖上面。價格照 `series` 的價格軸換 y
 #[derive(Clone, Debug, PartialEq)]
 pub struct RrZone {
@@ -655,8 +656,6 @@ pub struct RrLabels {
     pub stop: String,
     pub target: String,
     pub ratio: String,
-    /// 深色主題用亮一點的紅綠字
-    pub dark: bool,
 }
 
 /// 量價分布的價值區（網站 VAFillBand）：VAH 到 VAL 之間整個圖區寬一塊淡色底，至少 1px 高。價位由後端給
@@ -967,6 +966,7 @@ pub struct Chart {
     pill_spots: std::cell::RefCell<std::collections::HashMap<String, f64>>,
     axis_pills: Vec<AxisPill>,
     left_axis_pills: Vec<AxisPill>,
+    pane_pills: Vec<AxisPill>,
     markers: Vec<SeriesMarker>,
     drawings: Vec<Drawing>,
     volume_profile: Option<VolumeProfile>,
@@ -1046,6 +1046,7 @@ impl Chart {
             pill_spots: Default::default(),
             axis_pills: Vec::new(),
             left_axis_pills: Vec::new(),
+            pane_pills: Vec::new(),
             markers: Vec::new(),
             drawings: Vec::new(),
             volume_profile: None,
@@ -2430,6 +2431,13 @@ impl Chart {
         self.axis_pills = pills;
     }
 
+    /// 固定畫在圖區、貼右價格軸那側的膠囊（試算的停損、停利這類可拖的線）：跟 `dropped_pills_in_pane` 移進來的同一套排法，
+    /// 不管那個選項開沒開；不佔 pills_min_ticks／pills_keep_alternate_ticks 的名額，也不算進 `pills_axis_width`，
+    /// 拖線時軸寬不會跳
+    pub fn set_pane_pills(&mut self, pills: Vec<AxisPill>) {
+        self.pane_pills = pills;
+    }
+
     /// 貼整張圖左緣的膠囊（網站 AxisPills `axis: 'left'`，基本面雙軸圖）；跟右邊的分開去重疊
     pub fn set_left_axis_pills(&mut self, pills: Vec<AxisPill>) {
         self.left_axis_pills = pills;
@@ -3390,12 +3398,11 @@ impl Chart {
         let scope = self.scope_for(w, self.pane_height);
         if let Some(z) = &self.rr_zone {
             if let Some(ey) = self.series_price_to_y(z.series, z.entry) {
+                let c = &self.options.candlestick;
                 ctx.save();
                 ctx.scale(scope.horizontal_pixel_ratio, scope.vertical_pixel_ratio);
-                for (p, color) in [
-                    (z.stop, "rgba(239, 68, 68, 0.12)"),
-                    (z.target, "rgba(34, 197, 94, 0.12)"),
-                ] {
+                ctx.set_global_alpha(0.12);
+                for (p, color) in [(z.stop, &c.down_color), (z.target, &c.up_color)] {
                     if let Some(y) = p.and_then(|p| self.series_price_to_y(z.series, p)) {
                         ctx.set_fill_style(color);
                         ctx.fill_rect(0.0, ey.min(y), w, (y - ey).abs());
@@ -3558,16 +3565,15 @@ impl Chart {
     fn draw_rr_labels(&self, ctx: &mut Canvas, z: &RrZone, ey: f64) {
         const X: f64 = 8.0;
         let l = &self.rr_labels;
-        let (red, green) = if l.dark {
-            ("rgb(248, 113, 113)", "rgb(74, 222, 128)")
-        } else {
-            ("rgb(185, 28, 28)", "rgb(21, 128, 61)")
-        };
+        let c = &self.options.candlestick;
         let font = make_font(11.0, axis_pills::MONO_FONT, Some("600"));
         ctx.set_font(&font);
         ctx.set_text_align(TextAlign::Left);
         ctx.set_text_baseline(TextBaseline::Middle);
-        for (price, text, color) in [(z.stop, &l.stop, red), (z.target, &l.target, green)] {
+        for (price, text, color) in [
+            (z.stop, &l.stop, &c.down_color),
+            (z.target, &l.target, &c.up_color),
+        ] {
             let Some(y) = price.and_then(|p| self.series_price_to_y(z.series, p)) else {
                 continue;
             };
@@ -3611,7 +3617,13 @@ impl Chart {
                 self.measurer.as_ref(),
                 self.options.pill_font_size,
             );
-            if self.options.dropped_pills_in_pane && !dropped.is_empty() {
+            if !self.options.dropped_pills_in_pane {
+                dropped.clear();
+            }
+            if !left {
+                dropped.extend(self.position_pills(&self.pane_pills, false));
+            }
+            if !dropped.is_empty() {
                 axis_pills::de_overlap(&mut dropped, self.pill_top(), self.price_area_bottom());
                 // 圖區矮到上下也疊不下：每顆夾回圖區裡，放好的當標記，下一顆往左讓開（並排）
                 let (lo, hi) = (

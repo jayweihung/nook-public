@@ -73,7 +73,7 @@ pub struct RrgOptions {
     /// 提示框框線（border-ghost）
     pub tip_border: String,
     /// App 版（網站沒有）：只畫 `render(hover)` 那類的尾巴、其他只留點；軸範圍照最新點，尾巴最多撐大五成（超出的貼邊）；
-    /// 名字從最突出（離 100,100 最遠）的開始標，疊到就省略，右邊放不下改標左邊
+    /// 名字從最突出（離 100,100 最遠）的開始標（有上限時先每個象限各一個），疊到就省略，右邊放不下改標左邊
     pub focus: bool,
     /// focus 時最多標幾個名字（選中的那類另外一定標）；None 不限（小視窗給 Some(8)）
     pub label_limit: Option<usize>,
@@ -455,7 +455,19 @@ impl Rrg {
             })
             .collect();
         let mut out = vec![None; self.series.len()];
-        for i in rank {
+        // 有上限時先每個象限標一類（點開就看得到「改善」有誰，不被離中心遠的象限佔滿），剩下的照突出度
+        let rank: Vec<usize> = rank.collect();
+        let first_round = o.label_limit.map(|_| (false, &rank));
+        let mut named: Vec<Quadrant> = vec![];
+        for (again, i) in first_round
+            .into_iter()
+            .chain([(true, &rank)])
+            .flat_map(|(again, r)| r.iter().map(move |&i| (again, i)))
+        {
+            let quadrant = self.series[i].quadrant;
+            if out[i].is_some() || (!again && named.contains(&quadrant)) {
+                continue;
+            }
             if o.label_limit
                 .is_some_and(|n| placed.len() >= n + usize::from(hover.is_some()))
             {
@@ -484,6 +496,7 @@ impl Rrg {
             if let Some(left) = side {
                 placed.push(rect(left));
                 out[i] = Some(left);
+                named.push(quadrant);
             }
         }
         out
@@ -770,5 +783,23 @@ mod tests {
             })
             .collect();
         assert_eq!(names(&focus(many, Some(8)).render(None)).len(), 8);
+        // 有上限時每個有點的象限先各標一類：改善那類離中心最近，也要標到
+        let mut near = tail("改類指數", &[(99.5, 100.5)]);
+        near.quadrant = Quadrant::Improving;
+        let rrg = focus(
+            vec![
+                tail("甲類指數", &[(102.0, 102.0)]),
+                tail("乙類指數", &[(102.0, 101.0)]),
+                near,
+            ],
+            Some(2),
+        );
+        assert_eq!(
+            names(&rrg.render(None)),
+            vec![
+                ("甲".into(), TextAlign::Start),
+                ("改".into(), TextAlign::Start)
+            ]
+        );
     }
 }

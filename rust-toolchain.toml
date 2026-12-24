@@ -1,6 +1,6 @@
-# 跟 qt-app 同版（gpui-pre =0.3.12 用的版本）
+# 跟 qt-app 同版（gpui 0.3.0 用的版本）
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 # 手機 App 的 libnook_jni.so（android/build-rust.sh）
 targets = ["aarch64-linux-android"]

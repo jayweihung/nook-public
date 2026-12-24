@@ -3,6 +3,7 @@
 //! 從 qt-desktop 的 chart.rs 抽出來，給 qt-desktop 和 Nook 共用（#311）。畫面縮放（像網頁縮放）由呼叫的一方給：
 //! 長度乘 `zoom` 交給 GPUI，從 GPUI 量回來的除以 `zoom`。qt-desktop 給它設定頁的「字大小」，沒有縮放的給 1。
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -103,10 +104,15 @@ impl TextMeasurer for GpuiMeasurer {
             ),
             None => (l.ascent, l.descent, l.ascent),
         };
+        // Linux 的字型後端大寫高度給 0：刻度字整批高半個字，最上面那個被軸頂切掉（#691 行動 81）
+        let cap = match unpx(cap) {
+            c if c > 0. => c,
+            _ => unpx(sz) * 0.72,
+        };
         let mid = (unpx(asc) - unpx(desc)) / 2.;
         TextMetrics {
             width: unpx(l.width) as f64,
-            ascent: (unpx(cap) - mid) as f64,
+            ascent: (cap - mid) as f64,
             descent: (unpx(desc) + mid) as f64,
         }
     }
@@ -168,8 +174,8 @@ pub fn paint_prim(
             let mut pb = PathBuilder::fill();
             build(&mut pb, path, &at);
             pb.close();
-            if let Ok(path) = pb.build() {
-                paint_gradient(window, path, gradient, &at);
+            if let Ok(built) = pb.build() {
+                paint_gradient(window, built, y_range(path, 0.), gradient, &at);
             }
         }
         Prim::StrokeGradient {
@@ -185,8 +191,8 @@ pub fn paint_prim(
                 pb = pb.dash_array(&d);
             }
             build(&mut pb, path, &at);
-            if let Ok(path) = pb.build() {
-                paint_gradient(window, path, gradient, &at);
+            if let Ok(built) = pb.build() {
+                paint_gradient(window, built, y_range(path, width / 2.), gradient, &at);
             }
         }
         Prim::Text {
@@ -268,40 +274,68 @@ pub fn paint_text(
     );
 }
 
-/// 先描好的線（`stroke_path`）：原點在 (0,0)，`paint_stroked` 畫的時候平移
-pub type Stroked = (gpui_kit::Path<Pixels>, Hsla);
+/// 表格小走勢這種一直重畫、資料很少變的線（`stroke_path`）。gpui 的路徑描好就不能平移，
+/// 所以記住上次描在哪：位置沒變直接用，不用每次畫都重新描
+pub struct Stroked {
+    line: Prim,
+    zoom: f32,
+    built: RefCell<Option<(Point<Pixels>, gpui_kit::Path)>>,
+}
 
-/// common-chart 的線（`Prim::Stroke`，CSS 像素）先描成 GPUI 路徑存起來：表格小走勢這種一直重畫、資料很少變的線，
-/// 不用像 `paint_prim` 每次畫都重新 tessellate
+/// common-chart 的線（`Prim::Stroke`，CSS 像素）收起來給 `paint_stroked` 畫
 pub fn stroke_path(p: &Prim, zoom: f32) -> Option<Stroked> {
+    matches!(p, Prim::Stroke { .. }).then(|| Stroked {
+        line: p.clone(),
+        zoom,
+        built: RefCell::new(None),
+    })
+}
+
+/// 畫 `stroke_path` 收起來的線，左上角放在 `o`
+pub fn paint_stroked(s: &Stroked, o: Point<Pixels>, window: &mut Window) {
     let Prim::Stroke {
         path,
         color: c,
         width,
         dash,
         ..
-    } = p
+    } = &s.line
     else {
-        return None;
+        return;
     };
-    let px = |v: f32| gpui_kit::px(v * zoom);
-    let mut pb = PathBuilder::stroke(px(*width as f32));
-    if !dash.is_empty() {
-        let d: Vec<Pixels> = dash.iter().map(|v| px(*v as f32)).collect();
-        pb = pb.dash_array(&d);
+    let mut built = s.built.borrow_mut();
+    if built.as_ref().is_none_or(|(at, _)| *at != o) {
+        let px = |v: f32| gpui_kit::px(v * s.zoom);
+        let mut pb = PathBuilder::stroke(px(*width as f32));
+        if !dash.is_empty() {
+            let d: Vec<Pixels> = dash.iter().map(|v| px(*v as f32)).collect();
+            pb = pb.dash_array(&d);
+        }
+        build(&mut pb, path, &|x, y| o + point(px(x as f32), px(y as f32)));
+        *built = pb.build().ok().map(|p| (o, p));
     }
-    build(&mut pb, path, &|x, y| point(px(x as f32), px(y as f32)));
-    Some((pb.build().ok()?, color(c)))
+    if let Some((_, p)) = built.as_ref() {
+        window.paint_path(p.clone(), color(c));
+    }
 }
 
-/// 畫 `stroke_path` 描好的線，左上角放在 `o`
-pub fn paint_stroked(s: &Stroked, o: Point<Pixels>, window: &mut Window) {
-    let mut p = s.0.clone();
-    p.bounds.origin += o;
-    for v in &mut p.vertices {
-        v.xy_position += o;
-    }
-    window.paint_path(p, s.1);
+/// 路徑指令的上下緣（Prim 座標），上下各加 `pad`：漸層的位置照這個範圍換算（gpui 的路徑不給讀外框）。
+/// 描邊的尖角可能比 `pad` 再凸一點，只差在漸層顏色偏幾個像素
+fn y_range(ops: &[PathOp], pad: f64) -> (f64, f64) {
+    let (lo, hi) = ops
+        .iter()
+        .filter_map(|op| match *op {
+            PathOp::MoveTo(_, y) | PathOp::LineTo(_, y) => Some((y, y)),
+            PathOp::RoundRect(_, y, _, h, _) => Some((y, y + h)),
+            PathOp::ArcTo(_, y1, _, y2, _) => Some((y1.min(y2), y1.max(y2))),
+            PathOp::Arc(_, y, r, ..) => Some((y - r, y + r)),
+            PathOp::Ellipse(_, y, rx, ry, ..) => Some((y - rx.max(ry), y + rx.max(ry))),
+            PathOp::Close => None,
+        })
+        .fold((f64::MAX, f64::MIN), |(a, b), (lo, hi)| {
+            (a.min(lo), b.max(hi))
+        });
+    (lo - pad, hi + pad)
 }
 
 /// canvas 的垂直漸層 → GPUI。GPUI 的漸層只有兩個 stop、位置照路徑外框算，所以每兩個相鄰的 stop
@@ -309,11 +343,12 @@ pub fn paint_stroked(s: &Stroked, o: Point<Pixels>, window: &mut Window) {
 /// 基線圖在基線那裡兩個 stop 同位置（硬切換），那段高 0 就跳過
 fn paint_gradient(
     window: &mut Window,
-    path: gpui_kit::Path<Pixels>,
+    path: gpui_kit::Path,
+    (lo, hi): (f64, f64),
     g: &Gradient,
     at: &dyn Fn(f64, f64) -> Point<Pixels>,
 ) {
-    let (b0, b1) = (path.bounds.top(), path.bounds.bottom());
+    let (b0, b1) = (at(0., lo).y, at(0., hi).y);
     let y = |o: f64| at(0., g.top + o * (g.bottom - g.top)).y;
     let pct = |y: Pixels| if b1 > b0 { (y - b0) / (b1 - b0) } else { 0. };
     let n = g.stops.len();
@@ -433,6 +468,18 @@ mod tests {
         let c = color("rgba(255, 0, 0, 0.5)").to_rgb();
         assert_eq!((c.r, c.g, c.b, c.a), (1., 0., 0., 0.5));
         assert_eq!(color("bogus").a, 0.);
+    }
+
+    #[test]
+    fn gradient_range_covers_path_and_stroke() {
+        let ops = [
+            PathOp::MoveTo(0., 30.),
+            PathOp::LineTo(5., 10.),
+            PathOp::LineTo(9., 40.),
+            PathOp::Close,
+        ];
+        assert_eq!(y_range(&ops, 0.), (10., 40.));
+        assert_eq!(y_range(&ops, 1.5), (8.5, 41.5));
     }
 
     #[test]

@@ -1,6 +1,6 @@
-# 跟用它的 App（qt-app、Nook）同一版
+# 跟用它的 App（qt-app、Nook）同一版；gpui 0.3.0（gpui-kit 1.1.0）要 1.100 以上
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 # 手機 App 的 libqt_jni.so：真機 arm64、CI 的 Linux 機器上開發用的 Fold8 模擬器 x86_64（android/build-rust.sh）
 targets = ["aarch64-linux-android", "x86_64-linux-android"]

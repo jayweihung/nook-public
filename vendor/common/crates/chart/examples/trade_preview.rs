@@ -128,7 +128,6 @@ fn main() {
         stop: "停損 −36,000（−3.0%）".into(),
         target: "停利 +88,000（+7.4%）".into(),
         ratio: "報酬風險比 1 : 2.4".into(),
-        dark: true,
     });
     c.set_trade_lines(
         vec![

@@ -4,7 +4,7 @@
 //!   gpui 在忙的時候又跑它的 task（panic）。所以交給一個 task，在外面只用 HWND 建，建好再 refresh。
 //! - 頁面在 WebView2 是 `https://nook.localhost/`（wry 的變通，`with_https_scheme`；為什麼是 localhost 見 `super::PAGE`）；
 //!   協定 handler 收到的網址 wry 會換回 `nook://localhost/`，導覽和訊息看到的是 https 那個（`super::PAGE`）。
-//! - gpui-pre-windows 0.3.12 的 DirectComposition 不是 topmost（`CreateTargetForHwnd(hwnd, false)`），
+//! - gpui 0.3.0 的 DirectComposition 不是 topmost（`CreateTargetForHwnd(hwnd, false)`），
 //!   子視窗會蓋在 gpui 畫的東西上面，頁面看得到。
 //! - wry 的 navigation handler 只管主框架（NavigationStarting）；子框架另外掛 FrameNavigationStarting，
 //!   一樣走 `nav_check(url, false)`：只准 EPUB 書頁的 about:srcdoc（frame-src 之外多一層，資安審查 fc32e1f）。

@@ -638,6 +638,41 @@ fn dropped_pills_drawn_in_pane() {
     );
 }
 
+/// set_pane_pills：固定畫在圖區，沒開 dropped_pills_in_pane 也畫；價格怎麼拖都不算軸寬、軸上的刻度一個不少
+#[test]
+fn pane_pills_stay_in_pane_and_take_no_axis_width() {
+    let mut c = chart30();
+    c.set_axis_pills(vec![fixed("現", 120.0)]);
+    let ticks = |c: &mut Chart| {
+        c.render()
+            .price_axis
+            .iter()
+            .filter(|p| matches!(p, Prim::Text { text, .. } if text.parse::<f64>().is_ok()))
+            .count()
+    };
+    let (width, before) = (c.pills_axis_width(false), ticks(&mut c));
+    for v in [105.0, 120.0, 128.0] {
+        c.set_pane_pills(vec![fixed("停損 −36,000（−3.0%）", v)]);
+        assert_eq!(c.pills_axis_width(false), width, "{v}");
+        let f = c.render();
+        let x = f
+            .overlay
+            .iter()
+            .find_map(|p| match p {
+                Prim::Text { text, x, .. } if text.starts_with("停損") => Some(*x),
+                _ => None,
+            })
+            .expect("畫出來");
+        assert!(x < f.layout.pane_width, "{x} {}", f.layout.pane_width);
+        assert_eq!(pill_values(&f).len(), 2);
+    }
+    // 120 那裡跟現價同價位時刻度本來就被軸上的現價蓋住；圖區的膠囊不再多蓋
+    c.set_pane_pills(vec![fixed("停損", 105.0)]);
+    assert_eq!(ticks(&mut c), before);
+    c.set_pane_pills(Vec::new());
+    assert_eq!(pill_values(&c.render()).len(), 1);
+}
+
 /// 移進圖區的膠囊不蓋最新幾根：沿著自己的價位往左，停在第一個不碰到 K 棒的位置；前面沒東西的留在價格軸旁邊
 #[test]
 fn in_pane_pill_slides_off_latest_bars() {

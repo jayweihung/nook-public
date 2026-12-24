@@ -12,6 +12,8 @@ mod classroom;
 mod deep;
 mod hand;
 mod icons;
+#[cfg(test)]
+mod ime_blur;
 mod last;
 mod late;
 mod lesson;
@@ -2722,15 +2724,12 @@ fn main() {
         cx.set_app_identity("org.quarktech.nook", "Nook");
         cx.on_system_notification_response(move |_, cx| {
             if cx.windows().is_empty() {
+                cx.default_global::<Opening>().hot = true;
                 open_main(fixed, cx);
+            } else {
+                show_hot(cx);
             }
             cx.activate(true);
-            if let Some(w) = cx.windows().first() {
-                let _ = w.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    window.dispatch_action(Box::new(ShowHot), cx);
-                });
-            }
         });
         cx.bind_keys([
             KeyBinding::new(k!("q"), Quit, None),
@@ -2785,14 +2784,36 @@ fn main() {
     });
 }
 
+/// 視窗下一輪才真的開好，這段時間 `cx.windows()` 還是空的
+#[derive(Default)]
+struct Opening {
+    /// 正在開：又點一次 Dock 或通知不再開第二個
+    on: bool,
+    /// 點通知叫出來的：開好後切到熱門
+    hot: bool,
+}
+impl gpui_kit::Global for Opening {}
+
+fn show_hot(cx: &mut App) {
+    if let Some(w) = cx.windows().first() {
+        let _ = w.update(cx, |_, window, cx| {
+            window.activate_window();
+            window.dispatch_action(Box::new(ShowHot), cx);
+        });
+    }
+}
+
 fn open_main(fixed: Option<Size<Pixels>>, cx: &mut App) {
+    if std::mem::replace(&mut cx.default_global::<Opening>().on, true) {
+        return;
+    }
     let bounds = Bounds::centered(
         None,
         fixed.unwrap_or(size(gpui_kit::px(1400.), gpui_kit::px(900.))),
         cx,
     );
     let last = last::window(cx).filter(|_| fixed.is_none());
-    gpui_kit::open_window(
+    let open = gpui_kit::open_window(
         WindowOptions {
             // 照上次關掉時的大小、位置；第一次開就最大化（bounds 是還原後的大小）
             window_bounds: Some(match (fixed, last) {
@@ -2817,8 +2838,17 @@ fn open_main(fixed: Option<Size<Pixels>>, cx: &mut App) {
         },
         cx,
         |window, cx| cx.new(|cx| Root::new(window, cx)),
-    )
-    .expect("開不了視窗");
+    );
+    // 視窗是非同步開的：不接住就取消，開不了照舊當掉說原因
+    cx.spawn(async move |cx| {
+        open.await.expect("開不了視窗");
+        cx.update(|cx| {
+            if std::mem::take(cx.default_global::<Opening>()).hot {
+                show_hot(cx);
+            }
+        });
+    })
+    .detach();
 }
 
 /// 測試用：`NOOK_INPUT="w8 k:down k:right c:400,200"` 開 App 後照順序送按鍵、點擊（每步隔 1.2 秒），
@@ -3133,7 +3163,7 @@ fn save_shot(
     done: impl FnOnce(Result<(), String>) + Send + 'static,
 ) {
     let file = file.to_owned();
-    gpui_windows::capture_next_frame(move |img| {
+    gpui_renderer_d3d11::capture_next_frame(move |img| {
         let saved = img.and_then(|i| Ok(i.save(&file)?));
         done(saved.map_err(|e| e.to_string()));
     });

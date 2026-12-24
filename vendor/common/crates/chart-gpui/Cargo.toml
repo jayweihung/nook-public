@@ -8,5 +8,5 @@ publish.workspace = true
 
 [dependencies]
 common-chart = { path = "../chart" }
-# 跟 qt-desktop 同一版（Nook 用 git 依賴釘 commit，跟著這版）
-gpui-kit = "=0.10.0"
+# qt-desktop 和 Nook 要用同一版（Nook 用 git 依賴釘 commit，跟著這版）
+gpui-kit = "=1.1.0"
