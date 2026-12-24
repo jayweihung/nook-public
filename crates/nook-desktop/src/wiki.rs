@@ -23,7 +23,7 @@ use gpui_kit::{
     div, prelude::*, relative, rems, rgb, AnyElement, Context, Div, Entity, FontWeight, Overflow,
     Rems, ScrollHandle, SharedString, StyleRefinement, Subscription, Window,
 };
-use nook_core::api::ApiError;
+use nook_core::api::{ApiError, Client};
 use nook_core::audio;
 use nook_core::math::Math;
 use nook_core::natasha::VISIBLE_MAX;
@@ -164,8 +164,8 @@ pub(crate) fn save_scale(n: u32) {
     }
 }
 
-/// 探索樹的本機快取（書的快取資料夾旁邊，同 trend.json）；登出、過期時刪
-fn index_cache() -> Option<PathBuf> {
+/// 0.1.802 以前探索樹存的地方（現在跟別頁一起存，見 nook_core::kept）；裡面有標題，登出、過期時照樣刪
+fn old_index() -> Option<PathBuf> {
     Some(
         nook_core::cache::default_dir()
             .ok()?
@@ -600,31 +600,37 @@ impl Root {
         w.picking = false;
         w.picked = None;
         // 標題、tags 是登入才看得到的，跟金鑰一起清
-        if let Some(p) = index_cache() {
+        if let Some(p) = old_index() {
             let _ = std::fs::remove_file(p);
         }
     }
 
-    /// 探索樹：第一次開 Wiki 時拿 /knowledge/wiki/tree（本機有快取就帶 ETag 問，沒變不重抓）
+    /// 探索樹：第一次開 Wiki 時先放上次存的，再問 /knowledge/wiki/tree 有沒有變（沒變不重抓）
     pub(crate) fn wiki_load_index(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         // 等太久的不等了：換頁、再試一次時再拿一次
-        if self.wiki.index.is_some() || (self.wiki.index_loading && !self.waits.late("wiki-tree")) {
+        let old = self.old.contains_key("wiki-tree");
+        if (self.wiki.index.is_some() && !old)
+            || (self.wiki.index_loading && !self.waits.late("wiki-tree"))
+        {
             return;
         }
         let n = self.wait("wiki-tree", cx);
         self.wiki.index_loading = true;
         self.wiki.index_note = None;
         cx.spawn(async move |this, cx| {
-            let a = api.clone();
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    a.wiki_index(index_cache().as_deref()).map(|(i, fresh)| {
-                        let tree = wiki::tree(&i.pages);
-                        (Arc::new(i), Arc::new(tree), fresh)
-                    })
+            let get = |a: &Client| {
+                a.wiki_index().map(|i| {
+                    let tree = wiki::tree(&i.pages);
+                    (Arc::new(i), Arc::new(tree))
                 })
+            };
+            if !old {
+                late::show_last(&this, cx, &api, "wiki-tree", n, get, Self::put_index).await;
+            }
+            let a = api.clone();
+            let res = (cx.background_executor())
+                .spawn(async move { get(&a) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if !r.same_api(&api) || !r.newest("wiki-tree", n) {
@@ -632,28 +638,30 @@ impl Root {
                 }
                 r.wiki.index_loading = false;
                 match res {
-                    Ok((i, t, fresh)) => {
-                        // 確認還是同一把金鑰才寫快取：登出途中回來的寫了，wiki_reset 刪掉的又會跑回來
-                        if let Some(p) = index_cache().filter(|_| fresh) {
-                            let i = i.clone();
-                            cx.background_executor()
-                                .spawn(async move { wiki::save_index(&p, &i) })
-                                .detach();
-                        }
-                        r.wiki.index = Some(i);
-                        r.wiki.tree = t;
-                        // 頁比樹先到：圖是照 slug 猜的資料夾拿的，現在有原稿路徑了再拿一次
-                        if r.wiki.page.is_some() && r.wiki.imgs.is_empty() {
-                            r.wiki_images(cx);
-                        }
+                    Ok(got) => {
+                        r.old.remove("wiki-tree");
+                        r.put_index(got, cx);
                     }
                     Err(ApiError::Unauthorized) => r.expired(),
-                    Err(e) => r.wiki.index_note = Some(format!("拿不到分類：{e}").into()),
+                    Err(e) => {
+                        if !r.old_kept("wiki-tree", &e) {
+                            r.wiki.index_note = Some(format!("拿不到分類：{e}").into());
+                        }
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn put_index(&mut self, (i, t): (Arc<wiki::Index>, Arc<Vec<Node>>), cx: &mut Context<Self>) {
+        self.wiki.index = Some(i);
+        self.wiki.tree = t;
+        // 頁比樹先到：圖是照 slug 猜的資料夾拿的，現在有原稿路徑了再拿一次
+        if self.wiki.page.is_some() && self.wiki.imgs.is_empty() {
+            self.wiki_images(cx);
+        }
     }
 
     /// 新的請求：前一個的回應丟掉
@@ -1248,20 +1256,17 @@ impl Root {
     fn wiki_tree(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let w = &self.wiki;
         let cur = w.page.as_ref().map(|p| p.slug.as_str());
-        let note = if w.index_loading {
-            Some(SharedString::from("載入分類中…"))
+        let (note, again) = if self.old.contains_key("wiki-tree") {
+            let say = self.old_say("wiki-tree");
+            (say.clone(), say.is_some())
+        } else if w.index_loading {
+            (Some("載入分類中…".into()), self.waits.late("wiki-tree"))
         } else {
-            w.index_note.clone()
+            (w.index_note.clone(), w.index_note.is_some())
         };
         // 頁那邊已經有「再試一次」就不放第二顆，按那顆分類也重拿
-        let again = if w.note.is_some() {
-            None
-        } else if w.index_loading {
-            (self.waits.late("wiki-tree"))
-                .then(|| late::retry("wiki-tree", cx, Self::wiki_load_index))
-        } else {
-            (w.index_note.is_some()).then(|| late::retry("wiki-tree", cx, Self::wiki_load_index))
-        };
+        let again = (again && w.note.is_none())
+            .then(|| late::retry("wiki-tree", cx, Self::wiki_load_index));
         let list = tree_list(&w.tree, cur, &w.open, note, t, cx);
         match again {
             Some(b) => div()

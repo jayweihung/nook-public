@@ -1517,9 +1517,9 @@ impl Root {
                 self.open_at(id, kind, title.into(), at, seek, cx);
             }
             Some(Spot::Media { id, ms }) => self.open_media_at(id, ms, window, cx),
-            Some(Spot::Chip { design, file, line }) => {
+            Some(Spot::Chip { design, file, at }) => {
                 self.go(Section::Chip, cx);
-                self.chip_open_at(design, file, line, cx);
+                self.chip_open_at(design, file, at, cx);
             }
             Some(Spot::Wiki(slug)) => {
                 self.open_wiki(slug, true, cx);

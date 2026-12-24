@@ -289,6 +289,8 @@ pub fn last(page: &str, arg: Option<&str>, width: f32) -> Value {
         "media" => media::list_of(&a),
         "classroom" => classroom::classroom_of(&a, arg, width),
         "vocab" => study::vocab_of(&a),
+        "wiki" => wiki::load_tree(true),
+        "chip" => chip::examples_of(&a),
         _ => fail("沒有這一頁"),
     }
 }
@@ -1524,11 +1526,18 @@ mod tests {
     /// 開頁先放上次的內容：重開 App（書架清空）也拿得到，已經有新的就不蓋；登出後沒有
     #[test]
     fn 上次的內容先出來_有新的不蓋_登出就沒有() {
+        static BAD_PAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let _g = test_global();
         test_cache();
         let site = serve_slow(|_, line| {
             let body = if line.contains("/knowledge/documents") {
                 r#"[{"id":1,"filename":"甲.pdf","file_type":"pdf"}]"#
+            } else if line.contains("level=") && BAD_PAGE.load(Ordering::SeqCst) {
+                "壞掉"
+            } else if line.contains("/eda/examples") {
+                r#"{"examples":[{"id":"inv","title":"反相器","level":"入門"}],"levels":["入門"],"total":1,"counts":{"level":{"入門":1},"source":{}}}"#
+            } else if line.contains("/wiki/tree") {
+                r#"{"pages":[{"slug":"fin","title":"財經"}]}"#
             } else {
                 "[]"
             };
@@ -1542,14 +1551,101 @@ mod tests {
         assert_eq!(last("books", None, 0.)["books"][0]["id"], 1);
         lock(&SHELF)[0].id = 9;
         assert_eq!(last("books", None, 0.)["books"][0]["id"], 9, "手上的不蓋");
-        for p in ["media", "classroom", "vocab", "別的"] {
+        for p in ["media", "classroom", "vocab", "wiki", "chip", "別的"] {
             none(last(p, None, 0.));
         }
+        // 晶片的範例清單：搜尋的不存、已經有的不蓋
+        chip::find("反", "");
+        chip::forget();
+        none(last("chip", None, 0.));
+        let item = |v: &Value| v["sections"][0]["items"][0]["title"].clone();
+        assert_eq!(item(&chip::examples()), "反相器");
+        none(last("chip", None, 0.));
+        chip::forget();
+        assert_eq!(item(&last("chip", None, 0.)), "反相器");
+        BAD_PAGE.store(true, Ordering::SeqCst);
+        let v = chip::examples();
+        assert!(v["note"].is_string());
+        assert_eq!(item(&v), "反相器", "第一頁沒拿成，上次的還在");
+        // Wiki 的分類樹：重開也先有上次的，之後那次照樣去問
+        assert!(wiki::load_tree(false)["error"].is_null());
+        wiki::forget();
+        assert!(wiki::tree_rows("").is_null());
+        assert!(last("wiki", None, 0.)["error"].is_null());
+        assert_eq!(wiki::tree_rows("")[0]["title"], "財經");
+        assert!(!wiki::is_fresh());
+        assert!(wiki::load_tree(false)["error"].is_null());
+        assert!(last("wiki", None, 0.)["error"].is_null());
+        assert!(wiki::is_fresh(), "上次的不蓋新的");
         assert!(last("domains", None, 0.)["domains"].is_null());
         set_token(&site, None).unwrap();
         assert_eq!(last("books", None, 0.)["login"], true);
         set_token(&site, Some("k".into())).unwrap();
         none(last("books", None, 0.));
+        none(last("wiki", None, 0.));
+        none(last("chip", None, 0.));
+        set_token(&site, None).unwrap();
+    }
+
+    /// 放著上次的清單、更新還在路上或沒拿成時按標題：更新照樣換上，沒更新成功前一直說是舊的
+    #[test]
+    fn 範例清單更新到一半按標題_更新還在() {
+        static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        const NEW: &str = r#"{"examples":[{"id":"n","title":"新","level":"入門"}],"levels":["入門"],"total":1,"counts":{"level":{"入門":1},"source":{}}}"#;
+        let _g = test_global();
+        test_cache();
+        let site = serve_slow(|_, _| match MODE.load(Ordering::SeqCst) {
+            0 => (
+                0,
+                r#"{"examples":[{"id":"o","title":"舊","level":"入門"}],"levels":["入門"],"total":1,"counts":{"level":{"入門":1},"source":{}}}"#,
+            ),
+            1 => (500, NEW),
+            _ => (0, "壞掉"),
+        });
+        set_token(&site, Some("k".into())).unwrap();
+        let sec = |v: &Value| {
+            let s = &v["sections"][0];
+            let title = s["items"][0]["title"].as_str().unwrap_or("").to_owned();
+            (title, s["open"] == true, v["old"] == true)
+        };
+        let is = |v: &Value, title: &str, open, old| {
+            assert_eq!(sec(v), (title.to_owned(), open, old), "{v}");
+        };
+        is(&chip::examples(), "舊", true, false);
+        let again = || {
+            chip::forget();
+            is(&last("chip", None, 0.), "舊", true, true);
+        };
+
+        // 更新在路上時收起來，再打開
+        again();
+        MODE.store(1, Ordering::SeqCst);
+        let t = std::thread::spawn(chip::examples);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let shut = chip::level("入門");
+        is(&shut, "舊", false, true);
+        let new = t.join().unwrap();
+        assert!(new["rev"].as_u64() > shut["rev"].as_u64());
+        is(&new, "舊", false, false);
+        let open = chip::level("入門");
+        assert_eq!(open["load"], true);
+        is(&open, "舊", true, true);
+        is(&chip::page("入門"), "新", true, false);
+
+        // 沒拿成：按標題照動，還是說舊的；再試一次才換
+        MODE.store(0, Ordering::SeqCst);
+        chip::examples();
+        again();
+        MODE.store(2, Ordering::SeqCst);
+        assert!(chip::examples()["error"].is_string());
+        is(&chip::level("入門"), "舊", false, true);
+        let v = chip::level("入門");
+        is(&v, "舊", true, true);
+        assert_eq!(v["load"], false);
+        MODE.store(1, Ordering::SeqCst);
+        is(&chip::examples(), "新", true, false);
+        chip::forget();
+        assert!(chip::level("入門")["error"].is_string());
         set_token(&site, None).unwrap();
     }
 

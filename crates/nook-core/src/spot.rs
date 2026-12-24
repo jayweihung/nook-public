@@ -1,9 +1,11 @@
 //! Natasha 回答裡點回原處的連結（#778；寫法定在她的角色檔，跟 `wiki:` 連結一起用）：
-//! `book:<書 id>#p=<頁>`（PDF 可再接 `&q=<原句>`：從那頁找起，找不到停在那頁）、`book:<書 id>#cfi=<epubcfi(…)>`、`book:<書 id>#q=<原句>`、`media:<影片 id>@<毫秒>`、`chip:<設計>/<檔>#L<行>`。
+//! `book:<書 id>#p=<頁>`（PDF 可再接 `&q=<原句>`：從那頁找起，找不到停在那頁）、`book:<書 id>#cfi=<epubcfi(…)>`、`book:<書 id>#q=<原句>`、`media:<影片 id>@<毫秒>`、`chip:<設計>/<檔>#L<行>`，
+//! 波形是 `chip:<設計>/<檔>#t=<時間>&s=<訊號>`（兩樣可以只寫一樣）。
 //! 這裡只拆字，開哪一頁由桌面和手機自己接。字是模型寫的：格式不對的一律不認，點了不動。
 
 use crate::audio::percent_decode;
 use crate::reader::{location_at, At};
+use crate::wave::Point;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,12 +20,20 @@ pub enum Spot {
     },
     /// `ms` 沒有就從上次聽到的地方
     Media { id: String, ms: Option<i64> },
-    /// `file` 是設計裡的路徑；行從 1 起
+    /// `file` 是設計裡的路徑
     Chip {
         design: String,
         file: String,
-        line: Option<usize>,
+        at: Option<InChip>,
     },
+}
+
+/// 晶片的檔裡哪裡
+#[derive(Debug, Clone, PartialEq)]
+pub enum InChip {
+    /// 原始碼第幾行，從 1 起
+    Line(usize),
+    Wave(Point),
 }
 
 const WEB_WIKI: &str = "/engine/wiki?path=";
@@ -80,7 +90,7 @@ pub fn parse(url: &str) -> Option<Spot> {
         };
         return ok.then(|| Spot::Media { id: id.into(), ms });
     }
-    let (path, line) = cut(url.strip_prefix("chip:")?, '#');
+    let (path, at) = cut(url.strip_prefix("chip:")?, '#');
     let (design, file) = path.split_once('/')?;
     let bad = |s: &str| {
         s.is_empty()
@@ -91,18 +101,31 @@ pub fn parse(url: &str) -> Option<Spot> {
     if bad(design) || bad(file) {
         return None;
     }
-    let line = match line {
+    let at = match at {
         None => None,
-        Some(l) => {
-            let n = l.strip_prefix('L').filter(|n| digits(n))?;
-            Some(n.parse().ok().filter(|&n| n >= 1)?)
-        }
+        Some(l) => Some(match l.strip_prefix('L') {
+            Some(n) => InChip::Line(n.parse().ok().filter(|&x| digits(n) && x >= 1)?),
+            None => InChip::Wave(Point::parse(l)?),
+        }),
     };
     Some(Spot::Chip {
         design: design.into(),
         file: file.into(),
-        line,
+        at,
     })
+}
+
+/// 設計名、檔名、訊號名放進連結：會弄斷 markdown 連結和 [`parse`] 的字編碼，中文照留（同後端的 `_href`）
+pub(crate) fn href(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_whitespace() || "()<>%#&".contains(c) {
+            out.push_str(&format!("%{:02X}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// 回答的出處（後端只放那一輪工具真的讀過、回答裡也寫到的 https）；標題畫面用不到不收
@@ -169,7 +192,7 @@ mod tests {
             Some(Spot::Chip {
                 design: "counter".into(),
                 file: "rtl/counter.v".into(),
-                line: Some(12)
+                at: Some(InChip::Line(12))
             })
         );
         assert_eq!(
@@ -177,8 +200,25 @@ mod tests {
             Some(Spot::Chip {
                 design: "計數器".into(),
                 file: "a.v".into(),
-                line: None
+                at: None
             })
+        );
+        let wave = |t: Option<&str>, s: Option<&str>| {
+            Some(Spot::Chip {
+                design: "counter".into(),
+                file: "wave.vcd".into(),
+                at: Some(InChip::Wave(Point {
+                    time: t.map(Into::into),
+                    sig: s.map(Into::into),
+                })),
+            })
+        };
+        let own = format!("chip:counter/wave.vcd#t=1.25%20µs&s={}", href("tb.q (3) &"));
+        assert_eq!(parse(&own), wave(Some("1.25 µs"), Some("tb.q (3) &")));
+        assert_eq!(parse("chip:counter/wave.vcd#t=40"), wave(Some("40"), None));
+        assert_eq!(
+            parse("chip:counter/wave.vcd#s=cnt[3:0]"),
+            wave(None, Some("cnt[3:0]"))
         );
     }
 
@@ -270,6 +310,13 @@ mod tests {
             "chip:c/../../etc/passwd",
             "chip:c/a.v#12",
             "chip:c/a.v#L0",
+            "chip:c/a.v#L+1",
+            "chip:c/a.vcd#t=",
+            "chip:c/a.vcd#t=-5ns",
+            "chip:c/a.vcd#t=5 分",
+            "chip:c/a.vcd#t=1.2.3ns",
+            "chip:c/a.vcd#t=5ns&s=",
+            "chip:c/a.vcd#s= ",
         ] {
             assert_eq!(parse(bad), None, "{bad}");
         }

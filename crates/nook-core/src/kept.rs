@@ -1,5 +1,5 @@
-//! 上次拿到的內容：開頁先放這份，後端回了再換新的。只有 [`crate::api::Client::get_kept`] 走過的幾支會存
-//! （書架、影音清單和進度、教室、單字）；對話、劃線、搜尋字、Wiki 不存。
+//! 上次拿到的內容：開頁先放這份，後端回了再換新的。只有走 [`crate::api::Client::slot`] 的幾支會存
+//! （書架、影音清單和進度、教室、單字、Wiki 的分類樹、晶片的範例清單）；對話、劃線、搜尋字、Wiki 的內文不存。
 //!
 //! 放在書快取底下的 `last/`，跟著 [`crate::cache::BookCache::clear`] 一起清。檔名是「站台、金鑰、網址」的 sha256，
 //! 換了帳號就對不上舊的。
@@ -159,6 +159,98 @@ mod tests {
         a.list_books().unwrap();
         none(client("k1").last().list_books().unwrap_err());
         assert_eq!(h.join().unwrap().len(), 4);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 分類樹：沒變（304）用存的、變了換新的；後端壞掉不動存著的，別的金鑰不帶舊的 ETag，登出就沒有
+    #[test]
+    fn 分類樹沒變不重抓_登出就清掉() {
+        use crate::api::{tests::serve_many, ApiError, Client, Token};
+        use crate::cache::BookCache;
+        let d = std::env::temp_dir().join(format!("nook-kept-tree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let books = BookCache::open(&d).unwrap();
+        let reply = |head: &str, b: &str| {
+            let n = b.len();
+            format!("HTTP/1.1 {head}\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n{b}")
+                .into_bytes()
+        };
+        let tree = |t: &str| {
+            format!(r#"{{"pages":[{{"slug":"fin/index","title":"{t}","file":"F.md"}}]}}"#)
+        };
+        let (base, h) = serve_many(vec![
+            reply("200 OK\r\nETag: \"a\"", &tree("甲")),
+            reply("304 Not Modified", ""),
+            reply("500 X", ""),
+            reply("200 OK\r\nETag: \"b\"", &tree("乙")),
+            reply("200 OK\r\nETag: \"c\"", &tree("丙")),
+            reply("200 OK\r\nETag: \"d\"", &tree("丁")),
+        ]);
+        let client =
+            |k: &str| (Client::new(&base, Some(Token(k.into()))).unwrap()).keep_in(books.kept());
+        let a = client("k1");
+        let title = |c: &Client| c.wiki_index().map(|i| i.pages["fin"].title.clone());
+        let none = |c: &Client| {
+            let e = title(&c.last()).unwrap_err();
+            assert!(matches!(e, ApiError::Network(_)), "{e:?}");
+        };
+        none(&a);
+        assert_eq!(title(&a).unwrap(), "甲");
+        assert_eq!(title(&a.last()).unwrap(), "甲");
+        assert_eq!(title(&a).unwrap(), "甲", "304 用存的");
+        assert!(matches!(title(&a), Err(ApiError::Http(500))));
+        assert_eq!(title(&a.last()).unwrap(), "甲");
+        assert_eq!(title(&a).unwrap(), "乙");
+        assert_eq!(title(&a.last()).unwrap(), "乙");
+        none(&client("k2"));
+        assert_eq!(title(&client("k2")).unwrap(), "丙");
+        books.clear().unwrap();
+        none(&a);
+        assert_eq!(title(&a).unwrap(), "丁");
+        none(&client("k1"));
+        let seen = h.join().unwrap();
+        let tag = |i: usize| {
+            let r = seen[i].to_lowercase();
+            (r.split("if-none-match: ").nth(1)).map(|t| t[..3].to_owned())
+        };
+        let a = Some("\"a\"".to_owned());
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5].map(tag),
+            [None, a.clone(), a.clone(), a, None, None]
+        );
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn 範例清單只存沒搜尋的第一頁() {
+        use crate::api::{tests::serve_many, Client, Token};
+        use crate::cache::BookCache;
+        use crate::eda::ExQuery;
+        let d = std::env::temp_dir().join(format!("nook-kept-ex-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let books = BookCache::open(&d).unwrap();
+        let b = r#"{"examples":[],"levels":[],"total":0}"#;
+        let n = b.len();
+        let ok = format!("HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n{b}");
+        let (base, h) = serve_many(vec![ok.into_bytes(); 3]);
+        let c = Client::new(&base, Some(Token("k".into())))
+            .unwrap()
+            .keep_in(books.kept());
+        let files = || fs::read_dir(d.join("last")).map_or(0, |r| r.count());
+        let get = |q: &str, offset| {
+            let q = ExQuery {
+                q: q.into(),
+                ..Default::default()
+            };
+            c.eda_examples_page(&q, offset, 5).unwrap();
+        };
+        get("adder", 0);
+        assert_eq!(files(), 0, "搜尋的不存");
+        get("", 5);
+        assert_eq!(files(), 0, "第二頁以後不存");
+        get("", 0);
+        assert_eq!(files(), 1);
+        h.join().unwrap();
         fs::remove_dir_all(&d).unwrap();
     }
 }

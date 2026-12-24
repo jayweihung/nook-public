@@ -1375,13 +1375,9 @@ impl Client {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T> {
-        let Some((kept, round)) = &self.kept else {
+        let Some((name, kept, round)) = self.slot(path, query)? else {
             return self.get_json(path, query);
         };
-        let token = self.token.as_ref().ok_or(ApiError::Unauthorized)?;
-        let mut parts = vec![self.base.as_str(), &token.0, path];
-        parts.extend(query.iter().flat_map(|(k, v)| [*k, v.as_str()]));
-        let name = crate::kept::name(&parts);
         let parse =
             |b: &[u8]| serde_json::from_slice(b).map_err(|e| ApiError::Parse(e.to_string()));
         if self.only_kept {
@@ -1401,8 +1397,23 @@ impl Client {
             r => r?,
         };
         let got = parse(&body)?;
-        kept.put(&name, *round, &body);
+        kept.put(&name, round, &body);
         Ok(got)
+    }
+
+    /// 這個網址存在哪：檔名、存檔、開始拿時的回合；沒有 [`Client::keep_in`] 是 None
+    pub(crate) fn slot(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Option<(String, &Kept, u64)>> {
+        let Some((kept, round)) = &self.kept else {
+            return Ok(None);
+        };
+        let token = self.token.as_ref().ok_or(ApiError::Unauthorized)?;
+        let mut parts = vec![self.base.as_str(), &token.0, path];
+        parts.extend(query.iter().flat_map(|(k, v)| [*k, v.as_str()]));
+        Ok(Some((crate::kept::name(&parts), kept, *round)))
     }
 }
 

@@ -284,18 +284,23 @@ public final class NativeNook {
     /** 舉手問老師（#643，會連網）：換了張就讀這張問過的、question 不是 null 就送出、正在盯的到時間就問進度。
      *  回的同 lessonView（hand、handIn 欄位）；{"error","login"} */
     public static native String lessonHand(String question);
-    /** 晶片頁（#757、#854）範例清單，重拿（會連網，下面三個也是）：
-     *  {q,source,total,sources:[{id,label,count}],sections:[{level,count,open,loading,more,items:[{id,title,story,meta,has}]}],note}；{"error","login"} */
+    /** 晶片頁（#757、#854）範例清單，重拿（會連網，chipExFind、chipExPage 也是）：
+     *  {rev,old,q,source,total,sources:[{id,label,count}],sections:[{level,count,open,loading,more,items:[{id,title,story,meta,has}]}],note}；{"error","login"}。
+     *  old 是還有更新前的；rev 比手上小的是晚到的舊樣子，丟掉 */
     public static native String chipExamples();
     /** 搜尋、換來源（source 空的是全部）；回的同 chipExamples */
     public static native String chipExFind(String q, String source);
-    /** 按一級的標題：開或收，打開沒拿過的拿第一頁 */
+    /** 按一級的標題：開或收，不連網；多一個 load，true 要接著叫 chipExPage */
     public static native String chipExLevel(String level);
-    /** 一級的「再載入」：拿下一頁 */
+    /** 一級的「再載入」：標成在拿，不連網；同樣看 load */
     public static native String chipExMore(String level);
+
+    /** 拿一級的下一頁（連網）：chipExLevel、chipExMore 回 load:true 時接著叫 */
+    public static native String chipExPage(String level);
     /** 下載範例 id（還沒拿過完整內容先拿）、開第 file 個檔（-1 是範例說先開的；會連網、讀檔）。回的同 chipView；下載時又點了別的是 {"stale":true} */
     public static native String chipOpen(String id, int file);
-    public static native String chipOpenAt(String design, String file);
+    /** 同上，照設計名和檔名開；time、sig 是波形要指到的時間和訊號（null 是沒說） */
+    public static native String chipOpenAt(String design, String file, String time, String sig);
     /** 晶片頁現在的樣子（不連網）：kind 是 none、wave、src、later，欄位見 nook-jni chip.rs 的 view_of */
     public static native String chipView();
     /** 波形的操作（不連網）：zoom（a=x、b=倍數）、pan（a=往右拖）、full、tap（a=x、b=y）、scroll（a=列）、toggle（a=訊號 id）、

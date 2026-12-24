@@ -125,6 +125,8 @@ struct State {
     /// 這次畫的頁換好的 markdown（[`wiki::prepare`] 的結果）：拿站內圖時照它找，不用每張圖重跑 prepare（mermaid 會重畫）
     md: String,
     site: Option<Arc<Site>>,
+    /// site 是這次問過後端的；false 是上次存的，還要再問
+    fresh: bool,
     /// 樹上展開的資料夾
     open: HashSet<String>,
     /// 開著的那頁每段，跟 `<div id="sN">` 同順序
@@ -183,9 +185,22 @@ pub fn forget() {
     crate::review::forget();
 }
 
-/// 整站的頁；拿過就用拿過的
-/// shortcut: 只放記憶體，每次開 App 重拿一次（約 1MB）；太慢再像桌面存檔、用 ETag 問
+/// 整站的頁：手上有的、上次存的都沒有才連網（圖用）
 fn site() -> Result<Arc<Site>, ApiError> {
+    old_site().or_else(|_| new_site())
+}
+
+/// 手上的，沒有就用上次存的；不連網
+fn old_site() -> Result<Arc<Site>, ApiError> {
+    let (have, round) = with(|s| (s.site.clone(), s.round));
+    match have {
+        Some(s) => Ok(s),
+        None => put_site(api()?.last().wiki_index()?, round, false),
+    }
+}
+
+/// 這次問過後端的；存著的沒變後端只回「沒變」（約 1MB 不重抓）
+fn new_site() -> Result<Arc<Site>, ApiError> {
     let from = Instant::now();
     let _one = loop {
         match LOADING.try_lock() {
@@ -195,11 +210,20 @@ fn site() -> Result<Arc<Site>, ApiError> {
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
         }
     };
-    if let Some(s) = with(|s| s.site.clone()) {
+    let (have, round) = with(|s| (s.site.clone().filter(|_| s.fresh), s.round));
+    if let Some(s) = have {
         return Ok(s);
     }
-    let round = with(|s| s.round);
-    let (index, _) = api()?.wiki_index(None)?;
+    put_site(api()?.wiki_index()?, round, true)
+}
+
+#[cfg(test)]
+pub(crate) fn is_fresh() -> bool {
+    with(|s| s.fresh)
+}
+
+/// 上次存的不蓋手上的；登出途中回來的不放
+fn put_site(index: wiki::Index, round: u64, fresh: bool) -> Result<Arc<Site>, ApiError> {
     let got = Arc::new(Site {
         tree: wiki::tree(&index.pages),
         index,
@@ -208,7 +232,11 @@ fn site() -> Result<Arc<Site>, ApiError> {
         if s.round != round {
             return Err(ApiError::Unauthorized);
         }
+        if let (false, Some(have)) = (fresh, &s.site) {
+            return Ok(have.clone());
+        }
         s.site = Some(got.clone());
+        s.fresh = fresh;
         Ok(got)
     })
 }
@@ -481,9 +509,9 @@ pub fn source(scroll: f32, height: f32) -> Value {
     json!({ "book": { "id": id, "kind": kind.ext(), "title": title }, "from": from })
 }
 
-/// 拿整站的樹（連網，第一次約 1MB）：`{"page"}`，開著的那頁因為樹到了要重畫（麵包屑、標籤、圖）才有，沒變是 null
-pub fn load_tree() -> Value {
-    if let Err(e) = site() {
+/// 拿整站的樹（`last` 只用上次存的、不連網）：`{"page"}`，開著的那頁因為樹到了要重畫（麵包屑、標籤、圖）才有，沒變是 null
+pub fn load_tree(last: bool) -> Value {
+    if let Err(e) = if last { old_site() } else { new_site() } {
         return api_err(e);
     }
     with(|s| {
@@ -1209,7 +1237,7 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_wikiTree<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
 ) -> jstring {
-    call(env, |_| Ok(text(load_tree())))
+    call(env, |_| Ok(text(load_tree(false))))
 }
 
 #[no_mangle]
@@ -1745,7 +1773,7 @@ mod tests {
             "{html}"
         );
         assert_eq!(j["place"], json!(["fin"]));
-        let j = load_tree();
+        let j = load_tree(false);
         assert_eq!(
             j["page"]["place"],
             json!(["財經"]),
@@ -1766,7 +1794,7 @@ mod tests {
         assert!(html.contains("<img src=\"https://e.com/x.png\""), "{html}");
         let at = html.find(IMG_BASE).unwrap() + IMG_BASE.len();
         let seq = &html[at..at + html[at..].find('/').unwrap()];
-        assert_eq!(load_tree()["page"], Value::Null); // 沒變不重畫，也不再連網
+        assert_eq!(load_tree(false)["page"], Value::Null); // 沒變不重畫，也不再連網
         assert!(image(&format!("{seq}/0")).unwrap().starts_with(b"\x89PNG"));
         assert!(image(&format!("{seq}/1")).is_none()); // 回來的不是圖
         for bad in ["0/0", "x/0", "../../x", "", &format!("{seq}/9")] {

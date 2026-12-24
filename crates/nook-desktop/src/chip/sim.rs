@@ -15,6 +15,7 @@ use nook_core::api::ApiError;
 use nook_core::eda::{
     self, Compare, Design, DesignFile, LiveLog, Rtl, Run, Synth, ViewTime, WaveSave, Worker,
 };
+use nook_core::spot::InChip;
 
 use crate::theme::{px, tx, Tokens};
 use crate::{Root, Section};
@@ -37,7 +38,7 @@ pub(crate) struct Sim {
     /// 正在讀原始碼（連點不重送）
     opening: bool,
     /// 設計 → 這次打開過的最新波形（原始碼點訊號名到這裡找）
-    waves: HashMap<String, PathBuf>,
+    pub(super) waves: HashMap<String, PathBuf>,
     /// 每開一次主控台加一：收起又打開同一筆時，舊的那次讀回來不接上去
     gen: u64,
     /// 正在下載波形的那筆
@@ -108,7 +109,8 @@ impl Root {
                 if r.section == Section::Chip {
                     if r.chip.sim.pick.is_some() {
                         r.sim_runs(cx);
-                    } else {
+                    } else if !r.chip.sim.loading {
+                        // 上一次還沒回來就等它：再拿一次會把它作廢，後端比輪詢慢時永遠沒有結果
                         r.sim_load(cx);
                     }
                 }
@@ -123,8 +125,9 @@ impl Root {
     }
 
     /// 設計清單和 worker 狀態
-    fn sim_load(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sim_load(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
+        let n = self.wait("designs", cx);
         self.chip.sim.loading = true;
         self.chip.sim.note = None;
         cx.notify();
@@ -135,7 +138,7 @@ impl Root {
                 .spawn(async move { a.eda_designs() })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || !r.newest("designs", n) {
                     return;
                 }
                 let s = &mut r.chip.sim;
@@ -454,7 +457,7 @@ impl Root {
                             .titles
                             .insert(p.clone(), format!("{design} · {file}").into());
                         r.chip.sim.src_of.insert(p.clone(), (design, file));
-                        r.chip.goto = line.map(|l| (p.clone(), l));
+                        r.chip.goto = line.map(|l| (p.clone(), InChip::Line(l)));
                         r.chip_open(p, cx);
                     }
                     Err(e) => {
@@ -677,7 +680,7 @@ impl Root {
         });
         at.text = with_note(x.as_deref(), true, sim, |max| match doc {
             super::Doc::Src(s) => Some(s.tell(&self.chip.src_scroll, max)),
-            super::Doc::Wave(o) => o.tell(max),
+            super::Doc::Wave(o) => o.tell((&at.design, &at.file), max),
             super::Doc::Gds(g) => Some(g.tell(max)),
             super::Doc::Sch(s) => Some(s.tell(max)),
             super::Doc::Scope(s) => Some(s.tell(max)),

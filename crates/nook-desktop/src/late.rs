@@ -124,7 +124,15 @@ impl Root {
         }
     }
 
-    /// 放著上次的內容時，上面那一行：更新比平常久、或沒更新成才有
+    /// 放著上次的內容時要說的：更新比平常久、或沒更新成才有
+    pub(crate) fn old_say(&self, key: &'static str) -> Option<SharedString> {
+        match self.old.get(key)? {
+            Some(e) => Some(format!("沒更新成（{e}），先看上次的內容").into()),
+            None => (self.waits.late(key)).then(|| "比平常久，還在更新，先看上次的內容".into()),
+        }
+    }
+
+    /// 內容上面那一行：[`Root::old_say`] 和「再試一次」
     pub(crate) fn old_line(
         &self,
         key: &'static str,
@@ -132,11 +140,7 @@ impl Root {
         cx: &mut Context<Self>,
         again: impl Fn(&mut Root, &mut Context<Root>) + 'static,
     ) -> Option<Div> {
-        let say: SharedString = match self.old.get(key)? {
-            Some(e) => format!("沒更新成（{e}），先看上次的內容").into(),
-            None if self.waits.late(key) => "比平常久，還在更新，先看上次的內容".into(),
-            None => return None,
-        };
+        let say = self.old_say(key)?;
         Some(
             div()
                 .flex()

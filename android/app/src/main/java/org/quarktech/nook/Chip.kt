@@ -29,7 +29,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
 /**
@@ -43,6 +42,8 @@ internal class Chip(private val act: NookActivity) {
     private val draw = Executors.newSingleThreadExecutor { Thread(it, "nook-chip-draw") }
     /** 範例清單（chipExamples 回的）：sections 各級一段，打開才拿、按「再載入」拿下一頁（#854） */
     private var list: JSONObject? = null
+    /** 開頁那次更新安靜地拿：清單在就不寫「讀取中…」（等太久照說） */
+    private var calm = false
     /** 搜尋框：重排畫面時搬過去，打的字不掉；按鍵盤的搜尋才搜 */
     private val box: EditText by lazy {
         EditText(act).apply {
@@ -101,22 +102,68 @@ internal class Chip(private val act: NookActivity) {
 
     // ---- 範例清單 ----
 
-    /** 每次自己一條：上一次卡著，「再試一次」照樣送出去 */
-    private fun load() = ask(act.load) { NativeNook.chipExamples() }
+    /** 先放上次存的，再拿新的（手上的留著看）。每次自己一條：上一次卡著，「再試一次」照樣送出去 */
+    private fun load() {
+        val e = epoch
+        calm = list == null
+        if (list == null) act.load.execute {
+            val j = JSONObject(NativeNook.last("chip", null, 0f))
+            act.ui.post {
+                if (e != epoch || act.isDestroyed || j.has("error")) return@post
+                take(j)
+                if (act.tab == TAB) act.render()
+            }
+        }
+        ask(true) { NativeNook.chipExamples() }
+    }
 
-    /** 清單的操作（連網）：拿到的換掉整個清單 */
-    private fun ask(on: Executor = net, what: () -> String) {
+    /** 換上清單；比手上舊的（晚到的）不換。還有更新前的（old）時，「先看上次的內容」和「再試一次」留著，更新成功才收 */
+    private fun take(j: JSONObject) {
+        if (j.optLong("rev") < (list?.optLong("rev") ?: 0)) return
+        list = j
+        if (!j.optBoolean("old")) note = null else str(j, "note")?.let { note = bad(it) }
+    }
+
+    private fun bad(why: String) = "讀不到範例：$why，先看上次的內容"
+
+    /** 整個重拿（連網）：打開、重新整理（again）、搜尋、換來源 */
+    private fun ask(again: Boolean = false, what: () -> String) {
+        if (!again) calm = false
         if (!act.signedIn) return
         val (e, n) = epoch to ++asks
         note = null; busy = "讀取中…"; act.wait("chip")
         if (act.tab == TAB) act.render()
-        on.execute {
+        act.load.execute {
             val j = JSONObject(what())
             act.ui.post {
                 if (e != epoch || n != asks || act.isDestroyed) return@post
                 busy = null
                 if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
-                if (j.has("error")) note = "讀不到範例：" + j.optString("error") else list = j
+                if (!j.has("error")) take(j)
+                else note = j.optString("error").let { if (again && list != null) bad(it) else "讀不到範例：$it" }
+                if (act.tab == TAB) act.render()
+            }
+        }
+    }
+
+    /** 按標題、「再載入」：馬上換畫面，要拿那一級的下一頁再去拿。正在更新的不受影響 */
+    private fun tap(lv: String, j: JSONObject) {
+        if (j.has("error")) return
+        take(j)
+        if (j.optBoolean("load")) page(lv)
+        act.render()
+    }
+
+    private fun page(lv: String) {
+        val e = epoch
+        act.wait("chip-$lv")
+        act.load.execute {
+            val j = JSONObject(NativeNook.chipExPage(lv))
+            act.ui.post {
+                if (e != epoch || act.isDestroyed) return@post
+                if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
+                if (j.has("error")) return@post
+                take(j)
                 if (act.tab == TAB) act.render()
             }
         }
@@ -125,7 +172,7 @@ internal class Chip(private val act: NookActivity) {
     private fun list(): View {
         if (list == null && note == null && busy == null) load()
         val box0 = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(24)) }
-        val head = act.topBar(act.title("晶片"), act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { list = null; note = null; load() })
+        val head = act.topBar(act.title("晶片"), act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { load() })
         box0.addView(text("先從範例開始：每個範例分五步 SystemC 模型 → RTL → 波形 → 電路圖 → 版圖，點了下載到這支手機再打開。", 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) })
         (box.parent as? android.view.ViewGroup)?.removeView(box)
         box0.addView(box, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(4)) })
@@ -145,10 +192,10 @@ internal class Chip(private val act: NookActivity) {
             }
         }
         // 打開某一步的（OPEN_NOTE、「打不開：」）按那一步再試，這裡的是清單
-        busy?.let { box0.addView(if (it == "讀取中…") act.say("chip", it) { load() } else line(it)) }
+        busy?.let { box0.addView(if (it == "讀取中…") act.say("chip", it, calm && list != null) { load() } else line(it)) }
         note?.let { box0.addView(act.say("chip", it) { load() }) }
         val secs = l?.optJSONArray("sections")
-        str(l ?: JSONObject(), "note")?.let { box0.addView(line(it)) }
+        l?.takeIf { !it.optBoolean("old") }?.let { str(it, "note") }?.let { box0.addView(line(it)) }
         // 拿新的時舊的留著（按標題、再載入時畫面不跳）
         if (l != null && secs != null) {
             if (l.optInt("total") == 0 && busy == null) box0.addView(act.blank(R.drawable.ic_cpu, str(l, "q")?.let { "找不到「$it」" } ?: "還沒有範例"))
@@ -161,7 +208,7 @@ internal class Chip(private val act: NookActivity) {
                 val open = sec.optBoolean("open")
                 box0.addView(act.heading("${if (open) "▾" else "▸"} $lv　$n").apply {
                     contentDescription = "$lv，$n 個，" + if (open) "點了收起" else "點了展開"
-                    setOnClickListener { ask { NativeNook.chipExLevel(lv) } }
+                    setOnClickListener { tap(lv, JSONObject(NativeNook.chipExLevel(lv))) }
                 })
                 if (!open) continue
                 val items = sec.optJSONArray("items") ?: JSONArray()
@@ -173,7 +220,8 @@ internal class Chip(private val act: NookActivity) {
                         LinearLayout.LayoutParams(0, if (row == 1) WRAP_CONTENT else MATCH_PARENT, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
                 })
                 val more = sec.optInt("more")
-                if (more > 0) box0.addView(act.button("再載入（還有 $more 個）", false) { ask { NativeNook.chipExMore(lv) } },
+                if (sec.optBoolean("loading")) box0.addView(act.say("chip-$lv", "讀取中…") { page(lv); act.render() })
+                else if (more > 0) box0.addView(act.button("再載入（還有 $more 個）", false) { tap(lv, JSONObject(NativeNook.chipExMore(lv))) },
                     LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins(dp(8), dp(4), 0, 0) })
             }
         }
@@ -212,8 +260,8 @@ internal class Chip(private val act: NookActivity) {
 
     private fun open(id: String, file: Int) = open(0) { NativeNook.chipOpen(id, file) }
 
-    /** 從 Natasha 的連結來：哪個設計的哪個檔、亮第幾行（0 是沒說） */
-    fun openAt(design: String, file: String, line: Int) = open(line) { NativeNook.chipOpenAt(design, file) }
+    /** 從 Natasha 的連結來：哪個設計的哪個檔、亮第幾行（0 是沒說）、波形的哪一刻和哪條訊號（null 是沒說） */
+    fun openAt(design: String, file: String, line: Int, time: String?, sig: String?) = open(line) { NativeNook.chipOpenAt(design, file, time, sig) }
 
     private fun open(line: Int, what: () -> String) {
         val e = epoch
@@ -231,6 +279,7 @@ internal class Chip(private val act: NookActivity) {
                     act.render(); return@post
                 }
                 doc = j
+                str(j, "note")?.let(act::toast)
                 goto = line
                 picked = null
                 act.render()

@@ -32,6 +32,7 @@ use gpui_kit::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, Pixels, Point, RenderImage,
     ScrollEvent, SharedString, Window,
 };
+use nook_core::spot::InChip;
 use nook_core::wave::{self as cw, Module, Radix, Scale, SigId, Wave};
 use nook_draw::chip_theme;
 use nook_draw::wave as dw;
@@ -78,10 +79,9 @@ pub(crate) struct Chip {
     dec: decode::Panel,
     /// 模擬結果、範例的檔在快取裡叫 wave.fst 這種名字：記下好認的標題（adder · Icarus · 12/19 21:43）
     titles: HashMap<PathBuf, SharedString>,
-    /// 打開原始碼時要亮哪一行（主控台點錯誤）：讀好的是這個檔才亮
-    goto: Option<(PathBuf, usize)>,
-    /// 原始碼點了訊號名：打開這個波形時要加上、選起來的那條
-    want_sig: Option<(PathBuf, String)>,
+    /// 打開後要指到哪裡：原始碼亮哪一行（主控台點錯誤）、波形的哪一刻和哪條訊號（原始碼點訊號名、
+    /// Natasha 的連結）。讀好的是這個檔才算
+    goto: Option<(PathBuf, InChip)>,
     /// 原始碼的捲動（Doc 要在背景執行緒建，捲動把手不能放在 Src 裡）
     src_scroll: gpui_kit::UniformListScrollHandle,
     /// 原始碼畫面上那幾行排好的字（滑鼠拖選換成第幾個字用；不能送到背景執行緒，跟捲動一樣放這裡）
@@ -187,12 +187,29 @@ impl Opened {
         self.radix.get(&id).copied().unwrap_or_default()
     }
 
-    /// 給 Natasha 的內容：勾著的訊號在畫面這段怎麼變。只有送出一句話時才算；檔讀壞了就不帶
-    fn tell(&self, max: usize) -> Option<String> {
+    /// 指到那一刻、那條訊號：游標放過去、訊號加進來選起來。回找不到的那句
+    fn point(&mut self, at: &cw::Point) -> Option<String> {
+        let (t, sig, miss) = at.find(&self.tree, self.scale, self.range);
+        if let Some(t) = t {
+            self.cursor = Some(t);
+            self.win = cw::show(self.win, t, self.range);
+        }
+        if let Some(id) = sig {
+            if !self.picked.contains(&id) {
+                self.picked.push(id);
+            }
+            self.sel = Some(id);
+        }
+        miss
+    }
+
+    /// 給 Natasha 的內容：勾著的訊號在畫面這段怎麼變。只有送出一句話時才算；檔讀壞了就不帶。
+    /// `place` 是設計名、檔名
+    fn tell(&self, place: (&str, &str), max: usize) -> Option<String> {
         let radix: Vec<Radix> = self.picked.iter().map(|&i| self.rx(i)).collect();
         let mut w = self.wave.lock().ok()?;
-        let (win, c, c2) = (self.win, self.cursor, self.cursor2);
-        nook_core::chip_text::wave(&mut w, &self.picked, &radix, win, c, c2, max).ok()
+        let (win, c) = (self.win, (self.cursor, self.cursor2));
+        nook_core::chip_text::wave(&mut w, place, &self.picked, &radix, win, c, max).ok()
     }
 
     /// 訊號的完整路徑（`Top.dut.count`），對原始碼用
@@ -406,7 +423,7 @@ impl Root {
                     // 這個設計存過視圖：照它勾、設進位、回到那段時間；不然先勾最上層有訊號的模組前 8 個
                     let saved = (r.sim_view_for(&path)).map(|v| v.apply(&tree, scale, range));
                     let saved = saved.filter(|a| !a.signals.is_empty() || a.time.is_some());
-                    let mut picked: Vec<SigId> = match &saved {
+                    let picked: Vec<SigId> = match &saved {
                         Some(a) if !a.signals.is_empty() => a.signals.iter().map(|s| s.0).collect(),
                         _ => (tree.iter().find(|m| !m.signals.is_empty()))
                             .map(|m| m.signals.iter().take(8).map(|s| s.id).collect())
@@ -421,21 +438,7 @@ impl Root {
                         .copied()
                         .collect();
                     let time = saved.and_then(|a| a.time);
-                    // 從原始碼點訊號名來的：加上那條、選起來
-                    let want = (r.chip.want_sig.take()).and_then(|(p, n)| (p == path).then_some(n));
-                    let sel = want.and_then(|n| match sig_by_name(&tree, &n) {
-                        Some(id) => {
-                            if !picked.contains(&id) {
-                                picked.push(id);
-                            }
-                            Some(id)
-                        }
-                        None => {
-                            r.chip.note = Some(format!("波形裡沒有 {n}").into());
-                            None
-                        }
-                    });
-                    Doc::Wave(Box::new(Opened {
+                    let mut o = Opened {
                         path,
                         wave: Arc::new(Mutex::new(w)),
                         tree,
@@ -448,7 +451,7 @@ impl Root {
                         cursor: time.as_ref().and_then(|t| t.cursor),
                         cursor2: time.as_ref().and_then(|t| t.cursor2),
                         radix,
-                        sel,
+                        sel: None,
                         marks: time.map(|t| t.marks).unwrap_or_default(),
                         trigs: Vec::new(),
                         dec: decode::Decode::default(),
@@ -457,7 +460,15 @@ impl Root {
                         top: 0,
                         view_w: 0.,
                         view_h: 0.,
-                    }))
+                    };
+                    if let Some((p, InChip::Wave(at))) = r.chip.goto.take() {
+                        if p == o.path {
+                            if let Some(n) = o.point(&at) {
+                                r.chip.note = Some(n.into());
+                            }
+                        }
+                    }
+                    Doc::Wave(Box::new(o))
                 });
                 r.chip_loaded(got, cx);
             });
@@ -465,25 +476,14 @@ impl Root {
         .detach();
     }
 
-    /// 原始碼點了訊號名：打開那個設計的波形（開著就不重讀），加上這條、選起來
-    pub(super) fn chip_show_sig(&mut self, wave: PathBuf, name: String, cx: &mut Context<Self>) {
+    /// 打開波形（開著就不重讀），指到那一刻、那條訊號
+    pub(super) fn chip_point(&mut self, wave: PathBuf, at: cw::Point, cx: &mut Context<Self>) {
         if let Some(Doc::Wave(o)) = self.chip.cur.as_mut().filter(|d| d.path() == wave) {
-            match sig_by_name(&o.tree, &name) {
-                Some(id) => {
-                    if !o.picked.contains(&id) {
-                        o.picked.push(id);
-                    }
-                    o.sel = Some(id);
-                    self.chip_changed(cx);
-                }
-                None => {
-                    self.chip.note = Some(format!("波形裡沒有 {name}").into());
-                    cx.notify();
-                }
-            }
-            return;
+            self.chip.note = o.point(&at).map(Into::into);
+            self.chip.about = false;
+            return self.chip_changed(cx);
         }
-        self.chip.want_sig = Some((wave.clone(), name));
+        self.chip.goto = Some((wave.clone(), InChip::Wave(at)));
         self.chip_open(wave, cx);
     }
 
@@ -1869,12 +1869,4 @@ impl Root {
         }
         self.chip_changed(cx);
     }
-}
-
-/// 訊號樹裡叫這個名字的第一條（上層的先：testbench 那條跟 dut 的值一樣）
-fn sig_by_name(tree: &[Module], name: &str) -> Option<SigId> {
-    tree.iter()
-        .flat_map(|m| &m.signals)
-        .find(|s| s.name == name)
-        .map(|s| s.id)
 }

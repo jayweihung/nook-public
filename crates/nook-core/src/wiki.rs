@@ -9,7 +9,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufReader, Read};
-use std::path::Path;
 
 use crate::api::{check, copy_limited, lenient, lenient_one, ApiError, Client, Result};
 use crate::math::{Math, Maths};
@@ -446,10 +445,10 @@ struct RawTree {
     pages: Vec<RawEntry>,
 }
 
-/// 整站的頁（[`Client::wiki_index`]）；也是本機快取的格式
+/// 整站的頁（[`Client::wiki_index`]）；也是存在本機的格式
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Index {
-    /// 下次帶 If-None-Match，沒變後端回 304 就用快取
+    /// 下次帶 If-None-Match，沒變後端回 304 就用存的
     #[serde(default)]
     pub etag: Option<String>,
     /// slug（`a/b/index` 收成 `a/b`，首頁是空字串，同後端 norm_wiki_slug）→ 那頁
@@ -521,12 +520,15 @@ pub fn parse_index(r: impl Read, max: u64) -> Result<BTreeMap<String, Entry>> {
 }
 
 impl Client {
-    /// 整站的頁（/knowledge/wiki/tree）。`cache` 是本機快取檔：有就帶 ETag 問，304 用快取。
-    /// 回 (頁, 是不是新拿的)；新拿的由呼叫端確認還是同一把金鑰後再 [`save_index`]（登出途中回來的不寫回去）。背景執行緒叫
-    pub fn wiki_index(&self, cache: Option<&Path>) -> Result<(Index, bool)> {
-        let old: Option<Index> = cache
-            .and_then(|p| std::fs::read(p).ok())
+    /// 整站的頁（/knowledge/wiki/tree）。存著上次的就帶 ETag 問，沒變（304）用存的；[`Client::last`] 的只讀存的、不連網。背景執行緒叫
+    pub fn wiki_index(&self) -> Result<Index> {
+        let slot = self.slot(INDEX_PATH, &[])?;
+        let old: Option<Index> = (slot.as_ref())
+            .and_then(|(name, kept, _)| kept.get(name))
             .and_then(|b| serde_json::from_slice(&b).ok());
+        if self.only_kept() {
+            return old.ok_or(ApiError::Network("沒有上次的內容".into()));
+        }
         let auth = self.bearer()?;
         let resp = crate::api::again(|| {
             let mut req = self
@@ -540,7 +542,7 @@ impl Client {
         })?;
         if resp.status().as_u16() == 304 {
             if let Some(i) = old {
-                return Ok((i, false));
+                return Ok(i);
             }
         }
         let mut resp = check(resp)?;
@@ -553,17 +555,11 @@ impl Client {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         let pages = parse_index(resp.body_mut().as_reader(), MAX_INDEX)?;
-        Ok((Index { etag, pages }, true))
-    }
-}
-
-/// 把 [`Client::wiki_index`] 新拿的寫進本機快取（先寫 .part 再換名；寫不進去不算錯）
-pub fn save_index(p: &Path, idx: &Index) {
-    let tmp = p.with_extension("json.part");
-    if let Ok(b) = serde_json::to_vec(idx) {
-        if std::fs::write(&tmp, b).is_ok() {
-            let _ = std::fs::rename(&tmp, p);
+        let got = Index { etag, pages };
+        if let (Some((name, kept, round)), Ok(b)) = (&slot, serde_json::to_vec(&got)) {
+            kept.put(name, *round, &b);
         }
+        Ok(got)
     }
 }
 

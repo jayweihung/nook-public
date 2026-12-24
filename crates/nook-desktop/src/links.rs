@@ -10,7 +10,7 @@ use nook_core::links::{self, Link, Pending};
 
 use crate::settings::{card, group, row};
 use crate::theme::{px, tx, Tokens};
-use crate::{login, ui, Root};
+use crate::{late, login, ui, Root};
 
 #[derive(Default)]
 pub(crate) struct Links {
@@ -23,6 +23,8 @@ pub(crate) struct Links {
     /// 展開紀錄的那筆、紀錄每一行（None 是讀取中）
     open: Option<(String, Option<Vec<String>>)>,
     note: Option<SharedString>,
+    /// 正在讀連著的
+    loading: bool,
 }
 
 impl Root {
@@ -89,6 +91,8 @@ impl Root {
     /// 打開設定頁：讀連著的；錯了寫在「連結」那組下面
     pub(crate) fn links_load(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
+        let n = self.wait("links", cx);
+        self.links.loading = true;
         self.links.note = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -98,9 +102,10 @@ impl Root {
                 .spawn(async move { a.active_links().map_err(|e| links::list_failure(&e)) })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || !r.newest("links", n) {
                     return;
                 }
+                r.links.loading = false;
                 match got {
                     // None＝後端沒有這支：整組不畫
                     Ok(v) => r.links.active = v,
@@ -146,7 +151,11 @@ impl Root {
     /// 設定頁「連結」那組；後端沒有這支就整組不畫（連「允許新機器登記」）
     pub(crate) fn links_group(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let s = &self.links;
-        if s.active.is_none() && s.note.is_none() {
+        let late = (s
+            .loading
+            .then(|| self.late("links", t, cx, Self::links_load)))
+        .flatten();
+        if s.active.is_none() && s.note.is_none() && late.is_none() {
             return None;
         }
         let active = s.active.as_deref().unwrap_or_default();
@@ -240,11 +249,16 @@ impl Root {
                                 ),
                         )
                 })))
-                .children(
-                    s.note
-                        .clone()
-                        .map(|n| div().text_color(rgb(t.warn)).child(n)),
-                )
+                .children(late)
+                .children(s.note.clone().map(|n| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .text_color(rgb(t.warn))
+                        .child(div().min_w_0().child(n))
+                        .child(late::retry("links", cx, Self::links_load))
+                }))
                 .into_any_element(),
         )
     }

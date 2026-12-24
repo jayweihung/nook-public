@@ -26,7 +26,7 @@ use nook_core::natasha::{MediaAt, TRANSCRIPT_MAX};
 use nook_core::{trend, yt};
 
 use crate::theme::{px, tx, unpx, Tokens};
-use crate::{library, login, media, now_ms, tz_min, ui, web, Root, Section};
+use crate::{late, library, login, media, now_ms, tz_min, ui, web, Root, Section};
 
 /// 熱門頁的三個分頁
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -707,6 +707,7 @@ impl Root {
     /// 拿熱門清單、狀態、報告清單、來源（第一次切到熱門、按重新整理）
     pub(crate) fn load_hot(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
+        let n = self.wait("hot", cx);
         let h = self.hot.get_or_insert_with(Hot::load);
         h.loading = true;
         // 背景定時重拿不寫「載入中」，畫面不跳
@@ -729,8 +730,8 @@ impl Root {
                 .spawn(async move { Got::fetch(&a, saved) })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                // 登出或換了金鑰才回來的丟掉（登出時 hot 已清成 None，新的帳號會自己再拿）
-                if !r.same_api(&api) {
+                // 登出或換了金鑰才回來的丟掉（登出時 hot 已清成 None，新的帳號會自己再拿）；按過「再試一次」的也是
+                if !r.same_api(&api) || !r.newest("hot", n) {
                     return;
                 }
                 if got.unauthorized() {
@@ -2010,6 +2011,7 @@ impl Root {
         let Some(h) = &self.hot else {
             return div().into_any_element();
         };
+        let slow = h.loading && h.loaded_at.is_none() && self.waits.late("hot");
         let note = h.note.clone().map(|n| {
             div()
                 .flex()
@@ -2018,6 +2020,10 @@ impl Root {
                 .text_size(tx(13.))
                 .text_color(rgb(t.muted))
                 .child(div().min_w_0().child(n.clone()))
+                .when(slow, |d| {
+                    d.child("比平常久")
+                        .child(late::retry("hot", cx, Self::load_hot))
+                })
                 .when(h.failed, |d| d.child(copy("copy-note", n)))
         });
         let notices = self.hot_notices(h, t, cx);

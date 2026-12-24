@@ -741,6 +741,10 @@ pub fn unit(scale: Option<Scale>) -> String {
 
 /// 游標時間給人看：換成最大、數字還 ≥1 的單位（ps／ns／µs／ms／s），最多三位小數；檔案沒寫單位就照原數字
 pub fn fmt_time(scale: Option<Scale>, t: u64) -> String {
+    fmt(scale, t, 3)
+}
+
+fn fmt(scale: Option<Scale>, t: u64, digits: usize) -> String {
     let Some(s) = scale else {
         return t.to_string();
     };
@@ -756,9 +760,108 @@ pub fn fmt_time(scale: Option<Scale>, t: u64) -> String {
         .find(|u| v * secs_exp(u.1) >= 1.)
         .copied()
         .unwrap_or(UNITS[1]);
-    let n = format!("{:.3}", v * secs_exp(e));
+    let n = format!("{:.digits$}", v * secs_exp(e));
     let n = n.trim_end_matches('0').trim_end_matches('.');
     format!("{n} {name}")
+}
+
+/// 同 [`fmt_time`]，小數寫到底：給 Natasha 看的時間要能照字換回同一刻（[`read_time`]）
+pub(crate) fn exact_time(scale: Option<Scale>, t: u64) -> String {
+    fmt(scale, t, 9)
+}
+
+/// 「125ns」「1.25 us」「40」（沒寫單位就是檔案自己的單位）拆成數字和單位；不是這種是 None
+fn split_time(text: &str) -> Option<(f64, Option<i8>)> {
+    let s = text.trim();
+    let cut = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let (n, u) = (s[..cut].parse().ok()?, s[cut..].trim());
+    let exp = match u {
+        "" => None,
+        "us" | "μs" => Some(-6),
+        u => Some(UNITS.iter().find(|x| x.0 == u)?.1),
+    };
+    Some((n, exp))
+}
+
+/// 寫出來的時間換回檔案的時間；檔案沒寫單位、時間卻有是 None
+fn read_time(scale: Option<Scale>, text: &str) -> Option<u64> {
+    let (n, exp) = split_time(text)?;
+    let v = match (exp, scale) {
+        (None, _) => n,
+        (Some(e), Some(s)) => n * 10f64.powi(i32::from(e) - i32::from(s.exp)) / f64::from(s.factor),
+        (Some(_), None) => return None,
+    };
+    Some(v.round() as u64)
+}
+
+/// 波形上的一點：從原始碼點訊號名、Natasha 的連結來的。兩樣至少有一樣
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Point {
+    /// 照畫面上寫的，例 "125 ns"
+    pub time: Option<String>,
+    /// 訊號名，前面可以有模組（`top.dut.count`）
+    pub sig: Option<String>,
+}
+
+impl Point {
+    /// 連結 `#` 後面那段：`t=<時間>`、`s=<訊號>`、`t=<時間>&s=<訊號>`；不是這種是 None
+    pub(crate) fn parse(text: &str) -> Option<Point> {
+        let (time, sig) = match text.strip_prefix("t=") {
+            Some(t) => match t.split_once("&s=") {
+                Some((t, s)) => (Some(t), Some(s)),
+                None => (Some(t), None),
+            },
+            None => (None, Some(text.strip_prefix("s=")?)),
+        };
+        if time.is_some_and(|t| split_time(t).is_none()) || sig.is_some_and(|s| s.trim().is_empty())
+        {
+            return None;
+        }
+        let own = |s: &str| s.trim().to_owned();
+        Some(Point {
+            time: time.map(own),
+            sig: sig.map(own),
+        })
+    }
+
+    /// 在這個波形裡是哪一刻（超出檔案的停在頭尾）、哪條訊號；找不到的寫在最後那句
+    pub fn find(
+        &self,
+        tree: &[Module],
+        scale: Option<Scale>,
+        range: (u64, u64),
+    ) -> (Option<u64>, Option<SigId>, Option<String>) {
+        let mut miss = Vec::new();
+        let at = self.time.as_ref().and_then(|t| {
+            let at = read_time(scale, t);
+            if at.is_none_or(|x| x < range.0 || x > range.1) {
+                miss.push(format!("波形裡沒有 {t}"));
+            }
+            Some(at?.clamp(range.0, range.1))
+        });
+        let sig = self.sig.as_ref().and_then(|n| {
+            let all = || {
+                tree.iter()
+                    .flat_map(|m| m.signals.iter().map(move |s| (m, s)))
+            };
+            // 只有名字的拿第一條（上層的先：testbench 那條跟 dut 的值一樣）
+            let hit = (all().find(|(m, s)| path_is(&m.path, &s.name, n)))
+                .or_else(|| all().find(|(_, s)| s.name == *n));
+            if hit.is_none() {
+                miss.push(format!("波形裡沒有 {n}"));
+            }
+            Some(hit?.1.id)
+        });
+        (at, sig, (!miss.is_empty()).then(|| miss.join("，")))
+    }
+}
+
+fn path_is(module: &str, name: &str, full: &str) -> bool {
+    (full.strip_suffix(name))
+        .and_then(|m| m.strip_suffix('.'))
+        .is_some_and(|m| m == module)
 }
 
 /// 「全部」：整個檔（至少 1 個單位寬，不然沒得畫；時間在 u64::MAX 的檔往前借一格）
@@ -804,6 +907,49 @@ fn place(t0: u64, span: u64, full: (u64, u64)) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // mutation：時間寫三位小數 → 換回來不是同一刻；單位少一種 → 點了不動
+    #[test]
+    fn 時間寫出去換得回來() {
+        for (factor, exp) in [(1, -12), (10, -9), (1, -15), (100, -12)] {
+            let s = Some(Scale { factor, exp });
+            for t in [0, 1, 7, 999, 1_234_567, 1_000_000_001, 987_654_321] {
+                let text = exact_time(s, t);
+                assert_eq!(read_time(s, &text), Some(t), "{text}");
+                assert_eq!(read_time(s, &text.replace(' ', "")), Some(t), "{text}");
+            }
+        }
+        let ns = Some(Scale { factor: 1, exp: -9 });
+        assert_eq!(read_time(ns, "1.5us"), Some(1500));
+        assert_eq!(read_time(ns, "40"), Some(40));
+        assert_eq!(
+            (read_time(None, "40"), read_time(None, "40 ns")),
+            (Some(40), None)
+        );
+    }
+
+    #[test]
+    fn 訊號照模組找_只有名字拿上層的() {
+        let module = |path: &str, id| Module {
+            path: path.into(),
+            signals: vec![SigInfo {
+                id,
+                name: "q".into(),
+                width: 1,
+            }],
+        };
+        let tree = [module("tb", 0), module("tb.dut", 1)];
+        let find = |n: &str| {
+            Point::parse(&format!("s={n}"))
+                .unwrap()
+                .find(&tree, None, (0, 9))
+                .1
+        };
+        assert_eq!(
+            [find("tb.dut.q"), find("tb.q"), find("q"), find("dut.q")],
+            [Some(1), Some(0), Some(0), None]
+        );
+    }
     use std::path::PathBuf;
 
     const VCD: &str = "$timescale 1ns $end

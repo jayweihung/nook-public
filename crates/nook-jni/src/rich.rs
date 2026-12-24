@@ -251,10 +251,11 @@ impl Doc<'_> {
 }
 
 /// Natasha 的連結點回哪裡（[`nook_core::spot`]）：`{"book":id,"kind","from"}`（from 是劃線那種位置字串，給 openBook）、
-/// `{"media":id,"ms"}`、`{"design","file","line"}`；不認得是 `{}`。沒寫位置的欄位是 null
+/// `{"media":id,"ms"}`、`{"design","file","line","time","sig"}`；不認得是 `{}`。沒寫位置的欄位是 null
 fn spot_json(url: &str) -> Value {
     use nook_core::reader::At;
-    use nook_core::spot::{parse, Spot};
+    use nook_core::spot::{parse, InChip, Spot};
+    use nook_core::wave::Point;
     match parse(url) {
         Some(Spot::Wiki(slug)) => json!({ "wiki": slug }),
         Some(Spot::Book { id, at, quote }) => {
@@ -271,8 +272,13 @@ fn spot_json(url: &str) -> Value {
             json!({ "book": id, "kind": kind, "from": from })
         }
         Some(Spot::Media { id, ms }) => json!({ "media": id, "ms": ms.unwrap_or(-1) }),
-        Some(Spot::Chip { design, file, line }) => {
-            json!({ "design": design, "file": file, "line": line.unwrap_or(0) })
+        Some(Spot::Chip { design, file, at }) => {
+            let (line, wave) = match at {
+                Some(InChip::Line(l)) => (l, Point::default()),
+                Some(InChip::Wave(p)) => (0, p),
+                None => (0, Point::default()),
+            };
+            json!({ "design": design, "file": file, "line": line, "time": wave.time, "sig": wave.sig })
         }
         None => json!({}),
     }

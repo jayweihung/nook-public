@@ -13,7 +13,7 @@ use gpui_kit::{
     div, prelude::*, rgb, AnyElement, Context, Entity, FontWeight, SharedString, Subscription,
     Window,
 };
-use nook_core::api::ApiError;
+use nook_core::api::{ApiError, Client};
 use nook_core::eda::{self, ExBrowse, ExPage, ExQuery, ExSection, Example, EX_PAGE};
 use nook_core::natasha::design_query;
 
@@ -24,7 +24,8 @@ use std::time::Duration;
 
 use super::tabs::Tab;
 use crate::theme::{px, tx, Tokens};
-use crate::{ui, Root};
+use crate::{late, ui, Root};
+use nook_core::spot::InChip;
 
 /// 打字停多久才搜
 const TYPE_MS: u64 = 300;
@@ -145,20 +146,37 @@ impl Root {
 
     /// 重新整理：同樣的搜尋、篩選整個重拿
     pub(super) fn ex_load(&mut self, cx: &mut Context<Self>) {
-        self.chip.ex.browse.reset();
+        if self.old.contains_key("examples") {
+            self.chip.ex.browse.renew(); // 放著上次的：留著看
+        } else {
+            self.chip.ex.browse.reset();
+        }
         self.ex_load_head(cx);
     }
 
     /// 拿各級個數，再拿打開的那幾級的第一頁
     fn ex_load_head(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
-        self.wait("examples", cx);
+        let b = &self.chip.ex.browse;
+        let blank = b.sections.is_none();
+        let last = (blank && b.q.is_empty() && b.source.is_none()).then(|| b.clone());
+        if blank {
+            self.old.remove("examples");
+        }
+        let n = self.wait("examples", cx);
         let e = &mut self.chip.ex;
         e.loading = true;
         e.note = None;
         let (gen, q) = (e.browse.gen, e.browse.head());
         cx.notify();
         cx.spawn(async move |this, cx| {
+            if let Some(mut b) = last {
+                let get = move |a: &Client| a.eda_examples_fill(&mut b).map(|()| b);
+                late::show_last(&this, cx, &api, "examples", n, get, |r, b, _| {
+                    r.chip.ex.browse = b;
+                })
+                .await;
+            }
             let a = api.clone();
             let got = cx
                 .background_executor()
@@ -172,13 +190,18 @@ impl Root {
                 e.loading = false;
                 match got {
                     Ok(p) => {
+                        r.old.remove("examples");
                         for l in e.browse.got_head(gen, p) {
                             r.ex_page(l, cx);
                         }
                     }
                     // 讀不到記在 note（不然每次畫都再打一次），按「重新整理」再讀
                     Err(ApiError::Http(404)) => e.note = Some("後端還沒有範例清單".into()),
-                    Err(err) => e.note = Some(eda::error_text(&err).into()),
+                    Err(err) => {
+                        if !r.old_kept("examples", &err) {
+                            r.chip.ex.note = Some(eda::error_text(&err).into());
+                        }
+                    }
                 }
                 // 測試用：NOOK_OPEN=chip:<範例 id> 讀到清單就打開那個範例；chip:file:<路徑> 開本機檔
                 #[cfg(debug_assertions)]
@@ -240,9 +263,25 @@ impl Root {
         &mut self,
         design: String,
         file: String,
-        line: Option<usize>,
+        at: Option<InChip>,
         cx: &mut Context<Self>,
     ) {
+        // 就是開著的這個波形（或這個設計剛跑出來的那份）：指過去就好，不重讀
+        if let Some(InChip::Wave(p)) = &at {
+            let here = (self.chip.cur.as_ref())
+                .filter(|_| {
+                    self.chip_where()
+                        .is_some_and(|w| w == (design.clone(), file.clone()))
+                })
+                .map(|d| d.path().to_path_buf());
+            let ran = || {
+                let p = self.chip.sim.waves.get(&design)?;
+                (super::file_name(p) == file).then(|| p.clone())
+            };
+            if let Some(wave) = here.or_else(ran) {
+                return self.chip_point(wave, p.clone(), cx);
+            }
+        }
         let ext = file.rsplit_once('.').map_or("", |(_, e)| e);
         let src = eda::SRC_EXTS.iter().any(|e| ext.eq_ignore_ascii_case(e));
         let hit =
@@ -251,10 +290,14 @@ impl Root {
             Some((x, k)) if x.design.is_none() || !src => {
                 let mut x = x.clone();
                 x.open = x.files[k].name.clone();
-                self.ex_open(x, line, cx);
+                self.ex_open(x, at, cx);
                 return cx.notify();
             }
             _ if src => {
+                let line = match at {
+                    Some(InChip::Line(l)) => Some(l),
+                    _ => None,
+                };
                 self.sim_src(design, file, line, cx);
                 return cx.notify();
             }
@@ -290,7 +333,7 @@ impl Root {
                 match got {
                     Some((mut x, k)) => {
                         x.open = x.files[k].name.clone();
-                        r.ex_open(x, line, cx);
+                        r.ex_open(x, at, cx);
                     }
                     None => r.chip.note = Some(format!("範例裡沒有 {design} 的 {file}").into()),
                 }
@@ -300,9 +343,9 @@ impl Root {
         .detach();
     }
 
-    /// 下載要開的檔到快取，好了用晶片頁開本機檔那條路打開 `open`；`line` 是原始碼要亮的那行。
+    /// 下載要開的檔到快取，好了用晶片頁開本機檔那條路打開 `open`；`at` 是打開後要指到的地方。
     /// 清單上的是摘要（沒有檔）：先拿完整內容
-    fn ex_open(&mut self, ex: Example, line: Option<usize>, cx: &mut Context<Self>) {
+    fn ex_open(&mut self, ex: Example, at: Option<InChip>, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         let ex = match self.chip.ex.full.get(&ex.id) {
             // 拿過的完整內容，照這次要開的檔
@@ -355,7 +398,7 @@ impl Root {
                         r.chip.titles.insert(p.clone(), ex.title.clone().into());
                         r.chip.ex.full.insert(id.clone(), ex);
                         r.chip.ex.shown.insert(p.clone(), id);
-                        r.chip.goto = line.map(|l| (p.clone(), l));
+                        r.chip.goto = at.map(|x| (p.clone(), x));
                         r.chip_open(p, cx);
                     }
                     Err(e) => r.chip.ex.note = Some(e.into()),
@@ -456,6 +499,18 @@ impl Root {
                         .text_color(rgb(if w.online { t.muted } else { t.warn }))
                         .child(w.text())
                 }))
+                // 上面範例清單在等時已經有一顆「再試一次」
+                .children(
+                    (s.loading && !e.loading && self.waits.late("designs")).then(|| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap(px(4.))
+                            .child(small("設計清單比平常久，還在讀取…".into()))
+                            .child(late::retry("designs", cx, Self::sim_load))
+                    }),
+                )
                 .children(
                     s.note
                         .clone()
@@ -479,7 +534,15 @@ impl Root {
             );
         }
         col = col.children(self.ex_sources(t, cx));
-        if e.loading {
+        if self.old.contains_key("examples") {
+            if let Some(say) = self.old_say("examples") {
+                col = (col.child(small(say.to_string()))).child(late::retry(
+                    "examples",
+                    cx,
+                    Self::ex_load,
+                ));
+            }
+        } else if e.loading {
             col = col.child(match self.late("examples", t, cx, Self::ex_load) {
                 Some(d) => d.into_any_element(),
                 None => small("讀取中…".into()).into_any_element(),

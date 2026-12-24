@@ -1902,7 +1902,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(8)) }
         })
         wikiTop = headCss(head) // 提示那行不算：拿到頁面就收掉了
-        if (wikiShowBooks && !wikiByBook) wikiTree.note?.let { head.addView(say("tree", it) { wikiTreeAgain() }) }
+        if (wikiShowBooks && !wikiByBook) wikiTree.note?.let { head.addView(say("tree", it, wikiTree.old) { wikiTreeAgain() }) }
         else wikiNote?.let { head.addView(say("wiki", it, again = wikiAgain)) }
         val hits = wikiHits
         val books = wikiBooks
@@ -2006,7 +2006,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                             })
                             addView(iconButton(R.drawable.ic_panel_left, "收起分類") { wikiSide = false })
                         })
-                        wikiTree.note?.let { addView(say("tree", it) { wikiTreeAgain() }) }
+                        wikiTree.note?.let { addView(say("tree", it, wikiTree.old) { wikiTreeAgain() }) }
                     }
                     addView(wikiTree.view(wiki?.optString("slug") ?: "", side).apply { setBackgroundColor(col(R.color.panel)) },
                         LinearLayout.LayoutParams(dp(280), MATCH_PARENT))
@@ -3960,7 +3960,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 if (ep?.optString("id") == id && ep?.has("url") == true) { if (ms >= 0) { closeTalk(); cueFollow = true; playFrom(ms) } }
                 else openEpisode(JSONObject().put("id", id).put("title", ""), ms)
             }
-            j.has("design") -> { if (reading != null) closeBook(); goTab(Chip.TAB); chip.openAt(j.getString("design"), j.getString("file"), j.optInt("line")) }
+            j.has("design") -> { if (reading != null) closeBook(); goTab(Chip.TAB); chip.openAt(j.getString("design"), j.getString("file"), j.optInt("line"), str(j, "time"), str(j, "sig")) }
             else -> return false
         }
         return true

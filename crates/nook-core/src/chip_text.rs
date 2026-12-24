@@ -10,7 +10,8 @@ use crate::eda::{log_bad, Compare, Example, LiveLog, Run, Synth, Worker};
 use crate::gds::{Layout, LayoutView};
 use crate::natasha::CHIP_TEXT_MAX;
 use crate::sch::SchView;
-use crate::wave::{fmt_time, Radix, SigId, Val, Wave};
+use crate::spot::href;
+use crate::wave::{exact_time, Radix, SigId, Val, Wave};
 
 /// 一條訊號最多寫幾次變化
 const EDGES: usize = 40;
@@ -312,19 +313,19 @@ pub fn source<S: AsRef<str>>(lines: &[S], seen: Option<Range<usize>>, max: usize
     out
 }
 
-/// 波形：有哪些模組和訊號、勾著的訊號在畫面這段時間怎麼變、游標那一刻的值；
+/// 波形（`place` 是設計名、檔名，寫連結用）：有哪些模組和訊號、勾著的訊號在畫面這段時間怎麼變、游標那一刻的值；
 /// `cursor2` 是量時間差的第二條游標
 pub fn wave(
     w: &mut Wave,
+    place: (&str, &str),
     picked: &[SigId],
     radix: &[Radix],
     win: (u64, u64),
-    cursor: Option<u64>,
-    cursor2: Option<u64>,
+    (cursor, cursor2): (Option<u64>, Option<u64>),
     max: usize,
 ) -> Result<String, String> {
     let scale = w.scale();
-    let t = |x: u64| fmt_time(scale, x);
+    let t = |x: u64| exact_time(scale, x);
     let (a, b) = w.range();
     let mut out = format!(
         "波形整個檔 {}–{}，畫面上是 {}–{}",
@@ -342,6 +343,19 @@ pub fn wave(
             out.push_str(&format!("，兩條差 {}", t(c.abs_diff(c2))));
         }
     }
+    // 寫法跟著內容送：舊版的 App 認不得這種連結，不會收到
+    let sig = (w.tree().iter())
+        .find_map(|m| Some(format!("{}.{}", m.path, m.signals.first()?.name)))
+        .unwrap_or_default();
+    let at = t(cursor.unwrap_or(a));
+    out.push_str(&format!(
+        "\n講到哪一刻、哪條訊號就附連結讓他點過去看，寫成 [{at}](chip:{}/{}#t={}&s={})：\
+         t 是時間（照這裡寫的），s 是訊號（模組.訊號），可以只寫一樣",
+        href(place.0),
+        href(place.1),
+        at.replace(' ', ""),
+        href(&sig),
+    ));
     out.push_str("\n檔裡的模組和訊號：");
     let all = w.tree().iter().map(|m| {
         let s: Vec<&str> = m.signals.iter().map(|s| s.name.as_str()).collect();
@@ -540,11 +554,37 @@ mod tests {
         let mut w = Wave::open(&p).unwrap();
         let ids: Vec<SigId> = w.tree()[0].signals.iter().map(|s| s.id).collect();
         let rx = [Radix::Hex, Radix::Dec];
-        let mut tell = |c, c2| wave(&mut w, &ids, &rx, (0, 20), c, c2, CHIP_TEXT_MAX).unwrap();
+        let mut tell = |c, c2| {
+            wave(
+                &mut w,
+                ("計數器 (4)", "a.vcd"),
+                &ids,
+                &rx,
+                (0, 20),
+                (c, c2),
+                CHIP_TEXT_MAX,
+            )
+            .unwrap()
+        };
         let s = tell(Some(6), None);
         let two = tell(Some(6), Some(15));
         let one = tell(None, Some(15));
         let _ = std::fs::remove_file(&p);
+        // 教她的那個連結：照著點真的回到游標那一刻、那條訊號
+        let link = s
+            .split("](")
+            .nth(1)
+            .and_then(|x| x.split(')').next())
+            .unwrap();
+        let Some(crate::spot::Spot::Chip { design, file, at }) = crate::spot::parse(link) else {
+            panic!("{link}");
+        };
+        assert_eq!((design.as_str(), file.as_str()), ("計數器 (4)", "a.vcd"));
+        let Some(crate::spot::InChip::Wave(at)) = at else {
+            panic!("{link}");
+        };
+        let got = at.find(w.tree(), w.scale(), w.range());
+        assert_eq!(got, (Some(6), Some(ids[0]), None));
         assert!(s.contains("，游標在 6 ns\n"), "{s}");
         // 第二條游標和兩條差多久
         assert!(

@@ -914,6 +914,8 @@ pub struct ExSection {
     pub open: bool,
     /// 正在拿下一頁
     pub loading: bool,
+    /// items 是上次存的：第一頁到了整段換掉
+    stale: bool,
 }
 
 impl ExSection {
@@ -938,6 +940,8 @@ pub struct ExBrowse {
     pub gen: u64,
     /// 按過標題後記住開著哪幾級（沒按過：打開第一個有範例的；搜尋時有結果的全打開）
     opened: Option<Vec<String>>,
+    /// 手上的是更新前的（重新整理還沒拿到各級個數、或沒拿成）
+    behind: bool,
 }
 
 impl ExBrowse {
@@ -954,8 +958,37 @@ impl ExBrowse {
 
     /// 重新整理：同樣的篩選整個重拿
     pub fn reset(&mut self) {
-        self.gen += 1;
+        self.renew();
         self.sections = None;
+        self.behind = false;
+    }
+
+    /// 同 [`Self::reset`]，手上的留著看，新的到了一段一段換
+    pub fn renew(&mut self) {
+        self.gen += 1;
+        self.behind = self.sections.is_some();
+        // 還在拿的那幾頁回來會被丟掉
+        for s in self.sections.iter_mut().flatten() {
+            s.loading = false;
+        }
+    }
+
+    /// 看得到的還有更新前的：還沒更新成功，不能當新的
+    pub fn old(&self) -> bool {
+        self.behind || (self.sections.iter().flatten()).any(|s| s.open && s.stale)
+    }
+
+    /// 還沒有東西時先放上次存的（正在拿的那次照樣算數）；已經有、換過搜尋或來源就不放，回 false
+    pub fn put_last(&mut self, last: ExBrowse) -> bool {
+        if self.sections.is_some() || !self.q.is_empty() || self.source.is_some() {
+            return false;
+        }
+        *self = ExBrowse {
+            gen: self.gen,
+            behind: true,
+            ..last
+        };
+        true
     }
 
     /// 拿各級個數的那一次（只要個數，拿 1 個）
@@ -971,12 +1004,16 @@ impl ExBrowse {
         }
     }
 
-    /// 讀到各級個數：建各段，回要接著拿第一頁的級別
+    /// 讀到各級個數：建各段（手上有的留著，第一頁到了才換），回要接著拿第一頁的級別
     pub fn got_head(&mut self, gen: u64, page: ExPage) -> Vec<String> {
         if gen != self.gen {
             return Vec::new();
         }
         let search = !self.q.is_empty();
+        let mut have: std::collections::HashMap<String, Vec<Example>> =
+            (self.sections.take().into_iter().flatten())
+                .map(|s| (s.level, s.items))
+                .collect();
         let mut first = true;
         let sections: Vec<ExSection> = (page.levels.iter())
             .map(|l| {
@@ -987,12 +1024,14 @@ impl ExBrowse {
                         Some(o) => o.contains(l),
                         None => std::mem::take(&mut first),
                     };
+                let items = have.remove(l).unwrap_or_default();
                 ExSection {
                     level: l.clone(),
                     count,
                     open,
                     loading: open,
-                    items: Vec::new(),
+                    stale: !items.is_empty(),
+                    items,
                 }
             })
             .collect();
@@ -1004,6 +1043,7 @@ impl ExBrowse {
         sources.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         self.sources = sources;
         self.sections = Some(sections);
+        self.behind = false;
         load
     }
 
@@ -1017,14 +1057,14 @@ impl ExBrowse {
     pub fn page_query(&self, level: &str) -> (ExQuery, usize) {
         let n = (self.sections.iter().flatten())
             .find(|s| s.level == level)
-            .map_or(0, |s| s.items.len());
+            .map_or(0, |s| if s.stale { 0 } else { s.items.len() });
         (self.query(Some(level)), n)
     }
 
     /// 按「再載入」：標成在拿，回要帶的；正在拿、沒有更多了回 None
     pub fn next(&mut self, level: &str) -> Option<(ExQuery, usize)> {
         let s = self.section(level)?;
-        if s.loading || s.more() == 0 {
+        if s.loading || (s.more() == 0 && !s.stale) {
             return None;
         }
         s.loading = true;
@@ -1039,7 +1079,11 @@ impl ExBrowse {
         let Some(s) = self.section(level) else { return };
         s.loading = false;
         let Some(p) = page else { return };
-        if s.items.len() != offset {
+        if s.stale && offset == 0 {
+            s.items.clear();
+            s.stale = false;
+        }
+        if s.stale || s.items.len() != offset {
             return;
         }
         if let Some(t) = p.total {
@@ -1058,7 +1102,7 @@ impl ExBrowse {
             return false;
         };
         s.open = !s.open;
-        let load = s.open && s.items.is_empty() && s.count > 0 && !s.loading;
+        let load = s.open && (s.items.is_empty() || s.stale) && s.count > 0 && !s.loading;
         if load {
             s.loading = true;
         }
@@ -1988,7 +2032,12 @@ impl Client {
         if let Some(s) = &qr.source {
             query.push(("source", s.clone()));
         }
-        let page: ExPage = self.get_json("/api/v1/eda/examples", &query)?;
+        // 沒搜尋的第一頁存一份給下次開頁；搜尋字不存
+        let page: ExPage = if qr.q.trim().is_empty() && offset == 0 {
+            self.get_kept("/api/v1/eda/examples", &query)?
+        } else {
+            self.get_json("/api/v1/eda/examples", &query)?
+        };
         if page.total.is_some() {
             return Ok(page);
         }
@@ -1997,6 +2046,18 @@ impl Client {
             levels: page.levels,
         };
         Ok(local_page(all, qr, offset, limit))
+    }
+
+    /// 一次把 `b` 的各級個數、打開的那幾級第一頁拿完，缺一頁就整個不算；給 [`Client::last`] 用
+    pub fn eda_examples_fill(&self, b: &mut ExBrowse) -> Result<()> {
+        let gen = b.gen;
+        let head = self.eda_examples_page(&b.head(), 0, 1)?;
+        for l in b.got_head(gen, head) {
+            let (q, offset) = b.page_query(&l);
+            let page = self.eda_examples_page(&q, offset, EX_PAGE)?;
+            b.got_page(gen, &l, offset, Some(page));
+        }
+        Ok(())
     }
 
     /// 一個範例的完整內容（檔、說明、名詞）：摘要清單點開才拿
@@ -2741,6 +2802,44 @@ mod tests {
             }),
         );
         assert!(s(&b, "基礎").items.is_empty() && s(&b, "基礎").loading);
+    }
+
+    // mutation：新的個數一到就清空（畫面閃）、上次的跟新的接在一起、上次的當成拿過不再拿 → 紅
+    #[test]
+    fn 範例清單_上次的留著_第一頁到了整段換() {
+        let head = |n| page(&[("基礎", n), ("進階", 2)], &[("builtin", n + 2)], vec![]);
+        let items = |l: &str, name: &str, n: usize| ExPage {
+            examples: (0..n).map(|i| ex(&format!("{name}{i}"), l, "")).collect(),
+            total: Some(n),
+            ..Default::default()
+        };
+        let mut b = ExBrowse::default();
+        b.got_head(0, head(3));
+        b.got_page(0, "基礎", 0, Some(items("基礎", "old", 3)));
+        assert!(b.toggle("進階"));
+        b.got_page(0, "進階", 0, Some(items("進階", "p", 2)));
+        assert!(!b.toggle("進階"));
+        b.renew();
+        assert!(b.find("old2").is_some());
+        assert_eq!(b.got_head(1, head(4)), ["基礎"]);
+        assert!(b.find("old2").is_some() && b.find("p1").is_some());
+        assert_eq!(b.page_query("基礎").1, 0);
+        // 沒拿成：上次的還在，按「再載入」從頭拿
+        b.got_page(1, "基礎", 0, None);
+        assert!(b.find("old2").is_some());
+        assert_eq!(b.next("基礎").map(|(_, o)| o), Some(0));
+        b.got_page(1, "基礎", 0, Some(items("基礎", "new", 4)));
+        let ids: Vec<&str> = b.sections.as_ref().unwrap()[0]
+            .items
+            .iter()
+            .map(|x| x.id.as_str())
+            .collect();
+        assert_eq!(ids, ["new0", "new1", "new2", "new3"]);
+        assert_eq!(b.next("基礎"), None);
+        // 收著的那級打開時才換
+        assert!(b.toggle("進階"));
+        b.got_page(1, "進階", 0, Some(items("進階", "q", 2)));
+        assert!(b.find("p1").is_none() && b.find("q1").is_some());
     }
 
     // mutation：搜尋時不全打開（照沒搜尋時只開第一段）→ 紅

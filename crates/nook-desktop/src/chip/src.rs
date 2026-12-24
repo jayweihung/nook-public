@@ -21,6 +21,7 @@ use nook_core::eda::{self, Tok};
 use super::{file_name, Doc};
 use crate::theme::{self, px, tx, Tokens};
 use crate::Root;
+use nook_core::spot::InChip;
 
 pub(super) struct Src {
     pub(super) path: PathBuf,
@@ -243,7 +244,10 @@ impl Root {
                 .spawn(async move { read(&p) })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                let line = (r.chip.goto.take()).and_then(|(p, l)| (p == path).then_some(l));
+                let line = match r.chip.goto.take() {
+                    Some((p, InChip::Line(l))) if p == path => Some(l),
+                    _ => None,
+                };
                 let got = got.map(|(lines, toks, gloss)| {
                     let mut s = Src {
                         path,
@@ -481,8 +485,9 @@ fn code(
             let Some(name) = picked.get(ix).and_then(|r| line.get(r.clone())) else {
                 return;
             };
-            let (name, wave) = (name.to_owned(), wave.clone());
-            let _ = me.update(cx, |r, cx| r.chip_show_sig(wave, name, cx));
+            let (sig, wave) = (Some(name.to_owned()), wave.clone());
+            let at = nook_core::wave::Point { time: None, sig };
+            let _ = me.update(cx, |r, cx| r.chip_point(wave, at, cx));
         });
     div().cursor_text().child(text).into_any_element()
 }

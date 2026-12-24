@@ -24,28 +24,39 @@ internal class WikiTree(private val act: NookActivity) {
     private var epoch = 0
     var note: String? = null
         private set
+    /** rows 是上次存的，新的還沒到（或沒拿成） */
+    var old = false
+        private set
 
     private fun dp(n: Int) = act.dp(n)
     private fun rows(toggle: String) { rows = JSONObject(NativeNook.wikiTreeRows(toggle)).optJSONArray("rows") }
 
-    /** 拿整站的樹（拿過就不做）；done 的參數是樹到了要重畫的那頁，沒有是 null */
+    /** 先放上次存的，再拿整站的樹（拿過就不做）；done 的參數是樹到了要重畫的那頁，沒有是 null */
     fun load(again: Boolean = false, done: (JSONObject?) -> Unit) {
-        if ((loading && !again) || rows != null) return
+        if ((loading && !again) || (rows != null && !old)) return
         loading = true; note = "載入分類中…"; act.wait("tree")
         val e = epoch
+        if (rows == null) act.load.execute {
+            val j = JSONObject(NativeNook.last("wiki", null, 0f))
+            act.ui.post {
+                if (act.isDestroyed || !act.signedIn || e != epoch || rows != null || j.has("error")) return@post
+                old = true; rows(""); adapter.notifyDataSetChanged()
+                done(j.optJSONObject("page"))
+            }
+        }
         act.load.execute {
             val j = JSONObject(NativeNook.wikiTree())
             act.ui.post {
-                if (act.isDestroyed || !act.signedIn || e != epoch || rows != null) return@post // 再試的那次先到了
+                if (act.isDestroyed || !act.signedIn || e != epoch || (rows != null && !old)) return@post // 再試的那次先到了
                 loading = false; note = null
                 if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
-                if (j.has("error")) note = "拿不到分類：" + j.optString("error") else { rows(""); adapter.notifyDataSetChanged() } // 浮出的樹開著也要補上
+                if (j.has("error")) note = "拿不到分類：" + j.optString("error") + (if (old) "，先看上次的內容" else "") else { old = false; rows(""); adapter.notifyDataSetChanged() } // 浮出的樹開著也要補上
                 done(j.optJSONObject("page"))
             }
         }
     }
 
-    fun reset() { epoch++; rows = null; loading = false; note = null; here = "" }
+    fun reset() { epoch++; rows = null; old = false; loading = false; note = null; here = "" }
 
     /** now 是開著的那頁（標出來，它的資料夾已經展開） */
     fun view(now: String, top: View): View {

@@ -58,7 +58,7 @@ use gpui_kit::{
     Image, KeyBinding, Menu, MenuItem, Pixels, SharedString, Size, Subscription, Task,
     TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions,
 };
-use nook_core::api::{Annotation, ApiError, Book, Client, Got};
+use nook_core::api::{Annotation, ApiError, Book, Client, Got, Token};
 use nook_core::cache::BookKind;
 use nook_core::look::Look;
 use nook_core::place::{self, Keep};
@@ -807,9 +807,8 @@ impl Root {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 r.signing_in = false;
-                match got.map(library::client) {
-                    Ok(Some(api)) => r.signed_in(api, cx),
-                    Ok(None) => r.sign_in_failed("後端網址不能用"),
+                match got {
+                    Ok(key) => r.signed_in(key, cx),
                     Err(e) => r.sign_in_failed(&e),
                 }
                 cx.notify();
@@ -820,9 +819,9 @@ impl Root {
 
     /// 拿到新金鑰（已存進系統保管）。還連著舊的就先收掉畫面、撤舊金鑰、清本機，都做完才換上新的：
     /// 可能換了帳號，舊帳號的書和紀錄不留；邊清邊下載會把新下載的也清掉
-    fn signed_in(&mut self, api: Arc<Client>, cx: &mut Context<Self>) {
+    fn signed_in(&mut self, key: Token, cx: &mut Context<Self>) {
         let Some(old) = self.leave(cx) else {
-            self.use_api(api, cx);
+            self.use_key(key, cx);
             return;
         };
         self.signing_in = true;
@@ -834,7 +833,7 @@ impl Root {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 r.signing_in = false;
-                r.use_api(api, cx);
+                r.use_key(key, cx);
                 r.settings.link = Some(match got {
                     Ok(()) => "已重新連結".into(),
                     Err(e) => format!("已重新連結；{e}").into(),
@@ -846,7 +845,11 @@ impl Root {
     }
 
     /// 換上這把金鑰，載書架和現在這一頁
-    fn use_api(&mut self, api: Arc<Client>, cx: &mut Context<Self>) {
+    fn use_key(&mut self, key: Token, cx: &mut Context<Self>) {
+        // 清完本機才建：清之前建的，拿到的內容不會存起來（nook_core::kept）
+        let Some(api) = library::client(key) else {
+            return self.sign_in_failed("後端網址不能用");
+        };
         self.api = Some(api);
         self.load_shelf(cx);
         self.links_check(cx);

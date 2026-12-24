@@ -3,7 +3,7 @@
 //! 像素傳進來，時間怎麼換算、游標值、只算看得到的列都在這裡做，Kotlin 只畫。
 //! 範例清單（#854）：搜尋、來源篩選、各級一段，打開才拿、按「再載入」拿下一頁（nook_core::eda::ExBrowse，跟電腦版同一套）；
 //! 清單只拿摘要，點開才拿完整內容。
-//! 會連網、讀檔的（chipExamples、chipExFind、chipExLevel、chipExMore、chipOpen）和出圖（chipWave）不要在 UI 執行緒叫。
+//! 會連網、讀檔的（chipExamples、chipExFind、chipExPage、chipOpen）和出圖（chipWave）不要在 UI 執行緒叫。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use jni::objects::{JClass, JString};
 use jni::sys::{jbyteArray, jdouble, jint, jstring};
 use jni::JNIEnv;
-use nook_core::api::{ApiError, Client};
+use nook_core::api::Client;
 use nook_core::chip_text;
 use nook_core::eda::{self, ExBrowse, ExQuery, Example, Tok, EX_PAGE};
 use nook_core::gds::Layout;
@@ -26,7 +26,7 @@ use nook_draw::wiki_chart::EstMeasurer;
 use qt_chart::render::svg::{svg, Layer};
 use serde_json::{json, Value};
 
-use crate::{api, api_err, call, fail, guard, lock, string, text, LATE};
+use crate::{api, api_err, call, fail, guard, lock, opt_string, string, text, LATE};
 
 /// 範例下載到哪（App 私人資料夾旁邊的 eda/）；init 時設
 static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -40,8 +40,6 @@ static STATE: Mutex<Chip> = Mutex::new(Chip {
 static ROUND: AtomicU64 = AtomicU64::new(0);
 /// 登出一次加 1：拿清單到一半登出，回來就丟掉
 static LOGIN: AtomicU64 = AtomicU64::new(0);
-/// 清單的操作一次加一：卡住的那次晚回來，不蓋掉「再試一次」拿到的
-static ASK: AtomicU64 = AtomicU64::new(0);
 
 /// 一次最多勾幾條（預設勾的）
 const FIRST_PICK: usize = 8;
@@ -125,80 +123,130 @@ pub(crate) fn forget() {
 
 /// 範例清單（連網）：重拿各級個數和打開的那幾級（搜尋字、來源照上次的）。回的見 [`list_json`]；{"error","login"}
 pub fn examples() -> Value {
-    with_browse(|b, a| {
-        b.reset();
-        head(b, a)
+    reload(|b| {
+        b.renew(); // 手上的留著：沒拿成也還看得到
+        true
     })
 }
 
-/// 搜尋、換來源（連網；`source` 空的是全部）：跟上次一樣就不重拿
+/// 上次存的清單（`a` 是 [`Client::last`]，不連網）；手上已經有就不換
+pub(crate) fn examples_of(a: &Client) -> Value {
+    let login = LOGIN.load(Ordering::SeqCst);
+    let mut last = ExBrowse::default();
+    if let Err(e) = a.eda_examples_fill(&mut last) {
+        return api_err(e);
+    }
+    browsing(login, |b| {
+        if b.put_last(last) {
+            list_json(b, None)
+        } else {
+            fail(LATE)
+        }
+    })
+    .unwrap_or_else(|v| v)
+}
+
+/// 搜尋、換來源（連網；`source` 空的是全部）：跟上次一樣、也更新過就不重拿
 pub fn find(q: &str, source: &str) -> Value {
     let src = Some(source.to_owned()).filter(|s| !s.is_empty());
-    with_browse(|b, a| if b.set(q, src) { head(b, a) } else { Ok(None) })
+    reload(|b| {
+        let new = b.set(q, src);
+        if !new && b.old() {
+            b.renew();
+            return true;
+        }
+        new
+    })
 }
 
-/// 按一級的標題：開或收，打開沒拿過的拿第一頁（連網）
+/// 按一級的標題：開或收，不連網（正在更新的照樣更新）。多一個 `load`：true 要接著叫 [`page`]
 pub fn level(level: &str) -> Value {
-    with_browse(|b, a| Ok(b.toggle(level).then(|| page(b, a, level)).flatten()))
+    tap(|b| b.toggle(level))
 }
 
-/// 一級的「再載入」：拿下一頁（連網）
+/// 一級的「再載入」：標成在拿，不連網；同樣看 `load`
 pub fn more(level: &str) -> Value {
-    with_browse(|b, a| Ok(b.next(level).and_then(|_| page(b, a, level))))
+    tap(|b| b.next(level).is_some())
 }
 
-/// 拿出清單狀態在鎖外連網（連網時別的呼叫照樣讀得到開著的檔），做完放回；中間登出了就丟掉。
-/// `f` 回 Ok(說明)：拿某一頁出錯不算整個錯，寫在 note
-fn with_browse(
-    f: impl FnOnce(&mut ExBrowse, &Client) -> Result<Option<String>, ApiError>,
-) -> Value {
+fn tap(f: impl FnOnce(&mut ExBrowse) -> bool) -> Value {
+    let mut g = lock(&STATE);
+    let Some(b) = g.browse.as_mut().filter(|b| b.sections.is_some()) else {
+        return fail(LATE);
+    };
+    let load = f(b);
+    let mut v = list_json(b, None);
+    v["load"] = json!(load);
+    v
+}
+
+/// 拿一級的下一頁（連網）：[`level`]、[`more`] 說要拿的那級
+pub fn page(level: &str) -> Value {
     let login = LOGIN.load(Ordering::SeqCst);
-    let ask = ASK.fetch_add(1, Ordering::SeqCst) + 1;
     let api = match api() {
         Ok(a) => a,
         Err(e) => return api_err(e),
     };
-    let mut b = lock(&STATE).browse.clone().unwrap_or_default();
-    let note = match f(&mut b, &api) {
-        Ok(n) => n,
-        Err(e) => return api_err(e),
+    let run = || {
+        let gen = browsing(login, |b| b.gen)?;
+        let note = fetch(login, &api, gen, level)?;
+        listed(login, gen, note)
     };
-    if LOGIN.load(Ordering::SeqCst) != login {
-        return fail("登出了");
-    }
-    let v = list_json(&b, note);
-    let mut g = lock(&STATE);
-    if ASK.load(Ordering::SeqCst) != ask {
-        return fail(LATE);
-    }
-    g.browse = Some(b);
-    v
+    run().unwrap_or_else(|v| v)
 }
 
-/// 拿各級個數，接著拿打開的那幾級的第一頁
-fn head(b: &mut ExBrowse, a: &Client) -> Result<Option<String>, ApiError> {
-    let gen = b.gen;
-    let p = a.eda_examples_page(&b.head(), 0, 1)?;
-    let mut note = None;
-    for l in b.got_head(gen, p) {
-        note = page(b, a, &l).or(note);
+/// 清單在原地改：連網前後各拿一次鎖，中間按標題、開檔都照常。登出了就不碰，回 Err(要回給畫面的)
+fn browsing<T>(login: u64, f: impl FnOnce(&mut ExBrowse) -> T) -> Result<T, Value> {
+    let mut g = lock(&STATE);
+    if LOGIN.load(Ordering::SeqCst) != login {
+        return Err(fail("登出了"));
     }
+    Ok(f(g.browse.get_or_insert_with(ExBrowse::default)))
+}
+
+/// 現在的清單；中間又重拿了就回 [`LATE`]
+fn listed(login: u64, gen: u64, note: Option<String>) -> Result<Value, Value> {
+    browsing(login, |b| (b.gen == gen).then(|| list_json(b, note)))?.ok_or_else(|| fail(LATE))
+}
+
+/// `f` 說要重拿（true）就拿各級個數、接著拿打開的那幾級的第一頁；某一頁出錯不算整個錯，寫在 note
+fn reload(f: impl FnOnce(&mut ExBrowse) -> bool) -> Value {
+    let login = LOGIN.load(Ordering::SeqCst);
+    let api = match api() {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    let run = || {
+        let (go, gen, q) = browsing(login, |b| (f(b), b.gen, b.head()))?;
+        let mut note = None;
+        if go {
+            let p = api.eda_examples_page(&q, 0, 1).map_err(api_err)?;
+            for l in browsing(login, |b| b.got_head(gen, p))? {
+                note = fetch(login, &api, gen, &l)?.or(note);
+            }
+        }
+        listed(login, gen, note)
+    };
+    run().unwrap_or_else(|v| v)
+}
+
+/// 拿一級的下一頁（已經標好在拿）放進清單；出錯回說明
+fn fetch(login: u64, a: &Client, gen: u64, level: &str) -> Result<Option<String>, Value> {
+    let (q, offset) = browsing(login, |b| b.page_query(level))?;
+    let got = a.eda_examples_page(&q, offset, EX_PAGE);
+    let note = got.as_ref().err().map(eda::error_text);
+    browsing(login, |b| b.got_page(gen, level, offset, got.ok()))?;
     Ok(note)
 }
 
-/// 拿一級的下一頁（已經標好在拿）；出錯回說明
-fn page(b: &mut ExBrowse, a: &Client, level: &str) -> Option<String> {
-    let (gen, (q, offset)) = (b.gen, b.page_query(level));
-    let got = a.eda_examples_page(&q, offset, EX_PAGE);
-    let note = got.as_ref().err().map(eda::error_text);
-    b.got_page(gen, level, offset, got.ok());
-    note
-}
-
 /// 清單：`{q,source,total,sources:[{id,label,count}],sections:[{level,count,open,loading,more,items:[見 item_json]}],note}`；
-/// sections 是 null 是還沒讀到
+/// sections 是 null 是還沒讀到；`old` 是還有更新前的（[`ExBrowse::old`]）；`rev` 一次比一次大，比手上小的是晚到的舊樣子。
+/// 拿著 [`STATE`] 的鎖叫，rev 才照先後
 fn list_json(b: &ExBrowse, note: Option<String>) -> Value {
+    static REV: AtomicU64 = AtomicU64::new(0);
     json!({
+        "rev": REV.fetch_add(1, Ordering::SeqCst) + 1,
+        "old": b.old(),
         "q": b.q,
         "source": b.source,
         "total": b.total(),
@@ -283,9 +331,51 @@ fn kind_of(name: &str) -> &'static str {
 
 /// Natasha 連結的設計、檔（設計名照 [`seen`] 給她的那個）→ 開那個範例的那個檔。
 /// 點開過的先找，找不到用設計名搜清單、拿代號或設計名對得上的那個（連網）
-pub fn open_at(design: &str, file: &str) -> Value {
+pub fn open_at(design: &str, file: &str, at: &cw::Point) -> Value {
     let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
-    unless_stale(round, find_at(design, file, round))
+    if *at == cw::Point::default() {
+        return unless_stale(round, find_at(design, file, round));
+    }
+    // 就是開著的這個波形：指過去就好，不重讀
+    if place().is_some_and(|(d, f)| d == design && f == file) {
+        if let Some(v) = point(at) {
+            return v;
+        }
+    }
+    let v = unless_stale(round, find_at(design, file, round));
+    if v["kind"] != "wave" || ROUND.load(Ordering::SeqCst) != round {
+        return v;
+    }
+    point(at).unwrap_or(v)
+}
+
+/// 開著的波形指到那一刻、那條訊號：游標放過去、訊號加進來選起來。開著的不是波形是 None
+fn point(at: &cw::Point) -> Option<Value> {
+    let mut g = lock(&STATE);
+    let Some(Body::Wave(o)) = g.doc.as_mut().map(|d| &mut d.body) else {
+        return None;
+    };
+    let (t, sig, miss) = at.find(&o.tree, o.scale, o.range);
+    if let Some(t) = t {
+        o.cursor = Some(t);
+        o.win = cw::show(o.win, t, o.range);
+    }
+    if let Some(id) = sig {
+        let row = o.picked.iter().position(|&p| p == id).unwrap_or_else(|| {
+            o.picked.push(id);
+            o.picked.len() - 1
+        });
+        o.sel = Some(id);
+        // 不在畫面上的那列：捲到看得到
+        let fit = o.shown.as_ref().map_or(1, |s| Opened::fit(s.2)).max(1);
+        if !(o.top..o.top + fit).contains(&row) {
+            o.top = (row + 1).saturating_sub(fit);
+        }
+    }
+    if miss.is_some() {
+        g.note = miss;
+    }
+    Some(view_of(&mut g))
 }
 
 fn find_at(design: &str, file: &str, round: u64) -> Value {
@@ -530,7 +620,8 @@ pub(crate) fn seen(lines: Option<Range<usize>>, pick: Option<Range<usize>>) -> O
         Body::Wave(o) => {
             wave_at = o.cursor.map(|c| cw::fmt_time(o.scale, c));
             let (win, c) = (o.win, o.cursor);
-            chip_text::wave(&mut o.wave, &o.picked, &[], win, c, None, max).ok()
+            let place = (&*ex.seen_name(), &*file);
+            chip_text::wave(&mut o.wave, place, &o.picked, &[], win, (c, None), max).ok()
         }
         Body::Src(l) => {
             let l: Vec<String> = (l.iter())
@@ -873,15 +964,33 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipExMore<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipExPage<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    lv: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let l = string(env, &lv)?;
+        Ok(text(page(&l)))
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipOpenAt<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     design: JString<'l>,
     file: JString<'l>,
+    time: JString<'l>,
+    sig: JString<'l>,
 ) -> jstring {
     call(env, |env| {
         let (d, f) = (string(env, &design)?, string(env, &file)?);
-        Ok(text(open_at(&d, &f)))
+        let at = cw::Point {
+            time: opt_string(env, &time)?,
+            sig: opt_string(env, &sig)?,
+        };
+        Ok(text(open_at(&d, &f, &at)))
     })
 }
 
@@ -953,7 +1062,7 @@ mod tests {
         assert_ne!(ROUND.load(Ordering::SeqCst), round);
         // 作廢的那次失敗不跳「打不開」；登入過期照說；沒作廢的照樣說
         assert_eq!(unless_stale(round, fail("斷線"))["stale"], true);
-        let login = api_err(ApiError::Unauthorized);
+        let login = api_err(nook_core::api::ApiError::Unauthorized);
         assert_eq!(unless_stale(round, login)["login"], true);
         let now = ROUND.load(Ordering::SeqCst);
         assert_eq!(unless_stale(now, fail("斷線"))["error"], "斷線");
@@ -1130,6 +1239,27 @@ mod tests {
         assert!(
             matches!(&lock(&STATE).doc.as_ref().unwrap().body, Body::Wave(o) if o.sel.is_none())
         );
+        // Natasha 的連結：游標到那一刻、那條訊號勾起來選起來；沒有的說一聲
+        let at = |t: &str, s: &str| cw::Point {
+            time: Some(t.into()),
+            sig: Some(s.into()),
+        };
+        act("zoom", dw::label_w(400.0) + 1.0, 8.0);
+        let v = point(&at("15ns", "top.cnt")).unwrap();
+        assert_eq!(
+            (&v["wave"]["cursor"], &v["note"]),
+            (&json!("15 ns"), &json!(null))
+        );
+        match &lock(&STATE).doc.as_ref().unwrap().body {
+            Body::Wave(o) => {
+                assert!((o.win.0..=o.win.1).contains(&15), "{:?}", o.win);
+                assert_eq!(o.sel, Some(o.tree[0].signals[1].id));
+            }
+            _ => unreachable!(),
+        }
+        let v = point(&at("99ns", "nope")).unwrap();
+        assert_eq!(v["wave"]["cursor"], "20 ns");
+        assert_eq!(v["note"], "波形裡沒有 99ns，波形裡沒有 nope");
         // 取消勾一條
         let id = v["wave"]["modules"][0]["signals"][0]["id"]
             .as_f64()
