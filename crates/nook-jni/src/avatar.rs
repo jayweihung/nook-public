@@ -7,11 +7,12 @@
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
-use jni::objects::{JByteBuffer, JClass, JString};
+use jni::objects::{JByteBuffer, JClass, JFloatArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use nook_draw::avatar::render::Offscreen;
 use nook_draw::avatar::{motion::silent_level, Avatar, AvatarInput, AvatarState, Mood, Side};
+use nook_draw::voice::Voice;
 use serde_json::{json, Value};
 
 use crate::{call, fail, guard, opt_string, string, text};
@@ -128,6 +129,30 @@ fn stats() -> Option<Value> {
     l.total.clear();
     l.gpu_ms.clear();
     Some(v)
+}
+
+/// 語音對話的聲波：照現在的狀態和音量走一步，把 `voice::BARS` 條高度（0–1）填進 `out`。
+/// UI 執行緒每幀叫一次（不到 1 微秒），不用開 GPU
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_voiceBars<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    state: JString<'l>,
+    level: jfloat,
+    out: JFloatArray<'l>,
+) {
+    static VOICE: Mutex<Option<(Voice, Instant)>> = Mutex::new(None);
+    guard(&mut env, (), |env| {
+        let state = AvatarState::parse(&string(env, &state)?);
+        let mut held = VOICE.lock().unwrap_or_else(|e| e.into_inner());
+        let (voice, last) = held.get_or_insert_with(|| (Voice::default(), Instant::now()));
+        let now = Instant::now();
+        let dt = now
+            .duration_since(std::mem::replace(last, now))
+            .as_secs_f64();
+        env.set_float_array_region(&out, 0, voice.step(state, level, dt))?;
+        Ok(())
+    })
 }
 
 #[no_mangle]

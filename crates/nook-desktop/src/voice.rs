@@ -1,4 +1,4 @@
-//! 說話鍵錄音（按住說，或按一下、講完自己停）、念稿播放（cpal：Mac CoreAudio、Windows WASAPI）。音訊串流不能跨執行緒，各自一條執行緒擁有它。
+//! 說話鍵錄音（按住說，或按一下、講完自己停）、一直聊的麥克風、念稿播放（cpal：Mac CoreAudio、Windows WASAPI）。音訊串流不能跨執行緒，各自一條執行緒擁有它。
 //! 錄音最長 60 秒，轉 16kHz 單聲道交給 `nook_core::natasha::wav`；念稿一句一句拿 audio/L16，邊收邊播，
 //! 播放中的音量（RMS）給人物的嘴。
 
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 use nook_core::api::{ApiError, Client};
+use nook_core::chat::{Event, Hers, Live};
 use nook_core::ear::{Ear, Heard};
 use nook_core::natasha::{self, RECORD_MAX_S};
 
@@ -23,7 +24,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn input_stream(
     buf: Arc<Mutex<Vec<f32>>>,
     max: Arc<AtomicUsize>,
-) -> Result<(Stream, u32, usize), String> {
+    lost: Arc<AtomicBool>,
+) -> Result<(Option<Stream>, u32, usize), String> {
+    if let Some(f) = fake_mic() {
+        max.store(usize::MAX, Ordering::Relaxed);
+        std::thread::spawn(move || play_file(f.as_ref(), Arc::downgrade(&buf)));
+        return Ok((None, natasha::LISTEN_RATE, 1));
+    }
     let dev = cpal::default_host()
         .default_input_device()
         .ok_or("找不到麥克風")?;
@@ -36,7 +43,10 @@ fn input_stream(
         let room = max.load(Ordering::Relaxed).saturating_sub(b.len());
         b.extend(it.take(room));
     };
-    let err = |e| eprintln!("nook: 錄音：{e}");
+    let err = move |e: cpal::Error| {
+        eprintln!("nook: 錄音：{e}");
+        lost.store(true, Ordering::Relaxed);
+    };
     let stream = match cfg.sample_format() {
         SampleFormat::F32 => dev.build_input_stream(
             cfg.config(),
@@ -56,7 +66,35 @@ fn input_stream(
     }
     .map_err(|e| format!("麥克風開不了：{e}"))?;
     stream.play().map_err(|e| format!("麥克風開不了：{e}"))?;
-    Ok((stream, rate, ch))
+    Ok((Some(stream), rate, ch))
+}
+
+/// 測試用：debug build 帶 `NOOK_MIC=<檔>` 就不開麥克風，改聽這個檔（16kHz 單聲道 s16le）。
+/// 讀完就刪，之後是安靜；再放一個就是再講一句
+fn fake_mic() -> Option<std::ffi::OsString> {
+    std::env::var_os("NOOK_MIC").filter(|_| cfg!(debug_assertions))
+}
+
+/// Nook 不在最前面：不聽。測試的視窗不搶到前面，用檔案當麥克風時不管這條
+pub fn away(cx: &gpui_kit::App) -> bool {
+    cx.active_window().is_none() && fake_mic().is_none()
+}
+
+fn play_file(path: &std::path::Path, buf: std::sync::Weak<Mutex<Vec<f32>>>) {
+    let (since, mut fed) = (Instant::now(), 0);
+    let mut said = VecDeque::new();
+    while let Some(b) = buf.upgrade() {
+        if let (true, Ok(raw)) = (said.is_empty(), std::fs::read(path)) {
+            let _ = std::fs::remove_file(path);
+            said.extend((raw.as_chunks::<2>().0.iter()).map(|&b| i16::from_le_bytes(b)));
+        }
+        let to = (since.elapsed().as_secs_f64() * natasha::LISTEN_RATE as f64) as usize;
+        let new = (fed..to).map(|_| said.pop_front().unwrap_or(0) as f32 / 32768.0);
+        lock(&b).extend(new);
+        fed = to;
+        drop(b);
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// 畫面畫到第幾次：[`Recorder::seen`] 用來知道說話鍵還在不在畫面上
@@ -79,6 +117,8 @@ pub struct Recorder {
     free: Arc<AtomicBool>,
     /// 該停了：講完、一直沒人講話、麥克風開不了
     over: Arc<AtomicBool>,
+    /// 最近 0.1 秒麥克風的音量（RMS 0–1 的 f32 bits），給人物和聲波
+    level: Arc<AtomicU32>,
     seen: AtomicU64,
 }
 
@@ -88,9 +128,11 @@ impl Recorder {
         let (tx, done) = mpsc::channel();
         let (free, over): (Arc<AtomicBool>, Arc<AtomicBool>) = Default::default();
         let (tapped, end) = (free.clone(), over.clone());
+        let level: Arc<AtomicU32> = Default::default();
+        let loud = level.clone();
         std::thread::spawn(move || {
             let buf = Arc::new(Mutex::new(Vec::new()));
-            let got = input_stream(buf.clone(), Arc::new(AtomicUsize::new(0))).map(
+            let got = input_stream(buf.clone(), Arc::default(), Arc::default()).map(
                 |(stream, rate, ch)| {
                     // 放開（或 60 秒到、不要了）才停；一邊聽講完了沒
                     let until = Instant::now() + Duration::from_secs(RECORD_MAX_S as u64);
@@ -104,6 +146,9 @@ impl Recorder {
                             let to = b.len() - b.len() % ch.max(1);
                             natasha::to_listen(&b[std::mem::replace(&mut at, to)..to], rate, ch)
                         };
+                        if !new.is_empty() {
+                            loud.store(natasha::rms(&new).to_bits(), Ordering::Relaxed);
+                        }
                         if matches!(ear.hear(&new), Heard::Done | Heard::Nobody) {
                             end.store(true, Ordering::Relaxed);
                         }
@@ -130,6 +175,7 @@ impl Recorder {
             since: Instant::now(),
             free,
             over,
+            level,
             seen: AtomicU64::new(FRAME.load(Ordering::Relaxed)),
         }
     }
@@ -147,6 +193,11 @@ impl Recorder {
 
     pub fn over(&self) -> bool {
         self.over.load(Ordering::Relaxed)
+    }
+
+    /// 麥克風現在的音量（0–1）
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
     /// 說話鍵畫出來了
@@ -173,6 +224,139 @@ impl Recorder {
         }
         Ok(s)
     }
+}
+
+/// 一直聊的麥克風那邊告訴畫面的
+#[derive(Debug, PartialEq, Eq)]
+pub enum Mic {
+    Event(Event),
+    /// 停了：為什麼
+    Stopped(String),
+}
+
+/// 一直聊：麥克風開著，切句在 [`nook_core::chat`]。丟掉就關麥克風，手上的聲音和還在聽寫的都不要。
+/// 電腦這邊沒有回音消除，所以她在念的時候不聽
+pub struct Talk {
+    pub live: Arc<Live>,
+    said: mpsc::Receiver<Mic>,
+    /// 她在做什麼（[`Talk::hers`]）
+    hers: Arc<AtomicUsize>,
+    level: Arc<AtomicU32>,
+    talking: Arc<AtomicBool>,
+    seen: AtomicU64,
+}
+
+impl Talk {
+    pub fn start() -> Talk {
+        let (tx, said) = mpsc::channel();
+        let t = Talk {
+            live: Arc::new(Live::new(false)),
+            said,
+            hers: Arc::default(),
+            level: Arc::default(),
+            talking: Arc::default(),
+            seen: AtomicU64::new(FRAME.load(Ordering::Relaxed)),
+        };
+        let (live, hers) = (t.live.clone(), t.hers.clone());
+        let (level, talking) = (t.level.clone(), t.talking.clone());
+        std::thread::spawn(move || {
+            let lost = Arc::new(AtomicBool::new(false));
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let (stream, rate, ch) = match input_stream(buf.clone(), Arc::default(), lost.clone()) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.send(Mic::Stopped(e));
+                    return;
+                }
+            };
+            // 10 毫秒的整數倍才切：44100 也剛好換成 160 個，一段一段換不會走音
+            let unit = (rate as usize / 100).max(1) * ch.max(1);
+            let was = sound();
+            let mut look = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(40));
+                let new: Vec<f32> = {
+                    let mut b = lock(&buf);
+                    let to = b.len() - b.len() % unit;
+                    b.drain(..to).collect()
+                };
+                let pcm = natasha::to_listen(&new, rate, ch);
+                let now = match hers.load(Ordering::Relaxed) {
+                    2 => Hers::Speaking,
+                    1 => Hers::Thinking,
+                    _ => Hers::Quiet,
+                };
+                // 按了結束：不再聽
+                let Some(h) = live.hear(&pcm, now) else { break };
+                if !pcm.is_empty() {
+                    level.store(natasha::rms(&pcm).to_bits(), Ordering::Relaxed);
+                }
+                talking.store(h.talking, Ordering::Relaxed);
+                if let Some(e) = h.event {
+                    let _ = tx.send(Mic::Event(e));
+                }
+                let moved = look.elapsed() > Duration::from_secs(1) && {
+                    look = Instant::now();
+                    sound() != was
+                };
+                if moved || lost.load(Ordering::Relaxed) {
+                    live.end();
+                    let why = "麥克風、耳機或喇叭換了，先結束了，要接著聊再按一次";
+                    let _ = tx.send(Mic::Stopped(why.into()));
+                    break;
+                }
+            }
+            drop(stream);
+        });
+        t
+    }
+
+    /// 她現在在做什麼：決定要不要聽
+    pub fn hers(&self, now: Hers) {
+        let n = match now {
+            Hers::Quiet => 0,
+            Hers::Thinking => 1,
+            Hers::Speaking => 2,
+        };
+        self.hers.store(n, Ordering::Relaxed);
+    }
+
+    pub fn next(&self) -> Option<Mic> {
+        self.said.try_recv().ok()
+    }
+
+    /// 他正在講、麥克風現在多大聲
+    pub fn talking(&self) -> bool {
+        self.talking.load(Ordering::Relaxed)
+    }
+
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    /// 聊天列畫出來了、最近一次畫的畫面上沒有它：同 [`Recorder::seen`]
+    pub fn seen(&self) {
+        (self.seen).store(FRAME.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
+    pub fn hidden(&self) -> bool {
+        self.seen.load(Ordering::Relaxed) < FRAME.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Talk {
+    fn drop(&mut self) {
+        self.live.end();
+    }
+}
+
+/// 現在用的麥克風和喇叭是哪一個：耳機拔掉會換
+fn sound() -> [Option<cpal::DeviceId>; 2] {
+    if fake_mic().is_some() {
+        return [None, None];
+    }
+    let h = cpal::default_host();
+    [h.default_input_device(), h.default_output_device()].map(|d| d?.id().ok())
 }
 
 /// 線性內插換取樣率，一段一段接（上一段最後一個樣本留著接下一段）

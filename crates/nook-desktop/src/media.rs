@@ -1307,9 +1307,13 @@ impl Root {
 
     /// 正在播就暫停
     pub(crate) fn media_pause(&mut self) {
-        if self.media.player.as_ref().is_some_and(|p| p.playing) {
+        if self.media_loud() {
             self.toggle_play();
         }
+    }
+
+    pub(crate) fn media_loud(&self) -> bool {
+        self.media.player.as_ref().is_some_and(|p| p.playing)
     }
 
     fn seek_to(&mut self, ms: i64) {

@@ -359,6 +359,8 @@ impl Root {
         if self.api.is_none() || self.classroom.seat.as_ref().is_none_or(busy) {
             return;
         }
+        // 這句是問老師的，不要 Natasha 也聽到
+        self.chat_end(None, cx);
         self.lecture_hold(cx);
         if let Some(s) = self.classroom.seat.as_mut() {
             s.hand.note = None;

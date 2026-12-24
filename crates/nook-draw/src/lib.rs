@@ -2,6 +2,8 @@
 
 pub mod avatar;
 
+pub mod voice;
+
 pub mod stats;
 
 pub mod wiki_chart;

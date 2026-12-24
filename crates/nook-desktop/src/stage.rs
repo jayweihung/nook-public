@@ -210,7 +210,9 @@ impl Stage {
                 }
                 let inp = lock(&input).clone();
                 let fps = match inp.state {
-                    AvatarState::Listening | AvatarState::Speaking => 30.0,
+                    AvatarState::Listening | AvatarState::Speaking | AvatarState::Interrupted => {
+                        30.0
+                    }
                     _ => 15.0,
                 };
                 let dt = last.elapsed().as_secs_f64();

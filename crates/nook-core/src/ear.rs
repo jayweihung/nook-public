@@ -8,8 +8,8 @@ use std::ops::Range;
 use crate::natasha::{rms, LISTEN_RATE};
 
 /// 20 毫秒一格
-const FRAME: usize = LISTEN_RATE as usize / 50;
-/// 現場多吵：最近 2 秒裡最小聲的那一格（講話中間一定有空隙）
+pub(crate) const FRAME: usize = LISTEN_RATE as usize / 50;
+/// 最近 2 秒（講話中間一定有空隙）
 const FLOOR: usize = 100;
 /// 安靜多久算講完：0.9 秒，句子中間換氣不會被切掉
 const HUSH: usize = 45;
@@ -29,13 +29,27 @@ pub enum Heard {
     Nobody,
 }
 
+/// 現場多吵：最近 2 秒裡最小聲的那一格
+#[derive(Default)]
+pub(crate) struct Floor(VecDeque<f32>);
+
+impl Floor {
+    pub(crate) fn next(&mut self, v: f32) -> f32 {
+        if self.0.len() == FLOOR {
+            self.0.pop_front();
+        }
+        self.0.push_back(v);
+        self.0.iter().copied().fold(f32::MAX, f32::min)
+    }
+}
+
 #[derive(Default)]
 pub struct Ear {
     /// 不滿一格的先留著
     rest: Vec<i16>,
     /// 收了幾格
     at: usize,
-    lows: VecDeque<f32>,
+    lows: Floor,
     /// 最近幾格大不大聲，新的在最低位
     loud: u16,
     /// 開口、最後一次有聲音是第幾格
@@ -61,11 +75,7 @@ impl Ear {
 
     fn frame(&mut self, v: f32) {
         self.at += 1;
-        if self.lows.len() == FLOOR {
-            self.lows.pop_front();
-        }
-        self.lows.push_back(v);
-        let floor = self.lows.iter().copied().fold(f32::MAX, f32::min);
+        let floor = self.lows.next(v);
         // 開口要明顯比現場大聲；一按就講的話還不知道現場多吵，所以門檻有上限
         let over = match self.first {
             None => (floor * 3.0).clamp(0.008, 0.06),
@@ -147,11 +157,11 @@ impl<R: Read> Read for Prompt<R> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// 幾秒、多大聲（一格一格有高有低，像講話）
-    fn voice(out: &mut Vec<i16>, secs: f32, amp: f32) {
+    pub(crate) fn voice(out: &mut Vec<i16>, secs: f32, amp: f32) {
         let n = (secs * LISTEN_RATE as f32) as usize;
         for i in 0..n {
             let t = i as f32 / LISTEN_RATE as f32;
@@ -161,7 +171,7 @@ mod tests {
     }
 
     /// 現場的底噪（假亂數，每次一樣）
-    fn noise(s: &mut [i16], amp: f32) {
+    pub(crate) fn noise(s: &mut [i16], amp: f32) {
         let mut x = 7u32;
         for v in s {
             x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);

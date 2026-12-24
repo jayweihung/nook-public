@@ -36,8 +36,14 @@ fn tts_now() -> MutexGuard<'static, Option<Box<dyn Read + Send>>> {
     TTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 登出、換人：切句和念到一半的都丟掉
+/// 登出、換人：切句和念到一半的都丟掉，一直聊也結束
 pub fn forget() {
+    crate::chat::end();
+    hush();
+}
+
+/// 切句和念到一半的都丟掉
+fn hush() {
     *speech() = None;
     *TOPIC.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // 先清再加：讀到一半的那條讀完看到新的一輪就不放回去（資安審查 bd78532）
@@ -316,9 +322,9 @@ pub fn finish(job: i64) -> Value {
     }
 }
 
-/// 插話：停念稿、叫後端停那一輪（打兩次沒關係）；錯誤或 null
+/// 插話：停念稿、叫後端停那一輪（打兩次沒關係）；錯誤或 null。一直聊的時候每問一句都會叫，聊天不能跟著結束
 pub fn interrupt(job: Option<i64>) -> Option<Value> {
-    forget();
+    hush();
     let job = job?;
     api().and_then(|a| a.interrupt(job)).err().map(api_err)
 }
@@ -326,7 +332,7 @@ pub fn interrupt(job: Option<i64>) -> Option<Value> {
 /// 按一下說話的那一句：聽到哪了
 static EAR: Mutex<Option<Ear>> = Mutex::new(None);
 
-fn samples(pcm: &[u8]) -> Vec<i16> {
+pub(crate) fn samples(pcm: &[u8]) -> Vec<i16> {
     let b = pcm.as_chunks::<2>().0.iter();
     b.map(|b| i16::from_le_bytes(*b)).collect()
 }
@@ -359,6 +365,7 @@ pub fn listen(pcm: &[u8]) -> Value {
         Err(ApiError::Http(503)) => fail("現在聽不到，用打字"),
         Err(ApiError::Network(_)) => fail(natasha::LISTEN_LOST),
         Err(ApiError::Http(413) | ApiError::TooLarge(_)) => fail("太長了，一次說一句"),
+        Err(ApiError::Http(429)) => fail("這一分鐘說太多句了，等一下再說"),
         Err(e) => api_err(e),
     }
 }

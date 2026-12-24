@@ -388,6 +388,15 @@ public final class NativeNook {
     public static native byte[] voiceCut(byte[] pcm);
     /** 聽寫（16kHz 單聲道 s16le）：{"text"} */
     public static native String natashaListen(byte[] pcm);
+    /** 開始一直聊，回這次的號碼；barge：她在念時也聽（有回音消除、戴耳機）。不連網 */
+    public static native long chatStart(boolean barge);
+    /** 麥克風一塊一塊給（hers：她 0 沒事、1 在想、2 在念）：最低 4 位是什麼事（1 他開口、2 她先小聲、3 還回去、4 插話、
+     *  5 要聽寫、6 太久沒人、7 滿 30 分鐘），第 5 位他正在講，第 6 位她在念時也聽得到，8 位以上是第幾次聽寫；結束了 -1。不連網 */
+    public static native long chatHear(long id, byte[] pcm, int len, int hers);
+    /** 第 n 次聽寫，等他真的講完才回：{"text"}、{"drop"}、{"again","note"?}、{"error","login","end"}。hers：她正在念的那兩句 */
+    public static native String chatSay(long id, int n, String hers);
+    /** 結束：手上的聲音丟掉，還在聽寫的不算 */
+    public static native void chatEnd();
     /** 念一句：{"rate"}，接著 natashaTtsRead 讀 s16le 單聲道；{"error","busy"} */
     public static native String natashaTts(String text);
     /** 用老師的聲音念一句（上課，#603）：同 natashaTts，一樣用 natashaTtsRead 讀 */
@@ -405,11 +414,16 @@ public final class NativeNook {
     public static native String avatarOpen(String modelPath, int width, int height);
     /**
      * 畫一幀寫進 out（allocateDirect(寬×高×4)，預乘 alpha 的 RGBA，ARGB_8888 的 Bitmap 直接 copyPixelsFromBuffer）。
-     * state：idle、listening、thinking、speaking；mood 是後端的〔…〕字或 null；level 0–1 是播放音量；words 是正在念的那句。
+     * state：idle、listening、thinking、speaking、interrupted；mood 是後端的〔…〕字或 null；level 0–1 是播放音量；words 是正在念的那句。
      * silent：沒出聲、只有字幕時這句講了幾秒（嘴照字數動），有聲音給 -1；left 看向左邊的字。
      * 還沒開回 false；out 太小丟 IllegalArgumentException
      */
     public static native boolean avatarDraw(String state, String mood, float level, String words, float silent, boolean left, java.nio.ByteBuffer out);
+    /**
+     * 語音對話的聲波：state 同 avatarDraw，再加 interrupted（被插話）；level 聽的時候給麥克風、講的時候給播放音量（0–1）。
+     * 走一步，把 21 條高度（0–1，中間是最新的）填進 out（長度 21）。每幀在 UI 執行緒叫
+     */
+    public static native void voiceBars(String state, float level, float[] out);
     /** 上次叫到現在每幀花多久，叫完重算：{"gpu","w","h","frames","p50","p95","gpu_p50","gpu_p95"}（毫秒）；還沒開是 null */
     public static native String avatarStats();
     /** 放掉 GPU 和模型（離開畫面、登出；signOut 也會放）。模型檔由呼叫端刪 */

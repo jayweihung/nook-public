@@ -1,13 +1,20 @@
 package org.quarktech.nook
 
 import android.annotation.SuppressLint
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AudioEffect
 import android.util.Log
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -27,7 +34,8 @@ private class Focus(private val am: AudioManager, usage: Int, lost: () -> Unit =
     private val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
         .setAudioAttributes(AudioAttributes.Builder().setUsage(usage).build())
         .setOnAudioFocusChangeListener { if (it < 0) lost() }.build()
-    fun take() { am.requestAudioFocus(req) }
+    /** false：系統不給（通話中） */
+    fun take() = am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
     fun drop() { am.abandonAudioFocusRequest(req) }
 }
 
@@ -45,7 +53,7 @@ private fun level(b: ByteArray, n: Int): Float {
         val s = ((b[i + 1].toInt() shl 8) or (b[i].toInt() and 0xff)).toShort() / 32768.0
         sum += s * s; count++; i += 2
     }
-    return if (count == 0) 0f else (sqrt(sum / count) * 4).coerceAtMost(1.0).toFloat()
+    return if (count == 0) 0f else sqrt(sum / count).toFloat() // 原始 RMS，跟電腦版同一把尺
 }
 
 /**
@@ -80,7 +88,7 @@ class Recorder(am: AudioManager, private val onEnd: (Recorder, String?) -> Unit)
         if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return false }
         val chunk = ByteArray(3200) // 0.1 秒
         try {
-            focus.take() // 錄音時影音先停，才不會錄進去
+            if (!focus.take()) lost = true // 錄音時影音先停，才不會錄進去；通話中拿不到，不錄
             rec.startRecording()
             var first = true
             while (on && !lost && buf.size() < MAX) {
@@ -125,6 +133,79 @@ class Recorder(am: AudioManager, private val onEnd: (Recorder, String?) -> Unit)
     }
 }
 
+/** 現在是戴著耳機聽的：喇叭的聲音不會進麥克風。一般藍牙分不出是耳機還是喇叭，不算（要靠回音消除） */
+private fun AudioManager.earphones() = getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+    it.type in setOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLE_HEADSET)
+}
+
+/**
+ * 一直聊：麥克風開到 [close]，切句在 Rust（nook-jni chat.rs），聲音只在記憶體。呼叫前要先拿到 RECORD_AUDIO。
+ * [hers] 她在做什麼（0 沒事、1 在想、2 在念）；[on] 在錄音執行緒叫：NativeNook.chatHear 的 1–7（5 帶第幾次），或下面兩種。
+ * 來電、別的 App 出聲、耳機拔掉都是 [LOST]，不會自己接回去。
+ */
+class Talk(private val ctx: Context, am: AudioManager, private val hers: () -> Int, private val on: (Talk, Int, Int) -> Unit) {
+    private val focus = Focus(am, AudioAttributes.USAGE_ASSISTANT) { stop(LOST) }
+    /** 耳機拔掉、藍牙斷了：系統會改用喇叭，所以馬上停 */
+    private val noisy = object : BroadcastReceiver() { override fun onReceive(c: Context, i: Intent) = stop(LOST) }
+    private val phones = am.earphones()
+    @Volatile private var open = true
+    @Volatile var level = 0f; private set
+    /** 他正在講；她在念時也聽得到插話 */
+    @Volatile var talking = false; private set
+    @Volatile var barge = phones; private set
+    /** 這次聊的號碼，給 chatSay */
+    @Volatile var id = 0L; private set
+
+    init {
+        ctx.registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), Context.RECEIVER_NOT_EXPORTED)
+        val mine = focus.take() // 聊的時候都拿著：她念稿不另外拿（Speaker.kept）
+        Thread({ try { if (mine) run() else stop(LOST) } catch (e: Exception) { Log.w("nook", "麥克風停了", e); stop(BROKEN) } }, "nook-talk").start()
+    }
+
+    /** 出事了：麥克風先停，再說為什麼 */
+    private fun stop(why: Int) { if (open) { open = false; on(this, why, 0) } }
+
+    /** 結束：0.1 秒內關麥克風，手上的聲音丟掉 */
+    fun close() {
+        open = false
+        NativeNook.chatEnd()
+        focus.drop()
+        runCatching { ctx.unregisterReceiver(noisy) }
+    }
+
+    @SuppressLint("MissingPermission") // 呼叫端先拿權限
+    private fun run() {
+        val min = AudioRecord.getMinBufferSize(Recorder.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        // 通話用的音源才有回音消除：她外放念稿時不會聽成有人插話
+        val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, Recorder.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 8192))
+        if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return stop(BROKEN) }
+        val aec = if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId) else null
+        try {
+            val clean = aec != null && (aec.enabled || (aec.setEnabled(true) == AudioEffect.SUCCESS && aec.enabled))
+            barge = phones || clean
+            id = NativeNook.chatStart(barge)
+            rec.startRecording()
+            val chunk = ByteArray(1920) // 0.06 秒
+            while (open) {
+                val n = rec.read(chunk, 0, chunk.size)
+                if (n <= 0) return stop(BROKEN)
+                if (!open) return
+                level = level(chunk, n)
+                val r = NativeNook.chatHear(id, chunk, n, hers())
+                if (r < 0) return stop(BROKEN)
+                talking = r and 16L != 0L; barge = r and 32L != 0L
+                val kind = (r and 15L).toInt()
+                if (kind != 0) on(this, kind, (r shr 8).toInt())
+            }
+        } finally { aec?.release(); runCatching { rec.stop() }; rec.release(); level = 0f; talking = false }
+    }
+
+    companion object {
+        const val LOST = 8
+        const val BROKEN = 9
+    }
+}
+
 /**
  * 念稿：句子排隊，一句一句跟後端拿 L16 串流、邊拿邊放（nook-jni 的 natashaTts／natashaTtsRead）。
  * stop() 之後排著的、念到一半的都丟掉。[onBusy] 在念稿執行緒叫，給 natashaTts 的錯誤（念稿沒空、要重新登入），後面的句子不念。
@@ -151,6 +232,11 @@ class Speaker(
     /** 暫停中：喇叭停、念稿執行緒停在這句等，繼續從停的地方接著念 */
     @Volatile var paused = false; private set
     @Volatile private var track: AudioTrack? = null
+    /** 一直聊的時候音訊焦點由 [Talk] 拿著，這裡再拿會把它擠掉 */
+    @Volatile var kept = false
+    /** 好像有人插話：先小聲 */
+    @Volatile var low = false
+        set(v) { field = v; track?.let { runCatching { it.setVolume(if (v) .2f else 1f) } } }
 
     /** 還有句子在排或在念 */
     val speaking get() = pending.get() > 0
@@ -210,7 +296,7 @@ class Speaker(
             return
         }
         val rate = j.getInt("rate")
-        focus.take() // 排著的句子念完才放（say 的 finally）
+        if (!kept) focus.take() // 排著的句子念完才放（say 的 finally）
         val t = track?.takeIf { it.sampleRate == rate } ?: run {
             track?.release()
             AudioTrack.Builder()
@@ -220,6 +306,7 @@ class Speaker(
                 .build().also { track = it }
         }
         hold(r)
+        t.setVolume(if (low) .2f else 1f)
         t.play()
         val b = ByteArray(8193)
         val tmp = ByteArray(8192)

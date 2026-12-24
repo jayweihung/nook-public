@@ -28,6 +28,7 @@ use serde_json::{json, Value};
 mod anna;
 mod avatar;
 mod catalog;
+mod chat;
 mod chip;
 mod classroom;
 mod deep;

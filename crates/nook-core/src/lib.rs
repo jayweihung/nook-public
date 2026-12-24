@@ -7,6 +7,7 @@ pub mod avatar_file;
 pub mod board;
 pub mod cache;
 pub mod changes;
+pub mod chat;
 pub mod chip_text;
 pub mod classroom;
 pub mod ear;

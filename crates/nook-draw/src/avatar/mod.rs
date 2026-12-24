@@ -52,6 +52,8 @@ pub struct Avatar {
     mood_since: f64,
     /// 臉往頭和眼睛的動作靠近中的值，換語氣不跳
     gesture: motion::Gesture,
+    /// 聽到的音量（緩衝過），人往前靠、抬眉用
+    hear: f64,
     glance: f64,
     arm: motion::Arm,
     /// 眼睛現在看的方向（度：往畫面右、往上）
@@ -88,6 +90,7 @@ impl Avatar {
             mood: None,
             mood_since: 0.0,
             gesture: Default::default(),
+            hear: 0.0,
             glance: 0.0,
             arm: motion::point_at(false),
             eyes: (0.0, 0.0),
@@ -163,7 +166,17 @@ impl Avatar {
             p.neck_y + g.neck_y + arm.turn + self.glance,
             p.neck_z + g.neck_z,
         );
-        let spine = euler(p.spine_x + g.spine_x, 0.0, 0.0);
+        let heard = if input.state == AvatarState::Listening {
+            f64::from(motion::loudness(input.level))
+        } else {
+            0.0
+        };
+        self.hear = motion::ease(self.hear, heard, dt * 0.5);
+        let spine = euler(
+            p.spine_x + g.spine_x + self.hear * motion::HEAR_LEAN,
+            0.0,
+            0.0,
+        );
         let mut turns: HashMap<&str, Quat> = [
             ("neck", neck),
             ("spine", spine),
@@ -207,7 +220,10 @@ impl Avatar {
             .then(|| motion::mouth_at(&input.words, t - self.since, input.level))
             .flatten();
         let open = mouth.map_or(0.0, |(_, open)| f64::from(open));
-        let want = motion::mood_faces(input.mood, input.state, t - self.mood_since);
+        let mut want = motion::mood_faces(input.mood, input.state, t - self.mood_since);
+        if let Some(i) = motion::PARTS.iter().position(|p| *p == "Fcl_BRW_Surprised") {
+            want[i] += self.hear * motion::HEAR_BROW;
+        }
         for (f, w) in self.faces.iter_mut().zip(want) {
             *f = motion::ease(*f, w, dt);
         }

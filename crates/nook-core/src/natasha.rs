@@ -31,6 +31,8 @@ pub const LISTEN_MAX: usize = 2 * 1024 * 1024;
 
 /// 聽寫從連線到拿到字最多等多久（平常 1–3 秒）：上傳到一半斷線、GPU 在忙都算，過了請他重說或打字
 const LISTEN_WAIT: Duration = Duration::from_secs(30);
+/// 一直聊的一句最多等多久
+const LIVE_WAIT: Duration = Duration::from_secs(12);
 /// 上面那個時間到、網路不通時給人看的
 pub const LISTEN_LOST: &str = "等太久沒聽到，再說一次，或用打字";
 /// 錄音最長秒數（設計稿 §5：60 秒）
@@ -523,6 +525,15 @@ impl Client {
         self.listen_in(wav, LISTEN_WAIT)
     }
 
+    /// 一直聊的一句：等短一點；前面還有兩句在聽（429 busy）是 `None`，等一下只重送最新那句。
+    /// 429 沒寫原因的是一分鐘講太多句，照錯誤算
+    pub fn listen_live(&self, wav: &[u8]) -> Result<Option<String>> {
+        match self.listen_in(wav, LIVE_WAIT) {
+            Err(ApiError::Refused(429, _)) => Ok(None),
+            r => r.map(Some),
+        }
+    }
+
     fn listen_in(&self, wav: &[u8], wait: Duration) -> Result<String> {
         if wav.len() > LISTEN_MAX {
             return Err(ApiError::TooLarge(LISTEN_MAX as u64));
@@ -546,6 +557,16 @@ impl Client {
         #[derive(Deserialize)]
         struct Heard {
             text: String,
+        }
+        let mut resp = resp;
+        if resp.status().as_u16() == 429 {
+            let v = resp.body_mut().read_json::<serde_json::Value>();
+            let busy = v.is_ok_and(|v| v["detail"]["reason"] == "busy");
+            return Err(if busy {
+                ApiError::Refused(429, "上一句還在聽，等一下再說".into())
+            } else {
+                ApiError::Http(429)
+            });
         }
         let h: Heard = check(resp)?.body_mut().read_json()?;
         Ok(h.text)

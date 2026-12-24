@@ -12,15 +12,18 @@ pub enum AvatarState {
     Thinking,
     /// TTS 播放中
     Speaking,
+    /// 她念到一半被插話：停嘴、身體往後一點看著你，接著給 Listening
+    Interrupted,
 }
 
 impl AvatarState {
-    /// App 傳的字（idle、listening、thinking、speaking）→ 狀態；不認得的當閒著
+    /// App 傳的字（idle、listening、thinking、speaking、interrupted）→ 狀態；不認得的當閒著
     pub fn parse(s: &str) -> AvatarState {
         match s {
             "listening" => AvatarState::Listening,
             "thinking" => AvatarState::Thinking,
             "speaking" => AvatarState::Speaking,
+            "interrupted" => AvatarState::Interrupted,
             _ => AvatarState::Idle,
         }
     }
@@ -201,7 +204,8 @@ pub fn pose_at(state: AvatarState, t: f64) -> Pose {
             spine_x: breathe,
             eye_yaw: 0.0,
         },
-        AvatarState::Idle => Pose {
+        // 往後收的幅度放在 gesture（有緩衝，不會跳一下）
+        AvatarState::Idle | AvatarState::Interrupted => Pose {
             neck_x: 0.0,
             neck_y: sway,
             neck_z: 0.0,
@@ -245,6 +249,13 @@ pub fn mood_faces(mood: Option<Mood>, state: AvatarState, since: f64) -> Faces {
     let mut f = Faces::default();
     let parts: &[(&str, f64)] = if matches!(state, AvatarState::Idle | AvatarState::Listening) {
         &[("relaxed", 0.25)]
+    } else if state == AvatarState::Interrupted {
+        // 「嗯？你說」：眉毛抬起、眼睛睜開、嘴收小
+        &[
+            ("Fcl_BRW_Surprised", 0.8),
+            ("Fcl_EYE_Spread", 0.6),
+            ("Fcl_MTH_Small", 0.5),
+        ]
     } else {
         match mood {
             Some(Mood::Happy) => &[
@@ -296,11 +307,13 @@ pub fn mood_faces(mood: Option<Mood>, state: AvatarState, since: f64) -> Faces {
             None => &[],
         }
     };
-    let fade = if mood == Some(Mood::Surprised) && since > SURPRISE_S {
-        0.6
-    } else {
-        1.0
-    };
+    let fade =
+        if state != AvatarState::Interrupted && mood == Some(Mood::Surprised) && since > SURPRISE_S
+        {
+            0.6
+        } else {
+            1.0
+        };
     for (name, w) in parts {
         if let Some(i) = PARTS.iter().position(|p| p == name) {
             f[i] = w * fade;
@@ -330,11 +343,52 @@ pub struct Gesture {
     pub eye_up: f64,
 }
 
-/// 只有講話時動。since＝這個語氣開始幾秒了：點頭是開頭做一次（gentle 兩下、慢慢的）
+/// 聽的時候對方越大聲、越往前靠（`hear` 0–1，緩衝過的麥克風音量）
+pub const HEAR_LEAN: f64 = 0.09;
+
+/// 聽的時候眉毛最多抬多少
+pub const HEAR_BROW: f64 = 0.45;
+
+/// 音量（RMS 0–1）→ 嘴開多大、聲波多高的同一把尺；低於 [`SILENCE`] 是 0
+pub fn loudness(level: f32) -> f32 {
+    if level < SILENCE || level.is_nan() {
+        0.0
+    } else {
+        (level * LEVEL_GAIN).min(1.0)
+    }
+}
+
+/// 講話照心情動；聽、想、被插話各有固定的姿勢。since＝這個語氣開始幾秒了：點頭是開頭做一次（gentle 兩下、慢慢的）
 pub fn gesture(mood: Option<Mood>, state: AvatarState, since: f64) -> Gesture {
     let g = Gesture::default();
-    if state != AvatarState::Speaking {
-        return g;
+    if state == AvatarState::Interrupted {
+        return Gesture {
+            neck_x: -0.1,
+            neck_z: 0.1,
+            spine_x: -0.07,
+            ..g
+        };
+    }
+    match state {
+        // 歪頭、往前靠：沒出聲也看得出在聽
+        AvatarState::Listening => {
+            return Gesture {
+                neck_z: -0.13,
+                spine_x: 0.06,
+                ..g
+            }
+        }
+        // 眼睛往上往旁
+        AvatarState::Thinking => {
+            return Gesture {
+                neck_x: -0.06,
+                eye_yaw: 0.5,
+                eye_up: 0.45,
+                ..g
+            }
+        }
+        AvatarState::Speaking => {}
+        _ => return g,
     }
     // 在 [0, len] 秒裡點 times 下
     let nod = |len: f64, times: f64, deep: f64| {
@@ -571,6 +625,18 @@ mod tests {
     // mutation：在想時眼睛沒往旁 / 在聽沒點頭 → 紅
     #[test]
     fn body_language() {
+        assert_eq!(AvatarState::parse("interrupted"), AvatarState::Interrupted);
+        let cut = AvatarState::Interrupted;
+        assert!(gesture(Some(Mood::Happy), cut, 0.1).spine_x < 0.0);
+        // 被插話用自己的臉，不留剛剛的心情
+        assert_eq!(
+            mood_faces(Some(Mood::Happy), cut, 0.1),
+            mood_faces(None, cut, 9.0)
+        );
+        assert_eq!(
+            (loudness(0.01), loudness(f32::NAN), loudness(9.0)),
+            (0.0, 0.0, 1.0)
+        );
         assert!(pose_at(AvatarState::Thinking, 1.0).eye_yaw > 0.0);
         assert!(pose_at(AvatarState::Listening, 0.25).neck_x > 0.05);
         assert_eq!(pose_at(AvatarState::Idle, 0.25).neck_x, 0.0);
