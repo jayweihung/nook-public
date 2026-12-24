@@ -26,7 +26,6 @@ pub(crate) struct Stats {
     days: Option<Vec<Listened>>,
     /// 選的那天；None 是今天
     picked: Option<String>,
-    loading: bool,
     note: Option<SharedString>,
     /// 年曆橫著捲到哪
     year_scroll: ScrollHandle,
@@ -36,11 +35,8 @@ impl Root {
     /// 切到這頁就重拿（剛聽的也算進來），舊的先留著看
     pub(crate) fn load_stats(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
+        let n = self.wait("stats", cx);
         let s = &mut self.media.study.stats;
-        if s.loading {
-            return;
-        }
-        s.loading = true;
         s.note = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -50,11 +46,10 @@ impl Root {
                 .spawn(async move { a.media_daily() })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || !r.newest("stats", n) {
                     return; // 拿的途中登出或換了金鑰：不放回上一個帳號的
                 }
                 let s = &mut r.media.study.stats;
-                s.loading = false;
                 match got {
                     Ok(d) => {
                         if s.days.is_none() {
@@ -176,6 +171,7 @@ impl Root {
                     .into_any_element()
             };
             return page
+                .children(self.late("stats", t, cx, Self::load_stats))
                 .child(
                     div()
                         .max_w(px(CHART_W))

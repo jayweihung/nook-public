@@ -175,6 +175,7 @@ impl Root {
     }
 
     fn load_seat(&mut self, cx: &mut Context<Self>) {
+        let n = self.wait("seat", cx);
         let (Some(api), Some(seat)) = (self.api.clone(), self.classroom.seat.as_mut()) else {
             return;
         };
@@ -190,6 +191,9 @@ impl Root {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if !r.same_api(&api) {
+                    return;
+                }
+                if !r.newest("seat", n) {
                     return;
                 }
                 let Some(s) = r.classroom.seat.as_mut().filter(|s| s.tutor == tutor) else {
@@ -801,7 +805,10 @@ impl Root {
         let body: AnyElement = if let Some(n) = &s.note {
             self.seat_message(n.clone(), true, t, cx)
         } else if s.loading && s.resp.is_none() {
-            self.seat_message("讀取中…".into(), false, t, cx)
+            match self.late("seat", t, cx, Self::load_seat) {
+                Some(d) => d.into_any_element(),
+                None => self.seat_message("讀取中…".into(), false, t, cx),
+            }
         } else if s.slides.is_empty() {
             self.seat_message(seat::empty_words(s).into(), false, t, cx)
         } else {

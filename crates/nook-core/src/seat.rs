@@ -51,7 +51,11 @@ pub struct Now {
 
 /// 進教室要拿的：這一堂、上次看到哪、連續天數（拿不到就不畫，不擋上課；備課中輪詢時不拿）
 pub fn fetch(api: &Client, tutor: &str) -> Result<(LessonResp, Option<Progress>, Option<Study>)> {
-    let (resp, saved) = (api.tutor_lesson(tutor)?, api.lesson_progress(tutor)?);
+    let (resp, saved) = std::thread::scope(|s| {
+        let saved = s.spawn(|| api.lesson_progress(tutor));
+        (api.tutor_lesson(tutor), saved.join().unwrap())
+    });
+    let (resp, saved) = (resp?, saved?);
     let study = (resp.lesson.is_some())
         .then(|| api.tutor_study().ok().flatten())
         .flatten();
@@ -122,9 +126,9 @@ impl Seat {
         self.at = slide.min(self.slides.len().saturating_sub(1));
     }
 
-    /// 還沒有課（在備、排著、沒排）：停在這頁時要隔一陣子重拿
+    /// 還沒有課（在備、排著、沒排），或拿到的是舊格式、新的在備：停在這頁時要隔一陣子重拿
     pub fn waiting(&self) -> bool {
-        self.resp.as_ref().is_some_and(|r| r.lesson.is_none())
+        (self.resp.as_ref()).is_some_and(|r| r.lesson.is_none() || self.old && r.preparing)
     }
 
     /// 翻到第 n 張；沒有這張不動、回 false
@@ -232,14 +236,14 @@ pub fn write_failure(e: &ApiError) -> String {
 
 /// 沒有課可以畫時那一句：舊格式，或做到哪一步、幾 %、老師停著
 pub fn empty_words(s: &Seat) -> String {
-    if s.old {
-        return "這堂是舊格式的課，App 還不會畫，請到網頁上".into();
-    }
     let Some(r) = &s.resp else {
         return "讀取中…".into();
     };
     if let Some(w) = r.wait.as_deref().filter(|w| !w.is_empty()) {
         return format!("這堂課排著等老師備 —— 老師{w}");
+    }
+    if s.old && !r.preparing {
+        return "這堂是舊格式的課，App 不會畫：在課程地圖選一節，或等老師備新的".into();
     }
     if !r.preparing {
         return "還沒有備好的課：在課程地圖選一節，或等老師每天早上備課".into();
@@ -381,7 +385,11 @@ mod tests {
         );
         let wait = json!({"lesson": null, "preparing": true, "wait": "暫停中"});
         assert!(words(wait).0.contains("老師暫停中"));
-        let (w, poll) = words(json!({"lesson": {"id": 1, "content": {"points": []}}}));
+        let old = |p| json!({"lesson": {"id": 1, "content": {"points": []}}, "preparing": p, "step": "大綱"});
+        let (w, poll) = words(old(false));
         assert!(w.starts_with("這堂是舊格式") && !poll);
+        // 新的在備：說備到哪，備好自己換
+        let (w, poll) = words(old(true));
+        assert!(w.starts_with("老師在備這堂課：大綱") && poll);
     }
 }

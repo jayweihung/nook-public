@@ -36,10 +36,11 @@ use crate::picture::{self, Raw, Seen, Shot, Thumb};
 use crate::stage::{self, Stage};
 use crate::theme::{self, px, tx, Tokens};
 use crate::voice::{Recorder, Speaker};
-use crate::{ui, Root, Section};
+use crate::{late, ui, Root, Section};
 
 /// 我這邊的 `from`（只在畫面上分左右用）
 const ME: &str = "me";
+const LOADING: &str = "載入中…";
 /// 整頁時對話那欄最寬
 const CHAT_W: f32 = 900.;
 
@@ -107,6 +108,8 @@ pub struct Natasha {
     scroll: ScrollHandle,
     /// 每換一輪、登出加一，舊的回應丟掉
     seq: u64,
+    /// 哪一次載入失敗了（跟 seq 一樣才給「再試一次」）
+    missed: Option<u64>,
     _tick: Option<Task<()>>,
     /// 上一幀，換新的時從 gpui 的圖集拿掉
     shown: Option<Arc<RenderImage>>,
@@ -377,13 +380,12 @@ impl Root {
         }
         self.natasha.loaded = true;
         let topic = self.seeing_of(false, cx).fit().topic();
-        self.natasha.topic = topic.clone();
+        self.natasha.topic = topic;
         if theme::look().figure != Figure::Off {
             self.natasha.stage = Some(Stage::start(api.clone(), None));
         }
         self.natasha.speaker = Some(Speaker::new(api.clone()));
-        self.natasha.note = Some("載入中…".into());
-        let seq = self.natasha.seq;
+        self.natasha_fetch(true, cx);
         // 人物畫好一幀、念稿的音量變了就重畫
         self.natasha._tick = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -393,6 +395,19 @@ impl Root {
                 break;
             }
         }));
+    }
+
+    /// 拿現在這一串；先那次還沒回來就不等了。first：剛開，她還在寫的接著等
+    fn natasha_fetch(&mut self, first: bool, cx: &mut Context<Self>) {
+        let Some(api) = self.natasha_api() else {
+            return;
+        };
+        self.wait("chat", cx);
+        let n = &mut self.natasha;
+        n.note = Some(LOADING.into());
+        n.seq += 1;
+        let (seq, topic) = (n.seq, n.topic.clone());
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let got = cx
                 .background_executor()
@@ -400,12 +415,16 @@ impl Root {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 let Some(c) = r.natasha_done(seq, got) else {
+                    if r.natasha.seq == seq {
+                        r.natasha.missed = Some(seq);
+                        cx.notify();
+                    }
                     return;
                 };
                 r.natasha_lines(c.chat);
                 r.natasha.scroll.scroll_to_bottom();
                 // 上次問到一半（App 關掉時她還在寫）：接著等
-                if let Some(job) = c.live.and_then(|l| l.job) {
+                if let Some(job) = c.live.and_then(|l| l.job).filter(|_| first) {
                     r.natasha_follow(job, cx);
                 }
                 cx.notify();
@@ -447,32 +466,16 @@ impl Root {
         if topic == self.natasha.topic {
             return;
         }
-        let Some(api) = self.natasha_api() else {
+        if self.natasha_api().is_none() {
             return;
-        };
+        }
         let n = &mut self.natasha;
-        n.topic = topic.clone();
+        n.topic = topic;
         n.lines.clear();
         n.unsent = None;
         n.replay = None;
         n.stray = true;
-        n.note = Some("載入中…".into());
-        n.seq += 1;
-        let seq = n.seq;
-        cx.spawn(async move |this, cx| {
-            let got = cx
-                .background_executor()
-                .spawn(async move { api.chat(topic.as_deref()) })
-                .await;
-            let _ = this.update(cx, |r, cx| {
-                if let Some(c) = r.natasha_done(seq, got) {
-                    r.natasha_lines(c.chat);
-                    r.natasha.scroll.scroll_to_bottom();
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.natasha_fetch(false, cx);
     }
 
     /// 對話串上方的「在聊：…」
@@ -1873,7 +1876,16 @@ impl Root {
                         )
                 }))
         });
+        let loading = n.note.as_deref() == Some(LOADING);
+        let late = loading && self.waits.late("chat");
+        let again = (late || n.missed == Some(n.seq))
+            .then(|| late::retry("chat", cx, |r, cx| r.natasha_fetch(true, cx)).xsmall());
         let note = n.note.clone().map(|note| {
+            let note = if late {
+                "比平常久，還在讀取…".into()
+            } else {
+                note
+            };
             div()
                 .flex()
                 .items_center()
@@ -1884,6 +1896,7 @@ impl Root {
                 .text_color(rgb(t.muted))
                 // 自己折行：窄欄時人物在右邊，不折會被她蓋住
                 .child(div().min_w_0().child(note))
+                .children(again)
                 .when(n.unsent.is_some(), |d| {
                     d.child(
                         Button::new("natasha-again")

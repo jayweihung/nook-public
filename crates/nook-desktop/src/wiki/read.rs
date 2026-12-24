@@ -19,10 +19,10 @@ use nook_core::wiki_read::{
     Source, Status, TocEntry,
 };
 
-use super::{leaf, Shown, PAGE_MAX_W};
+use super::{leaf, Again, Shown, PAGE_MAX_W};
 use crate::theme::{px, tx, unpx, Tokens};
 use crate::ui::{card, chip, empty, tab, tint, well};
-use crate::{now_ms, Root, Section, Seek};
+use crate::{late, now_ms, Root, Section, Seek};
 
 /// 蓋在內容區的一塊：複習，或閱讀紀錄的四個分頁
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,7 +60,7 @@ pub(super) struct Read {
     /// 後端存著的位置
     saved: Option<Position>,
     /// 正要接回的位置（頁還沒拿到）
-    resume: Option<Position>,
+    pub(super) resume: Option<Position>,
     /// 接回到第幾段，還沒自己動過：停在那裡，也不存位置
     hold: Option<usize>,
     history: Option<History>,
@@ -117,7 +117,7 @@ impl Root {
 
     /// 第一次進 Wiki：接回上次讀到的頁和段落（別台讀的也接）；問不到就開首頁
     pub(crate) fn wiki_start(&mut self, cx: &mut Context<Self>) {
-        let seq = self.wiki_begin(cx);
+        let seq = self.wiki_begin(Again::Start, cx);
         self.wiki_ask(
             |a| a.wiki_progress(),
             move |r, res, cx| {
@@ -292,9 +292,14 @@ impl Root {
     }
 
     fn wiki_load_history(&mut self, cx: &mut Context<Self>) {
+        let n = self.wait("wiki-read", cx);
+        self.wiki.read.history_note = None;
         self.wiki_ask(
             |a| a.wiki_history(),
-            |r, res, cx| {
+            move |r, res, cx| {
+                if !r.newest("wiki-read", n) {
+                    return;
+                }
                 let read = &mut r.wiki.read;
                 match res {
                     Ok(h) => {
@@ -876,11 +881,18 @@ impl Root {
     fn wiki_reading_view(&self, p: Panel, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let read = &self.wiki.read;
         let Some(h) = &read.history else {
-            let s = read
-                .history_note
-                .clone()
-                .unwrap_or_else(|| "載入中…".into());
-            return div().text_color(rgb(t.muted)).child(s).into_any_element();
+            let line = match &read.history_note {
+                Some(n) => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .text_color(rgb(t.muted))
+                    .child(n.clone())
+                    .child(late::retry("wiki-read", cx, Self::wiki_load_history)),
+                None => (self.late("wiki-read", t, cx, Self::wiki_load_history))
+                    .unwrap_or_else(|| div().text_color(rgb(t.muted)).child("載入中…")),
+            };
+            return line.into_any_element();
         };
         let week = h.week(today());
         let tabs = well(t).children(TABS.iter().map(|&(x, label)| {

@@ -27,6 +27,8 @@ use crate::{api, api_err, call, fail, guard, lock, now_ms, opt_string, string, t
 static SEAT: Mutex<Option<Sitting>> = Mutex::new(None);
 /// 開課、登出、換金鑰都加一：連網回來對不上就不寫回
 static NO: AtomicU64 = AtomicU64::new(0);
+/// 第幾次拿課：按了「再試一次」，先前那次不管先到後到都不寫
+static LOADS: AtomicU64 = AtomicU64::new(0);
 
 struct Sitting {
     no: u64,
@@ -339,6 +341,7 @@ fn explain(slide: &Slide, picked: Option<usize>, line: usize) -> Value {
 
 /// 進教室、備課中重拿、去下一堂（會連網）：回 [`view`]，拿不到是 `{"error","login"}`。還沒送的先送
 pub fn load(tutor: &str) -> Value {
+    let mine = LOADS.fetch_add(1, Ordering::SeqCst) + 1;
     let _ = sync(true);
     let no = NO.load(Ordering::SeqCst); // 先記輪數再拿金鑰：兩步中間換金鑰也比得出來
     let api = match api() {
@@ -347,6 +350,9 @@ pub fn load(tutor: &str) -> Value {
     };
     let got = seat::fetch(&api, tutor);
     let mut g = lock(&SEAT);
+    if LOADS.load(Ordering::SeqCst) != mine {
+        return fail("又拿了一次，這次的不用了"); // 畫面照號碼丟掉，看不到這句
+    }
     if NO.load(Ordering::SeqCst) != no {
         return fail("拿課的途中換了帳號，請重新進教室");
     }
@@ -739,6 +745,39 @@ mod tests {
             }
         });
         (site, log)
+    }
+
+    /// 按「再試一次」：先前那次先到、後到都不算，進得去、翻到的那張不動
+    #[test]
+    fn 拿課卡著再試一次_先前那次先到後到都不寫() {
+        let _g = test_global();
+        for (first, second) in [(300, 900), (900, 100)] {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let site = format!("http://{}", l.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let mut waits = [first, second].into_iter();
+                for s in l.incoming() {
+                    let (mut s, mut buf) = (s.unwrap(), [0; 4096]);
+                    let n = s.read(&mut buf).unwrap();
+                    let lesson = String::from_utf8_lossy(&buf[..n]).contains("/lesson HTTP");
+                    let wait = if lesson { waits.next().unwrap_or(0) } else { 0 };
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(wait));
+                        let out = if lesson { LESSON } else { "{}" };
+                        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len());
+                    });
+                }
+            });
+            set_token(&site, Some("k".into())).unwrap();
+            let old = std::thread::spawn(|| load("fin"));
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let v = load("fin");
+            assert!(v.get("error").is_none(), "{v}");
+            act("go", 2).unwrap();
+            assert!(old.join().unwrap()["error"].is_string());
+            assert_eq!(view().unwrap()["at"], json!(2));
+            set_token(&site, None).unwrap();
+        }
     }
 
     #[test]

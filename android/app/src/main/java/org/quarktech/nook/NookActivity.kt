@@ -2550,7 +2550,12 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 natTopic = str(j, "topic"); natLabel = j.optString("label", "一般")
                 // 載入中就先說了一句：舊的接在前面；她那輪由那一句接手
                 val got = j.optJSONArray("lines") ?: JSONArray()
-                natLines?.let { mine -> for (i in 0 until mine.length()) got.put(mine.get(i)) }
+                natLines?.let { mine ->
+                    // 那句後端已經收進去了：這邊就不留兩次
+                    val last = got.optJSONObject(got.length() - 1)
+                    if (last?.optBoolean("mine") == true && (0 until mine.length()).any { i -> mine.getJSONObject(i).let { it.optBoolean("mine") && it.optString("body") == last.optString("body") } }) got.remove(got.length() - 1)
+                    for (i in 0 until mine.length()) got.put(mine.get(i))
+                }
                 natLines = got; pictures.again()
                 if (natSeq == seq && !j.isNull("job")) natFollow(j.getLong("job"), seq)
                 natFill()
@@ -2713,7 +2718,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 if (isDestroyed || natSeq != seq) return@post
                 natJob = -1; natLooking = null
                 if (natErr(j, "")) { natPartial.takeIf { it.isNotEmpty() }?.let { natLines?.put(JSONObject().put("mine", false).put("body", it)) }; natPartial = ""; natNotesEnd(null); return@post natFill() }
-                j.optJSONArray("lines")?.let { natLines = it; pictures.again() }
+                j.optJSONArray("lines")?.let { natLines = it; natLoad = 2; natOpens++; pictures.again() } // 整串都在這了：還在載入的那份不用了
                 if (natNotes == null) str(j, "note")?.let { natNote = it }
                 natPartial = "" // 念到哪句從這裡起標在存好的那則
                 if (natNotes == null) natSpeak(j.optJSONArray("say"))

@@ -152,6 +152,7 @@ impl Root {
     /// 拿各級個數，再拿打開的那幾級的第一頁
     fn ex_load_head(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
+        self.wait("examples", cx);
         let e = &mut self.chip.ex;
         e.loading = true;
         e.note = None;
@@ -479,7 +480,10 @@ impl Root {
         }
         col = col.children(self.ex_sources(t, cx));
         if e.loading {
-            col = col.child(small("讀取中…".into()));
+            col = col.child(match self.late("examples", t, cx, Self::ex_load) {
+                Some(d) => d.into_any_element(),
+                None => small("讀取中…".into()).into_any_element(),
+            });
         }
         col = col.children(
             e.note

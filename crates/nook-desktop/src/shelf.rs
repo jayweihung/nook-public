@@ -376,7 +376,15 @@ impl Root {
     pub(crate) fn shelf_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let books = match &self.shelf {
             Shelf::NoLogin(note) => return self.sign_in_view(note.clone(), t, cx),
-            Shelf::Loading => return self.shelf_frame("shelf", self.skeleton(t), t),
+            Shelf::Loading => {
+                let body = div()
+                    .children(
+                        self.late("shelf", t, cx, Self::load_shelf)
+                            .map(|d| d.px(px(INSET))),
+                    )
+                    .child(self.skeleton(t));
+                return self.shelf_frame("shelf", body.into_any_element(), t);
+            }
             Shelf::Failed(e) => {
                 return ui::empty(Lucide::CloudOff, "拿不到書架", Some(e.clone().into()), t)
                     .child(retry("shelf-retry", "再試一次", cx))

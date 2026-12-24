@@ -53,6 +53,7 @@ impl Root {
             note: None,
             busy: HashSet::new(),
         });
+        self.wait("queue", cx);
         cx.notify();
         // 開著就一直重拿；關掉、換金鑰就停
         cx.spawn(async move |this, cx| loop {
@@ -296,10 +297,10 @@ impl Root {
             add(format!("排隊 {}", q.waiting.len()), &q.waiting, true, cx);
             add("最近完成".into(), &q.finished, false, cx);
         } else if s.note.is_none() {
+            let video = s.video;
+            let late = self.late("queue", t, cx, move |r, cx| r.open_wiki_queue(video, cx));
             parts.push(
-                div()
-                    .text_color(rgb(t.muted))
-                    .child("載入中…")
+                late.unwrap_or_else(|| div().text_color(rgb(t.muted)).child("載入中…"))
                     .into_any_element(),
             );
         }

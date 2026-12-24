@@ -31,7 +31,7 @@ use nook_core::{game, skip_test};
 
 use crate::media::BLEED;
 use crate::theme::{px, tx, Tokens};
-use crate::{ui, Root, Section};
+use crate::{late, ui, Root, Section};
 
 #[derive(Default)]
 pub(crate) struct Classroom {
@@ -234,6 +234,7 @@ impl Root {
 
     fn load_classroom(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
+        let n = self.wait("class", cx);
         self.classroom.loading = true;
         self.classroom.note = None;
         cx.notify();
@@ -242,14 +243,17 @@ impl Root {
             let got = cx
                 .background_executor()
                 .spawn(async move {
-                    let roster = a.tutor_roster()?;
-                    let courses = a.tutor_courses()?;
-                    let mine = a.tutor_courses_mine()?;
-                    Ok::<_, ApiError>((roster, courses, mine))
+                    std::thread::scope(|s| {
+                        let courses = s.spawn(|| a.tutor_courses());
+                        let mine = s.spawn(|| a.tutor_courses_mine());
+                        let roster = a.tutor_roster();
+                        let (courses, mine) = (courses.join().unwrap(), mine.join().unwrap());
+                        Ok::<_, ApiError>((roster?, courses?, mine?))
+                    })
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || !r.newest("class", n) {
                     return;
                 }
                 let c = &mut r.classroom;
@@ -297,8 +301,17 @@ impl Root {
         (c.picked, c.kind) = (None, None);
         (c.book_err, c.book_pick, c.book_words) = (None, None, None);
         (c.redo, c.gap_book, c.rebuild_ask, c.dropped_open) = (None, None, None, false);
-        self.load_books(tutor.clone(), cx);
-        let Some(api) = self.api.clone() else { return };
+        self.load_books(tutor, cx);
+        self.load_map(cx);
+    }
+
+    /// 選著的那位的課綱、地圖
+    fn load_map(&mut self, cx: &mut Context<Self>) {
+        let (Some(api), Some(tutor)) = (self.api.clone(), self.classroom.tutor.clone()) else {
+            return;
+        };
+        let n = self.wait("syllabus", cx);
+        self.classroom.syl_note = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (a, t) = (api.clone(), tutor.clone());
@@ -307,8 +320,8 @@ impl Root {
                 .spawn(async move { a.tutor_syllabus(&t) })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                // 拿的途中登出、或已經點了別位：丟掉
-                if !r.same_api(&api) || r.classroom.tutor.as_deref() != Some(tutor.as_str()) {
+                // 拿的途中登出、已經點了別位、或又拿了一次：丟掉
+                if !r.same_api(&api) || !r.newest("syllabus", n) {
                     return;
                 }
                 let c = &mut r.classroom;
@@ -1628,7 +1641,10 @@ impl Root {
                         .on_click(cx.listener(|r, _, _, cx| r.load_classroom(cx))),
                 ),
             ),
-            (None, _) => body.child(div().text_color(rgb(t.muted)).child("讀取中…")),
+            (None, _) => body.child(
+                self.late("class", t, cx, Self::load_classroom)
+                    .unwrap_or_else(|| div().text_color(rgb(t.muted)).child("讀取中…")),
+            ),
             // 要你動手的放最上面：放在老師那裡要往下捲才看得到
             (Some(roster), None) => body
                 .children(self.bulk_view(roster, t, cx))
@@ -2293,12 +2309,16 @@ impl Root {
         });
         let map: AnyElement = match (syl, &c.syl_note) {
             (_, Some(n)) => div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
                 .text_color(rgb(t.muted))
                 .child(n.clone())
+                .child(late::retry("syllabus", cx, Self::load_map))
                 .into_any_element(),
-            (None, _) => div()
-                .text_color(rgb(t.muted))
-                .child("讀取中…")
+            (None, _) => self
+                .late("syllabus", t, cx, Self::load_map)
+                .unwrap_or_else(|| div().text_color(rgb(t.muted)).child("讀取中…"))
                 .into_any_element(),
             (Some((_, s)), None) => match self.course_map() {
                 Some((a, m)) => self.map_view(a, m, t, cx),
@@ -3234,6 +3254,7 @@ impl Root {
     /// 遊戲老師的表與他存的進度
     fn load_game(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
+        let n = self.wait("game", cx);
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let got = cx
@@ -3241,7 +3262,10 @@ impl Root {
                 .spawn(async move { a.tutor_game(game::GAME) })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                if !r.same_api(&api) || r.classroom.tutor.as_deref() != Some(game::TUTOR) {
+                if !r.same_api(&api)
+                    || !r.newest("game", n)
+                    || r.classroom.tutor.as_deref() != Some(game::TUTOR)
+                {
                     return;
                 }
                 r.classroom.game = Some(match got {
@@ -3306,7 +3330,13 @@ impl Root {
     /// 地圖下面的隊伍、收集兩個面板（同網頁 GamePanels）
     fn game_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let g = match &self.classroom.game {
-            None => return small("讀取中…", t.muted).mt(px(20.)).into_any_element(),
+            None => {
+                return self
+                    .late("game", t, cx, Self::load_game)
+                    .unwrap_or_else(|| small("讀取中…", t.muted))
+                    .mt(px(20.))
+                    .into_any_element()
+            }
             Some(Err(e)) => return small(e.clone(), t.warn).mt(px(20.)).into_any_element(),
             Some(Ok(g)) => g,
         };

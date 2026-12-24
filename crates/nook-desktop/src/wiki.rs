@@ -20,8 +20,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::text::TextViewStyle;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
-    div, prelude::*, relative, rems, rgb, AnyElement, Context, Entity, FontWeight, Overflow, Rems,
-    ScrollHandle, SharedString, StyleRefinement, Subscription, Window,
+    div, prelude::*, relative, rems, rgb, AnyElement, Context, Div, Entity, FontWeight, Overflow,
+    Rems, ScrollHandle, SharedString, StyleRefinement, Subscription, Window,
 };
 use nook_core::api::ApiError;
 use nook_core::audio;
@@ -32,7 +32,7 @@ use nook_core::wiki_read;
 
 use self::peek::Peeks;
 use crate::theme::{px, tx, Tokens};
-use crate::{ui, Root};
+use crate::{late, ui, Root};
 pub(crate) use tall::Body;
 
 /// 段落之間空多少
@@ -58,6 +58,17 @@ pub(crate) fn page_style(t: &Tokens) -> TextViewStyle {
 }
 
 const LOADING: &str = "載入中…";
+/// 拿不到的兩句（[`Root::wiki_done`] 的 what）：給「再試一次」
+const BAD: [&str; 2] = ["打不開這頁", "搜尋不到"];
+
+/// 「再試一次」要再做的那件
+#[derive(Clone, Default)]
+enum Again {
+    #[default]
+    Start,
+    Page(String),
+    Search,
+}
 
 #[derive(Default)]
 pub struct Wiki {
@@ -100,6 +111,7 @@ pub struct Wiki {
     tree: Arc<Vec<Node>>,
     /// 探索樹正在拿、拿不到的原因
     index_loading: bool,
+    again: Again,
     index_note: Option<SharedString>,
     /// 探索樹展開的資料夾（slug）
     open: HashSet<String>,
@@ -590,9 +602,11 @@ impl Root {
     /// 探索樹：第一次開 Wiki 時拿 /knowledge/wiki/tree（本機有快取就帶 ETag 問，沒變不重抓）
     pub(crate) fn wiki_load_index(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
-        if self.wiki.index.is_some() || self.wiki.index_loading {
+        // 等太久的不等了：換頁、再試一次時再拿一次
+        if self.wiki.index.is_some() || (self.wiki.index_loading && !self.waits.late("wiki-tree")) {
             return;
         }
+        let n = self.wait("wiki-tree", cx);
         self.wiki.index_loading = true;
         self.wiki.index_note = None;
         cx.spawn(async move |this, cx| {
@@ -607,7 +621,7 @@ impl Root {
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || !r.newest("wiki-tree", n) {
                     return;
                 }
                 r.wiki.index_loading = false;
@@ -637,12 +651,28 @@ impl Root {
     }
 
     /// 新的請求：前一個的回應丟掉
-    fn wiki_begin(&mut self, cx: &mut Context<Self>) -> u64 {
+    fn wiki_begin(&mut self, again: Again, cx: &mut Context<Self>) -> u64 {
+        self.wait("wiki", cx);
         let w = &mut self.wiki;
+        w.again = again;
         w.seq += 1;
         w.note = Some(LOADING.into());
         cx.notify();
         w.seq
+    }
+
+    /// 「再試一次」：剛剛那件再做一次。接著讀的那段留著
+    fn wiki_again(&mut self, cx: &mut Context<Self>) {
+        self.wiki_load_index(cx);
+        match self.wiki.again.clone() {
+            Again::Start => self.wiki_start(cx),
+            Again::Search => self.wiki_search(cx),
+            Again::Page(slug) => {
+                let pos = self.wiki.read.resume.take();
+                self.open_wiki(slug, false, cx);
+                self.wiki.read.resume = pos;
+            }
+        }
     }
 
     /// 回應回來：不是最新的請求、已經登出就丟掉；401 走登入過期；其他錯誤寫在說明。Ok 才回 Some
@@ -718,7 +748,7 @@ impl Root {
         self.wiki_leave_resume();
         self.wiki_load_index(cx);
         self.wiki_load_read(cx);
-        let seq = self.wiki_begin(cx);
+        let seq = self.wiki_begin(Again::Page(slug.clone()), cx);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -866,7 +896,7 @@ impl Root {
             cx.notify();
             return;
         }
-        let seq = self.wiki_begin(cx);
+        let seq = self.wiki_begin(Again::Search, cx);
         let text = q.to_string();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1100,6 +1130,26 @@ impl Root {
         bar
     }
 
+    /// 頁上面那一句：在拿、等太久、拿不到（後兩種可以再試一次）、念稿的錯
+    fn wiki_note(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<Div> {
+        let w = &self.wiki;
+        let line = |n: SharedString| div().text_size(tx(13.)).text_color(rgb(t.muted)).child(n);
+        let Some(n) = w.note.clone() else {
+            return w.say_err.as_ref().map(|(_, n)| line(n.clone()));
+        };
+        if n == LOADING {
+            let late = self.late("wiki", t, cx, Self::wiki_again);
+            return Some(late.map_or_else(|| line(n), |d| d.text_size(tx(13.))));
+        }
+        let bad = BAD.iter().any(|b| n.starts_with(b));
+        Some(line(n).when(bad, |d| {
+            d.flex()
+                .items_center()
+                .gap(px(12.))
+                .child(late::retry("wiki", cx, Self::wiki_again))
+        }))
+    }
+
     pub(crate) fn wiki_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         if self.wiki_local() {
             // local_prepare 在畫之前建好了
@@ -1142,12 +1192,7 @@ impl Root {
             .capture_any_mouse_down(cx.listener(|r, _, _, _| r.wiki_touched()))
             .on_scroll(cx.listener(|r, _, _, _| r.wiki_touched()))
             .capture_key_down(cx.listener(|r, _, _, _| r.wiki_touched()))
-            .children(
-                w.note
-                    .clone()
-                    .or_else(|| w.say_err.as_ref().map(|(_, n)| n.clone()))
-                    .map(|n| div().text_size(tx(13.)).text_color(rgb(t.muted)).child(n)),
-            )
+            .children(self.wiki_note(t, cx))
             .child(
                 div()
                     .flex_1()
@@ -1200,7 +1245,27 @@ impl Root {
         } else {
             w.index_note.clone()
         };
-        tree_list(&w.tree, cur, &w.open, note, t, cx)
+        // 頁那邊已經有「再試一次」就不放第二顆，按那顆分類也重拿
+        let again = if w.note.is_some() {
+            None
+        } else if w.index_loading {
+            (self.waits.late("wiki-tree"))
+                .then(|| late::retry("wiki-tree", cx, Self::wiki_load_index))
+        } else {
+            (w.index_note.is_some()).then(|| late::retry("wiki-tree", cx, Self::wiki_load_index))
+        };
+        let list = tree_list(&w.tree, cur, &w.open, note, t, cx);
+        match again {
+            Some(b) => div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.))
+                .child(list)
+                .child(b)
+                .into_any_element(),
+            None => list,
+        }
     }
 
     fn wiki_toggle(&mut self, slug: &str) {

@@ -90,6 +90,7 @@ impl Root {
             .map(|q| q.read(cx).value().trim().to_owned())
             .unwrap_or_default();
         c.books = Some(Books::Loading);
+        self.wait("catalog", cx);
         self.fetch_catalog(1, cx);
     }
 
@@ -431,7 +432,10 @@ impl Root {
             .child(sorts);
 
         let body = match &c.books {
-            None | Some(Books::Loading) => self.skeleton(t),
+            None | Some(Books::Loading) => div()
+                .children(self.late("catalog", t, cx, Self::load_catalog))
+                .child(self.skeleton(t))
+                .into_any_element(),
             Some(Books::Failed(e)) => {
                 ui::empty(Lucide::CloudOff, "拿不到圖書館", Some(e.clone().into()), t)
                     .child(

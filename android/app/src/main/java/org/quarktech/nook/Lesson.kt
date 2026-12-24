@@ -61,7 +61,7 @@ internal class Lesson(private val act: NookActivity) {
     /** 換課、離開、登出加一：之前的回來就丟掉 */
     private var epoch = 0
     /** 進教室一次加一：按了「再試一次」，卡住的那次晚回來不蓋掉 */
-    private var loads = 0
+    @Volatile private var loads = 0
     private var front = false
     private var host: LinearLayout? = null
     private var drawnAt = -1
@@ -203,7 +203,8 @@ internal class Lesson(private val act: NookActivity) {
         val n = ++loads
         act.wait("lesson")
         if (note != null) { note = null; j = null; fill() }
-        work({ NativeNook.lessonLoad(id) }, if (again) act.load else net) {
+        // 排隊時又按了「再試一次」：這次不用拿了，拿了會蓋掉正在上的
+        work({ if (n == loads) NativeNook.lessonLoad(id) else "{}" }, if (again) act.load else net) {
             if (n != loads) return@work
             pic = null; drawnAt = -1
             // 接回來的這堂已經沒了：回課表

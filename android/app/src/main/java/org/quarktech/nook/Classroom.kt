@@ -121,6 +121,9 @@ internal class Classroom(private val act: NookActivity) {
     private var talk: Int? = null
     /** 正在拿的那張（老師、寬） */
     private var want: Pair<String, Int>? = null
+    /** 地圖第幾次拿：選了節、核可過就加一，先前那張晚到不算 */
+    private var mapAsk = 0
+    private fun mapStale() { mapAsk++; want = null }
     /** 登出一次加一：上一個帳號的回來就丟掉 */
     private var epoch = 0
     private var box: LinearLayout? = null
@@ -280,8 +283,9 @@ internal class Classroom(private val act: NookActivity) {
     private fun loadMap(id: String, width: Int) {
         if (width <= 0 || mapNote != null || want == id to width || (map != null && mapW == width)) return
         want = id to width; act.wait("map")
+        val n = ++mapAsk
         ask(id, width) {
-            if (want != id to width || tutor != id) return@ask
+            if (n != mapAsk || tutor != id) return@ask
             want = null
             if (it.has("error")) { if (map == null) mapNote = it.optString("error") else mapW = width } else { map = it; mapW = width }
         }
@@ -300,7 +304,7 @@ internal class Classroom(private val act: NookActivity) {
         section = null; said = Triple(key, it.optString("said"), R.color.accent)
         // 重拿失敗就留著舊的，課已經選好了
         it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> put(p) }
-        mapW = 0 // 地圖照新的進度再拿一張，舊的先留著
+        mapStale(); mapW = 0 // 地圖照新的進度再拿一張，舊的先留著
     }
 
     /** 「從這裡開始往下」：先問後端會跳過幾節；跳 2 節以上又考得到就先問要不要考，不然 native 那邊直接跳 */
@@ -662,7 +666,7 @@ internal class Classroom(private val act: NookActivity) {
             val ok = it.optBoolean("ok")
             if (ok) seeDraft = false
             approved = (act.str(it, "said") ?: it.optString("error")) to if (ok) tone("ok") else col(R.color.warn)
-            map = null; open = null; section = null; said = null
+            mapStale(); map = null; open = null; section = null; said = null
         }
     }
 
@@ -760,7 +764,7 @@ internal class Classroom(private val act: NookActivity) {
             it.optJSONObject("page")?.takeIf { p -> !p.has("error") }?.let { p -> put(p) }
             // 選著的那位可能剛核可：他的地圖重拿
             seeDraft = false; approveAsk = null; approved = null
-            map = null; open = null; section = null; said = null
+            mapStale(); map = null; open = null; section = null; said = null
         }
     }
 

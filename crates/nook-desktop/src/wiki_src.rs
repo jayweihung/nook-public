@@ -16,7 +16,7 @@ use nook_local::sources::Kind;
 
 use crate::settings::{card, row};
 use crate::theme::{px, tx, Tokens};
-use crate::{ui, Root, Section};
+use crate::{late, ui, Root, Section};
 
 /// 一列最多直接列幾頁，其他寫「還有 N 頁」
 const PAGES_SHOWN: usize = 6;
@@ -60,6 +60,11 @@ impl Root {
     /// 讀清單
     pub(crate) fn wiki_src_load(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
+        let n = self.wait("wiki-src", cx);
+        if self.wiki_src.list.is_none() {
+            self.wiki_src.note = None;
+        }
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let got = cx
@@ -67,7 +72,7 @@ impl Root {
                 .spawn(async move { a.wiki_sources() })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || !r.newest("wiki-src", n) {
                     return;
                 }
                 match got {
@@ -469,12 +474,18 @@ impl Root {
         }
         let list = match &s.list {
             None => {
-                let line = s.note.clone().unwrap_or_else(|| "讀取中…".into());
-                return frame(
-                    div()
-                        .child(div().text_color(rgb(t.muted)).child(line))
-                        .children(local),
-                );
+                let line = match &s.note {
+                    Some(n) => div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .text_color(rgb(t.muted))
+                        .child(n.clone())
+                        .child(late::retry("wiki-src", cx, Self::wiki_src_load)),
+                    None => (self.late("wiki-src", t, cx, Self::wiki_src_load))
+                        .unwrap_or_else(|| div().text_color(rgb(t.muted)).child("讀取中…")),
+                };
+                return frame(div().child(line).children(local));
             }
             Some(None) if local.is_some() => {
                 return frame(

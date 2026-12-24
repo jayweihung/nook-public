@@ -18,7 +18,7 @@ use nook_core::media::WEB_PAGE;
 use nook_core::podcast::{self, Source, SourceEdit, Tone};
 
 use crate::theme::{px, tx, Tokens};
-use crate::{ui, Root};
+use crate::{late, ui, Root};
 
 enum List {
     Loading,
@@ -89,6 +89,7 @@ impl Root {
     }
 
     fn load_podcasts(&mut self, cx: &mut Context<Self>) {
+        self.wait("pod", cx);
         let (Some(api), Some(p)) = (self.api.clone(), self.podcasts.as_mut()) else {
             return;
         };
@@ -232,10 +233,20 @@ impl Root {
         let small = |s: SharedString| div().text_size(tx(12.)).child(s);
 
         let list = match &p.list {
-            List::Loading => small("載入中…".into())
-                .text_color(rgb(t.muted))
+            List::Loading => match self.late("pod", t, cx, Self::load_podcasts) {
+                Some(d) => d.text_size(tx(12.)).into_any_element(),
+                None => small("載入中…".into())
+                    .text_color(rgb(t.muted))
+                    .into_any_element(),
+            },
+            List::Failed(e) => div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(8.))
+                .child(ui::alert(e.clone(), t))
+                .child(late::retry("pod", cx, Self::load_podcasts))
                 .into_any_element(),
-            List::Failed(e) => ui::alert(e.clone(), t).into_any_element(),
             List::Ready(_) if sources.is_empty() => small("還沒有來源，到網頁加第一個".into())
                 .py(px(16.))
                 .text_color(rgb(t.muted))

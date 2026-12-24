@@ -133,6 +133,7 @@ impl Root {
     /// 拿單字庫（第一次切到、按重新整理）
     fn load_words(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
+        let n = self.wait("words", cx);
         let s = &mut self.media.study;
         s.words_loading = true;
         s.words_note = None;
@@ -144,7 +145,7 @@ impl Root {
                 .spawn(async move { a.vocab_words() })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || !r.newest("words", n) {
                     return; // 拿的途中登出或換了金鑰：不放回上一個帳號的
                 }
                 r.media.study.words_loading = false;
@@ -181,6 +182,7 @@ impl Root {
     /// 拿測驗題目（第一次切到；拿不到時按再試一次）
     fn load_quiz(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
+        let n = self.wait("quiz", cx);
         let s = &mut self.media.study;
         s.quiz_loading = true;
         s.quiz_note = None;
@@ -192,7 +194,7 @@ impl Root {
                 .spawn(async move { a.listening_quiz() })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || !r.newest("quiz", n) {
                     return;
                 }
                 r.media.study.quiz_loading = false;
@@ -391,14 +393,17 @@ impl Root {
                 .into_any_element()
         } else if s.words.is_none() || s.words_loading {
             let cols = card_cols(s.width.get());
-            div()
+            let cards = div()
                 .grid()
                 .grid_cols(cols as u16)
                 .gap(px(WORD_GAP))
                 .children(
                     (0..cols * 3)
                         .map(|_| div().h(px(WORD_H)).rounded(px(ui::CARD_R)).bg(rgb(t.hover))),
-                )
+                );
+            div()
+                .children(self.late("words", t, cx, Self::load_words))
+                .child(cards)
                 .into_any_element()
         } else if s.shown.is_empty() {
             let none = s.words.as_ref().is_some_and(Vec::is_empty);
@@ -469,7 +474,12 @@ impl Root {
         let Some(q) = s.quiz.as_ref() else {
             // 還沒拿到題目：載入中，或拿不到時「再試一次」
             return if s.quiz_loading {
-                ui::empty(Lucide::Headphones, "正在拿題目…", None, t)
+                ui::empty(Lucide::Headphones, "正在拿題目…", None, t).children(self.late(
+                    "quiz",
+                    t,
+                    cx,
+                    Self::load_quiz,
+                ))
             } else {
                 ui::empty(Lucide::CloudOff, "拿不到聽力題目", s.quiz_note.clone(), t).child(
                     Button::new("quiz-retry")

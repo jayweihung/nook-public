@@ -12,6 +12,7 @@ mod classroom;
 mod hand;
 mod icons;
 mod last;
+mod late;
 mod lesson;
 mod library;
 mod links;
@@ -259,6 +260,8 @@ fn now_ms() -> i64 {
 
 struct Root {
     section: Section,
+    /// 各頁等多久了、第幾次拿
+    waits: late::Waits,
     /// 從別的區（教室、Natasha、搜尋）開的書：關書回那一區（同手機版）
     book_from: Option<Section>,
     /// 書庫切到「我的劃線」；None 是書架
@@ -530,6 +533,7 @@ impl Root {
             reading: None,
             mine: None,
             wiki: wiki::Wiki::default(),
+            waits: Default::default(),
             natasha: natasha::Natasha::default(),
             signing_in: false,
             _inbox,
@@ -651,6 +655,7 @@ impl Root {
         let Some(api) = self.api.clone() else { return };
         self.shelf = Shelf::Loading;
         self.load_domains(cx);
+        let n = self.wait("shelf", cx);
         let open = self.reading.as_ref().map(|b| b.id);
         cx.spawn(async move |this, cx| {
             let a = api.clone();
@@ -666,7 +671,7 @@ impl Root {
                 .await;
             let ids: Vec<i64> = got.iter().flatten().map(|b| b.id).collect();
             let ok = this.update(cx, |r, cx| {
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || !r.newest("shelf", n) {
                     return false; // 拿的途中登出或換了金鑰：不放回上一個金鑰的書
                 }
                 match got {
@@ -1537,6 +1542,7 @@ impl Root {
 
     /// 接著拿下一頁
     fn load_mine(&mut self, cx: &mut Context<Self>) {
+        let n = self.wait("mine", cx);
         let (Some(api), Some(m)) = (self.api.clone(), self.mine.as_mut()) else {
             return;
         };
@@ -1551,7 +1557,7 @@ impl Root {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 // 換了帳號：上一個人的劃線不接到這個人的清單後面
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || !r.newest("mine", n) {
                     return;
                 }
                 let Some(m) = r.mine.as_mut() else { return };
@@ -1579,6 +1585,7 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(16.))
+                    .children(self.late("mine", t, cx, Self::load_mine))
                     .children([0.3, 0.9, 0.75, 0.85].map(|k| {
                         div()
                             .h(px(16.))

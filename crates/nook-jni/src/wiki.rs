@@ -1636,6 +1636,50 @@ mod tests {
         assert!(source(0., 1000.)["error"].is_string());
     }
 
+    /// 閱讀紀錄卡著不回：頁最多多等 [`HISTORY_WAIT`]，照樣打開
+    #[test]
+    fn 閱讀紀錄卡住_頁照開() {
+        use std::io::Write;
+        let _g = crate::test_global();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", l.local_addr().unwrap());
+        let (over, held) = std::sync::mpsc::channel::<()>();
+        let h = std::thread::spawn(move || {
+            let mut stuck = None;
+            for _ in 0..2 {
+                let (mut s, _) = l.accept().unwrap();
+                let mut b = [0u8; 4096];
+                let k = s.read(&mut b).unwrap();
+                if b[..k].starts_with(b"GET /knowledge/wiki/history ") {
+                    stuck = Some(s);
+                    continue;
+                }
+                let body = r#"{"slug":"fin","title":"財經","markdown":"內文"}"#;
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            let _ = held.recv_timeout(Duration::from_secs(20));
+            stuck.is_some()
+        });
+        crate::set_token(&site, Some("k".into())).unwrap();
+        forget();
+        let from = Instant::now();
+        let v = super::page("fin");
+        assert!(v["html"].is_string(), "{v}");
+        assert!(
+            from.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            from.elapsed()
+        );
+        over.send(()).unwrap();
+        assert!(h.join().unwrap());
+        crate::set_token("https://x.org", None).unwrap();
+    }
+
     /// 假後端：照路徑回，記下每個請求的路徑和有沒有帶金鑰
     fn serve(n: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::Write;

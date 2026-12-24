@@ -483,6 +483,7 @@ impl Root {
     pub(crate) fn load_media(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         self.load_suggestions(cx);
+        let n = self.wait("media", cx);
         self.media.loading = true;
         self.media.note = None;
         cx.notify();
@@ -490,11 +491,16 @@ impl Root {
             let a = api.clone();
             let (list, played) = cx
                 .background_executor()
-                .spawn(async move { (a.media_list(), a.media_playbacks()) })
+                .spawn(async move {
+                    std::thread::scope(|s| {
+                        let played = s.spawn(|| a.media_playbacks());
+                        (a.media_list(), played.join().unwrap())
+                    })
+                })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 // 等的時候換了帳號：舊金鑰撤銷了會回 401，不能拿它把新帳號登出，舊清單也不能蓋上去
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || !r.newest("media", n) {
                     return;
                 }
                 r.media.loading = false;
@@ -1639,7 +1645,10 @@ impl Root {
                 )
                 .child(retry(cx))
                 .into_any_element(),
-                None => self.media_skeleton(t),
+                None => div()
+                    .children(self.late("media", t, cx, Self::load_media))
+                    .child(self.media_skeleton(t))
+                    .into_any_element(),
             })
         } else if all.is_empty() {
             Some(
