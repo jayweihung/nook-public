@@ -119,6 +119,8 @@ internal class Lesson(private val act: NookActivity) {
     @Volatile private var rec: Recorder? = null
     private var recCancel = false
     private var hearing = false
+    /** 第幾次聽寫：聽寫中再按一下就取消，晚到的結果不理 */
+    private var hears = 0
 
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
@@ -266,7 +268,8 @@ internal class Lesson(private val act: NookActivity) {
         act.ui.postDelayed(handTick, v.optLong("handIn"))
     }
 
-    private fun hand(q: String?) = work({ NativeNook.lessonHand(q) }) { v ->
+    /** 送問題不排在 net：存進度卡住時照樣送得出去（同聽寫） */
+    private fun hand(q: String?) = work({ NativeNook.lessonHand(q) }, if (q != null) act.load else net) { v ->
         if (!v.has("at")) return@work
         // 這段時間翻了張：整頁重畫；同一張只換舉手那一塊
         if (v.optInt("at") != drawnAt) return@work show(v)
@@ -339,7 +342,8 @@ internal class Lesson(private val act: NookActivity) {
     }
 
     private fun micDown() {
-        if (rec != null || hearing || j?.optJSONObject("hand")?.optBoolean("asking") != false) return
+        if (hearing) { hears++; hearing = false; return drawMic() }
+        if (rec != null || j?.optJSONObject("hand")?.optBoolean("asking") != false) return
         if (!act.micReady()) return act.toast(MIC_ASK)
         hold() // 老師先停，才不會錄進去
         recCancel = false
@@ -353,10 +357,11 @@ internal class Lesson(private val act: NookActivity) {
         rec = null; hearing = !cancel
         drawMic()
         val (n, at) = epoch to drawnAt
-        net.execute {
+        val h = ++hears
+        act.load.execute { // 不排在 net：存進度、翻頁卡住時照樣聽得到
             val v = r.stop(cancel)?.let { JSONObject(NativeNook.natashaListen(it)) }
             act.ui.post {
-                if (act.isDestroyed || n != epoch) return@post
+                if (act.isDestroyed || n != epoch || h != hears) return@post
                 hearing = false
                 drawMic()
                 when {
@@ -373,7 +378,7 @@ internal class Lesson(private val act: NookActivity) {
     private fun drawMic() {
         val on = rec != null
         handMic?.apply {
-            text = when { on && recCancel -> "放開取消"; on -> "放開送出"; hearing -> "聽寫中…"; else -> "按住說話" }
+            text = when { on && recCancel -> "放開取消"; on -> "放開送出"; hearing -> "聽寫中 · 取消"; else -> "按住說話" }
             setTextColor(col(if (on) R.color.accent else R.color.muted))
         }
     }

@@ -849,6 +849,8 @@ impl Client {
             // 轉址一律不帶 Authorization（ureq 預設也是；寫明，免得改版變了）
             .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
             .timeout_connect(Some(Duration::from_secs(10)))
+            // 送到一半斷線一樣會一直等（ureq 預設不限）；附圖最大 3.5 MB，慢的網路也送得完
+            .timeout_send_body(Some(Duration::from_secs(120)))
             .timeout_recv_response(Some(Duration::from_secs(30)))
             // body 收到一半斷線（睡眠、換 Wi-Fi、對方沒送 RST）會一直等：給個上限，畫面才不會永遠「載入中」。
             // 大檔（書、安裝檔、波形）走 get_big 另給 BIG_BODY

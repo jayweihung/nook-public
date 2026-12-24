@@ -82,6 +82,8 @@ pub struct Natasha {
     rec: Option<Recorder>,
     /// 放開了、聽寫中
     hearing: bool,
+    /// 第幾次聽寫：聽寫中再按一下就取消，晚到的結果不理
+    hears: u64,
     speaker: Option<Speaker>,
     stage: Option<Stage>,
     /// 閱讀器最後選的字（書 id、字）
@@ -122,6 +124,7 @@ pub(crate) fn hear(api: &Client, rec: Recorder) -> Result<String, Option<String>
         Ok(t) if t.trim().is_empty() => Err(Some("沒聽到說什麼".into())),
         Ok(t) => Ok(t),
         Err(ApiError::Http(503)) => Err(Some("現在聽不到，用打字".into())),
+        Err(ApiError::Network(_)) => Err(Some(natasha::LISTEN_LOST.into())),
         Err(ApiError::Http(413)) => Err(Some("太長了，一次說一句".into())),
         Err(ApiError::Unauthorized) => Err(None),
         Err(e) => Err(Some(format!("聽不到：{e}"))),
@@ -189,7 +192,7 @@ pub(crate) fn talk_pill(
         .child(if recording {
             "放開送出"
         } else if hearing {
-            "聽寫中…"
+            "聽寫中 · 取消"
         } else {
             "按住說話"
         })
@@ -1271,7 +1274,11 @@ impl Root {
 
     /// 按下說話：她在念、在寫就插話
     pub(crate) fn natasha_talk_down(&mut self, cx: &mut Context<Self>) {
-        if self.natasha_api().is_none() || self.natasha.rec.is_some() || self.natasha.hearing {
+        if std::mem::take(&mut self.natasha.hearing) {
+            self.natasha.hears += 1;
+            return cx.notify();
+        }
+        if self.natasha_api().is_none() || self.natasha.rec.is_some() {
             return;
         }
         self.natasha_open(cx);
@@ -1291,7 +1298,8 @@ impl Root {
             return;
         };
         self.natasha.hearing = true;
-        let seq = self.natasha.seq;
+        self.natasha.hears += 1;
+        let (seq, hears) = (self.natasha.seq, self.natasha.hears);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
@@ -1300,7 +1308,7 @@ impl Root {
                 .spawn(async move { hear(&a, rec) })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                if !r.same_api(&api) {
+                if !r.same_api(&api) || r.natasha.hears != hears {
                     return;
                 }
                 // 先放開：等的時候打了字、按了三句話（seq 變了）也不能一直卡在聽寫中

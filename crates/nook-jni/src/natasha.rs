@@ -328,6 +328,7 @@ pub fn listen(pcm: &[u8]) -> Value {
         Ok(t) if t.trim().is_empty() => fail("沒聽到字，再說一次"),
         Ok(t) => json!({ "text": t }),
         Err(ApiError::Http(503)) => fail("現在聽不到，用打字"),
+        Err(ApiError::Network(_)) => fail(natasha::LISTEN_LOST),
         Err(ApiError::Http(413) | ApiError::TooLarge(_)) => fail("太長了，一次說一句"),
         Err(e) => api_err(e),
     }

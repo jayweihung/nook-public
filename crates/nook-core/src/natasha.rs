@@ -28,6 +28,11 @@ pub const CHIP_TEXT_MAX: usize = 24_000;
 pub const TTS_MAX: usize = 200;
 /// 聽寫一次的上限（後端 LISTEN_MAX_BYTES，約 60 秒 16kHz 單聲道 WAV）
 pub const LISTEN_MAX: usize = 2 * 1024 * 1024;
+
+/// 聽寫從連線到拿到字最多等多久（平常 1–3 秒）：上傳到一半斷線、GPU 在忙都算，過了請他重說或打字
+const LISTEN_WAIT: Duration = Duration::from_secs(30);
+/// 上面那個時間到、網路不通時給人看的
+pub const LISTEN_LOST: &str = "等太久沒聽到，再說一次，或用打字";
 /// 錄音最長秒數（設計稿 §5：60 秒）
 pub const RECORD_MAX_S: usize = 60;
 /// 聽寫送的取樣率
@@ -511,6 +516,10 @@ impl Client {
 
     /// 聽寫：16kHz 單聲道 WAV（[`wav`] 包好的）。GPU 不通回 `Http(503)`，畫面改打字
     pub fn listen(&self, wav: &[u8]) -> Result<String> {
+        self.listen_in(wav, LISTEN_WAIT)
+    }
+
+    fn listen_in(&self, wav: &[u8], wait: Duration) -> Result<String> {
         if wav.len() > LISTEN_MAX {
             return Err(ApiError::TooLarge(LISTEN_MAX as u64));
         }
@@ -527,7 +536,7 @@ impl Client {
             .header("Authorization", self.bearer()?)
             .header("Content-Type", format!("multipart/form-data; boundary={B}"))
             .config()
-            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_global(Some(wait))
             .build()
             .send(&body[..])?;
         #[derive(Deserialize)]
@@ -1459,6 +1468,22 @@ mod tests {
         }
         .fit();
         assert!(s.book.is_none());
+    }
+
+    #[test]
+    fn 聽寫送到一半沒人收_到時間就放棄() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = Client::new(
+            &format!("http://{}", l.local_addr().unwrap()),
+            Some(crate::api::Token("t".into())),
+        );
+        let from = std::time::Instant::now();
+        // 連得上、不收：2 MB 塞滿緩衝就停在上傳
+        let got = c
+            .unwrap()
+            .listen_in(&vec![0; LISTEN_MAX], Duration::from_millis(500));
+        assert!(matches!(got, Err(ApiError::Network(_))), "{got:?}");
+        assert!(from.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

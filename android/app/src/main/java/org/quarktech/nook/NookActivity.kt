@@ -260,6 +260,8 @@ class NookActivity : Activity() {
     @Volatile private var natJob = -1L
     @Volatile private var natAsking = false
     private var natHearing = false
+    /** 第幾次聽寫：聽寫中再按一下就取消，晚到的結果不理 */
+    private var natHears = 0
     private var natSeq = 0
     /** 正在替哪支影片整理重點（不念出來，寫好交給 Hot 存）；null 是一般對話 */
     internal var natNotes: String? = null
@@ -2894,7 +2896,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun talkLabel() = when {
         rec != null && recCancel -> "放開取消"
         rec != null -> "放開送出"
-        natHearing -> "聽寫中…"
+        natHearing -> "聽寫中 · 取消"
         else -> "按住說話"
     }
 
@@ -2926,7 +2928,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 
     /** 按下說話鍵：她在念、在寫就插話；第一次按才要麥克風權限（設計稿 §6） */
     private fun talkDown() {
-        if (!signedIn || rec != null || natHearing) return
+        if (natHearing) { natHears++; natHearing = false; return natFill() }
+        if (!signedIn || rec != null) return
         if (!micReady()) { natNote = MIC_ASK; natFill(); return }
         natOpen()
         natHush()
@@ -2944,11 +2947,12 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         if (!cancel) natHearing = true
         natFill()
         val seq = natSeq
-        talkNet.execute {
+        val h = ++natHears
+        load.execute { // 不排在 talkNet：前面的卡住時照樣聽得到
             val pcm = r.stop(cancel)
             val j = pcm?.let { JSONObject(NativeNook.natashaListen(it)) }
             ui.post {
-                if (isDestroyed) return@post
+                if (isDestroyed || h != natHears) return@post
                 // 先放開：錄失敗、等的時候打了字或點了人物（natSeq 變了）也不能一直卡在聽寫中
                 natHearing = false
                 if (j == null || natSeq != seq) { natFill(); return@post }

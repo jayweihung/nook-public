@@ -78,6 +78,8 @@ pub(crate) struct Seat {
     /// 按住說話舉手：錄音中、放開後聽寫中
     pub(crate) hand_rec: Option<Recorder>,
     pub(crate) hand_hearing: bool,
+    /// 第幾次聽寫：聽寫中再按一下就取消，晚到的結果不理
+    pub(crate) hand_hears: u64,
     /// 舉手的答案念的每一句、念到第幾句、正在念（含暫停）；念到一半換人念就加 answer_no
     pub(crate) answer: Vec<String>,
     /// answer 每句的語氣（老師的臉）

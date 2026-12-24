@@ -338,7 +338,12 @@ impl Root {
 
     /// 按住說話舉手：老師先停下來，才不會錄進去
     fn hand_talk_down(&mut self, cx: &mut Context<Self>) {
-        let busy = |s: &Seat| s.hand_rec.is_some() || s.hand_hearing || s.hand.asking;
+        if let Some(s) = (self.classroom.seat.as_mut()).filter(|s| s.hand_hearing) {
+            s.hand_hearing = false;
+            s.hand_hears += 1;
+            return cx.notify();
+        }
+        let busy = |s: &Seat| s.hand_rec.is_some() || s.hand.asking;
         if self.api.is_none() || self.classroom.seat.as_ref().is_none_or(busy) {
             return;
         }
@@ -360,7 +365,8 @@ impl Root {
             return;
         };
         s.hand_hearing = true;
-        let (tutor, key) = (s.tutor.clone(), s.hand.key.clone());
+        s.hand_hears += 1;
+        let (tutor, key, hears) = (s.tutor.clone(), s.hand.key.clone(), s.hand_hears);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
@@ -372,7 +378,8 @@ impl Root {
                 if !r.same_api(&api) {
                     return;
                 }
-                let Some(s) = r.classroom.seat.as_mut().filter(|s| s.tutor == tutor) else {
+                let mine = |s: &&mut Seat| s.tutor == tutor && s.hand_hears == hears;
+                let Some(s) = r.classroom.seat.as_mut().filter(mine) else {
                     return;
                 };
                 s.hand_hearing = false;
