@@ -45,7 +45,7 @@ mod wiki_src;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ElementExt as _;
@@ -326,6 +326,8 @@ struct Root {
     page_wait: Option<String>,
     /// 閱讀器頁建不起來
     page_dead: bool,
+    /// 最近整個網頁框死掉的時間（30 秒內的）
+    page_deaths: Vec<Instant>,
     media: media::Media,
     settings: settings::Settings,
     classroom: classroom::Classroom,
@@ -468,9 +470,15 @@ impl Root {
         });
         // 網頁程序死了：書、報告說一聲，播放器自己接回去
         let gone = web::gone_inbox();
-        let _gone_inbox = cx.spawn(async move |this, cx| {
-            while let Ok(kind) = gone.recv().await {
-                if this.update(cx, |r, cx| r.page_gone(kind, cx)).is_err() {
+        let _gone_inbox = cx.spawn_in(window, async move |this, cx| {
+            while let Ok((kind, whole)) = gone.recv().await {
+                let done = this.update_in(cx, |r, window, cx| {
+                    if whole {
+                        r.page_rebuild(kind, window, cx);
+                    }
+                    r.page_gone(kind, cx);
+                });
+                if done.is_err() {
                     break;
                 }
             }
@@ -528,6 +536,7 @@ impl Root {
             web,
             page_wait: None,
             page_dead: false,
+            page_deaths: Vec::new(),
             media: media::Media::default(),
             settings: settings::Settings::default(),
             classroom: classroom::Classroom::default(),
@@ -968,6 +977,24 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// 整個網頁框死了：閱讀器、播放器重建一個（影片、動畫每次點開都是新的，不用）。
+    /// 30 秒內死三次就不再建，免得一直開一直死
+    fn page_rebuild(&mut self, kind: web::Kind, window: &mut Window, cx: &mut Context<Self>) {
+        let slot = match kind {
+            web::Kind::Reader => self.web.clone(),
+            web::Kind::Player => self.media.sound.clone(),
+            web::Kind::Video | web::Kind::Anim => return,
+        };
+        *slot.borrow_mut() = None;
+        self.page_deaths.retain(|t| t.elapsed().as_secs() < 30);
+        self.page_deaths.push(Instant::now());
+        if self.page_deaths.len() < 3 {
+            web::open(&slot, kind, window, cx);
+        } else {
+            self.page_opened(kind, false, cx);
+        }
     }
 
     /// 網頁程序死了（多半是記憶體不夠）。書不自動重開：太大的書會一直死；按「再試一次」從最後讀到的地方開

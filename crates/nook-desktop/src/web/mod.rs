@@ -97,22 +97,24 @@ pub fn video_inbox() -> async_channel::Receiver<VideoMsg> {
     video_chan().1.clone()
 }
 
-/// 網頁程序死了（多半是記憶體不夠被系統收掉）的是哪一頁
-fn gone_chan() -> &'static (async_channel::Sender<Kind>, async_channel::Receiver<Kind>) {
-    static C: OnceLock<(async_channel::Sender<Kind>, async_channel::Receiver<Kind>)> =
+/// 網頁程序死了（多半是記憶體不夠被系統收掉）的是哪一頁；true 是整個網頁框都不能用了，要重建（只有 Windows）
+type Gone = (Kind, bool);
+
+fn gone_chan() -> &'static (async_channel::Sender<Gone>, async_channel::Receiver<Gone>) {
+    static C: OnceLock<(async_channel::Sender<Gone>, async_channel::Receiver<Gone>)> =
         OnceLock::new();
     C.get_or_init(async_channel::unbounded)
 }
 
-pub fn gone_inbox() -> async_channel::Receiver<Kind> {
+pub fn gone_inbox() -> async_channel::Receiver<Gone> {
     gone_chan().1.clone()
 }
 
-/// 兩個平台共用：記一筆、告訴 App。頁面本身還能用，`load` 會開新的程序
+/// 兩個平台共用：記一筆、告訴 App。網頁框還能用時，`load` 會開新的程序
 #[cfg(any(target_os = "macos", windows))]
-fn gone(kind: Kind) {
-    eprintln!("nook: {kind:?} 頁的網頁程序死了");
-    let _ = gone_chan().0.try_send(kind);
+fn gone(kind: Kind, whole: bool) {
+    eprintln!("nook: {kind:?} 頁的網頁程序死了（整個網頁框：{whole}）");
+    let _ = gone_chan().0.try_send((kind, whole));
 }
 
 /// 開好了（true）或開不起來（false）的是哪一頁；Windows 要等一下才知道

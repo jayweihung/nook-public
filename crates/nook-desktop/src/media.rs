@@ -210,7 +210,7 @@ pub struct Media {
     /// 第 0 項是上面那幾塊（繼續播放、選集員、篩選），後面一排一項：整頁一起捲，小視窗也看得到卡片
     grid: Option<ListState>,
     /// 隱藏的播放器頁；第一次開一集才建
-    sound: web::Slot,
+    pub(crate) sound: web::Slot,
     opened: bool,
     /// 播放器頁送了 ready
     ready: bool,

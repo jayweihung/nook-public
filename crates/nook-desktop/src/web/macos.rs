@@ -73,7 +73,7 @@ define_class!(
         /// 沒接的話 WebKit 會自己重載原本的網址：書跳回剛打開的那頁、還把那頁存成讀到哪；播放器變成沒有音檔
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn gone(&self, _: &WKWebView) {
-            super::gone(*self.ivars());
+            super::gone(*self.ivars(), false);
         }
 
         #[unsafe(method(webView:decidePolicyForNavigationAction:decisionHandler:))]

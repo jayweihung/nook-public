@@ -20,7 +20,8 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle, Win32WindowHandle, Win
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2NavigationStartingEventArgs, ICoreWebView2NavigationStartingEventArgs3,
     COREWEBVIEW2_NAVIGATION_KIND, COREWEBVIEW2_NAVIGATION_KIND_BACK_OR_FORWARD,
-    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
 };
 use webview2_com::{take_pwstr, NavigationStartingEventHandler, ProcessFailedEventHandler};
 use windows_core::{Interface, BOOL, PWSTR};
@@ -88,7 +89,7 @@ fn build(hwnd: NonZeroIsize, kind: super::Kind) -> Result<super::Page, String> {
         )
     }
     .map_err(|e| format!("掛不上子框架的導覽檢查：{e}"))?;
-    // 只管畫頁面的那個程序；整個瀏覽器程序死了要重建 WebView2，這裡不處理。掛不上只是當掉時沒有提示
+    // 畫頁面的程序死了，頁面重載就好；整個瀏覽器程序死了，網頁框要重建。掛不上只是當掉時沒有提示
     let mut token = 0i64;
     let hung = unsafe {
         web.webview().add_ProcessFailed(
@@ -98,7 +99,9 @@ fn build(hwnd: NonZeroIsize, kind: super::Kind) -> Result<super::Page, String> {
                     args.ProcessFailedKind(&mut what)?;
                 }
                 if what == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
-                    super::gone(kind);
+                    super::gone(kind, false);
+                } else if what == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                    super::gone(kind, true);
                 }
                 Ok(())
             })),
