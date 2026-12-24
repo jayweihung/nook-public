@@ -83,7 +83,8 @@ internal class Review(private val act: NookActivity) {
         }
         box.addView(card(c, d.optInt("left")))
         box.addView(foot(c, d), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) })
-        return act.scrollPage(head, act.narrow(box))
+        // 同一張翻面留在原地，換一張從頭
+        return act.keepPage("wiki-review-" + c.optString("key"), head, act.narrow(box))
     }
 
     private fun badge(s: String, c: Int) = text(s, 12f, c).apply {

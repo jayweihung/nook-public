@@ -241,6 +241,18 @@ public final class NativeNook {
     public static native String podcastDo(long id, String what, long n);
     /** 單字庫：{"words":[[字,詞性,等級,來源]],"sources":[來源]}（會連網） */
     public static native String vocab();
+    /** 影音「統計」（會連網）：{"days":[{"day","seconds","label","time"}],"since"}，舊到新、最後一筆是今天；{"error","login"} */
+    public static native String mediaDaily();
+
+    /**
+     * 統計的圖畫成 PNG：days 是 mediaDaily 的 days 整串 JSON，year 是年曆、不是就是近 30 天長條；
+     * w、h 是 dp，dpr 是螢幕密度；picked 是選的那天（空字串是今天）；colors 是 {bg, fg, muted, line, accent}。
+     * 畫不出來是 null。畫圖要一點時間，不要在 UI 執行緒叫。
+     */
+    public static native byte[] statsPng(String days, boolean year, double w, double h, double dpr, String picked, int[] colors);
+
+    /** 圖上 (x, y)（dp）是哪一天；沒點到是空字串 */
+    public static native String statsHit(String days, boolean year, double w, double h, double x, double y);
     /** 單字庫篩過留下第幾個字；source null 是全部（不連網） */
     public static native int[] vocabPick(String query, String source);
     /** 聽力測驗的題目（會連網），回測驗現在的樣子，欄位見 nook-jni study.rs 的 quiz_view */

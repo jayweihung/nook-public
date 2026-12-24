@@ -29,6 +29,7 @@ mod settings;
 mod shelf;
 mod split;
 mod stage;
+mod stats;
 mod study;
 mod teacher;
 mod theme;
@@ -626,10 +627,10 @@ impl Root {
             root.go(Section::Media, cx);
             root.open_podcasts(cx);
         }
-        // 測試用：NOOK_OPEN=quiz、quiz:run、vocab 切到影音的那個分頁，catalog 切到圖書館
+        // 測試用：NOOK_OPEN=quiz、quiz:run、vocab、stats 切到影音的那個分頁，catalog 切到圖書館
         #[cfg(debug_assertions)]
         match std::env::var("NOOK_OPEN").as_deref() {
-            Ok(s @ ("quiz" | "quiz:run" | "vocab")) => root.debug_open_study(s, cx),
+            Ok(s @ ("quiz" | "quiz:run" | "vocab" | "stats")) => root.debug_open_study(s, cx),
             Ok("catalog") => root.show_catalog(cx),
             _ => {}
         }

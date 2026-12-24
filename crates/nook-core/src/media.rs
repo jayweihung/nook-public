@@ -648,6 +648,41 @@ pub fn next_playable(cues: &[Cue], i: usize) -> Option<usize> {
     (i + 1..cues.len()).find(|&j| !cues[j].is_ad)
 }
 
+/// 某一天（YYYY-MM-DD，台北）聽看了幾秒
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Listened {
+    pub day: String,
+    pub seconds: u32,
+}
+
+/// 統計頁最下面那句：後端從這天才開始記收聽秒數
+pub const LISTENED_SINCE: &str = "從 2026/12/15 開始記錄，更早的沒有資料";
+
+/// 統計頁上面那行：（哪一天, 多久）。day 是 None 或不在裡面就看今天（最後一筆）；一筆都沒有是 None
+pub fn listened_line(days: &[Listened], day: Option<&str>) -> Option<(String, String)> {
+    let last = days.last()?;
+    let d = days
+        .iter()
+        .find(|d| Some(d.day.as_str()) == day)
+        .unwrap_or(last);
+    let mut date = d
+        .day
+        .splitn(3, '-')
+        .skip(1)
+        .map(|n| n.trim_start_matches('0'));
+    let (m, n) = (date.next()?, date.next()?);
+    let today = if d.day == last.day {
+        "（今天）"
+    } else {
+        ""
+    };
+    let time = match d.seconds {
+        0 => "沒有聽".into(),
+        s => crate::wiki_read::duration(s),
+    };
+    Some((format!("{m} 月 {n} 日{today}"), time))
+}
+
 /// 一集播到哪（GET 回的；沒播過是 0、None、None）
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Playback {
@@ -775,6 +810,19 @@ impl Client {
     /// 每集播到哪（video_id → 位置；同網頁 VideoGrid）
     pub fn media_playbacks(&self) -> Result<HashMap<String, Playback>> {
         self.get_json("/knowledge/video_assets/playback", &[])
+    }
+
+    /// 近一年每天聽看了幾秒（台北的日子，舊到新，最後一筆是今天，沒聽的天是 0）；影音頁「統計」
+    pub fn media_daily(&self) -> Result<Vec<Listened>> {
+        #[derive(Deserialize)]
+        struct Raw {
+            daily: Vec<Listened>,
+        }
+        let r: Raw = self.get_json(
+            "/knowledge/video_assets/playback",
+            &[("daily", "366".into())],
+        )?;
+        Ok(r.daily)
     }
 
     pub fn playback(&self, video_id: &str) -> Result<Playback> {
@@ -1495,6 +1543,28 @@ mod tests {
         assert_eq!(next_playable(&c, 1), Some(3));
         assert_eq!(next_playable(&c, 3), None);
         assert_eq!(first_playable(&c[..1]), 0);
+    }
+
+    #[test]
+    fn 統計那一行() {
+        let d = |day: &str, seconds| Listened {
+            day: day.into(),
+            seconds,
+        };
+        let days = [
+            d("2026-12-05", 0),
+            d("2026-12-23", 30),
+            d("2026-12-24", 1260),
+        ];
+        let line = |day| listened_line(&days, day).unwrap();
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(line(None), s("12 月 24 日（今天）", "21 分"));
+        assert_eq!(line(Some("2026-12-24")), line(None));
+        assert_eq!(line(Some("2020-01-01")), line(None));
+        assert_eq!(line(Some("2026-12-23")), s("12 月 23 日", "不到 1 分"));
+        assert_eq!(line(Some("2026-12-05")), s("12 月 5 日", "沒有聽"));
+        assert_eq!(listened_line(&[], None), None);
+        assert_eq!(listened_line(&[d("壞的", 1)], None), None);
     }
 
     #[test]

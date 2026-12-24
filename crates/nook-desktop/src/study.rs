@@ -1,4 +1,4 @@
-//! 影音頁上方的分頁：影音資料、聽力測驗、單字庫（照網頁 /engine/media 的 StudioTabs、QuizTab、VocabTab）。
+//! 影音頁上方的分頁：影音資料、聽力測驗、單字庫、統計（stats.rs）（前三個照網頁 /engine/media 的 StudioTabs、QuizTab、VocabTab）。
 //! 資料和出題規則在 nook_core::quiz，跟 Android 共用。測驗音檔照 Wiki 朗讀：背景拿檔、解碼，用念稿的喇叭播。
 //! 切到那個分頁才拿；背景回來先核 same_api，登出、過期由 media_reset 清掉。
 //! 網頁的測驗、單字庫都只讀，沒寫回後端；這裡一樣只在本機作答、對答案。
@@ -35,11 +35,14 @@ pub(crate) enum Tab {
     Video,
     Quiz,
     Vocab,
+    Stats,
 }
 
 #[derive(Default)]
 pub(crate) struct Study {
     pub(crate) tab: Tab,
+    /// 「統計」分頁（stats.rs）
+    pub(crate) stats: crate::stats::Stats,
     /// 單字庫；None 是還沒拿到
     words: Option<Vec<VocabWord>>,
     /// 篩過留下的（words 的位置）；搜尋字、來源、清單變了重算
@@ -121,6 +124,7 @@ impl Root {
         match tab {
             Tab::Quiz if s.quiz.is_none() && !s.quiz_loading => self.load_quiz(cx),
             Tab::Vocab if s.words.is_none() && !s.words_loading => self.load_words(cx),
+            Tab::Stats => self.load_stats(cx),
             _ => {}
         }
         cx.notify();
@@ -283,12 +287,12 @@ impl Root {
         }
     }
 
-    /// 標題列的重新整理只重拿影音清單；聽力測驗、單字庫不畫（單字庫自己有一顆）
+    /// 標題列的重新整理只重拿影音清單；聽力測驗、單字庫不畫（單字庫自己有一顆），統計切過去就重拿
     pub(crate) fn on_episodes(&self) -> bool {
         self.media.study.tab == Tab::Video
     }
 
-    /// 標題列的三個分頁
+    /// 標題列的分頁
     pub(crate) fn study_tabs(&self, t: &Tokens, cx: &mut Context<Self>) -> gpui_kit::Div {
         let on = self.media.study.tab;
         ui::well(t).children(
@@ -296,6 +300,7 @@ impl Root {
                 (Tab::Video, "影音資料"),
                 (Tab::Quiz, "聽力測驗"),
                 (Tab::Vocab, "單字庫"),
+                (Tab::Stats, "統計"),
             ]
             .map(|(tab, label)| {
                 ui::tab(label, label, tab == on, t)
@@ -310,6 +315,7 @@ impl Root {
             Tab::Video => self.episodes_view(t, cx),
             Tab::Quiz => self.quiz_view(t, cx),
             Tab::Vocab => self.vocab_view(t, cx),
+            Tab::Stats => self.stats_view(t, cx),
         }
     }
 
@@ -804,11 +810,13 @@ fn word_card(i: usize, w: &VocabWord, t: &Tokens, cx: &mut Context<Root>) -> Any
 
 #[cfg(debug_assertions)]
 impl Root {
-    /// 測試用：NOOK_OPEN=quiz、quiz:run、vocab 開 App 就切到那個分頁（quiz:run 拿到題目就開始）
+    /// 測試用：NOOK_OPEN=quiz、quiz:run、vocab、stats 開 App 就切到那個分頁（quiz:run 拿到題目就開始）
     pub(crate) fn debug_open_study(&mut self, want: &str, cx: &mut Context<Self>) {
         self.go(crate::Section::Media, cx);
-        if want == "vocab" {
-            return self.set_tab(Tab::Vocab, cx);
+        match want {
+            "vocab" => return self.set_tab(Tab::Vocab, cx),
+            "stats" => return self.set_tab(Tab::Stats, cx),
+            _ => {}
         }
         self.set_tab(Tab::Quiz, cx);
         if want == "quiz:run" {

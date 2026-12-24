@@ -6,14 +6,17 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use jni::objects::{JClass, JString};
-use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
+use jni::objects::{JClass, JIntArray, JString};
+use jni::sys::{jboolean, jbyteArray, jdouble, jint, jlong, jstring};
 use jni::JNIEnv;
 use nook_core::api::ApiError;
 use nook_core::items::{Item, Pick};
 use nook_core::media::{
     self, Asset, ClozeLevel, Cue, Lesson, Loop, Playback, Saver, Sentence, Shadow,
 };
+use nook_draw::stats::{CalendarHeat, Colors, DailyBars};
+use qt_chart::render::svg::{svg, Layer};
+use qt_chart::render::Prim;
 use serde_json::{json, Value};
 
 use crate::{api, api_err, call, fail, guard, now_ms, raster, string, text};
@@ -596,6 +599,145 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_mediaFigure<'l>(
     })
 }
 
+/// 影音「統計」（欄位見 NativeNook.java）；日期和時間的字跟桌面同一份
+fn daily() -> Value {
+    let days = match api().and_then(|a| a.media_daily()) {
+        Ok(d) => d,
+        Err(e) => return api_err(e),
+    };
+    let rows = days.iter().filter_map(|d| {
+        let (label, time) = nook_core::media::listened_line(&days, Some(&d.day))?;
+        Some(json!({ "day": d.day, "seconds": d.seconds, "label": label, "time": time }))
+    });
+    json!({ "days": rows.collect::<Vec<_>>(), "since": nook_core::media::LISTENED_SINCE })
+}
+
+/// 統計的圖（nook-draw 的長條、年曆）：`days` 是 [`daily`] 回的那串；`year` 是年曆，不是就是近 30 天長條
+struct Chart {
+    bars: DailyBars,
+    heat: CalendarHeat,
+    year: bool,
+}
+
+impl Chart {
+    fn read(days: &str, year: bool) -> Option<Self> {
+        let rows: Vec<Value> = serde_json::from_str(days).ok()?;
+        let all: Vec<(String, f64)> = rows
+            .iter()
+            .filter_map(|r| Some((r["day"].as_str()?.to_string(), r["seconds"].as_f64()?)))
+            .collect();
+        let today = all.last()?.0.clone();
+        Some(Self {
+            bars: DailyBars {
+                days: all[all.len().saturating_sub(30)..].to_vec(),
+            },
+            heat: CalendarHeat { days: all, today },
+            year,
+        })
+    }
+
+    fn prims(&self, w: f64, h: f64, c: &Colors, picked: Option<&str>) -> Vec<Prim> {
+        // 沒點過就框今天
+        let picked = picked.unwrap_or(&self.heat.today);
+        if self.year {
+            self.heat.prims(w, h, c, Some(picked))
+        } else {
+            self.bars.prims(w, h, c, Some(picked))
+        }
+    }
+
+    /// w×h（CSS 像素）畫 dpr 倍的 PNG；年曆 53 週很寬，上限放到 4096
+    fn png(&self, w: f64, h: f64, dpr: f64, c: &Colors, picked: Option<&str>) -> Option<Vec<u8>> {
+        if !(w >= 1.0 && h >= 1.0 && dpr > 0.0) {
+            return None;
+        }
+        let prims = self.prims(w, h, c, picked);
+        let s = svg(
+            w,
+            h,
+            1.0,
+            &format!("#{:06x}", c.bg),
+            &[Layer {
+                origin: (0.0, 0.0),
+                clip: (0.0, 0.0, w, h),
+                prims: &prims,
+            }],
+        );
+        let (pw, ph) = ((w * dpr).round() as u32, (h * dpr).round() as u32);
+        crate::lesson::raster_max(&s, pw, ph, 4096)
+    }
+
+    fn hit(&self, w: f64, h: f64, x: f64, y: f64) -> Option<String> {
+        if self.year {
+            self.heat.hit(w, h, x, y)
+        } else {
+            self.bars.hit(w, h, x, y).map(str::to_string)
+        }
+    }
+}
+
+/// `colors` 是畫面給的 [bg, fg, muted, line, accent]（Android 的 ARGB，只取 RGB）
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_statsPng<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    days: JString<'l>,
+    year: jboolean,
+    w: jdouble,
+    h: jdouble,
+    dpr: jdouble,
+    picked: JString<'l>,
+    colors: JIntArray<'l>,
+) -> jbyteArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let days = string(env, &days)?;
+        let picked = string(env, &picked)?;
+        let mut c = [0; 5];
+        env.get_int_array_region(&colors, 0, &mut c)?;
+        let [bg, fg, muted, line, accent] = c.map(|v| v as u32 & 0xff_ffff);
+        let colors = Colors {
+            bg,
+            fg,
+            muted,
+            line,
+            accent,
+        };
+        let picked = Some(picked.as_str()).filter(|p| !p.is_empty());
+        Ok(
+            match Chart::read(&days, year != 0).and_then(|c| c.png(w, h, dpr, &colors, picked)) {
+                Some(b) => env.byte_array_from_slice(&b)?.into_raw(),
+                None => std::ptr::null_mut(),
+            },
+        )
+    })
+}
+
+/// 點到哪一天（YYYY-MM-DD）；沒點到是空字串
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_statsHit<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    days: JString<'l>,
+    year: jboolean,
+    w: jdouble,
+    h: jdouble,
+    x: jdouble,
+    y: jdouble,
+) -> jstring {
+    call(env, |env| {
+        let c = Chart::read(&string(env, &days)?, year != 0);
+        Ok(Some(c.and_then(|c| c.hit(w, h, x, y)).unwrap_or_default()))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_mediaDaily<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(daily())))
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_mediaNow<'l>(
     env: JNIEnv<'l>,
@@ -770,6 +912,29 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_mediaClozeOk<'l>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 統計的圖_年曆整年不縮水_點得到最後一天() {
+        let days = r#"[{"day":"2026-12-23","seconds":60},{"day":"2026-12-24","seconds":0}]"#;
+        let c = Chart::read(days, true).unwrap();
+        let colors = Colors {
+            bg: 0xffffff,
+            fg: 0,
+            muted: 0x666666,
+            line: 0xdddddd,
+            accent: 0x8a5a2b,
+        };
+        let png = c.png(1060., 154., 3., &colors, None).unwrap();
+        // PNG 檔頭的寬高
+        let side = |i| u32::from_be_bytes(png[i..i + 4].try_into().unwrap());
+        assert_eq!((side(16), side(20)), (3180, 462));
+        // 2026-12-24 是星期四：最右欄第五列
+        assert_eq!(
+            c.hit(1060., 154., 1045., 14. + 90.).as_deref(),
+            Some("2026-12-24")
+        );
+        assert_eq!(c.hit(1060., 154., 1045., 150.), None);
+    }
 
     fn cues() -> Vec<Cue> {
         vec![

@@ -67,6 +67,8 @@ internal class Chip(private val act: NookActivity) {
     private var wave: WaveImg? = null
     /** 原始碼那塊字（seenLines 量看到哪） */
     private var code: TextView? = null
+    /** code 畫的是哪一份：同一份重畫（打開 Natasha、換步失敗）捲到哪留著 */
+    private var drawn: JSONObject? = null
     /** 原始碼選起來的字：在那塊字裡從哪到哪（含行號欄，Rust 換算成第幾行、原文），給 Natasha；換檔就沒了 */
     private var picked: Pair<Int, Int>? = null
     private var info: LinearLayout? = null
@@ -82,7 +84,7 @@ internal class Chip(private val act: NookActivity) {
     val shown get() = doc?.optString("kind")?.let { it != "none" } == true
 
     fun reset() {
-        epoch++; list = null; note = null; doc = null; busy = null; wave = null; code = null; picked = null
+        epoch++; list = null; note = null; doc = null; busy = null; wave = null; code = null; drawn = null; picked = null
         box.setText("")
     }
 
@@ -424,12 +426,16 @@ internal class Chip(private val act: NookActivity) {
             setPadding(dp(12), dp(8), dp(16), dp(24))
             mark(true) // 重排畫面：原本選著的照樣標
         }
-        // 長行不折：左右捲（原始碼折行對不齊）
-        code = tv
+        val wasX = code?.takeIf { drawn === doc }?.parent as? HorizontalScrollView
+        val wasY = wasX?.parent as? ScrollView
+        code = tv; drawn = doc
         return ScrollView(act).apply {
-            addView(HorizontalScrollView(act).apply { addView(tv) })
+            // 長行不折：左右捲（原始碼折行對不齊）
+            val across = HorizontalScrollView(act).apply { addView(tv) }
+            addView(across)
+            if (wasY != null) { val (x, y) = wasX.scrollX to wasY.scrollY; post { scrollTo(0, y); across.scrollTo(x, 0) } }
             // 不折行，第幾行就是版面的第幾行；捲到畫面上三分之一
-            if (goto in 1..lines.length()) post { tv.layout?.let { l -> scrollTo(0, (tv.top + tv.paddingTop + l.getLineTop(goto - 1) - height / 3).coerceAtLeast(0)) } }
+            else if (goto in 1..lines.length()) post { tv.layout?.let { l -> scrollTo(0, (tv.top + tv.paddingTop + l.getLineTop(goto - 1) - height / 3).coerceAtLeast(0)) } }
         }
     }
 

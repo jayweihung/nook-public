@@ -2770,6 +2770,9 @@ mod tests {
         );
         // 沒有成對的底線是名字的一部分
         assert_eq!(plain("__ieee80211_x 和 foo_"), "__ieee80211_x 和 foo_");
+        // 收尾要一樣長，也不能夾在字中間
+        assert_eq!(plain("__x_"), "__x_");
+        assert_eq!(plain("_foo a_b"), "_foo a_b");
         assert_eq!(plain("__init__、_a_b_ 和 __x"), "init、a_b 和 __x");
     }
 

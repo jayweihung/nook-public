@@ -571,7 +571,8 @@ internal class Lesson(private val act: NookActivity) {
 
     // ---- 畫 ----
 
-    fun page(): View = box().also { host = it; drawnAt = -1; fill(); if (front) j?.let(::timers) }
+    /** 整頁重畫（打開 Natasha、看完 Wiki 回來）還是同一張：捲到哪留著，板書不從頭再寫一次 */
+    fun page(): View = box().also { host = it; fill(); if (front) j?.let(::timers) }
 
     private fun fill() {
         val h = host ?: return

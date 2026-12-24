@@ -1363,7 +1363,7 @@ fn wiki_shelf(h: &History, t: &Tokens, cx: &mut Context<Root>) -> AnyElement {
                     .child(format!("{}/{}", r.read, r.total)),
             )
             // 沒有「想讀」「接著讀」也留著位置，上下排才對得齊
-            .child(div().flex_none().w(px(44.)).children(
+            .child(div().flex_none().w(px(56.)).children(
                 matches!(r.status, Status::Want | Status::New).then(|| {
                     mark(
                         "wiki-want",

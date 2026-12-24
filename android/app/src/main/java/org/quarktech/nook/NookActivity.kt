@@ -411,8 +411,9 @@ class NookActivity : Activity() {
     private var fillPractice: (() -> Unit)? = null
     /** 練習時鍵盤一開就收起來的控制項（橫放時它們會把題目和輸入框擠到看不見） */
     internal var kbHide = emptyList<View>()
-    /** 影音頁上面的分頁：0 影音資料、1 聽力測驗、2 單字庫 */
+    /** 影音頁上面的分頁：0 影音資料、1 聽力測驗、2 單字庫、3 統計 */
     private var study = 0
+    private val stats = MediaStats(this)
     /** 測驗現在的樣子（quizLoad／quizDo 回的）、單字庫（vocab 回的）、篩過留下第幾個字、選的來源（null 全部） */
     private var quiz: JSONObject? = null
     private var podDlg: android.app.AlertDialog? = null
@@ -3243,7 +3244,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         signedIn = false; reading = null; readFull = false; bookTab = -1; books = JSONArray(); resume = JSONArray(); domains = null; shelfTotal = 0; shelfPick.clear(); shelfPick.sort = null; shelfBox?.setText(""); mine = null; hot.reset(); classroom.reset(); chip.reset(); covers.clear(); note = say
         media = null; ep = null; epNote = null; mediaNote = null; mediaSrc = null; mediaCat = null; sugAll = false; thumbs.evictAll(); thumbBad.clear(); epShown = JSONArray(); epAdapter.notifyDataSetChanged()
         podDlg?.dismiss(); podDlg = null; peekDlg?.dismiss(); anna.close(); wikiQueue.close(); find.close()
-        setMode(0); study = 0; quiz = null; quizNote = null; voc = null; vocNote = null; vocSrc = null; vocBox.setText("")
+        setMode(0); study = 0; stats.reset(); quiz = null; quizNote = null; voc = null; vocNote = null; vocSrc = null; vocBox.setText("")
         wiki = null; wikiSel = null; wikiNote = null; wikiTrail.clear(); wikiFrom = -1; wikiHits = null; wikiBooks = null; wikiShowBooks = false; wikiByBook = false; wikiTree.reset(); wikiReview = false; review.reset(); wikiSeq++; wikiListSeq++; wikiQ = ""; wikiBox?.setText("")
         wikiWeb?.loadUrl("about:blank")
         hushWiki()
@@ -3513,10 +3514,13 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     /** 正在看圖書館（沒開書、App 在前面） */
     internal fun libraryVisible() = shown && tab == 0 && reading == null
 
+    /** 選單裡只看、不能按的那行：淡色（系統不會自己變淡） */
+    private fun faint(s: String) = android.text.SpannableString(s).apply { setSpan(android.text.style.ForegroundColorSpan(col(R.color.muted)), 0, length, 0) }
+
     /** 書架長按、圖書館「⋯」：b 是 book_json 那幾欄；沒有 save 就是沒有書檔 */
     internal fun bookMenu(at: View, b: JSONObject) = android.widget.PopupMenu(this, at).run {
         // 派給哪一科整理（同館藏 › 原始碼那一行）：只看，不能按
-        str(b, "routed")?.let { menu.add(it).isEnabled = false }
+        str(b, "routed")?.let { menu.add(faint(it)).isEnabled = false }
         if (str(b, "save") != null) menu.add("下載原檔").setOnMenuItemClickListener { saveBook(b); true }
         if (b.optBoolean("ingest")) menu.add("整理到 Wiki").setOnMenuItemClickListener { ingestBook(b.getLong("id")); true }
         str(b, "page")?.let { p -> menu.add("開 Wiki 那一頁").setOnMenuItemClickListener { openWikiTab(p); true } }
@@ -3704,7 +3708,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 
     /** 一集的「⋯」（網址 nook-core 濾過，只有 http、https）：開原網頁、整理進 wiki、開 wiki 那一頁 */
     private fun episodeMenu(at: View, a: JSONObject) = android.widget.PopupMenu(this, at).run {
-        str(a, "routed")?.let { menu.add(it).isEnabled = false }
+        str(a, "routed")?.let { menu.add(faint(it)).isEnabled = false }
         str(a, "web")?.let { u -> menu.add("開原網頁").setOnMenuItemClickListener { browse(u); true } }
         if (a.optBoolean("can")) menu.add("整理進 wiki").setOnMenuItemClickListener { wikiAct("ingest", a.optString("id")); true }
         str(a, "page")?.let { p -> menu.add("開 wiki 那一頁").setOnMenuItemClickListener { openWikiTab(p); true } }
@@ -4288,13 +4292,14 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             title("影音"),
             iconButton(R.drawable.ic_rss, "播客來源") { openPodcasts() }.apply { visibility = if (study == 0) View.VISIBLE else View.GONE },
             iconButton(R.drawable.ic_list_checks, "整理名單") { wikiQueue.open(true) { loadMedia(quiet = true) } }.apply { visibility = if (study == 0) View.VISIBLE else View.GONE },
-            iconButton(R.drawable.ic_refresh_cw, "重新整理") { when (study) { 0 -> loadMedia(); 1 -> loadQuiz(); else -> loadVocab() } },
+            iconButton(R.drawable.ic_refresh_cw, "重新整理") { when (study) { 0 -> loadMedia(); 1 -> loadQuiz(); 2 -> loadVocab(); else -> stats.load() } },
         ))
-        top.addView(segments(listOf("0" to "影音資料", "1" to "聽力測驗", "2" to "單字庫"), "$study") { setStudy(it.toInt()) }.apply {
+        top.addView(segments(listOf("0" to "影音資料", "1" to "聽力測驗", "2" to "單字庫", "3" to "統計"), "$study") { setStudy(it.toInt()) }.apply {
             layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins(dp(16), dp(2), dp(16), dp(10)) }
         })
         if (study == 1) return scrollPage(top, quizView())
         if (study == 2) return vocabView(top)
+        if (study == 3) return stats.view(top)
         val m = media
         val head = epHead
         head.removeAllViews()
@@ -4509,6 +4514,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         when {
             i == 1 && quiz == null -> loadQuiz()
             i == 2 && voc == null -> loadVocab()
+            i == 3 -> stats.load()
             i == 0 && media?.optBoolean("busy") == true -> { render(); pollMedia.run() }
             else -> render()
         }

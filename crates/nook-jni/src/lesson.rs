@@ -514,6 +514,11 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
 
 /// svg（後端給的，過了 safe_svg）畫成 PNG，等比放進 w×h 像素；不載外面的圖（影音的單字圖也用）
 pub(crate) fn raster(svg: &str, w: u32, h: u32) -> Option<Vec<u8>> {
+    raster_max(svg, w, h, 2048)
+}
+
+/// 同 [`raster`]，最長邊自己給（自己畫的寬圖用，例如一年的年曆；後端給的 svg 一律走 [`raster`]）
+pub(crate) fn raster_max(svg: &str, w: u32, h: u32, max: u32) -> Option<Vec<u8>> {
     let opt = usvg::Options {
         fontdb: fonts(),
         image_href_resolver: usvg::ImageHrefResolver {
@@ -523,9 +528,9 @@ pub(crate) fn raster(svg: &str, w: u32, h: u32) -> Option<Vec<u8>> {
         ..usvg::Options::default()
     };
     let tree = usvg::Tree::from_str(svg, &opt).ok()?;
-    let (w, h) = (w.clamp(1, 2048) as f32, h.clamp(1, 2048) as f32);
+    let (w, h) = (w.clamp(1, max) as f32, h.clamp(1, max) as f32);
     let k = (w / tree.size().width()).min(h / tree.size().height());
-    let px = |x: f32| ((x * k).round() as u32).clamp(1, 2048);
+    let px = |x: f32| ((x * k).round() as u32).clamp(1, max);
     let mut map = tiny_skia::Pixmap::new(px(tree.size().width()), px(tree.size().height()))?;
     let to = tiny_skia::Transform::from_scale(k, k);
     resvg::render(&tree, to, &mut map.as_mut());

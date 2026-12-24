@@ -1,0 +1,134 @@
+package org.quarktech.nook
+
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.ImageView.ScaleType
+import android.widget.LinearLayout
+import org.json.JSONObject
+
+/**
+ * 影音頁的「統計」（同電腦版 stats.rs）：近 30 天每天聽看多久、這一年的年曆格，點一天看那天多久。
+ * 日期和時間的字都在 nook-jni media.rs（規則 nook_core::media），這裡只畫、記選了哪天。
+ */
+internal class MediaStats(private val act: NookActivity) {
+    /** mediaDaily 回的；null 是還沒拿 */
+    private var doc: JSONObject? = null
+    /** 選的那天（YYYY-MM-DD）；null 是今天 */
+    private var picked: String? = null
+    private var busy = false
+    private var note: String? = null
+    /** 登出一次加一：上一個帳號的晚回來就丟掉 */
+    private var epoch = 0
+    /** 年曆橫著捲到哪（像素）：點一天重畫後停在原地；null 是最右邊 */
+    private var yearAt: Int? = null
+    /** 上次畫的長條、年曆和它用的內容：整頁重建（播放中、切回來）內容沒變就不重畫 */
+    private val drawn = arrayOfNulls<Pair<String, Bitmap>>(2)
+
+    private fun col(id: Int) = act.col(id)
+    private fun dp(n: Int) = act.dp(n)
+
+    fun reset() { epoch++; doc = null; picked = null; busy = false; note = null; yearAt = null }
+
+    /** 切到這頁、按重新整理：每次重拿（剛聽的也算進來），舊的先留著看 */
+    fun load() {
+        if (busy || !act.signedIn) return
+        val e = epoch
+        busy = true; note = null
+        act.render()
+        act.net.execute {
+            val j = JSONObject(NativeNook.mediaDaily())
+            act.ui.post {
+                if (e != epoch || act.isDestroyed) return@post
+                busy = false
+                if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
+                if (j.has("days")) doc = j else note = "拿不到統計：" + j.optString("error")
+                act.render()
+            }
+        }
+    }
+
+    /** 點了一天；再點一次回今天 */
+    private fun pick(day: String) { picked = if (picked == day) null else day; act.render() }
+
+    /** top 是影音的標題列和分頁，跟著一起捲 */
+    fun view(top: LinearLayout): View {
+        val say = note ?: if (doc == null && busy) "載入中…" else null
+        say?.let { top.addView(act.text(it, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }) }
+        if (note != null) top.addView(act.button("再試一次", false) { load() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
+        val days = doc?.optJSONArray("days") ?: return act.scrollPage(top)
+        val at = (0 until days.length()).firstOrNull { days.getJSONObject(it).optString("day") == picked } ?: (days.length() - 1)
+        val box = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(32)) }
+        days.optJSONObject(at)?.let { d ->
+            box.addView(LinearLayout(act).apply {
+                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(8), dp(16), 0)
+                addView(act.text(d.optString("label"), 15f, col(R.color.muted)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(act.text(d.optString("time"), 20f, col(R.color.fg), true))
+            })
+        }
+        box.addView(act.heading("近 30 天"))
+        val json = days.toString()
+        box.addView(Chart(json, false), LinearLayout.LayoutParams(MATCH_PARENT, dp(160)).apply { setMargins(dp(16), dp(4), dp(16), 0) })
+        box.addView(act.heading("這一年"))
+        // 一年 53 週、一週 20 dp：比手機寬，橫著捲，打開停在最右邊（今天）
+        box.addView(HorizontalScrollView(act).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(Chart(json, true), FrameLayout.LayoutParams(dp(YEAR_W), dp(154)))
+            post { scrollTo(yearAt ?: dp(YEAR_W), 0); setOnScrollChangeListener { _, x, _, _, _ -> yearAt = x } }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, dp(154)).apply { setMargins(dp(16), dp(4), dp(16), 0) })
+        box.addView(act.text(doc!!.optString("since"), 13f, col(R.color.muted)).apply { setPadding(dp(16), dp(12), dp(16), 0) })
+        return act.keepPage("media-stats", top, act.narrow(box, 720))
+    }
+
+    /** 一張圖（nook-draw 在 Rust 畫成 PNG）；量到大小才畫，點一下換那天 */
+    @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
+    private inner class Chart(private val days: String, private val year: Boolean) : ImageView(act) {
+        private val d get() = resources.displayMetrics.density.toDouble()
+        private val tap = GestureDetector(act, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                val day = NativeNook.statsHit(days, year, width / d, height / d, e.x / d, e.y / d)
+                if (day.isNotEmpty()) pick(day)
+                return true
+            }
+        })
+
+        init {
+            scaleType = ScaleType.FIT_XY
+            contentDescription = if (year) "這一年每天聽看多久" else "近 30 天每天聽看多久"
+            setOnTouchListener { _, e -> tap.onTouchEvent(e) }
+        }
+
+        /** HorizontalScrollView 量孩子不看 LayoutParams 的寬：年曆自己報 */
+        override fun onMeasure(w: Int, h: Int) =
+            if (year) setMeasuredDimension(dp(YEAR_W), dp(154)) else super.onMeasure(w, h)
+
+        override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+            if (w <= 0 || h <= 0) return
+            val on = picked ?: ""
+            val colors = intArrayOf(col(R.color.bg), col(R.color.fg), col(R.color.muted), col(R.color.line), col(R.color.accent))
+            // 這裡直接畫：點一天整頁重建，丟背景畫會閃一下空白
+            val kind = if (year) 1 else 0
+            val key = "$w $h $on ${colors.contentToString()} $days"
+            val bmp = drawn[kind]?.takeIf { it.first == key }?.second ?: run {
+                val png = NativeNook.statsPng(days, year, w / d, h / d, d, on, colors) ?: return
+                BitmapFactory.decodeByteArray(png, 0, png.size).also { drawn[kind] = key to it }
+            }
+            setImageBitmap(bmp)
+        }
+    }
+
+    private companion object {
+        /** 年曆 53 週、一週 20 dp */
+        const val YEAR_W = 1060
+    }
+}

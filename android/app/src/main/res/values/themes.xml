@@ -7,6 +7,11 @@
         <item name="android:windowBackground">@color/bg</item>
         <item name="android:colorAccent">@color/accent</item>
         <item name="android:alertDialogTheme">@style/Dialog.Nook</item>
+        <item name="android:popupMenuStyle">@style/PopupMenu.Nook</item>
+    </style>
+    <!-- 彈出選單（長按書卡、「更多」）：底色同對話框，不跟桌布 -->
+    <style name="PopupMenu.Nook" parent="@android:style/Widget.DeviceDefault.PopupMenu">
+        <item name="android:popupBackground">@drawable/menu_bg</item>
     </style>
     <!-- 對話框：平台的 DeviceDefault 底色跟著手機桌布（淡紫、淡綠…），換成 Nook 的；深色的爸爸在 values-night -->
     <style name="Dialog.Nook.Base" parent="@android:style/Theme.DeviceDefault.Light.Dialog.Alert" />
