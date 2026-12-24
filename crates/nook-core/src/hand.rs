@@ -707,6 +707,7 @@ mod tests {
             figure: Some(Figure {
                 tool: "wave".into(),
                 svg: None,
+                url: None,
                 what: Some("時脈".into()),
             }),
             anim: Some(Anim {

@@ -722,12 +722,27 @@ internal class Lesson(private val act: NookActivity) {
         background = act.round(16, ink("bg")).apply { if (!act.look.getBoolean("dark")) setStroke(dp(1), ink("rule")) }
         val pad = dp(if (wide) 22 else 16)
         setPadding(pad, pad, pad, pad); minimumHeight = dp(if (act.wide) 180 else 260)
+        if (wide && v.optBoolean("paint")) {
+            // 夠寬：畫好的圖放在字的右邊，跟標題、要點同一眼看完
+            addView(LinearLayout(act).apply {
+                addView(box(10).apply { write(this, v, wide, fresh) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1.3f))
+                addView(box(6).apply { figure(this, v, wide) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(16) })
+            })
+        } else { write(this, v, wide, fresh); figure(this, v, wide) }
+        v.optJSONObject("anim")?.let { a ->
+            addView(row(pill("播動畫", false) { playFilm(a) }))
+            str(a, "caption")?.let { addView(text(it, 13f, ink("faint"))) }
+        }
+    }
+
+    /** 黑板上的字：小標、標題、要點（或選項、先想再看） */
+    private fun write(b: LinearLayout, v: JSONObject, wide: Boolean, fresh: Boolean) = b.run {
         v.optJSONArray("place")?.let { p -> addView(text(p.optString(if (wide) 1 else 2), 12f, ink("faint"))) }
         addView(row(text(v.optString("tag"), 13f, ink("tag")), text(str(v, "seg") ?: "", 12f, ink("faint"))))
         addView(chalk(v.getJSONObject("head"), 22f).apply { setTypeface(typeface, android.graphics.Typeface.BOLD) })
         val (quiz, think) = v.optJSONObject("quiz") to v.optJSONObject("think")
-        if (quiz != null) choices(this, quiz)
-        if (think != null) think(this, think)
+        if (quiz != null) choices(b, quiz)
+        if (think != null) think(b, think)
         objs(v.optJSONArray("items")).forEachIndexed { i, x -> addView(LinearLayout(act).apply {
             // 換到這一張：沒寫到的先淡淡的，一行一行寫亮（系統關掉動畫時直接是寫好的）
             if (fresh && ValueAnimator.areAnimatorsEnabled()) { alpha = .35f; animate().alpha(1f).setStartDelay(i * WRITE_MS).setDuration(WRITE_MS) }
@@ -744,11 +759,6 @@ internal class Lesson(private val act: NookActivity) {
                 }
             }
         }) }
-        figure(this, v, wide)
-        v.optJSONObject("anim")?.let { a ->
-            addView(row(pill("播動畫", false) { playFilm(a) }))
-            str(a, "caption")?.let { addView(text(it, 13f, ink("faint"))) }
-        }
     }
 
     /** 選擇題：先標有把握／用猜的（可以不標），點選項立刻揭曉 */
@@ -839,10 +849,18 @@ internal class Lesson(private val act: NookActivity) {
         val key = "$at/$w/$tall"
         val img = figView("圖：${what ?: v.optJSONObject("head")?.optString("text")}", tall)
         b.addView(img, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        pic?.takeIf { it.first == key }?.let { return img.setImageBitmap(it.second) }
+        val had = pic?.takeIf { it.first == key }?.second
+        if (v.optBoolean("paint")) {
+            // 畫好的圖：不墊黑板色，下面寫圖說；還沒到先留位子，到了字不會往下跳
+            img.background = null; img.setPadding(0, 0, 0, 0)
+            if (had == null) img.minimumHeight = tall
+            what?.let { b.addView(text(it, 13f, ink("faint"))) }
+        }
+        if (had != null) return img.setImageBitmap(had)
         figDraw(img, { NativeNook.lessonFigure(at, w, tall) }) { got ->
+            img.minimumHeight = 0
             if (got != null && drawnAt == at) pic = key to got
-            if (got == null) figLost(img, told, ink("faint"))
+            if (got == null) figLost(img, if (v.optBoolean("paint")) "（圖拿不到，翻到別張再翻回來會再試一次）" else told, ink("faint"))
         }
     }
 

@@ -4,6 +4,7 @@
 //!
 //! 換帳號：開課那刻的連線跟著這一堂走（寫入只用它），登出、換金鑰就整堂丟掉，所以還沒送的不會寫到新帳號。
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -46,6 +47,8 @@ struct Sitting {
     hand: Hand,
     /// 送不出去的那一題（「再送一次」）
     hand_retry: Option<String>,
+    /// 這堂拿過的點陣圖（網址 → 內容）：翻回來不用再等
+    paints: HashMap<String, Vec<u8>>,
 }
 
 /// 登出、換金鑰：這一堂和還沒送的都丟掉（API 換好之後才叫）
@@ -107,7 +110,9 @@ impl Sitting {
             "at": s.at, "n": s.slides.len(), "segs": segs,
             "place": slide.place, "tag": slide.tag, "seg": slide.seg, "head": script(&slide.head),
             "items": [], "explain": explain(slide, picked, s.line),
-            "fig": slide.figure.as_ref().is_some_and(|f| f.svg.is_some()),
+            "fig": slide.figure.as_ref().is_some_and(|f| f.svg.is_some() || f.url.is_some()),
+            // 畫好的點陣圖：不墊黑板色，what 寫在下面當圖說
+            "paint": slide.figure.as_ref().is_some_and(|f| f.svg.is_none() && f.url.is_some()),
             "what": slide.figure.as_ref().and_then(|f| f.what.as_ref()),
             // 老師的動畫：按「播動畫」才開
             "anim": slide.anim.as_ref().and_then(|a| {
@@ -378,12 +383,37 @@ pub fn load(tutor: &str) -> Value {
         tries: 0,
         hand: Hand::default(),
         hand_retry: None,
+        paints: HashMap::new(),
     };
     NO.store(s.no, Ordering::SeqCst); // 輪數只在 SEAT 的鎖裡改
     s.seat.load(resp, saved, study);
     s.seat.finishing = false;
     s.go(s.seat.at);
+    let no = s.no;
+    let urls: Vec<String> = (s.seat.slides.iter())
+        .filter_map(|x| x.figure.as_ref()?.url.clone())
+        .collect();
+    if !urls.is_empty() {
+        // 先拿好，翻到那張就有
+        std::thread::spawn(move || urls.iter().for_each(|u| drop(paint(no, u))));
+    }
     g.insert(s).view()
+}
+
+/// 這堂的點陣圖（會連網）；拿不到、不是圖檔、換了課都是 None
+fn paint(no: u64, url: &str) -> Option<Vec<u8>> {
+    let api = {
+        let g = sitting(no)?;
+        let s = g.as_ref()?;
+        if let Some(b) = s.paints.get(url) {
+            return Some(b.clone());
+        }
+        s.api.clone()
+    };
+    let got = api.lesson_paint(url).ok().filter(|b| crate::raster(b))?;
+    let mut g = sitting(no)?;
+    g.as_mut()?.paints.insert(url.into(), got.clone());
+    Some(got)
 }
 
 /// 現在的樣子；沒在上課是 None。欄位照畫面用到的取名，Kotlin 的 Lesson.kt 照著畫：
@@ -549,11 +579,17 @@ pub(crate) fn raster_max(svg: &str, w: u32, h: u32, max: u32) -> Option<Vec<u8>>
     map.encode_png().ok()
 }
 
-/// 第 n 張黑板的圖，放進 w×h 像素（畫圖要一點時間，不要在 UI 執行緒叫）
+/// 第 n 張黑板的圖：svg 畫進 w×h 像素、畫好的點陣圖原檔（要畫、要連網，不要在 UI 執行緒叫）
 pub fn figure(n: usize, w: u32, h: u32) -> Option<Vec<u8>> {
-    let svg =
-        (lock(&SEAT).as_ref()).and_then(|s| s.seat.slides.get(n)?.figure.as_ref()?.svg.clone())?;
-    draw(&svg, w, h)
+    let (no, f) = {
+        let g = lock(&SEAT);
+        let s = g.as_ref()?;
+        (s.no, s.seat.slides.get(n)?.figure.clone()?)
+    };
+    match f.svg {
+        Some(svg) => draw(&svg, w, h),
+        None => paint(no, &f.url?),
+    }
 }
 
 /// 舉手那題（id）的回答裡老師畫的圖，同 [`figure`]

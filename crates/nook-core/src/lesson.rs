@@ -50,6 +50,9 @@ pub struct Content {
     #[serde(default)]
     pub remedial: Option<u32>,
     pub goal: Goal,
+    /// 開場圖：放在第一張（本節目標）
+    #[serde(default, deserialize_with = "crate::hand::drawn")]
+    pub cover: Option<Figure>,
     #[serde(default)]
     pub recap: Vec<Recap>,
     #[serde(default)]
@@ -194,6 +197,9 @@ pub struct Figure {
     pub tool: String,
     #[serde(default)]
     pub svg: Option<String>,
+    /// 畫好的點陣圖（tool＝paint，AI 畫的，那幾個字後端已經印在圖上）：用 [`Client::lesson_paint`] 拿，what 當圖說
+    #[serde(default)]
+    pub url: Option<String>,
     #[serde(default)]
     pub what: Option<String>,
 }
@@ -611,6 +617,7 @@ pub fn slides_v2(lesson_title: &str, c: &Content, st: &State) -> Vec<Slide> {
     }
     deck.push(Deck::Ready(Slide {
         bullets: intro,
+        figure: c.cover.clone(),
         ..mk(Kind::Intro, "本節目標", &c.goal.objective)
     }));
     // 回顧：有出處節的收自評；沒有的（舊課）照舊先想再看，不收、不送
@@ -1355,6 +1362,17 @@ impl Client {
         copy_limited(resp, &mut out, MAX_FIGURE_BYTES)?;
         Ok(out)
     }
+
+    /// 黑板上畫好的點陣圖（[`Figure::url`]）：只拿自己後端的 `/static/…`，不帶金鑰
+    pub fn lesson_paint(&self, url: &str) -> Result<Vec<u8>> {
+        if !url.starts_with("/static/") {
+            return Err(ApiError::Insecure);
+        }
+        let resp = check(self.agent().get(self.url(url)).call()?)?;
+        let mut out = Vec::new();
+        copy_limited(resp, &mut out, MAX_FIGURE_BYTES)?;
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -1491,6 +1509,44 @@ mod tests {
             f.svg.as_deref().is_some_and(|s| s.contains("指示")),
             "{f:?}"
         );
+    }
+
+    #[test]
+    fn 畫好的圖和開場圖() {
+        let url = "/static/tutor/ab.webp";
+        let fig = json!({"tool": "paint", "url": url, "what": "AI 畫的示意圖：切洋蔥", "ai": true});
+        let mut pts = content()["points"].clone();
+        pts[0]["figure"] = fig.clone();
+        let s = deck_with(&State::default(), json!({ "points": pts, "cover": fig }));
+        assert_eq!(s[0].kind, Kind::Intro);
+        let at: Vec<&Slide> = s.iter().filter(|x| x.figure.is_some()).collect();
+        assert_eq!(at.len(), 2, "第一張和那個重點");
+        for x in at {
+            let f = x.figure.as_ref().unwrap();
+            assert_eq!((f.url.as_deref(), &f.svg), (Some(url), &None));
+        }
+        // 沒有開場圖、欄位壞掉：照舊
+        for cover in [json!(null), json!(3)] {
+            let s = deck_with(&State::default(), json!({ "cover": cover }));
+            assert!(s[0].figure.is_none());
+        }
+    }
+
+    #[test]
+    fn 畫好的圖只跟自己的後端拿_不帶金鑰() {
+        use crate::api::tests::{client, reply, serve_many};
+        let (base, h) = serve_many(vec![reply("200 OK", "", b"RIFF")]);
+        let c = client(&base);
+        assert_eq!(c.lesson_paint("/static/a.webp").unwrap(), b"RIFF");
+        for bad in ["https://x.example/a.webp", "//x.example/a", "/api/a", ""] {
+            assert!(
+                matches!(c.lesson_paint(bad), Err(ApiError::Insecure)),
+                "{bad}"
+            );
+        }
+        let sent = h.join().unwrap().remove(0).to_lowercase();
+        assert!(sent.starts_with("get /static/a.webp"), "{sent}");
+        assert!(!sent.contains("authorization"), "{sent}");
     }
 
     #[test]

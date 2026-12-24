@@ -2,7 +2,7 @@
 //! 版面照 #553 的「上課設計」：寬的時候黑板在左、講解在右；窄的時候講解收到黑板下面。
 //! 進度和作答照「第幾張」存在後端（跟網頁同一份），寫入的端點還沒開給金鑰時照樣能上，只是不記。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::time::Duration;
@@ -62,6 +62,8 @@ pub(crate) struct Seat {
     polling: bool,
     /// 第幾張的圖（後端算好的 svg）
     figs: HashMap<usize, Arc<Image>>,
+    /// 正在拿的點陣圖（網址）
+    painting: HashSet<String>,
     /// 舉手問老師（#643）：這張問過的、正在盯的（規則在 nook_core::hand）
     pub(crate) hand: Hand,
     /// 老師回答裡畫的圖（哪一題 → 圖）
@@ -113,21 +115,27 @@ impl Seat {
     }
 }
 
+/// 黑板多寬以上，畫好的點陣圖放在字的右邊
+const PAINT_BESIDE: f32 = 520.;
+/// 黑板、回答裡的圖最高多少
+pub(crate) const FIG_H: f32 = 440.;
+
 fn svg_image(svg: &str) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into()))
 }
 
 /// 後端照黑板的粉筆色畫的圖（黑板上的、老師回答裡的）：淺色主題墊一塊深色；
-/// 流程圖是 App 自己畫的、有白底（nook_core::hand 的 drawn），不墊
-pub(crate) fn fig_view(f: &Arc<Image>, t: &Tokens) -> gpui_kit::Div {
-    let own = String::from_utf8_lossy(f.bytes()).contains("nook-mermaid-");
+/// 流程圖是 App 自己畫的、有白底（nook_core::hand 的 drawn），畫好的點陣圖也有自己的底，不墊
+pub(crate) fn fig_view(f: &Arc<Image>, tall: f32, t: &Tokens) -> gpui_kit::Div {
+    let own = f.format != ImageFormat::Svg
+        || String::from_utf8_lossy(f.bytes()).contains("nook-mermaid-");
     div()
         .when(!t.dark && !own, |d| {
             d.bg(rgb(CHALKBOARD)).rounded(px(10.)).p(px(16.))
         })
         .child(
             img(ImageSource::Image(f.clone()))
-                .max_h(px(440.))
+                .max_h(px(tall))
                 .w_full()
                 // 沒寫高的話 gpui 的框照 SVG 原本的高，圖照寬放大，底下會跑出框
                 .h_full()
@@ -162,6 +170,47 @@ impl Root {
     pub(crate) fn seat_still(&mut self) {
         if let Some(s) = self.classroom.seat.as_mut() {
             (s.paused, s.back) = (true, true);
+        }
+    }
+
+    /// 這張和下一張畫好的點陣圖（後端給網址）：還沒有就去拿；拿不到的，翻回來再拿一次
+    fn seat_paint(&mut self, cx: &mut Context<Self>) {
+        let (Some(api), Some(s)) = (self.api.clone(), self.classroom.seat.as_mut()) else {
+            return;
+        };
+        for n in [s.at, s.at + 1] {
+            let fig = s.core.slides.get(n).and_then(|x| x.figure.as_ref());
+            let Some(url) = fig.and_then(|f| f.url.clone()) else {
+                continue;
+            };
+            if s.figs.contains_key(&n) || !s.painting.insert(url.clone()) {
+                continue;
+            }
+            let (api, tutor) = (api.clone(), s.tutor.clone());
+            cx.spawn(async move |this, cx| {
+                let (a, u) = (api.clone(), url.clone());
+                let got = cx
+                    .background_executor()
+                    .spawn(async move { a.lesson_paint(&u).ok().and_then(crate::library::cover) })
+                    .await;
+                let _ = this.update(cx, |r, cx| {
+                    let same = r.same_api(&api);
+                    let seat = r.classroom.seat.as_mut();
+                    let Some(s) = seat.filter(|s| same && s.tutor == tutor) else {
+                        return;
+                    };
+                    s.painting.remove(&url);
+                    let Some(got) = got else { return };
+                    // 等的時候可能換了課：照網址放，不照第幾張
+                    for (i, x) in s.core.slides.iter().enumerate() {
+                        if x.figure.as_ref().and_then(|f| f.url.as_ref()) == Some(&url) {
+                            s.figs.insert(i, got.clone());
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
         }
     }
 
@@ -264,6 +313,7 @@ impl Root {
         self.classroom.anim = None;
         let finish = s.wants_finish();
         cx.notify();
+        self.seat_paint(cx);
         self.hand_open(cx);
         self.lecture_tick(cx);
         self.save_seat(cx);
@@ -1043,8 +1093,54 @@ impl Root {
                 .into_any_element()
             }));
         }
-        if let Some(f) = s.figs.get(&s.at) {
-            b = b.child(fig_view(f, t));
+        let paint = (slide.figure.as_ref()).filter(|f| f.svg.is_none() && f.url.is_some());
+        if let Some(p) = paint.filter(|_| width >= PAINT_BESIDE) {
+            // 夠寬：畫好的圖放在字的右邊，跟標題、要點同一眼看完；還沒到先留位子
+            let w = width * 0.42;
+            let h = w * 0.75;
+            let pic = match s.figs.get(&s.at) {
+                Some(f) => fig_view(f, h, t),
+                None => {
+                    let asking = p.url.as_ref().is_some_and(|u| s.painting.contains(u));
+                    (div().h(px(h)).flex().items_center().justify_center())
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgb(c.rule))
+                        .text_size(tx(13.))
+                        .text_color(rgb(c.faint))
+                        .child(if asking {
+                            "圖載入中…"
+                        } else {
+                            "圖拿不到，翻到別張再翻回來會再試一次"
+                        })
+                }
+            };
+            b = b.relative().pr(px(w + 44.)).min_h(px(h + 80.)).child(
+                (div().absolute().top(px(24.)).right(px(24.)).w(px(w)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(pic)
+                    .children(
+                        p.what
+                            .clone()
+                            .map(|w| div().text_size(tx(13.)).text_color(rgb(c.faint)).child(w)),
+                    ),
+            );
+        } else if let Some(f) = s.figs.get(&s.at) {
+            // 畫好的點陣圖下面寫圖說（svg 的字已經在圖裡）
+            let told = (slide.figure.as_ref())
+                .filter(|f| f.svg.is_none())
+                .and_then(|f| f.what.clone());
+            // 照片一樣的圖放大不會更清楚，矮視窗縮到跟標題、要點同一眼看完；svg 有小字，照舊
+            let see = f32::from(s.page.bounds().size.height);
+            let tall = match &told {
+                Some(_) if see > 0. => (see * 0.5).clamp(180., 440.),
+                _ => FIG_H,
+            };
+            b = b
+                .child(fig_view(f, tall, t))
+                .children(told.map(|w| div().text_size(tx(13.)).text_color(rgb(c.faint)).child(w)));
         } else if let Some(w) = slide.figure.as_ref().and_then(|f| f.what.clone()) {
             b = b.child(
                 div()

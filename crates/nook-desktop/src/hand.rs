@@ -589,6 +589,6 @@ fn ask_card(
                         }),
                 ),
         )
-        .children(fig.map(|f| crate::lesson::fig_view(f, t)))
+        .children(fig.map(|f| crate::lesson::fig_view(f, crate::lesson::FIG_H, t)))
         .children(a.figure_line().map(|w| small(w, t.muted)))
 }
