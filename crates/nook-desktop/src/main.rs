@@ -9,6 +9,7 @@ mod catalog;
 mod chart;
 mod chip;
 mod classroom;
+mod deep;
 mod hand;
 mod icons;
 mod last;
@@ -2148,6 +2149,7 @@ impl Render for Root {
                 Layout::Narrow => 0.,
             };
         self.teacher_prepare(window, cx);
+        self.deep_prepare(window);
         if self.section == Section::Chip {
             self.chip_prepare(window, cx);
         }

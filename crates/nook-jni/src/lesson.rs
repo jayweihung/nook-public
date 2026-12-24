@@ -56,6 +56,7 @@ pub(crate) fn forget() {
     let mut g = lock(&SEAT);
     NO.fetch_add(1, Ordering::SeqCst);
     *g = None;
+    crate::deep::close();
 }
 
 /// 給 Natasha：開著的課在哪一張、講到第幾句（沒在上課是 None）
@@ -113,6 +114,8 @@ impl Sitting {
             "fig": slide.figure.as_ref().is_some_and(|f| f.svg.is_some() || f.url.is_some()),
             // 畫好的點陣圖：不墊黑板色，what 寫在下面當圖說
             "paint": slide.figure.as_ref().is_some_and(|f| f.svg.is_none() && f.url.is_some()),
+            // 有深度圖：跟著手機傾斜偏一點（[`depth`] 拿）
+            "deep": slide.figure.as_ref().is_some_and(|f| f.svg.is_none() && f.url.is_some() && f.depth.is_some()),
             "what": slide.figure.as_ref().and_then(|f| f.what.as_ref()),
             // 老師的動畫：按「播動畫」才開
             "anim": slide.anim.as_ref().and_then(|a| {
@@ -391,7 +394,9 @@ pub fn load(tutor: &str) -> Value {
     s.go(s.seat.at);
     let no = s.no;
     let urls: Vec<String> = (s.seat.slides.iter())
-        .filter_map(|x| x.figure.as_ref()?.url.clone())
+        .filter_map(|x| x.figure.as_ref())
+        .flat_map(|f| [f.url.clone(), f.depth.clone()])
+        .flatten()
         .collect();
     if !urls.is_empty() {
         // 先拿好，翻到那張就有
@@ -527,6 +532,7 @@ pub fn close() -> Value {
     if NO.load(Ordering::SeqCst) == no {
         NO.fetch_add(1, Ordering::SeqCst);
         *g = None;
+        crate::deep::close();
     }
     r
 }
@@ -590,6 +596,16 @@ pub fn figure(n: usize, w: u32, h: u32) -> Option<Vec<u8>> {
         Some(svg) => draw(&svg, w, h),
         None => paint(no, &f.url?),
     }
+}
+
+/// 第 n 張黑板那張圖的深度圖（原檔，要連網）
+fn depth(n: usize) -> Option<Vec<u8>> {
+    let (no, url) = {
+        let g = lock(&SEAT);
+        let s = g.as_ref()?;
+        (s.no, s.seat.slides.get(n)?.figure.as_ref()?.depth.clone()?)
+    };
+    paint(no, &url)
 }
 
 /// 舉手那題（id）的回答裡老師畫的圖，同 [`figure`]
@@ -686,6 +702,20 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonFigure<'l>(
     guard(&mut env, std::ptr::null_mut(), |env| {
         let u = |x: jint| u32::try_from(x).unwrap_or(0);
         Ok(match figure(u(n) as usize, u(w), u(h)) {
+            Some(b) => env.byte_array_from_slice(&b)?.into_raw(),
+            None => std::ptr::null_mut(),
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonDepth<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    n: jint,
+) -> jbyteArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        Ok(match usize::try_from(n).ok().and_then(depth) {
             Some(b) => env.byte_array_from_slice(&b)?.into_raw(),
             None => std::ptr::null_mut(),
         })

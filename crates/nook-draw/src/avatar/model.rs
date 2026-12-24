@@ -87,6 +87,8 @@ pub struct Material {
     /// 外框寬（公尺；worldCoordinates 模式）；0＝沒有外框
     pub outline_width: f32,
     pub outline_color: [f32; 3],
+    /// 道具用：太黑的地方補多少灰和亮邊（0～1）；人物是 0
+    pub lift: f32,
 }
 
 /// 貼圖（已解成 RGBA8）
@@ -293,6 +295,7 @@ impl Model {
                         0.0
                     },
                     outline_color: f32s(mt.get("outlineColorFactor"), [0.0; 3]),
+                    lift: 0.0,
                 }
             })
             .collect();
@@ -581,6 +584,7 @@ pub(crate) mod tests {
                 double_sided: false,
                 outline_width: 0.0,
                 outline_color: [0.0; 3],
+                lift: 0.0,
             }],
             images: vec![],
             expressions: Default::default(),

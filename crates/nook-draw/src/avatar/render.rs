@@ -364,7 +364,7 @@ impl Offscreen {
                 let u = MatU {
                     base: m.base_color,
                     shade: [m.shade_color[0], m.shade_color[1], m.shade_color[2], cut],
-                    params: [m.shading_shift, m.shading_toony, m.outline_width, 0.0],
+                    params: [m.shading_shift, m.shading_toony, m.outline_width, m.lift],
                     outline: [
                         m.outline_color[0],
                         m.outline_color[1],

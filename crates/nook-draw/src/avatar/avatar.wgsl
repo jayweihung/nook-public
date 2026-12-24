@@ -11,7 +11,7 @@ struct Mat {
     base: vec4<f32>,
     // rgb＝暗面顏色；a＝alpha 門檻（MASK；其他是 0）
     shade: vec4<f32>,
-    // x＝shadingShift y＝shadingToony z＝外框寬（公尺） w＝沒用
+    // x＝shadingShift y＝shadingToony z＝外框寬（公尺） w＝黑色補灰（道具）
     params: vec4<f32>,
     outline: vec4<f32>,
 };
@@ -81,7 +81,11 @@ fn fs_main(o: Out, @builtin(front_facing) front: bool) -> @location(0) vec4<f32>
     let s = clamp((dot(n, g.light.xyz) + m.params.x - (-1.0 + toony)) / max(2.0 - 2.0 * toony, 1e-4), 0.0, 1.0);
     // MToon 1.0：暗面顏色 = shadeColorFactor × shadeMultiplyTexture（沒有貼圖是白）
     let shade = textureSample(shade_tex, samp, o.uv).rgb * m.shade.rgb;
-    let rgb = min(mix(shade, lit.rgb, s) * 0.9 + lit.rgb * 0.18, vec3<f32>(1.0));
+    var rgb = min(mix(shade, lit.rgb, s) * 0.9 + lit.rgb * 0.18, vec3<f32>(1.0));
+    // 黑鐵鍋這種幾乎全黑的道具看不出形狀：只在黑的地方照受光角度補灰，再加一圈亮邊（鏡頭沿 -z 看）
+    let dark = clamp(1.0 - dot(lit.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)) / 0.08, 0.0, 1.0) * m.params.w;
+    let edge = 1.0 - min(abs(n.z), 1.0);
+    rgb += vec3<f32>(0.008 + 0.04 * max(dot(n, g.light.xyz), 0.0) + 0.09 * edge * edge * edge) * dark;
     let a = select(1.0, lit.a, m.shade.a < 0.0);
     return vec4<f32>(rgb * a, a);
 }

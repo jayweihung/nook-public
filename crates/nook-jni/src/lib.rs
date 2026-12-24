@@ -30,6 +30,7 @@ mod avatar;
 mod catalog;
 mod chip;
 mod classroom;
+mod deep;
 mod find;
 mod lesson;
 mod links;

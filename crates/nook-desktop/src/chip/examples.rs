@@ -245,12 +245,18 @@ impl Root {
                 if !r.same_api(&api) {
                     return;
                 }
+                // 又拿過一次、那次先到了：這次的不用說，也不清掉那次的
+                let b = &r.chip.ex.browse;
+                let fresh = gen == b.gen && offset == b.page_query(&level).1;
                 let page = match got {
-                    Ok(p) => Some(p),
+                    Ok(p) => {
+                        if fresh {
+                            r.chip.ex.note = None;
+                        }
+                        Some(p)
+                    }
                     Err(err) => {
-                        // 又拿過一次、那次先到了：舊的才失敗不用說
-                        let b = &r.chip.ex.browse;
-                        if gen == b.gen && offset == b.page_query(&level).1 {
+                        if fresh {
                             r.chip.ex.note = Some(eda::error_text(&err).into());
                         }
                         None

@@ -708,6 +708,7 @@ mod tests {
                 tool: "wave".into(),
                 svg: None,
                 url: None,
+                depth: None,
                 what: Some("時脈".into()),
             }),
             anim: Some(Anim {

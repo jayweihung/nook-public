@@ -200,6 +200,9 @@ pub struct Figure {
     /// 畫好的點陣圖（tool＝paint，AI 畫的，那幾個字後端已經印在圖上）：用 [`Client::lesson_paint`] 拿，what 當圖說
     #[serde(default)]
     pub url: Option<String>,
+    /// 開場圖的深度圖（同尺寸灰階，越亮越近，#1127）：有的話畫面跟著手機傾斜、滑鼠偏一點；它自己不給人看
+    #[serde(default)]
+    pub depth: Option<String>,
     #[serde(default)]
     pub what: Option<String>,
 }
@@ -1517,8 +1520,12 @@ mod tests {
         let fig = json!({"tool": "paint", "url": url, "what": "AI 畫的示意圖：切洋蔥", "ai": true});
         let mut pts = content()["points"].clone();
         pts[0]["figure"] = fig.clone();
-        let s = deck_with(&State::default(), json!({ "points": pts, "cover": fig }));
+        let mut cover = fig.clone();
+        cover["depth"] = json!("/static/tutor/ab-d.webp");
+        let s = deck_with(&State::default(), json!({ "points": pts, "cover": cover }));
         assert_eq!(s[0].kind, Kind::Intro);
+        let depth = s[0].figure.as_ref().and_then(|f| f.depth.as_deref());
+        assert_eq!(depth, Some("/static/tutor/ab-d.webp"));
         let at: Vec<&Slide> = s.iter().filter(|x| x.figure.is_some()).collect();
         assert_eq!(at.len(), 2, "第一張和那個重點");
         for x in at {

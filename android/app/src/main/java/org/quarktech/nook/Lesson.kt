@@ -93,6 +93,8 @@ internal class Lesson(private val act: NookActivity) {
     private var heard = false
     /** 現在這張的圖：哪一張、多寬畫的 */
     private var pic: Pair<String, Bitmap>? = null
+    /** 這張（第幾張）的景深：重畫黑板時不用再拿一次 */
+    private var deep: Pair<Int, Deep>? = null
     /** 這張問過的題裡老師畫的圖（第幾題、多寬 → 圖；畫不出來是 null）：老師邊寫邊重畫時不用再畫一次 */
     private val askPics = HashMap<String, Bitmap?>()
     /** 舉手區（#643）：老師邊寫邊更新只重畫問過的那幾題；輸入列不動（焦點、打到一半的字都留著） */
@@ -165,7 +167,7 @@ internal class Lesson(private val act: NookActivity) {
         return if (v.optBoolean("paused")) v else NativeNook.lessonDo("pause", 0)?.let(::JSONObject) ?: v
     }
 
-    private fun begin(id: String?) { epoch++; film?.dismiss(); quiet(save, again, poll, talk, handTick); hush(); rec?.stop(true); rec = null; hearing = false; mute = null; still = false; tutor = id; j = null; note = null; pic = null; askPics.clear(); drawnAt = -1; answer.clear(); handQ?.setText("") }
+    private fun begin(id: String?) { epoch++; film?.dismiss(); quiet(save, again, poll, talk, handTick); hush(); rec?.stop(true); rec = null; hearing = false; mute = null; still = false; tutor = id; j = null; note = null; pic = null; deep = null; askPics.clear(); drawnAt = -1; answer.clear(); handQ?.setText("") }
 
     fun close() {
         begin(null)
@@ -208,7 +210,7 @@ internal class Lesson(private val act: NookActivity) {
         // 排隊時又按了「再試一次」：這次不用拿了，拿了會蓋掉正在上的
         work({ if (n == loads) NativeNook.lessonLoad(id) else "{}" }, if (again) act.load else net) {
             if (n != loads) return@work
-            pic = null; drawnAt = -1
+            pic = null; deep = null; drawnAt = -1
             // 接回來的這堂已經沒了：回課表
             if (still && it.optBoolean("gone")) { close(); act.toast("上次那堂課打不開了：${it.optString("error")}") } else take(stay(it))
         }
@@ -847,7 +849,8 @@ internal class Lesson(private val act: NookActivity) {
         val (w, tall) = figSize(wide)
         val at = v.optInt("at")
         val key = "$at/$w/$tall"
-        val img = figView("圖：${what ?: v.optJSONObject("head")?.optString("text")}", tall)
+        val moves = v.optBoolean("deep") && ValueAnimator.areAnimatorsEnabled()
+        val img = figView("圖：${what ?: v.optJSONObject("head")?.optString("text")}", tall, if (moves) DeepView(act) else ImageView(act))
         b.addView(img, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         val had = pic?.takeIf { it.first == key }?.second
         if (v.optBoolean("paint")) {
@@ -856,11 +859,28 @@ internal class Lesson(private val act: NookActivity) {
             if (had == null) img.minimumHeight = tall
             what?.let { b.addView(text(it, 13f, ink("faint"))) }
         }
-        if (had != null) return img.setImageBitmap(had)
+        if (had != null) { img.setImageBitmap(had); return deepen(img, at, had) }
         figDraw(img, { NativeNook.lessonFigure(at, w, tall) }) { got ->
             img.minimumHeight = 0
             if (got != null && drawnAt == at) pic = key to got
+            if (got != null) deepen(img, at, got)
             if (got == null) figLost(img, if (v.optBoolean("paint")) "（圖拿不到，翻到別張再翻回來會再試一次）" else told, ink("faint"))
+        }
+    }
+
+    /** 平面圖先出來了，再去拿深度圖；拿不到就一直是平面的 */
+    private fun deepen(img: ImageView, at: Int, flat: Bitmap) {
+        if (img !is DeepView) return
+        deep?.takeIf { it.first == at }?.let { img.deep = it.second; return }
+        val e = epoch
+        act.pics.execute {
+            val d = NativeNook.lessonDepth(at)?.let { Deep.open(flat, it) } ?: return@execute
+            act.ui.post {
+                if (act.isDestroyed || e != epoch || drawnAt != at) return@post
+                // 黑板重畫過會同時開兩份，只有後開的那份還能畫
+                val now = deep?.takeIf { it.first == at && it.second.no > d.no }?.second ?: d
+                deep = at to now; img.deep = now
+            }
         }
     }
 
@@ -881,7 +901,7 @@ internal class Lesson(private val act: NookActivity) {
     /** 圖最多多寬、多高（像素）；矮的螢幕留地方給字幕 */
     private fun figSize(wide: Boolean) = dp(act.roomW * (if (wide) 60 else 100) / 100) to dp((act.resources.configuration.screenHeightDp * 3 / 10).coerceIn(200, 320))
 
-    private fun figView(told: String, tall: Int) = ImageView(act).apply {
+    private fun figView(told: String, tall: Int, v: ImageView = ImageView(act)) = v.apply {
         scaleType = ImageView.ScaleType.FIT_CENTER; adjustViewBounds = true; maxHeight = tall
         contentDescription = told
         if (!act.look.getBoolean("dark")) { background = act.round(10, CHALKBOARD); setPadding(dp(12), dp(12), dp(12), dp(12)) }

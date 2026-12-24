@@ -11,6 +11,7 @@ pub mod wave;
 pub mod gds;
 pub mod gds_image;
 
+pub mod scene;
 pub mod sch;
 
 pub mod scope;

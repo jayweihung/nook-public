@@ -13,8 +13,8 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Disableable, IconName, Sizable};
 use gpui_kit::{
     div, img, prelude::*, rgb, rgba, Animation, AnimationExt, AnyElement, Context, Entity,
-    FontWeight, HighlightStyle, Image, ImageFormat, ImageSource, ObjectFit, ScrollHandle,
-    SharedString, StyledText, Subscription,
+    FontWeight, HighlightStyle, Image, ImageFormat, ImageSource, MouseMoveEvent, ObjectFit,
+    ScrollHandle, SharedString, StyledText, Subscription,
 };
 use nook_core::api::{ApiError, Client, Result as ApiResult};
 use nook_core::cache::BookKind;
@@ -28,6 +28,7 @@ use nook_core::seat::{
     self, board_lines, write_failure, FINISH_RETRY_MS, FINISH_TRIES, PREP_POLL_MS, SAVE_MS,
 };
 
+use crate::deep::{self, Deep};
 use crate::media::BLEED;
 use crate::stage::{corner, BESIDE_W};
 use crate::theme::{px, tx, Tokens};
@@ -133,15 +134,17 @@ pub(crate) fn fig_view(f: &Arc<Image>, tall: f32, t: &Tokens) -> gpui_kit::Div {
         .when(!t.dark && !own, |d| {
             d.bg(rgb(CHALKBOARD)).rounded(px(10.)).p(px(16.))
         })
-        .child(
-            img(ImageSource::Image(f.clone()))
-                .max_h(px(tall))
-                .w_full()
-                // 沒寫高的話 gpui 的框照 SVG 原本的高，圖照寬放大，底下會跑出框
-                .h_full()
-                .mx_auto()
-                .object_fit(ObjectFit::Contain),
-        )
+        .child(fit(ImageSource::Image(f.clone()), tall))
+}
+
+fn fit(src: ImageSource, tall: f32) -> gpui_kit::Img {
+    img(src)
+        .max_h(px(tall))
+        .w_full()
+        // 沒寫高的話 gpui 的框照 SVG 原本的高，圖照寬放大，底下會跑出框
+        .h_full()
+        .mx_auto()
+        .object_fit(ObjectFit::Contain)
 }
 
 fn figures(slides: &[Slide]) -> HashMap<usize, Arc<Image>> {
@@ -183,6 +186,7 @@ impl Root {
             let Some(url) = fig.and_then(|f| f.url.clone()) else {
                 continue;
             };
+            let depth = fig.and_then(|f| f.depth.clone());
             if s.figs.contains_key(&n) || !s.painting.insert(url.clone()) {
                 continue;
             }
@@ -193,21 +197,41 @@ impl Root {
                     .background_executor()
                     .spawn(async move { a.lesson_paint(&u).ok().and_then(crate::library::cover) })
                     .await;
-                let _ = this.update(cx, |r, cx| {
+                let pic = got.clone();
+                let on = this.update(cx, |r, cx| {
                     let same = r.same_api(&api);
                     let seat = r.classroom.seat.as_mut();
                     let Some(s) = seat.filter(|s| same && s.tutor == tutor) else {
-                        return;
+                        return false;
                     };
                     s.painting.remove(&url);
-                    let Some(got) = got else { return };
+                    cx.notify(); // 沒拿到也要重畫：「載入中」換成拿不到那句
+                    let Some(got) = got else { return false };
                     // 等的時候可能換了課：照網址放，不照第幾張
                     for (i, x) in s.core.slides.iter().enumerate() {
                         if x.figure.as_ref().and_then(|f| f.url.as_ref()) == Some(&url) {
                             s.figs.insert(i, got.clone());
                         }
                     }
-                    cx.notify();
+                    !cx.reduce_motion()
+                });
+                // 平面圖先出來，深度圖到了才會動；拿不到就一直是平面的
+                let (Some(depth), Some(pic), Ok(true)) = (depth, pic, on) else {
+                    return;
+                };
+                let a = api.clone();
+                let scene = cx
+                    .background_executor()
+                    .spawn(async move { deep::open(pic.bytes(), &a.lesson_paint(&depth).ok()?) })
+                    .await;
+                let _ = this.update(cx, |r, cx| {
+                    if let Some(scene) = scene.filter(|_| r.same_api(&api)) {
+                        r.classroom
+                            .deep
+                            .entry(url)
+                            .or_insert_with(|| Deep::new(scene));
+                        cx.notify();
+                    }
                 });
             })
             .detach();
@@ -958,6 +982,12 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(16.))
+            // 有深度圖的：滑鼠在這一頁移動，圖跟著偏一點
+            .when(self.deep_now(slide).is_some(), |d| {
+                d.on_mouse_move(cx.listener(|r, ev: &MouseMoveEvent, w, cx| {
+                    r.deep_look(ev.position, w, cx);
+                }))
+            })
             .child(self.seg_bar(s, t, cx))
             .child(page)
             // 只有最下面這一段讓給老師：字幕、舉手那列就在她旁邊
@@ -1094,12 +1124,17 @@ impl Root {
             }));
         }
         let paint = (slide.figure.as_ref()).filter(|f| f.svg.is_none() && f.url.is_some());
+        let deep = self.deep_now(slide).map(ImageSource::Render);
+        let board_pic = |f: &Arc<Image>, tall: f32| match &deep {
+            Some(d) => div().child(fit(d.clone(), tall)),
+            None => fig_view(f, tall, t),
+        };
         if let Some(p) = paint.filter(|_| width >= PAINT_BESIDE) {
             // 夠寬：畫好的圖放在字的右邊，跟標題、要點同一眼看完；還沒到先留位子
             let w = width * 0.42;
             let h = w * 0.75;
             let pic = match s.figs.get(&s.at) {
-                Some(f) => fig_view(f, h, t),
+                Some(f) => board_pic(f, h),
                 None => {
                     let asking = p.url.as_ref().is_some_and(|u| s.painting.contains(u));
                     (div().h(px(h)).flex().items_center().justify_center())
@@ -1139,7 +1174,7 @@ impl Root {
                 _ => FIG_H,
             };
             b = b
-                .child(fig_view(f, tall, t))
+                .child(board_pic(f, tall))
                 .children(told.map(|w| div().text_size(tx(13.)).text_color(rgb(c.faint)).child(w)));
         } else if let Some(w) = slide.figure.as_ref().and_then(|f| f.what.clone()) {
             b = b.child(

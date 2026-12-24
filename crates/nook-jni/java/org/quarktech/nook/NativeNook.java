@@ -310,6 +310,12 @@ public final class NativeNook {
     public static native byte[] chipWave(double w, double h, double dpr);
     /** 第 n 張黑板的圖，等比放進 w×h 像素的 PNG；沒有是 null（不連網，但要一點時間） */
     public static native byte[] lessonFigure(int n, int w, int h);
+    /** 第 n 張黑板那張圖的深度圖（原檔，灰階、越亮越近；會連網）；沒有是 null */
+    public static native byte[] lessonDepth(int n);
+    /** 圖和深度圖的像素（allocateDirect(w×h×4)，ARGB_8888 的 Bitmap 直接 copyPixelsToBuffer）→ 編號；尺寸不合是 0。full 是縮之前多寬。一次只留最後開的那張 */
+    public static native int deepOpen(int w, int h, int full, java.nio.ByteBuffer pic, java.nio.ByteBuffer depth);
+    /** 第 no 張偏 x、y（各 -1～1）畫進 out（同尺寸 RGBA）；已經換張是 false。要幾毫秒，不要在 UI 執行緒叫 */
+    public static native boolean deepDraw(int no, float x, float y, java.nio.ByteBuffer out);
     /** 舉手那題（id）的回答裡老師畫的圖，同 lessonFigure */
     public static native byte[] lessonHandFigure(long id, int w, int h);
     /** 她的回答切成幾塊（不連網，UI 執行緒可叫）：{"blocks":[{"text","spans":[[開始,結束,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]} */
