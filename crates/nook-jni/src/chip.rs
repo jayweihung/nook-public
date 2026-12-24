@@ -110,7 +110,12 @@ pub(crate) fn set_dir(books: &str) {
     let _ = DIR.set(base.join("eda"));
 }
 
-/// 登出、換金鑰：範例和開著的檔都不留
+/// 登出時要清的那個資料夾
+pub(crate) fn dir() -> Option<&'static Path> {
+    DIR.get().map(PathBuf::as_path)
+}
+
+/// 登出、換金鑰：範例和開著的檔都不留（下載在本機的由 nook_core::sign_out 清）
 pub(crate) fn forget() {
     ROUND.fetch_add(1, Ordering::SeqCst);
     LOGIN.fetch_add(1, Ordering::SeqCst);

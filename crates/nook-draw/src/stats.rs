@@ -13,7 +13,7 @@ const SMALL_PX: f64 = 10.0;
 const AXIS_H: f64 = 16.0;
 const TOP_H: f64 = 14.0;
 /// CalendarHeat 上面月份那一條
-const MONTH_H: f64 = 14.0;
+pub const MONTH_H: f64 = 14.0;
 
 /// 主題顏色 0xRRGGBB，名字跟 App 的 theme token 一樣
 #[derive(Clone, Copy, Debug)]

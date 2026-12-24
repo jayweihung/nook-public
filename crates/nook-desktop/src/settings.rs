@@ -272,6 +272,10 @@ impl Root {
         self.settings.up = None;
         self.settings.note = None;
         self.settings.checked = None;
+        // 收掉帳號時書也會清掉：不要還寫著幾本
+        self.settings.books = (0, 0);
+        self.settings.books_note = None;
+        self.settings.clearing = false;
         self.links = Default::default();
         self.wiki_src_reset();
     }

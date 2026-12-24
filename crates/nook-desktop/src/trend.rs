@@ -520,6 +520,8 @@ pub(crate) struct OpenReport {
 const NAME_W: f32 = 64.;
 /// 清單一列最寬：再寬摘要一行太長，不好讀
 const LIST_W: f32 = 860.;
+/// 清單區這麼寬就排兩欄（一欄放不滿，右邊會空一大塊）
+const LIST_TWO_W: f32 = 1100.;
 
 /// 熱門頁上面的一行提示：按了收起來（done 記下「提示過了」並存檔）
 fn notice(
@@ -2332,6 +2334,12 @@ impl Root {
         // 時間是畫的當下算的（不每分鐘重畫，切頁、重新整理時更新）
         let run = h.report_run(now);
         let key = |i: usize| SharedString::from(format!("hot-{i}"));
+        let two = h.width.get() >= LIST_TWO_W;
+        let row_w = if two {
+            (h.width.get() - 4.) / 2.
+        } else {
+            h.width.get().min(LIST_W)
+        };
         let card = |i: usize, lead: bool, r: &TrendRow, cx: &mut Context<Self>| {
             let meta = [Some(hot::site_line(r)), trend::when_text(r, now, tz)]
                 .into_iter()
@@ -2420,12 +2428,12 @@ impl Root {
             });
             let seen = trend::is_seen(r, &h.dim);
             // 一行放得下幾個 13 的中文字（列左右各留 12）
-            let line = (h.width.get().min(LIST_W) - 24.) / unpx(tx(13.));
+            let line = (row_w - 24.) / unpx(tx(13.));
             let group = SharedString::from(format!("hot-row-{i}"));
             ui::row(("hot", i), t)
                 .group(group.clone())
                 .w_full()
-                .max_w(px(LIST_W))
+                .max_w(px(if two { row_w } else { LIST_W }))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -2587,10 +2595,21 @@ impl Root {
                         .into_any_element(),
                 );
             }
-            // 每組第一則當頭條，字大一點
-            for (k, r) in xs.into_iter().enumerate() {
-                cards.push(card(i, k == 0, r, cx).into_any_element());
-                i += 1;
+            // 每組第一則當頭條，字大一點；兩欄時照順序左右左右放
+            for (k, pair) in xs.chunks(if two { 2 } else { 1 }).enumerate() {
+                let row = pair.iter().enumerate().map(|(n, r)| {
+                    i += 1;
+                    card(i - 1, k + n == 0, r, cx)
+                });
+                cards.push(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_start()
+                        .gap(px(4.))
+                        .children(row)
+                        .into_any_element(),
+                );
             }
         }
         let empty = (cards.is_empty() && h.note.is_none() && topic_notes.is_empty()).then(|| {

@@ -44,13 +44,20 @@ pub mod wiki_read;
 pub mod wiki_sources;
 pub mod yt;
 
-/// 登出各平台共用的那段：叫後端撤掉這把金鑰、清掉下載的書。後端撤不掉（沒網路）照樣清，
-/// 兩個錯都回，讓畫面說一聲。金鑰本身存在各平台的保管（Keychain、Keystore），由呼叫端刪
-pub fn sign_out(api: Option<&api::Client>, books: Option<&cache::BookCache>) -> Result<(), String> {
+/// 登出各平台共用的那段：叫後端撤掉這把金鑰、清掉下載的書和晶片頁下載的檔（`eda`，見 [`eda::dir`]）。
+/// 後端撤不掉（沒網路）照樣清，錯都回，讓畫面說一聲。金鑰本身存在各平台的保管（Keychain、Keystore），由呼叫端刪
+pub fn sign_out(
+    api: Option<&api::Client>,
+    books: Option<&cache::BookCache>,
+    eda: Option<&std::path::Path>,
+) -> Result<(), String> {
     let mut errs = Vec::new();
     // 先清本機的書再叫後端：撤金鑰網路慢時最多等幾十秒，這段時間新登入的帳號下載的書不能被清掉
     if let Some(Err(e)) = books.map(|c| c.clear()) {
         errs.push(format!("清不掉下載的書：{e}"));
+    }
+    if let Some(Err(e)) = eda.map(eda::clear) {
+        errs.push(format!("清不掉下載的波形和範例：{e}"));
     }
     // 沒有 Client（剛好失效、已經拿掉）也照樣清書
     if let Some(Err(e)) = api.map(api::Client::logout) {
@@ -84,13 +91,20 @@ mod tests {
         let (c, dir) = cache_with_a_book("a");
         // 9 號埠沒人聽：撤不掉，錯要回，書照清
         let api = api::Client::new("http://127.0.0.1:9", Some(api::Token("k".into()))).unwrap();
-        let e = sign_out(Some(&api), Some(&c)).unwrap_err();
+        // 自己模擬的波形、下載的範例也不留；旁邊別的檔不動
+        let eda = dir.join("eda");
+        std::fs::create_dir_all(eda.join("run-1")).unwrap();
+        std::fs::write(eda.join("run-1/wave.vcd"), "x").unwrap();
+        std::fs::write(dir.join("keep.txt"), "x").unwrap();
+        let e = sign_out(Some(&api), Some(&c), Some(&eda)).unwrap_err();
         assert!(e.starts_with("後端沒撤掉金鑰"), "{e}");
         assert!(c.get(1).is_none());
+        assert!(!eda.exists() && dir.join("keep.txt").exists());
         let _ = std::fs::remove_dir_all(&dir);
 
         let (c, dir) = cache_with_a_book("b");
-        assert_eq!(sign_out(None, Some(&c)), Ok(()));
+        // 沒開過晶片頁：沒有那個資料夾不算錯
+        assert_eq!(sign_out(None, Some(&c), Some(&dir.join("eda"))), Ok(()));
         assert!(c.get(1).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

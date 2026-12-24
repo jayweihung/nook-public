@@ -2824,7 +2824,7 @@ fn open_main(fixed: Option<Size<Pixels>>, cx: &mut App) {
 /// 測試用：`NOOK_INPUT="w8 k:down k:right c:400,200"` 開 App 後照順序送按鍵、點擊（每步隔 1.2 秒），
 /// 走跟真的鍵盤滑鼠同一條派送路（截圖用的固定視窗不拿焦點，外面送的點擊、按鍵進不來）。
 /// 步驟：`w<秒>` 等、`k:<鍵>`（gpui 寫法，例如 `shift-down`）、`c:x,y` 點、`sc:x,y` Shift＋點、
-/// `rc:x,y` 右鍵、`mv:x,y` 只移過去（截滑過才出的按鈕）、`d:x1,y1,x2,y2` 按住拖、`sd:…` Shift＋拖、`md:x,y`／`mm:x,y`／`mu:x,y` 分開按下、按著移、放開；座標是視窗裡的點。
+/// `rc:x,y` 右鍵、`mv:x,y` 只移過去（截滑過才出的按鈕）、`d:x1,y1,x2,y2` 按住拖、`sd:…` Shift＋拖、`md:x,y`／`mm:x,y`／`mu:x,y` 分開按下、按著移、放開、`wh:x,y,dy` 在那裡轉滾輪（dy 負的往下）；座標是視窗裡的點。
 /// `say:<字>` 跟 Natasha 說一句（不能有空白；附著的圖一起送）、`pic:<檔>` 附一張圖、`shot:<png 路徑>` 截這個視窗（見 [`shot`]）、`quit` 離開 App：
 /// `NOOK_OPEN=chip NOOK_INPUT="w8 shot:/tmp/chip.png quit"` 開到那頁、截圖、離開（scripts/shots.sh 用）
 #[cfg(debug_assertions)]
@@ -2832,7 +2832,7 @@ impl Root {
     fn debug_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::{
             Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-            PlatformInput,
+            PlatformInput, ScrollDelta, ScrollEvent,
         };
         let Ok(script) = std::env::var("NOOK_INPUT") else {
             return;
@@ -2950,6 +2950,17 @@ impl Root {
                                 cx,
                             );
                             window.refresh();
+                        }
+                        // 滾輪：dy 負的往下捲（單位點）
+                        ("wh", [x, y, dy]) => {
+                            window.dispatch_event(
+                                PlatformInput::Scroll(ScrollEvent {
+                                    position: pt(*x, *y),
+                                    delta: ScrollDelta::Pixels(pt(0., *dy)),
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
                         }
                         ("mu", [x, y]) => {
                             window.dispatch_event(

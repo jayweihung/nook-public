@@ -454,7 +454,9 @@ internal class Hot(private val act: NookActivity) {
         for (g in arr(o, "groups")) {
             str(g, "title")?.let { add("title" to it) }
             arr(g, "notes").forEach { add("note" to it) }
-            arr(g, "rows").forEach { add((if (tab == "videos") "video" else "card") to it) }
+            // 內螢幕一半就有手機那麼寬：熱門卡片一排兩張，左右左右照順序
+            if (tab != "videos" && act.roomW >= 680) arr(g, "rows").chunked(2).forEach { add("pair" to it) }
+            else arr(g, "rows").forEach { add((if (tab == "videos") "video" else "card") to it) }
         }
         str(o, "empty")?.let { add("empty" to it) }
     }
@@ -473,6 +475,13 @@ internal class Hot(private val act: NookActivity) {
                 "title" -> act.heading(x as String)
                 "note" -> (x as JSONObject).let { text(it.optString("text"), 12f, col(if (it.optBoolean("red")) R.color.bad else R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(6)) } }
                 "empty" -> act.blank(if (tab == "reports") R.drawable.ic_notebook_pen else R.drawable.ic_flame, x as String)
+                "pair" -> LinearLayout(act).apply {
+                    isBaselineAligned = false
+                    setPadding(dp(12), dp(5), dp(12), dp(5))
+                    val cards = (x as List<*>).map { card(it as JSONObject) }
+                    // 最後只剩一張：右邊空著，跟上面的對齊
+                    for (n in 0..1) addView(cards.getOrNull(n) ?: View(act), LinearLayout.LayoutParams(0, if (n < cards.size) MATCH_PARENT else 1, 1f).apply { if (n == 1) leftMargin = dp(10) })
+                }
                 // 卡片之間留白：外面包一層（ListView 的列不吃 margin）
                 else -> FrameLayout(act).apply {
                     setPadding(dp(12), dp(5), dp(12), dp(5))

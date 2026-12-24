@@ -118,6 +118,8 @@ impl Seat {
 
 /// 黑板多寬以上，畫好的點陣圖放在字的右邊
 const PAINT_BESIDE: f32 = 520.;
+/// 黑板這麼寬，圖就占一半多一點
+const PAINT_WIDE: f32 = 800.;
 /// 黑板、回答裡的圖最高多少
 pub(crate) const FIG_H: f32 = 440.;
 
@@ -1131,7 +1133,8 @@ impl Root {
         };
         if let Some(p) = paint.filter(|_| width >= PAINT_BESIDE) {
             // 夠寬：畫好的圖放在字的右邊，跟標題、要點同一眼看完；還沒到先留位子
-            let w = width * 0.42;
+            // 黑板寬了字也不會變長：圖多分一點，下面才不會空一大塊
+            let w = width * if width >= PAINT_WIDE { 0.52 } else { 0.42 };
             let h = w * 0.75;
             let pic = match s.figs.get(&s.at) {
                 Some(f) => board_pic(f, h),

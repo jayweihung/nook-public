@@ -116,13 +116,13 @@ pub fn saved() -> Option<Token> {
     store().load().0.map(Token)
 }
 
-/// 清掉本機存的金鑰、熱門紀錄和下載的書（金鑰失效時；按登出走 [`sign_out`]）。保管或檔案還留著就回錯，畫面要說一聲
+/// 清掉本機存的金鑰、熱門紀錄、下載的書和晶片檔（金鑰失效時；按登出走 [`sign_out`]）。保管或檔案還留著就回錯，畫面要說一聲
 pub fn forget() -> Result<(), String> {
     let key = store()
         .clear()
         .map_err(|e| format!("本機的金鑰沒清掉：{e}"));
     // 跟登出一樣清書：下一個登入的不能從快取開到上一個人的書
-    let books = nook_core::sign_out(None, crate::web::books());
+    let books = nook_core::sign_out(None, crate::web::books(), nook_core::eda::dir().as_deref());
     both(both(key, forget_prefs()), books)
 }
 
@@ -166,13 +166,20 @@ pub fn trend_saved() -> Option<PathBuf> {
 pub fn sign_out(api: &nook_core::api::Client) -> Result<(), String> {
     // forget 已經先清了書，這裡只叫後端撤金鑰
     let local = forget();
-    both(local, nook_core::sign_out(Some(api), None))
+    both(local, nook_core::sign_out(Some(api), None, None))
 }
 
-/// 重新連結：新金鑰已經存好，撤掉舊的、清掉舊帳號的書和熱門紀錄。不能叫 [`forget`]，會把剛存的新金鑰刪掉
+/// 重新連結：新金鑰已經存好，撤掉舊的、清掉舊帳號的書、晶片檔和熱門紀錄。不能叫 [`forget`]，會把剛存的新金鑰刪掉
 pub fn retire(old: &nook_core::api::Client) -> Result<(), String> {
     let local = forget_prefs();
-    both(local, nook_core::sign_out(Some(old), crate::web::books()))
+    both(
+        local,
+        nook_core::sign_out(
+            Some(old),
+            crate::web::books(),
+            nook_core::eda::dir().as_deref(),
+        ),
+    )
 }
 
 /// 綁回呼的埠、組瀏覽器要開的網址

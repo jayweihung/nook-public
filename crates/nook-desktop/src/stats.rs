@@ -1,6 +1,9 @@
 //! 影音頁的「統計」分頁：近 30 天每天聽看多久、這一年的年曆格，點一天看那天多久。
 //! 秒數是後端算好的（nook_core::media 的 media_daily），日期和時間的字跟 Android 同一份。
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::Sizable;
@@ -15,10 +18,22 @@ use nook_draw::stats::{CalendarHeat, Colors, DailyBars};
 use crate::theme::{px, tx, unpx, zoom, Tokens};
 use crate::{ui, Root};
 
-/// 兩張圖最寬（年曆 53 週、一週 16）；長條、年曆各多高
-const CHART_W: f32 = 848.;
+/// 年曆的一年 53 週（多算小半格：高度四捨五入時才不會少畫一週）；一週最小、最大多寬：
+/// 中間跟著內容區變寬，再窄就橫著捲
+const WEEKS: f32 = 53.3;
+const WEEK_MIN: f32 = 16.;
+const WEEK_MAX: f32 = 23.4;
 const BARS_H: f32 = 180.;
-const YEAR_H: f32 = 126.;
+
+/// 內容區 `width` 寬時年曆一格多寬
+fn week_w(width: f32) -> f32 {
+    (width / WEEKS).clamp(WEEK_MIN, WEEK_MAX)
+}
+
+/// 年曆多高：7 天＋上面的月份
+fn year_h(week: f32) -> f32 {
+    week * 7. + nook_draw::stats::MONTH_H as f32
+}
 
 #[derive(Default)]
 pub(crate) struct Stats {
@@ -27,6 +42,8 @@ pub(crate) struct Stats {
     /// 選的那天；None 是今天
     picked: Option<String>,
     note: Option<SharedString>,
+    /// 內容區多寬（[`crate::media::width_probe`] 量）
+    width: Rc<Cell<f32>>,
     /// 年曆橫著捲到哪
     year_scroll: ScrollHandle,
 }
@@ -135,7 +152,11 @@ impl Root {
             },
         );
         if year {
-            chart.w(px(CHART_W)).h(px(YEAR_H)).into_any_element()
+            let week = week_w(self.media.study.stats.width.get());
+            chart
+                .w(px(week * WEEKS))
+                .h(px(year_h(week)))
+                .into_any_element()
         } else {
             chart.w_full().h(px(BARS_H)).into_any_element()
         }
@@ -174,53 +195,54 @@ impl Root {
                 .children(self.late("stats", t, cx, Self::load_stats))
                 .child(
                     div()
-                        .max_w(px(CHART_W))
+                        .max_w(px(WEEK_MAX * WEEKS))
                         .flex()
                         .flex_col()
                         .gap(px(24.))
-                        .children([block(BARS_H), block(YEAR_H)]),
+                        .children([block(BARS_H), block(year_h(week_w(s.width.get())))]),
                 )
                 .into_any_element();
         };
         let (day, time) = media::listened_line(days, s.picked.as_deref()).unwrap_or_default();
-        page.child(
-            div()
-                .max_w(px(CHART_W))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex()
-                        .items_baseline()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .text_size(tx(20.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(time),
-                        )
-                        .child(div().text_size(tx(14.)).text_color(rgb(t.muted)).child(day)),
-                )
-                .child(div().pt(px(16.)).child(ui::heading("近 30 天")))
-                .child(self.stats_chart(days, false, t, cx))
-                .child(div().pt(px(16.)).child(ui::heading("這一年")))
-                // 一年 53 週寬度固定：窄視窗橫著捲，打開停在最右邊（今天）
-                .child(
-                    div()
-                        .id("stats-year")
-                        .overflow_x_scroll()
-                        .restrict_scroll_to_axis()
-                        .track_scroll(&s.year_scroll)
-                        .child(self.stats_chart(days, true, t, cx)),
-                )
-                .child(
-                    div()
-                        .text_size(tx(13.))
-                        .text_color(rgb(t.muted))
-                        .child(media::LISTENED_SINCE),
-                ),
-        )
-        .into_any_element()
+        page.child(crate::media::width_probe(s.width.clone()))
+            .child(
+                div()
+                    .max_w(px(WEEK_MAX * WEEKS))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .text_size(tx(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(time),
+                            )
+                            .child(div().text_size(tx(14.)).text_color(rgb(t.muted)).child(day)),
+                    )
+                    .child(div().pt(px(16.)).child(ui::heading("近 30 天")))
+                    .child(self.stats_chart(days, false, t, cx))
+                    .child(div().pt(px(16.)).child(ui::heading("這一年")))
+                    // 一年 53 週寬度固定：窄視窗橫著捲，打開停在最右邊（今天）
+                    .child(
+                        div()
+                            .id("stats-year")
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .track_scroll(&s.year_scroll)
+                            .child(self.stats_chart(days, true, t, cx)),
+                    )
+                    .child(
+                        div()
+                            .text_size(tx(13.))
+                            .text_color(rgb(t.muted))
+                            .child(media::LISTENED_SINCE),
+                    ),
+            )
+            .into_any_element()
     }
 }

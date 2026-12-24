@@ -179,7 +179,7 @@ pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
     if out {
         natasha::stop_models();
         // 過期也清下載的書和讀到哪（同電腦版 login::forget）：換另一個帳號登入時，不能把上一個帳號沒送的位置送過去
-        if let Err(e) = nook_core::sign_out(None, CACHE.get()) {
+        if let Err(e) = nook_core::sign_out(None, CACHE.get(), chip::dir()) {
             eprintln!("nook: {e}");
         }
         let _ = trend::forget(); // 金鑰拿掉之後才清；登出（sign_out）那條會回報錯誤
@@ -852,7 +852,7 @@ pub fn sign_out() -> Option<String> {
     lesson::forget();
     let errs: Vec<String> = [
         trend::forget(),
-        nook_core::sign_out(api.as_deref(), CACHE.get()).err(),
+        nook_core::sign_out(api.as_deref(), CACHE.get(), chip::dir()).err(),
     ]
     .into_iter()
     .flatten()

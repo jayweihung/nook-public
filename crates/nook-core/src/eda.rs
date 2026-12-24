@@ -1657,6 +1657,14 @@ pub fn dir() -> Option<PathBuf> {
     Some(crate::cache::default_dir().ok()?.parent()?.join("eda"))
 }
 
+/// 登出：下載的波形、範例檔都刪掉（都能再下載；存的視圖在後端）。沒有那個資料夾不算錯
+pub(crate) fn clear(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
 fn sha_hex(h: Sha256) -> String {
     format!("{:x}", h.finalize())
 }
