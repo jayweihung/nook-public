@@ -114,6 +114,8 @@ public final class NativeNook {
     public static native String trendReport(String name);
     /** Wiki 一頁（空的是首頁）：{"slug","title","html","csp","strip","pre"}（html 是內文，顯示時關掉 JS、header 帶 csp；strip 是這頁屬於哪本書、下一頁、原書，pre 是書首頁的先修，沒有是 null） */
     public static native String wikiPage(String slug);
+    /** 長按連結先看一眼：{"title","meta","text"}（meta 沒有是 null，text 開頭那段純文字）或 {"error"}。會連網，不換頁 */
+    public static native String wikiPeek(String slug);
     /** 第一次進 Wiki：接回上次讀到的頁（別台讀的也接，不見了開首頁），同 wikiPage，多 "jump":"sN" 是上次那段。會連網 */
     public static native String wikiStart();
     /** 每 5 秒：捲到哪、整頁多高（CSS px）、最近 3 分鐘動過、看得到這頁、剛接回還沒動。存讀到哪、送閱讀時間；{} 或 {"login"}。會連網 */
@@ -294,8 +296,12 @@ public final class NativeNook {
     public static native String natashaChat(String here);
     /** 這一頁（natHere 那份）歸哪一串對話，不連網：{"topic":鍵|null,"label"}（#870） */
     public static native String natashaTopic(String here);
-    /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補：{"job"|null} */
-    public static native String natashaSay(String text, String here);
+    /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補；pictures 是 natashaSendPicture 給的 id：{"job"|null} */
+    public static native String natashaSay(String text, String here, long[] pictures);
+    /** 上傳要附的一張（PNG 或 JPEG，已經縮小、重新編過）：{"id"} 或 {"error"} */
+    public static native String natashaSendPicture(byte[] image);
+    /** 附過的圖；過期清掉的回空的陣列，這次拿不到回 null */
+    public static native byte[] natashaPicture(long id);
     /** 寫到哪：{"writing","partial","mood","looking","say":[可以念的句子]}；writing 是 false 就叫 natashaFinish */
     public static native String natashaLive(long job);
     /** 收尾：{"lines","say":[最後還沒念的]} */

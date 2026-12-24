@@ -2,6 +2,7 @@
 //! 閱讀進度、複習、閱讀紀錄在 read.rs。資料和前處理在 nook_core::wiki，
 //! 這裡用 gpui 的 markdown（原生畫，不跑 HTML、不跑腳本）。站內的圖（`/wiki/…`）用 Nook 金鑰拿（#5901），外站的圖不拿。
 
+pub(crate) mod peek;
 mod read;
 pub(crate) mod tall;
 mod wave;
@@ -29,6 +30,7 @@ use nook_core::natasha::VISIBLE_MAX;
 use nook_core::wiki::{self, Hit, Node};
 use nook_core::wiki_read;
 
+use self::peek::Peeks;
 use crate::theme::{px, tx, Tokens};
 use crate::{ui, Root};
 pub(crate) use tall::Body;
@@ -107,6 +109,8 @@ pub struct Wiki {
     imgs: Arc<std::collections::HashMap<String, Arc<gpui_kit::Image>>>,
     /// 每換一頁加一，上一頁慢回來的圖不放
     img_seq: u64,
+    /// 這頁的連結先看過哪些（換頁清掉）
+    peeked: peek::Seen,
     /// 這次選字是在頁上按下去的（在 Natasha 對話串裡選的不算）
     picking: bool,
     /// 頁上選著的字（哪一頁、字），下一句問 Natasha 時帶；取消選取、換頁、送出就沒了
@@ -574,6 +578,7 @@ impl Root {
         w.open.clear();
         w.imgs = Default::default();
         w.img_seq += 1;
+        w.peeked = Default::default();
         w.picking = false;
         w.picked = None;
         // 標題、tags 是登入才看得到的，跟金鑰一起清
@@ -763,6 +768,7 @@ impl Root {
                     w.open.extend(wiki::ancestors(&page.slug));
                     w.open.insert(page.slug.clone());
                     w.tall.set(&page.sections);
+                    w.peeked = Default::default();
                     w.page = Some(page);
                     root.wiki_unpick();
                     root.wiki.scroll.set_offset(Default::default());
@@ -1210,6 +1216,11 @@ impl Root {
         // 字級只放大內文（頁首、目錄、反向連結不變）；放大時行寬跟著加，一行還是四十個字上下
         let zoom = self.wiki.scale.unwrap_or(100) as f32 / 100.;
         let col = || column(zoom);
+        let peeks = self.api.clone().map(|api| {
+            Peeks::new(self.wiki.peeked.clone(), move |slug| {
+                api.wiki_page(slug).ok().map(|p| wiki::Peek::new(&p))
+            })
+        });
         let backlinks = (!p.backlinks.is_empty()).then(|| {
             col()
                 .mt(px(48.))
@@ -1222,9 +1233,12 @@ impl Root {
                 )
                 .child(div().flex().flex_wrap().gap(px(8.)).children(
                     p.backlinks.iter().enumerate().map(|(i, s)| {
-                        let slug = s.clone();
+                        let (slug, peek) = (s.clone(), s.clone());
                         div()
                             .id(("wiki-back", i))
+                            .when_some(peeks.clone(), |d, p| {
+                                d.tooltip(move |_, cx| p.chip(&peek, cx))
+                            })
                             .px(px(12.))
                             .py(px(4.))
                             .rounded(px(8.))
@@ -1266,6 +1280,7 @@ impl Root {
             link: Arc::new(move |url, cx| {
                 let _ = me.update(cx, |r, cx| r.wiki_link(&url, cx));
             }),
+            peeks,
         };
         let tail = backlinks.map(IntoElement::into_any_element);
         div()

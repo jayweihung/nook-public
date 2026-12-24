@@ -20,6 +20,7 @@ use gpui_kit::{
 use nook_core::math::MATH_URL;
 use nook_core::wiki;
 
+use super::peek::Peeks;
 use super::{column, page_style, Maths, PAGE_MAX_W, PARAGRAPH_GAP};
 use crate::bigfig::BigFig;
 use crate::theme::{px, tx, Tokens};
@@ -196,6 +197,8 @@ pub(crate) struct Body<'a> {
     pub(crate) zoom: f32,
     /// 收按了的連結
     pub(crate) link: Link,
+    /// 滑到頁名的連結上先看一眼；None 是不用
+    pub(crate) peeks: Option<Peeks>,
 }
 
 impl Body<'_> {
@@ -255,6 +258,7 @@ impl Body<'_> {
             maths: self.maths.clone(),
             imgs: self.imgs.clone(),
             link: self.link.clone(),
+            peeks: self.peeks.clone(),
             style: page_style(t),
             fg: t.fg,
             muted: t.muted,
@@ -279,6 +283,7 @@ struct Text {
     maths: Arc<Maths>,
     imgs: Arc<HashMap<String, Arc<gpui_kit::Image>>>,
     link: Link,
+    peeks: Option<Peeks>,
     style: TextViewStyle,
     fg: u32,
     muted: u32,
@@ -340,6 +345,10 @@ impl Text {
                     None => link(url.to_string(), cx),
                 }
             });
+        let text = match self.peeks.clone() {
+            Some(p) => text.link_tooltip(move |url, _, cx| p.link(url, cx)),
+            None => text,
+        };
         let d = div().w_full().child(text);
         match gap {
             Gap::None => d,

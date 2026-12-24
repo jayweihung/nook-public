@@ -29,8 +29,8 @@ nook-local = { path = "../nook-local" }
 nook-herdr = { path = "../nook-herdr" }
 # Wiki 關係圖：nook-draw 出的 qt-chart Prim 畫到 gpui（qt-desktop 共用）
 qt-chart-gpui = { path = "../../vendor/common/crates/chart-gpui", package = "common-chart-gpui" }
-# 畫好的一幀包成 gpui 的 RenderImage（gpui 已經帶了這版）
-image = { version = "=0.25.10", default-features = false }
+# 畫好的一幀包成 gpui 的 RenderImage、附給 Natasha 的圖縮小重編（gpui 已經帶了這版和這些格式）
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 # 按住說話錄音、念稿播放（Mac CoreAudio、Windows WASAPI）
 cpal = "=0.18.2"
 

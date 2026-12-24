@@ -5,8 +5,8 @@ use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jint, jlong, jstring};
+use jni::objects::{JByteArray, JClass, JLongArray, JString};
+use jni::sys::{jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 use nook_core::api::ApiError;
 use nook_core::avatar_file;
@@ -46,7 +46,10 @@ pub fn forget() {
 
 fn lines(chat: &[Line]) -> Value {
     chat.iter()
-        .map(|l| json!({ "mine": !l.hers(), "body": l.body, "sources": l.sources, "moods": l.moods }))
+        .map(|l| {
+            json!({ "mine": !l.hers(), "body": l.body, "sources": l.sources, "moods": l.moods,
+            "pictures": l.pictures.iter().map(|p| p.id).collect::<Vec<_>>() })
+        })
         .collect()
 }
 
@@ -230,8 +233,8 @@ pub fn chat(here: &str) -> Value {
     }
 }
 
-/// 說一句：`{"job":…|null}`（null：她現在排不進去，下次醒來才回）
-pub fn say(text: &str, here: &str) -> Value {
+/// 說一句：`{"job":…|null}`（null：她現在排不進去，下次醒來才回）。pictures 是 [`send_picture`] 拿到的 id
+pub fn say(text: &str, here: &str, pictures: &[i64]) -> Value {
     let text = text.trim();
     if text.is_empty() {
         return fail("沒有字");
@@ -244,8 +247,16 @@ pub fn say(text: &str, here: &str) -> Value {
     if let Some(b) = open().as_mut() {
         b.selection = None;
     }
-    match api().and_then(|a| a.say(text, seen)) {
+    match api().and_then(|a| a.say(text, seen, pictures)) {
         Ok(s) => json!({ "job": s.job }),
+        Err(e) => api_err(e),
+    }
+}
+
+/// 上傳要附的一張（畫面已經縮小、重新編過）：`{"id"}` 或 `{"error"}`
+pub fn send_picture(bytes: &[u8]) -> Value {
+    match api().and_then(|a| a.send_picture(bytes)) {
+        Ok(id) => json!({ "id": id }),
         Err(e) => api_err(e),
     }
 }
@@ -442,10 +453,41 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaSay<'l>(
     _: JClass<'l>,
     t: JString<'l>,
     here: JString<'l>,
+    pictures: JLongArray<'l>,
 ) -> jstring {
     call(env, |env| {
         let (t, here) = (string(env, &t)?, string(env, &here)?);
-        Ok(text(say(&t, &here)))
+        let mut ids = vec![0; env.get_array_length(&pictures)? as usize];
+        env.get_long_array_region(&pictures, 0, &mut ids)?;
+        Ok(text(say(&t, &here, &ids)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaSendPicture<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    b: JByteArray<'l>,
+) -> jstring {
+    call(env, |env| {
+        Ok(text(send_picture(&env.convert_byte_array(&b)?)))
+    })
+}
+
+/// 附過的圖：過期清掉的回空的陣列，這次拿不到回 null（下次再拿）
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaPicture<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+) -> jbyteArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        match api().and_then(|a| a.picture(id)) {
+            Ok(b) => Ok(env
+                .byte_array_from_slice(&b.unwrap_or_default())?
+                .into_raw()),
+            Err(_) => Ok(std::ptr::null_mut()),
+        }
     })
 }
 
@@ -692,7 +734,7 @@ mod tests {
             json!({"screen":"reader","book":{"id":7,"cfi":"epubcfi(/6/4)","selection":"選的字"}})
         );
         // 送出一句後選字就清掉（沒登入也一樣）
-        say("這段在講什麼", r#"{"screen":"reader"}"#);
+        say("這段在講什麼", r#"{"screen":"reader"}"#, &[]);
         assert_eq!(open().as_ref().unwrap().selection, None);
         *open() = None;
     }

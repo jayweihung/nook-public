@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 只開拍照暫存的那一個資料夾（Pictures） -->
+<paths>
+    <cache-path name="shot" path="shot/" />
+</paths>

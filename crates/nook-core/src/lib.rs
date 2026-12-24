@@ -21,6 +21,7 @@ pub mod look;
 pub mod math;
 pub mod media;
 pub mod natasha;
+pub mod picture;
 pub mod place;
 pub mod podcast;
 pub mod proto;

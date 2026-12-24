@@ -311,6 +311,102 @@ impl Client {
     }
 }
 
+/// 連結先看一眼的小卡：那頁的名字、讀幾分鐘、開頭那一段
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Peek {
+    pub title: String,
+    pub minutes: u32,
+    pub text: String,
+}
+
+impl Peek {
+    pub fn new(p: &Page) -> Self {
+        Self {
+            title: p.title.clone(),
+            minutes: p.minutes.unwrap_or_else(|| reading_minutes(&p.markdown)),
+            text: opening(&p.markdown, &p.targets),
+        }
+    }
+
+    /// 頁名下面那行，寫法同頁首
+    pub fn meta(&self) -> Option<String> {
+        (self.minutes > 0).then(|| format!("閱讀時間約 {} 分鐘", self.minutes))
+    }
+}
+
+/// 小卡最多幾個字
+const PEEK: usize = 160;
+/// 只看原稿開頭這麼多 byte：書摘一頁可以到 2.5 MB
+const PEEK_SRC: usize = 16 * 1024;
+
+/// 一頁開頭那段的純文字：到第一個小標題為止，圖、表格、程式碼、K 線圖都跳過；太長收成「…」。
+/// 開頭就是小標題的，用第一個有字的那段；頁首的引用多半是「適用對象」這類提醒，只有引用時才用它
+pub fn opening(md: &str, targets: &HashMap<String, Option<String>>) -> String {
+    let mut end = md.len().min(PEEK_SRC);
+    while !md.is_char_boundary(end) {
+        end -= 1;
+    }
+    // 程式碼區塊先拿掉，prepare 就不會去畫 mermaid
+    let text: String = split_fences(&md[..end]).into_iter().step_by(2).collect();
+    let (text, ..) = prepare(&text, targets, &HashMap::new());
+    let text = crate::wiki_read::explain_text(&text);
+    let body = first_words(&text, false);
+    if body.is_empty() {
+        first_words(&text, true)
+    } else {
+        body
+    }
+}
+
+fn first_words(text: &str, quotes: bool) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        if !quotes && line.trim_start().starts_with('>') {
+            continue;
+        }
+        let l = line.trim_start_matches(['>', ' ', '\t']);
+        if heading(l).is_some() {
+            if !out.is_empty() {
+                break;
+            }
+            continue;
+        }
+        let l = l
+            .strip_prefix("- ")
+            .or_else(|| l.strip_prefix("* "))
+            .unwrap_or(l);
+        if l.starts_with(['|', '<']) || l.starts_with("[!") || l.starts_with("---") {
+            continue;
+        }
+        let l = plain(&no_images(l));
+        let l = l.trim();
+        // 英文斷行補一格，中文直接接
+        let gap = |c: Option<char>| c.is_some_and(|c| c.is_ascii());
+        if gap(out.chars().last()) && gap(l.chars().next()) {
+            out.push(' ');
+        }
+        out.push_str(l);
+        if out.chars().count() > PEEK {
+            let mut cut: String = out.chars().take(PEEK).collect();
+            cut.push('…');
+            return cut;
+        }
+    }
+    out
+}
+
+/// 拿掉一行裡的 `![說明](網址)`
+fn no_images(l: &str) -> String {
+    let (mut out, mut rest) = (String::new(), l);
+    while let Some(i) = rest.find("![") {
+        let end = (rest[i..].find("](")).and_then(|j| rest[i + j..].find(')').map(|k| i + j + k));
+        let Some(end) = end else { break };
+        out.push_str(&rest[..i]);
+        rest = &rest[end + 1..];
+    }
+    out + rest
+}
+
 /// 左欄探索樹（#5911）：每頁 slug、標題、tags、閱讀分鐘、日期、原稿路徑；後端給 ETag
 const INDEX_PATH: &str = "/knowledge/wiki/tree";
 /// 最多收多大：2026-12 實測約 1MB（4510 頁），抓 16 倍
@@ -1538,7 +1634,8 @@ fn heading(line: &str) -> Option<(u8, String)> {
     Some((hashes as u8, plain(&text)))
 }
 
-/// 目錄上顯示的字（手機版影音的語法重點也用）：`[字](網址)` 只留字，拿掉 `*` `_` `` ` `` 和跳脫的 \
+/// 目錄上顯示的字（手機版影音的語法重點也用）：`[字](網址)` 只留字，拿掉 `*` `_` `` ` `` 和跳脫的 \；
+/// `[0,1]` 的括號、程式碼裡的和字中間的底線（`mt76_probe`）是內容，留著
 pub fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -1550,16 +1647,28 @@ pub fn plain(s: &str) -> String {
             ")"
         };
         let close = rest[i..].find(end).map(|j| i + j + end.len());
-        out.push_str(&rest[..i]);
+        // 跟這個 ] 成對的那個 [
+        let mut depth = 0;
+        let open = rest[..i].char_indices().rev().find(|&(_, c)| {
+            depth += i32::from(c == ']') - i32::from(c == '[');
+            depth < 0
+        });
+        let (before, text) = open.map_or((&rest[..i], ""), |(o, _)| (&rest[..o], &rest[o + 1..i]));
+        out.push_str(before);
+        out.push_str(text);
         rest = close.map_or("", |c| &rest[c..]);
     }
     out.push_str(rest);
     let mut res = String::with_capacity(out.len());
-    let mut esc = false;
-    for c in out.chars() {
+    let (mut esc, mut code) = (false, false);
+    let mut chars = out.chars().peekable();
+    while let Some(c) = chars.next() {
+        let word = |c: Option<&char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_');
         match c {
-            '\\' if !esc => esc = true,
-            '[' | '*' | '_' | '`' if !esc => {}
+            '\\' if !esc && !code => esc = true,
+            '`' if !esc => code = !code,
+            '*' if !esc && !code => {}
+            '_' if !esc && !code && !(word(res.chars().last().as_ref()) && word(chars.peek())) => {}
             c => {
                 res.push(c);
                 esc = false;
@@ -1908,6 +2017,32 @@ mod tests {
         let x = d(serde_json::json!({"asked": 5, "correct": 9, "state": "ok"})).unwrap();
         assert_eq!(x.line().as_deref(), Some("驗收答對 5/5 題"));
         assert_eq!(Depth::default().line(), None);
+    }
+
+    #[test]
+    fn 連結先看一眼_只拿開頭那段的字() {
+        let t = HashMap::from([
+            ("shrinkage".to_owned(), Some("財經/shrinkage".to_owned())),
+            ("沒有這頁".to_owned(), None),
+        ]);
+        let o = |md: &str| opening(md, &t);
+        assert_eq!(
+            o("\n**均線**是一段時間的平均價，見 [[shrinkage|收縮]]、[[沒有這頁]]。 <a class=\"src-anchor\" data-q=\"q\">↗</a>\n第二行接著。\n\n## 定義\n不該出現"),
+            "均線是一段時間的平均價，見 收縮、沒有這頁。第二行接著。"
+        );
+        // 開頭就是小標題、圖、表格、程式碼：找第一段有字的
+        assert_eq!(
+            o("## 是什麼\n![圖](a.png)![x](b.png)\n| a | b |\n|---|---|\n```mermaid\ngraph TD\n```\n> [!note] 提醒\n> 先看這句\nand this\n## 下一節\n不要"),
+            "and this"
+        );
+        // 頁首的提醒跳過；整頁只有引用才用它
+        assert_eq!(o("> ⚠️ 適用對象：成人。\n\n定義在這。"), "定義在這。");
+        assert_eq!(o("> [!note] 提醒\n> 先看這句"), "先看這句");
+        assert_eq!(o("one\ntwo $x_1$"), "one two x₁");
+        assert_eq!(o(""), "");
+        let long = o(&"字".repeat(500_000));
+        assert_eq!(long.chars().count(), PEEK + 1);
+        assert!(long.ends_with('…'));
     }
 
     #[test]
@@ -2583,6 +2718,15 @@ mod tests {
         assert_eq!(sections("").len(), 1);
         assert_eq!(plain(r"a\_b\*c"), "a_b*c");
         assert_eq!(plain("[均線](<wiki:a(b)>) 用法"), "均線 用法");
+        // 括號、識別字的底線是內容；連結的字裡可以有括號
+        assert_eq!(
+            plain("[0,1] 之間，見 [區間 [0,1]](u) 和 [b](v)"),
+            "[0,1] 之間，見 區間 [0,1] 和 b"
+        );
+        assert_eq!(
+            plain("`mt76_probe`、mt76_init、`_x*`、_斜體_、__粗__"),
+            "mt76_probe、mt76_init、_x*、斜體、粗"
+        );
     }
 
     #[test]

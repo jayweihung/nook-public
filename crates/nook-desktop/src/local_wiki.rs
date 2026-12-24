@@ -30,6 +30,7 @@ use nook_local::{Found, Index, Vault};
 use crate::local_src::Src;
 use crate::settings::{card, row};
 use crate::theme::{self, px, tx, Tokens};
+use crate::wiki::peek::Peeks;
 use crate::wiki::tall::Tall;
 use crate::wiki::{
     column, image_format, load_scale, save_scale, svg_images, toc, tree_list, Body, Maths, Tree,
@@ -413,6 +414,20 @@ impl LocalWiki {
         self.src = None;
         self.nav += 1;
         cx.notify();
+    }
+
+    /// 連結先看一眼：只讀這個資料夾，不連後端
+    pub(crate) fn peeks(&self) -> Option<Peeks> {
+        let (vault, idx) = (self.vault.clone()?, self.index.clone());
+        // 讀硬碟很快，不用記；檔案改了看到的也是新的
+        Some(Peeks::new(Default::default(), move |slug| {
+            let p = vault.page(&idx, slug).ok()?;
+            Some(wiki::Peek {
+                minutes: wiki::reading_minutes(&p.markdown),
+                text: wiki::opening(&p.markdown, &p.targets),
+                title: p.title,
+            })
+        }))
     }
 
     /// 頁裡的連結：[[頁]] 開那頁；檔案:行號 開原檔；https 先問；其他不理
@@ -1043,13 +1058,17 @@ impl LocalWiki {
                 }))
                 .into_any_element()
         });
+        let peeks = self.peeks();
         let back = (!p.backlinks.is_empty()).then(|| {
             list(format!("連到這頁的 {}", p.backlinks.len()))
                 .child(div().flex().flex_wrap().gap(px(8.)).children(
                     p.backlinks.iter().enumerate().map(|(i, (slug, title))| {
-                        let slug = slug.clone();
+                        let (slug, peek) = (slug.clone(), slug.clone());
                         div()
                             .id(("local-ref", i))
+                            .when_some(peeks.clone(), |d, p| {
+                                d.tooltip(move |_, cx| p.chip(&peek, cx))
+                            })
                             .px(px(12.))
                             .py(px(4.))
                             .rounded(px(8.))
@@ -1074,6 +1093,7 @@ impl LocalWiki {
             link: Arc::new(move |url, cx| {
                 let _ = me.update(cx, |me, cx| me.link(&url, cx));
             }),
+            peeks,
         }
         .view(
             "local-page",

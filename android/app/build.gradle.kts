@@ -40,7 +40,8 @@ kotlin {
 
 dependencies {
     // androidx 只用這兩樣：webkit（WebViewAssetLoader 的 appassets 網域、只准 appassets 來源的 bridge），
-    // media3（影音：背景播放的前景服務、通知列和鎖屏控制、耳機拔掉暫停；平台的 MediaPlayer 這些都要自己做）
+    // media3（影音：背景播放的前景服務、通知列和鎖屏控制、耳機拔掉暫停；平台的 MediaPlayer 這些都要自己做）。
+    // 附圖拍照用的 FileProvider 在它們帶進來的 androidx.core 裡
     implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.media3:media3-exoplayer:1.8.0")
     implementation("androidx.media3:media3-session:1.8.0")

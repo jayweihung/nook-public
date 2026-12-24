@@ -53,6 +53,21 @@ fn 對不到設計的檔算本機檔() {
     assert!(!SRC.contains("LOCAL_DESIGN"));
 }
 
+/// 公司版不能附圖（#1073）：按鈕、貼上都要關
+#[test]
+fn 公司版沒有附圖() {
+    let part = |from: &str, to: &str| {
+        let f = &SRC[SRC.find(from).unwrap()..];
+        f[..f.find(to).unwrap()].to_owned()
+    };
+    assert!(part(".when(!cfg!(nook_public), |d| {", "natasha_pick(cx)").contains("natasha-attach"));
+    let paste = part(".on_paste(", "natasha_attach(");
+    assert!(paste.contains("if cfg!(nook_public) ||") && paste.contains("return false"));
+    // 選檔視窗、收圖都只有上面那兩個地方叫
+    assert_eq!(SRC.matches("natasha_pick(").count(), 2);
+    assert_eq!(SRC.matches("natasha_attach(").count(), 3);
+}
+
 /// 本機 Wiki 先擋，也沒有放行鈕（`Kept::Wiki` 不帶檔名）
 #[test]
 fn 看本機_wiki_時整欄不連後端() {

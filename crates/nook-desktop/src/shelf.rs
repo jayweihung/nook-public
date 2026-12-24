@@ -313,10 +313,13 @@ impl Root {
     ) -> Vec<AnyElement> {
         let q = self.shelf_query(window, cx);
         vec![
-            div().flex_1().into_any_element(),
             div()
-                .w(px(240.))
-                .flex_none()
+                .ml_auto()
+                // 開著 Natasha 時縮一點，後面兩顆鈕才不會掉到下一行
+                .flex_grow(1.)
+                .flex_shrink_0()
+                .flex_basis(px(136.))
+                .max_w(px(240.))
                 .child(
                     Input::new(&q)
                         .small()

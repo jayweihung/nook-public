@@ -1579,7 +1579,7 @@ pub(crate) mod tests {
                 }
                 let mut body = vec![0; len];
                 r.read_exact(&mut body).unwrap();
-                head.push_str(&String::from_utf8(body).unwrap());
+                head.push_str(&String::from_utf8_lossy(&body));
                 let mut s = s;
                 let _ = s.write_all(&resp);
                 heads.push(head);

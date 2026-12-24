@@ -13,7 +13,8 @@ use std::time::Duration;
 use ureq::http::Response;
 use ureq::Body;
 
-use crate::api::{check, ApiError, Client, Result};
+use crate::api::{check, check_detail, ApiError, Client, Result};
+use crate::picture::Picture;
 
 /// 對話串裡 Natasha 那一方的 `from`（後端 runs.MANAGER_KEY）
 pub const NATASHA: &str = "manager.chief";
@@ -337,6 +338,13 @@ pub struct Line {
     /// 念到 body 哪裡換什麼語氣（[`mood_at`]）
     #[serde(default, deserialize_with = "crate::api::lenient")]
     pub moods: Vec<MoodAt>,
+    /// 這句附的圖（#1073），照 id 拿（[`Client::picture`]）
+    #[serde(
+        default,
+        rename = "attachments",
+        deserialize_with = "crate::api::lenient"
+    )]
+    pub pictures: Vec<Picture>,
 }
 
 impl Line {
@@ -429,8 +437,8 @@ impl Client {
         self.get_json("/knowledge/agents/chief", &q)
     }
 
-    /// 說一句；她還在回上一句的話後端先打斷那句
-    pub fn say(&self, text: &str, seeing: Seeing) -> Result<Said> {
+    /// 說一句；她還在回上一句的話後端先打斷那句。`pictures` 是附的圖（[`Client::send_picture`] 給的 id）
+    pub fn say(&self, text: &str, seeing: Seeing, pictures: &[i64]) -> Result<Said> {
         let text = text.trim();
         if text.is_empty() || text.chars().count() > SAY_MAX {
             return Err(ApiError::Parse(format!("一句要 1–{SAY_MAX} 字")));
@@ -441,9 +449,14 @@ impl Client {
         if let Some(t) = topic {
             body["topic"] = t.into();
         }
-        Ok(check(self.post("/knowledge/agents/chief/say", &body)?)?
-            .body_mut()
-            .read_json()?)
+        if !pictures.is_empty() {
+            body["attachment_ids"] = pictures.into();
+        }
+        Ok(
+            check_detail(self.post("/knowledge/agents/chief/say", &body)?)?
+                .body_mut()
+                .read_json()?,
+        )
     }
 
     pub fn live(&self, job: i64) -> Result<Live> {
@@ -1009,6 +1022,7 @@ mod tests {
             at: None,
             sources: Vec::new(),
             moods: Vec::new(),
+            pictures: Vec::new(),
         };
         assert!(no_reply(&[l("jay")], ""));
         assert!(no_reply(&[], " "));

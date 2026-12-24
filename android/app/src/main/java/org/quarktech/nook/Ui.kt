@@ -187,8 +187,13 @@ internal fun NookActivity.keepPage(key: String, vararg views: View) = scrollPage
     post { scrollTo(0, y); setOnScrollChangeListener { _, _, n, _, _ -> scrolledTo[key] = n } }
 }
 
-/** 網頁型的頁：頁首蓋在最上面，跟著網頁捲走。網頁自己上面要空出 headCss 這麼高 */
-internal fun NookActivity.webPage(w: WebView, head: View) = FrameLayout(this).apply {
+/** 網頁型的頁：頁首蓋在最上面，跟著網頁捲走。網頁自己上面要空出 headCss 這麼高。Natasha 浮著時只到她上面，頁尾才捲得出來 */
+internal fun NookActivity.webPage(w: WebView, head: View) = object : FrameLayout(this) {
+    override fun onMeasure(w: Int, h: Int) {
+        setPadding(0, 0, 0, if (natSheet) (View.MeasureSpec.getSize(h) * SHEET).toInt() else 0)
+        super.onMeasure(w, h)
+    }
+}.apply {
     (w.parent as? ViewGroup)?.removeView(w)
     addView(w, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
     head.setBackgroundColor(col(R.color.bg))

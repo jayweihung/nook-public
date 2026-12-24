@@ -436,6 +436,7 @@ impl LocalNatasha {
                     link: Arc::new(move |url, cx| {
                         let _ = wiki.update(cx, |w, cx| w.link(&url, cx));
                     }),
+                    peeks: self.wiki.read(cx).peeks(),
                 }
                 .parts(&format!("local-ask-{i}"), &s.sections, t)
             });

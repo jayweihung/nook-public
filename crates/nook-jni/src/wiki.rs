@@ -750,6 +750,17 @@ fn toc(md: &str) -> Vec<Value> {
         .collect()
 }
 
+/// 長按連結先看一眼（連網，不換頁、不算讀過）：`{"title","meta"?,"text"}` 或錯誤
+pub fn peek(slug: &str) -> Value {
+    match api().and_then(|a| a.wiki_page(slug)) {
+        Ok(p) => {
+            let k = wiki::Peek::new(&p);
+            json!({ "title": k.title, "meta": k.meta(), "text": k.text })
+        }
+        Err(e) => api_err(e),
+    }
+}
+
 /// 一頁（空的是首頁）：`{"slug","title","html","csp","toc"}`；樹上展開到這頁
 pub fn page(slug: &str) -> Value {
     get_page(slug).unwrap_or_else(api_err)
@@ -1030,6 +1041,15 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_wikiPage<'l>(
     slug: JString<'l>,
 ) -> jstring {
     call(env, |env| Ok(text(page(&string(env, &slug)?))))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_wikiPeek<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    slug: JString<'l>,
+) -> jstring {
+    call(env, |env| Ok(text(peek(&string(env, &slug)?))))
 }
 
 #[no_mangle]
@@ -1611,10 +1631,16 @@ mod tests {
     #[test]
     fn 樹到了補麵包屑和標籤_圖照原稿資料夾拿_登出就清() {
         let _g = crate::test_global();
-        let (site, h) = serve(5);
+        let (site, h) = serve(6);
         crate::set_token(&site, Some("k".into())).unwrap();
         forget();
         assert_eq!(tree_rows(""), Value::Null);
+        // 先看一眼：只有字，不換頁
+        assert_eq!(
+            peek("fin/ma"),
+            json!({"title": "均線", "meta": "閱讀時間約 1 分鐘", "text": "看圖"})
+        );
+        assert!(with(|s| s.page.is_none()));
         let j = page("fin/ma");
         let html = j["html"].as_str().unwrap();
         // 樹還沒到：資料夾先寫 slug、不能點；分鐘自己估
@@ -1655,7 +1681,7 @@ mod tests {
             assert!(image(bad).is_none(), "{bad}");
         }
         assert_eq!(
-            h.join().unwrap()[3..],
+            h.join().unwrap()[4..],
             ["/wiki/Fin/Sub/k.png", "/wiki/Fin/Sub/h.png"]
         );
         // 樹：開著的那頁的資料夾展開；按一下收起來

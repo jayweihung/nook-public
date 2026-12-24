@@ -23,6 +23,7 @@ mod login;
 mod media;
 mod natasha;
 mod palette;
+mod picture;
 mod podcast;
 mod settings;
 mod shelf;
@@ -204,6 +205,8 @@ struct Reading {
     status: Option<SharedString>,
     /// status 是閱讀器當掉：給「再試一次」
     gone: bool,
+    /// 沒下載到（書還在）：給「再試一次」，照原本要開的地方再開
+    failed: Option<(Option<At>, Seek)>,
     /// 書開著時要提醒的一行（劃線沒存到）；跟 status 分開，status 有值時整個頁面會藏起來
     notice: Option<SharedString>,
     notes: Vec<nook_core::api::Annotation>,
@@ -233,6 +236,8 @@ struct Mine {
     width: std::rc::Rc<std::cell::Cell<f32>>,
 }
 
+/// 剛點開一本書；很快就會換掉，只寫在標題旁邊
+const OPENING: &str = "打開中…";
 const MINE_PAGE: u32 = 50;
 const MINE_LOADING: &str = "載入中…";
 const MINE_EMPTY: &str = "還沒有劃線";
@@ -859,6 +864,7 @@ impl Root {
             title,
             status: Some(OPENING.into()),
             gone: false,
+            failed: None,
             notice: None,
             notes: Vec::new(),
             marks: Vec::new(),
@@ -870,7 +876,6 @@ impl Root {
             seq: 0,
         });
         cx.notify();
-        const OPENING: &str = "打開中…";
         let seen = Arc::new(Got::default());
         let look = Arc::downgrade(&seen);
         // 這台沒有的書要先下載：大本的要好一陣子，寫收到多少
@@ -919,6 +924,8 @@ impl Root {
                 match got {
                     Ok(o) => {
                         book.status = None;
+                        // 關掉又開時，舊的那次可能先失敗：開好了就不留它的位置
+                        book.failed = None;
                         book.at = jump.clone().or(o.at.clone());
                         let peek = jump.is_some() || seek.href.is_some() || seek.quote.is_some();
                         let (keep, lost) = if peek {
@@ -951,7 +958,10 @@ impl Root {
                     }
                     // 開 App 接回來的這本已經不在了：回書架
                     Err((_, true)) if r.last_book == Some(id) => r.close_book(cx),
-                    Err((e, _)) => book.status = Some(e.into()),
+                    Err((e, lost)) => {
+                        book.status = Some(e.into());
+                        book.failed = (!lost).then_some((jump, seek));
+                    }
                 }
                 cx.notify();
             });
@@ -1024,9 +1034,16 @@ impl Root {
 
     /// 閱讀器當掉後再開一次：檔案和劃線都還在，只重載頁面
     fn reopen_page(&mut self, cx: &mut Context<Self>) {
-        let Some(book) = self.reading.as_mut().filter(|b| b.gone) else {
+        let Some(book) = self.reading.as_mut() else {
             return;
         };
+        if let Some((jump, seek)) = book.failed.take() {
+            let (id, kind, title) = (book.id, book.kind, book.title.clone());
+            return self.open_at(id, kind, title, jump, seek, cx);
+        }
+        if !book.gone {
+            return;
+        }
         book.gone = false;
         book.status = None;
         let url = reader::reader_url(web::START, book.id, book.kind, book.at.as_ref())
@@ -2170,24 +2187,18 @@ impl Render for Root {
                                 .text_size(tx(18.))
                                 .truncate()
                                 // 旁邊有話要說時留一半給它（它自己折行），書名不會被擠到看不見
-                                .when(book.status.is_some() || book.notice.is_some(), |d| {
-                                    d.flex_none().max_w(gpui_kit::relative(0.5))
-                                })
+                                .when(
+                                    book.status.as_deref() == Some(OPENING)
+                                        || book.notice.is_some(),
+                                    |d| d.flex_none().max_w(gpui_kit::relative(0.5)),
+                                )
                                 .child(book.title.clone()),
                         )
                         .children(
-                            book.status
-                                .clone()
+                            (book.status.clone())
+                                .filter(|s| s == OPENING)
                                 .map(|s| div().min_w_0().text_color(rgb(t.muted)).child(s)),
                         )
-                        .when(book.gone, |d| {
-                            d.child(
-                                Button::new("reader-again")
-                                    .small()
-                                    .label("再試一次")
-                                    .on_click(cx.listener(|r, _, _, cx| r.reopen_page(cx))),
-                            )
-                        })
                         .children(
                             book.notice
                                 .clone()
@@ -2426,6 +2437,31 @@ impl Render for Root {
                         }),
                 ),
             })
+            // 下載中、打不開：寫在頁面中間，不要只有標題旁一行小字、下面整頁空白
+            .when_some(
+                (self.reading.as_ref())
+                    .filter(|_| in_library)
+                    .and_then(|b| {
+                        let s = b.status.clone().filter(|s| s != OPENING)?;
+                        Some((s, b.gone || b.failed.is_some()))
+                    }),
+                |d, (s, again)| {
+                    let wait = s.starts_with("下載中");
+                    let (icon, title) = if wait {
+                        (Lucide::Download, "正在下載這本書")
+                    } else {
+                        (Lucide::CloudOff, "這本書打不開")
+                    };
+                    d.child(ui::empty(icon, title, Some(s), t).when(again, |d| {
+                        d.child(
+                            Button::new("reader-again")
+                                .small()
+                                .label("再試一次")
+                                .on_click(cx.listener(|r, _, _, cx| r.reopen_page(cx))),
+                        )
+                    }))
+                },
+            )
             .when(in_library && self.reading.is_none(), |d| match &self.mine {
                 Some(m) => d.child(self.mine_view(m, t, cx)),
                 None if in_catalog => d.child(self.catalog_view(t, cx)),
@@ -2703,7 +2739,7 @@ fn open_main(fixed: Option<Size<Pixels>>, cx: &mut App) {
 /// 走跟真的鍵盤滑鼠同一條派送路（截圖用的固定視窗不拿焦點，外面送的點擊、按鍵進不來）。
 /// 步驟：`w<秒>` 等、`k:<鍵>`（gpui 寫法，例如 `shift-down`）、`c:x,y` 點、`sc:x,y` Shift＋點、
 /// `rc:x,y` 右鍵、`mv:x,y` 只移過去（截滑過才出的按鈕）、`d:x1,y1,x2,y2` 按住拖、`sd:…` Shift＋拖、`md:x,y`／`mm:x,y`／`mu:x,y` 分開按下、按著移、放開；座標是視窗裡的點。
-/// `say:<字>` 跟 Natasha 說一句（不能有空白）、`shot:<png 路徑>` 截這個視窗（見 [`shot`]）、`quit` 離開 App：
+/// `say:<字>` 跟 Natasha 說一句（不能有空白；附著的圖一起送）、`pic:<檔>` 附一張圖、`shot:<png 路徑>` 截這個視窗（見 [`shot`]）、`quit` 離開 App：
 /// `NOOK_OPEN=chip NOOK_INPUT="w8 shot:/tmp/chip.png quit"` 開到那頁、截圖、離開（scripts/shots.sh 用）
 #[cfg(debug_assertions)]
 impl Root {
@@ -2886,7 +2922,13 @@ impl Root {
                         }
                         // 跟 Natasha 說一句（輸入框收不到送進來的按鍵當字）
                         ("say", _) => {
-                            let _ = this.update(cx, |r, cx| r.natasha_say(arg.to_owned(), cx));
+                            let _ = this.update(cx, |r, cx| {
+                                r.natasha_heard(arg.to_owned(), cx);
+                            });
+                        }
+                        ("pic", _) => {
+                            let raw = vec![picture::Raw::File(arg.into())];
+                            let _ = this.update(cx, |r, cx| r.natasha_attach(raw, cx));
                         }
                         ("quit", _) => cx.quit(),
                         _ => {}

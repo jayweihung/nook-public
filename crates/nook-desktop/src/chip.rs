@@ -1374,7 +1374,7 @@ impl Root {
                     .text_color(rgb(t.fg))
                     .children(info),
             )
-            // 快捷鍵說明放得下多少寫多少，不推出畫面：外層靠右、裡面截尾
+            // 快捷鍵說明一行放不下就折成兩行，再長才截尾；外層靠右、裡面照左邊排
             // （text_right＋truncate 放不下時會把開頭的字裁掉）
             .child(
                 div()
@@ -1382,7 +1382,7 @@ impl Root {
                     .min_w_0()
                     .flex()
                     .justify_end()
-                    .child(div().min_w_0().truncate().child(hint)),
+                    .child(div().min_w_0().line_clamp(2).child(hint)),
             );
         div()
             .flex_1()

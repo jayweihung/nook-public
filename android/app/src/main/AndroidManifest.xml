@@ -45,6 +45,14 @@
                 <data android:scheme="https" android:host="www.quarktech.org" android:path="/nook/open/classroom" />
             </intent-filter>
         </activity>
+        <!-- 附圖拍照（Pictures）：只給相機這一次寫 cache/shot 裡那張，別的 App 自己開不了 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.shot"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/shot_paths" />
+        </provider>
         <!-- 影音播放（Media3）：exported 是讓系統的通知列、鎖屏、藍牙接得到；別的 App 在 onConnect 擋掉 -->
         <service
             android:name=".PlayerService"
