@@ -14,7 +14,7 @@ top=$(sed -nE 's/^## 0\.1\.([0-9]+)（.*/\1/p' CHANGES.md | head -1)
 [ -n "$top" ] && [ "$top" -le "$n" ] || { echo "CHANGES.md 最上面那版（0.1.${top:-?}）比要出的 0.1.$n 大，或沒有版本標題"; exit 1; }
 export PATH=$HOME/.cargo/bin:$PATH
 # 沒風扇的 Air 是站長在用的：排同一把鎖、只用省電核心、同時編 2 個；核心多的（Mac Studio）用一般核心、同時編 6 個。等 30 分鐘還沒輪到，lockf 回 75
-J=2 LOW="taskpolicy -b"; [ "$(sysctl -n hw.ncpu)" -lt 14 ] || { J=6; LOW=; }
+J=2 LOW="taskpolicy -b"; [ "$(sysctl -n hw.ncpu)" -lt 14 ] || { J=12; LOW=; }
 mkdir -p ~/.cache/qt-app
 lockf -k -t 1800 ~/.cache/qt-app/mac-heavy.lock $LOW nice -n 10 cargo build -q -j $J --release --locked -p nook-desktop
 # 設定頁拿這個字串跟網站比新舊（crates/nook-desktop/build.rs），編到舊快取就不出

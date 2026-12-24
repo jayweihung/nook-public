@@ -157,7 +157,8 @@ internal class ReadLog(private val act: NookActivity) {
     private fun log(box: LinearLayout, d: JSONObject) {
         box.addView(LinearLayout(act).apply {
             setPadding(dp(12), dp(16), dp(12), dp(16))
-            list(d.optJSONArray("days")).forEach { x -> addView(day(x), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)) }
+            val days = list(d.optJSONArray("days"))
+            days.forEachIndexed { i, x -> addView(day(x, i == days.lastIndex), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)) }
         })
         val rows = list(d.optJSONArray("log"))
         if (rows.isEmpty()) box.addView(text("還沒有紀錄。讀超過 30 秒的頁才會記進來", 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), 0) })
@@ -174,17 +175,19 @@ internal class ReadLog(private val act: NookActivity) {
         }
     }
 
-    private fun day(x: JSONObject) = LinearLayout(act).apply {
+    private fun day(x: JSONObject, today: Boolean) = LinearLayout(act).apply {
         orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
         val part = x.optInt("part")
+        // 讀了不到最久那天的百分之一，part 是 0：有沒有讀看 time
+        val read = !x.isNull("time")
         // 「1 小時 20 分」一格放不下：折成兩行，沒讀的也留一樣高
         addView(text(act.str(x, "time") ?: "", 11f, col(R.color.muted)).apply { gravity = Gravity.CENTER_HORIZONTAL or Gravity.BOTTOM; minLines = 2; maxLines = 2 },
             LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         addView(LinearLayout(act).apply {
             gravity = Gravity.BOTTOM
-            val h = if (part > 0) dp(maxOf(4, 48 * part / 100)) else dp(2)
-            addView(View(act).apply { background = act.round(3, if (part > 0) col(R.color.accent) else col(R.color.line)) }, LinearLayout.LayoutParams(MATCH_PARENT, h))
+            val h = if (read) dp(maxOf(4, 48 * part / 100)) else dp(2)
+            addView(View(act).apply { background = act.round(3, if (read) col(R.color.accent) else col(R.color.line)) }, LinearLayout.LayoutParams(MATCH_PARENT, h))
         }, LinearLayout.LayoutParams(MATCH_PARENT, dp(48)).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
-        addView(text(x.optString("day"), 12f, col(R.color.muted)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        addView(text(if (today) "今天" else x.optString("day"), 12f, col(if (today) R.color.fg else R.color.muted), today).apply { gravity = Gravity.CENTER_HORIZONTAL })
     }
 }

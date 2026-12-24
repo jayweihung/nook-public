@@ -1659,23 +1659,64 @@ pub fn plain(s: &str) -> String {
         rest = close.map_or("", |c| &rest[c..]);
     }
     out.push_str(rest);
-    let mut res = String::with_capacity(out.len());
+    // 留下的字，和它是不是記號 `_`（跳脫的、程式碼裡的不是）
+    let mut kept: Vec<(char, bool)> = Vec::with_capacity(out.len());
     let (mut esc, mut code) = (false, false);
-    let mut chars = out.chars().peekable();
-    while let Some(c) = chars.next() {
-        let word = |c: Option<&char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_');
+    for c in out.chars() {
         match c {
             '\\' if !esc && !code => esc = true,
             '`' if !esc => code = !code,
             '*' if !esc && !code => {}
-            '_' if !esc && !code && !(word(res.chars().last().as_ref()) && word(chars.peek())) => {}
             c => {
-                res.push(c);
+                kept.push((c, c == '_' && !esc && !code));
                 esc = false;
             }
         }
     }
+    let mut res = String::with_capacity(out.len());
+    let mut open = 0;
+    let mut at = 0;
+    while at < kept.len() {
+        let n = run(&kept, at);
+        if n == 0 {
+            res.push(kept[at].0);
+            at += 1;
+            continue;
+        }
+        // 成對的才是斜體、粗體；`__ieee80211_x` 開頭那兩個沒有收尾，是名字
+        if !inner(&kept, at, n) && open == n {
+            open = 0;
+        } else if open == 0 && !inner(&kept, at, n) && closed(&kept, at + n, n) {
+            open = n;
+        } else {
+            res.extend(std::iter::repeat_n('_', n));
+        }
+        at += n;
+    }
     res
+}
+
+/// 從 at 起連著幾個記號 `_`
+fn run(s: &[(char, bool)], at: usize) -> usize {
+    s[at..].iter().take_while(|c| c.1).count()
+}
+
+/// 夾在英數字中間的（`mt76_probe`）
+fn inner(s: &[(char, bool)], at: usize, n: usize) -> bool {
+    let word = |c: Option<&(char, bool)>| c.is_some_and(|c| c.0.is_ascii_alphanumeric());
+    at > 0 && word(s.get(at - 1)) && word(s.get(at + n))
+}
+
+/// 後面有沒有一樣長的收尾
+fn closed(s: &[(char, bool)], mut at: usize, n: usize) -> bool {
+    while at < s.len() {
+        let k = run(s, at);
+        if k == n && !inner(s, at, k) {
+            return true;
+        }
+        at += k.max(1);
+    }
+    false
 }
 
 /// 依 ``` 圍欄切開：偶數段是一般內容，奇數段是程式碼區塊（含圍欄那兩行）
@@ -2727,6 +2768,9 @@ mod tests {
             plain("`mt76_probe`、mt76_init、`_x*`、_斜體_、__粗__"),
             "mt76_probe、mt76_init、_x*、斜體、粗"
         );
+        // 沒有成對的底線是名字的一部分
+        assert_eq!(plain("__ieee80211_x 和 foo_"), "__ieee80211_x 和 foo_");
+        assert_eq!(plain("__init__、_a_b_ 和 __x"), "init、a_b 和 __x");
     }
 
     #[test]

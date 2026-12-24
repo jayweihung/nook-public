@@ -1477,7 +1477,15 @@ fn wiki_days(h: &History, week: &[u32; 7], t: &Tokens, cx: &mut Context<Root>) -
                         }
                     }),
                 ))
-                .child(core::weekday(first + i as i64))
+                // 最後一根是今天：寫明，不用自己對星期
+                .child(if i + 1 == week.len() {
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.fg))
+                        .child("今天")
+                } else {
+                    div().child(core::weekday(first + i as i64))
+                })
         }));
     let rows = h.entries.iter().take(40).enumerate().map(|(i, e)| {
         let path = e.path.clone();
