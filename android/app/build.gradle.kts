@@ -18,7 +18,7 @@ android {
         // 版號跟後端放的一樣是 0.1.<commit 數>（設定頁比第三段），後面接 commit
         versionCode = git("rev-list", "--count", "HEAD").toIntOrNull() ?: 1
         versionName = "0.1.$versionCode+" + git("rev-parse", "--short=7", "HEAD")
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") } // 真機 arm64；x86_64 給 CI 的 Linux 機器上開發用的 Fold8
+        ndk { abiFilters += "arm64-v8a" } // 真機和 Apple 晶片 Mac 的模擬器都是 arm64
     }
     // NativeNook 的 Java 宣告跟 Rust 放一起（crates/nook-jni）
     sourceSets["main"].java.srcDir("../../crates/nook-jni/java")

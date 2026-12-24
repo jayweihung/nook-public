@@ -26,7 +26,7 @@ use nook_draw::wiki_chart::EstMeasurer;
 use qt_chart::render::svg::{svg, Layer};
 use serde_json::{json, Value};
 
-use crate::{api, api_err, call, fail, guard, lock, string, text};
+use crate::{api, api_err, call, fail, guard, lock, string, text, LATE};
 
 /// 範例下載到哪（App 私人資料夾旁邊的 eda/）；init 時設
 static DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -40,6 +40,8 @@ static STATE: Mutex<Chip> = Mutex::new(Chip {
 static ROUND: AtomicU64 = AtomicU64::new(0);
 /// 登出一次加 1：拿清單到一半登出，回來就丟掉
 static LOGIN: AtomicU64 = AtomicU64::new(0);
+/// 清單的操作一次加一：卡住的那次晚回來，不蓋掉「再試一次」拿到的
+static ASK: AtomicU64 = AtomicU64::new(0);
 
 /// 一次最多勾幾條（預設勾的）
 const FIRST_PICK: usize = 8;
@@ -151,6 +153,7 @@ fn with_browse(
     f: impl FnOnce(&mut ExBrowse, &Client) -> Result<Option<String>, ApiError>,
 ) -> Value {
     let login = LOGIN.load(Ordering::SeqCst);
+    let ask = ASK.fetch_add(1, Ordering::SeqCst) + 1;
     let api = match api() {
         Ok(a) => a,
         Err(e) => return api_err(e),
@@ -164,7 +167,11 @@ fn with_browse(
         return fail("登出了");
     }
     let v = list_json(&b, note);
-    lock(&STATE).browse = Some(b);
+    let mut g = lock(&STATE);
+    if ASK.load(Ordering::SeqCst) != ask {
+        return fail(LATE);
+    }
+    g.browse = Some(b);
     v
 }
 

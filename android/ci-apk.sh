@@ -1,7 +1,7 @@
 #!/bin/bash
 # CI 的「出版 Nook 手機版」那步叫（#538）：在 CI 的 Linux 機器上的 src/nook 編給站長手機的 APK。
 # 用法：android/ci-apk.sh <40 碼 sha> <commit 數>；成功時最後一行印「<APK 路徑> <sha256>」。
-# 編 release（不是 debuggable：adb run-as 讀不到資料、假後端不認；審查和資安審查 ee02ad9），拿掉 x86_64（模擬器才要）、zipalign、用這台的 debug 鑰匙重簽：站長手機上裝的都是這把簽的，換鑰匙就更新不上
+# 編 release（不是 debuggable：adb run-as 讀不到資料、假後端不認；審查和資安審查 ee02ad9）、zipalign、用這台的 debug 鑰匙重簽：站長手機上裝的都是這把簽的，換鑰匙就更新不上
 # （換正式鑰匙見 #523 行動 63）。簽的鑰匙和放檔的地方分開（資安審查 #5915）。
 set -euo pipefail
 sha=$1 n=$2
@@ -18,7 +18,7 @@ BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
 out=$HOME/ci-mobile/nook t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 cp android/app/build/outputs/apk/release/app-release-unsigned.apk "$t/a.apk"
-zip -q -d "$t/a.apk" 'lib/x86_64/*' 'META-INF/*'
+zip -q -d "$t/a.apk" 'META-INF/*'
 "$BT/zipalign" -f -p 4 "$t/a.apk" "$t/b.apk"
 "$BT/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --ks-key-alias androiddebugkey "$t/b.apk"
 "$BT/apksigner" verify "$t/b.apk"

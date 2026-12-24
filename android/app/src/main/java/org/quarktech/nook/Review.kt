@@ -7,6 +7,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.LinearLayout
 import org.json.JSONObject
+import java.util.concurrent.Executor
 
 /**
  * Wiki 每日複習卡（#757，同電腦版 wiki/read.rs 的複習）：牌堆、評分、復原在 nook-jni review.rs（規則 nook_core::wiki_read），
@@ -21,6 +22,8 @@ internal class Review(private val act: NookActivity) {
     private var note: String? = null
     /** 登出一次加一：上一個帳號的晚回來就丟掉 */
     private var epoch = 0
+    /** 拿一次加一：按了「再試一次」，卡住的那次晚回來不蓋掉 */
+    private var asks = 0
 
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
@@ -37,17 +40,22 @@ internal class Review(private val act: NookActivity) {
     fun reset() { log = false; readLog.reset(); epoch++; doc = null; busy = false; flipped = false; note = null }
 
     /** 打開：每次重拿今天的（隔天就是新的一輪） */
-    fun open() = if (log) readLog.open() else ask { NativeNook.wikiReview() }
+    fun open(again: Boolean = false) {
+        if (log) return readLog.open(again)
+        if (busy && !again) return
+        busy = false
+        ask(act.load) { NativeNook.wikiReview() }
+    }
 
-    private fun ask(call: () -> String) {
+    private fun ask(on: Executor = act.net, call: () -> String) {
         if (busy || !act.signedIn) return
-        val e = epoch
-        busy = true; note = null
+        val (e, n) = epoch to ++asks
+        busy = true; note = null; act.wait("review")
         act.render()
-        act.net.execute {
+        on.execute {
             val j = JSONObject(call())
             act.ui.post {
-                if (e != epoch || act.isDestroyed) return@post
+                if (e != epoch || n != asks || act.isDestroyed) return@post
                 busy = false
                 if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
                 if (j.has("grades")) { doc = j; flipped = false; note = j.optString("note").takeIf { !j.isNull("note") } }
@@ -63,11 +71,8 @@ internal class Review(private val act: NookActivity) {
             LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(12)) })
         if (log) return readLog.view(head)
         val d = doc
-        note?.let { head.addView(text(it, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }) }
-        if (d == null) {
-            if (busy) head.addView(text("載入中…", 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) })
-            return act.scrollPage(head)
-        }
+        (note ?: if (d == null && busy) "載入中…" else null)?.let { head.addView(act.say("review", it) { open(true) }) }
+        if (d == null) return act.scrollPage(head)
         val box = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(4), dp(16), dp(32)) }
         // 剛移出的那張：寫出是哪張，按錯了可以復原
         if (!d.isNull("retired")) box.addView(LinearLayout(act).apply {

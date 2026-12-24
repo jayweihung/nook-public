@@ -2,5 +2,5 @@
 [toolchain]
 channel = "1.99.1"
 components = ["rustfmt", "clippy"]
-# 手機 App 的 libnook_jni.so：真機 arm64、CI 的 Linux 機器上開發用的 Fold8 模擬器 x86_64（android/build-rust.sh）
-targets = ["aarch64-linux-android", "x86_64-linux-android"]
+# 手機 App 的 libnook_jni.so（android/build-rust.sh）
+targets = ["aarch64-linux-android"]

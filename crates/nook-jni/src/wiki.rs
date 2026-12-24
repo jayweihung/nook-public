@@ -4,7 +4,8 @@
 use std::collections::HashSet;
 use std::io::{Cursor, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jboolean, jbyteArray, jfloat, jint, jstring};
@@ -18,7 +19,7 @@ use nook_core::wiki_read::{self, Chapter, History, Position, Timer, TocEntry};
 use nook_core::{audio, wiki};
 use serde_json::{json, Value};
 
-use crate::{api, api_err, call, fail, guard, lock, string, text};
+use crate::{api, api_err, call, fail, guard, lock, string, text, LATE};
 
 /// 解好等 Kotlin 讀的朗讀（取樣率、s16le 單聲道）；登出清掉
 static CLIP: Mutex<Option<(u32, Cursor<Vec<u8>>)>> = Mutex::new(None);
@@ -115,6 +116,8 @@ struct State {
     round: u64,
     /// 畫一次加一，放在圖的網址裡：換頁後舊頁的圖對不上就不給
     seq: u64,
+    /// 開一頁加一：卡住的那次晚回來，不蓋掉後來開的
+    ask: u64,
     page: Option<wiki::Page>,
     /// 這次畫的：麵包屑、頁名下面那塊，和站內圖的原字（第 N 張）
     head: (String, String),
@@ -156,8 +159,11 @@ struct Site {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// 樹一次只拿一份（圖和畫面同時要時，後來的等前面那份）
+/// 樹一次只拿一份（圖和畫面同時要時，後來的等前面那份）；前面那份卡住超過 [`LOADING_WAIT`] 就自己拿
 static LOADING: Mutex<()> = Mutex::new(());
+const LOADING_WAIT: Duration = Duration::from_secs(8);
+/// 閱讀紀錄最多讓頁等這麼久；晚到的下一頁再用
+const HISTORY_WAIT: Duration = Duration::from_millis(800);
 
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     f(lock(&STATE).get_or_insert_with(State::default))
@@ -169,6 +175,7 @@ pub fn forget() {
         *s = State {
             round: s.round + 1,
             seq: s.seq + 1,
+            ask: s.ask + 1,
             ..State::default()
         }
     });
@@ -179,7 +186,15 @@ pub fn forget() {
 /// 整站的頁；拿過就用拿過的
 /// shortcut: 只放記憶體，每次開 App 重拿一次（約 1MB）；太慢再像桌面存檔、用 ETag 問
 fn site() -> Result<Arc<Site>, ApiError> {
-    let _one = lock(&LOADING);
+    let from = Instant::now();
+    let _one = loop {
+        match LOADING.try_lock() {
+            Ok(g) => break Some(g),
+            Err(TryLockError::Poisoned(g)) => break Some(g.into_inner()),
+            Err(TryLockError::WouldBlock) if from.elapsed() > LOADING_WAIT => break None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    };
     if let Some(s) = with(|s| s.site.clone()) {
         return Ok(s);
     }
@@ -763,25 +778,43 @@ pub fn peek(slug: &str) -> Value {
 
 /// 一頁（空的是首頁）：`{"slug","title","html","csp","toc"}`；樹上展開到這頁
 pub fn page(slug: &str) -> Value {
-    get_page(slug).unwrap_or_else(api_err)
+    get_page(slug, ask()).unwrap_or_else(api_err)
 }
 
-fn get_page(slug: &str) -> Result<Value, ApiError> {
+fn ask() -> u64 {
+    with(|s| {
+        s.ask += 1;
+        s.ask
+    })
+}
+
+fn get_page(slug: &str, ask: u64) -> Result<Value, ApiError> {
     let round = with(|s| s.round);
     let a = api()?;
-    let p = a.wiki_page(slug)?;
-    // 閱讀紀錄只拿一次；拿不到就不顯示下一頁提醒、先修
-    if !with(|s| std::mem::replace(&mut s.history_tried, true)) {
-        let h = a.wiki_history();
-        with(|s| {
-            if s.round == round {
-                s.history = h.ok();
-            }
+    // 閱讀紀錄只拿一次，跟頁一起拿；拿不到就不顯示下一頁提醒、先修
+    let history = (!with(|s| std::mem::replace(&mut s.history_tried, true))).then(|| {
+        let (a, (tx, rx)) = (a.clone(), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            let h = a.wiki_history();
+            with(|s| {
+                if s.round == round && s.history.is_none() {
+                    s.history = h.ok();
+                }
+            });
+            let _ = tx.send(());
         });
+        rx
+    });
+    let p = a.wiki_page(slug)?;
+    if let Some(rx) = history {
+        let _ = rx.recv_timeout(HISTORY_WAIT);
     }
     with(|s| {
         if s.round != round {
             return Err(ApiError::Unauthorized);
+        }
+        if s.ask != ask {
+            return Err(ApiError::Network(LATE.into()));
         }
         s.open.extend(wiki::ancestors(&p.slug));
         s.open.insert(p.slug.clone());
@@ -927,14 +960,17 @@ fn anchor_at(marks: &[Sec], scroll: f32, height: f32) -> Option<String> {
 /// 第一次進 Wiki：接回上次讀到的頁（別台讀的也接）；上次那頁不見了（404）開首頁。
 /// 同 wikiPage，多一個 `"jump":"sN"` 是上次讀到的那段（Kotlin 載入時帶在 # 後面）
 pub fn start() -> Value {
+    let ask = ask();
     let pos = match api().and_then(|a| a.wiki_progress()) {
         Err(ApiError::Unauthorized) => return api_err(ApiError::Unauthorized),
         // 問不到就開首頁
         r => r.ok().flatten(),
     };
     let path = pos.as_ref().map_or("", |p| p.path.as_str());
-    let got = match get_page(path) {
-        Err(ApiError::Http(404)) if !path.is_empty() => return page(""),
+    let got = match get_page(path, ask) {
+        Err(ApiError::Http(404)) if !path.is_empty() => {
+            return get_page("", ask).unwrap_or_else(api_err)
+        }
         r => r,
     };
     let mut v = match got {
@@ -943,6 +979,9 @@ pub fn start() -> Value {
     };
     let Some(pos) = pos else { return v };
     with(|s| {
+        if s.ask != ask {
+            return; // 畫好後又開了別頁：段落、位置都不是這頁的
+        }
         let k = s
             .marks
             .iter()
@@ -1311,9 +1350,9 @@ mod tests {
             r#"{"path":"fin/ma","anchor":"yi"}"#,
             r#"{"slug":"fin/ma","title":"均線","markdown":"前言\n\n## 甲\n\n內文\n\n## 乙\n\n內文\n",
                 "headings":[{"level":2,"text":"甲","anchor":"jia"},{"level":2,"text":"乙","anchor":"yi"}]}"#,
-            "{}", // 閱讀紀錄（沒有書）
-            "{}", // 讀到哪（捲回甲）
-            "{}", // 閱讀時間 30 秒
+            " {}", // 閱讀紀錄（沒有書）
+            "{}",  // 讀到哪（捲回甲）
+            "{}",  // 閱讀時間 30 秒
         ];
         let (site, h) = serve_seq(replies);
         crate::set_token(&site, Some("k".into())).unwrap();
@@ -1485,34 +1524,43 @@ mod tests {
         assert!(IMG_BASE.starts_with(crate::ORIGIN));
     }
 
-    /// 假後端：照順序回 replies，記下每個請求的第一行和內文（去掉空白、換行）
+    /// 假後端：照順序回 replies，第 i 個是第 i 則回給誰（第一行和內文，去掉空白、換行）；
+    /// 閱讀紀錄跟頁一起拿、先後不一定：前面加一個空白的那則只給它
     fn serve_seq(replies: Vec<&'static str>) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::Write;
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let site = format!("http://{}", l.local_addr().unwrap());
         let h = std::thread::spawn(move || {
-            replies
-                .into_iter()
-                .map(|body| {
-                    let (mut s, _) = l.accept().unwrap();
-                    let (mut req, mut b) = (String::new(), [0u8; 4096]);
-                    let whole = |r: &str| {
-                        r.split_once("\r\n\r\n").is_some_and(|(h, b)| {
-                            match h.to_ascii_lowercase().split("content-length: ").nth(1) {
-                                Some(n) => b.len() >= n.lines().next().unwrap().trim().parse().unwrap(),
-                                None => true,
-                            }
-                        })
-                    };
-                    while !whole(&req) {
-                        let k = s.read(&mut b).unwrap();
-                        req.push_str(&String::from_utf8_lossy(&b[..k]));
-                    }
-                    write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-                    let (head, body) = req.split_once("\r\n\r\n").unwrap();
-                    format!("{} {}", head.lines().next().unwrap(), body.replace([' ', '\n'], ""))
-                })
-                .collect::<Vec<_>>()
+            let mut got = vec![String::new(); replies.len()];
+            for _ in 0..replies.len() {
+                let (mut s, _) = l.accept().unwrap();
+                let (mut req, mut b) = (String::new(), [0u8; 4096]);
+                let whole = |r: &str| {
+                    r.split_once("\r\n\r\n").is_some_and(|(h, b)| {
+                        match h.to_ascii_lowercase().split("content-length: ").nth(1) {
+                            Some(n) => b.len() >= n.lines().next().unwrap().trim().parse().unwrap(),
+                            None => true,
+                        }
+                    })
+                };
+                while !whole(&req) {
+                    let k = s.read(&mut b).unwrap();
+                    req.push_str(&String::from_utf8_lossy(&b[..k]));
+                }
+                let history = req.starts_with("GET /knowledge/wiki/history ");
+                let i = (0..replies.len())
+                    .find(|&i| got[i].is_empty() && replies[i].starts_with(' ') == history)
+                    .unwrap();
+                let body = replies[i];
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                let (head, body) = req.split_once("\r\n\r\n").unwrap();
+                got[i] = format!(
+                    "{} {}",
+                    head.lines().next().unwrap(),
+                    body.replace([' ', '\n'], "")
+                );
+            }
+            got
         });
         (site, h)
     }
@@ -1528,7 +1576,7 @@ mod tests {
         };
         let (site, h) = serve_seq(vec![
             page("fin", "首頁", ""),
-            r#"{"read_paths":[],"books":[
+            r#" {"read_paths":[],"books":[
                 {"book":"fin","title":"技術分析","pages":["fin","fin/ma","fin/kd"],"titles":{"fin/ma":"均線","fin/kd":"KD"},
                  "level":"入門","prereqs":[{"page":"base"},{"missing":"微積分"}],
                  "source":{"kind":"book","id":"7","page":"fin/ma","name":"原書","file_type":"pdf"}},

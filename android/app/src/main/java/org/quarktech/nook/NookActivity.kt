@@ -127,6 +127,10 @@ class NookActivity : Activity() {
         val TABS = listOf("館藏", "影音", "Wiki", "熱門", "Natasha", "設定", "教室", "晶片")
         /** 導覽列、選單的順序（同桌面側欄）；號碼是 tab */
         val ORDER = listOf(0, 1, 2, 3, 6, 7, 4, 5)
+        /** 等多久算太久 */
+        const val SLOW = 8_000L
+        /** 拿不到的說法都這樣開頭：[say] 會給「再試一次」 */
+        val BAD = listOf("拿不到", "打不開", "搜尋不到：", "圖書館載入失敗", "無法載入", "讀不到")
         /** 照 TABS 的順序 */
         val NAV = intArrayOf(R.drawable.ic_library_big, R.drawable.ic_headphones, R.drawable.ic_book_open_text, R.drawable.ic_flame,
             R.drawable.ic_message_circle, R.drawable.ic_settings, R.drawable.ic_graduation_cap, R.drawable.ic_cpu)
@@ -136,6 +140,11 @@ class NookActivity : Activity() {
     // 書架、開書、頁面訊息、存進度照順序跑（nook-jni 的規定）；封面另外兩條
     internal val net = Executors.newSingleThreadExecutor()
     internal val pics = Executors.newFixedThreadPool(2)
+    /** 只拿資料來看的（清單、一頁、統計）各走各的：一支卡住，別頁和「再試一次」照樣送得出去（站長 12/24）。
+     *  誰先誰後由各頁自己的號碼認；要排在存進度後面的（關書、關影音）仍走 [net] */
+    internal val load = Executors.newCachedThreadPool { Thread(it, "nook-load") }
+    /** 各頁這次從什麼時候開始等（[say] 用） */
+    private val waits = HashMap<String, Long>()
     /** 抓整本書檔（打開、下載原檔）：大本的要好一陣子，不能佔著 [net] 讓別頁跟著等 */
     private val fetch = Executors.newFixedThreadPool(2)
     private val fetching = HashSet<Long>()
@@ -184,6 +193,8 @@ class NookActivity : Activity() {
     // Wiki（第 4 步）：開著的那頁 {slug,title,html,csp}、返回用的上一頁、搜尋結果或書目（有就顯示清單）
     private var wiki: JSONObject? = null
     private var wikiNote: String? = null
+    /** 提示那行的「再試一次」做什麼（開頁、搜尋、書目） */
+    private var wikiAgain: () -> Unit = {}
     private val wikiTrail = ArrayList<String>()
     private var wikiFrom = -1 // 從哪個分頁跳來的（-1 不是跳來的），返回退完跳來之後看的頁就回那裡
     private var wikiFromAt = 0 // 剛跳來時 wikiTrail 有幾頁
@@ -251,6 +262,7 @@ class NookActivity : Activity() {
     private var natEpoch = 0
     /** 對話串：0 還沒拿、1 拿中、2 拿到了 */
     private var natLoad = 0
+    private var natOpens = 0
     /** 閱讀器旁邊開著 Natasha（寬螢幕並排，窄的蓋在書上） */
     private var natSide = false
     /** 夠寬時她在每一頁旁邊（同電腦版右欄）：換頁、開書都留著；收起來（折疊機合上）就不佔，攤開又回來 */
@@ -420,6 +432,8 @@ class NookActivity : Activity() {
     private var quizNote: String? = null
     private var voc: JSONObject? = null
     private var vocNote: String? = null
+    private var vocAsks = 0
+    private var quizAsks = 0
     private var vocShown = IntArray(0)
     private var vocSrc: String? = null
     private var vocCount: TextView? = null
@@ -796,7 +810,7 @@ class NookActivity : Activity() {
         wikiWeb?.destroy() // 重建（換外觀、深淺色）時舊的才不會連同舊 Activity 留在記憶體
         hot.destroy(); classroom.destroy(); links.destroy(); wikiSrc.destroy()
         net.shutdown() // 排著的（存進度）跑完才停
-        pics.shutdownNow(); fetch.shutdown(); stats.destroy()
+        pics.shutdownNow(); load.shutdownNow(); fetch.shutdown(); stats.destroy()
         if (natSpeaker.isInitialized()) speaker.close()
         wikiSpeaker?.close()
         talkNet.shutdownNow(); pictures.close()
@@ -907,6 +921,24 @@ class NookActivity : Activity() {
     internal fun text(s: String, size: Float, c: Int, bold: Boolean = false) = TextView(this).apply {
         text = s; textSize = size; setTextColor(c)
         if (bold) typeface = SEMI
+    }
+
+    /** 開始等：[say] 的 8 秒從這裡算 */
+    internal fun wait(key: String) { waits[key] = SystemClock.elapsedRealtime() }
+
+    /** 頁首那句提示。「…中…」等超過 8 秒換成「比平常久」、出現「再試一次」；拿不到的馬上有「再試一次」。
+     *  quiet：手上有舊的可以看，8 秒內不出聲 */
+    internal fun say(key: String, s: String, quiet: Boolean = false, again: (() -> Unit)?): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        val line = text(s, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }
+        addView(line)
+        fun retry() { again?.let { a -> addView(button("再試一次", false) { a() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins(dp(8), 0, dp(8), dp(4)) }) } }
+        if (BAD.any(s::startsWith)) return@apply retry()
+        if (!s.endsWith("中…")) return@apply
+        if (quiet) visibility = View.GONE
+        val late = { line.text = "比平常久，還在讀取…"; visibility = View.VISIBLE; retry() }
+        val left = SLOW - (SystemClock.elapsedRealtime() - (waits[key] ?: SystemClock.elapsedRealtime()))
+        if (left <= 0) late() else postDelayed(late, left)
     }
 
     private fun center(s: String, c: Int) = text(s, 15f, c).apply { gravity = Gravity.CENTER; setPadding(dp(24), 0, dp(24), 0) }
@@ -1240,14 +1272,17 @@ class NookActivity : Activity() {
     private var upPct = -1
     private var upAt = 0L // 上次查的時間；0 是還沒查
     private var upLine: TextView? = null
+    private var upSeq = 0
 
     private fun checkUpdate() {
         up = null; upNow = null; upNote = "查新版中…"; upAt = SystemClock.elapsedRealtime()
         val me = packageManager.getPackageInfo(packageName, 0).longVersionCode
-        net.execute {
+        val n = ++upSeq
+        ui.postDelayed({ if (n == upSeq && upNote == "查新版中…" && !isDestroyed) { upNote = "查新版比平常久，可以再按一次右邊的重新整理"; if (tab == 5) render() } }, SLOW)
+        load.execute {
             val j = JSONObject(NativeNook.appLatest(me))
             ui.post {
-                if (isDestroyed || !signedIn || upPct >= 0) return@post
+                if (isDestroyed || !signedIn || upPct >= 0 || n != upSeq) return@post
                 if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
                 up = j.takeIf { it.optBoolean("newer") }
                 upNow = j.optString("changes").takeIf { up == null && it.isNotEmpty() }
@@ -1340,10 +1375,10 @@ class NookActivity : Activity() {
             iconButton(R.drawable.ic_download, "找書") { anna.open() },
             iconButton(R.drawable.ic_list_checks, "整理名單") { wikiQueue.open(false) { loadShelf(quiet = true) } },
             iconButton(R.drawable.ic_highlighter, "我的劃線") { mine = JSONArray(); scrolledTo.remove("劃線"); loadMine() },
-            iconButton(R.drawable.ic_refresh_cw, "重新整理") { loadShelf() },
+            iconButton(R.drawable.ic_refresh_cw, "重新整理") { loadShelf(now = true) },
         ))
         if (shelfTotal == 0) head.addView(libraryHead(false, null))
-        note?.let { head.addView(text(it, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }) }
+        note?.let { head.addView(say("shelf", it) { loadShelf(now = true) }) }
         if (shelfTotal > 0) {
             val box = shelfBox ?: EditText(context).apply {
                 hint = "搜尋書名、作者"
@@ -1472,8 +1507,8 @@ class NookActivity : Activity() {
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(16), dp(16)) }
         val items = mine ?: JSONArray()
         for (i in 0 until items.length()) list.addView(noteRow(items.getJSONObject(i)))
-        mineNote?.let { list.addView(text(it, 14f, col(R.color.muted)).apply { gravity = Gravity.CENTER; setPadding(0, dp(12), 0, dp(12)) }) }
-        if (mineMore) list.addView(button(if (mineNote == null) "再多一些" else "再試一次", false) { loadMine() })
+        mineNote?.let { list.addView(say("mine", it) { loadMine() }) }
+        if (mineMore && mineNote == null) list.addView(button("再多一些", false) { loadMine() })
         return keepPage("劃線", topBar(
             iconButton(R.drawable.ic_chevron_left, "回書架", col(R.color.fg)) { mine = null; render() },
             title("我的劃線"),
@@ -1602,8 +1637,11 @@ class NookActivity : Activity() {
         wikiListSeq++
         wikiReview = false; wikiHits = null; wikiShowBooks = false; wikiNote = "載入中…"; wikiSel = null
         val seq = ++wikiSeq
+        // 返回沒開成時 slug 放回清單了：再試一次要先拿掉，不然返回又是同一頁
+        wikiAgain = { if (back && wikiTrail.lastOrNull() == slug) wikiTrail.removeAt(wikiTrail.size - 1); openWiki(slug, push, start, back) }
+        wait("wiki")
         render()
-        net.execute {
+        load.execute {
             val j = JSONObject(if (start) NativeNook.wikiStart() else NativeNook.wikiPage(slug))
             ui.post {
                 if (isDestroyed || !signedIn || seq != wikiSeq) return@post
@@ -1659,7 +1697,7 @@ class NookActivity : Activity() {
         fill("", null, "載入中…")
         peekDlg?.dismiss(); peekDlg = d
         d.show()
-        net.execute {
+        load.execute {
             val j = JSONObject(NativeNook.wikiPeek(slug))
             ui.post {
                 if (isDestroyed || peekDlg !== d) return@post
@@ -1698,7 +1736,9 @@ class NookActivity : Activity() {
     }
 
     /** 分類樹（麵包屑的名字、標籤、圖的資料夾也靠它）：第一次開 Wiki 才拿，到了把開著的那頁補齊 */
-    private fun loadWikiTree() = wikiTree.load { p ->
+    private fun wikiTreeAgain() { loadWikiTree(true); render() }
+
+    private fun loadWikiTree(again: Boolean = false) = wikiTree.load(again) { p ->
         if (p != null && p.optString("slug") == wiki?.optString("slug")) { wiki = p; wikiWeb?.reload() }
         if (tab == 2 && (wikiShowBooks || wide)) refresh() // 內螢幕左欄常駐分類樹
         find.refresh() // 搜尋開著：Wiki 頁到了，列表跟著多
@@ -1727,9 +1767,10 @@ class NookActivity : Activity() {
         if (q.isBlank()) return
         wikiQ = q.trim(); wikiNote = "搜尋中…"
         val seq = ++wikiListSeq
+        wikiAgain = { wikiSearch(wikiQ) }; wait("wiki")
         render()
-        net.execute {
-            val j = JSONObject(NativeNook.wikiSearch(wikiQ))
+        load.execute {
+            val j = JSONObject(NativeNook.wikiSearch(q.trim()))
             ui.post {
                 if (isDestroyed || !signedIn || seq != wikiListSeq) return@post
                 if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
@@ -1748,8 +1789,9 @@ class NookActivity : Activity() {
         if (wikiBooks != null) { wikiNote = null; return render() }
         wikiNote = "載入中…"
         val seq = ++wikiListSeq
+        wikiAgain = { showWikiList(true) }; wait("wiki")
         render()
-        net.execute {
+        load.execute {
             val j = JSONObject(NativeNook.wikiBooks())
             ui.post {
                 if (isDestroyed || !signedIn || seq != wikiListSeq) return@post
@@ -1846,7 +1888,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(8)) }
         })
         wikiTop = headCss(head) // 提示那行不算：拿到頁面就收掉了
-        (if (wikiShowBooks && !wikiByBook) wikiTree.note else wikiNote)?.let { head.addView(text(it, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }) }
+        if (wikiShowBooks && !wikiByBook) wikiTree.note?.let { head.addView(say("tree", it) { wikiTreeAgain() }) }
+        else wikiNote?.let { head.addView(say("wiki", it, again = wikiAgain)) }
         val hits = wikiHits
         val books = wikiBooks
         return when {
@@ -1941,7 +1984,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     val side = LinearLayout(context).apply {
                         orientation = LinearLayout.VERTICAL
                         addView(text("分類", 15f, col(R.color.muted), true).apply { setPadding(dp(20), dp(22), dp(16), dp(8)) })
-                        wikiTree.note?.let { addView(text(it, 14f, col(R.color.muted)).apply { setPadding(dp(20), 0, dp(16), dp(8)) }) }
+                        wikiTree.note?.let { addView(say("tree", it) { wikiTreeAgain() }) }
                     }
                     addView(wikiTree.view(wiki?.optString("slug") ?: "", side).apply { setBackgroundColor(col(R.color.panel)) },
                         LinearLayout.LayoutParams(dp(280), MATCH_PARENT))
@@ -2492,13 +2535,14 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         if (!signedIn) return
         if (natLoad == 2) return natTopicCheck()
         if (natLoad != 0) return
-        natLoad = 1; natNote = "載入中…"; natFill()
+        natLoad = 1; natNote = "載入中…"; wait("nat"); natFill()
         val (seq, epoch) = natSeq to natEpoch
+        val n = ++natOpens
         val here = natHere()
-        talkNet.execute {
+        load.execute { // 不排在 talkNet：對話拿不到時，照樣說得出去
             val j = JSONObject(NativeNook.natashaChat(here))
             ui.post {
-                if (isDestroyed || natEpoch != epoch) return@post
+                if (isDestroyed || natEpoch != epoch || n != natOpens) return@post
                 if (natNote == "載入中…") natNote = null
                 natLoad = 0 // 失敗的話下次打開再拿
                 if (natErr(j, "拿不到對話：")) return@post
@@ -2968,7 +3012,10 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             natPartial.isNotEmpty() -> c.addView(bubble(natPartial, false).also { natLive = it })
             natAsking || natJob >= 0 -> c.addView(bubble("…", false))
         }
-        for (s in listOfNotNull(natLooking, natNote)) c.addView(text(s, 13f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, dp(4)) })
+        // 對話還沒拿到：等太久、拿不到都能再試；之後的提示只是一句
+        val opening = natLoad != 2 && natNote != null
+        if (opening) c.addView(say("nat", natNote!!) { natLoad = 0; natOpen() })
+        for (s in listOfNotNull(natLooking, natNote.takeIf { !opening })) c.addView(text(s, 13f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, dp(4)) })
         natUnsent?.let { (t, ctx, shots) -> c.addView(button("再送一次", false) { natLines?.let { a -> a.remove(a.length() - 1) }; if (natCue >= 0) natCueAsks--; natPut(t, ctx, shots = shots) }) }
         natKeep()
     }
@@ -3257,22 +3304,32 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 
     // ---- 書架 ----
 
-    /** quiet：背景重拿，畫面不閃、拿不到就留著舊的 */
-    internal fun loadShelf(quiet: Boolean = false) {
+    private var shelfAsks = 0
+    private var shelfGot = 0
+
+    /** quiet：背景重拿，畫面不閃、拿不到就留著舊的；now：使用者按的，不排在存進度後面，也不先補送沒存到的 */
+    internal fun loadShelf(quiet: Boolean = false, now: Boolean = false) {
         ui.removeCallbacks(pollShelf)
+        val n = ++shelfAsks
         // 上次沒拿到的封面（斷線）再試一次
-        if (!quiet) { covers.values.removeAll { it == null }; note = "載入中…"; render() }
-        net.execute {
-            val j = JSONObject(NativeNook.books())
+        if (!quiet) { covers.values.removeAll { it == null }; note = "載入中…"; wait("shelf"); render() }
+        // 分類另外拿：慢了書先出來，到了才多出篩選列
+        if (domains == null || now) load.execute {
+            val d = JSONObject(NativeNook.shelfDomains()).optJSONObject("domains") ?: return@execute
+            ui.post { if (!isDestroyed && signedIn && "$d" != "$domains") { domains = d; if (shelfTotal > 0) render() } }
+        }
+        (if (now) load else net).execute {
+            val j = JSONObject(NativeNook.books(!now))
             ui.post {
-                if (isDestroyed || !signedIn) return@post
+                // 後來的已經拿到了：這次的不要（Rust 那邊留的也是後來的）
+                if (isDestroyed || !signedIn || n < shelfGot) return@post
                 if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
                 if (j.has("books")) {
-                    domains = j.optJSONObject("domains"); shelfSorts = j.optJSONArray("sorts") ?: JSONArray()
+                    shelfGot = n; shelfSorts = j.optJSONArray("sorts") ?: JSONArray()
                     pickShelf() // 照現在的篩選重排剛拿到的書
                     note = if (shelfTotal == 0) "書架上還沒有書" else null
                     shelfPoll = j.optLong("poll")
-                } else if (!quiet) note = j.optString("error")
+                } else if (!quiet) note = "拿不到書架：" + j.optString("error")
                 if (shelfPoll > 0) ui.postDelayed(pollShelf, shelfPoll)
                 if (!quiet) render()
             }
@@ -3282,8 +3339,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     /** 接著拿下一批我的劃線 */
     private fun loadMine() {
         val offset = mine?.length() ?: return
-        mineMore = false; mineNote = "載入中…"; render()
-        net.execute {
+        mineMore = false; mineNote = "載入中…"; wait("mine"); render()
+        load.execute {
             val j = JSONObject(NativeNook.mine(offset.toLong()))
             ui.post {
                 val m = mine ?: return@post
@@ -3294,7 +3351,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     for (i in 0 until got.length()) m.put(got.get(i))
                     mineMore = j.optBoolean("more")
                     mineNote = if (m.length() == 0) "還沒有劃線" else null
-                } else { mineNote = "拿不到劃線：" + j.optString("error"); mineMore = true } // 留著鈕可以再試
+                } else { mineNote = "拿不到劃線：" + j.optString("error"); mineMore = true }
                 render()
             }
         }
@@ -3670,19 +3727,24 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         return if (h > 0) "%d:%02d:%02d".format(h, m, x) else "%d:%02d".format(m, x)
     }
 
-    /** quiet：只換徽章，不出「載入中」 */
-    private fun loadMedia(quiet: Boolean = false) {
+    private var mediaAsks = 0
+    private var mediaGot = 0
+
+    /** quiet：只換徽章，不出「載入中」；after：排在存位置後面（剛關掉一集，清單的聽到幾 % 才是新的） */
+    private fun loadMedia(quiet: Boolean = false, after: Boolean = false) {
         ui.removeCallbacks(pollMedia)
-        if (!quiet) { thumbBad.clear(); mediaNote = "載入中…"; render() }
-        net.execute {
+        val n = ++mediaAsks
+        if (!quiet) { thumbBad.clear(); mediaNote = "載入中…"; wait("media"); render() }
+        (if (after) net else load).execute {
             val j = JSONObject(NativeNook.mediaList())
             ui.post {
-                if (isDestroyed || !signedIn) return@post
+                if (isDestroyed || !signedIn || n < mediaGot) return@post
                 if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
                 val items = j.optJSONArray("items")
                 if (items != null) {
-                    // 背景重拿（quiet）不清「沒成功」這類提示，只清上次拿不到清單的
-                    media = j; mediaNote = if (items.length() == 0) "還沒有影音" else mediaNote?.takeIf { quiet && !it.startsWith("拿不到影音") }
+                    // 背景重拿（quiet）不清「沒成功」這類提示，只清上次拿不到清單的、還在等的
+                    mediaGot = n
+                    media = j; mediaNote = if (items.length() == 0) "還沒有影音" else mediaNote?.takeIf { quiet && !it.startsWith("拿不到影音") && it != "載入中…" }
                     // 上次選的來源或分類不見了就回全部
                     if (mediaSrc != null && j.optJSONObject("cats")?.has(mediaSrc) != true) { mediaSrc = null; mediaCat = null }
                     if (mediaCat != null && j.optJSONObject("cats")?.optJSONArray(mediaSrc)?.let { a -> (0 until a.length()).any { a.optString(it) == mediaCat } } != true) mediaCat = null
@@ -3723,7 +3785,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun openPodcasts() {
         val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val web = button("到網頁管理", false) {}.apply { visibility = View.GONE }
-        val foot = text("載入中…", 12f, col(R.color.muted)).apply { setPadding(0, dp(12), 0, 0) }
+        val foot = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(12), 0, 0) }
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), dp(8)) }
         val dlg = android.app.AlertDialog.Builder(this).setTitle("播客來源").setView(ScrollView(this).apply { addView(box) })
             .setPositiveButton("關閉", null)
@@ -3732,7 +3794,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             .create()
         podDlg = dlg
         // 背景做完才畫；關掉了就不畫
-        fun run(work: () -> String, then: (JSONObject) -> Unit) = net.execute {
+        fun run(work: () -> String, on: java.util.concurrent.Executor = net, then: (JSONObject) -> Unit) = on.execute {
             val j = JSONObject(work())
             ui.post {
                 if (isDestroyed || !signedIn || !dlg.isShowing) return@post
@@ -3741,6 +3803,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         }
         val notes = HashMap<Long, String>()
         lateinit var load: () -> Unit
+        var asks = 0
+        fun tell(s: String, quiet: Boolean = false) { foot.removeAllViews(); foot.addView(say("pod", s, quiet) { load() }) }
         // 成功、失敗都重拿：開關和集數才會是後端現在的樣子
         fun act(id: Long, what: String, n: Long) = run({ NativeNook.podcastDo(id, what, n) }) { j ->
             val e = str(j, "error")
@@ -3776,11 +3840,15 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             })
         }
         load = {
-            run({ NativeNook.podcasts() }) { j ->
+            val n = ++asks
+            wait("pod")
+            tell("載入中…", rows.childCount > 0)
+            run({ NativeNook.podcasts() }, this.load) { j ->
+                if (n != asks) return@run
                 rows.removeAllViews()
                 val l = j.optJSONArray("items") ?: JSONArray()
                 for (i in 0 until l.length()) rows.addView(row(l.getJSONObject(i)))
-                foot.text = str(j, "error")?.let { "拿不到播客來源：$it" } ?: j.optString("foot")
+                tell(str(j, "error")?.let { "拿不到播客來源：$it" } ?: j.optString("foot"))
                 str(j, "web")?.let { p -> web.visibility = View.VISIBLE; web.setOnClickListener { browse(site + p) } }
             }
         }
@@ -3858,6 +3926,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         curCue = -1; loopNow = JSONObject(); mode = 0; syncShadow(); lessonOn = false; lessonPics.clear()
         cueFollow = true; cueList.setSelection(0)
         render()
+        val mine = ep
+        ui.postDelayed({ if (ep === mine && epNote == "打開中…" && !isDestroyed) { epNote = "比平常久，還在打開…"; render() } }, SLOW)
         net.execute {
             val j = JSONObject(NativeNook.mediaOpen(id))
             ui.post {
@@ -3888,7 +3958,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun closeEpisode() {
         stopEpisode()
         ep = null; epNote = null; curCue = -1; mode = 0; lessonOn = false; lessonPics.clear()
-        loadMedia()
+        loadMedia(after = true)
     }
 
     /** 停播放器、排著存位置（沒在播也叫 mediaStop，讓 Rust 那邊放掉那集） */
@@ -4308,7 +4378,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val head = epHead
         head.removeAllViews()
         head.addView(top)
-        mediaNote?.let { head.addView(text(it, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }) }
+        mediaNote?.let { head.addView(say("media", it) { loadMedia() }) }
         if (m != null && !m.isNull("resume")) m.optJSONArray("items")?.optJSONObject(m.optInt("resume"))?.let { a ->
             head.addView(LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
@@ -4531,11 +4601,12 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     }
 
     private fun loadVocab() {
-        vocNote = "載入中…"; render()
-        net.execute {
+        vocNote = "載入中…"; wait("voc"); render()
+        val n = ++vocAsks
+        load.execute {
             val j = JSONObject(NativeNook.vocab())
             ui.post {
-                if (isDestroyed || !signedIn) return@post
+                if (isDestroyed || !signedIn || n != vocAsks) return@post
                 if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
                 if (j.has("words")) { voc = j; vocNote = null } else vocNote = "無法載入單字資料：" + j.optString("error")
                 pickVocab()
@@ -4558,7 +4629,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         (vocList.parent as? ViewGroup)?.removeView(vocList)
         vocList.setPadding(0, 0, 0, dp(16))
         addView(vocList)
-        vocNote?.let { head.addView(text(it, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }) }
+        vocNote?.let { head.addView(say("voc", it) { loadVocab() }) }
         val v = voc ?: return@apply
         head.addView(searchField(vocBox), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(4)) })
         val srcs = v.optJSONArray("sources") ?: JSONArray()
@@ -4614,11 +4685,12 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     }
 
     private fun loadQuiz() {
-        quizNote = "載入中…"; render()
-        net.execute {
+        quizNote = "載入中…"; wait("quiz"); render()
+        val n = ++quizAsks
+        load.execute {
             val j = JSONObject(NativeNook.quizLoad())
             ui.post {
-                if (isDestroyed || !signedIn) return@post
+                if (isDestroyed || !signedIn || n != quizAsks) return@post
                 if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
                 if (j.has("stage")) { quiz = j; quizNote = null } else quizNote = "拿不到聽力題目：" + j.optString("error")
                 if (tab == 1 && study == 1) render()
@@ -4645,9 +4717,9 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         fun wide(v: View) = box.addView(v, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) })
         fun act(v: View) = box.addView(v, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(16); gravity = Gravity.CENTER_HORIZONTAL })
         val q = quiz
-        quizNote?.let { mid(it, 14f, col(if (q == null && it == "載入中…") R.color.muted else R.color.bad)) }
+        quizNote?.let { if (q == null || it == "載入中…") box.addView(say("quiz", it) { loadQuiz() }) else mid(it, 14f, col(R.color.bad)) }
         when (q?.optString("stage")) {
-            null -> if (quizNote != "載入中…") act(button("再試一次", false) { loadQuiz() })
+            null -> {}
             "ask" -> quizAsk(q, box, ::wide)
             "done" -> {
                 mid("測驗完成", 18f, col(R.color.fg))

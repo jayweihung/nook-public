@@ -36,6 +36,8 @@ internal class WikiSrc(private val act: NookActivity) {
     private var box: EditText? = null
     /** 登出、換分頁一次加一：上一次送出去的晚回來就丟掉 */
     private var epoch = 0
+    /** 拿一次加一：按了「再試一次」，卡住的那次晚回來不蓋掉 */
+    private var asks = 0
     /** 有來源在等或在整理：隔一下重讀，標記自己會變；離開那頁就不重讀 */
     private val again = Runnable { if (showing()) load() }
 
@@ -54,11 +56,12 @@ internal class WikiSrc(private val act: NookActivity) {
     private fun load() {
         val k = kind ?: return
         if (!act.signedIn) return
-        val e = epoch
-        net.execute {
+        val (e, n) = epoch to ++asks
+        act.wait("src")
+        act.load.execute {
             val j = JSONObject(NativeNook.wikiSources(k))
             act.ui.post {
-                if (e != epoch || act.isDestroyed) return@post
+                if (e != epoch || n != asks || act.isDestroyed) return@post
                 // 讀不到（網路）：有畫過就留著、寫原因
                 if (j.has("error") && list?.has("rows") == true) note = j.getString("error") else list = j
                 act.ui.removeCallbacks(again)
@@ -114,9 +117,9 @@ internal class WikiSrc(private val act: NookActivity) {
     )
 
     private fun body(): List<View> {
-        val j = list ?: return listOf(line("載入中…", 14f, R.color.muted))
+        val j = list ?: return listOf(act.say("src", "載入中…") { load(); act.render() })
         act.str(j, "hidden")?.let { return listOf(act.blank(R.drawable.ic_folder_tree, it)) }
-        if (!j.has("rows")) return listOf(line(j.optString("error"), 14f, R.color.warn))
+        if (!j.has("rows")) return listOf(act.say("src", "拿不到來源：" + j.optString("error")) { list = null; load(); act.render() })
         val views = mutableListOf<View>(act.text(j.getString("help"), 13f, col(R.color.muted)).apply { setPadding(dp(16), dp(4), dp(16), dp(4)) })
         act.str(j, "empty")?.let { views += line(it, 14f, R.color.muted) }
         val rows = j.getJSONArray("rows")

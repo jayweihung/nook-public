@@ -44,6 +44,11 @@ internal class Library(private val act: NookActivity) {
     /** 正在拿下一頁 */
     private var more = false
     private var moreError: String? = null
+    private var mores = 0
+    /** 正在拿第一頁 */
+    private var busy = false
+    /** 分類拿到了（一次就好） */
+    private var named = false
     /** 有書在整理進 Wiki：隔一陣子安靜重拿那幾頁，徽章才會動；沒在看圖書館就再等（同書架） */
     private var pollMs = 0L
     private val pollLater = object : Runnable {
@@ -99,7 +104,7 @@ internal class Library(private val act: NookActivity) {
     /** 登出：上一個帳號看過、搜過什麼都不留 */
     fun reset() {
         seq++; epoch++; shown = false; j = null; note = null; pick.clear(); pick.sort = null; adding.clear(); errors.clear(); rows = emptyList()
-        asked = null; more = false; moreError = null
+        asked = null; more = false; moreError = null; busy = false; named = false
         act.ui.removeCallbacks(pollLater)
         box.setText("")
     }
@@ -107,14 +112,16 @@ internal class Library(private val act: NookActivity) {
     /** typing：打字搜的，不重建整頁（重建搜尋框會掉焦點、鍵盤會收），舊的書留著等新的回來 */
     fun load(typing: Boolean = false) {
         val (n, query) = ++seq to q.trim()
-        asked = query; more = false; moreError = null
+        asked = query; more = false; moreError = null; busy = true; act.wait("library")
         if (typing && note == null) fill() else { note = "載入中…"; act.render() }
         val f = NookActivity.BookFilter().also { it.domain = pick.domain; it.sub = pick.sub; it.level = pick.level; it.nature = pick.nature; it.sort = pick.sort }
-        act.net.execute {
+        if (!named) loadNames()
+        act.load.execute {
             val got = JSONObject(NativeNook.library(query, f.domain, f.sub, f.level, f.nature, f.sort ?: "discovered_at"))
             act.ui.post {
                 if (act.isDestroyed || !act.signedIn || n != seq) return@post
                 if (got.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
+                busy = false
                 val quiet = typing && note == null && got.has("groups")
                 if (got.has("groups")) { j = got; note = null }
                 else note = "圖書館載入失敗：" + got.optString("error")
@@ -124,17 +131,27 @@ internal class Library(private val act: NookActivity) {
         }
     }
 
+    /** 分類另外拿：慢了書先出來，到了才有篩選列和分組的名字 */
+    private fun loadNames() {
+        val e = epoch
+        act.load.execute {
+            val got = JSONObject(NativeNook.libraryDomains())
+            act.ui.post {
+                if (act.isDestroyed || !act.signedIn || e != epoch || !got.has("groups")) return@post
+                named = true
+                if (j != null && !busy) { j = got; if (shown) act.refresh() }
+            }
+        }
+    }
+
     /** 拿下一頁接在後面 */
     private fun loadMore() {
-        if (more) return
-        val n = seq
-        more = true; moreError = null; fill()
-        act.net.execute {
-            // 排隊時又搜了別的：不用拿了
-            if (n != seq) return@execute
+        val (n, m) = seq to ++mores
+        more = true; moreError = null; act.wait("libraryMore"); fill()
+        act.load.execute {
             val got = JSONObject(NativeNook.libraryMore())
             act.ui.post {
-                if (act.isDestroyed || !act.signedIn || n != seq) return@post
+                if (act.isDestroyed || !act.signedIn || n != seq || m != mores) return@post
                 if (got.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
                 more = false
                 if (got.has("groups")) j = got else moreError = "載入失敗：" + got.optString("error")
@@ -149,7 +166,7 @@ internal class Library(private val act: NookActivity) {
         act.ui.removeCallbacks(pollLater)
         if (j == null) return
         val n = seq
-        act.net.execute {
+        act.load.execute {
             if (n != seq) return@execute // 又搜了別的，那次會帶新的回來
             val got = JSONObject(NativeNook.libraryPoll())
             act.ui.post {
@@ -180,7 +197,7 @@ internal class Library(private val act: NookActivity) {
             act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { load() },
         ))
         head.addView(act.libraryHead(true, box.takeIf { j != null }))
-        note?.let { head.addView(act.text(it, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }) }
+        note?.let { head.addView(act.say("library", it) { load() }) }
         j?.let { v ->
             act.filterRows(pick, v.optJSONObject("domains"), v.optJSONArray("sorts") ?: JSONArray()) { load() }.forEach { head.addView(it) }
         }
@@ -204,10 +221,12 @@ internal class Library(private val act: NookActivity) {
         foot.removeAllViews()
         val left = j?.optInt("left") ?: 0
         if (left > 0 && note == null) {
-            foot.addView(if (more) act.text("載入中…", 14f, col(R.color.muted)) else act.button("再載入（還有 $left 本）", false) { loadMore() })
+            foot.addView(if (more) act.say("libraryMore", "載入中…") { loadMore() } else act.button("再載入（還有 $left 本）", false) { loadMore() })
             moreError?.let { foot.addView(act.text(it, 12f, col(R.color.warn))) }
         }
         empty.removeAllViews()
+        // 打字搜：舊的先看著，太久才說
+        if (busy && note == null) empty.addView(act.say("library", "載入中…", quiet = true) { load() })
         if (out.isNotEmpty() || j == null || note != null) return
         val narrowed = !asked.isNullOrEmpty() || pick.domain != 0L || pick.level != null || pick.nature != null
         empty.addView(if (narrowed) act.blank(R.drawable.ic_search, "沒有符合條件的書", act = act.button("清除篩選", false) { pick.clear(); box.setText(""); load() })

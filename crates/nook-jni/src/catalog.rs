@@ -1,6 +1,6 @@
 //! 圖書館分頁（Android）：策展收進來的書。搜尋、篩選和排序在後端，接頁、分組在 nook_core::shelf（跟桌面同一份）；Kotlin 只畫。
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use jni::objects::{JClass, JString};
@@ -12,7 +12,8 @@ use nook_core::shelf::{self, Filter, LibraryList};
 use serde_json::{json, Value};
 
 use crate::{
-    api, api_err, book_filter, call, domains_json, fail, keyed, lock, string, text, SHELF_ROUND,
+    api, api_err, book_filter, call, domains_json, fail, keyed, lock, string, text, LATE,
+    SHELF_ROUND,
 };
 
 /// 上次拿到的：照 query、filter、sort 拿的書（可能好幾頁）、篩選列的分類。登出、換金鑰由 [`crate::forget_shelf`] 清
@@ -26,13 +27,18 @@ struct Lib {
 }
 
 static LIB: LazyLock<Mutex<Lib>> = LazyLock::new(Mutex::default);
+/// 換一次條件加一：卡住的那次（第一頁、下一頁、重拿）晚回來，不蓋掉後來的
+static ASK: AtomicU64 = AtomicU64::new(0);
+/// 拿下一頁一次加一：同一頁不接兩次
+static MORE: AtomicU64 = AtomicU64::new(0);
 
 pub fn forget() {
     *lock(&LIB) = Lib::default();
 }
 
-/// 連網照搜尋、篩選、排序拿第一頁（分類拿不到不擋，篩選列就不出），回 [`view`]
+/// 連網照搜尋、篩選、排序拿第一頁，回 [`view`]；分類另外拿（[`domains`]），慢了書先出來
 pub fn load(f: Filter, sort: &str, query: &str) -> Value {
+    let ask = ASK.fetch_add(1, Ordering::SeqCst) + 1;
     let round = SHELF_ROUND.load(Ordering::SeqCst);
     let api = match api() {
         Ok(a) => a,
@@ -43,14 +49,15 @@ pub fn load(f: Filter, sort: &str, query: &str) -> Value {
         Ok(p) => list.add(p),
         Err(e) => return api_err(e),
     }
-    let domains = api.library_domains().ok();
     {
         let mut g = lock(&LIB);
         if SHELF_ROUND.load(Ordering::SeqCst) != round {
             return fail("拿圖書館的途中換了帳號，請重新整理");
         }
-        // 這次沒拿到分類：留著上次的，篩選列才不會忽然不見
-        let domains = domains.or_else(|| g.domains.take());
+        if ASK.load(Ordering::SeqCst) != ask {
+            return fail(LATE);
+        }
+        let domains = g.domains.take();
         *g = Lib {
             list,
             query: query.to_owned(),
@@ -62,9 +69,27 @@ pub fn load(f: Filter, sort: &str, query: &str) -> Value {
     view()
 }
 
-/// 連網拿下一頁接在後面（搜尋、篩選、排序照上次 [`load`]），回 [`view`]。
-/// 跟 [`load`] 都在 Kotlin 的同一條連網執行緒上跑，不會同時
+/// 分類（連網），回 [`view`]：篩選列和分組的名字才有。拿不到留著上次的
+pub fn domains() -> Value {
+    let round = SHELF_ROUND.load(Ordering::SeqCst);
+    let got = match api().and_then(|a| a.library_domains()) {
+        Ok(d) => d,
+        Err(e) => return api_err(e),
+    };
+    {
+        let mut g = lock(&LIB);
+        if SHELF_ROUND.load(Ordering::SeqCst) != round {
+            return fail("拿圖書館的途中換了帳號，請重新整理");
+        }
+        g.domains = Some(got);
+    }
+    view()
+}
+
+/// 連網拿下一頁接在後面（搜尋、篩選、排序照上次 [`load`]），回 [`view`]；途中換了條件就丟掉
 pub fn more() -> Value {
+    let ask = ASK.load(Ordering::SeqCst);
+    let nth = MORE.fetch_add(1, Ordering::SeqCst) + 1;
     let round = SHELF_ROUND.load(Ordering::SeqCst);
     let (f, sort, query, page) = {
         let g = lock(&LIB);
@@ -83,6 +108,9 @@ pub fn more() -> Value {
         let mut g = lock(&LIB);
         if SHELF_ROUND.load(Ordering::SeqCst) != round {
             return fail("拿圖書館的途中換了帳號，請重新整理");
+        }
+        if ASK.load(Ordering::SeqCst) != ask || MORE.load(Ordering::SeqCst) != nth {
+            return fail(LATE);
         }
         g.list.add(got);
     }
@@ -134,6 +162,7 @@ pub fn queued(id: i64, status: &str) {
 
 /// 有書在排隊、整理中：只重拿有那些書的那幾頁，換 Wiki 狀態，回 [`view`]；拿不到的那頁留著舊的
 pub fn poll() -> Value {
+    let ask = ASK.load(Ordering::SeqCst);
     let round = SHELF_ROUND.load(Ordering::SeqCst);
     let (f, sort, query, pages) = {
         let g = lock(&LIB);
@@ -150,6 +179,9 @@ pub fn poll() -> Value {
                 let mut g = lock(&LIB);
                 if SHELF_ROUND.load(Ordering::SeqCst) != round {
                     return fail("拿圖書館的途中換了帳號，請重新整理");
+                }
+                if ASK.load(Ordering::SeqCst) != ask {
+                    return fail(LATE);
                 }
                 g.list.refresh(p);
             }
@@ -190,6 +222,14 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_library<'l>(
         let (q, s) = (string(env, &query)?, string(env, &sort)?);
         Ok(text(load(f, &s, &q)))
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_libraryDomains<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(domains())))
 }
 
 #[no_mangle]
@@ -269,7 +309,10 @@ mod tests {
             domain: Some(1),
             ..Default::default()
         };
+        // 書先出來，分類到了才有篩選列和分組的名字
         let v = load(f, shelf::LIBRARY_SORTS[0].0, "期權");
+        assert_eq!((&v["left"], &v["domains"]), (&json!(1), &Value::Null));
+        let v = domains();
         assert_eq!(v["left"], 1);
         assert_eq!(v["groups"][0]["name"], "財經 > 技術分析（1）");
         let a = &v["groups"][0]["books"][0];

@@ -142,4 +142,4 @@ Remove-Item Env:NOOK_SHOT, Env:NOOK_OPEN
 
 ## 編 Android
 
-在 CI 的 Linux 機器編（不在 Mac 編）：`cd android && ./gradlew --max-workers=2 assembleDebug`。`build-rust.sh` 先編 `libnook_jni.so`，閱讀器共用 `web/` 的 reader.html、reader.js。
+在 Apple 晶片的 Mac 編，只編 arm64（真機和這種 Mac 的模擬器都是）：`cd android && ./gradlew assembleDebug`。`build-rust.sh` 先編 `libnook_jni.so`，閱讀器共用 `web/` 的 reader.html、reader.js。

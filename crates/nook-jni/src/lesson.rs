@@ -484,8 +484,14 @@ pub fn finish() -> Value {
 
 /// 離開教室（會連網）：還沒送的送完就收掉
 pub fn close() -> Value {
+    let no = NO.load(Ordering::SeqCst);
     let r = sync(true);
-    forget();
+    let mut g = lock(&SEAT);
+    // 送很久、期間已經進了別堂（「再試一次」不排隊）：那堂留著
+    if NO.load(Ordering::SeqCst) == no {
+        NO.fetch_add(1, Ordering::SeqCst);
+        *g = None;
+    }
     r
 }
 

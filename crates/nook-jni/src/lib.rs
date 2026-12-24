@@ -71,6 +71,9 @@ static OPEN: Mutex<Option<Open>> = Mutex::new(None);
 static SHELF: Mutex<Vec<Book>> = Mutex::new(Vec::new());
 /// 書架清掉一次加 1：books() 拿到一半登出或換金鑰，回來時對不上就不寫回（同書的快取的登出輪數）
 static SHELF_ROUND: AtomicU64 = AtomicU64::new(0);
+/// 拿書架的號碼（先問的小）和寫進 [`SHELF`] 的那次：卡住的那次晚回來，不蓋掉後來拿到的
+static SHELF_ASK: AtomicU64 = AtomicU64::new(0);
+static SHELF_GOT: AtomicU64 = AtomicU64::new(0);
 
 /// 清掉書架（登出、過期、換金鑰）；在鎖裡加輪數，books() 寫回前看得到
 fn forget_shelf() {
@@ -115,6 +118,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 fn open() -> MutexGuard<'static, Option<Open>> {
     OPEN.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// 後來又拿了一次，這次的不要了（Kotlin 照它自己的號碼丟掉，看不到這句）
+const LATE: &str = "已經換成後來那次了";
 
 fn fail(msg: impl Into<String>) -> Value {
     json!({ "error": msg.into() })
@@ -242,14 +248,16 @@ fn keyed(all: &[(&str, &str)]) -> Value {
 /// 書架：連網拿書和分類，存在 SHELF，回 [`shelf_pick`] 沒篩選時的樣子，再加
 /// `"domains"`（[`domains_json`]；分類拿不到不擋書架，回 null）、`"sorts":[{key,label}]`、
 /// `"poll"`：有書在整理進 wiki，過這麼多毫秒再拿一次（0 是不用）
-pub fn books() -> Value {
+/// catch_up：先補送上次沒送成的讀到哪（只在存進度的那條執行緒上用，才不會跟正在存的搶）；分類另外拿（[`shelf_domains`]）
+pub fn books(catch_up: bool) -> Value {
+    let ask = SHELF_ASK.fetch_add(1, Ordering::SeqCst) + 1;
     let round = SHELF_ROUND.load(Ordering::SeqCst); // 先記輪數再拿金鑰：兩步中間換金鑰也比得出來
     let api = match api() {
         Ok(a) => a,
         Err(e) => return api_err(e),
     };
     // 上次沒送成的讀到哪先補送，拿回來的書架才是新的
-    if let Some(c) = CACHE.get() {
+    if let Some(c) = CACHE.get().filter(|_| catch_up) {
         let reading = open().as_ref().map(|b| b.id);
         place::catch_up(&api, c, reading);
     }
@@ -262,11 +270,13 @@ pub fn books() -> Value {
         if SHELF_ROUND.load(Ordering::SeqCst) != round {
             return fail("拿書架的途中換了帳號，請重新整理"); // 不寫回上一個金鑰拿到的書
         }
-        *g = list;
+        if ask > SHELF_GOT.load(Ordering::SeqCst) {
+            SHELF_GOT.store(ask, Ordering::SeqCst);
+            *g = list;
+        }
     }
     let busy = shelf::wiki_busy(&lock(&SHELF));
     let mut v = shelf_pick("", &Filter::default(), "recent");
-    v["domains"] = json!(api.shelf_domains().ok().as_ref().map(domains_json));
     v["sorts"] = keyed(&shelf::SORTS.map(|(k, _, l)| (k, l)));
     v["poll"] = json!(if busy {
         nook_core::media::WIKI_POLL_MS
@@ -274,6 +284,12 @@ pub fn books() -> Value {
         0
     });
     v
+}
+
+/// 書架篩選列的分類（連網）：`{"domains"}`；拿不到是 `{"domains":null}`，篩選列就不出。跟書分開拿，慢了書先出來
+pub fn shelf_domains() -> Value {
+    let got = api().and_then(|a| a.shelf_domains());
+    json!({ "domains": got.ok().as_ref().map(domains_json) })
 }
 
 /// 在上次拿到的書上搜尋、篩選、排序（同桌面 shelf::pick）：
@@ -975,8 +991,17 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_loginExchange<'l>(
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_books<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
+    catch_up: jboolean,
 ) -> jstring {
-    call(env, |_| Ok(text(books())))
+    call(env, |_| Ok(text(books(catch_up != 0))))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_shelfDomains<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(shelf_domains())))
 }
 
 /// domain、sub 小於等於 0 是不篩；level、nature 是 null 或空字串是不篩
@@ -1391,6 +1416,63 @@ mod tests {
         set_token("https://x.org", None).unwrap();
     }
 
+    /// 假後端：每個請求各自回，`f(第幾個, 第一行)` 給「等幾毫秒、內容」
+    fn serve_slow(f: fn(usize, &str) -> (u64, &'static str)) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (i, s) in l.incoming().enumerate() {
+                let mut s = s.unwrap();
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let (ms, body) = f(i, req.lines().next().unwrap_or(""));
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        site
+    }
+
+    /// 站長 12/24：一支卡住不能讓整頁等，按「再試一次」拿到的也不能被晚回來的那次蓋掉
+    #[test]
+    fn 卡住的那次晚回來_不蓋掉後來的() {
+        let _g = test_global();
+        let site = serve_slow(|i, line| match (i, line.contains("/wiki/")) {
+            (0, false) => (
+                1500,
+                r#"[{"id":1,"filename":"舊的.pdf","file_type":"pdf"}]"#,
+            ),
+            (_, false) => (0, r#"[{"id":2,"filename":"新的.pdf","file_type":"pdf"}]"#),
+            _ if line.contains("/history") => (4000, r#"{"books":[]}"#),
+            _ if line.contains("slow") => (1500, r#"{"slug":"slow","title":"慢","markdown":"慢"}"#),
+            _ => (0, r#"{"slug":"fast","title":"快","markdown":"快"}"#),
+        });
+        set_token(&site, Some("k".into())).unwrap();
+        let old = std::thread::spawn(|| books(false));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(books(false)["books"][0]["id"], 2);
+        assert_eq!(old.join().unwrap()["books"][0]["id"], 2, "回的也是新的");
+        assert_eq!(
+            shelf_pick("", &Filter::default(), "recent")["books"][0]["id"],
+            2
+        );
+
+        // Wiki：閱讀紀錄卡住，頁照樣出來；慢的那頁晚回來，不蓋掉後來開的
+        wiki::forget();
+        let old = std::thread::spawn(|| wiki::page("slow"));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let from = std::time::Instant::now();
+        assert_eq!(wiki::page("fast")["slug"], "fast");
+        assert!(from.elapsed() < std::time::Duration::from_secs(1));
+        assert!(old.join().unwrap()["error"].is_string());
+        assert_eq!(wiki::title_of("fast").as_deref(), Some("快"));
+        set_token("https://x.org", None).unwrap();
+    }
+
     /// 書的快取、bridge、/book/、存進度和劃線串起來走一次（假後端）
     #[test]
     fn open_read_highlight_close() {
@@ -1400,7 +1482,7 @@ mod tests {
 
         // 沒登入：要重新登入
         set_token("https://x.org", None).unwrap();
-        assert_eq!(books()["login"], true);
+        assert_eq!(books(true)["login"], true);
         assert_eq!(open_book(3, "pdf", None)["login"], true);
         assert!(set_token("http://x.org", Some("k".into())).is_err());
         assert_eq!(open_book(3, "docx", None)["error"], "只開得了 PDF、EPUB");

@@ -29,6 +29,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
 /**
@@ -64,6 +65,8 @@ internal class Chip(private val act: NookActivity) {
     private var goto = 0
     /** 登出一次加一：上一個帳號的晚回來就丟掉 */
     private var epoch = 0
+    /** 拿一次加一：按了「再試一次」，卡住的那次晚回來不蓋掉 */
+    private var asks = 0
     private var wave: WaveImg? = null
     /** 原始碼那塊字（seenLines 量看到哪） */
     private var code: TextView? = null
@@ -98,18 +101,19 @@ internal class Chip(private val act: NookActivity) {
 
     // ---- 範例清單 ----
 
-    private fun load() = ask { NativeNook.chipExamples() }
+    /** 每次自己一條：上一次卡著，「再試一次」照樣送出去 */
+    private fun load() = ask(act.load) { NativeNook.chipExamples() }
 
     /** 清單的操作（連網）：拿到的換掉整個清單 */
-    private fun ask(what: () -> String) {
+    private fun ask(on: Executor = net, what: () -> String) {
         if (!act.signedIn) return
-        val e = epoch
-        note = null; busy = "讀取中…"
+        val (e, n) = epoch to ++asks
+        note = null; busy = "讀取中…"; act.wait("chip")
         if (act.tab == TAB) act.render()
-        net.execute {
+        on.execute {
             val j = JSONObject(what())
             act.ui.post {
-                if (e != epoch || act.isDestroyed) return@post
+                if (e != epoch || n != asks || act.isDestroyed) return@post
                 busy = null
                 if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
                 if (j.has("error")) note = "讀不到範例：" + j.optString("error") else list = j
@@ -140,11 +144,9 @@ internal class Chip(private val act: NookActivity) {
                 box0.addView(act.sideRow(chips))
             }
         }
-        busy?.let { box0.addView(line(it)) }
-        note?.let {
-            box0.addView(line(it))
-            box0.addView(act.button("再試一次", false) { note = null; load() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-        }
+        // 打開某一步的（OPEN_NOTE、「打不開：」）按那一步再試，這裡的是清單
+        busy?.let { box0.addView(if (it == "讀取中…") act.say("chip", it) { load() } else line(it)) }
+        note?.let { box0.addView(act.say("chip", it) { load() }) }
         val secs = l?.optJSONArray("sections")
         str(l ?: JSONObject(), "note")?.let { box0.addView(line(it)) }
         // 拿新的時舊的留著（按標題、再載入時畫面不跳）

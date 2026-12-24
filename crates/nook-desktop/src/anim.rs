@@ -80,6 +80,10 @@ impl Root {
 
     pub(crate) fn anim_lost(&mut self, why: &'static str, cx: &mut Context<Self>) {
         if let Some(a) = self.classroom.anim.as_mut() {
+            // 點過影片的話鍵盤還在那一頁裡，按 Esc 才關得掉
+            if let Some(page) = a.page.borrow().as_ref() {
+                page.blur();
+            }
             a.status = Some(why.into());
             cx.notify();
         }

@@ -76,14 +76,18 @@ public final class NativeNook {
     public static native String loginStart(String site, String client, String device);
     /** {"key":"qtk_…"} 或 {"error"} */
     public static native String loginExchange(String site, String code, String verifier);
-    /** 連網拿書架和分類：{"books":[{"id","title","author","kind","percent","done","wiki":徽章的字,"page":wiki 頁}],"resume":[…],"total","domains":{"top":[{id,name,count,subs}],"levels":[{key,label,count}],"natures":[…],"total"}|null,"sorts":[{key,label}],"poll":過幾毫秒再拿一次（0 不用）} */
-    public static native String books();
+    /** 連網拿書架（分類另外用 shelfDomains；catchUp：先補送沒送成的讀到哪，只在 net 那條用）：{"books":[{"id","title","author","kind","percent","done","wiki":徽章的字,"page":wiki 頁}],"resume":[…],"total","sorts":[{key,label}],"poll":過幾毫秒再拿一次（0 不用）} */
+    public static native String books(boolean catchUp);
+    /** 書架篩選列的分類（連網）：{"domains":{"top":[{id,name,count,subs}],"levels":[{key,label,count}],"natures":[…],"total"}|null} */
+    public static native String shelfDomains();
     /** 在上次 books() 拿到的書上搜尋、篩選、排序（不連網，UI 執行緒可叫）：{"books":[…],"resume":[…],"total"}；
      *  domain、sub ≤ 0 是不篩，level、nature 空或 null 是不篩，sort 是 books() 的 sorts 的 key */
     public static native String shelfPick(String query, long domain, long sub, String level, String nature, String sort);
     /** 圖書館：連網照搜尋、篩選、排序拿第一頁（參數同 shelfPick，sort 是 sorts 的 key，第一個是預設）：
-     *  {"groups":[{"name","books":[{"id","title","kind":開不了是 null,"sub","score","shelf","cover"}]}],"left":還有幾本沒拿,"domains":同 books(),"sorts"} */
+     *  {"groups":[{"name","books":[{"id","title","kind":開不了是 null,"sub","score","shelf","cover"}]}],"left":還有幾本沒拿,"domains":同 shelfDomains()，拿到才有,"sorts"} */
     public static native String library(String query, long domain, long sub, String level, String nature, String sort);
+    /** 圖書館的分類（連網），回同 library()：篩選列、分組的名字這時才有 */
+    public static native String libraryDomains();
     /** 照上次 library() 的搜尋、篩選、排序拿下一頁接在後面（連網），回同 library()（前面拿過的也在） */
     public static native String libraryMore();
     /** 有書在排進 Wiki（library() 回的 poll 大於 0）：只重拿那幾頁的 Wiki 狀態（連網），回同 library() */

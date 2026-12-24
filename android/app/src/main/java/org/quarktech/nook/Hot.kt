@@ -608,12 +608,13 @@ internal class Hot(private val act: NookActivity) {
     /** 拿報告；拿過的不再拿（重載先把 rep 清掉） */
     private fun loadReport(name: String) {
         if (rep?.optString("name") == name) return
-        rep = JSONObject().put("name", name)
+        val mine = JSONObject().put("name", name)
+        rep = mine; act.wait("report")
         val e = epoch
-        net.execute {
+        act.load.execute {
             val j = JSONObject(NativeNook.trendReport(name))
             act.ui.post {
-                if (act.isDestroyed || e != epoch || rep?.optString("name") != name) return@post
+                if (act.isDestroyed || e != epoch || rep !== mine) return@post
                 if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
                 rep = j.put("name", name)
                 if (act.tab == 3) act.render()
@@ -635,7 +636,7 @@ internal class Hot(private val act: NookActivity) {
         ))
         reportTop = act.headCss(head)
         val j = rep!!
-        if (!j.has("html")) head.addView(text(str(j, "error")?.let { "打不開報告：$it" } ?: "載入中…", 14f, col(R.color.muted)).apply { setTextIsSelectable(true); setPadding(dp(16), 0, dp(16), dp(8)) })
+        if (!j.has("html")) head.addView(act.say("report", str(j, "error")?.let { "打不開報告：$it" } ?: "載入中…") { rep = null; act.render() })
         val w = reportWeb ?: WebView(act).apply {
             act.run { scaleText() }
             settings.javaScriptEnabled = false

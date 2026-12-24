@@ -30,6 +30,7 @@ import android.widget.TextView
 import android.widget.VideoView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
 /** 後端的圖照黑板的粉筆色畫好了：淺色主題時墊在圖底下的深色（同 nook-core look.rs 的 CHALKBOARD） */
@@ -59,6 +60,8 @@ internal class Lesson(private val act: NookActivity) {
     private var note: String? = null
     /** 換課、離開、登出加一：之前的回來就丟掉 */
     private var epoch = 0
+    /** 進教室一次加一：按了「再試一次」，卡住的那次晚回來不蓋掉 */
+    private var loads = 0
     private var front = false
     private var host: LinearLayout? = null
     private var drawnAt = -1
@@ -183,9 +186,9 @@ internal class Lesson(private val act: NookActivity) {
 
     fun resume() { front = true; if (shown && j != null) view()?.let(::show) }
 
-    private fun work(f: () -> String, done: (JSONObject) -> Unit) {
+    private fun work(f: () -> String, on: Executor = net, done: (JSONObject) -> Unit) {
         val e = epoch
-        net.execute {
+        on.execute {
             val got = JSONObject(f())
             act.ui.post {
                 if (act.isDestroyed || e != epoch || !act.signedIn) return@post
@@ -194,10 +197,14 @@ internal class Lesson(private val act: NookActivity) {
         }
     }
 
-    private fun load() {
+    /** again：上一次卡著，不排在它後面；平常要排在存進度、離開上一堂後面 */
+    private fun load(again: Boolean = false) {
         val id = tutor ?: return
+        val n = ++loads
+        act.wait("lesson")
         if (note != null) { note = null; j = null; fill() }
-        work({ NativeNook.lessonLoad(id) }) {
+        work({ NativeNook.lessonLoad(id) }, if (again) act.load else net) {
+            if (n != loads) return@work
             pic = null; drawnAt = -1
             // 接回來的這堂已經沒了：回課表
             if (still && it.optBoolean("gone")) { close(); act.toast("上次那堂課打不開了：${it.optString("error")}") } else take(stay(it))
@@ -591,7 +598,8 @@ internal class Lesson(private val act: NookActivity) {
         if (v == null || msg != null) {
             h.addView(head)
             warn?.let(h::addView)
-            h.addView(text(msg ?: "", 15f, col(R.color.muted)).apply { setPadding(dp(16), dp(12), dp(16), dp(12)) })
+            if (v == null && note == null) h.addView(act.say("lesson", "讀取中…") { load(true); fill() })
+            else h.addView(text(msg ?: "", 15f, col(R.color.muted)).apply { setPadding(dp(16), dp(12), dp(16), dp(12)) })
             if (note != null) h.addView(act.button("再試一次", false) { load() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             return
         }

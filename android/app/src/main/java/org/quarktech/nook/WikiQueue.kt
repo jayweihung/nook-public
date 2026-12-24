@@ -10,6 +10,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import org.json.JSONObject
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
 /**
@@ -27,7 +28,7 @@ internal class WikiQueue(private val act: NookActivity) {
     fun close() { dlg?.dismiss(); dlg = null }
 
     /** 背景做完才畫；對話框關了就不畫；金鑰失效回登入 */
-    private fun run(d: AlertDialog, work: () -> String?, then: (JSONObject) -> Unit) = net.execute {
+    private fun run(d: AlertDialog, work: () -> String?, on: Executor = net, then: (JSONObject) -> Unit) = on.execute {
         if (dlg !== d) return@execute
         val j = runCatching { JSONObject(work() ?: "{}") }.getOrElse { JSONObject().put("error", it.message ?: "讀不懂") }
         act.ui.post {
@@ -42,7 +43,6 @@ internal class WikiQueue(private val act: NookActivity) {
         val box = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(4), dp(20), dp(8)) }
         val note = text("", 13f, col(R.color.warn)).apply { visibility = View.GONE; setPadding(0, dp(4), 0, dp(4)) }
         val rows = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
-        rows.addView(text("載入中…", 14f, col(R.color.muted)))
         box.addView(note, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         box.addView(rows, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         val d = AlertDialog.Builder(act).setTitle(if (video) "影音整理名單" else "書的整理名單")
@@ -55,6 +55,8 @@ internal class WikiQueue(private val act: NookActivity) {
         val busy = HashSet<Long>()
         lateinit var load: () -> Unit
         val again = Runnable { if (dlg === d) load() }
+        var asks = 0
+        fun first() { rows.removeAllViews(); act.wait("queue"); rows.addView(act.say("queue", "載入中…") { first(); load() }) }
         fun say(s: String?) { note.text = s ?: ""; note.visibility = if (s == null) View.GONE else View.VISIBLE }
 
         fun row(r: JSONObject, n: Int?) = LinearLayout(act).apply {
@@ -91,7 +93,9 @@ internal class WikiQueue(private val act: NookActivity) {
 
         load = {
             act.ui.removeCallbacks(again)
-            run(d, { NativeNook.wikiQueue(video) }) { j ->
+            val n = ++asks
+            run(d, { NativeNook.wikiQueue(video) }, act.load) { j ->
+                if (n != asks) return@run
                 if (j.has("line")) {
                     if (!had) say(null)
                     had = true
@@ -109,6 +113,7 @@ internal class WikiQueue(private val act: NookActivity) {
                 act.ui.postDelayed(again, j.optLong("poll", 60_000))
             }
         }
+        first()
         d.show()
         load()
     }

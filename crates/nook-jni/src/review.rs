@@ -1,7 +1,8 @@
 //! Wiki 每日複習卡（#757，同桌面 wiki/read.rs 的複習）：牌堆、評分、復原的規則在 nook_core::wiki_read，
 //! 跟網頁、桌面同一支 /knowledge/wiki/review。這裡留著今天的牌堆，組成 Kotlin 直接畫的樣子；翻面由 Kotlin 記。
-//! 會連網，在 Kotlin 的 `net` 執行緒照順序叫。
+//! 會連網。評分、復原在 Kotlin 的 `net` 執行緒照順序叫；打開（[`load`]）自己一條，卡住了能再試。
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use jni::objects::{JClass, JString};
@@ -13,7 +14,7 @@ use nook_core::reader::color_rgb;
 use nook_core::wiki_read::{Card, Deck, Grade};
 use serde_json::{json, Value};
 
-use crate::{api, api_err, call, lock, string, text};
+use crate::{api, api_err, call, fail, lock, string, text, LATE};
 
 /// 剛按「不再出」的那張：saved 是後端收到了（復原時要交回退出前的到期日 due）
 struct Retired {
@@ -30,6 +31,8 @@ struct State {
     retired: Option<Retired>,
 }
 
+/// 打開一次加一：卡住的那次晚回來，不把正在評的牌堆換掉
+static ASK: AtomicU64 = AtomicU64::new(0);
 static STATE: Mutex<State> = Mutex::new(State {
     round: 0,
     deck: None,
@@ -162,11 +165,15 @@ fn view(s: &State, note: Option<String>) -> Value {
 
 /// 打開複習：每次重拿今天的（隔天開就是新的一輪）
 pub fn load() -> Value {
+    let ask = ASK.fetch_add(1, Ordering::SeqCst) + 1;
     let round = with(|s| s.round);
     match api().and_then(|a| a.wiki_review()) {
         Ok(d) => with(|s| {
             if s.round != round {
                 return api_err(ApiError::Unauthorized);
+            }
+            if ASK.load(Ordering::SeqCst) != ask {
+                return fail(LATE);
             }
             s.deck = Some(d);
             s.retired = None;

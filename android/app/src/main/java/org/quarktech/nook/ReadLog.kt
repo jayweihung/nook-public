@@ -8,6 +8,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.LinearLayout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executor
 
 /**
  * Wiki 閱讀紀錄（同電腦版 wiki/read.rs）：書架進度、難度地圖、閱讀歷史。
@@ -22,6 +23,8 @@ internal class ReadLog(private val act: NookActivity) {
     private var note: String? = null
     /** 登出一次加一：上一個帳號的晚回來就丟掉 */
     private var epoch = 0
+    /** 拿一次加一：按了「再試一次」，卡住的那次晚回來不蓋掉 */
+    private var asks = 0
 
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
@@ -32,17 +35,21 @@ internal class ReadLog(private val act: NookActivity) {
     fun reset() { epoch++; doc = null; tab = "shelf"; picked = null; busy = false; note = null }
 
     /** 打開：每次重拿（別台讀的也算） */
-    fun open() = ask("拿不到閱讀紀錄：") { NativeNook.wikiLog() }
+    fun open(again: Boolean = false) {
+        if (busy && !again) return
+        busy = false
+        ask("拿不到閱讀紀錄：", act.load) { NativeNook.wikiLog() }
+    }
 
-    private fun ask(fail: String, call: () -> String) {
+    private fun ask(fail: String, on: Executor, call: () -> String) {
         if (busy || !act.signedIn) return
-        val e = epoch
-        busy = true; note = null
+        val (e, n) = epoch to ++asks
+        busy = true; note = null; act.wait("log")
         act.render()
-        act.net.execute {
+        on.execute {
             val j = JSONObject(call())
             act.ui.post {
-                if (e != epoch || act.isDestroyed) return@post
+                if (e != epoch || n != asks || act.isDestroyed) return@post
                 busy = false
                 if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
                 if (j.has("shelf")) doc = j else note = fail + j.optString("error")
@@ -54,8 +61,7 @@ internal class ReadLog(private val act: NookActivity) {
     /** 頁首（Wiki 的標題列、搜尋框、分段）放最上面，跟著一起捲 */
     fun view(head: LinearLayout): View {
         val d = doc
-        val say = note ?: if (d == null && busy) "載入中…" else null
-        say?.let { head.addView(text(it, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }) }
+        (note ?: if (busy) "載入中…" else null)?.let { head.addView(act.say("log", it, quiet = d != null) { open(true) }) }
         if (d == null) return act.scrollPage(head)
         head.addView(act.chipRow(listOf("shelf" to "書架進度", "map" to "難度地圖", "log" to "閱讀歷史"), tab) { tab = it; act.render() })
         head.addView(text(d.optString("head"), 13f, col(R.color.muted)).apply { setPadding(dp(16), dp(4), dp(16), 0) })
@@ -103,7 +109,7 @@ internal class ReadLog(private val act: NookActivity) {
         })
     }
 
-    private fun mark(book: String, m: String) = ask("沒存到：") { NativeNook.wikiMark(book, m) }
+    private fun mark(book: String, m: String) = ask("沒存到：", act.net) { NativeNook.wikiMark(book, m) }
 
     /** 讀了幾成：一條，沒讀的部分是淡的 */
     private fun bar(pct: Int) = LinearLayout(act).apply {

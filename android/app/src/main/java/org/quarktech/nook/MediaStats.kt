@@ -30,6 +30,8 @@ internal class MediaStats(private val act: NookActivity) {
     private var note: String? = null
     /** 登出一次加一：上一個帳號的晚回來就丟掉 */
     private var epoch = 0
+    /** 拿一次加一：按了「再試一次」，卡住的那次晚回來不蓋掉 */
+    private var asks = 0
     /** 年曆橫著捲到哪（像素）：點一天重畫後停在原地；null 是最右邊 */
     private var yearAt: Int? = null
     /** 上次畫的長條、年曆和它用的內容：整頁重建（播放中、切回來）內容沒變就不重畫 */
@@ -45,15 +47,15 @@ internal class MediaStats(private val act: NookActivity) {
     fun destroy() { draw.shutdownNow() }
 
     /** 切到這頁、按重新整理：每次重拿（剛聽的也算進來），舊的先留著看 */
-    fun load() {
-        if (busy || !act.signedIn) return
-        val e = epoch
-        busy = true; note = null
+    fun load(again: Boolean = false) {
+        if ((busy && !again) || !act.signedIn) return
+        val (e, n) = epoch to ++asks
+        busy = true; note = null; act.wait("stats")
         act.render()
-        act.net.execute {
+        act.load.execute {
             val j = JSONObject(NativeNook.mediaDaily())
             act.ui.post {
-                if (e != epoch || act.isDestroyed) return@post
+                if (e != epoch || n != asks || act.isDestroyed) return@post
                 busy = false
                 if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
                 if (j.has("days")) doc = j else note = "拿不到統計：" + j.optString("error")
@@ -67,9 +69,7 @@ internal class MediaStats(private val act: NookActivity) {
 
     /** top 是影音的標題列和分頁，跟著一起捲 */
     fun view(top: LinearLayout): View {
-        val say = note ?: if (doc == null && busy) "載入中…" else null
-        say?.let { top.addView(act.text(it, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }) }
-        if (note != null) top.addView(act.button("再試一次", false) { load() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
+        (note ?: if (busy) "載入中…" else null)?.let { top.addView(act.say("stats", it, quiet = doc != null) { load(true) }) }
         val days = doc?.optJSONArray("days") ?: return act.scrollPage(top)
         val at = (0 until days.length()).firstOrNull { days.getJSONObject(it).optString("day") == picked } ?: (days.length() - 1)
         val box = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(32)) }

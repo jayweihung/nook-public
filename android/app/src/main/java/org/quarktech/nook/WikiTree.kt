@@ -29,14 +29,14 @@ internal class WikiTree(private val act: NookActivity) {
     private fun rows(toggle: String) { rows = JSONObject(NativeNook.wikiTreeRows(toggle)).optJSONArray("rows") }
 
     /** 拿整站的樹（拿過就不做）；done 的參數是樹到了要重畫的那頁，沒有是 null */
-    fun load(done: (JSONObject?) -> Unit) {
-        if (loading || rows != null) return
-        loading = true; note = "載入分類中…"
+    fun load(again: Boolean = false, done: (JSONObject?) -> Unit) {
+        if ((loading && !again) || rows != null) return
+        loading = true; note = "載入分類中…"; act.wait("tree")
         val e = epoch
-        act.pics.execute {
+        act.load.execute {
             val j = JSONObject(NativeNook.wikiTree())
             act.ui.post {
-                if (act.isDestroyed || !act.signedIn || e != epoch) return@post
+                if (act.isDestroyed || !act.signedIn || e != epoch || rows != null) return@post // 再試的那次先到了
                 loading = false; note = null
                 if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
                 if (j.has("error")) note = "拿不到分類：" + j.optString("error") else { rows(""); adapter.notifyDataSetChanged() } // 浮出的樹開著也要補上

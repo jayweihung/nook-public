@@ -325,7 +325,7 @@ struct Root {
     /// 閱讀器頁還沒建好時要開的網址；建好就開
     page_wait: Option<String>,
     /// 閱讀器頁建不起來
-    page_dead: bool,
+    page_dead: Option<&'static str>,
     /// 最近整個網頁框死掉的時間（30 秒內的）
     page_deaths: Vec<Instant>,
     media: media::Media,
@@ -535,7 +535,7 @@ impl Root {
             _inbox,
             web,
             page_wait: None,
-            page_dead: false,
+            page_dead: None,
             page_deaths: Vec::new(),
             media: media::Media::default(),
             settings: settings::Settings::default(),
@@ -987,11 +987,16 @@ impl Root {
             web::Kind::Player => self.media.sound.clone(),
             web::Kind::Video | web::Kind::Anim => return,
         };
-        *slot.borrow_mut() = None;
+        // 鍵盤可能還在死掉的那一頁裡
+        if let Some(page) = slot.borrow_mut().take() {
+            page.blur();
+        }
         self.page_deaths.retain(|t| t.elapsed().as_secs() < 30);
         self.page_deaths.push(Instant::now());
         if self.page_deaths.len() < 3 {
             web::open(&slot, kind, window, cx);
+        } else if kind == web::Kind::Reader {
+            self.page_dead = Some("閱讀器一直當掉，重開 Nook 再試");
         } else {
             self.page_opened(kind, false, cx);
         }
@@ -1021,8 +1026,8 @@ impl Root {
 
     /// 閱讀器頁換到 `url`；Windows 剛開 App 時頁面還沒建好，先記著
     pub(crate) fn show_page(&mut self, url: String) {
-        if self.page_dead {
-            return self.page_failed();
+        if let Some(why) = self.page_dead {
+            return self.page_failed(why);
         }
         match self.web.borrow().as_ref() {
             Some(page) => page.load(&url),
@@ -1030,11 +1035,11 @@ impl Root {
         }
     }
 
-    fn page_failed(&mut self) {
+    fn page_failed(&mut self, why: &'static str) {
         if let Some(book) = self.reading.as_mut().filter(|b| b.status.is_none()) {
-            book.status = Some(web::NO_PAGE.into());
+            book.status = Some(why.into());
         } else if let Some(rep) = self.hot.as_mut().and_then(|h| h.report.as_mut()) {
-            rep.status = Some(web::NO_PAGE.into());
+            rep.status = Some(why.into());
         }
     }
 
@@ -1047,9 +1052,9 @@ impl Root {
                 }
             }
             (web::Kind::Reader, false) => {
-                self.page_dead = true;
+                self.page_dead = Some(web::NO_PAGE);
                 if self.page_wait.take().is_some() {
-                    self.page_failed();
+                    self.page_failed(web::NO_PAGE);
                 }
             }
             (web::Kind::Player, false) => self.player_failed(),

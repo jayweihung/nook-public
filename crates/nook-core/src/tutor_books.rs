@@ -798,8 +798,7 @@ fn search_lines(
 impl Client {
     /// 所有老師建議、還沒找檔的書
     pub fn suggested_books(&self) -> Result<Vec<Suggested>> {
-        let v = self.get_json::<Value>("/knowledge/agents", &[("view", "class".into())])?;
-        Ok(suggested(&v))
+        Ok(suggested(&self.book_lists()?))
     }
 
     /// 一本一本送「搜尋可下載的檔」（只列候選，不下載）；一本沒成功不擋別本；
@@ -818,11 +817,18 @@ impl Client {
         search_lines(&got, rest)
     }
 
+    /// 只要書單那兩塊：整份連每位老師最新一堂的全文，有幾百 KB
+    fn book_lists(&self) -> Result<Value> {
+        let q = [
+            ("view", "class".into()),
+            ("fields", "books,skipped_books".into()),
+        ];
+        self.get_json("/knowledge/agents", &q)
+    }
+
     /// 一位老師想加的書
-    // shortcut: view=class 連每位老師最新一堂的全文一起回（幾百 KB），只為書單偏重；慢了再請後端開只回書單的 view
     pub fn tutor_books(&self, tutor: &str) -> Result<Books> {
-        let v = self.get_json::<Value>("/knowledge/agents", &[("view", "class".into())])?;
-        Ok(Books::from_class(&v, tutor))
+        Ok(Books::from_class(&self.book_lists()?, tutor))
     }
 
     /// 對一本書送一個動作；搜尋照老師給的書名＋作者

@@ -10,12 +10,14 @@ use jni::JNIEnv;
 use nook_core::quiz::{self, Quiz, VocabWord, LEVELS, MAX_QUESTIONS};
 use serde_json::{json, Value};
 
-use crate::{api, api_err, call, fail, guard, lock, now_ms, opt_string, string, text};
+use crate::{api, api_err, call, fail, guard, lock, now_ms, opt_string, string, text, LATE};
 
 static WORDS: Mutex<Vec<VocabWord>> = Mutex::new(Vec::new());
 static QUIZ: Mutex<Option<Quiz>> = Mutex::new(None);
 /// 每登出一次加一：拿到一半登出的不放進來
 static ROUND: AtomicU64 = AtomicU64::new(0);
+/// 拿題目一次加一：卡住的那次晚回來，不把正在答的換掉
+static QUIZ_ASK: AtomicU64 = AtomicU64::new(0);
 
 /// 登出、過期：單字、題目都清掉
 pub fn forget() {
@@ -54,6 +56,7 @@ pub fn vocab_pick(q: &str, source: Option<&str>) -> Vec<i32> {
 
 /// 連網拿聽力題目，回 [`quiz_view`] 那份；拿不到 `{"error"}`
 pub fn quiz_load() -> Value {
+    let ask = QUIZ_ASK.fetch_add(1, Ordering::SeqCst) + 1;
     let round = ROUND.load(Ordering::SeqCst);
     let items = match api().and_then(|a| a.listening_quiz()) {
         Ok(l) => l,
@@ -62,6 +65,9 @@ pub fn quiz_load() -> Value {
     let _w = lock(&WORDS); // forget 在這把鎖裡加輪數
     if ROUND.load(Ordering::SeqCst) != round {
         return fail("拿到一半登出了");
+    }
+    if QUIZ_ASK.load(Ordering::SeqCst) != ask {
+        return fail(LATE);
     }
     let q = Quiz::new(items);
     let v = quiz_view(&q);
