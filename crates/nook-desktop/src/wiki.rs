@@ -395,7 +395,7 @@ fn tree_items<V: Tree>(
             .gap(px(4.))
             .pl(px(8. + depth as f32 * 12.))
             .pr(px(8.))
-            .rounded(px(7.))
+            .rounded(px(crate::ui::R))
             .text_size(tx(13.))
             .text_color(rgb(if here || folder { t.fg } else { t.muted }))
             .when(here, |d| d.bg(rgb(t.sel)).font_weight(FontWeight::MEDIUM))
@@ -456,7 +456,7 @@ pub(crate) fn toc<V: Tree>(
                     .flex_none()
                     .pl(px(if s.level == 3 { 20. } else { 8. }))
                     .py(px(4.))
-                    .rounded(px(7.))
+                    .rounded(px(crate::ui::R))
                     .text_size(tx(13.))
                     .text_color(rgb(t.muted))
                     .truncate()
@@ -1189,6 +1189,10 @@ impl Root {
         };
         if n == LOADING {
             let late = self.late("wiki", t, cx, Self::wiki_again);
+            // 底下已經放著灰塊，不用再寫一行
+            if late.is_none() && w.page.is_none() && w.hits.is_none() && w.panel.is_none() {
+                return None;
+            }
             return Some(late.map_or_else(|| line(n), |d| d.text_size(tx(13.))));
         }
         let bad = BAD.iter().any(|b| n.starts_with(b));
@@ -1224,6 +1228,9 @@ impl Root {
             toc = self::toc(&p.sections, t, cx);
             strip = self.wiki_strip(p, t, cx);
             self.wiki_page_view(p, t, cx)
+        } else if w.note.as_ref().is_some_and(|n| n == LOADING) {
+            // 第一頁還沒拿到：先放字的樣子
+            (ui::bones(9).pt(px(16.)).max_w(px(640.))).into_any_element()
         } else {
             div().into_any_element()
         };

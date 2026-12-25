@@ -345,6 +345,21 @@ impl Wave {
         }
     }
 
+    /// 一條訊號的每次變化：時刻和當數字看的值（有 x、z 或超過 64 位是 None）
+    pub(crate) fn numbers(&mut self, id: SigId) -> Result<Vec<(u64, Option<u64>)>, String> {
+        self.load(&[id])?;
+        let Some(s) = (self.sigs.get(id)).and_then(|s| self.loaded.get(&s.0)) else {
+            return Ok(vec![]);
+        };
+        let at = (s.time_indices().iter()).map(|&i| self.tt[i as usize]);
+        Ok(at
+            .map(|t| {
+                let v = self.bits_at(id, t);
+                (t, v.and_then(|b| u64::from_str_radix(&b, 2).ok()))
+            })
+            .collect())
+    }
+
     /// 只載入用到的訊號；載入過的留著，取消勾選再勾回來不用重讀
     pub(crate) fn load(&mut self, ids: &[SigId]) -> Result<(), String> {
         let mut want: Vec<SignalRef> = ids

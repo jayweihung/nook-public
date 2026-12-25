@@ -49,7 +49,7 @@ internal class WaveBar(
     init {
         gravity = Gravity.CENTER_VERTICAL
         setPadding(act.dp(4), act.dp(4), act.dp(4), act.dp(4))
-        background = act.round(16, act.tone("card")); elevation = act.dp(6).toFloat()
+        background = act.round(CARD_R, act.tone("card")); elevation = act.dp(6).toFloat()
         isClickable = true // 點到空白處不要按到下面的頁
         addView(play)
         addView(wave, LinearLayout.LayoutParams(0, act.dp(56), 1f))

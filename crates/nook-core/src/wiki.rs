@@ -1153,26 +1153,40 @@ fn wrap_label(text: &str) -> String {
 /// [`prepare`] 換上的圖的網址開頭（後面接第幾張）
 pub const FIG_URL: &str = "nook-fig:";
 
-/// 頁裡的圖（[`prepare`] 寫成自己一行的 `![圖說](nook-fig:N)`）包成連到自己的連結：點了放大看
+/// 站內圖放大看的連結開頭（後面接頁裡寫的網址）
+pub const BIG_URL: &str = "nook-big:";
+
+/// 自己一行的圖（[`prepare`] 寫的 `![圖說](nook-fig:N)`、頁裡的站內圖）包成連結：點了放大看
 pub fn fig_links(md: &str) -> std::borrow::Cow<'_, str> {
-    if !md.contains(FIG_URL) {
+    /// 這裡不知道頁在哪個資料夾，只看是不是站內圖：給一個夠深的，`../` 才不會被當成跑出去
+    const DEEP: &str = "a/a/a/a/a/a/a/a/a/a";
+    if !md.contains("![") {
         return md.into();
     }
     let line = |l: &str| {
-        let n = l
+        let url = l
             .strip_suffix(')')
             .filter(|l| l.starts_with("!["))
-            .and_then(|l| l.rsplit_once("](")?.1.strip_prefix(FIG_URL))
-            .filter(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
-        match n {
-            Some(n) => format!("[{l}]({FIG_URL}{n})"),
-            None => l.to_owned(),
+            .and_then(|l| Some(l.rsplit_once("](")?.1))
+            .unwrap_or_default();
+        let fig = url
+            .strip_prefix(FIG_URL)
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+        if fig {
+            format!("[{l}]({url})")
+        } else if !url.contains([' ', '(']) && site_image(url, DEEP).is_some() {
+            format!("[{l}]({BIG_URL}{url})")
+        } else {
+            l.to_owned()
         }
     };
-    md.split('\n')
-        .map(line)
-        .collect::<Vec<_>>()
-        .join("\n")
+    let part = |(i, p): (usize, &str)| match i % 2 {
+        0 => p.split('\n').map(line).collect::<Vec<_>>().join("\n"),
+        _ => p.to_owned(),
+    };
+    (split_fences(md).into_iter().enumerate())
+        .map(part)
+        .collect::<String>()
         .into()
 }
 
@@ -3128,13 +3142,17 @@ mod tests {
         assert_eq!((h.target(), h.label()), ("a-1", "甲"));
     }
 
-    // mutation：整頁都換 → 站內圖、句子裡提到的也變成點了沒反應的連結
+    // mutation：整頁都換 → 外站圖、句子裡提到的、程式碼裡的也變成點了沒反應的連結
     #[test]
     fn 頁裡的圖包成連結_別的圖不動() {
         let md = "前\n\n![圖：a](b)](nook-fig:0)\n\n（圖說）\n![站內](/x.png)\n字 ![圖](nook-fig:1)\n![圖](nook-fig:x)";
         assert_eq!(
             fig_links(md),
             "前\n\n[![圖：a](b)](nook-fig:0)](nook-fig:0)\n\n（圖說）\n![站內](/x.png)\n字 ![圖](nook-fig:1)\n![圖](nook-fig:x)"
+        );
+        assert_eq!(
+            fig_links("![AI 畫的](../ai-7c.webp)\n![外站](https://a.b/c.png)\n句中 ![a](b.png)\n```\n![a](b.png)\n```"),
+            "[![AI 畫的](../ai-7c.webp)](nook-big:../ai-7c.webp)\n![外站](https://a.b/c.png)\n句中 ![a](b.png)\n```\n![a](b.png)\n```"
         );
         assert_eq!(fig_links("沒有圖"), "沒有圖");
     }

@@ -13,6 +13,8 @@ pub(super) struct Panel {
     pick: Option<&'static str>,
     /// 從哪個檔打開的；換了檔、去做別的動手題就收起來，撥到哪留著
     on: Option<PathBuf>,
+    /// 上次畫多大（CSS 像素）：手指在圖上畫，要照這個換成時間和電壓
+    size: (f64, f64),
 }
 
 impl Panel {
@@ -37,6 +39,7 @@ fn get<'a>(sweep: &'a mut Option<Panel>, full: &[Example], id: &str) -> Option<&
                 pick: s.first(),
                 s,
                 on: None,
+                size: (0., 0.),
             });
     }
     sweep.as_mut()
@@ -89,13 +92,20 @@ pub(super) fn json(p: Option<&Panel>, d: &Doc, ex: Option<&Example>) -> Value {
         "on": true,
         "say": s.say(p.pick),
         "ask": s.ask(p.pick),
-        "setup": s.setup(),
+        "setup": format!("{}。{}。", s.setup(), s.from()),
         "moved": s.moved(),
-        "near": p.pick.is_some(),
+        "near": p.pick.is_some() && !s.is_guessing(),
+        "smooth": s.smooth(),
+        // 先猜再看：給不給開、開著嗎、答案蓋著嗎、畫了沒、可以看答案了嗎
+        "guess": { "can": s.can_guess(), "on": s.is_guessing(), "covered": s.covered(),
+                   "drawn": !s.drawn().is_empty(), "open": s.can_open() },
         "knobs": (s.spec().knobs.iter().enumerate()).map(|(i, k)| json!({
             "name": k.name,
             "why": k.why,
-            "at": s.at(i),
+            // 停在兩格中間：哪一格都不亮
+            "at": if s.on(i, s.at(i)) { json!(s.at(i)) } else { json!(-1) },
+            "text": s.text(i),
+            "slide": if s.smooth() { s.slide(i) } else { 0. },
             "cells": (0..k.values.len()).map(|v| k.text(v)).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "rows": s.rows().iter().map(|r| json!({
@@ -103,13 +113,24 @@ pub(super) fn json(p: Option<&Panel>, d: &Doc, ex: Option<&Example>) -> Value {
             "how": r.how,
             "now": r.now,
             "before": r.before,
-            "on": p.pick == Some(r.key),
+            "on": p.pick == Some(r.key) && !s.is_guessing(),
         })).collect::<Vec<_>>(),
     })
 }
 
+/// 剛點開範例 `id`，先開的檔手機還不畫：有曲線可以看就先看曲線，不要一打開是空的一頁
+pub(super) fn instead(g: &mut Chip, id: &str) -> bool {
+    let blank = |d: &Doc| d.ex.as_deref() == Some(id) && matches!(d.body, Body::Later(_));
+    if !g.doc.as_ref().is_some_and(blank) {
+        return false;
+    }
+    act(g, "sweep-on", 0., 0.);
+    g.sweep.as_ref().is_some_and(|p| p.on.is_some())
+}
+
 /// `sweep-on`、`sweep-off`、`sweep-set`（第 a 個旋鈕撥到第 b 格）、`sweep-pick`（量測表第 a 列）、
-/// `sweep-all`（看整段）、`sweep-reset`
+/// `sweep-all`（看整段）、`sweep-reset`；`sweep-drag`（第 a 個旋鈕拖到 b，0–1）、`sweep-drop`（放開）；
+/// 先猜再看：`sweep-guess`（a 是 1 開、0 關）、`sweep-draw`（手指在圖上 a、b）、`sweep-wipe`、`sweep-open`
 pub(super) fn act(g: &mut Chip, what: &str, a: f64, b: f64) {
     let Some(d) = &g.doc else { return };
     if what == "sweep-on" {
@@ -130,23 +151,31 @@ pub(super) fn act(g: &mut Chip, what: &str, a: f64, b: f64) {
         }
         "sweep-all" => p.pick = None,
         "sweep-reset" => p.s.reset(),
+        "sweep-drag" => _ = p.s.drag(a as usize, b),
+        "sweep-drop" => p.s.drop_knob(),
+        "sweep-guess" => p.s.guessing(a > 0.),
+        "sweep-draw" => {
+            let (w, h) = p.size;
+            let to = scope(p).and_then(|(v, look)| v.point_at(look.win, w, h, a, b));
+            if let Some((t, v)) = to {
+                p.s.draw(t, v);
+            }
+        }
+        "sweep-wipe" => p.s.wipe(),
+        "sweep-open" => p.s.open(),
         _ => {}
     }
 }
 
-/// 曲線畫進 w×h（CSS 像素），dpr 倍出 PNG；沒開著、這個組合沒有算是 None
-pub fn png(w: f64, h: f64, dpr: f64) -> Option<Vec<u8>> {
-    if !(w >= 1.0 && h >= 1.0 && dpr > 0.0) {
-        return None;
-    }
-    let g = lock(&STATE);
-    let p = g.sweep.as_ref()?;
-    let s = p.over(g.doc.as_ref()?)?;
-    let (l, win) = (s.now()?, s.win(p.pick)?);
+/// 要畫的曲線和看哪一段；這個組合沒有算是 None
+fn scope(p: &Panel) -> Option<(ds::Scope, ds::Look)> {
+    let s = &p.s;
+    let (l, win) = (s.base()?, s.win(p.pick)?);
     let view = ds::Scope {
         t: l.t.clone(),
         vdd: s.spec().vdd,
         traces: (l.signals.iter())
+            .filter(|x| x.input || !s.covered())
             .map(|x| ds::Trace {
                 name: x.name.clone(),
                 input: x.input,
@@ -159,12 +188,28 @@ pub fn png(w: f64, h: f64, dpr: f64) -> Option<Vec<u8>> {
                 (b.signals.iter().filter(|x| !x.input)).map(|x| (b.t.clone(), x.v.clone()))
             })
             .collect(),
+        guess: s.drawn(),
     };
+    let band = p.pick.filter(|_| !s.is_guessing()).and_then(|k| l.mark(k));
     let look = ds::Look {
         win,
-        band: p.pick.and_then(|k| l.mark(k)).map(|m| (m.t0, m.t1)),
+        band: band.map(|m| (m.t0, m.t1)),
         ..Default::default()
     };
+    Some((view, look))
+}
+
+/// 曲線畫進 w×h（CSS 像素），dpr 倍出 PNG；沒開著、這個組合沒有算是 None
+pub fn png(w: f64, h: f64, dpr: f64) -> Option<Vec<u8>> {
+    if !(w >= 1.0 && h >= 1.0 && dpr > 0.0) {
+        return None;
+    }
+    let mut g = lock(&STATE);
+    let Chip { doc, sweep, .. } = &mut *g;
+    let p = sweep.as_mut()?;
+    p.over(doc.as_ref()?)?;
+    p.size = (w, h);
+    let (view, look) = scope(p)?;
     drop(g);
     super::png(
         w,
@@ -254,6 +299,77 @@ mod tests {
         assert!(v["drill"].is_null() && v["sweep"]["on"] == false);
         crate::chip::forget();
         journey::forget();
+    }
+
+    // mutation：不看開的是哪種檔 → 看得到原始碼的也被曲線蓋住；別的範例也開 → 蓋錯
+    #[test]
+    fn 先開的檔手機還不畫_有曲線就先看曲線() {
+        let _g = crate::test_global();
+        crate::chip::forget();
+        inv();
+        assert!(!instead(&mut lock(&STATE), "inv"), "原始碼看得到，不蓋");
+        open("inv.sch");
+        lock(&STATE).doc.as_mut().unwrap().body = Body::Later("先在電腦版看");
+        assert_eq!(view()["kind"], "later");
+        assert!(!instead(&mut lock(&STATE), "other"));
+        assert!(instead(&mut lock(&STATE), "inv"));
+        assert_eq!(view()["sweep"]["on"], true);
+        lock(&STATE).full[0].sweep = None;
+        lock(&STATE).sweep = None;
+        assert!(!instead(&mut lock(&STATE), "inv"), "沒有曲線的照舊");
+        crate::chip::forget();
+    }
+
+    // mutation：蓋著時畫的是新的曲線、量測照寫 → 還沒猜就看到答案；手指的位置沒換算 → 畫不上去；拖著每一步都算一次 → 上一格變成剛剛那一點
+    #[test]
+    fn 先猜再看_和拖拉桿() {
+        let _g = crate::test_global();
+        crate::chip::forget();
+        let sweep: Value =
+            serde_json::from_str(include_str!("../../../nook-core/tests/data/rc-charge.json"))
+                .unwrap();
+        let ex =
+            json!({"id": "inv", "title": "電阻電容", "files": [{"name": "inv.v"}], "sweep": sweep});
+        lock(&STATE).full = vec![serde_json::from_value(ex).unwrap()];
+        open("inv.v");
+        let v = &act2("sweep-on", 0., 0.)["sweep"];
+        assert_eq!(
+            (&v["smooth"], &v["guess"]["can"], &v["guess"]["on"]),
+            (&json!(true), &json!(true), &json!(false))
+        );
+        let first = v["knobs"][0]["text"].as_str().unwrap().to_owned();
+        act2("sweep-guess", 1., 0.);
+        for x in [0.6, 0.4, 0.2] {
+            act2("sweep-drag", 0., x);
+        }
+        let v = &act2("sweep-drop", 0., 0.)["sweep"];
+        assert_eq!(v["guess"]["covered"], true);
+        assert_eq!(v["rows"][0]["now"], "？");
+        assert_eq!(v["knobs"][0]["at"], -1, "停在中間，哪一格都不亮");
+        let say = v["say"].as_str().unwrap();
+        assert!(say.contains(&format!("{first} → ")), "從拖之前算：{say}");
+        // 沒畫過圖不知道多大：點了不算
+        assert_eq!(
+            act2("sweep-draw", 150., 60.)["sweep"]["guess"]["drawn"],
+            false
+        );
+        assert!(png(400., 240., 1.).is_some(), "蓋著也有圖可以畫");
+        act2("sweep-draw", 120., 180.);
+        assert_eq!(
+            act2("sweep-open", 0., 0.)["sweep"]["guess"]["covered"],
+            true,
+            "一點不夠"
+        );
+        act2("sweep-draw", 200., 60.);
+        let v = &act2("sweep-open", 0., 0.)["sweep"];
+        assert_eq!(v["guess"]["covered"], false);
+        assert_ne!(v["rows"][0]["now"], "？");
+        assert!(
+            v["say"].as_str().unwrap().starts_with("到一半："),
+            "{}",
+            v["say"]
+        );
+        crate::chip::forget();
     }
 
     // mutation：撥了不換 → say、at 不對；換檔不收 → 打開電路圖還蓋著曲線；給 Natasha 的還是原始碼 → 她講錯東西

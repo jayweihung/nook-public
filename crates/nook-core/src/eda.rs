@@ -543,6 +543,9 @@ pub struct Example {
     /// 會亮的板子：這個範例說好哪條訊號接哪種零件（#1147）
     #[serde(deserialize_with = "lenient_one")]
     pub board: Option<crate::board::Spec>,
+    /// 狀態圖：哪條訊號是狀態、每個值叫什麼（#1121）；只有完整內容才有
+    #[serde(deserialize_with = "lenient_one")]
+    pub fsm: Option<crate::fsm::Spec>,
     /// 板子上的開關可以自己撥、再跑一次（#1147）；後端還沒有、這個範例不行是 None
     #[serde(deserialize_with = "lenient_one")]
     pub play: Option<crate::play::Spec>,
@@ -612,10 +615,25 @@ impl Example {
     /// `file` 這個波形的板子怎麼接：範例說好的那個檔，或自己撥的那幾次跑出來的（訊號名一樣）
     pub fn board_for(&self, file: &str) -> Option<crate::board::Spec> {
         let mut b = self.board.clone()?;
-        if self.playable().is_some() && ["wave.fst", "wave.vcd"].contains(&file) {
+        if self.played(file) {
             b.wave = file.into();
         }
         Some(b)
+    }
+
+    /// `file` 這個波形的狀態圖。自己撥的那幾次測試台不同，設計那層叫別的名字：只比訊號名
+    pub fn fsm_for(&self, file: &str) -> Option<crate::fsm::Spec> {
+        let mut f = self.fsm.clone()?;
+        if self.played(file) {
+            f.wave = file.into();
+            f.sig = f.sig.rsplit('.').next().unwrap_or_default().into();
+        }
+        Some(f)
+    }
+
+    /// 自己撥的那幾次跑出來的波形
+    fn played(&self, file: &str) -> bool {
+        self.playable().is_some() && ["wave.fst", "wave.vcd"].contains(&file)
     }
 
     /// 給 Natasha 的設計名：有登記的用設計名（後端讀得到原始碼），沒有的用標題，至少講得出在看什麼；

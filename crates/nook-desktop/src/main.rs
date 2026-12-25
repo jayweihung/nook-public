@@ -274,6 +274,8 @@ struct Root {
     mine: Option<Mine>,
     wiki: wiki::Wiki,
     natasha: natasha::Natasha,
+    /// 等回答、邊寫邊出字的計時在跑（[`Root::typing_tick`]）
+    typing: bool,
     api: Option<Arc<Client>>,
     shelf: Shelf,
     shelf_ui: shelf::ShelfUi,
@@ -362,6 +364,7 @@ impl Root {
             page.eval(&theme::reader_js());
         }
         self.media_remeasure();
+        self.shelf_remeasure();
         cx.notify();
     }
 
@@ -546,6 +549,7 @@ impl Root {
             waits: Default::default(),
             old: Default::default(),
             natasha: natasha::Natasha::default(),
+            typing: false,
             signing_in: false,
             _inbox,
             web,
@@ -1227,9 +1231,12 @@ impl Root {
                 }
             }
             Msg::Progress(at, pct, jump) => {
-                if let At::Page(p) = at {
-                    self.fetch_links(Some(p), cx);
-                }
+                // EPUB 是全本一次；開書那次沒拿到的，翻頁再試
+                let page = match at {
+                    At::Page(p) => Some(p),
+                    At::Cfi(_) => None,
+                };
+                self.fetch_links(page, cx);
                 let Some(book) = self.reading.as_mut() else {
                     return;
                 };
@@ -1628,13 +1635,10 @@ impl Root {
                     .flex_col()
                     .gap(px(16.))
                     .children(self.late("mine", t, cx, Self::load_mine))
-                    .children([0.3, 0.9, 0.75, 0.85].map(|k| {
-                        div()
-                            .h(px(16.))
-                            .w(gpui_kit::relative(k))
-                            .rounded(px(4.))
-                            .bg(rgb(t.hover))
-                    }))
+                    .children(
+                        [0.3, 0.9, 0.75, 0.85]
+                            .map(|k| ui::bone().h(px(12.)).w(gpui_kit::relative(k))),
+                    )
                     .into_any_element(),
                 Some(s) if s.as_ref() != MINE_EMPTY => {
                     let why = s.strip_prefix("拿不到劃線：").unwrap_or(&s).to_owned();
@@ -2561,24 +2565,28 @@ impl Render for Root {
                 },
             )
             .when(in_library && self.reading.is_none(), |d| match &self.mine {
-                Some(m) => d.child(self.mine_view(m, t, cx)),
-                None if in_catalog => d.child(self.catalog_view(t, cx)),
-                None if self.wiki_src.tab.is_some() => d.child(self.wiki_src_view(t, cx)),
-                None => d.child(self.shelf_view(t, cx)),
+                Some(m) => d.child(ui::enter("in-mine", self.mine_view(m, t, cx))),
+                None if in_catalog => d.child(ui::enter("in-cat", self.catalog_view(t, cx))),
+                None if self.wiki_src.tab.is_some() => {
+                    d.child(ui::enter("in-src", self.wiki_src_view(t, cx)))
+                }
+                None => d.child(ui::enter("in-shelf", self.shelf_view(t, cx))),
             })
             .when(in_hot && report.is_none() && video.is_none(), |d| {
-                d.child(self.hot_view(t, cx))
+                d.child(ui::enter("in-hot", self.hot_view(t, cx)))
             })
-            .when(in_media, |d| d.child(self.media_view(t, cx)))
+            .when(in_media, |d| {
+                d.child(ui::enter("in-media", self.media_view(t, cx)))
+            })
             .when(in_wiki, |d| d.child(self.wiki_view(t, cx)))
             .when(self.section == Section::Classroom, |d| {
-                d.child(self.classroom_view(t, cx))
+                d.child(ui::enter("in-class", self.classroom_view(t, cx)))
             })
             .when(self.section == Section::Chip, |d| {
-                d.child(self.chip_view(t, cx))
+                d.child(ui::enter("in-chip", self.chip_view(t, cx)))
             })
             .when(self.section == Section::Settings, |d| {
-                d.child(self.settings_view(t, cx))
+                d.child(ui::enter("in-set", self.settings_view(t, cx)))
             })
             .when_some(natasha_page, |d, b| d.child(b))
             .when(show_web || show_video, |d| {

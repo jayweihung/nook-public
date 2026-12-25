@@ -284,6 +284,8 @@ public final class NativeNook {
     /** 舉手問老師（#643，會連網）：換了張就讀這張問過的、question 不是 null 就送出、正在盯的到時間就問進度。
      *  回的同 lessonView（hand、handIn 欄位）；{"error","login"} */
     public static native String lessonHand(String question);
+    /** 過了 ms：老師寫到一半的字再長出來一點：{"hand":同 lessonView,"go":還要再叫}；換了張、下課了是 null。不連網 */
+    public static native String lessonHandStep(long ms);
     /** 晶片頁（#757、#854）範例清單，重拿（會連網，chipExFind、chipExPage 也是）：
      *  {rev,old,q,source,total,sources:[{id,label,count}],route,path:[同 items，多 {no,goal,labs:{say,done,next,again}}],sections:[{level,count,open,loading,more,items:[{id,title,story,meta,has}]}],note}；{"error","login"}。
      *  old 是還有更新前的；rev 比手上小的是晚到的舊樣子，丟掉 */
@@ -387,8 +389,13 @@ public final class NativeNook {
     public static native String natashaSendPicture(byte[] image);
     /** 附過的圖；過期清掉的回空的陣列，這次拿不到回 null */
     public static native byte[] natashaPicture(long id);
-    /** 寫到哪：{"writing","partial","mood","looking","say":[可以念的句子]}；writing 是 false 就叫 natashaFinish */
-    public static native String natashaLive(long job);
+    /** 寫到哪：{"writing","partial","mood","looking","doing","held","rev","next","say":[可以念的句子]}；帶上次的 rev（會等到有新的才回），
+     *  next 毫秒後再問；writing 是 false 就叫 natashaFinish */
+    public static native String natashaLive(long job, String rev);
+    /** 還沒有字時那一行：在做什麼、過了幾秒；doing 是 null：剛送出。不連網 */
+    public static native String typingWait(String doing, long secs);
+    /** 邊寫邊出字：partial 已經顯示到第 shown 個 byte，過了 ms 顯示到哪：{"shown","text":畫這段,"end":都出來了}。不連網 */
+    public static native String typingStep(String partial, int shown, long ms);
     /** 收尾：{"lines","say":[最後還沒念的]} */
     public static native String natashaFinish(long job);
     /** 插話（job < 0：只停念稿）；錯誤或 null */

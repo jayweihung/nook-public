@@ -175,6 +175,7 @@ fn config(p: &Palette) -> ThemeConfig {
             "scrollbar.thumb.hover.background",
             format!("{}aa", c(t.muted)),
         ),
+        ("skeleton.background", c(t.hover)),
         ("title_bar.background", c(t.panel)),
         ("title_bar.border", c(t.line)),
         ("sidebar.background", c(t.panel)),
@@ -191,8 +192,8 @@ fn config(p: &Palette) -> ThemeConfig {
         "mode": if t.dark { "dark" } else { "light" },
         "font.size": 16. * zoom() * text(),
         "mono_font.size": 13. * zoom() * text(),
-        "radius": (7. * zoom()).round() as usize,
-        "radius.lg": (10. * zoom()).round() as usize,
+        "radius": (8. * zoom()).round() as usize,
+        "radius.lg": (12. * zoom()).round() as usize,
         "colors": colors,
     }))
     .expect("主題的欄位是寫死的")

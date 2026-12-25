@@ -58,6 +58,9 @@
   #pdf { position: absolute; inset: 0; display: flex; overflow: auto; background: var(--panel); }
   .page { position: relative; flex: none; margin: auto; background: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .05), 0 2px 12px rgb(0 0 0 / .12); }
   .page canvas { display: block; }
+  .page.bad::after { content: "這一頁畫不出來"; position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: #6b6b6b; font-size: 15px; }
+  :root[data-theme="dark"] .page.bad::after { color: #a39d91; }
+  .page.bad canvas { visibility: hidden; }
   .links a { position: absolute; display: block; cursor: pointer; }
   /* 一次一頁：左右滑是翻頁，不給瀏覽器拿去當上一頁 */
   #pdf:not(.scroll) { overscroll-behavior-x: contain; }

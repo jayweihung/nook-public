@@ -11,6 +11,8 @@ use nook_core::journey::{
     maze_line, not_sent, number, place_done, place_how, Answer, Drill, Game, Lab, Station, Study,
     EXAMPLE, MAZE_HOW, NOT_NUMBER,
 };
+use nook_core::natasha::Doing;
+use nook_core::play::Play;
 use nook_draw::play::{Maze, Placing, PLACE_GOAL};
 
 use super::*;
@@ -255,6 +257,36 @@ impl Root {
             return None;
         }
         j.study.ask().map(|(_, say)| say)
+    }
+
+    /// 晶片頁畫面上看得到的、檔案內容以外的：十二站、動手題、自己撥
+    pub(crate) fn chip_seen(&self) -> Vec<String> {
+        if let Some(v) = self.jr_seen() {
+            return v;
+        }
+        match (self.drilling(), &self.chip.cur) {
+            _ if self.chip.about => vec![],
+            (Some(d), _) => d.say(&self.chip.jr.study),
+            (_, Some(super::Doc::Wave(o))) => {
+                let mut v = self.play_on(o).map(Play::tell).unwrap_or_default();
+                let at = o.cursor.unwrap_or(o.range.0);
+                v.extend((o.machine.as_ref()).map(|m| format!("狀態圖：{}", m.say(at))));
+                v
+            }
+            _ => vec![],
+        }
+    }
+
+    /// 晶片頁現在在做什麼（[`nook_core::natasha::starters`]）
+    pub(crate) fn chip_doing(&self) -> Doing {
+        match (self.drilling(), &self.chip.cur) {
+            (_, None) if self.chip.jr.open => Doing::Station,
+            _ if self.chip.about => Doing::Look,
+            (Some(d), _) => d.doing(&self.chip.jr.study),
+            _ if self.sweeping().is_some() => Doing::Sweep,
+            (_, Some(super::Doc::Wave(o))) if self.play_on(o).is_some() => Doing::Play,
+            _ => Doing::Look,
+        }
     }
 
     fn jr_ask(&mut self, cx: &mut Context<Self>) {

@@ -314,7 +314,7 @@ impl Root {
                                         div()
                                             .id(("chip-src-ln", i))
                                             .flex_none()
-                                            .w(px(10. + 8. * digits as f32))
+                                            .w(px(22. + 8. * digits as f32))
                                             .pr(px(12.))
                                             .text_right()
                                             .cursor_pointer()

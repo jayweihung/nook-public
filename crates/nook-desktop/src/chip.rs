@@ -53,6 +53,9 @@ const SIDE_MIN_W: f32 = 1000.;
 const CARDS_MIN_W: f32 = 640.;
 /// 內容區窄於這個：訊號樹（圖層、同設計的檔）不跟圖並排，改成上面一顆鈕切換
 const LEFT_MIN_W: f32 = 720.;
+/// 波形下面空到這麼高才寫「看哪裡」；一行字最寬
+const LOOK_MIN_H: f32 = 110.;
+const LOOK_W: f32 = 720.;
 
 #[derive(Default)]
 pub(crate) struct Chip {
@@ -72,6 +75,8 @@ pub(crate) struct Chip {
     loading: bool,
     /// 畫圖那塊在視窗的位置（上一幀量的）
     area: Rc<Cell<Bounds<Pixels>>>,
+    /// 波形下面空出來的那塊（上一幀量的）：夠高才寫「看哪裡」
+    room: Rc<Cell<Bounds<Pixels>>>,
     drag: Option<Drag>,
     /// 背景正在算一次；算的時候又動了就記 dirty，算完再算一次
     busy: bool,
@@ -183,6 +188,8 @@ struct Opened {
     dec: decode::Decode,
     /// 會亮的板子（chip/board.rs）：接了哪些零件、游標那一刻各是什麼值；接不出來是空的
     slots: Vec<nook_core::board::Slot>,
+    /// 狀態圖（#1121）；範例沒給、這個檔接不上是 None
+    machine: Option<nook_core::fsm::Machine>,
     lit: Vec<String>,
     view: Option<dw::WaveView>,
     /// view 最下面幾列是翻譯出來的，不是勾的訊號
@@ -418,33 +425,38 @@ impl Root {
             }
         }
         self.chip_loading(cx);
-        // 範例自己說好的板子
-        let said = (self.ex_of(&path)).and_then(|x| x.board_for(&file_name(&path)));
+        // 範例自己說好的板子、狀態圖
+        let ex = self.ex_of(&path);
+        let said = ex.and_then(|x| x.board_for(&file_name(&path)));
+        let fsm = ex.and_then(|x| x.fsm_for(&file_name(&path)));
         cx.spawn(async move |this, cx| {
             let p = path.clone();
             let got = cx
                 .background_executor()
                 .spawn(async move {
                     let name = file_name(&p);
-                    Wave::open(&p).map_err(|e| format!("{name}：{e}")).map(|w| {
-                        let (tree, range, scale) = (w.tree().to_vec(), w.range(), w.scale());
-                        let slots = nook_core::board::slots(&w, &name, said.as_ref());
-                        (w, tree, range, scale, slots)
-                    })
+                    Wave::open(&p)
+                        .map_err(|e| format!("{name}：{e}"))
+                        .map(|mut w| {
+                            let (tree, range, scale) = (w.tree().to_vec(), w.range(), w.scale());
+                            let slots = nook_core::board::slots(&w, &name, said.as_ref());
+                            let first = nook_core::board::first_rows(&w, &slots);
+                            let machine = (fsm.as_ref())
+                                .and_then(|f| nook_core::fsm::Machine::load(&mut w, &name, f));
+                            (w, tree, range, scale, slots, first, machine)
+                        })
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                let got = got.map(|(w, tree, range, scale, slots)| {
-                    // 這個設計存過視圖：照它勾、設進位、回到那段時間；不然先勾最上層有訊號的模組前 8 個
+                let got = got.map(|(w, tree, range, scale, slots, first, machine)| {
+                    // 這個設計存過視圖：照它勾、設進位、回到那段時間；不然先勾最上層有訊號的模組前幾條
                     let kept = r.play_kept(&path);
                     let saved = (kept.as_ref().or(r.sim_view_for(&path)))
                         .map(|v| v.apply(&tree, scale, range));
                     let saved = saved.filter(|a| !a.signals.is_empty() || a.time.is_some());
                     let picked: Vec<SigId> = match &saved {
                         Some(a) if !a.signals.is_empty() => a.signals.iter().map(|s| s.0).collect(),
-                        _ => (tree.iter().find(|m| !m.signals.is_empty()))
-                            .map(|m| m.signals.iter().take(8).map(|s| s.id).collect())
-                            .unwrap_or_default(),
+                        _ => first,
                     };
                     if let Some(n) = saved.as_ref().map(|a| a.missing).filter(|&n| n > 0) {
                         r.chip.note = Some(format!("存的視圖有 {n} 條訊號這次的波形裡沒有").into());
@@ -473,6 +485,7 @@ impl Root {
                         trigs: Vec::new(),
                         dec: decode::Decode::default(),
                         slots,
+                        machine,
                         lit: Vec::new(),
                         view: None,
                         extra: 0,
@@ -923,6 +936,7 @@ impl Root {
         self.jr_prepare(window, cx);
         self.trig_prepare(window, cx);
         self.dec_prepare(window, cx);
+        self.sweep_prepare(window, cx);
         self.chip_swap_gds(window);
         match self.chip.cur {
             Some(Doc::Wave(_)) => self.chip_prepare_wave(cx),
@@ -1030,8 +1044,8 @@ impl Root {
             .gap(px(4.))
             .child(
                 Button::new("chip-open")
-                    .primary()
                     .small()
+                    .self_start()
                     .icon(Lucide::FolderOpen)
                     .label(if c.loading { "讀取中…" } else { "開檔" })
                     .on_click(cx.listener(|r, _, _, cx| r.chip_pick(cx))),
@@ -1048,7 +1062,7 @@ impl Root {
                     .flatten()
                     .map(|d| div().mt(px(12.)).child(d)),
             )
-            .child(div().mt(px(16.)).child(self.ex_view(t, cx)))
+            .child(div().mt(px(16.)).child(self.ex_view(roomy, t, cx)))
             .children(self.sim_view(t, cx))
             // 放最下面：多開一個檔就多一列，放上面會把範例和模擬的按鈕往下推
             .children((!c.files.is_empty()).then(|| {
@@ -1432,6 +1446,10 @@ impl Root {
                 )
             });
         let tabs = self.chip_tabs(d, t, cx);
+        let below = match d {
+            Doc::Wave(o) if !bare && drill.is_none() && wave_h.is_some() => self.look_below(o, t),
+            _ => None,
+        };
         let board = match d {
             Doc::Wave(o) if !bare => self.board_view(o, t, cx),
             _ => None,
@@ -1533,23 +1551,63 @@ impl Root {
                                         // 訊號不多時波形只佔它要的高度
                                         .child(
                                             div()
-                                                .flex_1()
                                                 .min_h(
                                                     px(dw::AXIS_H as f32 + 2. * dw::ROW_H as f32),
                                                 )
-                                                .when_some(wave_h.filter(|_| !bare), |d, h| {
-                                                    d.max_h(px(h))
+                                                .map(|d| match wave_h.filter(|_| !bare) {
+                                                    Some(h) => d.h(px(h)),
+                                                    None => d.flex_1(),
                                                 })
                                                 .flex()
                                                 .flex_col()
                                                 .child(body),
-                                        ),
+                                        )
+                                        .children(below),
                                 )
                                 .child(status),
                         )
                     }),
             )
             .into_any_element()
+    }
+
+    /// 訊號不多時波形下面空著：寫這個範例看哪裡、名詞（同「說明」分頁那張卡）。空得不夠就不寫
+    fn look_below(&self, o: &Opened, t: &Tokens) -> Option<AnyElement> {
+        let x = self.ex_here(&o.path)?;
+        if x.look_at.trim().is_empty() {
+            return None;
+        }
+        let room = self.chip.room.clone();
+        let fits = unpx(room.get().size.height) >= LOOK_MIN_H;
+        Some(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .child(surface(room, |_, _, _| {})),
+                )
+                .when(fits, |d| {
+                    d.child(
+                        div()
+                            .id("chip-look")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .pt(px(16.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .child(part("看哪裡", &x.look_at, t).max_w(px(LOOK_W)))
+                            .child((div().flex().flex_wrap().gap(px(16.))).children(
+                                (x.concepts.iter()).map(|c| part(&c.term, &c.text, t).w(px(240.))),
+                            )),
+                    )
+                })
+                .into_any_element(),
+        )
     }
 
     /// 「說明」分頁的操作說明：每個波形都一樣，所以放在分頁裡，不跟波形擠同一個畫面

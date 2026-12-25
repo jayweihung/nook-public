@@ -1241,6 +1241,14 @@ async function openPdf(range) {
     b.task = b.idx = null;
     b.canvas.width = b.canvas.height = 0; // 畫過的點陣很大，離開就放掉
     for (const x of [b.hl, b.layer, b.links]) x.replaceChildren();
+    b.el.classList.remove("bad");
+  }
+  // 這一頁畫不出來：在那一頁上寫出來，不留一張空白
+  function bad(b, run, e) {
+    if (run !== b.run) return;
+    console.warn("第 " + b.p + " 頁畫不出來：", e);
+    sizeBox(b);
+    b.el.classList.add("bad");
   }
 
   // 100%：翻頁是整頁放得進來；捲動是寬度放得進來，視窗很寬時最多 900
@@ -1258,8 +1266,8 @@ async function openPdf(range) {
   async function draw(b) {
     clear(b);
     const run = b.run;
-    const page = await doc.getPage(b.p);
-    if (run !== b.run) return;
+    const page = await doc.getPage(b.p).catch((e) => bad(b, run, e));
+    if (!page || run !== b.run) return;
     b.base = page.getViewport({ scale: 1 });
     // 捲動時上面的頁變高變矮，把捲到的位置補回來，看到的才不會跳（WebKit 自己不補）
     const was = b.el.offsetHeight;
@@ -1283,7 +1291,7 @@ async function openPdf(range) {
       // ENABLE：註解只照外觀畫進 canvas；表單不變成可以填的 HTML（那是 ENABLE_FORMS）
       annotationMode: pdfjs.AnnotationMode.ENABLE,
     });
-    b.task.promise.catch(() => {});
+    b.task.promise.catch((e) => bad(b, run, e)); // 翻走時取消的那次，run 已經不同，不會寫
 
     // 文字層：pdf.js 的 TextLayer 用 textContent 放字
     await new pdfjs.TextLayer({ textContentSource: page.streamTextContent(), container: b.layer, viewport: vp }).render();

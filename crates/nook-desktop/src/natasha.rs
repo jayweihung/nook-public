@@ -17,9 +17,10 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
-    div, img, prelude::*, rgb, rgba, AnyElement, App, Context, Div, Entity, Focusable, ImageSource,
-    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, PathPromptOptions, PlatformInput,
-    RenderImage, ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
+    div, img, linear_color_stop, linear_gradient, prelude::*, rgb, rgba, AnyElement, App, Context,
+    Div, Entity, Focusable, Hsla, ImageSource, KeyDownEvent, KeyUpEvent, MouseButton,
+    MouseDownEvent, PathPromptOptions, PlatformInput, RenderImage, ScrollHandle, SharedString,
+    Stateful, Subscription, Task, Window,
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::chat::{Event, Hers, Said};
@@ -30,6 +31,7 @@ use nook_core::natasha::{
 use nook_core::picture::{Picture, FITTING, MAX, NEED_WORDS, TOO_MANY};
 use nook_core::reader::{self, At};
 use nook_core::spot::{opens, Source};
+use nook_core::typing;
 use nook_core::{api::TrendRow, media, trend};
 use nook_draw::avatar::{AvatarState, Mood};
 use nook_draw::voice::{Voice as Wave, BARS, FLOOR};
@@ -59,10 +61,13 @@ pub struct Natasha {
     /// 她正在回的那一輪
     job: Option<i64>,
     partial: String,
+    /// 邊寫邊出字：partial 已經顯示到第幾個 byte（[`Root::typing_tick`]）
+    typed: usize,
+    /// 這句是什麼時候送的、她最近回報的進度：還沒有字時寫她在做什麼、過了幾秒
+    asked: Option<Instant>,
+    live: Option<Live>,
     /// 她最近寫到的那句的語氣：還沒開始念、關了念稿時的臉
     mood: Option<String>,
-    /// 她在查什麼
-    looking: Option<SharedString>,
     speech: Speech,
     /// 念稿列在念對話串裡以前的哪一則（按「再念一次」；新的回答一來就清掉）
     replay: Option<usize>,
@@ -164,7 +169,7 @@ fn said_view(
     cx: &mut App,
 ) -> Entity<TextViewState> {
     let md = window.use_keyed_state(("natasha-md", i), cx, |_, cx| {
-        TextViewState::markdown(body, cx)
+        TextViewState::markdown(body, cx).hit_testable(true)
     });
     let mark = window.use_keyed_state(("natasha-said", i), cx, |_, _| None);
     // 字還在背景解析時找不到位置，下一次畫再試；body 變了（寫完換成存好的那則）也要重標
@@ -186,6 +191,23 @@ fn said_view(
         mark.update(cx, |m, _| *m = now);
     }
     md
+}
+
+/// 邊寫邊念：新長出來的字也要看得到，往下捲到底，念的那句（從原文第 `from` 個 byte 起）不捲出去。
+/// 等這格排完、知道多高了才捲；一直在換字時 on_reveal 常常等不到，不靠它
+fn keep_up(md: Entity<TextViewState>, from: usize, scroll: ScrollHandle, window: &mut Window) {
+    window.on_next_frame(move |window, cx| {
+        let line = (md.read(cx))
+            .bounds_for_source_offset(from, gpui_kit::component::text::CaretAffinity::Downstream);
+        let Some(line) = line else { return };
+        let to = scroll.offset();
+        let top = to.y - (line.top() - scroll.bounds().top() - px(24.));
+        let y = to.y.min(top.max(-scroll.max_offset().y));
+        if y < to.y {
+            scroll.set_offset(gpui_kit::point(to.x, y));
+            window.refresh();
+        }
+    });
 }
 
 /// 說話鍵的樣子（Natasha、上課舉手共用）；按下、放開由呼叫端接
@@ -297,7 +319,7 @@ fn seen_view(p: Option<&Seen>, t: &Tokens) -> AnyElement {
             return img(p.image.clone())
                 .w(px(w))
                 .h(px(h))
-                .rounded(px(14.))
+                .rounded(px(ui::CARD_R))
                 .into_any_element();
         }
         Some(Seen::Gone) => "圖已過期",
@@ -310,7 +332,7 @@ fn seen_view(p: Option<&Seen>, t: &Tokens) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(14.))
+        .rounded(px(ui::CARD_R))
         .bg(ui::tint(t.fg, 0x0f))
         .text_size(tx(12.))
         .text_color(rgb(t.muted))
@@ -613,7 +635,9 @@ impl Root {
                 if let Some(c) = at {
                     s.screen = "chip";
                     s.chip = Some(c);
-                    s.visible = (self.jr_seen().filter(|_| full)).unwrap_or_default();
+                    if full {
+                        s.visible = self.chip_seen();
+                    }
                 }
             }
             // 上課中：哪位老師、哪一張、講到第幾句（課的內容後端照 id 讀）
@@ -914,6 +938,7 @@ impl Root {
             n.replay = None;
         }
         n.sending = true;
+        n.asked = Some(Instant::now());
         n.seq += 1;
         n.job = None;
         let seq = n.seq;
@@ -935,6 +960,7 @@ impl Root {
         });
         n.scroll.scroll_to_bottom();
         let again = (mine, text.clone(), seeing.clone(), shots.clone());
+        self.typing_tick(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let got =
@@ -1025,7 +1051,7 @@ impl Root {
             }
         }
         self.natasha.partial.clear();
-        self.natasha.looking = None;
+        (self.natasha.live, self.natasha.asked) = (None, None);
         self.natasha.notes_for = None;
         self.natasha.unsent = None;
         self.natasha.speech = Speech::default();
@@ -1052,11 +1078,15 @@ impl Root {
         self.natasha_api().map_or(Turn::Stop, Turn::Go)
     }
 
-    /// 每秒問一次寫到哪，新寫完的句子交給念稿；寫完收尾、換成存好的那則
+    /// 一直問寫到哪（多久再問見 [`typing::ask_again`]），新寫完的句子交給念稿；寫完收尾、換成存好的那則
     fn natasha_follow(&mut self, job: i64, cx: &mut Context<Self>) {
         let n = &mut self.natasha;
         n.job = Some(job);
         n.partial.clear();
+        n.typed = 0;
+        n.live = None;
+        // 接回還在寫的那一輪：從現在算起
+        n.asked.get_or_insert_with(Instant::now);
         n.speech = Speech::default();
         n.script.clear();
         n.spots.clear();
@@ -1067,12 +1097,14 @@ impl Root {
         n.replay = None;
         n.at = None;
         let seq = n.seq;
+        self.typing_tick(cx);
         let mut fails = 0;
+        let (mut rev, mut next) = (None::<String>, 0);
         // 寫完、還沒收尾的那份：收尾是另一次連線，連之前要再看一次現在開著什麼
         let mut wrote: Option<Live> = None;
         cx.spawn(async move |this, cx| loop {
             // 斷線的那幾次隔久一點再問（同手機）
-            let wait = Duration::from_secs(if fails > 0 { 3 } else { 1 });
+            let wait = Duration::from_millis(if fails > 0 { 3000 } else { next });
             if wrote.is_none() || fails > 0 {
                 cx.background_executor().timer(wait).await;
             }
@@ -1084,17 +1116,24 @@ impl Root {
                 }
                 Ok(Turn::Stop) | Err(_) => break,
             };
-            let last = wrote.clone();
+            let (last, was) = (wrote.clone(), rev.clone());
+            let asked = Instant::now();
             let got = cx
                 .background_executor()
                 .spawn(async move {
                     match last {
                         Some(l) => a.finish(job).map(|_| (l, true)),
-                        None => a.live(job).map(|l| (l, false)),
+                        None => a.live(job, was.as_deref()).map(|l| (l, false)),
                     }
                 })
                 .await;
             if let Ok((l, false)) = &got {
+                next = typing::ask_again(
+                    rev.as_deref(),
+                    l.rev.as_deref(),
+                    asked.elapsed().as_millis() as u64,
+                );
+                rev.clone_from(&l.rev);
                 if !l.writing() {
                     wrote = Some(l.clone());
                     fails = 0;
@@ -1114,6 +1153,7 @@ impl Root {
                     }
                     if fails < 3 && matches!(&got, Err(e) if !matches!(e, ApiError::Unauthorized)) {
                         fails += 1;
+                        rev = None;
                         return true;
                     }
                     fails = 0;
@@ -1138,23 +1178,67 @@ impl Root {
 
     fn natasha_live(&mut self, l: Live, done: bool) {
         let n = &mut self.natasha;
-        n.looking = l.looking().map(Into::into);
         if !l.partial.is_empty() {
-            n.partial = l.partial;
+            n.partial.clone_from(&l.partial);
         }
+        n.live = Some(l.clone());
         n.mood = l.moods.last().and_then(|m| m.mood.clone());
         // 最後幾個字等收尾存好的那則再念（live 的片段可能慢一步）
         let text = n.partial.clone();
         self.natasha_speak(&text, &l.moods, false);
-        // 正在念的時候畫面跟著念到的那句（natasha_chat），不拉到最下面
-        let reading = self.natasha_reading().is_some();
-        let n = &mut self.natasha;
-        if !reading && !n.away {
-            n.scroll.scroll_to_bottom();
-        }
+        self.natasha_bottom();
         if done {
-            n.job = None;
+            self.natasha.job = None;
         }
+    }
+
+    /// 新的字長出來：跟到最下面。正在念的時候畫面跟著念到的那句（natasha_chat），使用者自己捲走了也不拉
+    fn natasha_bottom(&mut self) {
+        if self.natasha_reading().is_none() && !self.natasha.away {
+            self.natasha.scroll.scroll_to_bottom();
+        }
+    }
+
+    /// 等回答、邊寫邊出字的計時（Natasha、老師舉手共用）：字一點一點長，等的時候每秒換一次秒數；都停了就收
+    pub(crate) fn typing_tick(&mut self, cx: &mut Context<Self>) {
+        if self.typing {
+            return;
+        }
+        self.typing = true;
+        cx.spawn(async move |this, cx| {
+            let mut last = Instant::now();
+            // 等的那行寫到第幾秒了
+            let mut secs = 0;
+            loop {
+                (cx.background_executor())
+                    .timer(Duration::from_millis(typing::TICK_MS))
+                    .await;
+                let ms = last.elapsed().as_millis() as u64;
+                last = Instant::now();
+                let go = this.update(cx, |r, cx| {
+                    let n = &mut r.natasha;
+                    let hers = n.sending || n.job.is_some();
+                    let to = typing::step(&n.partial, n.typed, ms);
+                    let mut grew = to != n.typed;
+                    n.typed = to;
+                    if grew {
+                        r.natasha_bottom();
+                    }
+                    let now = r.natasha.asked.map_or(0, |t| t.elapsed().as_secs());
+                    grew |= hers && std::mem::replace(&mut secs, now) != now;
+                    let hand = (r.classroom.seat.as_mut()).is_some_and(|s| s.hand.step(ms));
+                    if grew || hand {
+                        cx.notify();
+                    }
+                    r.typing = hers || hand || r.natasha.typed < r.natasha.partial.len();
+                    r.typing
+                });
+                if !matches!(go, Ok(true)) {
+                    return;
+                }
+            }
+        })
+        .detach();
     }
 
     /// 新寫完的句子交給念稿；`done` 時連最後沒句號的也念
@@ -1310,7 +1394,7 @@ impl Root {
                         r.natasha_speak(&body, &moods, true);
                     }
                     r.natasha.partial.clear();
-                    r.natasha.looking = None;
+                    (r.natasha.live, r.natasha.asked) = (None, None);
                     if !r.natasha.away && r.natasha_reading().is_none() {
                         r.natasha.scroll.scroll_to_bottom();
                     }
@@ -1527,8 +1611,7 @@ impl Root {
                 return self.chat_end(Some("連續聽不到，先結束了，可以打字"), cx)
             }
             Said::Error { why, .. } => self.natasha.note = Some(why.into()),
-            Said::Again(Some(note)) => self.natasha.note = Some(note.into()),
-            Said::Again(None) | Said::Drop => {}
+            Said::Again | Said::Drop => {}
             Said::Text(said) => {
                 if let Some(c) = &mut self.natasha.chat {
                     c.held = false;
@@ -1966,7 +2049,8 @@ impl Root {
         // 還沒說過話：列幾句可以直接點。還在讀、讀不到時不列：點了會接在還沒拿到的那串後面
         let mut starts =
             (self.natasha.lines.is_empty() && self.natasha.note.is_none()).then(|| {
-                let starts = nook_core::natasha::starters(self.natasha.topic.as_deref());
+                let starts =
+                    nook_core::natasha::starters(self.natasha.topic.as_deref(), self.chip_doing());
                 let one = |(i, q): (usize, &'static str)| {
                     ui::chip(("natasha-start", i), q, false, t)
                         .border_1()
@@ -1978,8 +2062,11 @@ impl Root {
                 (div().flex().flex_col().items_center().gap(px(6.)))
                     .children(starts.iter().copied().enumerate().map(one))
             });
+        let written = self.natasha.lines.len();
         let mut bubble = |i: usize, body: &str, hers: bool, src: Option<&[Source]>, redo: bool| {
             let sources = src.map(<[Source]>::to_vec);
+            // 還在寫的那則：連結等存好、出處核過才開
+            let writing = i == written;
             let again = redo.then(|| {
                 let me = me.clone();
                 Button::new(("natasha-replay", i))
@@ -1999,10 +2086,16 @@ impl Root {
             let me = me.clone();
             let said = said.as_ref().filter(|(line, _)| *line == i);
             let said = said.map(|(_, at)| at.clone());
+            let from = said.as_ref().filter(|_| writing && follow);
+            let from = from.map(|at| at.start);
             let md = said_view(i, body, said, t.accent, follow, window, cx);
             let scroll = scroll.clone();
+            if let Some(from) = from {
+                keep_up(md.clone(), from, scroll.clone(), window);
+            }
             let text = TextView::new(&md)
                 .selectable(true)
+                .stream_fade(writing)
                 .on_reveal(move |line, window, _| {
                     // 念到的那句不在畫面上：捲到看得到，上下留一點
                     let (view, gap) = (scroll.bounds(), px(24.));
@@ -2018,7 +2111,7 @@ impl Root {
                 .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
                 // 模型寫的網址，不在出處裡的畫成一般字
                 .link(move |l, _| {
-                    let ok = sources.as_ref().is_none_or(|s| opens(&l.url, s));
+                    let ok = !writing && sources.as_ref().is_none_or(|s| opens(&l.url, s));
                     ok.then(|| l.clone())
                 })
                 .on_link_click(move |url, _, window, cx| {
@@ -2034,9 +2127,18 @@ impl Root {
                         .max_w(px((w * 0.85).min(820.)))
                         .px(px(14.))
                         .py(px(9.))
-                        .rounded(px(18.))
+                        .rounded(px(16.))
+                        // 她的：跟卡片同一個底和細邊，不另外調一個灰
+                        .when(hers && !t.dark, |d| d.shadow(ui::hairline(t)))
                         .bg(if hers {
-                            ui::tint(mix(t.card, t.fg, 0.05), 0xe6)
+                            ui::tint(
+                                if t.dark {
+                                    mix(t.card, t.fg, 0.05)
+                                } else {
+                                    t.card
+                                },
+                                0xf0,
+                            )
                         } else {
                             ui::tint(mix(t.card, t.accent, 0.28), 0xf0)
                         })
@@ -2094,15 +2196,17 @@ impl Root {
             ));
         }
         // 寫完到存好的那則拿回來之間，片段先留著，不閃
-        if n.sending || n.job.is_some() || !n.partial.is_empty() {
-            let body = if n.partial.is_empty() {
-                "…".to_string()
-            } else {
-                n.partial.clone()
-            };
+        if !n.partial.is_empty() {
+            let body = typing::tidy(&n.partial, n.typed);
             list = list.child(bubble(n.lines.len(), &body, true, Some(&[]), false));
+        } else if n.sending || n.job.is_some() {
+            let secs = n.asked.map_or(0, |t| t.elapsed().as_secs());
+            let line = Live::waiting(n.live.as_ref(), secs);
+            list = list.child(ui::waiting("natasha-wait", line, t).px(px(14.)).py(px(9.)));
         }
-        if let Some(l) = &n.looking {
+        // 先說了一段、還在查：下面一行寫在查什麼
+        let more = n.live.as_ref().filter(|_| !n.partial.is_empty());
+        if let Some(l) = more.and_then(Live::looking) {
             list = list.child(
                 div()
                     .text_size(tx(12.))
@@ -2394,29 +2498,47 @@ impl Root {
                 )
                 .children(figure.map(|f| f.mr(px(12.)))),
         );
+        let back = Hsla::from(rgb(if self.section == Section::Natasha {
+            t.bg
+        } else {
+            t.panel
+        }));
+        // 捲上去的話在標題底下淡掉，不是切一半
+        let fade = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .h(px(16.))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(back, 0.),
+                linear_color_stop(back.opacity(0.), 1.),
+            ));
         div()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(rgb(if self.section == Section::Natasha {
-                t.bg
-            } else {
-                t.panel
-            }))
+            .bg(back)
             // 在聊哪個（#870）：右上角是收起鈕，右邊留位置
             .child(
                 div()
                     .flex_none()
                     .pl(px(18.))
                     .pr(px(44.))
-                    .pt(px(10.))
+                    .pt(px(12.))
+                    .pb(px(4.))
                     .text_size(tx(12.))
                     .text_color(rgb(t.muted))
                     .child(div().truncate().child(format!("在聊：{label}"))),
             )
-            .child(talk)
+            .child(
+                (div().relative().flex_1().min_h_0().flex().flex_col())
+                    .child(talk)
+                    .child(fade),
+            )
             .children(outer.0)
             .children(outer.1)
             .into_any_element()

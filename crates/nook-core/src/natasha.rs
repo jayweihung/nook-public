@@ -1,6 +1,6 @@
 //! Natasha 對話（設計稿 v5 §5）：打網頁 /knowledge/agents/chief 同一組端點，桌面和 Android 共用。
 //!
-//! 一輪：（按住說話 → `listen` 轉成字）→ `say` 拿 job → 每秒 `live` 拿寫到哪 → 不是 pending／running 就 `finish`。
+//! 一輪：（按住說話 → `listen` 轉成字）→ `say` 拿 job → 一直問 `live` 拿寫到哪（多久再問見 [`crate::typing::ask_again`]）→ 不是 pending／running 就 `finish`。
 //! 寫出來的字由 [`Speech`] 切句，一句一句 `tts`（audio/L16）念；念稿中再說話就 `interrupt`。
 //! App 只帶「在看什麼」的 id 和位置（[`Seeing`]），書的原文、選的字只放 `selection`，不拼進對話本文。
 //! 金鑰要有 natasha scope（而且帳號是管理員）；聽寫、念稿 GPU 掛了回 503，畫面改打字，不送外部語音服務。
@@ -15,6 +15,7 @@ use ureq::Body;
 
 use crate::api::{check, check_detail, ApiError, Client, Result};
 use crate::picture::Picture;
+use crate::typing::{hold, waited};
 
 /// 對話串裡 Natasha 那一方的 `from`（後端 runs.MANAGER_KEY）
 pub const NATASHA: &str = "manager.chief";
@@ -290,19 +291,59 @@ impl Seeing {
     }
 }
 
-/// 這一串還沒說過話時，列出來點了就問的幾句（電腦和手機同一份）
-pub fn starters(topic: Option<&str>) -> &'static [&'static str] {
+/// 晶片頁現在在做什麼：還沒說過話時列的那幾句跟著換
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Doing {
+    #[default]
+    Look,
+    /// 動手題還沒答完
+    Quiz,
+    /// 動手題答完、解說出來了
+    Told,
+    /// 自己撥開關
+    Play,
+    /// 改數值看曲線
+    Sweep,
+    /// 十二站
+    Station,
+}
+
+/// 這一串還沒說過話時，列出來點了就問的幾句（電腦和手機同一份）；`doing` 只有晶片頁看
+pub fn starters(topic: Option<&str>, doing: Doing) -> &'static [&'static str] {
     match topic.and_then(|t| t.split_once(':')).map(|(k, _)| k) {
         None => &[
             "我最近在讀的書，幫我接著講重點",
             "我的 Wiki 裡有哪些主題？",
             "從我讀過的內容考我三題",
         ],
-        Some("chip") => &[
-            "這個設計在做什麼？",
-            "帶我一步一步看懂它",
-            "這裡最容易出錯的是哪裡？",
-        ],
+        Some("chip") => match doing {
+            Doing::Look => &[
+                "這個設計在做什麼？",
+                "帶我一步一步看懂它",
+                "這裡最容易出錯的是哪裡？",
+            ],
+            Doing::Quiz => &[
+                "給我一點提示，先不要說答案",
+                "這一題在考什麼觀念？",
+                "題目裡的詞是什麼意思？",
+            ],
+            Doing::Told => &[
+                "為什麼是這個答案？",
+                "從畫面上哪裡看得出來？",
+                "再出一題類似的考我",
+            ],
+            Doing::Play => &[
+                "照我撥的，接下來會怎樣？",
+                "撥哪個開關最能看懂它？",
+                "出一個任務讓我撥出來",
+            ],
+            Doing::Sweep => &[
+                "這幾個旋鈕各會讓電路怎麼變？",
+                "撥哪一個差最多？為什麼？",
+                "出一個目標讓我撥出來",
+            ],
+            Doing::Station => &["這一站在做什麼？", "這一站沒做好會怎樣？", "考我這一站兩題"],
+        },
         Some(_) => &["這在講什麼？", "最重要的三點是什麼？", "考我三題"],
     }
 }
@@ -434,6 +475,12 @@ pub struct Live {
     /// 她被額度擋住、這輪不會醒（後端 #6042，排隊／寫的時候才帶）
     #[serde(default)]
     pub paused: Option<Paused>,
+    /// 她現在在做什麼（後端寫好的短句：「在看你的問題」「在查行情」）
+    #[serde(default)]
+    pub doing: Option<String>,
+    /// 這份是第幾版：帶著它再問，後端等到有新的才回（[`crate::typing::hold`]）；不會等的後端沒有
+    #[serde(default)]
+    pub rev: Option<String>,
 }
 
 /// 後端寫好的一句（「暫停中，約…恢復」），照著顯示；reason、until 畫面用不到不收
@@ -456,6 +503,30 @@ impl Live {
             .map(String::as_str)
             .collect();
         (!l.is_empty()).then(|| format!("在查：{}", l.join("、")))
+    }
+
+    /// 還沒有字的時候寫的那一行：在做什麼、過了幾秒。`live` 還沒拿到（剛送出）是 None
+    pub fn waiting(live: Option<&Live>, secs: u64) -> String {
+        match live.map(Live::busy) {
+            None => waited("送出中", secs),
+            Some((words, true)) => words,
+            Some((doing, false)) => waited(&doing, secs),
+        }
+    }
+
+    /// 她現在在做什麼；true：額度暫停的說明，照原樣寫、不數秒
+    pub fn busy(&self) -> (String, bool) {
+        if let Some(p) = self.paused.as_ref().filter(|p| !p.words.is_empty()) {
+            return (p.words.clone(), true);
+        }
+        let doing = self
+            .looking()
+            .or_else(|| self.doing.clone().filter(|d| !d.is_empty()));
+        let plain = match self.status.as_str() {
+            "pending" => "在叫她",
+            _ => "她在想",
+        };
+        (doing.unwrap_or_else(|| plain.into()), false)
     }
 
     /// 還在排或在寫；其他（done、failed、cancelled、missing）都要 `finish` 收尾
@@ -501,8 +572,9 @@ impl Client {
         )
     }
 
-    pub fn live(&self, job: i64) -> Result<Live> {
-        self.get_json(&format!("/knowledge/agents/chief/live/{job}"), &[])
+    /// 寫到哪；帶上次的 `rev`，後端等到有新的才回（最多 [`crate::typing::HOLD_SECS`] 秒）
+    pub fn live(&self, job: i64, rev: Option<&str>) -> Result<Live> {
+        self.get_json(&format!("/knowledge/agents/chief/live/{job}"), &hold(rev))
     }
 
     /// 寫完了：存成一則，回最後的狀態
@@ -1114,6 +1186,14 @@ mod tests {
         assert_eq!(topic_label(Some("wiki:counter"), names), "counter");
         assert_eq!(topic_label(Some("wiki:zz"), none), "zz");
         assert_eq!(topic_label(Some("wiki:index"), none), "Wiki 首頁");
+        // 做到一半的題只能要提示；別頁不受晶片頁影響
+        let quiz = starters(Some("chip:counter"), Doing::Quiz);
+        assert!(quiz[0].contains("不要說答案"));
+        assert_ne!(quiz, starters(Some("chip:counter"), Doing::Look));
+        assert_eq!(
+            starters(Some("wiki:dram"), Doing::Quiz),
+            starters(Some("wiki:dram"), Doing::Look)
+        );
         assert_eq!(topic_label(Some("book:3"), names), "CMOS VLSI Design");
         assert_eq!(topic_label(Some("media:v1"), names), "從零做 GPT");
         assert_eq!(topic_label(Some("book:3"), none), "這本書");

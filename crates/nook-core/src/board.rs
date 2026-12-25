@@ -33,6 +33,9 @@ pub struct Slot {
     pub take: Option<u32>,
 }
 
+/// 剛開檔先勾幾條
+const FIRST_ROWS: usize = 8;
+
 /// 範例自己說好的板子（後端 `GET /eda/examples/{id}` 的 `board`）：訊號寫完整路徑
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -121,6 +124,30 @@ pub fn slots(w: &Wave, file: &str, spec: Option<&Spec>) -> Vec<Slot> {
     tree.iter()
         .find_map(|m| by_pins(w, m, file))
         .unwrap_or_default()
+}
+
+/// 剛開檔先勾哪幾條：最上層有訊號的模組，照因果排——時脈、重設、輸入、輸出（同板子的順序），
+/// 其餘照檔裡的順序，最多 [`FIRST_ROWS`] 條
+pub fn first_rows(w: &Wave, slots: &[Slot]) -> Vec<SigId> {
+    let Some(m) = w.tree().iter().find(|m| !m.signals.is_empty()) else {
+        return vec![];
+    };
+    let line = |id: SigId| w.pin(id).map(|p| p.0);
+    let on: Vec<_> = (slots.iter().flat_map(|s| &s.sigs))
+        .map(|&s| line(s))
+        .collect();
+    let mut l: Vec<_> = m.signals.iter().collect();
+    l.sort_by_key(|s| {
+        let reset = |p: &str| p.starts_with("rst") || p.starts_with("reset") || p == "nrst";
+        if s.width == 1 && is_clock(&s.name) {
+            0
+        } else if s.width == 1 && s.name.to_ascii_lowercase().split('_').any(reset) {
+            1
+        } else {
+            (on.iter().position(|&x| x == line(s.id))).map_or(usize::MAX, |i| i + 2)
+        }
+    });
+    l.iter().take(FIRST_ROWS).map(|s| s.id).collect()
 }
 
 /// 範例說好的一個零件；檔裡沒有那條訊號、太寬、沒看過的零件都略過
@@ -293,13 +320,14 @@ impl Slot {
 
 /// 每個零件在 `t` 那一刻的值（0、1、x、z，高位在前），順序同 `slots`
 pub fn values(w: &mut Wave, slots: &[Slot], t: u64) -> Result<Vec<String>, String> {
-    w.load(&ids(slots))?;
+    w.load(&ids(slots, None))?;
     Ok(slots.iter().map(|s| s.bits(w, t)).collect())
 }
 
-/// 板子用到的訊號，不重複（「下一步」跳到其中一條變的地方）
-pub fn ids(slots: &[Slot]) -> Vec<SigId> {
+/// 板子和狀態圖用到的訊號，不重複（「下一步」跳到其中一條變的地方）
+pub fn ids(slots: &[Slot], machine: Option<&crate::fsm::Machine>) -> Vec<SigId> {
     let mut v: Vec<SigId> = slots.iter().flat_map(|s| s.sigs.iter().copied()).collect();
+    v.extend(machine.map(|m| m.sig));
     v.sort_unstable();
     v.dedup();
     v
@@ -436,7 +464,35 @@ bz1 *
         assert_eq!(values(&mut w, &s, 9).unwrap(), ["0", "100", "xxxx"]);
         assert_eq!(values(&mut w, &s, 10).unwrap(), ["1", "001", "0101"]);
         assert_eq!(values(&mut w, &s, 99).unwrap()[2], "zzz1");
-        assert_eq!(ids(&s).len(), 5);
+        assert_eq!(ids(&s, None).len(), 5);
+    }
+
+    // mutation：不排 → 檔裡的順序 yellow、red 在前；不看板子 → go 排到最後
+    #[test]
+    fn 剛開檔先勾的照時脈_重設_輸入_輸出排() {
+        let name = |src: &str| -> Vec<String> {
+            let w = wave(src);
+            let ids = first_rows(&w, &slots(&w, "a.vcd", None));
+            let top = &w.tree()[0].signals;
+            (ids.iter())
+                .map(|&i| top.iter().find(|s| s.id == i).unwrap().name.clone())
+                .collect()
+        };
+        assert_eq!(
+            name(LIGHT),
+            [
+                "clk",
+                "go",
+                "red",
+                "yellow",
+                "green",
+                "count",
+                "other",
+                "YEXPECTED"
+            ]
+        );
+        let reset = LIGHT.replace("reg 1 & YEXPECTED", "reg 1 & sys_rst_n");
+        assert_eq!(name(&reset)[..3], ["clk", "sys_rst_n", "go"]);
     }
 
     // mutation：不看範例說的 → 名字變回 go、開關在前；配不到還硬用 → 空板子

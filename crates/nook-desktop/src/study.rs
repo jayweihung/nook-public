@@ -11,6 +11,7 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
     div, prelude::*, relative, rgb, uniform_list, AnyElement, ClipboardItem, Context, Entity,
@@ -19,14 +20,15 @@ use gpui_kit::{
 use nook_core::api::{ApiError, Client};
 use nook_core::quiz::{self, Quiz, VocabWord, LEVELS, MAX_QUESTIONS};
 
-use crate::media::{card_cols, width_probe, WRONG};
+use crate::media::{width_probe, WRONG};
 use crate::theme::{self, px, tx, Tokens};
 use crate::{late, now_ms, ui, Root};
 
-/// 單字卡多高、間隔
-const WORD_H: f32 = 84.;
-const WORD_GAP: f32 = 12.;
-/// 捲動區左右各多出這麼寬，卡片的影子才不會被切掉
+/// 單字庫一行多高、最窄多寬、左右隔多少
+const WORD_H: f32 = 40.;
+const WORD_MIN_W: f32 = 208.;
+const WORD_GAP: f32 = 24.;
+/// 捲動區左右各多出這麼寬：字對齊上面的搜尋框，滑過去的底色往外多一點
 const BLEED: f32 = 8.;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -333,7 +335,7 @@ impl Root {
     /// 影音頁沒開一集時，選到的那一頁
     pub(crate) fn study_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         match self.media.study.tab {
-            Tab::Video => self.episodes_view(t, cx),
+            Tab::Video => self.episodes_view(cx),
             Tab::Quiz => self.quiz_view(t, cx),
             Tab::Vocab => self.vocab_view(t, cx),
             Tab::Stats => self.stats_view(t, cx),
@@ -358,7 +360,8 @@ impl Root {
             sources.push(
                 chip(
                     format!("voc-{src}").into(),
-                    quiz::source_name(&src).into(),
+                    // 不斷行空白：「牛津 5000」的 5000 是名字，不要被 chip 當成本數畫淡
+                    quiz::source_name(&src).replace(' ', "\u{a0}"),
                     on,
                 )
                 .on_click(cx.listener(move |r, _, _, cx| {
@@ -414,15 +417,18 @@ impl Root {
                 )
                 .into_any_element()
         } else if s.words.is_none() || (s.words_loading && !self.old.contains_key("words")) {
-            let cols = card_cols(s.width.get());
+            let cols = word_cols(s.width.get());
             let cards = div()
                 .grid()
                 .grid_cols(cols as u16)
-                .gap(px(WORD_GAP))
-                .children(
-                    (0..cols * 3)
-                        .map(|_| div().h(px(WORD_H)).rounded(px(ui::CARD_R)).bg(rgb(t.hover))),
-                );
+                .gap_x(px(WORD_GAP))
+                .children((0..cols * 8).map(|i| {
+                    div().h(px(WORD_H)).flex().items_center().child(
+                        ui::bone()
+                            .h(px(12.))
+                            .w(relative([0.45, 0.6, 0.35, 0.5, 0.4][i % 5])),
+                    )
+                }));
             div()
                 .children(self.late("words", t, cx, Self::load_words))
                 .child(cards)
@@ -441,13 +447,13 @@ impl Root {
             )
             .into_any_element()
         } else {
-            let cols = card_cols(s.width.get());
+            let cols = word_cols(s.width.get());
             uniform_list(
                 "vocab-grid",
                 s.shown.len().div_ceil(cols),
                 cx.processor(move |r, range: Range<usize>, window, cx| {
                     let t = theme::tokens(window);
-                    let cols = card_cols(r.media.study.width.get());
+                    let cols = word_cols(r.media.study.width.get());
                     range
                         .map(|row| {
                             let s = &r.media.study;
@@ -458,17 +464,14 @@ impl Root {
                                 .skip(row * cols)
                                 .take(cols)
                                 .filter_map(|&i| Some((i, words.get(i)?)))
-                                .map(|(i, w)| word_card(i, w, t, cx))
+                                .map(|(i, w)| word_cell(i, w, t, cx))
                                 .collect();
                             div()
-                                .h(px(WORD_H + WORD_GAP))
+                                .h(px(WORD_H))
                                 .w_full()
-                                .px(px(BLEED))
-                                .pt(px(2.))
-                                .pb(px(WORD_GAP - 2.))
                                 .grid()
                                 .grid_cols(cols as u16)
-                                .gap(px(WORD_GAP))
+                                .gap_x(px(WORD_GAP - BLEED * 2.))
                                 .children(cards)
                         })
                         .collect::<Vec<_>>()
@@ -768,77 +771,82 @@ impl Root {
     }
 }
 
-/// 單字卡（同網頁 VocabCard）：等級、字、詞性、來源、複製
-fn word_card(i: usize, w: &VocabWord, t: &Tokens, cx: &mut Context<Root>) -> AnyElement {
-    let color = level_color(&w.cefr_level, t);
+/// 單字庫的一個字：一行寫字、詞性、等級；滑到才出複製，停著看得到完整的字和來源
+fn word_cell(i: usize, w: &VocabWord, t: &Tokens, cx: &mut Context<Root>) -> AnyElement {
     let word = w.word.clone();
-    ui::card(t)
+    let tip: SharedString = [w.word.as_str(), quiz::source_name(&w.source)]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+        .into();
+    div()
+        .id(SharedString::from(format!("voc-{i}")))
+        .group("word")
         .min_w_0()
         .h(px(WORD_H))
-        .overflow_hidden()
-        .group("word")
-        .px(px(16.))
-        .py(px(12.))
+        .px(px(8.))
+        .rounded(px(ui::R_IN))
+        .border_b_1()
+        .border_color(rgb(t.line))
+        .hover(|s| s.bg(rgb(t.hover)))
         .flex()
-        .flex_col()
-        .justify_between()
+        .items_center()
+        .gap(px(8.))
+        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
         .child(
             div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(tx(17.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(w.word.clone()),
-                )
-                // 等級字用一般字色才讀得清楚，顏色只放在前面那一點
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(tx(12.))
-                        .text_color(rgb(t.muted))
-                        .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
-                        .child(w.cefr_level.to_uppercase()),
-                ),
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(tx(15.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(w.word.clone()),
         )
+        .child(ui::reveal(
+            Button::new(SharedString::from(format!("voc-copy-{i}")))
+                .xsmall()
+                .ghost()
+                .icon(IconName::Copy)
+                .tooltip("複製這個字")
+                .accessibility_label(format!("複製 {}", w.word))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(word.clone()))
+                })),
+            "word",
+        ))
         .child(
             div()
+                .flex_none()
+                .text_size(tx(12.))
+                .text_color(rgb(t.muted))
+                .child(quiz::pos_name(&w.part_of_speech).to_owned()),
+        )
+        // 等級字用一般字色才讀得清楚，顏色只放在前面那一點；寬度固定，上下才對齊
+        .child(
+            div()
+                .flex_none()
+                .w(tx(30.))
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .justify_end()
+                .gap(px(5.))
                 .text_size(tx(12.))
                 .text_color(rgb(t.muted))
                 .child(
-                    div().flex_1().min_w_0().truncate().child(
-                        [w.part_of_speech.as_str(), quiz::source_name(&w.source)]
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" · "),
-                    ),
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .bg(rgb(level_color(&w.cefr_level, t))),
                 )
-                .child(ui::reveal(
-                    Button::new(SharedString::from(format!("voc-copy-{i}")))
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::Copy)
-                        .tooltip("複製這個字")
-                        .accessibility_label(format!("複製 {}", w.word))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(word.clone()))
-                        })),
-                    "word",
-                )),
+                .child(w.cefr_level.to_uppercase()),
         )
         .into_any_element()
+}
+
+/// 一排放幾個字
+fn word_cols(width: f32) -> usize {
+    (((width + WORD_GAP) / (WORD_MIN_W + WORD_GAP)) as usize).clamp(1, 6)
 }
 
 #[cfg(debug_assertions)]

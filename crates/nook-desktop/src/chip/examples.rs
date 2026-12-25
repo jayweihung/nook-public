@@ -533,8 +533,13 @@ impl Root {
     }
 
     /// 左欄那一塊
-    pub(super) fn ex_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn ex_view(&self, wide: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let e = &self.chip.ex;
+        // 右邊正用卡片列照順序學的（見 ex_cards：左邊沒有展開哪一級時）
+        let carded = wide
+            && self.chip.cur.is_none()
+            && !self.chip.jr.open
+            && !(e.browse.sections.iter().flatten()).any(|s| s.open && !s.items.is_empty());
         let small = |x: String| div().text_size(tx(12.)).text_color(rgb(t.muted)).child(x);
         // 開著檔、又不是在看範例時先收起來，左欄留給訊號和模擬
         let open = (e.open).unwrap_or(self.chip.cur.is_none() || e.pick.is_some());
@@ -646,7 +651,7 @@ impl Root {
         } else if e.loading {
             col = col.child(match self.late("examples", t, cx, Self::ex_load) {
                 Some(d) => d.into_any_element(),
-                None => small("讀取中…".into()).into_any_element(),
+                None => (ui::bones(6).pt(px(8.))).into_any_element(),
             });
         }
         // 沒打開的那個在清單上看得到就寫在它底下（見 ex_item），看不到才寫這裡
@@ -670,13 +675,18 @@ impl Root {
                 format!("找不到「{}」", e.browse.q)
             }));
         }
-        // 照順序學放最前面，各級收在底下
+        // 照順序學放最前面，各級收在底下。右邊正用卡片列著同樣那幾個時，左邊不再列一次
         let route = e.browse.route();
-        if !route.is_empty() {
+        if !route.is_empty() && !carded {
             col = col.child(div().pt(px(4.)).child(small(e.browse.route_title())));
             for x in route {
                 col = col.child(self.ex_item(x, true, t, cx));
             }
+            col = col.child(div().pt(px(8.)).child(small("全部範例".into())));
+        } else if let Some(x) = (route.iter()).find(|x| e.pick.as_deref() == Some(x.id.as_str())) {
+            // 開過的那個照樣留在左邊：跑模型、跟電路比對、跑過的紀錄都在它底下
+            col = col.child(div().pt(px(4.)).child(small("剛才看的".into())));
+            col = col.child(self.ex_item(x, true, t, cx));
             col = col.child(div().pt(px(8.)).child(small("全部範例".into())));
         }
         // 各級一段：標題寫個數、點了收合；沒有的級別不畫
@@ -754,29 +764,31 @@ impl Root {
             return None;
         }
         let all: usize = b.sources.iter().map(|(_, n)| n).sum();
-        let mut chips = vec![
-            ui::chip("ex-src-all", format!("全部 {all}"), b.source.is_none(), t)
-                .on_click(cx.listener(|r, _, _, cx| r.ex_source(None, cx))),
-        ];
-        for (i, (set, n)) in b.sources.iter().enumerate() {
-            let on = b.source.as_deref() == Some(set.as_str());
-            let set2 = set.clone();
-            chips.push(
-                ui::chip(
-                    ("ex-src", i),
-                    format!("{} {n}", eda::source_label(set)),
-                    on,
-                    t,
-                )
-                .on_click(cx.listener(move |r, _, _, cx| r.ex_source(Some(set2.clone()), cx))),
-            );
+        // 左欄窄，來源一多就折成好幾行：收成一顆選單
+        let mut names = vec![format!("全部來源　{all}")];
+        let mut keys = vec![None];
+        for (set, n) in &b.sources {
+            names.push(format!("{}　{n}", eda::source_label(set)));
+            keys.push(Some(set.clone()));
         }
+        let on = keys.iter().position(|k| *k == b.source).unwrap_or(0);
+        let root = cx.entity();
         Some(
             div()
                 .flex()
-                .flex_wrap()
-                .gap(px(2.))
-                .children(chips)
+                .ml(px(-8.))
+                .child(ui::pick_menu(
+                    "ex-src",
+                    Lucide::ListFilter,
+                    "只看哪個來源",
+                    names,
+                    on,
+                    move |i, _, cx| {
+                        let set = keys.get(i).cloned().flatten();
+                        root.update(cx, |r, cx| r.ex_source(set, cx));
+                    },
+                    t,
+                ))
                 .into_any_element(),
         )
     }
@@ -809,17 +821,13 @@ impl Root {
                     Some(p) => (format!("{}　{}", p.no, x.title), &p.goal),
                     None => (x.title.clone(), &x.story),
                 };
-                div()
+                ui::card(t)
                     .id(SharedString::from(format!("ex-card-{}", x.id)))
                     .min_w_0()
-                    .p(px(14.))
-                    .rounded(px(10.))
-                    .bg(rgb(t.card))
-                    .border_1()
-                    .border_color(rgb(t.line))
+                    .p(px(16.))
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(div().font_weight(FontWeight::MEDIUM).child(title))
                     .children((!say.is_empty()).then(|| muted(say.clone()).line_clamp(3)))
                     .children((!low).then(|| self.ex_labs(x, true, t, cx)).flatten())
@@ -828,16 +836,18 @@ impl Root {
                     })
                     .children(self.ex_bad(&x.id, true, t, cx))
                     .when(!busy, |d| {
-                        d.cursor_pointer().hover(|d| d.bg(rgb(t.hover))).on_click(
-                            cx.listener(move |r, _, _, cx| r.ex_click(x0.clone(), low, false, cx)),
-                        )
+                        d.cursor_pointer()
+                            .hover(|d| d.shadow(ui::card_hover(t)))
+                            .on_click(cx.listener(move |r, _, _, cx| {
+                                r.ex_click(x0.clone(), low, false, cx)
+                            }))
                     })
             });
             let cards = cards.collect::<Vec<_>>();
             div()
                 .flex()
                 .flex_col()
-                .gap(px(10.))
+                .gap(px(12.))
                 .child(muted(name))
                 .child(div().grid().grid_cols(cols).gap(px(12.)).children(cards))
         };
@@ -850,18 +860,22 @@ impl Root {
         Some(
             div()
                 .id("ex-cards")
-                .size_full()
+                .h_full()
                 .overflow_y_scroll()
+                // 卡片外面那圈細邊畫在框外，左右讓一點才不會被切掉
+                .mx(px(-4.))
+                .px(px(4.))
+                .pt(px(1.))
                 .pb(px(24.))
                 .flex()
                 .flex_col()
-                .gap(px(20.))
+                .gap(px(24.))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
-                        .child(div().text_size(tx(16.)).font_weight(FontWeight::MEDIUM).child("挑一個範例開始"))
+                        .gap(px(4.))
+                        .child(ui::heading("挑一個範例開始"))
                         .child(muted(
                             "也可以按左上「開檔」看自己的：波形 .vcd、.fst、.ghw（上限 256MB），版圖 .gds（上限 1GB），電路圖 .sch（xschem），原始碼 .v、.sv".into(),
                         )),
@@ -1199,12 +1213,33 @@ impl Root {
     ) -> Option<gpui_kit::Stateful<gpui_kit::Div>> {
         let path = self.chip.cur.as_ref()?.path();
         let x = self.ex_here(path)?;
+        let s = &self.chip.sim;
         let run = x.design.clone().map(|design| {
-            Button::new(SharedString::from(format!("chip-example-run-{}", x.id)))
-                .small()
-                .label("跑模擬")
-                .tooltip("用 Icarus 跑這個設計，結果在左邊這個範例底下")
-                .on_click(cx.listener(move |r, _, _, cx| r.sim_try(design.clone(), cx)))
+            // 送出後做到哪寫在鈕底下：這時左欄看不到
+            let mine = s.pick.as_ref() == Some(&design);
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(px(4.))
+                .child(
+                    Button::new(SharedString::from(format!("chip-example-run-{}", x.id)))
+                        .small()
+                        .label("跑模擬")
+                        .loading(s.starting)
+                        .tooltip("用 Icarus 跑這個設計，跑好就打開波形")
+                        .on_click(cx.listener(move |r, _, _, cx| r.sim_try(design.clone(), cx))),
+                )
+                .children(
+                    s.note
+                        .clone()
+                        .filter(|_| mine)
+                        .map(|n| div().text_size(tx(13.)).text_color(rgb(t.warn)).child(n)),
+                )
+                .children((s.runs.first().filter(|_| mine)).map(|r| {
+                    let full = !self.sim_beside(&r.design);
+                    div().w_full().child(self.sim_run(r, full, t, cx))
+                }))
         });
         Some(
             explain(
@@ -1241,7 +1276,7 @@ impl Root {
                 )
             })
             .child(credit(&x.id, x.credit(), t, cx))
-            .children(run.map(|b| div().child(b))),
+            .children(run),
         )
     }
 }

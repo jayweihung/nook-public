@@ -84,12 +84,12 @@ internal class Pictures(private val act: NookActivity, private val changed: () -
             compoundDrawablePadding = act.dp(12)
             setPadding(act.dp(16), 0, act.dp(24), 0)
             minHeight = act.dp(48)
-            background = act.ripple(12)
+            background = act.ripple(ROW_R)
             setOnClickListener { pw.dismiss(); go() }
         }
         val box = LinearLayout(act).apply {
             orientation = LinearLayout.VERTICAL
-            background = act.round(16, act.tone("card"))
+            background = act.round(CARD_R, act.tone("card"))
             addView(item(R.drawable.ic_image, "選圖片", ::pick))
             addView(item(R.drawable.ic_camera, "拍照", ::shoot))
         }
@@ -200,7 +200,7 @@ internal class Pictures(private val act: NookActivity, private val changed: () -
             addView(image(s.thumb, 12, ""), FrameLayout.LayoutParams(at.width, at.height))
             addView(ImageView(act).apply {
                 setImageResource(R.drawable.ic_x); setColorFilter(Color.WHITE)
-                background = act.round(11, 0xB0000000.toInt()); val p = act.dp(4); setPadding(p, p, p, p)
+                background = act.round(ROW_R, 0xB0000000.toInt()); val p = act.dp(4); setPadding(p, p, p, p)
             }, FrameLayout.LayoutParams(act.dp(22), act.dp(22), Gravity.TOP or Gravity.END).apply { setMargins(0, act.dp(3), act.dp(3), 0) })
             contentDescription = "附的圖，點一下拿掉"
             minimumWidth = act.dp(48); minimumHeight = act.dp(48)
@@ -243,7 +243,7 @@ internal class Pictures(private val act: NookActivity, private val changed: () -
                     val got = seen[ids.getLong(i)] ?: "載入中…".also { load(ids.getLong(i)) }
                     val at = if (got is Bitmap) size(got, 200, 150) else LinearLayout.LayoutParams(act.dp(120), act.dp(80))
                     if (i > 0) at.marginStart = act.dp(6)
-                    addView(if (got is Bitmap) image(got, 14, "附的圖") else act.text(got as String, 12f, act.col(R.color.muted)).apply { gravity = Gravity.CENTER; background = act.round(14, act.tone("card")) }, at)
+                    addView(if (got is Bitmap) image(got, 14, "附的圖") else act.text(got as String, 12f, act.col(R.color.muted)).apply { gravity = Gravity.CENTER; background = act.round(CARD_R, act.tone("card")) }, at)
                 }
             })
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { gravity = Gravity.END; topMargin = act.dp(4) }

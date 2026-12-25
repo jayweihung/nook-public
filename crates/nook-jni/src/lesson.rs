@@ -207,9 +207,9 @@ impl Sitting {
             .map(|a| {
                 let running = a.running();
                 json!({
-                    "q": a.question, "quote": a.quote, "words": a.words(now), "sources": a.sources, "running": running, "forward": a.forward_line(),
-                    // 還在跑、沒答上來、不盯了：字淡一點
-                    "dim": running || a.error.is_some() || (a.live.is_none() && a.answer.is_none()),
+                    "q": a.question, "quote": a.quote, "words": a.words(now), "sources": a.sources, "running": running, "waiting": a.waiting(), "forward": a.forward_line(),
+                    // 沒答上來、不盯了：字淡一點
+                    "dim": a.error.is_some() || (!running && a.answer.is_none()),
                     // 老師畫的圖：有就拿 id 叫 [`hand_figure`]；畫不出來寫 figLine
                     "id": a.id, "fig": a.figure.as_ref().is_some_and(|f| f.svg.is_some()), "figLine": a.figure_line(),
                 })
@@ -233,7 +233,7 @@ impl Sitting {
 }
 
 /// 舉手（會連網，Kotlin 的上課執行緒叫）：翻到新的一張就讀這張問過的；question 有字就送出；
-/// 正在盯的那題到時間就問進度。回 [`view`]（多一個 handSay：這次剛答完、要用老師聲音念的句子），金鑰失效是 `{"error","login"}`，其他送不出去寫在 hand.note
+/// 正在盯的那題到時間就問進度。回 [`view`]（多一個 handSay：這次新寫完、要用老師聲音念的句子；handFirst：這題的頭幾句，不是就接在後面念），金鑰失效是 `{"error","login"}`，其他送不出去寫在 hand.note
 pub fn hand(question: Option<String>) -> Value {
     let (no, api, tutor, key, fresh) = {
         let mut g = lock(&SEAT);
@@ -264,7 +264,7 @@ pub fn hand(question: Option<String>) -> Value {
         let s = g.as_mut()?;
         let q = s.hand.can_send(&raw).filter(|_| s.hand.key == key)?;
         let now = s.seat.now()?;
-        s.hand.sending();
+        s.hand.sending(&q, now_ms() as u64);
         s.hand_retry = None;
         Some((q, now))
     });
@@ -286,8 +286,8 @@ pub fn hand(question: Option<String>) -> Value {
         }
     }
     let id = sitting(no).and_then(|mut g| g.as_mut()?.hand.due(now_ms() as u64));
-    if let Some(id) = id {
-        let got = api.ask_poll(&tutor, id);
+    if let Some((id, rev)) = id {
+        let got = api.ask_poll(&tutor, id, rev.as_deref());
         let Some(mut g) = sitting(no) else {
             return json!({});
         };
@@ -304,9 +304,24 @@ pub fn hand(question: Option<String>) -> Value {
     let s = g.as_mut().expect("sitting");
     let mut v = s.view();
     // handFeels：每句的語氣，跟 handSay 一一對應
-    let (say, feels): (Vec<String>, Vec<Option<String>>) = s.hand.take_say().into_iter().unzip();
+    let say = s.hand.take_say();
+    v["handFirst"] = json!(say.first);
+    let (say, feels): (Vec<String>, Vec<Option<String>>) = say.lines.into_iter().unzip();
     (v["handSay"], v["handFeels"]) = (say.into(), feels.into());
     v
+}
+
+/// 過了 ms：老師寫到一半的字再長出來一點。`{"hand":同 [`view`] 的,"go":還要再叫}`；不連網，換了張、下課了是 null
+fn hand_step(ms: u64) -> Option<Value> {
+    let mut g = lock(&SEAT);
+    let s = g.as_mut()?;
+    if s.hand.key != s.hand_key() {
+        return None;
+    }
+    let go = s.hand.step(ms);
+    let mut v = json!({ "go": go });
+    s.hand_view(s.seat.slide()?, &mut v);
+    Some(v)
 }
 
 /// 三格自評，左到右
@@ -710,6 +725,17 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonHand<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonHandStep<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    ms: jlong,
+) -> jstring {
+    call(env, |_| {
+        Ok(hand_step(u64::try_from(ms).unwrap_or(0)).and_then(text))
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonFigure<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -772,6 +798,8 @@ mod tests {
         "quiz":[{"id":9,"q":"哪個是營收","choices":["甲","乙"],"answer":1,"after":1,"why":"因為","hints":["不是",null]}],
         "next":{"reading":[{"book":"證券分析","key":"sa"},{"book":"刪了的","key":"x"}]},"books":{"sa":{"doc_id":31,"title":"證券分析","file_type":"epub"},"x":{"doc_id":null}}}}}"##;
 
+    const DONE: &str = r#"{"phase":"done","answer":"因為熱","moods":[{"at":0,"mood":"happy"}],"more":false,"questions":["那冷呢"],"figure":{"tool":"sketch","svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 4 2\"><rect width=\"4\" height=\"2\"/></svg>"},"forwarded":{"to":"ko","name":"韓文","reason":"問的是助詞","at":"x"}}"#;
+
     /// 假後端：讀都給，寫入一律回 write 那個狀態；收到的寫入記下來（金鑰＋第一行）
     fn server(write: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -810,11 +838,18 @@ mod tests {
                     let out = if line.contains("/ask ") {
                         r#"{"id":5,"error":null}"#
                     } else if line.contains("/asks/5/settle") {
-                        r#"{"phase":"done","answer":"因為熱","moods":[{"at":0,"mood":"happy"}],"more":false,"questions":["那冷呢"],"figure":{"tool":"sketch","svg":"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 4 2\"><rect width=\"4\" height=\"2\"/></svg>"},"forwarded":{"to":"ko","name":"韓文","reason":"問的是助詞","at":"x"}}"#
+                        DONE
                     } else {
                         r#"{"pending":true}"#
                     };
                     (write, out)
+                } else if line.contains("/asks/5 ") {
+                    (
+                        "200 OK",
+                        r#"{"phase":"writing","partial":"因為","rev":"r1"}"#,
+                    )
+                } else if line.contains("/asks/5?rev=r1&wait=") {
+                    ("200 OK", DONE)
                 } else if line.contains("/asks?") {
                     (
                         "200 OK",
@@ -965,7 +1000,7 @@ mod tests {
         assert_eq!(v["handSay"], json!([]), "以前答過的不念");
         assert_eq!(
             v["hand"]["asks"],
-            json!([{"q": "舊的", "quote": null, "words": "舊答", "sources": [], "running": false, "dim": false, "forward": null,
+            json!([{"q": "舊的", "quote": null, "words": "舊答", "sources": [], "running": false, "waiting": false, "dim": false, "forward": null,
                 "id": 3, "fig": false, "figLine": null}])
         );
         assert_eq!(
@@ -980,9 +1015,20 @@ mod tests {
             1,
             "空白不送"
         );
-        // 送出：排進去就盯，同一次就問到答完
+        // 送出：排進去就盯，先拿到寫到一半的，字一點一點長出來
         let v = hand(Some(" 為什麼要大火 ".into()));
         assert_eq!(v["hand"]["asks"][1]["q"], "為什麼要大火");
+        assert_eq!(
+            (&v["handSay"], &v["hand"]["asking"]),
+            (&json!([]), &json!(true))
+        );
+        let v = hand_step(50).unwrap();
+        assert_eq!(v["go"], true);
+        assert_eq!(v["hand"]["asks"][1]["words"], "因為");
+        assert_eq!(v["hand"]["asks"][1]["waiting"], false);
+        // 帶著 rev 再問：答完
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let v = hand(None);
         assert_eq!(v["hand"]["asks"][1]["words"], "因為熱");
         assert_eq!(v["hand"]["asks"][1]["forward"], "轉給韓文老師：問的是助詞");
         assert_eq!(v["hand"]["asks"][1]["fig"], true);
@@ -991,6 +1037,8 @@ mod tests {
         assert_eq!(v["hand"]["follow"], json!(["那冷呢"]));
         assert_eq!(v["handSay"], json!(["因為熱"]), "剛答完的念");
         assert_eq!(v["handFeels"], json!(["happy"]));
+        assert_eq!(v["handFirst"], true);
+        assert_eq!(hand_step(50).unwrap()["go"], false, "寫完了，不用再叫");
         assert_eq!(
             (&v["hand"]["asking"], &v["handIn"]),
             (&json!(false), &Value::Null)

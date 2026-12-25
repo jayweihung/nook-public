@@ -154,7 +154,7 @@ internal class Journey(private val act: NookActivity, private val openLabs: (Str
         }
         return LinearLayout(act).apply {
             orientation = LinearLayout.VERTICAL
-            background = act.round(14, act.tone("card")); setPadding(dp(16), dp(14), dp(16), dp(8))
+            background = act.round(CARD_R, act.tone("card")); setPadding(dp(16), dp(14), dp(16), dp(8))
             addView(text(t.optString("line"), 12f, col(R.color.muted)))
             addView(text(t.optString("title"), 17f, col(R.color.fg), true).apply { setPadding(0, dp(4), 0, 0) })
             addView(text(t.optString("one"), 14f, col(R.color.fg)).apply { setPadding(0, dp(4), 0, dp(4)) })
@@ -216,7 +216,7 @@ internal class Journey(private val act: NookActivity, private val openLabs: (Str
         if (read.isNotEmpty()) head("去 Wiki 看")
         read.forEach { r ->
             put(text(r.optString("title"), 15f, col(R.color.accent)).apply {
-                gravity = Gravity.CENTER_VERTICAL; minHeight = dp(44); background = act.ripple(8)
+                gravity = Gravity.CENTER_VERTICAL; minHeight = dp(44); background = act.ripple(IN_R)
                 setOnClickListener { act.openWikiTab(r.optString("slug")) }
             })
         }
@@ -250,7 +250,7 @@ internal class Journey(private val act: NookActivity, private val openLabs: (Str
     /** 一題：選了（填了）就送後端判，對錯和為什麼寫在底下；答錯可以再答 */
     fun lab(l: JSONObject): View = LinearLayout(act).apply {
         orientation = LinearLayout.VERTICAL
-        background = act.round(14, act.tone("card")); setPadding(dp(16), dp(14), dp(16), dp(14))
+        background = act.round(CARD_R, act.tone("card")); setPadding(dp(16), dp(14), dp(16), dp(14))
         val id = l.optString("id")
         val told = l.optJSONObject("told")
         if (told != null) done += id else if (done.remove(id)) { hints -= id; boxes.remove(id) }
@@ -265,7 +265,7 @@ internal class Journey(private val act: NookActivity, private val openLabs: (Str
             val edge = ok?.let { col(if (it) R.color.ok else R.color.bad) }
             put(LinearLayout(act).apply {
                 gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(48); setPadding(dp(14), dp(8), dp(14), dp(8))
-                background = act.ripple(10, act.round(10, if (edge != null) (edge and 0xFFFFFF) or 0x26000000 else act.tone("sel")))
+                background = act.ripple(ROW_R, act.round(ROW_R, if (edge != null) (edge and 0xFFFFFF) or 0x26000000 else act.tone("sel")))
                 addView(text(('A' + i % 26).toString(), 15f, col(R.color.muted)), LinearLayout.LayoutParams(dp(24), WRAP_CONTENT))
                 addView(text(o.optString("text"), 15f, col(if (right && ok == null) R.color.muted else R.color.fg)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 if (edge != null) addView(act.icon(if (ok == true) R.drawable.ic_check else R.drawable.ic_x, edge, 18))
@@ -299,7 +299,7 @@ internal class Journey(private val act: NookActivity, private val openLabs: (Str
 
     /** 找錯題的那段程式：有行號，長行左右捲 */
     private fun code(s: String) = HorizontalScrollView(act).apply {
-        background = act.round(10, act.tone("sel"))
+        background = act.round(ROW_R, act.tone("sel"))
         val lines = s.lines()
         val w = lines.size.toString().length
         addView(text(lines.withIndex().joinToString("\n") { (i, x) -> "${(i + 1).toString().padStart(w)}  $x" }, 13f, col(R.color.fg)).apply {
@@ -407,7 +407,7 @@ internal class Journey(private val act: NookActivity, private val openLabs: (Str
 
         init {
             orientation = VERTICAL
-            background = act.round(14, act.tone("card")); setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = act.round(CARD_R, act.tone("card")); setPadding(dp(16), dp(14), dp(16), dp(14))
             put(text("真的跑一次後段流程", 16f, col(R.color.fg), true), 0)
             put(text(f.optString("how"), 13f, col(R.color.muted)).apply { setPadding(0, 0, 0, dp(6)) }, 4)
             knob("時脈週期", "clock", f.optJSONArray("clocks"))

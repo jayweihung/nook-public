@@ -518,6 +518,8 @@ pub(crate) struct OpenReport {
 }
 /// 篩選各排左邊名字的寬（最長的「我的主題」）
 const NAME_W: f32 = 64.;
+/// 報告分頁底下放幾則可以查的
+const IDEAS: usize = 6;
 /// 清單一列最寬：再寬摘要一行太長，不好讀
 const LIST_W: f32 = 860.;
 /// 清單區這麼寬就排兩欄（一欄放不滿，右邊會空一大塊）
@@ -907,6 +909,69 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// 報告分頁底下：熱門裡還沒寫成報告的前幾則，按「深入查」就排進去（跟熱門卡片上那顆一樣）
+    fn dive_ideas(&self, h: &Hot, t: &Tokens, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        let all = hot::pick(&h.list, &[], "all", "", trend::Sort::Hot, now_ms());
+        let mut rows: Vec<_> = (all.into_iter().flat_map(|s| s.1))
+            .filter(|r| trend::report_of(&h.reports, &r.topic).is_none())
+            .collect();
+        trend::sort(&mut rows, trend::Sort::Hot);
+        rows.truncate(IDEAS);
+        if rows.is_empty() {
+            return None;
+        }
+        let run = h.report_run(now_ms());
+        let rows = rows.into_iter().enumerate().map(|(i, r)| {
+            let busy = (run.as_ref())
+                .is_some_and(|(q, x)| x.busy() && trend::ask_topic(&r.topic).as_ref() == Some(q));
+            let topic = r.topic.clone();
+            ui::row(("idea", i), t)
+                .py(px(8.))
+                .w_full()
+                .max_w(px(LIST_W))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(div().text_size(tx(14.)).child(r.topic.clone()))
+                        .child(
+                            div()
+                                .text_size(tx(12.))
+                                .text_color(rgb(t.muted))
+                                .child(hot::site_line(r)),
+                        ),
+                )
+                .child(
+                    Button::new(("idea-dive", i))
+                        .flex_none()
+                        .small()
+                        .icon(Lucide::Telescope)
+                        .loading(busy)
+                        .label(if busy { "查詢中" } else { "深入查" })
+                        .tooltip(DEEP_TIP)
+                        .on_click(cx.listener(move |r, _, _, cx| {
+                            r.ask_report(&topic, cx);
+                        })),
+                )
+        });
+        let rows: Vec<_> = rows.collect();
+        Some(
+            (div().flex().flex_col().pt(px(20.)))
+                .child(
+                    ui::heading("現在熱門，還沒寫成報告的")
+                        .px(px(12.))
+                        .pb(px(4.)),
+                )
+                .children(rows),
+        )
     }
 
     /// 深入查一題：後端排給情報查核員，查完寫成報告
@@ -2122,7 +2187,8 @@ impl Root {
                         .pb(px(32.))
                         .child(media::width_probe(h.width.clone()))
                         .children(h.reports.iter().enumerate().map(|(i, x)| row(i, x)))
-                        .children(none),
+                        .children(none)
+                        .children(self.dive_ideas(h, t, cx)),
                 )
                 .into_any_element();
         }
@@ -3020,7 +3086,7 @@ impl Root {
                     .relative()
                     .w_full()
                     .aspect_ratio(16. / 9.)
-                    .rounded(px(10.))
+                    .rounded(px(crate::ui::CARD_R))
                     .overflow_hidden()
                     .bg(rgb(t.hover))
                     .group_hover(group.clone(), |s| s.shadow(ui::card_hover(t)))
@@ -3028,7 +3094,7 @@ impl Root {
                         Some(p) => d.child(
                             img(p)
                                 .size_full()
-                                .rounded(px(10.))
+                                .rounded(px(crate::ui::CARD_R))
                                 .object_fit(ObjectFit::Cover),
                         ),
                         None => d.flex().items_center().justify_center().child(

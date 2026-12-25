@@ -47,7 +47,7 @@ pub(crate) fn vocab_of(a: &Client) -> Value {
         return fail("拿到一半登出了");
     }
     let v = json!({
-        "words": got.iter().map(|w| json!([w.word, w.part_of_speech, w.cefr_level.to_uppercase(), quiz::source_name(&w.source)])).collect::<Vec<_>>(),
+        "words": got.iter().map(|w| json!([w.word, quiz::pos_name(&w.part_of_speech), w.cefr_level.to_uppercase(), quiz::source_name(&w.source)])).collect::<Vec<_>>(),
         "sources": quiz::vocab_sources(&got).iter().map(|s| json!([s, quiz::source_name(s)])).collect::<Vec<_>>(),
     });
     *g = got;
@@ -273,7 +273,7 @@ mod tests {
         let v = vocab();
         h.join().unwrap();
         assert_eq!(v["sources"], json!([["oxford-5000", "牛津 5000"]]));
-        assert_eq!(v["words"], json!([["apple", "noun", "A1", "牛津 5000"]]));
+        assert_eq!(v["words"], json!([["apple", "名詞", "A1", "牛津 5000"]]));
         assert_eq!(vocab_pick("", Some("oxford-5000")), [0]);
         crate::set_token("https://x.org", None).unwrap();
     }

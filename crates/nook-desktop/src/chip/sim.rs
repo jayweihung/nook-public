@@ -28,7 +28,7 @@ pub(crate) struct Sim {
     pub(super) worker: Option<Worker>,
     pub(super) pick: Option<String>,
     /// 選的設計最近的，新的在前
-    runs: Vec<Run>,
+    pub(super) runs: Vec<Run>,
     /// 4 秒後重讀的那次排好了（不排第二條）
     armed: bool,
     /// 展開主控台的那筆
@@ -698,15 +698,23 @@ impl Root {
         Some(at)
     }
 
+    /// 開著檔時左欄（範例和模擬的清單）還看得到
+    fn chip_side(&self) -> bool {
+        self.main_w >= super::SIDE_MIN_W && !crate::split::folded(crate::split::CHIP_LIST.key)
+    }
+
+    /// 這個設計的模擬在左欄看得到：右邊「說明」裡同一筆就不再攤一份 log
+    pub(super) fn sim_beside(&self, design: &str) -> bool {
+        self.chip_side() && self.ex_shows_sim(design)
+    }
+
     /// 給 Natasha 的模擬那塊：狀態、列出來的幾筆、展開的 log 和合成統計、畫面上寫的錯。
     /// 左欄看得到才帶（窄視窗開了檔就收起來）；正在看的就是這個設計（`design`）時收起來也帶
     fn sim_tell(&self, design: &str) -> Option<String> {
         use nook_core::chip_text::{sim, Console, Sim};
         let c = &self.chip;
         let s = &c.sim;
-        let side = c.cur.is_none()
-            || self.main_w >= super::SIDE_MIN_W
-                && !crate::split::folded(crate::split::CHIP_LIST.key);
+        let side = c.cur.is_none() || self.chip_side();
         let pick = s.pick.as_deref().filter(|p| {
             *p == design || side && (self.ex_shows_sim(p) || !self.ex_designs().contains(p))
         });
@@ -1091,7 +1099,7 @@ impl Root {
             .children(
                 (s.runs.iter())
                     .take(if s.more { usize::MAX } else { RECENT })
-                    .map(|run| self.sim_run(run, t, cx)),
+                    .map(|run| self.sim_run(run, true, t, cx)),
             )
             .children((s.runs.len() > RECENT).then(|| {
                 Button::new("sim-more")
@@ -1237,7 +1245,14 @@ impl Root {
     }
 
     /// 一筆 run：狀態和鈕同一列（取消、打開波形、看 log），放不下才換行
-    fn sim_run(&self, run: &Run, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    /// `full` 才在底下攤開 log 和合成、比對的結果
+    pub(super) fn sim_run(
+        &self,
+        run: &Run,
+        full: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let s = &self.chip.sim;
         let id = run.id.clone();
         let tag = |what: &str| SharedString::from(format!("sim-{what}-{id}"));
@@ -1324,7 +1339,7 @@ impl Root {
                 });
             b = b.child(div().text_size(tx(12.)).text_color(rgb(t.muted)).child(why));
         }
-        if let Some(c) = open {
+        if let Some(c) = open.filter(|_| full) {
             b = b.children(c.compare.as_ref().map(|v| sim_compare(&run.id, v, t)));
             b = b.children(c.synth.as_ref().map(|y| sim_synth(y, t)));
             b = b.child(self.sim_console(c, &run.design, t, cx));

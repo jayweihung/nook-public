@@ -9,6 +9,7 @@ use crate::api::{
     NewBookmark, Progress,
 };
 use crate::cache::{parse_id, BookCache, BookKind};
+use crate::place::{self, Keep};
 
 /// 頁面的 CSP，跟 web/reader.html 的 `<meta http-equiv>` 一樣；兩邊要一起改。不加 'wasm-unsafe-eval'、'unsafe-eval'。
 pub const CSP: &str = "default-src 'self'; script-src 'self'; connect-src 'self'; worker-src 'self'; frame-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; media-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -321,8 +322,40 @@ fn encode(s: &str) -> String {
     u
 }
 
+/// 開書時跟後端拿的：上次讀到哪、這本的劃線和書籤（拿不到不擋開書）
+pub struct Start {
+    pub at: Option<At>,
+    /// 頁面回報的位置怎麼存
+    pub keep: Keep,
+    /// 拿不到上次讀到哪：要說的那句
+    pub lost: Option<String>,
+    pub notes: Vec<Annotation>,
+    pub marks: Vec<Bookmark>,
+    /// 劃線或書籤拿不到：要說的那句
+    pub missing: Option<String>,
+}
+
+/// 三樣同時問：一個等完才問下一個，後端慢時開書要多等好幾倍
+pub fn start(api: &Client, cache: &BookCache, id: u64, kind: BookKind) -> Start {
+    let ((at, keep, lost), notes, marks) = std::thread::scope(|s| {
+        let notes = s.spawn(|| api.annotations(id as i64));
+        let marks = s.spawn(|| api.bookmarks(id as i64));
+        let place = place::open(api, cache, id, kind);
+        (place, notes.join().unwrap(), marks.join().unwrap())
+    });
+    let missing = missing(notes.as_ref().err(), marks.as_ref().err());
+    Start {
+        at,
+        keep,
+        lost,
+        notes: notes.unwrap_or_default(),
+        marks: marks.unwrap_or_default(),
+        missing,
+    }
+}
+
 /// 開書時劃線、書籤拿不到：畫面上少了，要說一聲（不然看起來像沒劃過）
-pub fn missing(
+fn missing(
     notes: Option<&crate::api::ApiError>,
     marks: Option<&crate::api::ApiError>,
 ) -> Option<String> {
@@ -1332,5 +1365,32 @@ mod tests {
         }
         assert_eq!(parse_range("bytes=-0", 9), Some(None));
         assert_eq!(parse_range("bytes=-99", 9), Some(Some((0, 8))));
+    }
+
+    #[test]
+    fn 開書的三樣同時問() {
+        use crate::api::tests::{client, reply};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        // 三條都連上了才回：一個等完才問下一個的話，第一條會等到放棄，劃線就拿不到
+        let h = std::thread::spawn(move || {
+            let three: Vec<_> = (0..3).map(|_| l.accept().unwrap().0).collect();
+            for mut s in three {
+                let mut head = [0; 2048];
+                let n = std::io::Read::read(&mut s, &mut head).unwrap();
+                let body: &[u8] = match String::from_utf8_lossy(&head[..n]).contains("/progress ") {
+                    true => br#"{"location":"4","page":4}"#,
+                    false => b"[]",
+                };
+                let _ = s.write_all(&reply("200 OK", "Content-Type: application/json\r\n", body));
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("nook-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = BookCache::open(&dir).unwrap();
+        let got = start(&client(&base), &cache, 7, BookKind::Pdf);
+        assert_eq!((got.at, got.missing), (Some(At::Page(4)), None));
+        h.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

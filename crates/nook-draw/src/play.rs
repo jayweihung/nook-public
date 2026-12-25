@@ -8,6 +8,8 @@ use crate::wave::{clip, css, mix, WaveColors};
 
 /// 棋盤一邊最多幾格
 const MAX_SIDE: usize = 32;
+use crate::shape::R_IN;
+
 const PAD: f64 = 8.0;
 const HEAD_H: f64 = 22.0;
 const FONT_PX: f64 = 12.0;
@@ -302,7 +304,7 @@ impl Placement {
             let (cx, cy) = g.center(b.col, b.row);
             let r = g.side * 0.36;
             let shape = vec![
-                PathOp::RoundRect(cx - r, cy - r, 2.0 * r, 2.0 * r, [4.0; 4]),
+                PathOp::RoundRect(cx - r, cy - r, 2.0 * r, 2.0 * r, [(R_IN as f64).min(r); 4]),
                 PathOp::Close,
             ];
             out.push(Prim::Fill {

@@ -430,7 +430,7 @@ impl Root {
             .flex_col()
             .gap(px(8.))
             .bg(rgb(t.card))
-            .rounded(px(14.))
+            .rounded(px(crate::ui::CARD_R))
             .shadow_lg()
             .on_click(|_, _, cx| cx.stop_propagation())
             .capture_key_down(cx.listener(|r, ev: &KeyDownEvent, window, cx| {

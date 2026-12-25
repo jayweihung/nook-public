@@ -727,18 +727,20 @@ internal class Classroom(private val act: NookActivity) {
         }
     }
 
-    /** 首頁「老師建議的 N 本書還沒找檔」：一顆全部開始找檔（只列候選、不下載，不用再確認一次） */
+    /** 首頁「老師建議的 N 本書還沒找檔」：一張卡，書名收著（這些不急，不擋住要上的課）；全部開始找檔只列候選、不下載，不用再確認一次 */
     private fun findBar(b: LinearLayout, s: JSONObject?) {
         if (s == null && findSaid.isEmpty()) return
-        b.addView(head(s?.getString("head") ?: "老師建議的書"))
-        for ((t, c) in findSaid) b.addView(line(t, c))
         val l = objs(s?.optJSONArray("list"))
-        for (k in if (findAll) l else l.take(3)) b.addView(line("${k.getString("title")} · ${k.getString("who")}", col(R.color.fg)))
-        s?.let { b.addView(line(if (findBusy) "一本一本送出中…" else it.getString("hint"))) }
+        val card = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; background = round(CARD_R, tone("card")); setPadding(0, dp(12), 0, dp(4)) }
+        b.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), dp(4), dp(16), dp(4)) })
+        card.addView(text(s?.getString("head") ?: "老師建議的書", 15f, col(R.color.fg), true).apply { setPadding(dp(16), 0, dp(16), 0) })
+        for ((t, c) in findSaid) card.addView(line(t, c))
+        s?.let { card.addView(line(if (findBusy) "一本一本送出中…" else it.getString("hint"))) }
+        if (findAll) for (k in l) card.addView(line("${k.getString("title")} · ${k.getString("who")}", col(R.color.fg)))
         fun key(t: String, main: Boolean, then: () -> Unit) = gapped(act.button(t, main, then).apply { isEnabled = !findBusy; if (findBusy) alpha = .5f })
-        b.addView(side(*listOfNotNull(
-            s?.let { key("全部開始找檔", true) { searchAll(it.getJSONArray("list")) } },
-            if (l.size > 3) key(if (findAll) "收起" else "全部 ${l.size} 本", false) { findAll = !findAll; fill() } else null,
+        card.addView(side(*listOfNotNull(
+            s?.let { gapped(act.soft("全部開始找檔") { searchAll(it.getJSONArray("list")) }.apply { isEnabled = !findBusy; if (findBusy) alpha = .5f }) },
+            if (l.isNotEmpty()) key(if (findAll) "收起名單" else "看名單", false) { findAll = !findAll; fill() } else null,
             if (findSaid.isNotEmpty()) key("知道了", false) { findSaid = emptyList(); fill() } else null,
         ).toTypedArray()))
     }
@@ -823,7 +825,7 @@ internal class Classroom(private val act: NookActivity) {
             b.addView(act.button("再試一次", false) { load(true) }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             if (o == null) return
         }
-        if (o == null) return b.addView(line("讀取中…"))
+        if (o == null) return b.addView(act.bones("讀取中…"))
         // 要你動手的放最上面：放在老師那裡要往下捲才看得到
         val todo = List(2) { LinearLayout(act).apply { orientation = LinearLayout.VERTICAL } }
         bulkBar(todo[0], o)
@@ -924,7 +926,7 @@ internal class Classroom(private val act: NookActivity) {
     private fun leadCard(m: JSONObject) = LinearLayout(act).apply {
         orientation = LinearLayout.VERTICAL
         val id = m.optString("id")
-        background = act.ripple(16, round(16, tone("card")))
+        background = act.ripple(CARD_R, round(CARD_R, tone("card")))
         setPadding(dp(20), dp(18), dp(20), dp(18))
         addView(oneLine(m.optString("who"), 13f, col(R.color.muted)))
         addView(oneLine(m.optString("track"), 22f, col(R.color.fg), true).apply { setPadding(0, dp(2), 0, 0) })
@@ -941,7 +943,7 @@ internal class Classroom(private val act: NookActivity) {
 
     private fun mineCard(m: JSONObject) = LinearLayout(act).apply {
         orientation = LinearLayout.VERTICAL
-        background = act.ripple(16, round(16, tone("card")))
+        background = act.ripple(CARD_R, round(CARD_R, tone("card")))
         setPadding(dp(16), dp(14), dp(16), dp(14))
         addView(oneLine(m.optString("who"), 12f, col(R.color.muted)))
         addView(oneLine(m.optString("track"), 16f, col(R.color.fg), true))
@@ -1110,7 +1112,7 @@ internal class Classroom(private val act: NookActivity) {
     /** 一條主題線：過關幾節、狀態、下一節、要你動手的 */
     private fun trackCard(t: JSONObject) = LinearLayout(act).apply {
         orientation = LinearLayout.VERTICAL
-        background = round(16, tone("card"))
+        background = round(CARD_R, tone("card"))
         setPadding(dp(16), dp(14), dp(16), dp(14))
         addView(text(t.optString("title"), 16f, col(R.color.fg), true))
         addView(bar(t, listOfNotNull(act.str(t, "level"), t.optString("n")).joinToString(" · ")), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
@@ -1155,7 +1157,7 @@ internal class Classroom(private val act: NookActivity) {
             minimumWidth = w; minimumHeight = h
             val rows = objs(m.getJSONArray("rows"))
             // 一排深一排淺，分得出主題線
-            rows.forEachIndexed { i, r -> if (i % 2 == 0) put(View(context).apply { background = round(12, col(R.color.fg) and 0x08FFFFFF) }, 0.0, r.getDouble("y"), i, w, px(r.getDouble("h"))) }
+            rows.forEachIndexed { i, r -> if (i % 2 == 0) put(View(context).apply { background = round(ROW_R, col(R.color.fg) and 0x08FFFFFF) }, 0.0, r.getDouble("y"), i, w, px(r.getDouble("h"))) }
             addView(Lines(context, m, nodes.map { down(it.getInt("row")) }, sel), ViewGroup.LayoutParams(w, h))
             rows.forEachIndexed { i, r ->
                 put(text(r.getString("title"), 13f, col(R.color.fg), true).apply { maxLines = 3; ellipsize = TextUtils.TruncateAt.END }, 12.0, r.getDouble("labelY"), i, px(m.getDouble("labelW")) - dp(20))
@@ -1189,7 +1191,7 @@ internal class Classroom(private val act: NookActivity) {
     /** 點開一章的說明：位置、老師的介紹、每一節的狀態、要先學和學完可以接的章（點了跳過去） */
     private fun chapterCard(c: JSONObject, picks: JSONArray) = LinearLayout(act).apply {
         orientation = LinearLayout.VERTICAL
-        background = round(16, tone("card"))
+        background = round(CARD_R, tone("card"))
         setPadding(dp(16), dp(14), dp(16), dp(10))
         isClickable = true // 點說明的空白不要點到底下的地圖
         val muted = col(R.color.muted)
@@ -1206,7 +1208,7 @@ internal class Classroom(private val act: NookActivity) {
             val l = objs(c.getJSONArray(k))
             if (l.isNotEmpty()) label(title)
             for (n in l) addView(LinearLayout(context).apply {
-                minimumHeight = dp(48); setPadding(0, dp(6), 0, dp(6)); background = act.ripple(8, round(8, 0))
+                minimumHeight = dp(48); setPadding(0, dp(6), 0, dp(6)); background = act.ripple(IN_R, round(IN_R, 0))
                 addView(dot(n.getString("tone")), LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(10); topMargin = dp(7) })
                 addView(LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
@@ -1230,7 +1232,7 @@ internal class Classroom(private val act: NookActivity) {
             if (s.getBoolean("next")) addView(nextTag(1f), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
             addView(text(s.getString("say"), 12f, muted).apply { setPadding(dp(10), 0, 0, 0) })
             if (opens) {
-                minimumHeight = dp(48); background = act.ripple(8, round(8, 0))
+                minimumHeight = dp(48); background = act.ripple(IN_R, round(IN_R, 0))
                 setOnClickListener { section = key.takeIf { section != key }; said = null; fill() }
             }
         })
@@ -1238,7 +1240,7 @@ internal class Classroom(private val act: NookActivity) {
         s.optJSONObject("wait")?.let { w ->
             card.addView(text(w.getString("name"), 13f, col(R.color.accent)).apply {
                 setPadding(dp(17), dp(2), 0, dp(6)); minimumHeight = dp(40); gravity = Gravity.CENTER_VERTICAL
-                background = act.ripple(8, round(8, 0))
+                background = act.ripple(IN_R, round(IN_R, 0))
                 setOnClickListener {
                     val to = w.getInt("to")
                     if (open != to) openChapter(to, true)
@@ -1297,7 +1299,7 @@ internal class Classroom(private val act: NookActivity) {
             setPadding(dp(10), dp(6), dp(10), dp(12))
             contentDescription = n.getString("say")
             isSelected = sel
-            background = act.ripple(8, round(8, if (wait) col(R.color.bg) else tone("card")).apply {
+            background = act.ripple(IN_R, round(IN_R, if (wait) col(R.color.bg) else tone("card")).apply {
                 // 過關的底淡淡一層綠；底要是實的，線才不會透過來
                 if (n.getBoolean("done")) setColor(androidx.core.graphics.ColorUtils.compositeColors(tone("ok") and 0x24FFFFFF, tone("card")))
                 if (sel || n.getBoolean("here")) setStroke(dp(2), col(R.color.accent))

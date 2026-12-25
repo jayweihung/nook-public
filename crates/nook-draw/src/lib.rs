@@ -8,11 +8,13 @@ pub mod stats;
 
 pub mod wiki_chart;
 
+pub mod bench;
 pub mod board;
 
 pub mod wave;
 
 pub mod flow;
+pub mod fsm;
 pub mod gds;
 pub mod gds_image;
 
@@ -21,5 +23,6 @@ pub mod scene;
 pub mod sch;
 
 pub mod scope;
+pub mod shape;
 
 pub mod chip_theme;

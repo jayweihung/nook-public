@@ -32,6 +32,8 @@ pub struct Scope {
     pub vdd: f64,
     /// 拿來比的上一條輸出（時間、電壓），畫成淡線
     pub ghosts: Vec<(Vec<f64>, Vec<f64>)>,
+    /// 他先猜的那條（#1194）：虛線，自己畫的點有圓點；頭尾是接上去的不畫點
+    pub guess: Vec<(f64, f64)>,
 }
 
 /// 畫面現在的樣子
@@ -111,7 +113,18 @@ fn tick_step(span: f64, plot: f64) -> f64 {
     }
 }
 
+/// 猜的那條的顏色：跟輸出、輸入都分得開
+const GUESS: u32 = 0xf0a07a;
+
 impl Scope {
+    /// 圖上這一點是什麼時間、幾伏特（猜曲線用）；不在圖區裡是 None
+    pub fn point_at(&self, win: (f64, f64), w: f64, h: f64, x: f64, y: f64) -> Option<(f64, f64)> {
+        let (lo, hi) = self.volts();
+        let k = (y - TOP) / (h - BOTTOM - TOP).max(1.0);
+        let t = time_at(win, w, x)?;
+        (0.0..=1.0).contains(&k).then_some((t, hi - k * (hi - lo)))
+    }
+
     /// 電壓軸的上下：0 到電源，過衝也放得下，兩邊各留一點
     fn volts(&self) -> (f64, f64) {
         let ghosts = self.ghosts.iter().map(|g| &g.1);
@@ -270,6 +283,20 @@ impl Scope {
                 }
             }
         }
+        if self.guess.len() > 1 {
+            let (t, v): (Vec<f64>, Vec<f64>) = self.guess.iter().copied().unzip();
+            let p = Self::path(&t, &v, look, w, y);
+            out.push(stroke(p, GUESS, 2.0, vec![6.0, 4.0]));
+            for (t, v) in self.guess.iter().filter(|p| p.0 > a && p.0 < b) {
+                out.push(Prim::Rect {
+                    x: x(*t) - 2.5,
+                    y: y(*v) - 2.5,
+                    w: 5.0,
+                    h: 5.0,
+                    color: css(GUESS),
+                });
+            }
+        }
         for (t, dash) in [(look.cursor, vec![]), (look.cursor2, vec![3.0, 3.0])] {
             let Some(t) = t.filter(|t| (a..=b).contains(t)) else {
                 continue;
@@ -298,10 +325,19 @@ impl Scope {
             out.push(text(s, at, TOP - 9.0, self.color(i, c), TextAlign::Left));
             at += tw + 18.0;
         }
-        let s = "淡線：上一格";
-        if !self.ghosts.is_empty() && at + m.measure(s, &f).width <= w {
-            let color = mix(c.bg, c.accent, 0.6);
-            out.push(text(s.into(), at, TOP - 9.0, color, TextAlign::Left));
+        for (s, on, color) in [
+            (
+                "淡線：上一格",
+                !self.ghosts.is_empty(),
+                mix(c.bg, c.accent, 0.6),
+            ),
+            ("虛線：你猜的", self.guess.len() > 1, GUESS),
+        ] {
+            let tw = m.measure(s, &f).width;
+            if on && at + tw <= w {
+                out.push(text(s.into(), at, TOP - 9.0, color, TextAlign::Left));
+                at += tw + 18.0;
+            }
         }
         out
     }
@@ -310,6 +346,34 @@ impl Scope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // mutation：上下顛倒、漏掉左邊留給字的寬 → 點這裡、線畫在別處；不擋圖外 → 點到圖例也放一點
+    #[test]
+    fn 點在圖上_畫出來就在那裡() {
+        let s = Scope {
+            guess: vec![(0.25, 0.4), (0.75, 1.2)],
+            ..scope(vec![0., 1.], vec![0., 1.8])
+        };
+        let look = Look {
+            win: (0., 1.),
+            ..Default::default()
+        };
+        let prims = s.prims(&look, 400., 240., &C, &crate::wiki_chart::EstMeasurer);
+        let dots: Vec<(f64, f64)> = (prims.iter())
+            .filter_map(|p| match p {
+                Prim::Rect { x, y, w, h, color } if *color == css(GUESS) => {
+                    Some((x + w / 2., y + h / 2.))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dots.len(), 2);
+        for ((x, y), (t, v)) in dots.into_iter().zip(&s.guess) {
+            let (a, b) = s.point_at(look.win, 400., 240., x, y).unwrap();
+            assert!((a - t).abs() < 1e-6 && (b - v).abs() < 1e-6, "{a} {b}");
+        }
+        assert!(s.point_at(look.win, 400., 240., 200., 2.).is_none());
+    }
     use qt_chart::render::text::FixedWidthMeasurer;
 
     const C: Colors = crate::chip_theme::COLORS;
@@ -319,6 +383,7 @@ mod tests {
             t,
             vdd: 1.8,
             ghosts: vec![],
+            guess: vec![],
             traces: vec![Trace {
                 name: "Y".into(),
                 input: false,

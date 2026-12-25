@@ -15,7 +15,7 @@ use gpui_kit::{
     div, prelude::*, rgb, AnyElement, Context, FontWeight, Image, ImageSource, MouseButton, Window,
 };
 use nook_core::api::ApiError;
-use nook_core::hand::{self, Ask};
+use nook_core::hand::{self, Ask, Say};
 use nook_core::lesson::lecture_lines;
 use nook_core::spot::opens;
 
@@ -25,7 +25,7 @@ use crate::theme::{px, tx, Tokens};
 use crate::voice::{Recorder, Speaker};
 use crate::{ui, Root};
 
-/// 多久看一次該不該問進度（真正多久問一次由 Hand::due 管）
+/// 最久多久看一次該不該問進度（換了張、換了題要跟上；真正多久問一次由 Hand::due 管）
 const TICK_MS: u64 = 250;
 /// 每次聽寫一個號碼，離開再進同一堂也不重來：上一次晚到的結果不會被當成這次的
 fn next_hear() -> u64 {
@@ -130,13 +130,16 @@ impl Root {
             return false;
         };
         let (key, tutor) = (s.hand.key.clone(), s.tutor.clone());
-        s.hand.sending();
+        s.hand.sending(&q, now_ms());
+        // 馬上捲到剛問的那題
+        s.follow = true;
         s.hand_retry = None;
         // 問新的：上一題的答案不念了
         s.answer.clear();
         if s.answering {
             self.seat_quiet();
         }
+        self.typing_tick(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (a, t, k, qq) = (api.clone(), tutor.clone(), key.clone(), q.clone());
@@ -182,9 +185,11 @@ impl Root {
         }
         s.hand_ticking = true;
         let tutor = s.tutor.clone();
+        self.typing_tick(cx);
+        let mut wait = 0;
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(TICK_MS))
+                .timer(Duration::from_millis(wait))
                 .await;
             let go = this.update(cx, |r, cx| {
                 let s = r.classroom.seat.as_mut().filter(|s| s.tutor == tutor)?;
@@ -210,11 +215,14 @@ impl Root {
                 });
                 return;
             };
-            let Some(id) = id else { continue };
+            let Some((id, rev)) = id else {
+                wait = TICK_MS;
+                continue;
+            };
             let (a, t) = (api.clone(), tutor.clone());
             let got = cx
                 .background_executor()
-                .spawn(async move { a.ask_poll(&t, id) })
+                .spawn(async move { a.ask_poll(&t, id, rev.as_deref()) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if !r.same_api(&api) {
@@ -227,6 +235,7 @@ impl Root {
                     Ok(st) => s.hand.status(&key, id, st, now_ms()),
                     Err(_) => s.hand.status_failed(&key, id, now_ms()),
                 }
+                wait = s.hand.wait_ms(now_ms()).unwrap_or(0).min(TICK_MS);
                 s.draw_hand_figs();
                 let say = s.hand.take_say();
                 r.hand_say(say, cx);
@@ -236,15 +245,37 @@ impl Root {
         .detach();
     }
 
-    /// 舉手的答案寫好了：用老師的聲音念，講解先停。不在這頁、正在錄音就先不念（控制列可以按念）
-    fn hand_say(&mut self, say: Vec<(String, Option<String>)>, cx: &mut Context<Self>) {
-        let Some(s) = self.classroom.seat.as_mut().filter(|_| !say.is_empty()) else {
+    /// 舉手的答案寫好幾句就先念幾句：用老師的聲音，講解先停。不在這頁、正在錄音就先不念（控制列可以按念）；
+    /// 後面寫好的接著念，除非他按了停、換去聽別的
+    fn hand_say(&mut self, say: Say, cx: &mut Context<Self>) {
+        let here = self.section == crate::Section::Classroom;
+        let Some(s) = self
+            .classroom
+            .seat
+            .as_mut()
+            .filter(|_| !say.lines.is_empty())
+        else {
             return;
         };
-        (s.answer, s.answer_feels) = say.into_iter().unzip();
-        s.answer_at = 0;
-        if self.section == crate::Section::Classroom && s.hand_rec.is_none() {
-            self.answer_seek(0, cx);
+        if say.first {
+            s.answer.clear();
+            s.answer_feels.clear();
+            s.answer_at = 0;
+            s.answer_on = here && s.hand_rec.is_none();
+        }
+        let from = s.answer.len();
+        let (lines, feels): (Vec<_>, Vec<_>) = say.lines.into_iter().unzip();
+        s.answer.extend(lines.iter().cloned());
+        s.answer_feels.extend(feels);
+        match (s.answer_on && here, s.answering) {
+            (true, true) => {
+                for (k, line) in lines.into_iter().enumerate() {
+                    self.lecture_say(line, (from + k) as u64 + 1);
+                }
+            }
+            // 頭一句，或前面寫好的念完了在等
+            (true, false) => self.answer_seek(from, cx),
+            _ => {}
         }
     }
 
@@ -264,7 +295,7 @@ impl Root {
         let Some(s) = self.classroom.seat.as_mut() else {
             return;
         };
-        (s.answer_at, s.answering) = (i, true);
+        (s.answer_at, s.answering, s.answer_on) = (i, true, true);
         s.answer_no += 1;
         let no = s.answer_no;
         cx.notify();
@@ -612,21 +643,25 @@ fn ask_card(
                 .map(|q| small(format!("指著：{q}"), t.muted)),
         )
         .children(a.forward_line().map(|f| small(f, t.accent)))
-        .child(
+        .child(if a.waiting() {
+            ui::waiting(("hand-wait", i), words, t)
+        } else {
             div()
                 .text_size(tx(14.))
-                .text_color(rgb(if running || failed { t.muted } else { t.fg }))
+                .text_color(rgb(if failed { t.muted } else { t.fg }))
                 .child(
                     TextView::markdown(("hand-answer", i), words)
                         .selectable(true)
+                        .stream_fade(running)
                         .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
-                        .link(move |l, _| opens(&l.url, &sources).then(|| l.clone()))
+                        // 寫到一半的連結不開，等答完、出處核過
+                        .link(move |l, _| (!running && opens(&l.url, &sources)).then(|| l.clone()))
                         .on_link_click(move |url, _, window, cx| {
                             let url = url.to_string();
                             let _ = me.update(cx, |r, cx| r.natasha_link(&url, window, cx));
                         }),
-                ),
-        )
+                )
+        })
         .children(fig.map(|f| crate::lesson::fig_view(f, crate::lesson::FIG_H, t)))
         .children(a.figure_line().map(|w| small(w, t.muted)))
 }

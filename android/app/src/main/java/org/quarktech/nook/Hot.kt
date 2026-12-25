@@ -320,7 +320,7 @@ internal class Hot(private val act: NookActivity) {
         notices!!.apply {
             removeAllViews()
             for (x in arr(o, "notices")) addView(LinearLayout(context).apply {
-                gravity = Gravity.CENTER_VERTICAL; background = round(14, col(R.color.panel)); setPadding(dp(14), 0, 0, 0)
+                gravity = Gravity.CENTER_VERTICAL; background = round(ROW_R, col(R.color.panel)); setPadding(dp(14), 0, 0, 0)
                 addView(View(context).apply { background = round(4, col(if (x.optString("key") == "reports") R.color.accent else R.color.warn)) }, LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(10) })
                 val key = x.optString("key")
                 addView(text(x.optString("text"), 13f, col(R.color.fg)).apply {
@@ -499,7 +499,7 @@ internal class Hot(private val act: NookActivity) {
         }
     }
 
-    private fun plate() = act.ripple(16, round(16, tone("card")))
+    private fun plate() = act.ripple(CARD_R, round(CARD_R, tone("card")))
 
     private fun star(on: Boolean, onClick: () -> Unit) =
         act.iconButton(if (on) R.drawable.ic_star_fill else R.drawable.ic_star, if (on) "取消收藏" else "收藏", col(if (on) R.color.accent else R.color.muted), 18, onClick)
@@ -567,7 +567,7 @@ internal class Hot(private val act: NookActivity) {
         val id = x.optString("id")
         val wide = act.wide
         addView(ImageView(context).apply {
-            scaleType = ImageView.ScaleType.CENTER_CROP; clipToOutline = true; background = round(10, tone("hover"))
+            scaleType = ImageView.ScaleType.CENTER_CROP; clipToOutline = true; background = round(ROW_R, tone("hover"))
             setImageBitmap(thumb(id))
         }, if (wide) LinearLayout.LayoutParams(dp(176), dp(99)) else LinearLayout.LayoutParams(dp(128), dp(72)))
         addView(LinearLayout(context).apply {

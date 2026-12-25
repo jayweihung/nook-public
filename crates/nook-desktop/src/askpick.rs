@@ -116,7 +116,7 @@ impl Root {
             .flex()
             .gap(px(2.))
             .p(px(3.))
-            .rounded(px(10.))
+            .rounded(px(crate::ui::CARD_R))
             .border_1()
             .border_color(rgb(t.line))
             .bg(rgb(t.card))

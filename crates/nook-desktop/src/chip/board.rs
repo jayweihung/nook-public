@@ -5,14 +5,16 @@
 use std::time::Duration;
 
 use nook_core::board as cb;
-use nook_draw::board as db;
+use nook_draw::wiki_chart::EstMeasurer;
+use nook_draw::{bench, board as db, fsm};
 
 use super::*;
 
 /// 播放時每一步停多久，看得清楚哪顆燈變了
 const STEP_MS: u64 = 450;
-/// 板子最高佔這麼多，再多在裡面捲
+/// 板子最高佔這麼多，再多在裡面捲；有狀態圖的多給一點，窄的時候疊在下面也看得到整張
 const MAX_H: f32 = 260.;
+const FSM_MAX_H: f32 = 400.;
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -42,9 +44,31 @@ fn to_draw(slots: &[cb::Slot], lit: &[String]) -> db::Board {
     }
 }
 
+fn states(m: &nook_core::fsm::Machine, t: u64) -> bench::States {
+    let now = m.at(t);
+    let state = |s: &nook_core::fsm::State| fsm::State {
+        name: s.name.clone(),
+        note: s.note.clone(),
+    };
+    let edge = |e: &(usize, usize, String)| fsm::Edge {
+        from: e.0,
+        to: e.1,
+        when: e.2.clone(),
+    };
+    bench::States {
+        fsm: fsm::Fsm {
+            states: m.states.iter().map(state).collect(),
+            edges: m.edges.iter().map(edge).collect(),
+        },
+        now: now.state,
+        edge: now.edge,
+        seen: now.seen,
+    }
+}
+
 impl Root {
     /// 照游標那一刻畫；自己撥的時候，輸入照撥的畫成開關
-    fn board_now(&self, o: &Opened) -> db::Board {
+    fn board_now(&self, o: &Opened) -> bench::Bench {
         let mut b = to_draw(&o.slots, &o.lit);
         if let Some(p) = self.play_on(o) {
             for (s, d) in o.slots.iter().zip(&mut b.parts) {
@@ -53,7 +77,10 @@ impl Root {
                 }
             }
         }
-        b
+        bench::Bench {
+            board: b,
+            states: (o.machine.as_ref()).map(|m| states(m, o.cursor.unwrap_or(o.range.0))),
+        }
     }
 
     pub(super) fn board_toggle(&mut self, cx: &mut Context<Self>) {
@@ -81,7 +108,8 @@ impl Root {
         let Some(o) = self.chip.wave_mut() else {
             return;
         };
-        let (ids, from) = (cb::ids(&o.slots), o.cursor.unwrap_or(o.range.0));
+        let ids = cb::ids(&o.slots, o.machine.as_ref());
+        let from = o.cursor.unwrap_or(o.range.0);
         if self.play_step(from, fwd, cx) {
             return;
         }
@@ -115,7 +143,8 @@ impl Root {
         let Some(o) = self.chip.wave_mut() else {
             return;
         };
-        let (wave, ids, range) = (o.wave.clone(), cb::ids(&o.slots), o.range);
+        let ids = cb::ids(&o.slots, o.machine.as_ref());
+        let (wave, range) = (o.wave.clone(), o.range);
         cx.spawn(async move |this, cx| {
             let mut first = true;
             loop {
@@ -176,15 +205,17 @@ impl Root {
         .detach();
     }
 
-    /// 點零件：波形上選起那條（沒勾的加進來）
+    /// 點零件：波形上選起那條（沒勾的加進來）；點狀態：跳到下一次走進去的那一刻
     fn board_pick(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         let (x, y, w, _) = local(&self.chip.board.area, at);
         let fit = self.chip_fit();
         let Some(Doc::Wave(o)) = self.chip.cur.as_ref() else {
             return;
         };
-        let Some((i, bit)) = self.board_now(o).hit(w, x, y) else {
-            return;
+        let (i, bit) = match self.board_now(o).hit(w, x, y) {
+            Some(bench::Hit::Part(i, bit)) => (i, bit),
+            Some(bench::Hit::State(i)) => return self.board_enter(i, cx),
+            None => return,
         };
         self.play_flip(i, bit);
         let Some(o) = self.chip.wave_mut() else {
@@ -200,6 +231,23 @@ impl Root {
         self.chip_changed(cx);
     }
 
+    fn board_enter(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.chip.board.playing = None;
+        let Some(o) = self.chip.wave_mut() else {
+            return;
+        };
+        let Some(m) = &o.machine else { return };
+        let name = m.states[i].name.clone();
+        match m.enter(i, o.cursor.unwrap_or(o.range.0)) {
+            Some(t) => {
+                o.cursor = Some(t);
+                o.win = cw::show(o.win, t, o.range);
+            }
+            None => self.chip.note = Some(format!("這段波形沒走進「{name}」").into()),
+        }
+        self.chip_changed(cx);
+    }
+
     /// 波形上面那塊；收起來、接不出板子、還沒量到寬度時沒有
     pub(super) fn board_view(
         &self,
@@ -208,14 +256,20 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let w = self.chip.area.get().size.width;
-        if o.slots.is_empty() || self.chip.board.off || unpx(w) <= 0. {
+        let none = o.slots.is_empty() && o.machine.is_none();
+        if none || self.chip.board.off || unpx(w) <= 0. {
             return None;
         }
         let board = self.board_now(o);
         let play = self.play_on(o);
         // 第一次跑還沒回來、沒跑成：開著的還是原來的波形，在這裡說
         let first = self.play_first(o);
-        let h = board.height(f64::from(unpx(w))) as f32;
+        let h = board.height(f64::from(unpx(w)), &EstMeasurer) as f32;
+        let most = if o.machine.is_some() {
+            FSM_MAX_H
+        } else {
+            MAX_H
+        };
         let playing = self.chip.board.playing.is_some();
         let step = |id: &'static str, icon, tip: &'static str| {
             (Button::new(id).ghost().small()).icon(icon).tooltip(tip)
@@ -277,6 +331,9 @@ impl Root {
                         match play {
                             Some(p) => format!("第 {} 拍（{at}）", p.beat(t)),
                             None if first.is_some() => first.unwrap_or_default(),
+                            None if o.machine.is_some() => {
+                                format!("{at} · 點狀態跳到走進去的那一刻，點零件選那條波形")
+                            }
                             None => format!(
                                 "{at} · 開關是輸入、燈是輸出 · 點零件，下面的波形就選那一條"
                             ),
@@ -286,10 +343,15 @@ impl Root {
             .children(self.play_button(o, cx));
         let colors = chip_theme::WAVE;
         let paint = surface(self.chip.board.area.clone(), move |b, window, cx| {
-            let m = qt_chart_gpui::GpuiMeasurer::new(window, cx, zoom);
             let font = window.text_style().font();
-            for p in board.prims(f64::from(unpx(b.size.width)), &colors, &m) {
-                qt_chart_gpui::paint_prim(&font, 1., zoom(), &p, b.origin, window, cx);
+            // 量字跟算高度用同一個，條件字放在哪才會一樣
+            for ((x, y), prims) in
+                board.layers(f64::from(unpx(b.size.width)), &colors, &EstMeasurer)
+            {
+                let at = b.origin + gpui_kit::point(px(x as f32), px(y as f32));
+                for p in prims {
+                    qt_chart_gpui::paint_prim(&font, 1., zoom(), &p, at, window, cx);
+                }
             }
         });
         Some(
@@ -301,7 +363,7 @@ impl Root {
                 .child(
                     div()
                         .id("chip-board-area")
-                        .max_h(px(MAX_H))
+                        .max_h(px(most))
                         .overflow_y_scroll()
                         .rounded(px(6.))
                         .bg(rgb(chip_theme::COLORS.bg))
@@ -311,6 +373,15 @@ impl Root {
                         }))
                         .child(div().h(px(h)).w_full().flex().child(paint)),
                 )
+                .children(o.machine.as_ref().map(|m| {
+                    div()
+                        .pt(px(6.))
+                        // 窄的時候句子一行兩行換來換去，波形會跟著跳：先留兩行
+                        .when(unpx(w) < 620., |d| d.min_h(px(46.)))
+                        .text_size(tx(13.))
+                        .text_color(rgb(t.fg))
+                        .child(m.say(o.cursor.unwrap_or(o.range.0)))
+                }))
                 .into_any_element(),
         )
     }

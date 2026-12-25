@@ -74,8 +74,7 @@ fn show(g: &mut Chip, path: &Path, keep: Option<WaveSave>) -> Result<(), String>
     else {
         return Ok(());
     };
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let mut body = load(path, ex.board_for(&name).as_ref())?;
+    let mut body = load(path, Some(ex))?;
     if let (Body::Wave(o), Some(k)) = (&mut body, keep) {
         let v = k.apply(&o.tree, o.scale, o.range);
         if !v.signals.is_empty() {

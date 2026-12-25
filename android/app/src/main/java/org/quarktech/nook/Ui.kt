@@ -1,5 +1,7 @@
 package org.quarktech.nook
 
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
@@ -11,10 +13,13 @@ import android.graphics.drawable.InsetDrawable
 import android.graphics.drawable.RippleDrawable
 import android.text.Editable
 import android.text.Layout
+import android.text.SpannableString
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -41,6 +46,11 @@ import android.widget.TextView
 /** 標題、選到的字：半粗；全粗太重 */
 internal val SEMI: Typeface = Typeface.create(Typeface.DEFAULT, 600, false)
 
+/** 圓角只有這三種，再加膠囊：卡片、一列和輸入框、它們裡面的小塊。更小的只給線條和標記 */
+internal const val CARD_R = 16
+internal const val ROW_R = 12
+internal const val IN_R = 8
+
 internal fun NookActivity.round(r: Int, c: Int) = GradientDrawable().apply { cornerRadius = dp(r).toFloat(); setColor(c) }
 
 /** 按下的水波，照 r 的圓角切；over 是平常的底 */
@@ -49,6 +59,8 @@ internal fun NookActivity.ripple(r: Int, over: Drawable? = null) = RippleDrawabl
 internal val NookActivity.wide get() = roomW >= 600
 /** 這一頁有多寬（dp）：螢幕寬扣掉旁邊那欄 Natasha */
 internal val NookActivity.roomW get() = resources.configuration.screenWidthDp - natW
+/** 邊寫邊出字：多久長一次（同 nook-core typing::TICK_MS） */
+internal const val TYPE_MS = 50L
 /** 旁邊那欄 Natasha 的寬；螢幕至少這麼寬，她才放得到每一頁旁邊（這頁還留 360，跟一支手機一樣寬） */
 internal const val NAT_W = 360
 internal const val DOCK_MIN = 720
@@ -84,7 +96,16 @@ internal fun NookActivity.soft(s: String, onClick: () -> Unit) = pill(s, tone("s
 
 /** 選擇：選到的墊一層底，沒選的只有字 */
 internal fun NookActivity.chip(s: String, on: Boolean, onClick: () -> Unit) =
-    pill(s, if (on) tone("sel") else Color.TRANSPARENT, col(if (on) R.color.fg else R.color.muted), on, onClick).apply { isSelected = on }
+    pill(s, if (on) tone("sel") else Color.TRANSPARENT, col(if (on) R.color.fg else R.color.muted), on, onClick).apply { isSelected = on; text = quietCount(s) }
+
+/** 「名字 數字」的數字小一點、淡一點，名字才好掃 */
+private fun NookActivity.quietCount(s: String): CharSequence {
+    val at = s.lastIndexOf(' ').takeIf { i -> i > 0 && s.length > i + 1 && s.drop(i + 1).all { it.isDigit() || it == ',' } } ?: return s
+    return SpannableString(s).apply {
+        setSpan(RelativeSizeSpan(.86f), at, s.length, 0)
+        setSpan(ForegroundColorSpan(col(R.color.muted)), at, s.length, 0)
+    }
+}
 
 private fun NookActivity.pill(s: String, bg: Int, c: Int, bold: Boolean, onClick: () -> Unit) = text(s, 14f, c, bold).apply {
     gravity = Gravity.CENTER; minHeight = dp(44); maxLines = 1
@@ -114,16 +135,16 @@ internal fun NookActivity.sideRow(items: List<View>, x0: Int = 16, gap: Int = 2)
 
 /** 一排 chip：items 是 (key, 字)，選到的是 pick */
 internal fun NookActivity.chipRow(items: List<Pair<String, String>>, pick: String, onPick: (String) -> Unit) =
-    sideRow(items.map { (k, s) -> chip(s, k == pick) { onPick(k) } }, 8)
+    sideRow(items.map { (k, s) -> chip(s, k == pick) { onPick(k) } })
 
 /** 分段：兩三個選一個（分頁、深淺色）。凹下去的槽，選到的那塊浮起來 */
 internal fun NookActivity.segments(items: List<Pair<String, String>>, pick: String, onPick: (String) -> Unit) = LinearLayout(this).apply {
-    background = round(14, col(R.color.panel)); setPadding(dp(3), dp(3), dp(3), dp(3))
+    background = round(ROW_R, col(R.color.panel)); setPadding(dp(3), dp(3), dp(3), dp(3))
     items.forEach { (k, s) ->
         val on = k == pick
         addView(text(s, 14f, col(if (on) R.color.fg else R.color.muted), on).apply {
             gravity = Gravity.CENTER; minHeight = dp(40); minWidth = dp(64); maxLines = 1; setPadding(dp(14), 0, dp(14), 0)
-            background = if (on) round(11, if (look.getBoolean("dark")) tone("card") else col(R.color.bg)) else ripple(11)
+            background = if (on) round(ROW_R - 3, if (look.getBoolean("dark")) tone("card") else col(R.color.bg)) else ripple(ROW_R - 3)
             if (on) elevation = dp(1).toFloat()
             isSelected = on
             setOnClickListener { if (!on) onPick(k) }
@@ -153,7 +174,7 @@ internal fun NookActivity.dropdown(name: String, items: List<Pair<String, String
 /** 搜尋框：box 留著重用（打到一半重畫不掉字），外面這層每次重做 */
 internal fun NookActivity.searchField(box: EditText) = LinearLayout(this).apply {
     gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), 0, 0, 0)
-    background = round(14, col(R.color.panel))
+    background = round(ROW_R, col(R.color.panel))
     addView(icon(R.drawable.ic_search, col(R.color.muted), 18))
     (box.parent as? ViewGroup)?.removeView(box)
     box.background = null; box.textSize = 15f; box.setPadding(dp(10), 0, 0, 0)
@@ -212,6 +233,30 @@ internal fun NookActivity.headCss(head: View): String {
 internal fun NookActivity.title(s: String, small: Boolean = false) = text(s, if (small) 17f else 24f, col(R.color.fg), true).apply {
     maxLines = 1; ellipsize = TextUtils.TruncateAt.END
     layoutParams = LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+}
+
+/** 讀取中先畫出一列一列的樣子，越下面越淡、慢慢一明一暗；系統關掉動畫就不動。報讀的人聽到的還是 s */
+internal fun NookActivity.bones(s: String) = LinearLayout(this).apply {
+    orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(4), dp(16), dp(8)); contentDescription = s
+    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+    for (k in 0 until 4) addView(LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL; background = round(CARD_R, tone("card")); alpha = 1f - k * .22f
+        setPadding(dp(16), dp(18), dp(16), dp(18))
+        for ((n, share) in listOf(12, 10).zip(listOf(.55f - k * .07f, .85f - k * .1f))) addView(LinearLayout(context).apply {
+            weightSum = 1f
+            addView(View(context).apply { background = round(4, tone("sel")) }, LinearLayout.LayoutParams(0, dp(n), share))
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = if (n == 12) 0 else dp(12) })
+    }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(8) })
+    breathe()
+}
+
+/** 還在等：慢慢一明一暗，系統關掉動畫就不動 */
+internal fun View.breathe() {
+    val beat = ObjectAnimator.ofFloat(this, View.ALPHA, 1f, .55f).apply { duration = 1000; repeatMode = ValueAnimator.REVERSE; repeatCount = ValueAnimator.INFINITE }
+    addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) { if (ValueAnimator.areAnimatorsEnabled()) beat.start() }
+        override fun onViewDetachedFromWindow(v: View) = beat.cancel()
+    })
 }
 
 /** 段落的小標 */

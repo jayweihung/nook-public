@@ -4,10 +4,9 @@
 use std::sync::Arc;
 
 use gpui_kit::{Image, ImageFormat};
-use nook_core::api::{Annotation, BookFormat, Bookmark, Client, Got, Token, MAX_BOOK_BYTES};
+use nook_core::api::{BookFormat, Client, Got, Token, MAX_BOOK_BYTES};
 use nook_core::cache::BookKind;
-use nook_core::place::{self, Keep};
-use nook_core::reader::{self, At};
+use nook_core::reader::{self, Start};
 
 use crate::web;
 
@@ -25,24 +24,11 @@ pub fn client(token: Token) -> Option<Arc<Client>> {
     }
 }
 
-/// 打開一本書要的東西：上次讀到哪、這本的劃線和書籤
-pub struct Opened {
-    pub at: Option<At>,
-    /// 頁面回報的位置怎麼存
-    pub keep: Keep,
-    /// 拿不到上次讀到哪：要說的那句
-    pub lost: Option<String>,
-    pub notes: Vec<Annotation>,
-    pub marks: Vec<Bookmark>,
-    /// 劃線或書籤拿不到：要說的那句
-    pub missing: Option<String>,
-}
-
 /// 開不了的原因；true 是這本不在了、看不到了
 type Failed = (String, bool);
 
 /// 背景跑：快取沒有就下載，再拿進度、劃線、書籤（這幾個拿不到不擋開書）
-pub fn fetch(api: &Client, id: u64, kind: BookKind, seen: &Got) -> Result<Opened, Failed> {
+pub fn fetch(api: &Client, id: u64, kind: BookKind, seen: &Got) -> Result<Start, Failed> {
     let cache = web::books().ok_or(("開不了書的快取".into(), false))?;
     if cache.get(id).is_none() {
         let mut part = cache
@@ -58,18 +44,7 @@ pub fn fetch(api: &Client, id: u64, kind: BookKind, seen: &Got) -> Result<Opened
             .commit(part)
             .map_err(|e| (format!("存不了書：{e}"), false))?;
     }
-    let (at, keep, lost) = place::open(api, cache, id, kind);
-    let notes = api.annotations(id as i64);
-    let marks = api.bookmarks(id as i64);
-    let missing = reader::missing(notes.as_ref().err(), marks.as_ref().err());
-    Ok(Opened {
-        at,
-        keep,
-        lost,
-        notes: notes.unwrap_or_default(),
-        marks: marks.unwrap_or_default(),
-        missing,
-    })
+    Ok(reader::start(api, cache, id, kind))
 }
 
 fn kind_of(f: BookFormat) -> BookKind {

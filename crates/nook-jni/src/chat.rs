@@ -64,7 +64,7 @@ pub fn hear(id: i64, pcm: &[u8], hers: i32) -> i64 {
 }
 
 /// 第 `n` 次的聲音拿去聽寫，等到他真的講完才回：`{"text"}`；作廢、結束了 `{"drop"}`；沒聽到字、聽到的是她自己
-/// （`hers`：她正在念的那兩句）`{"again","note"?}`；失敗 `{"error","login","end"}`，`end` 是連續失敗、不聊了
+/// （`hers`：她正在念的那兩句）`{"again"}`；失敗 `{"error","login","end"}`，`end` 是連續失敗、不聊了
 pub fn say(id: i64, n: u32, hers: &str) -> Value {
     let said = live(id).map_or(Said::Drop, |l| {
         l.say(n, hers, |wav| api().and_then(|a| a.listen_live(wav)))
@@ -72,8 +72,7 @@ pub fn say(id: i64, n: u32, hers: &str) -> Value {
     match said {
         Said::Drop => json!({ "drop": true }),
         Said::Text(t) => json!({ "text": t }),
-        Said::Again(None) => json!({ "again": true }),
-        Said::Again(Some(note)) => json!({ "again": true, "note": note }),
+        Said::Again => json!({ "again": true }),
         Said::Error { why, login, end } => json!({ "error": why, "login": login, "end": end }),
     }
 }
@@ -158,17 +157,21 @@ mod tests {
 
     /// 講 `loud` 秒、安靜 `quiet` 秒，回有要聽寫的是第幾次
     fn speak(id: i64, loud: f32, quiet: f32) -> Option<u32> {
+        speak_when(id, loud, quiet, 0)
+    }
+
+    /// `hers`：開口的時候她在做什麼
+    fn speak_when(id: i64, loud: f32, quiet: f32, hers: i32) -> Option<u32> {
         let pcm = |secs: f32, v: i16| -> Vec<u8> {
             (0..(secs * 16_000.0) as usize)
                 .flat_map(|i| (if i % 40 < 20 { v } else { -v }).to_le_bytes())
                 .collect()
         };
         let mut n = None;
-        for b in [pcm(0.5, 0), pcm(loud, 8000), pcm(quiet, 0)]
-            .concat()
-            .chunks(1920)
-        {
-            let r = hear(id, b, 0);
+        let all = [pcm(0.5, 0), pcm(loud, 8000), pcm(quiet, 0)].concat();
+        let end = ((0.5 + loud) * 32_000.0) as usize;
+        for (i, b) in all.chunks(1920).enumerate() {
+            let r = hear(id, b, if i * 1920 < end { hers } else { 0 });
             if r & 15 == 5 {
                 n = Some((r >> 8) as u32);
             }
@@ -177,7 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn 講完才交出字_兩句在聽就再送一次_聽到自己就念完才聽() {
+    fn 講完才交出字_兩句在聽就再送一次_聽到她自己不交出去() {
         let _g = test_global();
         server(&[
             (
@@ -191,10 +194,10 @@ mod tests {
         let id = start(true);
         let n = speak(id, 1.0, 1.0).unwrap();
         assert_eq!(say(id, n, ""), json!({ "text": "這是什麼" }));
-        let n = speak(id, 1.0, 1.0).unwrap();
+        let n = speak_when(id, 1.0, 1.0, 2).unwrap();
         let v = say(id, n, "上升邊來，計數器把 q 加一。");
-        assert!(v["again"] == true && v["note"].is_string(), "{v}");
-        assert_eq!(hear(id, &[0; 640], 0) & 32, 0, "之後她念完才聽");
+        assert_eq!(v, json!({ "again": true }));
+        assert_eq!(hear(id, &[0; 640], 2) & 32, 32, "聽到她自己也接著聽");
         let n = speak(id, 1.0, 1.0).unwrap();
         assert_eq!(say(id, n, ""), json!({ "again": true }));
         end();

@@ -99,7 +99,7 @@ internal class Review(private val act: NookActivity) {
 
     private fun card(c: JSONObject, left: Int) = LinearLayout(act).apply {
         orientation = LinearLayout.VERTICAL
-        background = act.round(16, act.tone("card")); setPadding(dp(18), dp(14), dp(18), dp(18))
+        background = act.round(CARD_R, act.tone("card")); setPadding(dp(18), dp(14), dp(18), dp(18))
         val hl = c.optString("kind") == "highlight"
         // 哪本書、你劃的／新、剩幾張
         addView(LinearLayout(act).apply {

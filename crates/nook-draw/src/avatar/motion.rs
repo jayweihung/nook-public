@@ -159,7 +159,7 @@ pub fn lid_weight(lid: f64, faces: &Faces) -> f64 {
 }
 
 /// 頭與脊椎（弧度）
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Pose {
     pub neck_x: f64,
     pub neck_y: f64,
@@ -173,14 +173,18 @@ pub fn pose_at(state: AvatarState, t: f64) -> Pose {
     let breathe = (t * 1.6).sin() * 0.02;
     let sway = (t * 0.5).sin() * 0.06;
     match state {
-        // 眼睛往旁、頭微歪
-        AvatarState::Thinking => Pose {
-            neck_x: -0.04,
-            neck_y: 0.12,
-            neck_z: 0.08,
-            spine_x: breathe,
-            eye_yaw: 0.35,
-        },
+        // 頭和眼睛想一陣換一邊：定住不動看起來像當掉（#1192）
+        AvatarState::Thinking => {
+            let side = (3.0 * (t * 1.1).sin()).tanh();
+            Pose {
+                neck_x: -0.04,
+                neck_y: 0.14 * side,
+                neck_z: 0.16 * side,
+                spine_x: breathe,
+                // gesture 另外加 0.5，扣掉才是兩邊輪著看
+                eye_yaw: 0.55 * side - 0.4,
+            }
+        }
         // 每 2.5 秒輕輕點一次頭
         AvatarState::Listening => {
             let k = (t % 2.5) / 2.5;
@@ -304,6 +308,10 @@ pub fn mood_faces(mood: Option<Mood>, state: AvatarState, since: f64) -> Faces {
                 ("Fcl_EYE_Sorrow", 0.15),
                 ("Fcl_MTH_Small", 0.6),
             ],
+            // 送出到第一個字之間還沒有語氣：手機上人物很小，要抬眉才看得出在想
+            None if state == AvatarState::Thinking => {
+                &[("Fcl_BRW_Surprised", 0.6), ("Fcl_MTH_Small", 0.9)]
+            }
             None => &[],
         }
     };

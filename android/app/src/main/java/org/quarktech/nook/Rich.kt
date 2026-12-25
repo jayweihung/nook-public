@@ -28,7 +28,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Natasha、老師的回答：nook-jni 的 rich.rs 切好一塊一塊（字、程式碼、表格），這裡照位置套字型，不經過 HTML */
-internal class Rich(private val act: NookActivity, /** 回答的出處（lines、asks 帶的 sources）：外面的網址只有這些做成連結 */ private val sources: JSONArray? = null) {
+internal class Rich(private val act: NookActivity, /** 回答的出處（lines、asks 帶的 sources）：外面的網址只有這些做成連結 */ private val sources: JSONArray? = null, /** 還在寫：連結先不能點，等存好、出處核過 */ private val live: Boolean = false) {
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
 
@@ -60,18 +60,26 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
         return first
     }
 
-    /** 一塊一個 View，上下排 */
+    /** 畫好的每一塊（原樣 JSON）和它有幾塊字：字變長時只換後面不一樣的 */
+    private val drawn = mutableListOf<Pair<String, Int>>()
+
+    /** 一塊一個 View，上下排；box 只放這個。再叫一次（字變長了）前面一樣的留著不動 */
     fun fill(box: LinearLayout, md: String, c: Int = col(R.color.fg)) {
-        lines.clear()
         val b = blocks(md)
-        for (i in 0 until b.length()) {
+        var same = 0
+        while (same < drawn.size && same < b.length() && drawn[same].first == b.getJSONObject(same).toString()) same++
+        while (drawn.size > same) repeat(drawn.removeAt(drawn.size - 1).second) { lines.removeAt(lines.size - 1) }
+        box.removeViews(same, box.childCount - same)
+        for (i in same until b.length()) {
             val x = b.getJSONObject(i)
+            val had = lines.size
             val v = when {
                 x.has("code") -> wide(plain(x.getString("code"), 13f).apply { typeface = Typeface.MONOSPACE; setPadding(dp(10), dp(8), dp(10), dp(8)) })
                 x.has("table") -> wide(table(x.getJSONArray("table")))
                 else -> line(x, 15f, c).apply { maxWidth = dp(640); lines += this }
             }
             box.addView(v, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { if (i > 0) topMargin = dp(8) })
+            drawn += x.toString() to lines.size - had
         }
     }
 
@@ -99,7 +107,7 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
                 "s" -> listOf(StrikethroughSpan())
                 "c" -> listOf(TypefaceSpan("monospace"), BackgroundColorSpan(col(R.color.line)), RelativeSizeSpan(.92f))
                 "q" -> listOf(ForegroundColorSpan(col(R.color.muted)))
-                "a" -> { link = true; listOf(Link(p.optString(3))) }
+                "a" -> if (live) listOf(ForegroundColorSpan(col(R.color.accent))) else { link = true; listOf(Link(p.optString(3))) }
                 "sub" -> { low = true; listOf(Script(.3f)) }
                 "sup" -> listOf(Script(-.32f))
                 // 老師正在講的這句（#762）：強調色字＋淡底，同影音逐字稿正在念的那句

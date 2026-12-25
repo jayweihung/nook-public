@@ -136,6 +136,8 @@ impl Root {
                 .map(|m| (m.text, m.mood))
         };
         let (words, feel) = said.unzip();
+        // 舉手問了、還沒開始念：在想
+        let asked = s.hand.asking && !s.answering;
         let mood = feel.flatten().as_deref().and_then(Mood::parse);
         let t = x.line.1.elapsed();
         // 念出聲時嘴照音量動、念完才閉嘴；沒聲音照字數估（#603）
@@ -145,10 +147,12 @@ impl Root {
             .filter(|sp| sp.speaking())
             .map(Speaker::level);
         // 最後一句不會再換：講完就停
-        let words = words.filter(|w| voice.is_some() || t < Duration::from_millis(line_ms(w)));
+        let words =
+            words.filter(|w| voice.is_some() || (!asked && t < Duration::from_millis(line_ms(w))));
         x.stage.set(|i| {
             i.state = match words {
                 Some(_) => AvatarState::Speaking,
+                None if asked => AvatarState::Thinking,
                 None => AvatarState::Idle,
             };
             i.mood = mood.filter(|_| words.is_some());

@@ -4,6 +4,7 @@
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use jni::objects::{JByteArray, JClass, JLongArray, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
@@ -15,6 +16,7 @@ use nook_core::natasha::{
     self, BookAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
 };
 use nook_core::reader::At;
+use nook_core::typing;
 use serde_json::{json, Value};
 
 use crate::{api, api_err, call, fail, guard, open, opt_string, string, text};
@@ -44,7 +46,9 @@ pub fn forget() {
 
 /// 切句和念到一半的都丟掉
 fn hush() {
-    *speech() = None;
+    // 拿著切句的鎖到最後：正在等進度的那條（[`live`]）回來看得到已經是新的一輪，不把舊的那則接進來
+    let mut sp = speech();
+    *sp = None;
     *TOPIC.lock().unwrap_or_else(|e| e.into_inner()) = None;
     // 先清再加：讀到一半的那條讀完看到新的一輪就不放回去（資安審查 bd78532）
     *tts_now() = None;
@@ -177,6 +181,9 @@ fn seeing_of(here: &Value, full: bool) -> Seeing {
                     ..Default::default()
                 })
             };
+            if full && out.chip.is_some() {
+                out.visible = crate::chip::doing().map(|d| d.1).unwrap_or_default();
+            }
             // 沒開檔、開著十二站（#1148）：那一串和看得到的都是旅程的
             if out.chip.is_none() {
                 if let Some((at, say)) = crate::journey::seen() {
@@ -278,7 +285,11 @@ pub fn send_picture(bytes: &[u8]) -> Value {
 }
 
 fn live_view(l: &Live, say: Value) -> Value {
+    let (doing, held) = l.busy();
     json!({
+        "rev": l.rev,
+        "doing": doing,
+        "held": held,
         "writing": l.writing(),
         "partial": l.partial,
         "mood": l.moods.last().and_then(|m| m.mood.as_deref()),
@@ -287,13 +298,25 @@ fn live_view(l: &Live, say: Value) -> Value {
     })
 }
 
-/// 寫到哪：`{"writing","partial","mood","looking","say":[新寫完、可以念的句子（[`feed`]）]}`；
-/// writing 是 false 就叫 finish 收尾（最後幾個字等 finish 拿存好的那則再念）
-pub fn live(job: i64) -> Value {
-    match api().and_then(|a| a.live(job)) {
+/// 寫到哪：`{"writing","partial","mood","looking","doing","held","rev","next","say":[新寫完、可以念的句子（[`feed`]）]}`；
+/// 帶上次的 rev 問，後端等到有新的才回，next 毫秒後再問；writing 是 false 就叫 finish 收尾（最後幾個字等 finish 拿存好的那則再念）
+pub fn live(job: i64, rev: Option<&str>) -> Value {
+    let round = TTS_ROUND.load(Ordering::SeqCst);
+    let asked = Instant::now();
+    match api().and_then(|a| a.live(job, rev)) {
         Ok(l) => {
-            let say = feed(&l.partial, &l.moods, false);
-            live_view(&l, say)
+            let mut sp = speech();
+            let say = if TTS_ROUND.load(Ordering::SeqCst) == round {
+                let sp = sp.get_or_insert_with(Speech::default);
+                said_json(sp, &l.partial, &l.moods, false)
+            } else {
+                json!([])
+            };
+            drop(sp);
+            let mut v = live_view(&l, say);
+            let took = asked.elapsed().as_millis() as u64;
+            v["next"] = json!(typing::ask_again(rev, l.rev.as_deref(), took));
+            v
         }
         Err(e) => api_err(e),
     }
@@ -475,7 +498,12 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaStarters<'l>(
 ) -> jstring {
     call(env, |env| {
         let t = string(env, &topic)?;
-        let l = nook_core::natasha::starters((!t.is_empty()).then_some(t.as_str()));
+        let doing = match crate::chip::doing() {
+            Some(d) => d.0,
+            None if crate::journey::seen().is_some() => natasha::Doing::Station,
+            None => natasha::Doing::Look,
+        };
+        let l = natasha::starters((!t.is_empty()).then_some(t.as_str()), doing);
         Ok(text(json!(l)))
     })
 }
@@ -548,8 +576,47 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaLive<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     job: jlong,
+    rev: JString<'l>,
 ) -> jstring {
-    call(env, |_| Ok(text(live(job))))
+    call(env, |env| {
+        let rev = opt_string(env, &rev)?;
+        Ok(text(live(job, rev.as_deref())))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_typingWait<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    doing: JString<'l>,
+    secs: jlong,
+) -> jstring {
+    call(env, |env| {
+        let doing = opt_string(env, &doing)?;
+        let secs = u64::try_from(secs).unwrap_or(0);
+        Ok(Some(match doing {
+            Some(d) => typing::waited(&d, secs),
+            None => Live::waiting(None, secs),
+        }))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_typingStep<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    partial: JString<'l>,
+    shown: jint,
+    ms: jlong,
+) -> jstring {
+    call(env, |env| {
+        let partial = string(env, &partial)?;
+        let n = |x: i64| u64::try_from(x).unwrap_or(0);
+        let to = typing::step(&partial, n(shown.into()) as usize, n(ms));
+        Ok(text(json!({
+            "shown": to, "text": typing::tidy(&partial, to), "end": to == partial.len(),
+        })))
+    })
 }
 
 #[no_mangle]

@@ -310,7 +310,7 @@ impl Text {
     fn view(&self, text: TextView, gap: Gap) -> gpui_kit::Div {
         let (size, color) = (f32::from(tx(16. * self.zoom)), format!("#{:06x}", self.fg));
         let (figs, maths, imgs) = (self.figs.clone(), self.maths.clone(), self.imgs.clone());
-        let (big, link) = (self.figs.clone(), self.link.clone());
+        let (big, pics, link) = (self.figs.clone(), self.imgs.clone(), self.link.clone());
         let (room, muted) = (self.room, self.muted);
         let text = text
             .selectable(true)
@@ -338,7 +338,13 @@ impl Text {
                 }
             })
             .on_link_click(move |url, _, _, cx| {
-                // 點圖：放大看
+                // 點圖：放大看；站內圖還沒拿到就不動
+                if let Some(u) = url.strip_prefix(wiki::BIG_URL) {
+                    if let Some(f) = pics.get(u) {
+                        cx.set_global(BigFig(Some(f.clone())));
+                    }
+                    return;
+                }
                 let n = url.strip_prefix(wiki::FIG_URL);
                 match n.and_then(|n| big.get(n.parse::<usize>().ok()?)) {
                     Some(f) => cx.set_global(BigFig(Some(f.clone()))),

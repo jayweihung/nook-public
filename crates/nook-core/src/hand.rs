@@ -2,7 +2,7 @@
 //! （同一支 API、同一個 slide_key 算法，網頁和 App 問過的題互相看得到）；桌面、手機同一份，計時和畫在各平台。
 //!
 //! 流程：翻到這張 → [`Client::slide_asks`]（先收尾再讀）→ [`Hand::loaded`]；送出 → [`Client::ask_tutor`] → [`Hand::sent`]；
-//! 之後各平台每 [`POLL_MS`] 問一次 [`Hand::due`]，有回 id 就 [`Client::ask_poll`] → [`Hand::status`]。
+//! 之後各平台照 [`Hand::wait_ms`] 問 [`Hand::due`]，有回 id 就 [`Client::ask_poll`] → [`Hand::status`]。
 
 use serde::{Deserialize, Serialize};
 
@@ -11,13 +11,14 @@ use crate::classroom::url_seg;
 use crate::lesson::{lecture_lines, Figure, Slide};
 use crate::natasha::{mood_at, MoodAt, Speech};
 use crate::seat::{self, Seat};
+use crate::typing;
 
-/// 盯著一題時多久問一次（同網頁 POLL_MS）
-pub const POLL_MS: u64 = 1000;
-/// 沒有額度暫停卻一直沒答完，問幾次就不盯了（同網頁 POLL_MAX，約 6 分鐘）
-pub const POLL_MAX: u32 = 360;
-/// 額度暫停中多久問一次（同網頁 HOLD_POLL_MS）；不算進 POLL_MAX
+/// 沒有額度暫停卻一直沒答完，多久就不盯了（同網頁）
+pub const GIVE_UP_MS: u64 = 360_000;
+/// 額度暫停中多久問一次（同網頁 HOLD_POLL_MS）；不算進 GIVE_UP_MS
 pub const HOLD_POLL_MS: u64 = 15_000;
+/// 問出去還沒回來時，最久多久就當作沒回、再問一次
+const ASKING_MS: u64 = 60_000;
 /// 問題最多幾個字（後端 AskIn.question）
 pub const QUESTION_MAX: usize = 800;
 
@@ -85,6 +86,9 @@ pub struct AskStatus {
     pub error: Option<String>,
     #[serde(default)]
     pub doing: Option<String>,
+    /// 這份是第幾版：帶著它再問，後端等到有新的才回；不會等的後端沒有
+    #[serde(default)]
+    pub rev: Option<String>,
     /// 額度暫停到什麼時候（ISO UTC）
     #[serde(default)]
     pub hold_until: Option<String>,
@@ -100,6 +104,13 @@ pub struct AskStatus {
     /// 出處：回答裡的 https 只有這些點得開（[`crate::spot::opens`]）
     #[serde(default, deserialize_with = "crate::api::lenient")]
     pub sources: Vec<crate::spot::Source>,
+}
+
+impl AskStatus {
+    /// 答完或失敗，不會再寫了
+    fn ended(&self) -> bool {
+        matches!(self.phase, Phase::Done | Phase::Failed)
+    }
 }
 
 /// 這張問過的一題（GET `.../asks?slide_key=` 的一筆，或剛送出的）
@@ -131,6 +142,12 @@ pub struct Ask {
     /// 等太久不盯了
     #[serde(skip)]
     pub gave_up: bool,
+    /// 什麼時候開始等的（[`Hand::due`] 的時鐘）
+    #[serde(skip)]
+    pub since: Option<u64>,
+    /// 邊寫邊出字：顯示到 partial 的第幾個 byte
+    #[serde(skip)]
+    pub shown: usize,
 }
 
 #[derive(Deserialize)]
@@ -253,7 +270,7 @@ pub fn send_failure(e: &crate::api::ApiError) -> String {
 }
 
 /// 還沒答完的那一題現在寫什麼（同網頁 askBody）
-pub fn status_words(s: &AskStatus, now_ms: i64) -> String {
+pub fn status_words(s: &AskStatus, now_ms: i64, secs: u64) -> String {
     match s.phase {
         Phase::Queued | Phase::Other => {
             let ahead = s
@@ -263,14 +280,21 @@ pub fn status_words(s: &AskStatus, now_ms: i64) -> String {
                 .unwrap_or_default();
             match s.hold_until.as_deref().and_then(|h| hold_clock(h, now_ms)) {
                 Some(at) => format!("老師今天能用的 AI 用量用完了，約 {at} 恢復{ahead}——答案出來會自動補上，可以先繼續上課"),
-                None => format!("排隊中{ahead}…"),
+                // 後端寫了她在做什麼（「收到了，在叫老師」）就照寫
+                None => typing::waited(
+                    &(s.doing.clone())
+                        .unwrap_or_else(|| format!("在等老師{ahead}")),
+                    secs,
+                ),
             }
         }
-        Phase::Thinking => s
-            .doing
-            .as_ref()
-            .map_or("老師在想…".into(), |d| format!("老師{d}…")),
-        Phase::Writing => s.partial.clone().unwrap_or_else(|| "老師在想…".into()),
+        Phase::Thinking | Phase::Writing => match s.partial.as_ref().filter(|p| !p.is_empty()) {
+            Some(p) => p.clone(),
+            None => typing::waited(
+                &format!("老師{}", s.doing.as_deref().unwrap_or("在想")),
+                secs,
+            ),
+        },
         Phase::Done => s.answer.clone().unwrap_or_default(),
         Phase::Failed => format!(
             "（老師沒答上來：{}）",
@@ -296,8 +320,13 @@ impl Ask {
         if let Some(e) = &self.error {
             return format!("（老師沒答上來：{e}）");
         }
+        let secs = (self.since).map_or(0, |t| (now_ms as u64).saturating_sub(t) / 1000);
         match &self.live {
-            Some(s) => status_words(s, now_ms),
+            Some(_) if self.id == SENDING => typing::waited("送出中", secs),
+            Some(s) => match self.writing() {
+                Some(p) => typing::tidy(p, self.shown),
+                None => status_words(s, now_ms, secs),
+            },
             None if self.gave_up => "老師還沒答完，晚點回到這張會自動補上".into(),
             None => "還沒有回答，回到這張會再看一次".into(),
         }
@@ -319,11 +348,20 @@ impl Ask {
             .then_some("（老師畫了一張圖，App 畫不出來，請到網頁上看）")
     }
 
+    /// 老師寫到一半、已經顯示出來的字
+    fn writing(&self) -> Option<&str> {
+        let p = self.live.as_ref().filter(|_| self.running())?;
+        p.partial.as_deref().filter(|p| !p.is_empty())
+    }
+
+    /// 還沒有字、在等的那一行（畫面讓它動一動，看得出還在處理）
+    pub fn waiting(&self) -> bool {
+        self.running() && self.writing().is_none()
+    }
+
     /// 還在跑（排隊、想、寫）
     pub fn running(&self) -> bool {
-        self.live
-            .as_ref()
-            .is_some_and(|s| !matches!(s.phase, Phase::Done | Phase::Failed))
+        self.live.as_ref().is_some_and(|s| !s.ended())
     }
 
     fn merge(&mut self, s: AskStatus) {
@@ -359,12 +397,26 @@ pub struct Hand {
     pub asking: bool,
     /// 送不出去的原因（額度、權限、網路），照後端原話
     pub note: Option<String>,
-    /// 盯著時剛答完、還沒念的答案（[`Hand::take_say`] 拿走）
-    say: Option<(String, Vec<MoodAt>)>,
+    /// 盯著時新寫完、還沒念的句子（[`Hand::take_say`] 拿走）
+    say: Say,
+    speech: Speech,
     watching: Option<i64>,
-    ticks: u32,
+    /// 上次問的時間、那次帶的 rev：回來時算多久再問
+    asked_at: u64,
+    rev: Option<String>,
     next_at: u64,
 }
+
+/// 要用老師的聲音念的句子（切好、拿掉 markdown 記號）和每句的語氣
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Say {
+    /// 這一題的頭幾句：換掉上一題的；不是就接在後面
+    pub first: bool,
+    pub lines: Vec<(String, Option<String>)>,
+}
+
+/// 剛按送出、後端還沒給編號的那一題
+const SENDING: i64 = 0;
 
 impl Hand {
     /// 翻到這張：不同張就清掉、停止盯舊的，回 true＝要去讀這張的歷史
@@ -420,9 +472,17 @@ impl Hand {
     }
 
     /// 送出鈕按下去（還沒回來）
-    pub fn sending(&mut self) {
+    pub fn sending(&mut self, question: &str, now_ms: u64) {
         self.asking = true;
         self.note = None;
+        // 馬上看得到自己問的和「送出中」，不等後端回
+        self.asks.push(Ask {
+            id: SENDING,
+            question: question.to_owned(),
+            live: Some(AskStatus::default()),
+            since: Some(now_ms),
+            ..Ask::default()
+        });
     }
 
     /// 送出回來：排進佇列就開始盯；後端當下就回錯（沒排進去）就把錯寫在那一題
@@ -431,12 +491,14 @@ impl Hand {
             return;
         }
         let failed = error.is_some();
+        let since = self.sending_done();
         // 問過的題還在讀時就送，讀回來的可能已經有這題
         if !self.asks.iter().any(|a| a.id == id) {
             self.asks.push(Ask {
                 id,
                 question,
                 error,
+                since,
                 ..Ask::default()
             });
         }
@@ -446,9 +508,16 @@ impl Hand {
         }
     }
 
+    /// 拿掉「送出中」那一題，回它是什麼時候送的
+    fn sending_done(&mut self) -> Option<u64> {
+        let i = self.asks.iter().position(|a| a.id == SENDING)?;
+        self.asks.remove(i).since
+    }
+
     /// 送不出去（429 額度、403 權限、網路）
     pub fn send_failed(&mut self, key: &str, why: String) {
         if key == self.key {
+            self.sending_done();
             self.asking = false;
             self.note = Some(why);
         }
@@ -457,34 +526,45 @@ impl Hand {
     /// 一次只盯一題
     fn watch(&mut self, id: i64) {
         self.watching = Some(id);
-        self.ticks = 0;
-        self.next_at = 0;
+        (self.rev, self.next_at) = (None, 0);
+        (self.speech, self.say) = Default::default();
+        self.say.first = true;
         self.asking = true;
         if let Some(a) = self.asks.iter_mut().find(|a| a.id == id) {
             a.gave_up = false;
             a.live = Some(AskStatus::default());
+            a.shown = 0;
         }
     }
 
-    /// 現在要不要問進度：回要問的那一題 id（問太多次就不盯了）
-    pub fn due(&mut self, now_ms: u64) -> Option<i64> {
+    /// 現在要不要問進度：回要問的那一題 id 和帶去的 rev（等太久就不盯了）
+    pub fn due(&mut self, now_ms: u64) -> Option<(i64, Option<String>)> {
         let id = self.watching?;
         if now_ms < self.next_at {
             return None;
         }
-        self.ticks += 1;
-        if self.ticks > POLL_MAX {
+        let a = self.asks.iter_mut().find(|a| a.id == id)?;
+        if now_ms - *a.since.get_or_insert(now_ms) > GIVE_UP_MS {
             self.watching = None;
             self.asking = false;
-            if let Some(a) = self.asks.iter_mut().find(|a| a.id == id) {
-                a.live = None;
-                a.gave_up = true;
-            }
+            a.live = None;
+            a.gave_up = true;
             return None;
         }
         // 問的這段時間不要再問一次（回來時 status 會重排下一次）
-        self.next_at = now_ms + HOLD_POLL_MS;
-        Some(id)
+        (self.asked_at, self.next_at) = (now_ms, now_ms + ASKING_MS);
+        Some((id, self.rev.clone()))
+    }
+
+    /// 過了 `ms`：寫到一半的字再長出來一點。回還有沒有要動的（在等、還沒追上），沒有就不用再叫
+    pub fn step(&mut self, ms: u64) -> bool {
+        let Some(a) = self.asks.iter_mut().find(|a| a.running()) else {
+            return false;
+        };
+        if let Some(to) = a.writing().map(|p| typing::step(p, a.shown, ms)) {
+            a.shown = to;
+        }
+        true
     }
 
     /// 進度回來：畫上去；答完（且沒在找書）、失敗就不盯了。換了張、換盯別題才回來的丟掉
@@ -493,21 +573,32 @@ impl Hand {
             return;
         }
         let hold = s.hold_until.is_some();
-        let finished = matches!(s.phase, Phase::Done | Phase::Failed);
+        let finished = s.ended();
         let stop = (s.phase == Phase::Done && !s.more) || s.phase == Phase::Failed;
-        if hold {
-            self.ticks = 0;
-            self.next_at = now_ms + HOLD_POLL_MS;
-        } else {
-            self.next_at = now_ms + POLL_MS;
-        }
+        let took = now_ms.saturating_sub(self.asked_at);
+        self.next_at = now_ms
+            + if hold {
+                HOLD_POLL_MS
+            } else {
+                typing::ask_again(self.rev.as_deref(), s.rev.as_deref(), took)
+            };
+        self.rev.clone_from(&s.rev);
         if let Some(a) = self.asks.iter_mut().find(|a| a.id == id) {
-            // 答案好了還在找書（more）會再來幾次：只念第一次
+            if hold {
+                a.since = Some(now_ms);
+            }
+            // 答案好了還在找書（more）會再來幾次：念過了就不再念
             let fresh = a.answer.is_none();
             let moods = s.moods.clone();
             a.merge(s);
-            if fresh && finished {
-                self.say = a.answer.clone().map(|t| (t, moods));
+            // 邊寫邊念：寫完一句就交一句
+            let text = match &a.answer {
+                Some(t) => (fresh && finished).then_some(t.as_str()),
+                None => a.writing(),
+            };
+            if let Some(t) = text {
+                let new = self.speech.feed_at(t, finished).into_iter();
+                (self.say.lines).extend(new.map(|(l, r)| (l, mood_at(&moods, t, r.start))));
             }
         }
         // 額度暫停要等幾個小時：不鎖送出鈕，可以先問別的（新的一題會接手盯）
@@ -517,20 +608,18 @@ impl Hand {
         }
     }
 
-    /// 剛答完的那題要用老師的聲音念的句子（切好、拿掉 markdown 記號）和每句的語氣；拿一次就沒了，舊的題不念
-    pub fn take_say(&mut self) -> Vec<(String, Option<String>)> {
-        let Some((a, moods)) = self.say.take() else {
-            return Vec::new();
-        };
-        (Speech::default().feed_at(&a, true).into_iter())
-            .map(|(s, r)| (s, mood_at(&moods, &a, r.start)))
-            .collect()
+    /// 新寫完、還沒念的句子；拿一次就沒了，舊的題不念
+    pub fn take_say(&mut self) -> Say {
+        if self.say.lines.is_empty() {
+            return Say::default();
+        }
+        std::mem::take(&mut self.say)
     }
 
-    /// 問進度失敗（網路斷）：下一秒再問
+    /// 問進度失敗（網路斷）：下一秒再問，不等
     pub fn status_failed(&mut self, key: &str, id: i64, now_ms: u64) {
         if key == self.key && self.watching == Some(id) {
-            self.next_at = now_ms + POLL_MS;
+            (self.rev, self.next_at) = (None, now_ms + typing::POLL_MS);
         }
     }
 
@@ -569,17 +658,19 @@ impl Client {
         Ok((r.id, r.error))
     }
 
-    /// 這一題的進度：先 POST settle 收尾（回的同一個形狀），收不成照樣 GET（同網頁 pollAsk）
-    pub fn ask_poll(&self, tutor: &str, id: i64) -> Result<AskStatus> {
+    /// 這一題的進度：GET 只讀，帶上次的 `rev` 後端等到有新的才回；答完、失敗再 POST settle 收尾
+    /// （回的同一個形狀），收不成就用讀到的
+    pub fn ask_poll(&self, tutor: &str, id: i64, rev: Option<&str>) -> Result<AskStatus> {
         let path = format!("/knowledge/agents/tutor/{}/asks/{id}", url_seg(tutor));
-        let settled = self
+        let now: AskStatus = self.get_json(&path, &typing::hold(rev))?;
+        if !now.ended() {
+            return Ok(now);
+        }
+        Ok(self
             .post(&format!("{path}/settle"), &crate::api::empty_object())
             .and_then(check_detail)
-            .and_then(|mut r| Ok(r.body_mut().read_json::<AskStatus>()?));
-        match settled {
-            Ok(s) => Ok(s),
-            Err(_) => self.get_json(&path, &[]),
-        }
+            .and_then(|mut r| Ok(r.body_mut().read_json()?))
+            .unwrap_or(now))
     }
 
     /// 坐回這張：先收掉畫面不在時跑完的（收不成照樣讀），再讀這張問過的每一題（新的在前）
@@ -826,34 +917,34 @@ mod tests {
             ahead: Some(2),
             ..AskStatus::default()
         };
-        assert_eq!(status_words(&q, now), "排隊中（前面還有 2 件）…");
+        assert_eq!(status_words(&q, now, 0), "在等老師（前面還有 2 件）…");
         let hold = AskStatus {
             hold_until: Some("2026-12-20T06:30:00Z".into()),
             ..AskStatus::default()
         };
-        assert!(status_words(&hold, now).contains("約 14:30 恢復"));
+        assert!(status_words(&hold, now, 9).contains("約 14:30 恢復"));
         let tmr = AskStatus {
             hold_until: Some("2026-12-20T17:00:00Z".into()),
             ..AskStatus::default()
         };
-        assert!(status_words(&tmr, now).contains("約 明天 01:00 恢復"));
+        assert!(status_words(&tmr, now, 9).contains("約 明天 01:00 恢復"));
         let t = AskStatus {
             phase: Phase::Thinking,
             doing: Some("在翻《料理》".into()),
             ..AskStatus::default()
         };
-        assert_eq!(status_words(&t, now), "老師在翻《料理》…");
+        assert_eq!(status_words(&t, now, 5), "老師在翻《料理》…（5 秒）");
         let w = AskStatus {
             phase: Phase::Writing,
             partial: Some("先".into()),
             ..AskStatus::default()
         };
-        assert_eq!(status_words(&w, now), "先");
+        assert_eq!(status_words(&w, now, 9), "先");
         let f = AskStatus {
             phase: Phase::Failed,
             ..AskStatus::default()
         };
-        assert_eq!(status_words(&f, now), "（老師沒答上來：不明原因）");
+        assert_eq!(status_words(&f, now, 9), "（老師沒答上來：不明原因）");
         let odd: AskStatus = serde_json::from_str(r#"{"phase":"reading"}"#).unwrap();
         assert_eq!(odd.phase, Phase::Other);
     }
@@ -864,9 +955,13 @@ mod tests {
         assert!(h.open("1:a".into()));
         assert!(!h.open("1:a".into()));
         // 讀回來之前就舉了手
-        h.sending();
+        h.sending("新的", 0);
         assert!(h.can_send("再問").is_none());
+        assert_eq!(h.asks[0].question, "新的", "馬上看得到自己問的");
+        assert_eq!(h.asks[0].words(4000), "送出中…（4 秒）");
+        assert!(h.asks[0].waiting() && h.step(50));
         h.sent("1:a", 9, "新的".into(), None);
+        assert_eq!(h.asks.len(), 1, "送出中那一題換成有編號的");
         assert!(h.asking);
         // 歷史：後端新的在前；最新那題沒答完，但已經在盯新的，不換
         let past = vec![
@@ -886,33 +981,47 @@ mod tests {
         assert_eq!(h.asks.iter().map(|a| a.id).collect::<Vec<_>>(), [7, 8, 9]);
         h.sent("1:a", 9, "新的".into(), None);
         assert_eq!(h.asks.len(), 3, "讀回來的已經有這題，不列兩次");
-        assert_eq!(h.due(0), Some(9));
+        assert_eq!(h.due(0), Some((9, None)));
         assert_eq!(h.due(10), None, "問的時候不再問");
-        let writing = AskStatus {
+        let writing = |p: &str, rev: Option<&str>| AskStatus {
             phase: Phase::Writing,
-            partial: Some("一半".into()),
+            partial: Some(p.into()),
+            rev: rev.map(str::to_owned),
             ..AskStatus::default()
         };
-        h.status("1:a", 9, writing, 100);
-        assert_eq!(h.asks[2].words(0), "一半");
-        assert!(h.take_say().is_empty(), "還在寫：不念");
+        h.status("1:a", 9, writing("因為**熱", None), 100);
+        assert!(h.step(50));
+        assert_eq!(h.asks[2].words(0), "因為", "一點一點長出來，記號不露");
+        assert!(!h.asks[2].waiting());
+        assert!(h.step(1000));
+        assert_eq!(h.asks[2].words(0), "因為**熱**");
+        assert_eq!(h.take_say(), Say::default(), "一句還沒寫完：不念");
         assert_eq!(h.due(500), None);
-        assert_eq!(h.due(1100), Some(9));
+        assert_eq!(h.due(1100), Some((9, None)));
+        // 寫完一句就念一句；後端會等的，帶著 rev 馬上再問
+        h.status("1:a", 9, writing("因為**熱**。所以", Some("4")), 1150);
+        let say = h.take_say();
+        assert!(say.first);
+        assert_eq!(say.lines, [("因為熱。".into(), None)]);
+        assert_eq!(h.due(1250), Some((9, Some("4".into()))));
         // 換張才回來的丟掉
-        h.status("1:b", 9, AskStatus::default(), 1200);
+        h.status("1:b", 9, AskStatus::default(), 1300);
         let done = AskStatus {
             phase: Phase::Done,
-            answer: Some("好了".into()),
-            moods: serde_json::from_str(r#"[{"at":0,"mood":"happy"}]"#).unwrap(),
+            answer: Some("因為**熱**。所以好了".into()),
+            moods: serde_json::from_str(r#"[{"at":8,"mood":"happy"}]"#).unwrap(),
             sources: serde_json::from_str(r#"[{"title":"甲","url":"https://a.com"}]"#).unwrap(),
             ..AskStatus::default()
         };
-        h.status("1:a", 9, done, 1300);
+        h.status("1:a", 9, done, 1400);
         assert_eq!(h.asks[2].sources[0].url, "https://a.com");
         assert!(!h.asking && !h.watching());
-        assert_eq!(h.asks[2].words(0), "好了");
-        assert_eq!(h.take_say(), [("好了".into(), Some("happy".into()))]);
-        assert!(h.take_say().is_empty(), "只念一次");
+        assert_eq!(h.asks[2].words(0), "因為**熱**。所以好了");
+        let say = h.take_say();
+        assert!(!say.first, "接在念過的後面");
+        assert_eq!(say.lines, [("所以好了".into(), Some("happy".into()))]);
+        assert_eq!(h.take_say(), Say::default(), "只念一次");
+        assert!(!h.step(50), "沒有要動的了");
         assert_eq!(h.can_send("  下一題 ").as_deref(), Some("下一題"));
     }
 
@@ -934,19 +1043,16 @@ mod tests {
             hold_until: Some("2026-12-20T06:30:00Z".into()),
             ..AskStatus::default()
         };
-        assert_eq!(h.due(0), Some(3));
+        assert_eq!(h.due(0), Some((3, None)));
         h.status("2:x", 3, hold, 0);
         assert!(!h.asking);
-        assert_eq!(h.due(POLL_MS), None);
-        assert_eq!(h.due(HOLD_POLL_MS), Some(3));
-        // 一直沒回：問滿 POLL_MAX 次就不盯
-        let mut t = HOLD_POLL_MS;
-        for _ in 0..POLL_MAX + 1 {
-            t += HOLD_POLL_MS;
-            if h.due(t).is_some() {
-                h.status_failed("2:x", 3, t);
-            }
-        }
+        assert_eq!(h.due(typing::POLL_MS), None);
+        assert_eq!(h.due(HOLD_POLL_MS), Some((3, None)));
+        h.status_failed("2:x", 3, HOLD_POLL_MS);
+        // 一直沒回：過了 GIVE_UP_MS 就不盯
+        assert!(h.due(GIVE_UP_MS).is_some());
+        h.status_failed("2:x", 3, GIVE_UP_MS);
+        assert_eq!(h.due(GIVE_UP_MS + 1000), None);
         assert!(!h.watching() && h.asks[0].gave_up);
         // 換張：清掉
         assert!(h.open("2:y".into()));

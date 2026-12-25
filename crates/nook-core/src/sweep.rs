@@ -1,5 +1,11 @@
 //! 改數值馬上看（#1147）：負載、電阻、電晶體大小每一種組合，模擬機都先用 ngspice 算好跟範例放在一起；
-//! 這裡只管現在撥到哪一格、上一格是哪個、差多少，不套公式、不補沒算的組合。電腦、手機同一份。
+//! 這裡只管現在撥到哪一格、上一格是哪個、差多少。電腦、手機同一份。
+//! 只有一個電阻配一個電容、每一格都對得上的才能拖到中間的值（[`live`]）；其他的不補沒算的組合。
+
+mod guess;
+mod live;
+
+pub use guess::Guess;
 
 use serde::Deserialize;
 
@@ -45,16 +51,32 @@ pub struct Run {
 impl Knob {
     /// 寫在畫面上的值：`5 fF`、`20 kΩ`
     pub fn text(&self, i: usize) -> String {
-        let Some(&v) = self.values.get(i) else {
-            return "—".into();
-        };
+        self.values.get(i).map_or("—".into(), |v| self.say(*v))
+    }
+
+    /// 任何一個值，三位有效數字
+    fn say(&self, v: f64) -> String {
         let (v, unit) = match self.unit.as_str() {
             "Ω" if v >= 1000. => (v / 1000., "kΩ"),
             "fF" if v >= 1000. => (v / 1000., "pF"),
             u => (v, u),
         };
+        let v = if self.values.contains(&v) {
+            v
+        } else {
+            round3(v)
+        };
         format!("{v} {unit}").trim_end().to_string()
     }
+}
+
+/// 三位有效數字
+fn round3(v: f64) -> f64 {
+    if v == 0. {
+        return 0.;
+    }
+    let k = 10f64.powi(2 - v.abs().log10().floor() as i32);
+    (v * k).round() / k
 }
 
 impl Spec {
@@ -88,12 +110,53 @@ pub struct Row {
     pub before: Option<String>,
 }
 
-/// 開著的一份：撥到哪、上一格
+/// 撥到哪：每個旋鈕在第幾格；拖到兩格中間的另外記值，曲線是 App 算的
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Place {
+    at: Vec<usize>,
+    free: Vec<Option<f64>>,
+    live: Option<Load>,
+}
+
+impl Place {
+    fn start(spec: &Spec) -> Self {
+        Self::grid(spec.knobs.iter().map(|k| k.start).collect())
+    }
+
+    fn grid(at: Vec<usize>) -> Self {
+        Self {
+            free: vec![None; at.len()],
+            at,
+            live: None,
+        }
+    }
+
+    fn vals(&self, spec: &Spec) -> Vec<f64> {
+        (spec.knobs.iter().enumerate())
+            .map(|(k, x)| self.free[k].unwrap_or(x.values[self.at[k]]))
+            .collect()
+    }
+
+    fn text(&self, spec: &Spec, k: usize) -> String {
+        let x = &spec.knobs[k];
+        self.free[k].map_or_else(|| x.text(self.at[k]), |v| x.say(v))
+    }
+
+    fn same(&self, o: &Self) -> bool {
+        self.at == o.at && self.free == o.free
+    }
+}
+
+/// 開著的一份：撥到哪、上一格、在猜的那條
 #[derive(Clone, Debug)]
 pub struct Sweep {
     spec: Spec,
-    at: Vec<usize>,
-    was: Option<Vec<usize>>,
+    here: Place,
+    was: Option<Place>,
+    rc: Option<live::Rc>,
+    guess: Option<Guess>,
+    /// 手還按著在拖：按下去那時的位置，放開才算換了一次
+    held: Option<Place>,
 }
 
 impl Sweep {
@@ -101,9 +164,12 @@ impl Sweep {
     pub fn new(mut spec: Spec) -> Option<Self> {
         spec.runs.retain(|r| r.curve.sound());
         spec.ok().then(|| Self {
-            at: spec.knobs.iter().map(|k| k.start).collect(),
+            here: Place::start(&spec),
+            rc: live::Rc::of(&spec),
             spec,
             was: None,
+            guess: None,
+            held: None,
         })
     }
 
@@ -129,9 +195,35 @@ impl Sweep {
         some.join(" · ")
     }
 
-    /// 第 k 個旋鈕在第幾格
+    /// 第 k 個旋鈕在第幾格；拖在兩格中間時是比較近的那格
     pub fn at(&self, k: usize) -> usize {
-        self.at.get(k).copied().unwrap_or(0)
+        self.here.at.get(k).copied().unwrap_or(0)
+    }
+
+    /// 剛好停在這一格（中間的值哪一格都不算）
+    pub fn on(&self, k: usize, i: usize) -> bool {
+        self.at(k) == i && self.here.free.get(k).is_some_and(Option::is_none)
+    }
+
+    /// 旋鈕可以拖到中間的值
+    pub fn smooth(&self) -> bool {
+        self.rc.is_some()
+    }
+
+    /// 第 k 個旋鈕現在的值，寫在畫面上的
+    pub fn text(&self, k: usize) -> String {
+        if k < self.here.at.len() {
+            self.here.text(&self.spec, k)
+        } else {
+            "—".into()
+        }
+    }
+
+    /// 拉桿在哪（0–1）：值差很多倍，照倍數分
+    pub fn slide(&self, k: usize) -> f64 {
+        let v = &self.spec.knobs[k].values;
+        let (a, b) = (v[0], v[v.len() - 1]);
+        (self.here.vals(&self.spec)[k] / a).ln() / (b / a).ln()
     }
 
     fn curve(&self, at: &[usize]) -> Option<&Load> {
@@ -140,52 +232,217 @@ impl Sweep {
             .map(|r| &r.curve)
     }
 
-    /// 現在這一格的曲線；這個組合沒有算是 None
+    fn of<'a>(&'a self, p: &'a Place) -> Option<&'a Load> {
+        if p.free.iter().any(Option::is_some) {
+            return p.live.as_ref();
+        }
+        self.curve(&p.at)
+    }
+
+    /// 現在這一格的曲線；這個組合沒有算、還在猜是 None
     pub fn now(&self) -> Option<&Load> {
-        self.curve(&self.at)
+        (!self.covered()).then(|| self.of(&self.here)).flatten()
+    }
+
+    /// 畫面打底用的曲線：蓋著的時候是上一格的，只拿它的輸入那條，輸出不畫（換我猜）
+    pub fn base(&self) -> Option<&Load> {
+        if self.covered() {
+            self.before()
+        } else {
+            self.now()
+        }
     }
 
     /// 上一格的曲線（留成淡線）
     pub fn before(&self) -> Option<&Load> {
-        self.curve(self.was.as_deref()?)
+        self.of(self.was.as_ref()?)
     }
 
-    /// 撥一個旋鈕；沒動、沒那一格回 false。現在這格沒有算的不留成上一格
+    /// 要換地方了：現在這格留成上一格。沒算過的、還沒看過答案的不留
+    fn leave(&mut self, from: Place) {
+        if self.of(&from).is_some() && !self.covered() {
+            self.was = Some(from);
+        }
+        if let Some(g) = self.guess.as_mut().filter(|g| g.shown) {
+            *g = Guess::default();
+        }
+    }
+
+    /// 撥一個旋鈕；沒動、沒那一格回 false
     pub fn set(&mut self, k: usize, i: usize) -> bool {
         let Some(knob) = self.spec.knobs.get(k) else {
             return false;
         };
-        if i >= knob.values.len() || self.at[k] == i {
+        if i >= knob.values.len() || self.on(k, i) {
             return false;
         }
-        if self.now().is_some() {
-            self.was = Some(self.at.clone());
-        }
-        self.at[k] = i;
+        self.held = None;
+        self.leave(self.here.clone());
+        (self.here.at[k], self.here.free[k]) = (i, None);
+        self.fill();
         true
+    }
+
+    /// 拖拉桿到 `x`（0–1）；拖一路只算換一次，放開叫 [`Self::drop_knob`]。靠近有答案的那格就停在那格
+    pub fn drag(&mut self, k: usize, x: f64) -> bool {
+        if !self.smooth() || k >= self.spec.knobs.len() || !x.is_finite() {
+            return false;
+        }
+        let v = &self.spec.knobs[k].values;
+        let val = v[0] * (v[v.len() - 1] / v[0]).powf(x.clamp(0., 1.));
+        let far = |a: &f64| (a / val).ln().abs();
+        let i = (0..v.len())
+            .min_by(|a, b| far(&v[*a]).total_cmp(&far(&v[*b])))
+            .unwrap_or(0);
+        let free = (far(&v[i]) > 0.03).then(|| round3(val));
+        if self.here.at[k] == i && self.here.free[k] == free {
+            return false;
+        }
+        if self.held.is_none() {
+            self.held = Some(self.here.clone());
+            self.leave(self.here.clone());
+        }
+        (self.here.at[k], self.here.free[k]) = (i, free);
+        self.fill();
+        true
+    }
+
+    pub fn drop_knob(&mut self) {
+        self.held = None;
+    }
+
+    /// 停在中間的值：把那條曲線算出來
+    fn fill(&mut self) {
+        let free = self.here.free.iter().any(Option::is_some);
+        self.here.live = free
+            .then(|| {
+                let like = self.spec.runs.first()?;
+                let vals = self.here.vals(&self.spec);
+                self.rc?.curve(&vals, &like.curve, self.spec.vdd)
+            })
+            .flatten();
     }
 
     /// 動手題：直接擺到 `at` 這一組，`from`（題目說的原本那組）留成淡線；題目沒說原本就不比，免得跟解說打架。沒算過的不動
     pub fn show(&mut self, from: Option<&[usize]>, at: Option<&[usize]>) {
         self.reset();
+        self.guess = None;
         let from = from.filter(|a| self.spec.has(a));
         if let Some(from) = from {
-            self.at = from.to_vec();
+            self.here = Place::grid(from.to_vec());
         }
-        if let Some(at) = at.filter(|a| self.spec.has(a) && **a != self.at) {
-            let was = std::mem::replace(&mut self.at, at.to_vec());
+        if let Some(at) = at.filter(|a| self.spec.has(a) && **a != self.here.at) {
+            let was = std::mem::replace(&mut self.here, Place::grid(at.to_vec()));
             self.was = from.map(|_| was);
         }
     }
 
-    /// 回到一開始的樣子
+    /// 回到一開始的樣子；在猜的從頭猜
     pub fn reset(&mut self) {
-        self.at = self.spec.knobs.iter().map(|k| k.start).collect();
-        self.was = None;
+        self.here = Place::start(&self.spec);
+        (self.was, self.held) = (None, None);
+        if let Some(g) = &mut self.guess {
+            *g = Guess::default();
+        }
     }
 
     pub fn moved(&self) -> bool {
-        (self.spec.knobs.iter().zip(&self.at)).any(|(k, a)| k.start != *a)
+        !self.here.same(&Place::start(&self.spec))
+    }
+
+    // ---- 先猜再看 ----
+
+    /// 開、關「先猜再看」；關掉就直接看到真的
+    pub fn guessing(&mut self, on: bool) {
+        self.guess = (on && self.frame().is_some()).then(Guess::default);
+    }
+
+    pub fn is_guessing(&self) -> bool {
+        self.guess.is_some()
+    }
+
+    /// 這個範例猜得了：輸入有跳、輸出會跟著過一半
+    pub fn can_guess(&self) -> bool {
+        self.frame().is_some()
+    }
+
+    /// 新的曲線蓋著：撥過了、還沒按看答案
+    pub fn covered(&self) -> bool {
+        let moved = || self.was.as_ref().is_some_and(|w| !w.same(&self.here));
+        self.guess.as_ref().is_some_and(|g| !g.shown) && moved()
+    }
+
+    /// 畫了兩點以上才看得到答案
+    pub fn can_open(&self) -> bool {
+        self.covered() && self.guess.as_ref().is_some_and(|g| g.pts.len() > 1)
+    }
+
+    pub fn open(&mut self) {
+        if self.can_open() {
+            self.guess.iter_mut().for_each(|g| g.shown = true);
+        }
+    }
+
+    /// 在圖上點一下、或拖著畫：這一刻猜幾伏特
+    pub fn draw(&mut self, t: f64, v: f64) -> bool {
+        let Some((_, win, _)) = self.frame().filter(|_| self.covered()) else {
+            return false;
+        };
+        if !(t.is_finite() && v.is_finite()) || t < win.0 || t > win.1 {
+            return false;
+        }
+        let v = v.clamp(0., self.spec.vdd);
+        if let Some(g) = &mut self.guess {
+            g.put(t, v, (win.1 - win.0) / 60.);
+        }
+        true
+    }
+
+    /// 擦掉重畫
+    pub fn wipe(&mut self) {
+        if let Some(g) = self.guess.as_mut().filter(|g| !g.shown) {
+            g.pts.clear();
+        }
+    }
+
+    /// 猜的那條，給畫圖的；沒畫是空的
+    pub fn drawn(&self) -> Vec<(f64, f64)> {
+        let (Some(g), Some((edge, win, up))) = (&self.guess, self.frame()) else {
+            return vec![];
+        };
+        g.line(win, edge, if up { 0. } else { self.spec.vdd })
+    }
+
+    /// 猜的時候看哪一段：輸入跳的那一刻、整段時間、輸出往上還是往下。
+    /// 時間照「只動撥過的那個旋鈕」最慢的那格抓，看不出這次是哪格
+    fn frame(&self) -> Option<(f64, (f64, f64), bool)> {
+        let vdd = self.spec.vdd;
+        let first = |l: &Load| {
+            let sig = |i: bool| l.signals.iter().find(|s| s.input == i);
+            let (a, y) = (sig(true)?, sig(false)?);
+            let no = f64::NEG_INFINITY;
+            let hit = |v: &[f64], up, from| live::cross(&l.t, v, vdd / 2., up, from);
+            let edge = [hit(&a.v, true, no), hit(&a.v, false, no)];
+            let edge = edge.into_iter().flatten().reduce(f64::min)?;
+            let (up, down) = (hit(&y.v, true, edge), hit(&y.v, false, edge));
+            let up = up.unwrap_or(f64::INFINITY) < down.unwrap_or(f64::INFINITY);
+            let k = if up { 0.9 } else { 0.1 };
+            let end = live::cross(&l.t, &y.v, vdd * k, up, edge)?;
+            Some((edge, end, up))
+        };
+        let base = self.was.as_ref().unwrap_or(&self.here);
+        let turned: Vec<bool> = (0..self.here.at.len())
+            .map(|k| self.here.at[k] != base.at[k] || self.here.free[k] != base.free[k])
+            .collect();
+        let any = turned.contains(&true);
+        let near = |r: &&Run| {
+            let same = |k: usize| any && turned[k] || r.at[k] == self.here.at[k];
+            r.at.len() == turned.len() && (0..turned.len()).all(same)
+        };
+        let (edge, _, up) = first(self.of(base).or_else(|| self.curve(&base.at))?)?;
+        let ends = (self.spec.runs.iter().filter(near)).filter_map(|r| Some(first(&r.curve)?.1));
+        let span = ends.reduce(f64::max)? - edge;
+        (span > 0.).then_some((edge, (edge - span * 0.08, edge + span * 1.1), up))
     }
 
     /// 兩條線一起看的時間：長的那條看得完
@@ -197,6 +454,9 @@ impl Sweep {
 
     /// 畫面看哪一段：選了量測就放大到量的那段（兩條線的都放得下），沒選、沒量到的看整段
     pub fn win(&self, key: Option<&str>) -> Option<(f64, f64)> {
+        if self.is_guessing() {
+            return self.frame().map(|f| f.1);
+        }
         let all = self.range()?;
         let marks = [self.now(), self.before()].into_iter().flatten();
         let m = key.and_then(|k| {
@@ -236,10 +496,11 @@ impl Sweep {
 
     /// 變了什麼：`負載 5 fF → 20 fF`
     fn turned(&self) -> Option<String> {
-        let was = self.was.as_ref()?;
-        let v: Vec<String> = (self.spec.knobs.iter().zip(was).zip(&self.at))
-            .filter(|((_, a), b)| a != b)
-            .map(|((k, a), b)| format!("{} {} → {}", k.name, k.text(*a), k.text(*b)))
+        let (s, was) = (&self.spec, self.was.as_ref()?);
+        let v: Vec<String> = (s.knobs.iter().enumerate())
+            .map(|(i, k)| (k, was.text(s, i), self.here.text(s, i)))
+            .filter(|(_, a, b)| a != b)
+            .map(|(k, a, b)| format!("{} {a} → {b}", k.name))
             .collect();
         (!v.is_empty()).then(|| v.join("、"))
     }
@@ -255,7 +516,7 @@ impl Sweep {
                     key,
                     name,
                     how,
-                    now: a.unwrap_or("—".into()),
+                    now: a.unwrap_or(if self.covered() { "？" } else { "—" }.into()),
                     before,
                 })
             })
@@ -264,6 +525,21 @@ impl Sweep {
 
     /// 差多少寫成一句：講放大的那一項，沒選就講差最多倍的；沒撥過寫怎麼玩
     pub fn say(&self, pick: Option<&str>) -> String {
+        if let Some(g) = &self.guess {
+            let Some(turned) = self.turned() else {
+                return "先撥一個旋鈕；新的曲線先蓋著，換你猜".into();
+            };
+            if !g.shown {
+                return match g.pts.len() {
+                    0 => format!("{turned}：你猜曲線會怎麼變？在圖上點幾下，或直接畫一條"),
+                    1 => "再多點幾下，畫完整一點".into(),
+                    _ => "畫好了就看答案，還可以再改".into(),
+                };
+            }
+            if let (Some(l), Some((edge, _, up))) = (self.of(&self.here), self.frame()) {
+                return Guess::judge(&self.drawn(), l, self.spec.vdd, edge, up);
+            }
+        }
         if self.now().is_none() {
             return "這個組合沒有算，換一格看看".into();
         }
@@ -300,16 +576,22 @@ impl Sweep {
         }
     }
 
+    /// 這條曲線哪來的，寫在畫面上
+    pub fn from(&self) -> &'static str {
+        if self.here.live.is_some() {
+            "中間的值是 App 用充放電的式子算的，式子跟每一格 ngspice 的答案都對過"
+        } else {
+            "這一格是 ngspice 先算好的，不是用公式估的"
+        }
+    }
+
     /// 給 Natasha 的：條件、每個旋鈕撥到哪、現在和上一格的量測
     pub fn tell(&self, max: usize) -> String {
         let s = &self.spec;
-        let mut out = format!(
-            "改數值馬上看（每一格都是 ngspice 先算好的電壓曲線）：{}\n",
-            self.setup()
-        );
-        let place = |at: &[usize]| -> String {
-            let v: Vec<String> = (s.knobs.iter().zip(at))
-                .map(|(k, i)| format!("{} {}", k.name, k.text(*i)))
+        let mut out = format!("改數值馬上看（{}）：{}\n", self.from(), self.setup());
+        let place = |p: &Place| -> String {
+            let v: Vec<String> = (s.knobs.iter().enumerate())
+                .map(|(i, k)| format!("{} {}", k.name, p.text(s, i)))
                 .collect();
             v.join("、")
         };
@@ -320,9 +602,16 @@ impl Sweep {
                 .collect();
             v.join("、")
         };
-        out += &format!("他現在撥到：{}\n", place(&self.at));
+        out += &format!("他現在撥到：{}\n", place(&self.here));
+        if self.covered() {
+            out += "他在玩「先猜再看」，新的曲線還蓋著：不要說出答案或數字，只幫他想會變快還是變慢、為什麼\n";
+        }
+        if self.guess.as_ref().is_some_and(|g| g.shown) {
+            out += &format!("他先猜了一條，看過答案了：{}\n", self.say(None));
+        }
         out += &match self.now() {
             Some(l) => format!("量到：{}\n", list(l)),
+            None if self.covered() => String::new(),
             None => "這個組合沒有算\n".into(),
         };
         if let (Some(w), Some(l)) = (&self.was, self.before()) {
@@ -455,6 +744,123 @@ mod tests {
         let (a, b) = s.win(Some("fall")).unwrap();
         assert!(a <= 0.1 && (0.9..=2.).contains(&b), "{a} {b}");
         assert_eq!(s.win(None), Some((0., 2.)));
+    }
+
+    /// 正式站那份（ngspice 算的 16 格）
+    fn rc() -> Sweep {
+        let s = include_str!("../tests/data/rc-charge.json");
+        Sweep::new(serde_json::from_str(s).unwrap()).unwrap()
+    }
+
+    // mutation：τ 少一個 0、輸入當成一下子跳 → 跟 ngspice 對不上，整個不給拖
+    #[test]
+    fn 拖到中間的值_跟模擬機的答案對得上() {
+        let s = rc();
+        assert!(s.smooth());
+        for r in &s.spec.runs {
+            let vals = Place::grid(r.at.clone()).vals(&s.spec);
+            let l = (s.rc.unwrap())
+                .curve(&vals, &s.spec.runs[0].curve, 1.8)
+                .unwrap();
+            assert!(l.sound());
+            for (k, ..) in ROWS {
+                let (a, b) = (l.measure.get(k).unwrap(), r.curve.measure.get(k).unwrap());
+                assert!(
+                    (a - b).abs() <= (b * 0.01).max(0.2),
+                    "{:?} {k} {a} {b}",
+                    r.at
+                );
+            }
+        }
+        let mut bad = s.spec.clone();
+        bad.runs[7].curve.signals[1].v[20] += 0.1;
+        assert!(!Sweep::new(bad).unwrap().smooth(), "差一格就不開");
+        let mut s = sweep();
+        assert!(!s.smooth() && !s.drag(0, 0.5));
+    }
+
+    // mutation：拖一路每動一下都記上一格 → 淡線一直跟著跑
+    #[test]
+    fn 拖拉桿_淡線留在按下去那格() {
+        let mut s = rc();
+        assert_eq!(
+            (s.text(0), s.slide(0).max(0.69) < 0.71),
+            ("5 kΩ".into(), true)
+        );
+        assert!(s.drag(0, 0.8) && s.drag(0, 0.85) && s.drag(0, 0.9));
+        assert_eq!(s.text(0), "7.94 kΩ");
+        assert!(!s.on(0, 3) && s.moved() && s.before() == s.curve(&[2, 2]));
+        assert!(
+            s.say(None).starts_with("電阻 5 kΩ → 7.94 kΩ："),
+            "{}",
+            s.say(None)
+        );
+        assert!(s.from().starts_with("中間的值"));
+        s.drop_knob();
+        assert!(s.set(1, 3), "電阻留在中間，電容撥一格");
+        assert!(s.now().is_some() && s.on(1, 3) && s.text(0) == "7.94 kΩ");
+        assert!(s.before().is_some_and(|b| b.load_ff == 50.));
+        assert!(s.drag(0, 1.0) && s.on(0, 3), "拖到底就是那格");
+        assert!(s.from().starts_with("這一格是 ngspice"));
+        assert_eq!(s.now(), s.curve(&[3, 3]));
+    }
+
+    // mutation：蓋著時量測、曲線、給 Natasha 的先露出來 → 不用猜了
+    #[test]
+    fn 先猜再看_猜之前什麼都不露() {
+        let mut s = rc();
+        s.guessing(true);
+        assert!(!s.covered() && s.say(None).starts_with("先撥一個旋鈕"));
+        assert!(!s.draw(0.5, 1.), "還沒撥沒東西好猜");
+        assert!(s.set(0, 3));
+        assert!(s.covered() && s.now().is_none() && s.before().is_some());
+        assert!(s.rows().iter().all(|r| r.now == "？" && r.before.is_some()));
+        let t = s.tell(9999);
+        assert!(
+            t.contains("不要說出答案") && !t.contains("這個組合沒有算"),
+            "{t}"
+        );
+        assert!(!t.contains("346.8"), "答案不能給：{t}");
+        assert!(!s.can_open());
+        let win = s.win(Some("rise")).unwrap();
+        assert!(s.draw(0.4, 0.5) && s.draw(0.571, 0.9) && s.draw(1.4, 1.7));
+        assert!(!s.draw(win.1 + 1., 1.));
+        assert!(s.set(1, 1), "還沒看就再撥：上一格還是看過的那格");
+        assert!(s.before() == s.curve(&[2, 2]));
+        s.set(1, 2);
+        s.open();
+        assert!(s.now().is_some() && !s.covered());
+        assert!(
+            s.say(None).starts_with("到一半：你猜 346 ps，真的 347 ps"),
+            "{}",
+            s.say(None)
+        );
+        assert!(
+            s.set(0, 0) && s.covered() && s.drawn().is_empty(),
+            "再撥就是下一題"
+        );
+        s.guessing(false);
+        assert!(s.now().is_some());
+    }
+
+    #[test]
+    fn 猜得準不準講得對() {
+        let mut s = rc();
+        s.guessing(true);
+        s.set(0, 3);
+        s.draw(0.3, 1.0);
+        s.draw(0.6, 1.8);
+        s.open();
+        assert!(s.say(None).contains("比你想的慢"), "{}", s.say(None));
+        s.set(0, 2);
+        s.draw(0.5, 0.2);
+        s.draw(1.0, 0.4);
+        s.open();
+        assert!(
+            s.say(None).starts_with("你畫的沒有過一半"),
+            "{}",
+            s.say(None)
+        );
     }
 
     #[test]

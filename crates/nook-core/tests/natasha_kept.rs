@@ -115,11 +115,14 @@ fn 她在寫時切到本機就停著等() {
     // api 只能從每輪的 Turn::Go 來；一輪只連一次，收尾那次也先問過
     assert!(!follow.contains("natasha_api()"), "{follow}");
     let gate = follow.find("r.natasha_turn(job)").unwrap();
-    for call in ["a.live(job)", "a.finish(job)"] {
+    for call in ["a.live(job, was.as_deref())", "a.finish(job)"] {
         assert_eq!(follow.matches(call).count(), 1);
         assert!(gate < follow.find(call).unwrap());
     }
-    assert!(follow.contains("Some(l) => a.finish(job)") && follow.contains("None => a.live(job)"));
+    assert!(
+        follow.contains("Some(l) => a.finish(job)")
+            && follow.contains("None => a.live(job, was.as_deref())")
+    );
     let tick = part("fn natasha_tick(");
     assert!(tick.contains("kept && s.speaking()") && tick.contains("s.stop()"));
     // 已經拿到的最後一段也不交給念稿：先看是不是本機，再切句子

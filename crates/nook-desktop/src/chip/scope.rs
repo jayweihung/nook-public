@@ -227,6 +227,7 @@ impl Root {
             t: l.t.clone(),
             vdd: s.spice.vdd,
             ghosts: vec![],
+            guess: vec![],
             traces: (l.signals.iter().enumerate())
                 .map(|(i, x)| ds::Trace {
                     name: x.name.clone(),

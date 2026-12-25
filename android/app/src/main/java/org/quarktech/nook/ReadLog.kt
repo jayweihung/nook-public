@@ -143,7 +143,7 @@ internal class ReadLog(private val act: NookActivity) {
             has(cur?.optJSONArray("post"), id) -> accent or (0x14 shl 24)
             else -> col(R.color.panel)
         }
-        background = act.ripple(10, act.round(10, face))
+        background = act.ripple(ROW_R, act.round(ROW_R, face))
         setPadding(dp(12), 0, dp(12), 0)
         isSelected = here
         addView(LinearLayout(act).apply {

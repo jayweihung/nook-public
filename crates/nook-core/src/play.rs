@@ -344,6 +344,14 @@ impl Play {
         false
     }
 
+    /// 給 Natasha 看的：在自己撥、撥了哪幾次、跑了沒有
+    pub fn tell(&self) -> Vec<String> {
+        let v = self.view();
+        let mut out = vec![format!("他在「自己撥」：{}", v.say)];
+        out.extend(v.pokes);
+        out
+    }
+
     pub fn view(&self) -> View {
         let (tone, say) = match (&self.bad, &self.live) {
             (Some(b), _) => (Tone::Bad, b.clone()),
@@ -460,6 +468,13 @@ mod tests {
         p.flip(1, 1, 2);
         assert_eq!(p.wire(), [[3, 0, 1]], "撥回原樣");
         assert_eq!(p.view().pokes, ["第 3 拍 允許 en 撥成 1"]);
+        assert_eq!(
+            p.tell(),
+            [
+                "他在「自己撥」：改了還沒跑：燈還是上一次的",
+                "第 3 拍 允許 en 撥成 1"
+            ]
+        );
         // 前面撥了，後面那次還是撥成它說的值
         p.flip(0, 0, 2);
         assert_eq!(p.wire(), [[1, 0, 1], [3, 0, 1]]);

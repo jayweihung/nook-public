@@ -87,6 +87,8 @@ pub(crate) struct Seat {
     pub(crate) answer_feels: Vec<Option<String>>,
     pub(crate) answer_at: usize,
     pub(crate) answering: bool,
+    /// 答案寫到哪念到哪：後面寫好的接著念；按停、換去聽別的就不接
+    pub(crate) answer_on: bool,
     pub(crate) answer_no: u64,
     /// 這張捲到哪
     pub(crate) page: ScrollHandle,
@@ -137,7 +139,9 @@ pub(crate) fn fig_view(f: &Arc<Image>, tall: f32, t: &Tokens) -> gpui_kit::Div {
         || String::from_utf8_lossy(f.bytes()).contains("nook-mermaid-");
     div()
         .when(!t.dark && !own, |d| {
-            d.bg(rgb(CHALKBOARD)).rounded(px(10.)).p(px(16.))
+            d.bg(rgb(CHALKBOARD))
+                .rounded(px(crate::ui::CARD_R))
+                .p(px(16.))
         })
         .child(fit(ImageSource::Image(f.clone()), tall))
 }
@@ -424,7 +428,7 @@ impl Root {
             sp.stop();
         }
         if let Some(s) = self.classroom.seat.as_mut() {
-            s.answering = false;
+            (s.answering, s.answer_on) = (false, false);
         }
     }
 
@@ -953,6 +957,26 @@ impl Root {
         if s.follow {
             s.page.scroll_to_bottom();
         }
+        let col = || div().flex().flex_col().gap(px(16.));
+        let left = col()
+            .children(s.end.as_ref().map(|e| end_line(e, t, cx)))
+            .child(self.board(s, slide, text, t, cx));
+        // 分兩欄時黑板自己一欄、自己捲：右邊的回答越寫越長，黑板還在原位看得到
+        let (board, talk) = if two {
+            let board = div()
+                .id(("seat-board", s.at))
+                .flex_none()
+                .w(px(text + BLEED))
+                .h_full()
+                .overflow_y_scroll()
+                .ml(px(-BLEED))
+                .pl(px(BLEED))
+                .pt(px(2.))
+                .child(left.min_h_full().pb(px(24.)));
+            (Some(board), col().children(talk).children(hand))
+        } else {
+            (None, left.children(talk).children(hand))
+        };
         // 字這欄自己捲：老師和換頁的鈕一直在原位
         let page = div()
             .id(("seat-page", s.at))
@@ -965,24 +989,18 @@ impl Root {
                     s.follow = false;
                 }
             }))
-            .ml(px(-BLEED))
-            .pl(px(BLEED))
+            .min_w_0()
+            .when(!two, |d| d.ml(px(-BLEED)).pl(px(BLEED)))
             .pt(px(2.))
             .pr(px(4.))
-            .child({
-                let col = || div().flex().flex_col().gap(px(16.));
-                let left = col()
-                    .children(s.end.as_ref().map(|e| end_line(e, t, cx)))
-                    .child(self.board(s, slide, text, t, cx));
-                let page = div().min_h_full().pb(px(24.)).flex();
-                if two {
-                    page.gap(px(24.))
-                        .child(left.flex_none().w(px(text)))
-                        .child(col().flex_1().min_w_0().children(talk).children(hand))
-                } else {
-                    page.child(left.flex_1().min_w_0().children(talk).children(hand))
-                }
-            });
+            .child(talk.min_h_full().pb(px(24.)));
+        let page = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .gap(px(24.))
+            .children(board)
+            .child(page);
         div()
             .flex_1()
             .min_h_0()
@@ -1050,7 +1068,7 @@ impl Root {
             p[k].clone()
         });
         let mut b = ui::card(t)
-            .rounded(px(14.))
+            .rounded(px(crate::ui::CARD_R))
             .bg(rgb(c.bg))
             .p(px(24.))
             .flex_grow(1.)
@@ -1156,7 +1174,7 @@ impl Root {
                 None => {
                     let asking = p.url.as_ref().is_some_and(|u| s.painting.contains(u));
                     (div().h(px(h)).flex().items_center().justify_center())
-                        .rounded(px(10.))
+                        .rounded(px(crate::ui::CARD_R))
                         .border_1()
                         .border_color(rgb(c.rule))
                         .text_size(tx(13.))
@@ -1270,7 +1288,7 @@ impl Root {
                     .id("seat-spin")
                     .flex_none()
                     .size(px(spin::SIZE))
-                    .rounded(px(10.))
+                    .rounded(px(crate::ui::CARD_R))
                     .bg(rgb(nook_draw::avatar::prop::PAPER))
                     .when(ready, |d| {
                         d.cursor_grab().on_mouse_down(

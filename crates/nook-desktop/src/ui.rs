@@ -3,25 +3,30 @@
 //! 排版照這幾條（#559）：
 //! - 間距是 4 的倍數；同一組裡 8、組和組之間 24。
 //! - 不用框線圍東西：卡片靠底色和很淡的影子浮起來，一列一列的靠間距；分隔線只用在同一張卡的列和列之間。
+//! - 圓角只有四種：卡片 12（[`CARD_R`]）、一列和鈕 8（[`R`]）、它們裡面的 6（[`R_IN`]）、膠囊。更小的只給線條和標記。
+//! - 等內容時畫出它的樣子（[`bone`]），不要一行「讀取中」；換頁淡入（[`enter`]），動的只有這兩種。
 //! - 主色只給主要的那顆鈕、選到的、讀到哪那條線。豐富的顏色留給封面、縮圖和人物。
 //! - 字重 400、500，頁名和小標題 600；小字 12 以上。
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
+use gpui_kit::component::shimmer::ShimmerText;
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::{Icon, Selectable, Sizable};
 use gpui_kit::{
-    div, hsla, point, prelude::*, rgb, rgba, Anchor, App, BoxShadow, Div, ElementId, FontWeight,
-    Hsla, Rgba, SharedString, Stateful, Window,
+    div, ease_out_quint, hsla, point, prelude::*, relative, rgb, rgba, Anchor, Animation,
+    AnimationExt, App, BoxShadow, Div, ElementId, FontWeight, Hsla, Rgba, SharedString, Stateful,
+    Window,
 };
 
 use crate::theme::{px, tx, Tokens};
 
-/// 卡片的圓角
-pub const CARD_R: f32 = 12.;
+pub use nook_draw::shape::{CARD_R, R, R_IN};
 
 /// 淡淡的一層色（選到的底、標籤底）
 pub fn tint(c: u32, a: u8) -> Rgba {
@@ -34,11 +39,16 @@ pub fn card(t: &Tokens) -> Div {
     if t.dark {
         return d;
     }
+    d.shadow(hairline(t))
+}
+
+/// 淺色卡片外面那圈很淡的邊和影子
+pub fn hairline(t: &Tokens) -> Vec<BoxShadow> {
     let fg = |a: f32| Hsla::from(rgb(t.fg)).opacity(a);
-    d.shadow(vec![
+    vec![
         BoxShadow::new(px(0.), px(0.), fg(0.07)).spread_radius(px(1.)),
         BoxShadow::new(px(0.), px(1.), fg(0.05)).blur_radius(px(3.)),
-    ])
+    ]
 }
 
 /// 滑到可以按的卡片上
@@ -64,8 +74,8 @@ pub fn well(t: &Tokens) -> Div {
         .flex_none()
         .items_center()
         .gap(px(2.))
-        .p(px(3.))
-        .rounded(px(9.))
+        .p(px(2.))
+        .rounded(px(R))
         .bg(rgb(t.hover))
 }
 
@@ -79,7 +89,7 @@ pub fn tab(
     let b = Button::new(id)
         .ghost()
         .small()
-        .rounded(ButtonRounded::Size(px(7.)))
+        .rounded(ButtonRounded::Size(px(R_IN)))
         .h(px(24.))
         .px(px(11.))
         .label(label)
@@ -93,25 +103,42 @@ pub fn tab(
     }
 }
 
-/// 篩選鈕：選到的墊一層底，沒選的只有字
+/// 篩選鈕：選到的底深一階、字清楚；沒選的淡淡一層底，折到第二行也看得出是從頭排起。
+/// 名字後面接一格空白和數字的，數字淡一點
 pub fn chip(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     on: bool,
     t: &Tokens,
 ) -> Button {
+    let label = label.into();
+    let (name, n) = match label.rsplit_once(' ') {
+        Some((a, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => {
+            (a.to_owned(), Some(n.to_owned()))
+        }
+        _ => (label.to_string(), None),
+    };
     let b = Button::new(id)
         .ghost()
         .xsmall()
         .rounded(ButtonRounded::Size(px(14.)))
         .h(px(28.))
         .px(px(12.))
-        .label(label)
-        .selected(on);
+        .accessibility_label(label)
+        .selected(on)
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(4.))
+                .text_size(tx(12.))
+                .child(name)
+                .children(n.map(|n| div().text_size(tx(11.)).opacity(0.7).child(n))),
+        );
     if on {
         b.bg(rgb(t.sel)).text_color(rgb(t.fg))
     } else {
-        b.text_color(rgb(t.muted))
+        b.bg(tint(t.hover, 0x99)).text_color(rgb(t.muted))
     }
 }
 
@@ -186,6 +213,43 @@ pub fn empty(
         }))
 }
 
+/// 等內容時的一塊灰：慢慢一明一暗（系統關掉動畫就不動）
+pub fn bone() -> Skeleton {
+    Skeleton::new().rounded(px(R_IN))
+}
+
+/// 等回答的那一行字：光慢慢掃過去，看得出還在處理（系統關掉動畫就不動）。`id` 固定，秒數變了不會重來
+pub fn waiting(id: impl Into<ElementId>, line: String, t: &Tokens) -> Div {
+    div()
+        .text_size(tx(14.))
+        .text_color(rgb(t.muted))
+        .child(ShimmerText::new(line).id(id))
+}
+
+/// 等一段字：幾行長短不一的灰
+pub fn bones(lines: usize) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.))
+        .children((0..lines).map(|i| bone().h(px(12.)).w(relative([0.7, 0.9, 0.5][i % 3]))))
+}
+
+/// 等一格一格的卡片：`cols` 欄、`n` 張、每張 `h` 高
+pub fn bone_cards(cols: u16, n: usize, h: f32) -> Div {
+    (div().grid().grid_cols(cols).gap(px(12.)))
+        .children((0..n).map(|_| bone().h(px(h)).rounded(px(CARD_R))))
+}
+
+/// 換到這一頁時淡入（系統關掉動畫就直接出現）。`id` 一頁一個：同一頁重畫不會再淡一次
+pub fn enter(id: impl Into<ElementId>, page: impl IntoElement) -> impl IntoElement {
+    (div().flex_1().min_h_0().flex().flex_col().child(page)).with_animation(
+        id,
+        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+        |d, k| d.opacity(k),
+    )
+}
+
 /// 可以按的一列：沒有框，滑到才墊一層底。放它的清單往左右各讓 12，字才跟標題對齊
 pub fn row(id: impl Into<ElementId>, t: &Tokens) -> Stateful<Div> {
     let hover = rgb(t.hover);
@@ -193,7 +257,7 @@ pub fn row(id: impl Into<ElementId>, t: &Tokens) -> Stateful<Div> {
         .id(id)
         .flex_none()
         .p(px(12.))
-        .rounded(px(10.))
+        .rounded(px(R))
         .hover(move |s| s.bg(hover))
 }
 
@@ -222,7 +286,7 @@ pub fn notes(t: &Tokens) -> Div {
         .self_start()
         .max_w_full()
         .py(px(4.))
-        .rounded(px(10.))
+        .rounded(px(R))
         .bg(rgb(t.hover))
 }
 
@@ -311,7 +375,7 @@ pub fn alert(s: impl Into<SharedString>, t: &Tokens) -> Div {
         .gap(px(8.))
         .px(px(12.))
         .py(px(8.))
-        .rounded(px(8.))
+        .rounded(px(R))
         .bg(tint(t.warn, 0x1a))
         .text_size(tx(13.))
         .child(
@@ -331,15 +395,36 @@ pub fn sort_menu(
     pick: impl Fn(usize, &mut Window, &mut App) + 'static,
     t: &Tokens,
 ) -> impl IntoElement {
+    pick_menu(
+        id,
+        Lucide::ArrowDownWideNarrow,
+        "換排序",
+        labels,
+        on,
+        pick,
+        t,
+    )
+}
+
+/// 選一個的選單鈕：鈕上寫現在選的，選項多、放不成一排時用
+pub fn pick_menu(
+    id: &'static str,
+    icon: Lucide,
+    tip: &'static str,
+    labels: Vec<impl Into<SharedString>>,
+    on: usize,
+    pick: impl Fn(usize, &mut Window, &mut App) + 'static,
+    t: &Tokens,
+) -> impl IntoElement {
     let pick = Rc::new(pick);
     let labels: Vec<SharedString> = labels.into_iter().map(Into::into).collect();
     Button::new(id)
         .ghost()
         .small()
-        .icon(Lucide::ArrowDownWideNarrow)
+        .icon(icon)
         .label(labels.get(on).cloned().unwrap_or_default())
         .dropdown_caret(true)
-        .tooltip("換排序")
+        .tooltip(tip)
         .text_color(rgb(t.muted))
         .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
             for (i, label) in labels.iter().enumerate() {

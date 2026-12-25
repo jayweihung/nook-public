@@ -321,7 +321,7 @@ impl Root {
             .flex_col()
             .gap(px(16.))
             .bg(rgb(t.card))
-            .rounded(px(16.))
+            .rounded(px(crate::ui::CARD_R))
             .shadow_lg()
             // 點面板裡面不要關
             .on_click(|_, _, cx| cx.stop_propagation())

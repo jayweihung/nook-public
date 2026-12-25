@@ -1682,7 +1682,12 @@ impl Root {
             ),
             (None, _) => body.child(
                 self.late("class", t, cx, Self::load_classroom)
-                    .unwrap_or_else(|| div().text_color(rgb(t.muted)).child("讀取中…")),
+                    // 還沒拿到：照這頁的樣子，先一張大的、再兩欄小的
+                    .unwrap_or_else(|| {
+                        (div().flex().flex_col().gap(px(12.)))
+                            .child(ui::bone_cards(1, 1, 128.))
+                            .child(ui::bone_cards(2, 4, 112.))
+                    }),
             ),
             // 要你動手的放最上面：放在老師那裡要往下捲才看得到
             (Some(roster), None) => body
@@ -1722,6 +1727,7 @@ impl Root {
             .track_scroll(&c.page)
             .mx(px(-BLEED))
             .px(px(BLEED))
+            .pt(px(1.)) // 第一張卡的上緣線不被捲動區切掉
             .child(crate::media::width_probe(c.width.clone()))
             .child(body)
             .into_any_element()
@@ -2204,7 +2210,8 @@ impl Root {
         } else {
             &[]
         };
-        let shown = if c.suggested_all { list.len() } else { FEW };
+        // 名單平常收著：這頁的主角是底下的課
+        let shown = if c.suggested_all { list.len() } else { 0 };
         let rows = list.iter().take(shown).map(|b| {
             let who = (roster.tutors.get(&b.tutor)).map_or(&b.tutor, |x| &x.topic);
             div()
@@ -2220,10 +2227,23 @@ impl Root {
             tutor_books::SEARCH_ALL_HINT
         };
         let line = |s: SharedString, c| small(s, c).text_size(tx(13.));
-        let keys = (div().flex().flex_wrap().items_center().gap(px(8.)))
+        let keys = (div().flex().flex_none().items_center().gap(px(4.)))
+            .children((!list.is_empty()).then(|| {
+                Button::new("class-find-more")
+                    .ghost()
+                    .small()
+                    .label(if c.suggested_all {
+                        "收起"
+                    } else {
+                        "看名單"
+                    })
+                    .on_click(cx.listener(|r, _, _, cx| {
+                        r.classroom.suggested_all = !r.classroom.suggested_all;
+                        cx.notify();
+                    }))
+            }))
             .children(head.is_some().then(|| {
                 Button::new("class-find")
-                    .primary()
                     .small()
                     .label("全部開始找檔")
                     .disabled(c.finding)
@@ -2238,28 +2258,44 @@ impl Root {
                 )
             }));
         Some(
-            div()
+            ui::card(t)
+                .p(px(16.))
                 .flex()
                 .flex_col()
-                .gap(px(6.))
-                .child(ui::heading(
-                    head.clone().unwrap_or_else(|| "老師建議的書".into()),
-                ))
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            Icon::new(Lucide::BookOpenText)
+                                .size(px(18.))
+                                .flex_none()
+                                .text_color(rgb(t.muted)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(200.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div().font_weight(FontWeight::MEDIUM).child(
+                                        head.clone().unwrap_or_else(|| "老師建議的書".into()),
+                                    ),
+                                )
+                                .children(head.is_some().then(|| line(hint.into(), t.muted))),
+                        )
+                        .child(keys),
+                )
                 .children(
                     (c.found.iter())
                         .map(|(s, ok)| line(s.clone(), if *ok { t.ok } else { t.warn })),
                 )
                 .children(rows)
-                .children(
-                    more("class-find-more", list.len(), c.suggested_all).map(|b| {
-                        b.on_click(cx.listener(|r, _, _, cx| {
-                            r.classroom.suggested_all = !r.classroom.suggested_all;
-                            cx.notify();
-                        }))
-                    }),
-                )
-                .children(head.is_some().then(|| line(hint.into(), t.muted)))
-                .child(keys)
                 .into_any_element(),
         )
     }
@@ -2373,7 +2409,7 @@ impl Root {
                 .into_any_element(),
             (None, _) => self
                 .late("syllabus", t, cx, Self::load_map)
-                .unwrap_or_else(|| div().text_color(rgb(t.muted)).child("讀取中…"))
+                .unwrap_or_else(|| ui::bones(4))
                 .into_any_element(),
             (Some((_, s)), None) => match self.course_map() {
                 Some((a, m)) => div()

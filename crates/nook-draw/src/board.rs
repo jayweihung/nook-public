@@ -45,6 +45,8 @@ enum Bit {
 
 /// 一個零件最多畫幾位（再多的高位不畫）
 const MAX_BITS: usize = 64;
+use crate::shape::R;
+
 const PAD: f64 = 8.0;
 const GAP: f64 = 12.0;
 const NAME_H: f64 = 18.0;
@@ -350,11 +352,11 @@ fn seven(out: &mut Vec<Prim>, cx: f64, top: f64, states: &[Bit], c: &WaveColors)
 fn traffic(out: &mut Vec<Prim>, cx: f64, top: f64, states: &[Bit], c: &WaveColors) {
     let col = &c.c;
     out.push(Prim::Fill {
-        path: pill(cx - 16.0, top, 32.0, 86.0, 10.0),
+        path: pill(cx - 16.0, top, 32.0, 86.0, R as f64),
         color: css(mix(col.bg, col.fg, 0.08)),
     });
     out.push(outline(
-        pill(cx - 16.0, top, 32.0, 86.0, 10.0),
+        pill(cx - 16.0, top, 32.0, 86.0, R as f64),
         col.line,
         false,
     ));
@@ -392,6 +394,12 @@ impl Board {
             tall = tall.max(ch);
         }
         (cells, y + tall + PAD)
+    }
+
+    /// 全部排成一排要多寬
+    pub fn width(&self) -> f64 {
+        let cell = |p: &Part| size(p.kind, p.states().len(), f64::INFINITY).0 + GAP;
+        2.0 * PAD - GAP + self.parts.iter().map(cell).sum::<f64>()
     }
 
     /// 這個寬度下整塊板子多高

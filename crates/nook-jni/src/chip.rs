@@ -17,15 +17,17 @@ use nook_core::api::Client;
 use nook_core::board as cb;
 use nook_core::chip_text;
 use nook_core::eda::{self, ExBrowse, ExQuery, Example, Tok, EX_PAGE};
+use nook_core::fsm::Machine;
 use nook_core::gds::Layout;
 use nook_core::journey::Drill;
+use nook_core::natasha::Doing;
 use nook_core::natasha::{design_query, ChipAt};
 use nook_core::sch::SchView;
 use nook_core::wave::{self as cw, Module, Radix, Scale, SigId, Wave};
-use nook_draw::board as db;
 use nook_draw::chip_theme;
 use nook_draw::wave as dw;
 use nook_draw::wiki_chart::EstMeasurer;
+use nook_draw::{bench, board as db, fsm as df};
 use qt_chart::render::svg::{svg, Layer};
 use qt_chart::render::Prim;
 use serde_json::{json, Value};
@@ -49,9 +51,6 @@ static STATE: Mutex<Chip> = Mutex::new(Chip {
 static ROUND: AtomicU64 = AtomicU64::new(0);
 /// 登出一次加 1：拿清單到一半登出，回來就丟掉
 static LOGIN: AtomicU64 = AtomicU64::new(0);
-
-/// 一次最多勾幾條（預設勾的）
-const FIRST_PICK: usize = 8;
 
 struct Chip {
     /// 範例清單；None 是還沒拿過
@@ -98,8 +97,10 @@ struct Opened {
     shown: Option<(dw::WaveView, f64, f64)>,
     /// 會亮的板子（#1147，跟電腦版同一套配法）；接不出來是空的
     slots: Vec<cb::Slot>,
-    /// 上次畫的板子和寬（點的時候看點到哪個零件）
-    board: Option<(db::Board, f64)>,
+    /// 狀態圖（#1121）；範例沒給、這個檔接不上是 None
+    machine: Option<Machine>,
+    /// 上次畫的板子和寬（點的時候看點到哪個零件、哪個狀態）
+    board: Option<(bench::Bench, f64)>,
 }
 
 impl Opened {
@@ -487,7 +488,12 @@ fn remember(x: Example) {
 pub fn open_example(id: &str, file: i64) -> Value {
     journey::drill_do("lab-off", 0.);
     let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
-    unless_stale(round, open_in(id, file, round))
+    let v = unless_stale(round, open_in(id, file, round));
+    let mut g = lock(&STATE);
+    if file < 0 && v["kind"] == "later" && sweep::instead(&mut g, id) {
+        return view_of(&mut g);
+    }
+    v
 }
 
 /// 開範例 `id` 的動手題（#1147；`lab` 是指定哪一題）：要看的波形開著就留著，沒開就下載、打開；答完的停在那一刻（連網、讀檔）
@@ -603,7 +609,7 @@ fn open_in(id: &str, file: i64, round: u64) -> Value {
         },
         Err(e) => return fail(e),
     };
-    let body = load(&path, ex.board.as_ref());
+    let body = load(&path, Some(&ex));
     let id = ex.id.clone();
     remember(ex);
     let mut g = lock(&STATE);
@@ -638,8 +644,8 @@ fn later(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// 照副檔名讀檔；`spec` 是範例自己寫的板子
-fn load(path: &Path, spec: Option<&cb::Spec>) -> Result<Body, String> {
+/// 照副檔名讀檔；板子、狀態圖照範例 `ex` 說的接
+fn load(path: &Path, ex: Option<&Example>) -> Result<Body, String> {
     if let Some(why) = later(path) {
         return Ok(Body::Later(why));
     }
@@ -649,13 +655,13 @@ fn load(path: &Path, spec: Option<&cb::Spec>) -> Result<Body, String> {
         .unwrap_or_default();
     match kind_of(&name) {
         "wave" => {
-            let w = Wave::open(path).map_err(|e| format!("{name}：{e}"))?;
+            let mut w = Wave::open(path).map_err(|e| format!("{name}：{e}"))?;
             let (tree, range, scale) = (w.tree().to_vec(), w.range(), w.scale());
-            // 先勾最上層有訊號的模組前 8 個（跟電腦版一樣）
-            let picked = (tree.iter().find(|m| !m.signals.is_empty()))
-                .map(|m| m.signals.iter().take(FIRST_PICK).map(|s| s.id).collect())
-                .unwrap_or_default();
-            let slots = cb::slots(&w, &name, spec);
+            let board = ex.and_then(|x| x.board_for(&name));
+            let slots = cb::slots(&w, &name, board.as_ref());
+            let machine =
+                (ex.and_then(|x| x.fsm_for(&name))).and_then(|f| Machine::load(&mut w, &name, &f));
+            let picked = cb::first_rows(&w, &slots);
             Ok(Body::Wave(Box::new(Opened {
                 wave: w,
                 tree,
@@ -668,6 +674,7 @@ fn load(path: &Path, spec: Option<&cb::Spec>) -> Result<Body, String> {
                 top: 0,
                 shown: None,
                 slots,
+                machine,
                 board: None,
             })))
         }
@@ -725,6 +732,26 @@ pub(crate) fn place() -> Option<(String, String)> {
     let id = d.ex.as_deref()?;
     let ex = g.full.iter().find(|e| e.id == id)?;
     Some((ex.seen_name().into_owned(), file))
+}
+
+/// 開著的檔上面在做什麼，和給 Natasha 看的那幾行：動手題、改數值、自己撥。沒開檔是 None
+pub(crate) fn doing() -> Option<(Doing, Vec<String>)> {
+    let g = lock(&STATE);
+    let d = g.doc.as_ref()?;
+    let file = d.path.file_name()?.to_string_lossy();
+    if let Some(x) = d.ex.as_deref().and_then(|ex| journey::drill_say(ex, &file)) {
+        return Some(x);
+    }
+    if g.sweep.as_ref().and_then(|p| p.over(d)).is_some() {
+        return Some((Doing::Sweep, vec![]));
+    }
+    let play = g.play.as_ref().and_then(|p| p.on(&d.path));
+    let (doing, mut say) = play.map_or((Doing::Look, vec![]), |p| (Doing::Play, p.tell()));
+    if let Body::Wave(o) = &d.body {
+        let at = o.cursor.unwrap_or(o.range.0);
+        say.extend((o.machine.as_ref()).map(|m| format!("狀態圖：{}", m.say(at))));
+    }
+    Some((doing, say))
 }
 
 /// 給 Natasha 的設計名（`seen_name`）是 `seen` 的範例標題：「在聊：…」寫範例名不寫代號（同電腦版 chip_example_title）
@@ -876,7 +903,13 @@ fn wave_json(o: &Opened) -> Value {
         "rows": o.picked.len(),
         "top": o.top,
         // 板子上有哪些零件；空的就沒有板子
-        "board": o.slots.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        "board": (o.slots.iter().map(|s| s.name.as_str()))
+            .chain(o.machine.iter().map(|_| "狀態圖"))
+            .collect::<Vec<_>>(),
+        // 狀態圖下面那一行：現在在哪、怎麼來的、接下來等什麼
+        "state": o.machine.as_ref().map(|m| m.say(o.cursor.unwrap_or(o.range.0))),
+        // 現在的狀態在上次畫的那張板子上從多高到多高：板子要捲的時候捲到看得見
+        "stateAt": o.board.as_ref().and_then(|(b, w)| b.now_span(*w)).map(|s| [s.0, s.1]),
         "modules": o.tree.iter().filter(|m| !m.signals.is_empty()).map(|m| json!({
             "path": m.path,
             "signals": m.signals.iter().map(|s| json!({
@@ -918,19 +951,50 @@ pub fn wave_png(w: f64, h: f64, dpr: f64) -> Option<Vec<u8>> {
     png(w, h, dpr, &prims)
 }
 
+fn states(m: &Machine, t: u64) -> bench::States {
+    let now = m.at(t);
+    bench::States {
+        fsm: df::Fsm {
+            states: (m.states.iter())
+                .map(|s| df::State {
+                    name: s.name.clone(),
+                    note: s.note.clone(),
+                })
+                .collect(),
+            edges: (m.edges.iter())
+                .map(|e| df::Edge {
+                    from: e.0,
+                    to: e.1,
+                    when: e.2.clone(),
+                })
+                .collect(),
+        },
+        now: now.state,
+        edge: now.edge,
+        seen: now.seen,
+    }
+}
+
 /// 圖元 → 晶片頁底色的 PNG
 pub(crate) fn png(w: f64, h: f64, dpr: f64, prims: &[Prim]) -> Option<Vec<u8>> {
+    png_layers(w, h, dpr, &[((0.0, 0.0), prims)])
+}
+
+/// 同上，好幾塊疊在一起：(左上角, 圖元)
+fn png_layers(w: f64, h: f64, dpr: f64, at: &[((f64, f64), &[Prim])]) -> Option<Vec<u8>> {
     let bg = format!("#{:06x}", chip_theme::COLORS.bg);
     let s = svg(
         w,
         h,
         1.0,
         &bg,
-        &[Layer {
-            origin: (0.0, 0.0),
-            clip: (0.0, 0.0, w, h),
-            prims,
-        }],
+        &(at.iter())
+            .map(|&(origin, prims)| Layer {
+                origin,
+                clip: (0.0, 0.0, w, h),
+                prims,
+            })
+            .collect::<Vec<_>>(),
     );
     let (pw, ph) = ((w * dpr).round() as u32, (h * dpr).round() as u32);
     std::panic::catch_unwind(|| crate::lesson::raster(&s, pw, ph))
@@ -950,7 +1014,7 @@ pub fn board_png(w: f64, dpr: f64) -> Option<Vec<u8>> {
     let Body::Wave(o) = &mut d.body else {
         return None;
     };
-    if o.slots.is_empty() {
+    if o.slots.is_empty() && o.machine.is_none() {
         return None;
     }
     let t = o.cursor.unwrap_or(o.range.0);
@@ -978,11 +1042,16 @@ pub fn board_png(w: f64, dpr: f64) -> Option<Vec<u8>> {
     if let Some(p) = on {
         play::switches(p, o, t, &mut parts);
     }
-    let b = db::Board { parts };
-    let (h, prims) = (b.height(w), b.prims(w, &chip_theme::WAVE, &EstMeasurer));
+    let b = bench::Bench {
+        board: db::Board { parts },
+        states: o.machine.as_ref().map(|m| states(m, t)),
+    };
+    let h = b.height(w, &EstMeasurer);
+    let layers = b.layers(w, &chip_theme::WAVE, &EstMeasurer);
     o.board = Some((b, w));
     drop(g);
-    png(w, h, dpr, &prims)
+    let layers: Vec<_> = (layers.iter()).map(|(at, p)| (*at, p.as_slice())).collect();
+    png_layers(w, h, dpr, &layers)
 }
 
 /// 操作（不連網，讀檔的只有載入新勾的訊號）：
@@ -1087,7 +1156,7 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
         }
         "board-edge" | "board-play" => {
             let from = o.cursor.unwrap_or(o.range.0);
-            let ids = cb::ids(&o.slots);
+            let ids = cb::ids(&o.slots, o.machine.as_ref());
             let got = if what == "board-play" {
                 cb::play(&mut o.wave, &ids, from, o.range)
             } else {
@@ -1126,6 +1195,20 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
         }
         "board-tap" => {
             let hit = o.board.as_ref().and_then(|(d, w)| d.hit(*w, a, b));
+            // 點狀態：跳到下一次走進去的那一刻
+            if let (Some(bench::Hit::State(i)), Some(m)) = (hit, &o.machine) {
+                match m.enter(i, o.cursor.unwrap_or(o.range.0)) {
+                    Some(t) => {
+                        o.cursor = Some(t);
+                        o.win = cw::show(o.win, t, o.range);
+                    }
+                    None => note = Some(format!("這段波形沒走進「{}」", m.states[i].name)),
+                }
+            }
+            let hit = match hit {
+                Some(bench::Hit::Part(i, bit)) => Some((i, bit)),
+                _ => None,
+            };
             let input = hit.and_then(|(i, bit)| Some((o.slots.get(i)?, bit?)));
             if let (Some(p), Some((s, bit))) = (play, input) {
                 if let Some(i) = p.input(&o.tree, s) {
@@ -1551,7 +1634,10 @@ b11 c
             let (b, w) = o.board.as_ref().unwrap();
             let hit = (0..90).find_map(|y| {
                 (0..360)
-                    .find(|&x| b.hit(*w, x.into(), y.into()).is_some_and(|h| h.0 == 0))
+                    .find(|&x| {
+                        b.hit(*w, x.into(), y.into())
+                            .is_some_and(|h| matches!(h, bench::Hit::Part(0, _)))
+                    })
                     .map(|x| (x, y))
             });
             let (x, y) = hit.unwrap();
@@ -1560,6 +1646,62 @@ b11 c
         act("board-tap", x.into(), y.into());
         if let Some(Body::Wave(o)) = lock(&STATE).doc.as_ref().map(|d| &d.body) {
             assert_eq!((o.sel, &o.picked), (Some(go), &vec![go]));
+        }
+        forget();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // mutation：點狀態不動游標 → 還是 None；自己撥的波形不換訊號名 → state 是 null；doing 沒帶 → 那一行不見
+    #[test]
+    fn 狀態圖_點狀態跳過去_那一行跟著換_自己撥的也有() {
+        let _g = crate::test_global();
+        forget();
+        let dir = std::env::temp_dir().join(format!("nook-fsm-jni-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ex: Example = serde_json::from_value(json!({
+            "id": "lamp", "title": "燈", "files": [{"name": "lamp_tb.vcd"}],
+            "fsm": {"wave": "lamp_tb.vcd", "sig": "tb.u.go",
+                "states": [{"v": 0, "name": "關"}, {"v": 1, "name": "開", "note": "燈亮"}],
+                "edges": [{"from": 0, "to": 1, "when": "撥上去"}]},
+            "play": {"design": "lamp", "step": 5, "inputs": [{"sig": "tb.go", "name": "go", "width": 1, "init": 0}]}
+        }))
+        .unwrap();
+        lock(&STATE).full = vec![ex.clone()];
+        for name in ["lamp_tb.vcd", "wave.vcd"] {
+            let path = dir.join(name);
+            std::fs::write(&path, LAMP).unwrap();
+            let body = load(&path, Some(&ex)).unwrap();
+            lock(&STATE).doc = Some(Doc {
+                ex: Some("lamp".into()),
+                path,
+                body,
+            });
+            let v = view();
+            assert_eq!(v["wave"]["state"], "現在在「關」；接著去「開」：撥上去");
+            assert!(v["wave"]["board"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("狀態圖")));
+            assert_eq!(&board_png(360., 1.).unwrap()[1..4], b"PNG");
+            let (x, y) = {
+                let g = lock(&STATE);
+                let Some(Body::Wave(o)) = g.doc.as_ref().map(|d| &d.body) else {
+                    panic!("不是波形");
+                };
+                let (b, w) = o.board.as_ref().unwrap();
+                (0..500)
+                    .flat_map(|y| (0..360).map(move |x| (f64::from(x), f64::from(y))))
+                    .find(|&(x, y)| b.hit(*w, x, y) == Some(bench::Hit::State(1)))
+                    .unwrap()
+            };
+            let v = act("board-tap", x, y);
+            assert_eq!(v["wave"]["cursor"], "10 ns");
+            assert!(v["wave"]["state"]
+                .as_str()
+                .unwrap()
+                .starts_with("現在在「開」（燈亮），剛從「關」過來：撥上去"));
+            let (_, say) = doing().unwrap();
+            assert!(say.iter().any(|s| s.starts_with("狀態圖：現在在「開」")));
         }
         forget();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1583,7 +1725,7 @@ b11 c
             "play": {"design": "lamp", "step": 5, "inputs": [{"sig": "tb.go", "name": "開關 go", "width": 1, "init": 0}]}
         }))
         .unwrap();
-        let body = load(&path, ex.board.as_ref()).unwrap();
+        let body = load(&path, Some(&ex)).unwrap();
         {
             let mut g = lock(&STATE);
             g.full = vec![ex];
@@ -1643,7 +1785,7 @@ b11 c
                 .flat_map(|y| (0..360).map(move |x| (f64::from(x), f64::from(y))))
                 .find(|&(x, y)| {
                     b.hit(*w, x, y)
-                        .is_some_and(|h| h.0 == part && h.1.is_some())
+                        .is_some_and(|h| matches!(h, bench::Hit::Part(p, Some(_)) if p == part))
                 })
                 .unwrap()
         };
@@ -1750,6 +1892,9 @@ b11 c
         assert_eq!(v["wave"]["cursor"], "20 ns");
         assert_eq!(v["drill"]["lab"]["options"][0]["mark"], true);
         assert!(v["drill"]["ask"].as_str().unwrap().contains("我答「會」"));
+        let (what, say) = doing().unwrap();
+        assert_eq!(what, Doing::Told);
+        assert!(say.iter().any(|l| l.starts_with("他答「會」")));
 
         let d = &act("lab-go", 1., 0.)["drill"];
         assert_eq!(
@@ -1757,6 +1902,7 @@ b11 c
             (&json!("a\nb"), &json!(false))
         );
         assert!(act("lab-off", 0., 0.)["drill"].is_null());
+        assert_eq!(doing(), Some((Doing::Look, vec![])));
         assert_eq!(
             open_labs("lamp", None)["drill"]["place"],
             "第 2／2 題",

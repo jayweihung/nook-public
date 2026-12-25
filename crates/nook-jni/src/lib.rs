@@ -21,7 +21,7 @@ use nook_core::api::{
 use nook_core::cache::{BookCache, BookKind};
 use nook_core::look::{self, Look};
 use nook_core::place::{self, Keep};
-use nook_core::reader::{self, At, BookReply, Msg, NoteChange};
+use nook_core::reader::{self, At, BookReply, Msg, NoteChange, Start};
 use nook_core::shelf::{self, Filter, Sort};
 use serde_json::{json, Value};
 
@@ -456,7 +456,14 @@ pub fn open_book(id: i64, kind: &str, from: Option<&str>) -> Value {
     if let Err(e) = fetch(&api, cache, id, kind) {
         return e;
     }
-    let (at, keep, lost) = place::open(&api, cache, id, kind);
+    let Start {
+        at,
+        keep,
+        lost,
+        notes,
+        marks,
+        missing,
+    } = reader::start(&api, cache, id, kind);
     let jump = from
         .and_then(reader::location_at)
         .filter(|(k, _)| *k == kind)
@@ -471,14 +478,11 @@ pub fn open_book(id: i64, kind: &str, from: Option<&str>) -> Value {
         (keep, lost)
     };
     let at = jump.or(at);
-    let notes = api.annotations(id as i64);
-    let marks = api.bookmarks(id as i64);
-    let missing = reader::missing(notes.as_ref().err(), marks.as_ref().err());
     let said: Vec<String> = lost.into_iter().chain(missing.clone()).collect();
     *open() = Some(Open {
         id,
-        notes: notes.unwrap_or_default(),
-        marks: marks.unwrap_or_default(),
+        notes,
+        marks,
         unsent: None,
         keep,
         missing,
@@ -527,7 +531,7 @@ pub fn message(body: &str) -> Option<Value> {
         Msg::Progress(at, pct, jump) => {
             let page = match at {
                 At::Page(p) => Some(p),
-                _ => None,
+                At::Cfi(_) => None,
             };
             book.at = Some(at.clone());
             let keep = book.keep.take(jump);
@@ -536,7 +540,8 @@ pub fn message(body: &str) -> Option<Value> {
                 book.unsent = Some((at, pct));
             }
             drop(g);
-            match page.and_then(|p| links_js(Some(p))) {
+            // EPUB 是全本一次；開書那次沒拿到的，翻頁再試
+            match links_js(page) {
                 Some(js) => json!({ "later": true, "eval": js }),
                 None => json!({ "later": true }),
             }
@@ -1773,6 +1778,12 @@ mod tests {
                 "Content-Type: application/json\r\n",
                 r#"{"links":[{"q":"原句","refs":[{"page":"w/e","title":"E","claim":"c"}],"page":null}]}"#,
             ),
+            // 頁邊標記沒拿到，翻頁再試
+            ("Content-Type: application/json\r\n", "壞掉"),
+            (
+                "Content-Type: application/json\r\n",
+                r#"{"links":[{"q":"再試","refs":[{"page":"w/again","title":"E","claim":"c"}],"page":null}]}"#,
+            ),
             // 送位置前先問別台讀到哪
             (
                 "Content-Type: application/json\r\n",
@@ -1780,8 +1791,18 @@ mod tests {
             ),
         ];
         let srv = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            for (h, body) in replies {
+            // 開書的三支同時問，誰先到不一定：照路徑回，記在它那一格
+            let mut left: Vec<(usize, &str, &str)> = (replies.iter().enumerate())
+                .map(|(i, (h, b))| (i, *h, *b))
+                .collect();
+            let want = |i: usize| match i {
+                1 | 13 => "/progress ",
+                2 | 14 => "/annotations ",
+                3 | 15 => "/bookmarks ",
+                _ => "",
+            };
+            let mut seen = vec![String::new(); left.len()];
+            while !left.is_empty() {
                 let (s, _) = l.accept().unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut first = String::new();
@@ -1807,11 +1828,9 @@ mod tests {
                 }
                 let mut b = vec![0; len];
                 r.read_exact(&mut b).unwrap();
-                seen.push(format!(
-                    "{}{}",
-                    first.trim_end(),
-                    String::from_utf8(b).unwrap()
-                ));
+                let at = left.iter().position(|(i, ..)| first.contains(want(*i)));
+                let (i, h, body) = left.remove(at.unwrap());
+                seen[i] = format!("{}{}", first.trim_end(), String::from_utf8(b).unwrap());
                 let mut s = s;
                 write!(
                     s,
@@ -1983,6 +2002,12 @@ mod tests {
             ) && js.contains("w/e"),
             "{js}"
         );
+        // 頁邊標記那次沒拿到：翻頁再試，拿到就不再問
+        open().as_mut().unwrap().linked.clear();
+        let turn = || message(r#"{"kind":"progress","cfi":"epubcfi(/6/2)"}"#).unwrap();
+        assert!(turn()["eval"].is_null());
+        assert!(turn()["eval"].as_str().unwrap().contains("w/again"));
+        assert!(turn()["eval"].is_null());
         // 送的時候才知道別台讀到更後面：說一聲，這次翻的不存；重建後是現在這頁，不是別台那頁
         message(r#"{"kind":"progress","cfi":"epubcfi(/6/2)"}"#).unwrap();
         assert_eq!(book_from("x"), None);

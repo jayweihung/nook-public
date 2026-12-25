@@ -27,6 +27,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
 import android.net.Uri
@@ -255,6 +256,14 @@ class NookActivity : Activity() {
     private var natUnsent: Triple<String, String, List<Pictures.Shot>>? = null
     private val pictures by lazy { Pictures(this, ::natFill, { natNote = it; natFill() }) { if (natNote == Pictures.FITTING) { natNote = null; natFill() } } }
     private var natPartial = ""
+    /** 邊寫邊出字：natPartial 已經顯示到第幾個 byte、畫出來的字、都出來了沒 */
+    private var natShown = 0
+    private var natTyped = ""
+    private var natCaught = true
+    /** 還沒有字時寫的：她在做什麼（null：剛送出）、照原樣寫不數秒（額度暫停）、這句什麼時候送的 */
+    private var natDoing: String? = null
+    private var natHeld = false
+    private var natAsked = 0L
     private var natLooking: String? = null
     // 這三個人物的畫圖執行緒也會讀
     @Volatile private var natJob = -1L
@@ -352,6 +361,8 @@ class NookActivity : Activity() {
     private val natRich = mutableMapOf<Int, Pair<String, Rich>>()
     /** 寫到一半的那則泡泡：只多了字就只重排它 */
     private var natLive: LinearLayout? = null
+    /** 還沒有字時那一行（[natWaiting]） */
+    private var natWait: TextView? = null
     /** 標著的：第幾則、哪一段；變了才重標 */
     private var natMarked: Pair<Int, Pair<Int, Int>>? = null
     /** 使用者自己捲走了：不再拉回最新一句或正在念的那句，問新的、點上下句才回去 */
@@ -463,7 +474,7 @@ class NookActivity : Activity() {
     private var vocCount: TextView? = null
     private val vocAdapter = WordAdapter()
     private val vocHead by lazy { LinearLayout(this).apply { orientation = LinearLayout.VERTICAL } }
-    /** 一排幾個字：寬 160dp、間隔 12dp 放得下幾個 */
+    /** 一排幾個字：寬 200dp、間隔 20dp 放得下幾個 */
     private var vocCols = 1
     private val vocList by lazy {
         ListView(this).apply {
@@ -472,7 +483,7 @@ class NookActivity : Activity() {
             addHeaderView(vocHead, null, false)
             adapter = vocAdapter
             addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
-                val n = maxOf(1, (r - l - dp(32) + dp(12)) / dp(160 + 12))
+                val n = maxOf(1, (r - l - dp(32) + dp(20)) / dp(200 + 20))
                 if (n != vocCols) { vocCols = n; post { vocAdapter.notifyDataSetChanged() } }
             }
         }
@@ -697,14 +708,14 @@ class NookActivity : Activity() {
         }
         set(wikiFont())
         pct.setOnClickListener { set(100) }
-        pct.background = ripple(12)
+        pct.background = ripple(ROW_R)
         fun step(s: String, d: Int, told: String) = text(s, 16f, col(R.color.fg), true).apply {
-            gravity = Gravity.CENTER; contentDescription = told; background = ripple(12)
+            gravity = Gravity.CENTER; contentDescription = told; background = ripple(ROW_R)
             setOnClickListener { set(wikiFont() + d) }
         }
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(6), dp(4), dp(6), dp(4))
-            background = round(16, tone("card"))
+            background = round(CARD_R, tone("card"))
             addView(step("A−", -10, "字小一點"), LinearLayout.LayoutParams(dp(48), dp(48)))
             addView(pct)
             addView(step("A+", 10, "字大一點"), LinearLayout.LayoutParams(dp(48), dp(48)))
@@ -962,12 +973,17 @@ class NookActivity : Activity() {
     internal fun say(key: String, s: String, quiet: Boolean = false, again: (() -> Unit)?): View = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         val line = text(s, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }
-        addView(line)
+        val bone = if (s == "載入中…" || s == "讀取中…") bones(s) else null
+        addView(bone ?: line)
         fun retry() { again?.let { a -> addView(button("再試一次", false) { a() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins(dp(8), 0, dp(8), dp(4)) }) } }
         if (BAD.any(s::startsWith)) return@apply retry()
         if (!s.endsWith("中…")) return@apply
         if (quiet) visibility = View.GONE
-        val late = { line.text = "比平常久，還在讀取…"; visibility = View.VISIBLE; retry() }
+        val late = {
+            line.text = "比平常久，還在讀取…"; visibility = View.VISIBLE
+            if (bone != null) addView(line, 0)
+            retry()
+        }
         val left = SLOW - (SystemClock.elapsedRealtime() - (waits[key] ?: SystemClock.elapsedRealtime()))
         if (left <= 0) late() else postDelayed(late, left)
     }
@@ -1008,13 +1024,13 @@ class NookActivity : Activity() {
             if (i == 5) addView(View(context), LinearLayout.LayoutParams(0, 0, 1f)) // 設定靠底，同桌面
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
-                addView(navIcon(i, on).apply { if (on) background = round(16, tone("sel")) }, LinearLayout.LayoutParams(dp(56), dp(32)))
+                addView(navIcon(i, on).apply { if (on) background = round(CARD_R, tone("sel")) }, LinearLayout.LayoutParams(dp(56), dp(32)))
                 addView(text(if (i == 3) hotLabel() else TABS[i], 12f, col(if (on) R.color.fg else R.color.muted), on).apply {
                     if (i == 3) hotNav = this
                     gravity = Gravity.CENTER; maxLines = 1; setPadding(0, dp(3), 0, 0)
                 })
                 contentDescription = TABS[i]; isSelected = on
-                background = ripple(16)
+                background = ripple(CARD_R)
                 setOnClickListener { go(i) }
             }, LinearLayout.LayoutParams(MATCH_PARENT, dp(60)).apply { setMargins(dp(4), dp(2), dp(4), dp(2)) })
         }
@@ -1099,7 +1115,7 @@ class NookActivity : Activity() {
                     addView(icon(R.drawable.ic_search, col(R.color.muted), 22), LinearLayout.LayoutParams(dp(22), dp(32)))
                     addView(text("搜尋", 12f, col(R.color.muted)).apply { gravity = Gravity.CENTER; maxLines = 1; setPadding(0, dp(3), 0, 0) })
                     contentDescription = "搜尋或跳到"
-                    background = ripple(16)
+                    background = ripple(CARD_R)
                     setOnClickListener { pw.dismiss(); find.open() }
                 }, LinearLayout.LayoutParams(MATCH_PARENT, dp(60)).apply { setMargins(dp(4), dp(10), dp(4), 0) })
                 addView(navItems { pw.dismiss(); goTab(it) })
@@ -1128,7 +1144,7 @@ class NookActivity : Activity() {
     private fun LinearLayout.group(s: String, vararg rows: View) {
         addView(text(s, 13f, col(R.color.muted), true).apply { setPadding(dp(32), dp(20), dp(32), dp(8)) })
         addView(LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL; background = round(16, tone("card")); clipToOutline = true
+            orientation = LinearLayout.VERTICAL; background = round(CARD_R, tone("card")); clipToOutline = true
             rows.forEachIndexed { i, v ->
                 if (i > 0) addView(View(context).apply { setBackgroundColor(col(R.color.line)) }, LinearLayout.LayoutParams(MATCH_PARENT, 1).apply { marginStart = dp(16) })
                 addView(v, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -1253,7 +1269,7 @@ class NookActivity : Activity() {
         // 網站只給最新那版的說明；裝的就是最新版時，那就是這版改的
         val changes = (u?.optString("changes") ?: upNow)?.takeIf { it.isNotEmpty() && upPct < 0 }
         addView(LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL; background = round(16, tone("card")); setPadding(dp(16), dp(14), dp(12), dp(4))
+            orientation = LinearLayout.VERTICAL; background = round(CARD_R, tone("card")); setPadding(dp(16), dp(14), dp(12), dp(4))
             addView(LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(ImageView(context).apply { setImageResource(R.mipmap.ic_launcher) }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(14) })
@@ -1527,7 +1543,7 @@ class NookActivity : Activity() {
     private fun resumeTile(b: JSONObject) = LinearLayout(this).apply {
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(10), dp(10), dp(16), dp(10))
-        background = ripple(16, round(16, tone("card")))
+        background = ripple(CARD_R, round(CARD_R, tone("card")))
         layoutParams = LinearLayout.LayoutParams(dp(268), WRAP_CONTENT)
         addView(Cover(this@NookActivity).also { showCover(it, b, true) }, LinearLayout.LayoutParams(dp(56), WRAP_CONTENT).apply { rightMargin = dp(14) })
         val pct = b.optDouble("percent", 0.0)
@@ -1558,7 +1574,7 @@ class NookActivity : Activity() {
         setPadding(dp(16), dp(14), dp(16), dp(14))
         minimumHeight = dp(48)
         layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) }
-        background = round(16, tone("card"))
+        background = round(CARD_R, tone("card"))
         addView(View(context).apply { background = round(2, Color.parseColor(a.optString("rgb", "#facc15"))) }, LinearLayout.LayoutParams(dp(3), MATCH_PARENT).apply { rightMargin = dp(14) })
         addView(LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1568,7 +1584,7 @@ class NookActivity : Activity() {
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         val kind = if (a.isNull("kind") || a.isNull("book")) null else a.optString("kind")
         if (kind != null) {
-            background = ripple(16, background)
+            background = ripple(CARD_R, background)
             setOnClickListener {
                 openBook(JSONObject().put("id", a.getLong("book")).put("title", a.optString("title")).put("kind", kind), a.optString("location"))
             }
@@ -2032,7 +2048,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(20), dp(10), dp(4), 0)
                             addView(text("分類", 15f, col(R.color.muted), true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                             addView(text("書目", 15f, col(R.color.accent)).apply {
-                                setPadding(dp(12), dp(10), dp(12), dp(10)); background = ripple(12)
+                                setPadding(dp(12), dp(10), dp(12), dp(10)); background = ripple(ROW_R)
                                 setOnClickListener { showWikiList(true) }
                             })
                             addView(iconButton(R.drawable.ic_panel_left, "收起分類") { wikiSide = false })
@@ -2053,7 +2069,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val where = if (place.isEmpty()) "全部分類" else place.joinToString(" › ")
         gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(44)
         setPadding(dp(14), 0, dp(6), 0)
-        background = ripple(14, round(14, tone("card")))
+        background = ripple(CARD_R, round(CARD_R, tone("card")))
         addView(icon(R.drawable.ic_folder_tree, col(R.color.accent)), LinearLayout.LayoutParams(dp(20), dp(20)))
         addView(text("分類", 15f, col(R.color.fg), true).apply { setPadding(dp(10), 0, dp(10), 0) })
         // 太長留最裡面那層（離這頁最近）
@@ -2067,7 +2083,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun wikiStrip(s: JSONObject) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(14), dp(4), dp(4), dp(6))
-        background = round(14, tone("card"))
+        background = round(CARD_R, tone("card"))
         val next = s.optJSONObject("next")
         val source = str(s, "source")?.let { soft(it) { wikiSource() }.apply { tooltipText = "打開這本書的原書或原音檔" } }
         addView(LinearLayout(context).apply {
@@ -2110,7 +2126,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun wikiPre(p: JSONObject) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(14), dp(4), dp(4), dp(8))
-        background = round(14, tone("card"))
+        background = round(CARD_R, tone("card"))
         addView(LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(40)
             addView(text(p.optString("head"), 14f, col(R.color.fg), true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
@@ -2128,7 +2144,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 contentDescription = r.optString("label") + if (read) "，讀過了" else if (slug == null) "，Wiki 裡還沒有這頁" else "，還沒讀"
                 if (slug != null) {
                     addView(icon(R.drawable.ic_chevron_right, col(R.color.muted), 18))
-                    background = ripple(10)
+                    background = ripple(ROW_R)
                     setOnClickListener { openWiki(slug, true) }
                 }
             })
@@ -2265,7 +2281,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(20), dp(12), dp(8), dp(4))
             addView(text("分類", 15f, col(R.color.muted), true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(text("書目", 15f, col(R.color.accent)).apply {
-                setPadding(dp(12), dp(10), dp(12), dp(10)); background = ripple(12)
+                setPadding(dp(12), dp(10), dp(12), dp(10)); background = ripple(ROW_R)
                 setOnClickListener { edge?.dismiss(); showWikiList(true) }
             })
         }
@@ -2682,7 +2698,9 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 
     private fun natSend() {
         val b = natBox ?: return
-        if (natTell(b.text.toString().trim())) b.setText("")
+        if (!natTell(b.text.toString().trim())) return
+        b.setText("")
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(b.windowToken, 0) // 鍵盤會蓋住回答，同上課舉手
     }
 
     /** 自己打的、說的一句：附著的圖跟著送（講解、整理重點那些鈕走 [natSay]，不帶圖）。沒送的回 false，打的字留著。
@@ -2717,7 +2735,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val mine = JSONObject().put("mine", true).put("body", t).put("pictures", pictures.hold(shots))
         (natLines ?: JSONArray().also { natLines = it }).put(mine)
         if (natCue >= 0) natCueAsks++
-        natAsking = true; natNote = null; natFill()
+        natAsking = true; natNote = null; natAsked = SystemClock.uptimeMillis(); natFill(); natTick()
         // 第一次：那句字幕捲到最上面，講解接在下面；再問的：新問的那句和下面幾行看得到就不捲
         if (natCue >= 0) cueChat?.let { c -> c.post {
             if (natCueAsks <= 1) ((cueTalk?.parent as? View)?.takeIf { it.parent === cueList } ?: cueTalk)?.let { talkShow(it, 0, it.height, true) }
@@ -2739,11 +2757,13 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         }
     }
 
-    /** 每秒看她寫到哪，新寫完的句子交給念稿；寫完了收尾 */
-    private fun natFollow(job: Long, seq: Int, fails: Int = 0) {
+    /** 一直看她寫到哪（後端等到有新的才回），新寫完的句子交給念稿；寫完了收尾。不排在 talkNet：等的時候插話、送下一句要送得出去 */
+    private fun natFollow(job: Long, seq: Int, fails: Int = 0, rev: String? = null) {
         natJob = job
-        talkNet.execute {
-            val j = JSONObject(NativeNook.natashaLive(job))
+        if (natAsked == 0L) natAsked = SystemClock.uptimeMillis()
+        natTick()
+        load.execute {
+            val j = JSONObject(NativeNook.natashaLive(job, rev))
             ui.post {
                 if (isDestroyed || natSeq != seq) return@post
                 if (j.has("error") && !j.optBoolean("login") && fails < 3) {
@@ -2751,19 +2771,50 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     return@post
                 }
                 if (natErr(j, "拿不到她的回答：")) { natJob = -1; natNotesEnd(null); return@post natFill() }
-                val had = natPartial; val looked = natLooking
-                str(j, "partial")?.let { natPartial = it }
+                val looked = natLooking
+                str(j, "partial")?.let { if (it != natPartial) { natPartial = it; natCaught = false } }
                 natLooking = str(j, "looking")
                 natMood = str(j, "mood")
-                // 只多了字就只換她那則：前面選到一半的字、捲到的地方都留著
-                if (had.isEmpty() || natPartial.isEmpty() || natLooking != looked || natLive == null) natFill()
-                else if (natPartial != had) natLive?.let { it.removeAllViews(); natHers(it, -1, natPartial); natKeep() }
+                natDoing = str(j, "doing"); natHeld = j.optBoolean("held")
+                // 多的字由 natTick 一點一點長出來
+                if (natTyped.isNotEmpty() && natLooking != looked) natFill()
+                natTick()
                 if (natNotes == null) natSpeak(j.optJSONArray("say"))
-                if (j.optBoolean("writing")) ui.postDelayed({ if (natSeq == seq) natFollow(job, seq) }, if (talk != null) 400 else 1000) // 聊天時早點開口
+                if (j.optBoolean("writing")) ui.postDelayed({ if (natSeq == seq) natFollow(job, seq, rev = str(j, "rev")) }, if (talk != null && j.isNull("rev")) 150 else j.optLong("next", 1000)) // 後端不會等的：聊天時早點開口
                 else natFinish(job, seq)
             }
         }
     }
+
+    /** 等的那行每秒換秒數、寫到一半的字一點一點長出來；只換她那則，前面選到一半的字、捲到的地方都留著 */
+    private val natLoop = Runnable { natTick() }
+    private var natTicked = 0L
+    private fun natTick() {
+        ui.removeCallbacks(natLoop)
+        if (natCaught && natJob < 0 && !natAsking) { natTicked = 0; return }
+        val now = SystemClock.uptimeMillis()
+        val ms = if (natTicked == 0L) TYPE_MS else now - natTicked
+        natTicked = now
+        if (!natCaught) {
+            val j = JSONObject(NativeNook.typingStep(natPartial, natShown, ms))
+            natShown = j.optInt("shown"); natCaught = j.optBoolean("end")
+            val s = j.optString("text")
+            if (s != natTyped) {
+                natTyped = s
+                val box = natLive; val (_, r) = natRich[-1] ?: (null to null)
+                if (box == null || r == null || s.isEmpty()) natFill()
+                else { r.fill(box, s); natRich[-1] = s to r; if (natMarked?.first == -1) natMarked = null; natKeep() }
+            }
+        }
+        natWait?.let { w -> natWaiting().let { if (it != "${w.text}") w.text = it } }
+        ui.postDelayed(natLoop, TYPE_MS)
+    }
+
+    /** 還沒有字時那一行 */
+    private fun natWaiting() = natDoing?.takeIf { natHeld } ?: NativeNook.typingWait(natDoing, (SystemClock.uptimeMillis() - natAsked) / 1000)
+
+    /** 這一輪寫的收掉（存好的那則會換上、或被插話） */
+    private fun natBlank() { natPartial = ""; natShown = 0; natTyped = ""; natCaught = true; natDoing = null; natHeld = false; natAsked = 0; natLooking = null }
 
     /** 收尾：拿存好的對話串（她那則是後端存的版本），最後沒念的念完 */
     private fun natFinish(job: Long, seq: Int) {
@@ -2771,11 +2822,11 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             val j = JSONObject(NativeNook.natashaFinish(job))
             ui.post {
                 if (isDestroyed || natSeq != seq) return@post
-                natJob = -1; natLooking = null
-                if (natErr(j, "")) { natPartial.takeIf { it.isNotEmpty() }?.let { natLines?.put(JSONObject().put("mine", false).put("body", it)) }; natPartial = ""; natNotesEnd(null); return@post natFill() }
+                natJob = -1
+                if (natErr(j, "")) { natPartial.takeIf { it.isNotEmpty() }?.let { natLines?.put(JSONObject().put("mine", false).put("body", it)) }; natBlank(); natNotesEnd(null); return@post natFill() }
                 j.optJSONArray("lines")?.let { natLines = it; natLoad = 2; natOpens++; pictures.again() } // 整串都在這了：還在載入的那份不用了
                 if (natNotes == null) str(j, "note")?.let { natNote = it }
-                natPartial = "" // 念到哪句從這裡起標在存好的那則
+                natBlank() // 念到哪句從這裡起標在存好的那則
                 if (natNotes == null) natSpeak(j.optJSONArray("say"))
                 natLines?.let { a -> (a.length() - 1 downTo 0).map { a.getJSONObject(it) }.firstOrNull { !it.optBoolean("mine") } }.let { natNotesEnd(it?.optString("body")) }
                 natFill()
@@ -2902,7 +2953,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         natUnscript(); natAway = false; natBarTick()
         val job = natJob
         if (job >= 0 && natPartial.isNotEmpty()) natLines?.put(JSONObject().put("mine", false).put("body", natPartial + "（被你打斷）"))
-        natJob = -1; natPartial = ""; natLooking = null; natAsking = false; natUnsent = null; natSeq++
+        natJob = -1; natBlank(); natAsking = false; natUnsent = null; natSeq++
         natNotesEnd(null)
         talkNet.execute { NativeNook.natashaInterrupt(job)?.let { Log.w(TAG, "插話沒送到：$it") } }
     }
@@ -2913,7 +2964,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         speaker.stop(); natNotes = null
         natUnscript(); natAway = false
         rec?.let { r -> rec = null; load.execute { r.stop(true) } } // 不排在 talkNet：前一句卡在網路時麥克風會晚關
-        natLines = null; natTopic = null; natLabel = "一般"; natNote = null; natUnsent = null; natPartial = ""; natLooking = null; natJob = -1; natAsking = false; natHearing = false; natMood = null
+        natLines = null; natTopic = null; natLabel = "一般"; natNote = null; natUnsent = null; natBlank(); natJob = -1; natAsking = false; natHearing = false; natMood = null
         // 模型授權不可再散佈：登出就刪。排在畫圖執行緒，下載到一半的存完才刪（跟 avatarModel 同一條）；背景在抓新外型的由 avatarForget 先停掉
         avFailed = 0L
         drawer.execute { avClose(); NativeNook.avatarForget(File(noBackupFilesDir, "natasha").path) }
@@ -3003,9 +3054,10 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun chatEnd(why: String?) {
         val c = talk ?: return
         talk = null
+        speaker.stop() // 先停她：關了通話模式，剩下的會換到別的地方出聲
         c.close()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        speaker.stop(); speaker.low = false; speaker.kept = false
+        speaker.low = false; speaker.kept = false
         chatHeld = false; chatMute = natSeq
         if (why != null) natNote = why
         natFill(); natBarTick()
@@ -3040,7 +3092,6 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun chatGot(c: Talk, j: JSONObject) {
         if (j.optBoolean("login")) return signOut("登入過期了，請重新登入")
         if (j.optBoolean("end")) return chatEnd("連續聽不到，先結束了，可以打字")
-        str(j, "note")?.let { natNote = it; natFill() }
         str(j, "error")?.let { natNote = it; natFill() }
         val said = str(j, "text") ?: return chatResume(c)
         chatHeld = false
@@ -3064,7 +3115,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val s = when {
             c.talking -> "在聽你說"
             chatWait > 0 -> "在聽寫"
-            speaker.speaking && !speaker.paused -> if (c.barge) "開口就能插話" else "她講完再聽你說"
+            speaker.speaking && !speaker.paused -> "開口就能插話"
             natAsking || natJob >= 0 -> "她在想"
             else -> "換你說"
         }
@@ -3151,7 +3202,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 
     /** 她說的一則：排進泡泡，記下來給 [natMark] 標 */
     private fun natHers(box: LinearLayout, line: Int, s: String, sources: JSONArray? = null) {
-        natRich[line] = s to Rich(this, sources).apply { fill(box, s) }
+        natRich[line] = s to Rich(this, sources, live = line < 0).apply { fill(box, s) }
         if (natMarked?.first == line) natMarked = null
     }
 
@@ -3181,6 +3232,9 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             runCatching { sc.offsetDescendantRectToMyCoords(v, r) }.onFailure { return@post }
             // 捲到最底也看得到這句就到底：下面的「再念一次」不會露一半
             val end = maxOf(0, sc.getChildAt(0).height - sc.height)
+            // 邊寫邊念：新寫的字也要看得到，往下捲到底，念的那句不捲出去
+            val top = minOf(end, r.top - dp(12))
+            if (line == -1 && top > sc.scrollY) { natTouch = false; return@post sc.scrollTo(0, top) }
             val to = if (r.top >= end) end else if (r.top < sc.scrollY || r.bottom > sc.scrollY + sc.height) maxOf(0, r.top - sc.height / 3) else return@post
             if (to != sc.scrollY) { natTouch = false; sc.smoothScrollTo(0, to) }
         }
@@ -3196,7 +3250,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun natFill() {
         natTalk?.text = talkLabel(); natGoIcon(); chatShow()
         val c = natChat ?: return
-        c.removeAllViews(); natRich.clear(); natMarked = null; natLive = null
+        c.removeAllViews(); natRich.clear(); natMarked = null; natLive = null; natWait = null
         val here = c === cueChat
         if (!here) c.addView(text("在聊：$natLabel", 12f, col(R.color.muted)).apply { setPadding(dp(14), dp(4), dp(14), dp(4)); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
         // 她以前的回答下面一個「再念一次」（開著念稿、她沒在回、不是在整理重點；展開在字幕下面的，播放列就有重念）
@@ -3218,13 +3272,13 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             c.addView(soft(q) { natTell(q) }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(8) })
         }
         when {
-            natPartial.isNotEmpty() -> c.addView(bubble(natPartial, false).also { natLive = it })
-            natAsking || natJob >= 0 -> c.addView(bubble("…", false))
+            natTyped.isNotEmpty() -> c.addView(bubble(natTyped, false).also { natLive = it })
+            natAsking || natJob >= 0 -> c.addView(text(natWaiting(), 14f, col(R.color.muted)).apply { setPadding(dp(14), dp(9), dp(14), dp(9)); breathe(); natWait = this })
         }
         // 對話還沒拿到：等太久、拿不到都能再試；之後的提示只是一句
         val opening = natLoad != 2 && natNote != null
         if (opening) c.addView(say("nat", natNote!!) { natLoad = 0; natOpen() })
-        for (s in listOfNotNull(natLooking, natNote.takeIf { !opening })) c.addView(text(s, 13f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, dp(4)) })
+        for (s in listOfNotNull(natLooking.takeIf { natTyped.isNotEmpty() }, natNote.takeIf { !opening })) c.addView(text(s, 13f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, dp(4)) })
         natUnsent?.let { (t, ctx, shots) -> c.addView(button("再送一次", false) { natLines?.let { a -> a.remove(a.length() - 1) }; if (natCue >= 0) natCueAsks--; natPut(t, ctx, shots = shots) }) }
         natKeep()
     }
@@ -3645,7 +3699,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             val tap = FrameLayout(context).apply { setPadding(dp(16), dp(16), dp(6), dp(6)); addView(wiki) }
             addView(FrameLayout(context).apply { addView(cover); addView(tap, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END)) })
             addView(title); addView(sub); addView(step)
-            foreground = ripple(8)
+            foreground = ripple(IN_R)
             tag = Cell(cover, title, sub, step, wiki, tap)
         }
 
@@ -4332,7 +4386,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val info = text("", 13f, col(R.color.muted))
         val prompt = text("", 18f, col(R.color.fg)).apply {
             setPadding(dp(12), dp(12), dp(12), dp(12))
-            background = round(16, tone("card"))
+            background = round(CARD_R, tone("card"))
         }
         val show = button("顯示答案", false) { dictShown = true; fillPractice?.invoke() }
         val send = button("送出", false) { dictSubmit() }
@@ -4421,7 +4475,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             for (k in 0 until ns.length()) addView(text("・" + ns.optString(k), 13f, col(R.color.muted)))
             if (!x.isNull("at")) {
                 val at = x.optLong("at")
-                background = ripple(8); contentDescription = "從這句播：" + x.optString("en")
+                background = ripple(IN_R); contentDescription = "從這句播：" + x.optString("en")
                 setOnClickListener { playFrom(at) }
                 if (!x.isNull("to")) lessonLines.add(Triple(this, at, x.optLong("to")))
             }
@@ -4436,7 +4490,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val w = minOf(dp(480), resources.displayMetrics.widthPixels - dp(56))
         for (i in 0 until vs.length()) vs.getJSONObject(i).let { v ->
             addView(LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(10), dp(8), dp(10)); background = round(14, tone("card"))
+                orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(10), dp(8), dp(10)); background = round(CARD_R, tone("card"))
                 // AI 貼圖是方的、去背：從卡片最上面就跟字並排，墊淺色底（深色主題也看得清楚）；其他圖照舊放例句下面
                 val ai = v.optBoolean("ai")
                 val pw = if (ai) dp(120) else w
@@ -4456,7 +4510,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 v.optJSONObject("ex")?.let { left.addView(sentence(it)) }
                 if (v.optBoolean("fig")) under.addView(ImageView(context).apply {
                     scaleType = ImageView.ScaleType.FIT_CENTER
-                    if (ai) { background = round(10, 0xFFF4F1EA.toInt()); clipToOutline = true }
+                    if (ai) { background = round(ROW_R, 0xFFF4F1EA.toInt()); clipToOutline = true }
                     contentDescription = "圖：" + (str(v, "cap") ?: v.optString("word"))
                     val had = lessonPics[i]
                     if (had != null) setImageBitmap(had)
@@ -4604,8 +4658,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 if (lessonOn) {
                     val on = lessonLines.firstOrNull { (_, a, b) -> pos in a until b }?.first
                     if (on !== lessonOnLine) {
-                        lessonOnLine?.background = ripple(8)
-                        on?.background = ripple(8, round(8, col(R.color.panel)))
+                        lessonOnLine?.background = ripple(IN_R)
+                        on?.background = ripple(IN_R, round(IN_R, col(R.color.panel)))
                         lessonOnLine = on
                     }
                 }
@@ -4643,7 +4697,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             head.addView(LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(10), dp(10), dp(8), dp(10))
-                background = ripple(16, round(16, tone("card")))
+                background = ripple(CARD_R, round(CARD_R, tone("card")))
                 addView(EpisodeCover(context).also { it.show(a) }, LinearLayout.LayoutParams(dp(144), WRAP_CONTENT).apply { rightMargin = dp(14) })
                 addView(LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
@@ -4901,7 +4955,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val v = voc ?: return@apply
         head.addView(searchField(vocBox), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(4)) })
         val srcs = v.optJSONArray("sources") ?: JSONArray()
-        if (srcs.length() > 1) head.addView(chipRow(listOf("" to "全部來源") + (0 until srcs.length()).map { val s = srcs.getJSONArray(it); s.optString(0) to s.optString(1) }, vocSrc ?: "") { k ->
+        // 不斷行空白：「牛津 5000」的 5000 是名字，不要被 chip 當成本數畫淡
+        if (srcs.length() > 1) head.addView(chipRow(listOf("" to "全部來源") + (0 until srcs.length()).map { val s = srcs.getJSONArray(it); s.optString(0) to s.optString(1).replace(' ', '\u00a0') }, vocSrc ?: "") { k ->
             vocSrc = k.ifEmpty { null }; pickVocab(); render()
         })
         vocCount = text("", 12f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }.also { head.addView(it) }
@@ -4917,21 +4972,21 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 
         override fun getView(i: Int, old: View?, parent: ViewGroup): View {
             val row = (old as? LinearLayout)?.takeIf { it.childCount == vocCols } ?: LinearLayout(this@NookActivity).apply {
-                setPadding(dp(16), 0, dp(16), dp(12))
-                repeat(vocCols) { k -> addView(cell(), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (k > 0) leftMargin = dp(12) }) }
+                setPadding(dp(16), 0, dp(16), 0)
+                repeat(vocCols) { k -> addView(cell(), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { if (k > 0) leftMargin = dp(20) }) }
             }
             for (k in 0 until vocCols) bind(row.getChildAt(k), i * vocCols + k)
             return row
         }
 
         private fun cell() = LinearLayout(this@NookActivity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = ripple(14, round(14, tone("card")))
-            val level = text("", 12f, col(R.color.accent), true)
-            val word = text("", 18f, col(R.color.fg), true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
-            val sub = text("", 12f, col(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
-            addView(level); addView(word); addView(sub)
+            // 一行一個字：字、詞性、等級，底下一條細線；來源在上面選，念給人聽時才說
+            gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(48)
+            background = LayerDrawable(arrayOf(ColorDrawable(col(R.color.line)), ripple(IN_R))).apply { setLayerGravity(0, Gravity.BOTTOM or Gravity.FILL_HORIZONTAL); setLayerHeight(0, 1) }
+            val word = text("", 16f, col(R.color.fg), true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+            val sub = text("", 13f, col(R.color.muted)).apply { maxLines = 1; setPadding(dp(8), 0, dp(10), 0) }
+            val level = text("", 13f, col(R.color.accent), true).apply { minWidth = dp(22); gravity = Gravity.END }
+            addView(word, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(sub); addView(level)
             tag = WordCell(level, word, sub)
         }
 
@@ -4943,8 +4998,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             r.level.text = w.optString(2)
             r.level.setTextColor(col(when (w.optString(2)) { "A1" -> R.color.ok; "A2" -> R.color.blue; "B1" -> R.color.warn; "B2" -> R.color.bad; else -> R.color.accent }))
             r.word.text = w.optString(0)
-            r.sub.text = listOf(w.optString(1), w.optString(3)).filter { it.isNotEmpty() }.joinToString(" · ")
-            v.contentDescription = "${w.optString(0)}，${w.optString(2)}，${r.sub.text}，點一下複製"
+            r.sub.text = w.optString(1)
+            v.contentDescription = "${w.optString(0)}，${w.optString(1)}，${w.optString(2)}，${w.optString(3)}，點一下複製"
             v.setOnClickListener {
                 getSystemService(android.content.ClipboardManager::class.java).setPrimaryClip(android.content.ClipData.newPlainText("單字", w.optString(0)))
                 if (Build.VERSION.SDK_INT < 33) toast("已複製") // 13 起系統自己會說
@@ -5038,7 +5093,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             // 字母自己一欄，長的選項折行才對得齊
             wide(LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(56); setPadding(dp(16), dp(10), dp(16), dp(10))
-                background = ripple(14, round(14, if (right || wrong) blend(tone("card"), c, .14f) else tone("card")))
+                background = ripple(CARD_R, round(CARD_R, if (right || wrong) blend(tone("card"), c, .14f) else tone("card")))
                 addView(text("${'A' + i}", 15f, if (right || wrong) c else col(R.color.muted), true), LinearLayout.LayoutParams(dp(28), WRAP_CONTENT))
                 addView(text(opts.optString(i), 16f, col(if (done && !right && !wrong) R.color.muted else R.color.fg), right), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 if (right || wrong) addView(icon(if (right) R.drawable.ic_check else R.drawable.ic_x, c))
@@ -5162,7 +5217,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; addView(src); addView(sub) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 addView(more)
             })
-            foreground = ripple(8)
+            foreground = ripple(IN_R)
             tag = EpisodeCell(cover, wiki, tap, title, src, sub, more)
         }
 
@@ -5255,7 +5310,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             // 廣告句變淡（同網頁）；正在念的標亮
             r.line.setTextColor(col(if (c.optBoolean(3)) R.color.muted else R.color.fg))
             r.line.typeface = if (on) SEMI else Typeface.DEFAULT
-            v.background = if (on) android.graphics.drawable.InsetDrawable(round(12, col(R.color.panel)), dp(8), 0, dp(8), 0) else null
+            v.background = if (on) android.graphics.drawable.InsetDrawable(round(ROW_R, col(R.color.panel)), dp(8), 0, dp(8), 0) else null
             v.setPadding(dp(16), dp(8), dp(16), dp(8)) // InsetDrawable 會改內距
             return v
         }

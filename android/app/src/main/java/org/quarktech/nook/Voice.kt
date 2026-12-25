@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
@@ -15,6 +16,7 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
+import android.os.Build
 import android.util.Log
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -139,25 +141,73 @@ private fun AudioManager.earphones() = getDevices(AudioManager.GET_DEVICES_OUTPU
 }
 
 /**
+ * 通話的聲音走法：回音消除要知道喇叭在放什麼，她的聲音得走通話那條路，麥克風才分得出誰在講。
+ * 有耳機就用耳機，沒有就外放。通話音量不動：每個裝置各記一份，改了還不回去，下一通電話會太大聲。用完還原走法。
+ */
+private class CallMode(private val am: AudioManager) {
+    /** 走哪個裝置；拔掉要停 */
+    @Volatile var device = -1; private set
+    private var on = false
+
+    /** 系統給了沒 */
+    @Synchronized fun start(): Boolean {
+        // 只能聽音樂的藍牙耳機走不了通話：不改走法，不然她的聲音會從喇叭放出來給旁邊的人聽到
+        if (am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP } && !talks()) return false
+        on = true
+        am.mode = AudioManager.MODE_IN_COMMUNICATION
+        pick()
+        return am.mode == AudioManager.MODE_IN_COMMUNICATION
+    }
+
+    /** 挑裝置；聊到一半插上耳機也換過去 */
+    @Synchronized fun pick() {
+        if (!on) return
+        if (Build.VERSION.SDK_INT >= 31) {
+            val d = am.availableCommunicationDevices.minByOrNull { ORDER.indexOf(it.type).let { i -> if (i < 0) ORDER.size else i } }
+            if (d != null && d.id != device && am.setCommunicationDevice(d)) device = d.id
+        } else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = !am.earphones() }
+    }
+
+    private fun talks() = Build.VERSION.SDK_INT >= 31 && am.availableCommunicationDevices.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+
+    @Synchronized fun end() {
+        if (!on) return
+        on = false
+        if (Build.VERSION.SDK_INT >= 31) am.clearCommunicationDevice() else @Suppress("DEPRECATION") { am.isSpeakerphoneOn = false }
+        am.mode = AudioManager.MODE_NORMAL
+    }
+
+    companion object {
+        val ORDER = listOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLE_HEADSET, AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+    }
+}
+
+/**
  * 一直聊：麥克風開到 [close]，切句在 Rust（nook-jni chat.rs），聲音只在記憶體。呼叫前要先拿到 RECORD_AUDIO。
  * [hers] 她在做什麼（0 沒事、1 在想、2 在念）；[on] 在錄音執行緒叫：NativeNook.chatHear 的 1–7（5 帶第幾次），或下面兩種。
  * 來電、別的 App 出聲、耳機拔掉都是 [LOST]，不會自己接回去。
  */
-class Talk(private val ctx: Context, am: AudioManager, private val hers: () -> Int, private val on: (Talk, Int, Int) -> Unit) {
-    private val focus = Focus(am, AudioAttributes.USAGE_ASSISTANT) { stop(LOST) }
+class Talk(private val ctx: Context, private val am: AudioManager, private val hers: () -> Int, private val on: (Talk, Int, Int) -> Unit) {
+    private val focus = Focus(am, AudioAttributes.USAGE_VOICE_COMMUNICATION) { stop(LOST) }
+    private val call = CallMode(am)
+    /** 正在用的那個耳機不見了（只有通話那種連線的藍牙不會有下面那個通知） */
+    private val gone = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(d: Array<out AudioDeviceInfo>) = call.pick()
+        override fun onAudioDevicesRemoved(d: Array<out AudioDeviceInfo>) { if (d.any { it.id == call.device }) stop(LOST) }
+    }
     /** 耳機拔掉、藍牙斷了：系統會改用喇叭，所以馬上停 */
     private val noisy = object : BroadcastReceiver() { override fun onReceive(c: Context, i: Intent) = stop(LOST) }
     private val phones = am.earphones()
     @Volatile private var open = true
     @Volatile var level = 0f; private set
-    /** 他正在講；她在念時也聽得到插話 */
+    /** 他正在講 */
     @Volatile var talking = false; private set
-    @Volatile var barge = phones; private set
     /** 這次聊的號碼，給 chatSay */
     @Volatile var id = 0L; private set
 
     init {
         ctx.registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), Context.RECEIVER_NOT_EXPORTED)
+        am.registerAudioDeviceCallback(gone, null)
         val mine = focus.take() // 聊的時候都拿著：她念稿不另外拿（Speaker.kept）
         Thread({ try { if (mine) run() else stop(LOST) } catch (e: Exception) { Log.w("nook", "麥克風停了", e); stop(BROKEN) } }, "nook-talk").start()
     }
@@ -169,12 +219,16 @@ class Talk(private val ctx: Context, am: AudioManager, private val hers: () -> I
     fun close() {
         open = false
         NativeNook.chatEnd()
+        call.end()
         focus.drop()
+        am.unregisterAudioDeviceCallback(gone)
         runCatching { ctx.unregisterReceiver(noisy) }
     }
 
     @SuppressLint("MissingPermission") // 呼叫端先拿權限
     private fun run() {
+        val calling = call.start()
+        if (!open) return call.end() // 還沒開好就按了結束
         val min = AudioRecord.getMinBufferSize(Recorder.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         // 通話用的音源才有回音消除：她外放念稿時不會聽成有人插話
         val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, Recorder.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 8192))
@@ -182,8 +236,9 @@ class Talk(private val ctx: Context, am: AudioManager, private val hers: () -> I
         val aec = if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId) else null
         try {
             val clean = aec != null && (aec.enabled || (aec.setEnabled(true) == AudioEffect.SUCCESS && aec.enabled))
-            barge = phones || clean
-            id = NativeNook.chatStart(barge)
+            // 她在念時一律聽著：回音沒消乾淨、聽到的是她自己，nook-core 會認出來、把門檻調高
+            Log.i("nook", "一直聊：耳機 $phones 回音消除 $clean 通話模式 $calling")
+            id = NativeNook.chatStart(true)
             rec.startRecording()
             val chunk = ByteArray(1920) // 0.06 秒
             while (open) {
@@ -193,7 +248,7 @@ class Talk(private val ctx: Context, am: AudioManager, private val hers: () -> I
                 level = level(chunk, n)
                 val r = NativeNook.chatHear(id, chunk, n, hers())
                 if (r < 0) return stop(BROKEN)
-                talking = r and 16L != 0L; barge = r and 32L != 0L
+                talking = r and 16L != 0L
                 val kind = (r and 15L).toInt()
                 if (kind != 0) on(this, kind, (r shr 8).toInt())
             }
@@ -212,7 +267,7 @@ class Talk(private val ctx: Context, am: AudioManager, private val hers: () -> I
  */
 /** 預設念 Natasha 的稿；open／read 換成別的來源（Wiki 朗讀：wikiAudio／wikiAudioRead）。onFail 每次失敗都叫 */
 class Speaker(
-    am: AudioManager,
+    private val am: AudioManager,
     private val onBusy: (JSONObject) -> Unit,
     private val open: (String) -> String = NativeNook::natashaTts,
     private val read: (ByteArray) -> Int = NativeNook::natashaTtsRead,
@@ -232,8 +287,9 @@ class Speaker(
     /** 暫停中：喇叭停、念稿執行緒停在這句等，繼續從停的地方接著念 */
     @Volatile var paused = false; private set
     @Volatile private var track: AudioTrack? = null
-    /** 一直聊的時候音訊焦點由 [Talk] 拿著，這裡再拿會把它擠掉 */
+    /** 一直聊的時候音訊焦點由 [Talk] 拿著，這裡再拿會把它擠掉；聲音也走通話那條路，回音才消得掉 */
     @Volatile var kept = false
+    private var usage = 0
     /** 好像有人插話：先小聲 */
     @Volatile var low = false
         set(v) { field = v; track?.let { runCatching { it.setVolume(if (v) .2f else 1f) } } }
@@ -297,10 +353,12 @@ class Speaker(
         }
         val rate = j.getInt("rate")
         if (!kept) focus.take() // 排著的句子念完才放（say 的 finally）
-        val t = track?.takeIf { it.sampleRate == rate } ?: run {
+        val use = if (kept && am.mode == AudioManager.MODE_IN_COMMUNICATION) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_ASSISTANT
+        val t = track?.takeIf { it.sampleRate == rate && usage == use } ?: run {
             track?.release()
+            usage = use
             AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANT).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                .setAudioAttributes(AudioAttributes.Builder().setUsage(use).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build().also { track = it }

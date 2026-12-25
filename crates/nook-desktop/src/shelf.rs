@@ -1,7 +1,7 @@
 //! 書架（桌面）：標題列的搜尋框、排序和分類、繼續閱讀、一排排放在層板上的書。
 //! 篩、排、挑「繼續閱讀」在 nook_core::shelf（Android 共用），這裡只畫。
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -12,8 +12,9 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::{
-    canvas, div, hsla, img, linear_color_stop, linear_gradient, prelude::*, relative, rgb,
-    AnyElement, App, Context, Entity, FontWeight, ObjectFit, SharedString, Subscription, Window,
+    canvas, div, hsla, img, linear_color_stop, linear_gradient, list, prelude::*, relative, rgb,
+    AnyElement, App, Context, Entity, FontWeight, ListAlignment, ListState, ObjectFit,
+    SharedString, Subscription, Window,
 };
 use nook_core::api::{ApiError, Book, Domains, Progress, ProgressSummary};
 use nook_core::look;
@@ -48,6 +49,8 @@ pub(crate) struct ShelfUi {
     ingesting: HashSet<i64>,
     /// 書架那塊量到的寬；畫完才知道，變了下一幀照新的寬重排（圖書館分頁也用這個）
     pub(crate) width: Rc<Cell<f32>>,
+    /// 書架的捲動：第 0 項是篩選、繼續閱讀和標題，之後一項一排書；只畫看得到的排
+    rows: OnceCell<ListState>,
 }
 
 /// 沒封面的書：布面的顏色和燙在上面的字色（跟層板一樣是東西本身的顏色，不跟主題）
@@ -146,6 +149,13 @@ impl Root {
     /// 登出、金鑰失效：搜尋框重建、篩選拿掉（下一個登入的人看不到搜過什麼）
     pub(crate) fn shelf_reset(&mut self) {
         self.shelf_ui = ShelfUi::default();
+    }
+
+    /// 字大小、縮放變了：每排書的高度重量
+    pub(crate) fn shelf_remeasure(&self) {
+        if let Some(rows) = self.shelf_ui.rows.get() {
+            rows.remeasure();
+        }
     }
 
     /// 有書在排隊或整理中：每 20 秒重拿一次書單換徽章（畫面不閃、拿不到就留著舊的）；看著別頁或在看書時先不拿
@@ -409,6 +419,81 @@ impl Root {
         let query = self.shelf_words(cx);
         let picked = shelf::pick(books, &query, &st.filter, st.sort);
         let filtering = !query.trim().is_empty() || !st.filter.is_empty();
+        let n = picked.len();
+        if n == 0 {
+            let none = ui::empty(Lucide::ListFilter, "沒有符合的書", None, t).child(
+                Button::new("shelf-clear")
+                    .secondary()
+                    .small()
+                    .label("清除篩選")
+                    .on_click(cx.listener(|r, _, window, cx| {
+                        r.shelf_ui.filter = Filter::default();
+                        if let Some(q) = r.shelf_ui.query.clone() {
+                            q.update(cx, |q, cx| q.set_value("", window, cx));
+                        }
+                        cx.notify();
+                    })),
+            );
+            let body = div().child(self.shelf_top(0, filtering, t, cx)).child(none);
+            return self.shelf_frame("shelf", body.into_any_element(), t);
+        }
+        let cols = columns(st.width.get());
+        let w = book_w(st.width.get(), cols);
+        let items = 1 + n.div_ceil(cols);
+        // 多量 1200 點：清單只捲得到量過的地方，太少的話快速捲會一頓一頓
+        let rows = st
+            .rows
+            .get_or_init(|| ListState::new(items, ListAlignment::Top, gpui_kit::px(1200.)));
+        if rows.item_count() != items {
+            let top = rows.logical_scroll_top();
+            rows.reset(items);
+            // 篩選、搜尋時從第一本看起；其他（視窗寬窄、書單更新）留在原本那排
+            if !filtering {
+                rows.scroll_to(top);
+            }
+        }
+        let picked: Vec<Book> = picked.into_iter().cloned().collect();
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(crate::media::width_probe(st.width.clone()))
+            .child(
+                list(
+                    rows.clone(),
+                    cx.processor(move |r, i: usize, window, cx| {
+                        let t = crate::theme::tokens(window);
+                        match i.checked_sub(1).and_then(|i| picked.chunks(cols).nth(i)) {
+                            // 外面包一層，寬度才會是書架的寬；不然篩選鈕不換行、右邊切掉
+                            None => div()
+                                .child(r.shelf_top(n, filtering, t, cx))
+                                .into_any_element(),
+                            Some(row) => div()
+                                .pb(px(32.))
+                                .child(r.shelf_row(row, w, t, cx))
+                                .into_any_element(),
+                        }
+                    }),
+                )
+                .flex_1(),
+            )
+            .into_any_element()
+    }
+
+    /// 書上面那幾塊：舊內容的說明、篩選、繼續閱讀、標題和排序。`n` 是篩完幾本
+    fn shelf_top(
+        &self,
+        n: usize,
+        filtering: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let books = match &self.shelf {
+            Shelf::Ready(b) => &b[..],
+            _ => &[],
+        };
+        let st = &self.shelf_ui;
         let resume = if filtering {
             Vec::new()
         } else {
@@ -442,7 +527,7 @@ impl Root {
                 div()
                     .text_size(tx(12.))
                     .text_color(rgb(t.muted))
-                    .child(format!("{} 本", picked.len())),
+                    .child(format!("{} 本", n)),
             )
             .child(div().flex_1())
             .child(sorts);
@@ -451,71 +536,34 @@ impl Root {
             .domains
             .as_ref()
             .map(|d| self.filter_rows(d, &st.filter, |r| &mut r.shelf_ui.filter, |_, _| {}, t, cx));
-        let body = if picked.is_empty() {
-            ui::empty(Lucide::ListFilter, "沒有符合的書", None, t)
-                .child(
-                    Button::new("shelf-clear")
-                        .secondary()
-                        .small()
-                        .label("清除篩選")
-                        .on_click(cx.listener(|r, _, window, cx| {
-                            r.shelf_ui.filter = Filter::default();
-                            if let Some(q) = r.shelf_ui.query.clone() {
-                                q.update(cx, |q, cx| q.set_value("", window, cx));
-                            }
-                            cx.notify();
-                        })),
-                )
-                .into_any_element()
-        } else {
-            let cols = columns(st.width.get());
-            let w = book_w(st.width.get(), cols);
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(32.))
-                .children(picked.chunks(cols).map(|row| self.shelf_row(row, w, t, cx)))
-                .into_any_element()
-        };
-
-        self.shelf_frame(
-            "shelf",
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(24.))
-                .children(
-                    self.old_line("shelf", t, cx, Self::load_shelf)
-                        .map(|d| d.px(px(INSET))),
-                )
-                .children(tools)
-                .when(!resume.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(16.))
-                            .child(ui::heading("繼續閱讀"))
-                            .child(
-                                div()
-                                    .px(px(INSET))
-                                    .flex()
-                                    .gap(px(GAP))
-                                    .children(resume.iter().map(|b| self.resume_tile(b, t, cx))),
-                            ),
-                    )
-                })
-                .child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(24.))
+            .pb(px(16.))
+            .children(
+                self.old_line("shelf", t, cx, Self::load_shelf)
+                    .map(|d| d.px(px(INSET))),
+            )
+            .children(tools)
+            .when(!resume.is_empty(), |d| {
+                d.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(16.))
-                        .child(title)
-                        .child(body),
+                        .child(ui::heading("繼續閱讀"))
+                        .child(
+                            div()
+                                .px(px(INSET))
+                                .flex()
+                                .gap(px(GAP))
+                                .children(resume.iter().map(|b| self.resume_tile(b, t, cx))),
+                        ),
                 )
-                .into_any_element(),
-            t,
-        )
+            })
+            .child(title)
+            .into_any_element()
     }
 
     /// 篩選列（照網頁 DomainFilter）：分類、選了分類時的子分類、難度、類型。本數照後端算的，
@@ -606,8 +654,13 @@ impl Root {
                 .filter(|(_, n, k, _)| *n > 0 || cur == Some(k))
                 .collect();
             (!list.is_empty()).then(|| {
-                row(name).child(
-                    wrap()
+                let name = ui::filters(name, 40., t).max_w_full();
+                name.child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.))
                         .child(chip(
                             (key, 0),
                             "全部",
@@ -656,22 +709,30 @@ impl Root {
                     ),
                 )
             })
-            .children(keyed(
-                "難度",
-                "lvl",
-                &d.levels(),
-                &d.level_counts,
-                f.level.as_ref(),
-                |f, v| f.level = v,
-            ))
-            .children(keyed(
-                "類型",
-                "nat",
-                &d.natures(),
-                &d.nature_counts,
-                f.nature.as_ref(),
-                |f, v| f.nature = v,
-            ))
+            // 這兩樣選項少，寬的時候放同一行，把位置讓給書
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(px(24.))
+                    .gap_y(px(4.))
+                    .children(keyed(
+                        "難度",
+                        "lvl",
+                        &d.levels(),
+                        &d.level_counts,
+                        f.level.as_ref(),
+                        |f, v| f.level = v,
+                    ))
+                    .children(keyed(
+                        "類型",
+                        "nat",
+                        &d.natures(),
+                        &d.nature_counts,
+                        f.nature.as_ref(),
+                        |f, v| f.nature = v,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -805,7 +866,7 @@ impl Root {
     }
 
     /// 一排書：封面站在層板上，書名和進度在層板下面
-    fn shelf_row(&self, row: &[&Book], w: f32, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn shelf_row(&self, row: &[Book], w: f32, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex()
             .flex_col()
@@ -817,7 +878,7 @@ impl Root {
                     .items_end()
                     .gap(px(GAP))
                     .children(row.iter().map(|b| {
-                        let book = (*b).clone();
+                        let book = b.clone();
                         div()
                             .id(("book", b.id as usize))
                             .group("book")
@@ -846,7 +907,7 @@ impl Root {
                     .flex()
                     .gap(px(GAP))
                     .children(row.iter().map(|b| {
-                        let book = (*b).clone();
+                        let book = b.clone();
                         div()
                             .id(("book-meta", b.id as usize))
                             .w(px(w))
@@ -1047,12 +1108,11 @@ impl Root {
                     .items_end()
                     .gap(px(GAP))
                     .children((0..n).map(|_| {
-                        div()
+                        ui::bone()
                             .w(px(w))
                             .h(px(cover_h(w)))
                             .flex_none()
                             .rounded(px(BOOK_R))
-                            .bg(rgb(t.hover))
                     })),
             )
             .child(board(t))
@@ -1069,13 +1129,7 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(8.))
-                            .children([0.8, 0.45].map(|k| {
-                                div()
-                                    .h(px(11.))
-                                    .w(relative(k))
-                                    .rounded(px(4.))
-                                    .bg(rgb(t.hover))
-                            }))
+                            .children([0.8, 0.45].map(|k| ui::bone().h(px(12.)).w(relative(k))))
                     })),
             )
             .into_any_element()

@@ -110,6 +110,28 @@ pub fn source_name(source: &str) -> &str {
     }
 }
 
+/// 詞性給人看的名字；兩份單字表的寫法不一樣（連打錯的都有）。不認得的照原字
+pub fn pos_name(pos: &str) -> &str {
+    match pos {
+        "noun" => "名詞",
+        "adjective" => "形容詞",
+        "verb" | "vern" | "be-verb" | "do-verb" | "have-verb" | "linking verb" => "動詞",
+        "adverb" => "副詞",
+        "pronoun" => "代名詞",
+        "preposition" => "介系詞",
+        "determiner" => "限定詞",
+        "conjunction" => "連接詞",
+        "number" => "數詞",
+        "ordinal number" => "序數",
+        "exclamation" | "interjection" => "感嘆詞",
+        "modal verb" | "modal auxiliary" => "情態助動詞",
+        "auxiliary verb" => "助動詞",
+        "definite article" | "indefinite article" => "冠詞",
+        "infinitive marker" | "infinitive-to" => "不定詞 to",
+        s => s,
+    }
+}
+
 /// 照來源（None 是全部）、搜尋字篩，回留下的位置（同網頁：不分大小寫，比字、詞性、等級、來源）
 pub fn vocab_filter(words: &[VocabWord], query: &str, source: Option<&str>) -> Vec<usize> {
     let q = query.trim().to_lowercase();
@@ -122,6 +144,7 @@ pub fn vocab_filter(words: &[VocabWord], query: &str, source: Option<&str>) -> V
                 || [
                     &w.word,
                     &w.part_of_speech,
+                    pos_name(&w.part_of_speech),
                     &w.cefr_level,
                     &w.source,
                     source_name(&w.source),
@@ -418,6 +441,8 @@ mod tests {
             [0],
             "照畫面上的名字也找得到"
         );
+        assert_eq!(vocab_filter(&all, "動詞", None), [0]);
+        assert_eq!((pos_name("noun"), pos_name("別的")), ("名詞", "別的"));
         assert_eq!(
             vocab_filter(&all, "", Some("oxford-5000")),
             [0],

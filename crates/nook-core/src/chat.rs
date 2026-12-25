@@ -31,6 +31,13 @@ const IDLE: usize = 30 * SEC;
 const FULL: usize = 30 * 60 * SEC;
 /// 她念完後這段還不聽：沒有回音消除時喇叭的尾巴
 const RING: usize = 20;
+/// 她在念時看最近 0.1 秒最大聲的：字和字中間會小聲一下，那不是停
+const HOLD: usize = 5;
+/// 她剛停的這段時間裡開口的，還可能是她的聲音
+const NEAR: usize = SEC;
+/// 兩次小聲隔這麼近才算一直這樣（兩聲咳嗽不算）；她念了這麼久都沒什麼聲音漏進來，門檻就還原
+const FLAP: usize = 60;
+const CALM: usize = 3 * SEC;
 /// 同時最多幾句在聽寫；一分鐘送超過這個數就不再搶先送（後端一分鐘 30 句）
 const FLYING: usize = 2;
 const RUSH: usize = 22;
@@ -80,6 +87,19 @@ pub struct Chat {
     first: Option<usize>,
     last: usize,
     ducked: bool,
+    /// 她最後一次在念是第幾格、這一句是不是在她念的時候開口的、那樣開口的是哪幾次
+    spoke: Option<usize>,
+    over: bool,
+    overs: BTreeSet<u32>,
+    /// 聽過她自己的聲音多大聲（插話要比這大聲）、她在念時最近大聲的有多大聲、
+    /// 連續幾次先小聲了又不是
+    bar: f32,
+    heat: f32,
+    flaps: u32,
+    flap: usize,
+    peak: [f32; HOLD],
+    /// 門檻調高後，她念了幾格、其中幾格有聲音漏進來
+    hers: (usize, usize),
     /// 最後一次有事（他講話、她在想或在念）、最後一次因為她在念而不聽
     busy: usize,
     deaf: Option<usize>,
@@ -111,6 +131,15 @@ impl Chat {
             first: None,
             last: 0,
             ducked: false,
+            spoke: None,
+            over: false,
+            overs: BTreeSet::new(),
+            bar: 0.0,
+            heat: 0.0,
+            flaps: 0,
+            flap: 0,
+            peak: [0.0; HOLD],
+            hers: (0, 0),
             busy: 0,
             deaf: None,
             sent: 0,
@@ -134,9 +163,10 @@ impl Chat {
         self.barge
     }
 
-    /// 聽到的是她自己的聲音：之後她念完才聽
-    pub fn no_barge(&mut self) {
-        self.barge = false;
+    /// 聽到的是她自己的聲音（`level` 多大聲）：之後要比它大聲才算插話，不會因此不聽
+    fn echoed(&mut self, level: f32) {
+        self.bar = self.bar.max(level * 1.5).min(0.25);
+        self.hers = (0, 0);
     }
 
     /// 再收一段，一次最多回一件事（後面的留到下一段一起看）
@@ -161,11 +191,17 @@ impl Chat {
         self.buf.extend_from_slice(f);
         let v = rms(f);
         let floor = self.floor.next(v);
+        self.peak[self.at % HOLD] = v;
         if hers != Hers::Quiet || !self.done.is_empty() {
             self.busy = self.at;
         }
+        if hers == Hers::Speaking {
+            self.spoke = Some(self.at);
+        }
+        // 喇叭的尾巴還在響：門檻照她在念的時候
+        let hot = hers == Hers::Speaking || (self.barge && self.near(RING));
         let e = match self.first {
-            None if hers == Hers::Speaking => self.over_her(v, floor),
+            None if hot => self.over_her(floor),
             None => self.quiet(v, floor),
             Some(first) => self.talk(first, v, floor),
         };
@@ -181,29 +217,62 @@ impl Chat {
         })
     }
 
+    /// 她在念，或停下來還不到 `n` 格
+    fn near(&self, n: usize) -> bool {
+        self.spoke.is_some_and(|s| self.at - s < n)
+    }
+
     /// 最近 `n` 格有幾格大聲
     fn hits(&self, n: u32) -> u32 {
         (self.loud & ((1 << n) - 1)).count_ones()
     }
 
-    /// 她在念：門檻高一點（回音消不乾淨），0.25 秒先小聲、0.5 秒才算插話
-    fn over_her(&mut self, v: f32, floor: f32) -> Option<Event> {
+    /// 她在念：門檻高一點（回音消不乾淨），0.2 秒先小聲、0.35 秒算插話
+    fn over_her(&mut self, floor: f32) -> Option<Event> {
         if !self.barge {
             self.deaf = Some(self.at);
             self.loud = 0;
             return None;
         }
-        self.loud = self.loud << 1 | u32::from(v > (floor * 4.0).clamp(0.02, 0.08));
+        let v = self.peak.iter().copied().fold(0.0, f32::max);
+        let low = (floor * 4.0).clamp(0.02, 0.08);
+        let loud = v > low.max(self.bar);
+        self.hers.0 += 1;
+        self.hers.1 += usize::from(v > low);
+        if self.hers.0 >= CALM {
+            // 她的聲音漏進來是一直有的；只有幾聲就是認錯了（他重複她的詞、咳嗽），不能整場都難插話
+            if self.hers.1 * 5 < CALM * 2 {
+                self.bar = 0.0;
+            }
+            self.hers = (0, 0);
+        }
+        self.loud = self.loud << 1 | u32::from(loud);
+        if loud {
+            self.heat += (v - self.heat) * 0.2;
+        }
         if !self.ducked {
             self.ducked = self.hits(16) >= 12;
             return self.ducked.then_some(Event::Duck);
         }
-        if self.hits(30) >= 22 {
+        if self.hits(30) >= 20 {
             self.begin(30);
             return Some(Event::Cut);
         }
         self.ducked = self.hits(12) > 2;
-        (!self.ducked).then_some(Event::Back)
+        if self.ducked {
+            return None;
+        }
+        // 一小聲就沒了、又一直這樣：是她自己的聲音，不是一聲咳嗽。不然音量會忽大忽小
+        self.flaps = if self.at - self.flap < FLAP {
+            self.flaps + 1
+        } else {
+            1
+        };
+        self.flap = self.at;
+        if self.flaps >= 2 {
+            self.echoed(self.heat);
+        }
+        Some(Event::Back)
     }
 
     fn quiet(&mut self, v: f32, floor: f32) -> Option<Event> {
@@ -223,6 +292,8 @@ impl Chat {
         self.last = self.at;
         self.ducked = false;
         self.more = false;
+        self.over = self.near(NEAR);
+        self.flaps = 0;
     }
 
     fn talk(&mut self, first: usize, v: f32, floor: f32) -> Option<Event> {
@@ -269,6 +340,9 @@ impl Chat {
         self.flying += 1;
         self.calls.push_back(self.at);
         self.pcm.insert(self.sent, s);
+        if self.over {
+            self.overs.insert(self.sent);
+        }
         self.sent
     }
 
@@ -330,8 +404,8 @@ pub enum Said {
     /// 作廢或結束了：不顯示、不送、不留
     Drop,
     Text(String),
-    /// 沒聽到字，或聽到的是她自己（有話要跟他說）
-    Again(Option<&'static str>),
+    /// 沒聽到字，或聽到的是她自己
+    Again,
     /// `end`：連續失敗，不聊了
     Error {
         why: String,
@@ -375,7 +449,7 @@ impl Live {
         hers: &str,
         listen: impl Fn(&[u8]) -> Result<Option<String>, ApiError>,
     ) -> Said {
-        let Some(Some(pcm)) = self.with(|c| c.take(n)) else {
+        let Some((Some(pcm), over)) = self.with(|c| (c.take(n), c.overs.remove(&n))) else {
             return Said::Drop;
         };
         let wav = wav(&pcm);
@@ -405,10 +479,11 @@ impl Live {
             }
         }
         let out = match got {
-            Ok(t) if t.trim().is_empty() || made_up(&t) => Said::Again(None),
-            Ok(t) if echo(&t, hers) => {
-                self.with(Chat::no_barge);
-                Said::Again(Some("聽到的是她自己的聲音，改成她講完再聽你說"))
+            Ok(t) if t.trim().is_empty() || made_up(&t) => Said::Again,
+            // 她念完之後才講的，照著她的話說一遍也是他說的
+            Ok(t) if over && echo(&t, hers) => {
+                self.with(|c| c.echoed(loudness(&pcm)));
+                Said::Again
             }
             Ok(t) => Said::Text(t.trim().to_owned()),
             Err(e) => Said::Error {
@@ -467,6 +542,13 @@ fn unfinished(text: &str) -> bool {
         || (t.rsplit(' ').next()).is_some_and(|last| EN.contains(&last))
 }
 
+/// 這段聲音多大聲：大聲的那兩成從哪裡起
+fn loudness(pcm: &[i16]) -> f32 {
+    let mut v: Vec<f32> = pcm.chunks(FRAME).map(rms).collect();
+    v.sort_by(f32::total_cmp);
+    v.get(v.len() * 4 / 5).copied().unwrap_or(0.0)
+}
+
 /// 沒人講話時聽寫模型自己編出來的那幾句
 pub fn made_up(text: &str) -> bool {
     let t: String = letters(text).collect();
@@ -487,7 +569,8 @@ fn letters(s: &str) -> impl Iterator<Item = char> + '_ {
         .flat_map(char::to_lowercase)
 }
 
-/// 聽到的其實是她正在念的（`hers`：這句和前一句）：兩個字兩個字比，八成以上都在裡面
+/// 聽到的其實是她正在念的（`hers`：這句和前一句）：兩個字兩個字比，六成以上都在裡面（回音常聽錯幾個字）。
+/// 她沒在問、聽到的卻是問句，是他拿她的詞來問
 pub fn echo(said: &str, hers: &str) -> bool {
     let pairs = |s: &str| {
         let c: Vec<char> = letters(s).collect();
@@ -497,7 +580,9 @@ pub fn echo(said: &str, hers: &str) -> bool {
         pairs(said),
         pairs(hers).into_iter().collect::<BTreeSet<_>>(),
     );
-    a.len() >= 3 && a.iter().filter(|p| b.contains(p)).count() * 5 >= a.len() * 4
+    let asks = |s: &str| s.contains(['？', '?']);
+    let his = asks(said) && !asks(hers);
+    !his && a.len() >= 2 && a.iter().filter(|p| b.contains(p)).count() * 5 >= a.len() * 3
 }
 
 #[cfg(test)]
@@ -585,7 +670,7 @@ mod tests {
         let mut c = Chat::new(true);
         let e = run(
             &mut c,
-            &sound(&[(1.0, 0.0), (0.4, 0.3), (1.0, 0.0)]),
+            &sound(&[(1.0, 0.0), (0.25, 0.3), (1.0, 0.0)]),
             SPEAKING,
         );
         assert_eq!(kinds(&e), [Event::Duck, Event::Back]);
@@ -615,6 +700,128 @@ mod tests {
         });
         assert_eq!(kinds(&e), [Event::Talk, Event::Send(1)]);
         assert!(e[0].0 > 6.2, "喇叭的尾巴不算：{e:?}");
+    }
+
+    #[test]
+    fn 聽到她自己就要更大聲才算_不會因此不聽() {
+        let live = Live::new(true);
+        let hers = "上升邊來的時候，計數器把 q 加一。";
+        // 她在念時聽到 `amp` 大聲的 1 秒，聽寫成 `text`
+        let hear = |amp: f32, text: &str| {
+            let mut n = None;
+            for (i, b) in sound(&[(1.0, 0.0), (1.0, amp), (1.0, 0.0)])
+                .chunks(1600)
+                .enumerate()
+            {
+                let now = if i < 20 { Hers::Speaking } else { Hers::Quiet };
+                if let Some(Event::Send(k)) = live.hear(b, now).unwrap().event {
+                    n = Some(k);
+                }
+            }
+            let said = live.say(n?, hers, |_| Ok(Some(text.to_owned())));
+            Some((said, live.hear(&[], Hers::Quiet).unwrap().barge))
+        };
+        assert_eq!(hear(0.1, "計數器把 q 加一"), Some((Said::Again, true)));
+        assert_eq!(hear(0.1, "計數器把 q 加一"), None, "一樣大聲的不算插話了");
+        let real = Said::Text("等一下".into());
+        assert_eq!(hear(0.4, "等一下"), Some((real, true)), "他講得比較大聲");
+        for _ in 0..5 {
+            hear(0.4, "計數器八 q 加一");
+        }
+        assert!(
+            live.hear(&[], Hers::Quiet).unwrap().barge,
+            "聽到幾次都還在聽"
+        );
+        let real = Said::Text("等一下".into());
+        assert_eq!(hear(0.8, "等一下"), Some((real, true)));
+    }
+
+    #[test]
+    fn 她在念時_只說三個字也停_字和字中間小聲也停() {
+        let mut c = Chat::new(true);
+        let e = run(
+            &mut c,
+            &sound(&[(1.0, 0.0), (0.4, 0.3), (1.0, 0.0)]),
+            SPEAKING,
+        );
+        assert_eq!(kinds(&e), [Event::Duck, Event::Cut, Event::Send(1)]);
+        // 她的聲音漏進來過，門檻調高了：每個字中間都掉到門檻以下
+        let mut c = Chat::new(true);
+        c.echoed(0.1);
+        let mut s = vec![(1.0, 0.0)];
+        s.extend((0..8).flat_map(|_| [(0.08, 0.4), (0.06, 0.1)]));
+        let e = run(&mut c, &sound(&s), SPEAKING);
+        assert_eq!(kinds(&e), [Event::Duck, Event::Cut]);
+        assert!(e[1].0 <= 1.6, "{e:?}");
+    }
+
+    #[test]
+    fn 認錯成她的聲音_不會整場都難插話() {
+        // 隔兩秒各咳一聲：不算她的聲音，接著照樣停
+        let mut c = Chat::new(true);
+        let cough = [(2.0, 0.0), (0.25, 0.4), (2.0, 0.0), (0.25, 0.4), (1.0, 0.0)];
+        let e = run(&mut c, &sound(&cough), SPEAKING);
+        use Event::{Back, Cut, Duck};
+        assert_eq!(kinds(&e), [Duck, Back, Duck, Back]);
+        let e = run(&mut c, &sound(&[(0.6, 0.15)]), SPEAKING);
+        assert_eq!(kinds(&e), [Duck, Cut]);
+        // 他重複她的詞，當成她的了：她再念三秒多、沒有聲音漏進來，門檻就還原
+        let mut c = Chat::new(true);
+        c.echoed(0.12);
+        let e = run(&mut c, &sound(&[(0.5, 0.0), (0.6, 0.15)]), SPEAKING);
+        assert_eq!(kinds(&e), [], "剛認錯，要大聲一點");
+        let e = run(&mut c, &sound(&[(3.5, 0.0), (0.6, 0.15)]), SPEAKING);
+        assert_eq!(kinds(&e), [Duck, Cut]);
+        // 真的一直漏進來：門檻留著，不會每幾秒又小聲一次
+        let mut c = Chat::new(true);
+        c.echoed(0.12);
+        let e = run(&mut c, &sound(&[(0.5, 0.0), (12.0, 0.12)]), SPEAKING);
+        assert_eq!(kinds(&e), []);
+    }
+
+    #[test]
+    fn 她的聲音漏進來_忽大忽小兩次就認得_他開口照樣停() {
+        let mut c = Chat::new(true);
+        let (mut low, mut all) = (false, Vec::new());
+        // 她小聲時漏進來的也小聲
+        for i in 0..80 {
+            let mine = if (60..70).contains(&i) { 0.3 } else { 0.0 };
+            let amp = [0.12, 0.02, 0.0][if i < 10 { 2 } else { usize::from(low) }];
+            let e = c.hear(&sound(&[(0.1, f32::max(mine, amp))]), Hers::Speaking);
+            low = match e {
+                Some(Event::Duck) => true,
+                Some(Event::Back) => false,
+                _ => low,
+            };
+            all.extend(e.map(|e| (i, e)));
+            if e == Some(Event::Cut) {
+                break;
+            }
+        }
+        let k: Vec<_> = all.iter().map(|x| x.1).collect();
+        use Event::{Back, Cut, Duck};
+        assert_eq!(k, [Duck, Back, Duck, Back, Duck, Cut], "{all:?}");
+        assert!(all[4].0 >= 60 && all[5].0 <= 66, "{all:?}");
+    }
+
+    #[test]
+    fn 她念完才照著說一遍_是他說的() {
+        let live = Live::new(true);
+        let mut n = None;
+        for (i, b) in sound(&[(3.0, 0.0), (1.0, 0.3), (1.0, 0.0)])
+            .chunks(1600)
+            .enumerate()
+        {
+            let now = if i < 10 { Hers::Speaking } else { Hers::Quiet };
+            if let Some(Event::Send(k)) = live.hear(b, now).unwrap().event {
+                n = Some(k);
+            }
+        }
+        let hers = "第一屆 Big Brother 冠軍那邊";
+        let said = live.say(n.unwrap(), hers, |_| {
+            Ok(Some("Big Brother 冠軍那邊".into()))
+        });
+        assert_eq!(said, Said::Text("Big Brother 冠軍那邊".into()));
     }
 
     #[test]
@@ -676,6 +883,7 @@ mod tests {
         assert!(echo("計數器把Q加一，放開", hers));
         assert!(!echo("那為什麼要等上升邊才加", hers));
         assert!(!echo("好", hers), "太短的不猜");
+        assert!(!echo("計數器？", hers), "拿她的詞來問");
         assert!(made_up("謝謝觀看！"));
         assert!(!made_up("謝謝"));
     }

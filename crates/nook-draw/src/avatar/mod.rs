@@ -37,6 +37,8 @@ pub struct Frame {
 
 /// 一小步最長幾秒
 const STEP: f64 = 1.0 / 60.0;
+/// 合嘴的速度（[`motion::ease`] 的 dt 倍數；0.8 ≈ 0.12 秒收掉六成）
+const MOUTH_RELEASE: f64 = 0.8;
 /// 一幀最多補走幾秒（4 fps 以上都跟得上）
 const MAX_WALK: f64 = 0.25;
 
@@ -62,6 +64,11 @@ pub struct Avatar {
     since: f64,
     seed: u64,
     springs: spring::State,
+    state: Option<AvatarState>,
+    /// 換狀態時新舊姿勢的差，慢慢收掉（直接換頭會一下子轉過去）
+    carry: motion::Pose,
+    /// 嘴現在的形和張多大
+    mouth: (motion::Mouth, f64),
 }
 
 fn euler(x: f64, y: f64, z: f64) -> Quat {
@@ -96,6 +103,9 @@ impl Avatar {
             eyes: (0.0, 0.0),
             words: String::new(),
             since: 0.0,
+            state: None,
+            carry: Default::default(),
+            mouth: (motion::Mouth::Aa, 0.0),
             seed: 0x9E37_79B9_7F4A_7C15,
             springs: spring::State::new(&model.springs, model.nodes.len()),
             model,
@@ -151,7 +161,31 @@ impl Avatar {
         g.eye_yaw = motion::ease(g.eye_yaw, want.eye_yaw, dt);
         g.eye_up = motion::ease(g.eye_up, want.eye_up, dt);
         let g = *g;
-        let p = motion::pose_at(input.state, t);
+        let mut p = motion::pose_at(input.state, t);
+        // 只緩衝換狀態的落差：整條姿勢拿去追的話點頭會變淺
+        let c = &mut self.carry;
+        if let Some(old) = self
+            .state
+            .replace(input.state)
+            .filter(|s| *s != input.state)
+        {
+            let q = motion::pose_at(old, t);
+            c.neck_x += q.neck_x - p.neck_x;
+            c.neck_y += q.neck_y - p.neck_y;
+            c.neck_z += q.neck_z - p.neck_z;
+            c.spine_x += q.spine_x - p.spine_x;
+            c.eye_yaw += q.eye_yaw - p.eye_yaw;
+        }
+        for (c, v) in [
+            (&mut c.neck_x, &mut p.neck_x),
+            (&mut c.neck_y, &mut p.neck_y),
+            (&mut c.neck_z, &mut p.neck_z),
+            (&mut c.spine_x, &mut p.spine_x),
+            (&mut c.eye_yaw, &mut p.eye_yaw),
+        ] {
+            *v += *c;
+            *c = motion::ease(*c, 0.0, dt * 0.5);
+        }
         self.arm = self.arm.toward(motion::point_at(input.pointing), dt);
         let arm = self.arm;
         // 指著的時候頭由 arm.turn 轉過去
@@ -219,7 +253,17 @@ impl Avatar {
         let mouth = (input.state == AvatarState::Speaking)
             .then(|| motion::mouth_at(&input.words, t - self.since, input.level))
             .flatten();
-        let open = mouth.map_or(0.0, |(_, open)| f64::from(open));
+        // 張嘴馬上跟、合嘴慢一點：聲音一段一段到，段和段的小空隙不要啪地閉上
+        let target = mouth.map_or(0.0, |(shape, open)| {
+            self.mouth.0 = shape;
+            f64::from(open)
+        });
+        self.mouth.1 = if target >= self.mouth.1 {
+            target
+        } else {
+            motion::ease(self.mouth.1, target, dt * MOUTH_RELEASE)
+        };
+        let open = self.mouth.1;
         let mut want = motion::mood_faces(input.mood, input.state, t - self.mood_since);
         if let Some(i) = motion::PARTS.iter().position(|p| *p == "Fcl_BRW_Surprised") {
             want[i] += self.hear * motion::HEAR_BROW;
@@ -231,8 +275,8 @@ impl Avatar {
         for (i, name) in motion::PARTS.iter().enumerate() {
             faces.push((name, motion::part_weight(name, self.faces[i], open) as f32));
         }
-        if let Some((shape, open)) = mouth {
-            faces.push((shape.preset(), open * 0.8));
+        if open > 0.01 {
+            faces.push((self.mouth.0.preset(), open as f32 * 0.8));
         }
         (world, faces)
     }
@@ -271,6 +315,69 @@ mod tests {
             neck = Quat::from_mat4(&a.update(&input, 1.0 / 30.0).joints[0][1]);
         }
         neck
+    }
+
+    // mutation：換狀態直接用新姿勢（頭一格就轉過去） → 紅
+    #[test]
+    fn state_change_does_not_jump() {
+        let mut a = avatar();
+        let mut input = AvatarInput {
+            state: AvatarState::Idle,
+            mood: None,
+            level: 0.0,
+            words: String::new(),
+            look_at: None,
+            pointing: false,
+        };
+        let mut last = None;
+        let mut most = 0.0f32;
+        for state in [
+            AvatarState::Idle,
+            AvatarState::Thinking,
+            AvatarState::Speaking,
+            AvatarState::Idle,
+        ] {
+            input.state = state;
+            for _ in 0..90 {
+                let neck = Quat::from_mat4(&a.update(&input, 1.0 / 30.0).joints[0][1]);
+                if let Some(q) = last.replace(neck) {
+                    most = most.max(neck.angle_between(q).to_degrees());
+                }
+            }
+        }
+        assert!(most < 3.0, "{most}");
+    }
+
+    // mutation：聲音一停嘴就直接歸零（段和段之間亂閉），或一直不合 → 紅
+    #[test]
+    fn mouth_closes_smoothly_between_chunks() {
+        let mut a = avatar();
+        let mut input = AvatarInput {
+            state: AvatarState::Speaking,
+            mood: None,
+            level: 0.3,
+            words: "好".into(),
+            look_at: None,
+            pointing: false,
+        };
+        a.update(&input, 1.0 / 30.0);
+        let loud = a.mouth.1;
+        input.level = 0.0;
+        a.update(&input, 1.0 / 30.0);
+        assert!(a.mouth.1 > loud * 0.5 && a.mouth.1 < loud, "{}", a.mouth.1);
+        for _ in 0..30 {
+            a.update(&input, 1.0 / 30.0);
+        }
+        assert!(a.mouth.1 < 0.01);
+    }
+
+    // mutation：在想的時候沒表情，或眼神定住不動 → 紅
+    #[test]
+    fn thinking_shows_on_the_face_and_moves() {
+        let t = AvatarState::Thinking;
+        assert_ne!(motion::mood_faces(None, t, 0.0), motion::Faces::default());
+        let (a, b) = (motion::pose_at(t, 1.4), motion::pose_at(t, 4.3));
+        assert!(a.neck_z > 0.1 && b.neck_z < -0.1);
     }
 
     // mutation：換語氣或換句子不重算開始時間（驚訝一直是淡的、點頭不再點） → 紅

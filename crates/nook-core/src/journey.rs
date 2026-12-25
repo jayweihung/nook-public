@@ -10,6 +10,7 @@ use crate::api::{check, lenient, lenient_one, ApiError, Client, Result};
 use crate::eda::{web_link, Example};
 use crate::flow::{self, Flow};
 use crate::links::safe_id;
+use crate::natasha::Doing;
 use crate::wave::{sig_at, Module, SigId};
 
 /// 走完整條流程的那顆設計（後端範例的代號）
@@ -139,6 +140,14 @@ impl Look {
 }
 
 impl Lab {
+    /// 他答的寫成字：選項的字、數字加單位
+    fn text(&self, a: &Answer) -> String {
+        match a {
+            Answer::Pick(i) => self.options.get(*i).cloned().unwrap_or_default(),
+            Answer::Num(n) => format!("{n} {}", self.unit).trim_end().to_owned(),
+        }
+    }
+
     pub fn kind_label(&self) -> &'static str {
         match self.kind.as_str() {
             "predict" => "先猜猜看",
@@ -601,14 +610,54 @@ impl Drill {
         })
     }
 
+    /// 給 Natasha 看的（畫面上看得到的那幾行）：第幾題、題目、選項、答了沒有。
+    /// 還沒答的照實寫還沒答，她才知道先不要說答案
+    pub fn say(&self, s: &Study) -> Vec<String> {
+        let Some(l) = self.lab() else { return vec![] };
+        let mut out = vec![];
+        let mut put = |k: String, v: &str| {
+            // 後端一行只收 100 字：長的分幾行，不截掉
+            let v: Vec<char> = v.trim().chars().collect();
+            for (i, x) in v.chunks(80).enumerate() {
+                let k = if i == 0 {
+                    k.as_str()
+                } else {
+                    "（接上一行）"
+                };
+                out.push(format!("{k}{}", x.iter().collect::<String>()));
+            }
+        };
+        put(format!("動手題{}：", self.place()), &l.q);
+        for (c, o) in ('A'..).zip(&l.options) {
+            put(format!("選項 {c}："), o);
+        }
+        match s.told.get(&l.id) {
+            None => put(String::new(), "他還沒答這一題"),
+            Some((a, v)) => {
+                let how = match (v.ok, v.hint) {
+                    (true, _) => "答對了",
+                    (_, true) => "答錯了，看了提示，還可以再答一次",
+                    _ => "答錯了",
+                };
+                put("他答".into(), &format!("「{}」，{how}", l.text(a)));
+                put(if v.hint { "提示：" } else { "解說：" }.into(), &v.why);
+            }
+        }
+        out
+    }
+
+    pub fn doing(&self, s: &Study) -> Doing {
+        match self.lab() {
+            Some(l) if s.settled(&l.id) => Doing::Told,
+            _ => Doing::Quiz,
+        }
+    }
+
     /// 「請 Natasha 講那一刻」問的那句；波形、游標停在哪（曲線是撥到哪）另外跟著送
     pub fn ask(&self, s: &Study) -> Option<String> {
         let l = self.lab()?;
         let (a, v) = s.told.get(&l.id)?;
-        let mine = match a {
-            Answer::Pick(i) => l.options.get(*i).cloned().unwrap_or_default(),
-            Answer::Num(n) => format!("{n} {}", l.unit).trim_end().to_owned(),
-        };
+        let mine = l.text(a);
         let ok = if v.ok { "答對了" } else { "答錯了" };
         let (what, how) = if l.curve() {
             (
@@ -896,6 +945,22 @@ mod tests {
         assert!(!d.covered(&s), "找錯題看得到波形");
         d.go(0);
         assert!(d.covered(&s) && d.look(&s).is_none() && d.ask(&s).is_none());
+        // 沒寫還沒答 → 她直接把答案說出來
+        assert_eq!(
+            d.say(&s),
+            [
+                "動手題第 1／2 題：是多少？",
+                "選項 A：5",
+                "選項 B：6",
+                "他還沒答這一題"
+            ]
+        );
+        let mut long = d.clone();
+        long.labs[0].q = "長".repeat(170);
+        let say = long.say(&s);
+        assert_eq!(say.len(), 6);
+        assert!(say.iter().all(|l| l.chars().count() <= 100));
+        assert_eq!(say.concat().matches('長').count(), 170, "不截掉");
         assert_eq!(d.lab().unwrap().wiki_title(), "計數器");
         let answer = |s: &mut Study, d: &Drill, i, ok| {
             let n = s.send();
@@ -908,6 +973,14 @@ mod tests {
         answer(&mut s, &d, 1, false);
         assert!(d.covered(&s) && d.look(&s).is_none(), "還在想");
         assert_eq!(s.told["hold"].1.why, "看條件");
+        assert_eq!(d.doing(&s), Doing::Quiz, "還能再答一次");
+        assert_eq!(
+            d.say(&s)[3..],
+            [
+                "他答「6」，答錯了，看了提示，還可以再答一次",
+                "提示：看條件"
+            ]
+        );
         let mut peek = s.clone();
         peek.peek(&d.lab().unwrap().id);
         assert!(!d.covered(&peek));
@@ -915,6 +988,8 @@ mod tests {
         assert!(!d.covered(&s));
         assert_eq!(d.look(&s).unwrap().t, 26);
         assert!(d.ask(&s).unwrap().contains("我答「5」，答對了"));
+        assert_eq!(d.doing(&s), Doing::Told);
+        assert_eq!(d.say(&s)[3], "他答「5」，答對了");
         d.go(9);
         assert_eq!(d.at, 1);
         assert_eq!(d.lab().unwrap().look, None, "讀不懂的那刻當沒有");

@@ -19,7 +19,7 @@ use nook_core::journey::{
     maze_line, not_sent, number, place_done, place_how, Answer, Drill, Game, Lab, Look, Study,
     Turn, Verdict, EXAMPLE, MAZE_HOW, NOT_NUMBER,
 };
-use nook_core::natasha::{ChipAt, NO_FILE};
+use nook_core::natasha::{ChipAt, Doing, NO_FILE};
 use nook_draw::chip_theme;
 use nook_draw::flow as draw;
 use nook_draw::gds as dg;
@@ -238,6 +238,14 @@ pub(crate) fn drill_view(ex: &str, file: &str) -> Value {
         "wiki": (!l.wiki.is_empty()).then(|| json!({"slug": l.wiki, "title": l.wiki_title()})),
         "prev": to(d.at.checked_sub(1)), "next": to(Some(d.at + 1)),
     })
+}
+
+/// 同一題給 Natasha 看的那幾行，和答完了沒
+pub(crate) fn drill_say(ex: &str, file: &str) -> Option<(Doing, Vec<String>)> {
+    let g = lock(&STATE);
+    let d = (g.drill.as_ref()).filter(|d| g.drill_on && d.ex == ex)?;
+    d.lab().filter(|l| l.wave == file)?;
+    Some((d.doing(&g.study), d.say(&g.study)))
 }
 
 /// 動手的那塊

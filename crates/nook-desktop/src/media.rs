@@ -1615,10 +1615,10 @@ impl Root {
         }
     }
 
-    pub(crate) fn episodes_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn episodes_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let m = &self.media;
         let Some(grid) = m.grid.clone() else {
-            return self.media_skeleton(t);
+            return self.media_skeleton();
         };
         div()
             .flex_1()
@@ -1747,7 +1747,7 @@ impl Root {
                 .into_any_element(),
                 None => div()
                     .children(self.late("media", t, cx, Self::load_media))
-                    .child(self.media_skeleton(t))
+                    .child(self.media_skeleton())
                     .into_any_element(),
             })
         } else if all.is_empty() {
@@ -2255,7 +2255,7 @@ impl Root {
             .child(
                 div()
                     .mt(px(10.))
-                    .h(tx(TITLE_LH * 2.))
+                    .max_h(tx(TITLE_LH * 2.))
                     .text_size(tx(13.5))
                     .font_weight(FontWeight::MEDIUM)
                     .line_height(tx(TITLE_LH))
@@ -2264,6 +2264,7 @@ impl Root {
                     .pr(px(6.))
                     .child(a.title.clone()),
             )
+            // 來源緊跟著標題；只有一行標題時，空的那行留在卡片最下面
             .child(
                 div()
                     .mt(px(4.))
@@ -2285,16 +2286,10 @@ impl Root {
     }
 
     /// 清單還沒拿到：跟真的卡片一樣的位置，先墊灰底
-    fn media_skeleton(&self, t: &Tokens) -> AnyElement {
+    fn media_skeleton(&self) -> AnyElement {
         let width = self.media.width.get();
         let (cols, w) = (card_cols(width), card_w(width));
-        let bar = |k: f32| {
-            div()
-                .h(px(12.))
-                .w(relative(k))
-                .rounded(px(4.))
-                .bg(rgb(t.hover))
-        };
+        let bar = |k: f32| ui::bone().h(px(12.)).w(relative(k));
         div()
             .flex()
             .flex_col()
@@ -2307,12 +2302,7 @@ impl Root {
                         .flex()
                         .flex_col()
                         .gap(px(10.))
-                        .child(
-                            div()
-                                .h(px(cover_h(w)))
-                                .rounded(px(COVER_R))
-                                .bg(rgb(t.hover)),
-                        )
+                        .child(ui::bone().h(px(cover_h(w))).rounded(px(COVER_R)))
                         .child(bar(0.85))
                         .child(bar(0.4))
                 }))
