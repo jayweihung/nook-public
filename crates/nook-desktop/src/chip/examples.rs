@@ -59,6 +59,9 @@ pub(crate) struct Examples {
     fetching: Option<String>,
     /// 最後一次要開的（哪個檔、指到哪）：再試一次照它
     asked: Option<(Example, Option<InChip>)>,
+    /// 沒打開的那個和原因：寫在它那一排、那張卡底下，不寫在離得遠的最上面
+    bad: Option<(String, SharedString)>,
+    /// 讀不到清單
     note: Option<SharedString>,
     /// 按過標題收合、展開；None 照預設（沒開檔或正在看範例才展開）
     open: Option<bool>,
@@ -123,7 +126,8 @@ impl Root {
 
     /// 範例那塊寫著的錯（讀不到清單、下載失敗）
     pub(super) fn ex_note(&self) -> Option<&str> {
-        self.chip.ex.note.as_deref()
+        let e = &self.chip.ex;
+        (e.note.as_ref().or(e.bad.as_ref().map(|b| &b.1))).map(|s| s.as_ref())
     }
 
     /// 每次畫晶片頁：搜尋框還沒建就建，清單還沒讀就讀
@@ -177,7 +181,7 @@ impl Root {
     fn ex_click(&mut self, x: Example, low: bool, drill: bool, cx: &mut Context<Self>) {
         self.chip.ex.low = low;
         self.chip.ex.drill = drill.then(|| x.id.clone());
-        self.ex_open(x, None, cx);
+        self.ex_fetch(x, None, cx);
     }
 
     /// 搜尋框改了：停 TYPE_MS 沒再打才搜
@@ -234,7 +238,7 @@ impl Root {
         let n = self.wait("examples", cx);
         let e = &mut self.chip.ex;
         e.loading = true;
-        e.note = None;
+        (e.note, e.bad) = (None, None);
         let (gen, q) = (e.browse.gen, e.browse.head());
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -422,9 +426,15 @@ impl Root {
         .detach();
     }
 
+    /// 開範例的檔（連結、步驟、分頁）：先前「今天再考」沒下載成的不算了，不然會跳去動手題
+    fn ex_open(&mut self, ex: Example, at: Option<InChip>, cx: &mut Context<Self>) {
+        self.chip.ex.drill = None;
+        self.ex_fetch(ex, at, cx);
+    }
+
     /// 下載要開的檔到快取，好了用晶片頁開本機檔那條路打開 `open`；`at` 是打開後要指到的地方。
     /// 清單上的是摘要（沒有檔）：先拿完整內容
-    fn ex_open(&mut self, ex: Example, at: Option<InChip>, cx: &mut Context<Self>) {
+    fn ex_fetch(&mut self, ex: Example, at: Option<InChip>, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         let ex = match self.chip.ex.full.get(&ex.id) {
             // 拿過的完整內容，照這次要開的檔
@@ -444,9 +454,9 @@ impl Root {
         let id = ex.id.clone();
         let e = &mut self.chip.ex;
         e.pick = Some(id.clone());
-        e.note = None;
+        e.bad = None;
         let Some(dir) = eda::dir() else {
-            e.note = Some("找不到快取資料夾，存不了範例".into());
+            e.bad = Some((id, "找不到快取資料夾，存不了範例".into()));
             return cx.notify();
         };
         e.fetching = Some(id.clone());
@@ -492,7 +502,7 @@ impl Root {
                         r.chip.goto = at.map(|x| (p.clone(), x));
                         r.chip_open(p, cx);
                     }
-                    Err(e) => r.chip.ex.note = Some(e.into()),
+                    Err(e) => r.chip.ex.bad = Some((id, e.into())),
                 }
                 cx.notify();
             });
@@ -639,9 +649,15 @@ impl Root {
                 None => small("讀取中…".into()).into_any_element(),
             });
         }
+        // 沒打開的那個在清單上看得到就寫在它底下（見 ex_item），看不到才寫這裡
+        let listed = |id: &str| {
+            let open = (e.browse.sections.iter().flatten()).filter(|s| s.open);
+            let mut all = open.flat_map(|s| &s.items).chain(e.browse.route());
+            all.any(|x| x.id == id)
+        };
+        let bad = e.bad.as_ref().filter(|b| !listed(&b.0)).map(|b| &b.1);
         col = col.children(
-            e.note
-                .clone()
+            (e.note.as_ref().or(bad).cloned())
                 .map(|n| div().text_size(tx(13.)).text_color(rgb(t.warn)).child(n)),
         );
         let Some(sections) = &e.browse.sections else {
@@ -810,6 +826,7 @@ impl Root {
                     .when(e.fetching.as_ref() == Some(&x.id), |d| {
                         d.child(self.ex_waiting(t, cx))
                     })
+                    .children(self.ex_bad(&x.id, true, t, cx))
                     .when(!busy, |d| {
                         d.cursor_pointer().hover(|d| d.bg(rgb(t.hover))).on_click(
                             cx.listener(move |r, _, _, cx| r.ex_click(x0.clone(), low, false, cx)),
@@ -854,14 +871,47 @@ impl Root {
         )
     }
 
+    /// 照剛才那樣再開一次（「今天再考」的也還是開那一題）
+    fn ex_again(&mut self, cx: &mut Context<Self>) {
+        if let Some((x, at)) = self.chip.ex.asked.clone() {
+            self.ex_fetch(x, at, cx);
+        }
+    }
+
+    /// 這個範例沒打開：原因和「再試一次」。`card` 是右邊的卡片，不然是左欄那一排底下
+    fn ex_bad(
+        &self,
+        id: &str,
+        card: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Div> {
+        let (_, why) = self.chip.ex.bad.as_ref().filter(|b| b.0 == id)?;
+        // 旁邊就是「再試一次」的鈕
+        let why = why.trim_end_matches("，再試一次").to_owned();
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .text_size(tx(12.))
+                .child(div().text_color(rgb(t.warn)).child(why))
+                .child(
+                    Button::new(SharedString::from(format!("ex-bad-{card}-{id}")))
+                        .xsmall()
+                        .label("再試一次")
+                        .on_click(cx.listener(|r, _, _, cx| {
+                            cx.stop_propagation();
+                            r.ex_again(cx)
+                        })),
+                ),
+        )
+    }
+
     /// 正在下載的那個底下那行：等太久就說、給「再試一次」
     fn ex_waiting(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let again = |r: &mut Root, cx: &mut Context<Root>| {
-            if let Some((x, at)) = r.chip.ex.asked.clone() {
-                r.ex_open(x, at, cx);
-            }
-        };
-        match self.late("ex-open", t, cx, again) {
+        match self.late("ex-open", t, cx, Self::ex_again) {
             Some(d) => d.into_any_element(),
             None => div()
                 .text_size(tx(12.))
@@ -981,7 +1031,13 @@ impl Root {
         if fetching {
             col = col.child(div().px(px(8.)).child(self.ex_waiting(t, cx)));
         }
+        col = col.children(self.ex_bad(&x.id, false, t, cx).map(|d| d.px(px(8.))));
         if !on {
+            return col.into_any_element();
+        }
+        // 完整內容還沒拿到：不知道有哪幾步，列出來會說成「這個範例還沒有」
+        if x.is_summary() {
+            let col = col.rounded(px(8.)).pb(px(8.)).bg(rgb(t.sel));
             return col.into_any_element();
         }
         // 外面收來的範例：點開時寫出處（內建的不寫，說明卡有）

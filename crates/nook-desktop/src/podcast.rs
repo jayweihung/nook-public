@@ -296,7 +296,12 @@ impl Root {
                                     if tone == Tone::Error { t.warn } else { t.muted },
                                 ))),
                         )
-                        .children(limit.map(|q| div().w(px(48.)).child(Input::new(&q).small())))
+                        .children(limit.map(|q| {
+                            (div().flex().items_center().gap(px(6.)))
+                                .child(small("每次".into()).text_color(rgb(t.muted)))
+                                .child(div().w(px(48.)).child(Input::new(&q).small()))
+                                .child(small("集".into()).text_color(rgb(t.muted)))
+                        }))
                 }))
                 .into_any_element(),
         };

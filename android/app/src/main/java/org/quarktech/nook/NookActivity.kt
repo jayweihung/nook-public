@@ -4901,7 +4901,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val v = voc ?: return@apply
         head.addView(searchField(vocBox), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(4)) })
         val srcs = v.optJSONArray("sources") ?: JSONArray()
-        if (srcs.length() > 1) head.addView(chipRow(listOf("" to "全部來源") + (0 until srcs.length()).map { srcs.optString(it) to srcs.optString(it) }, vocSrc ?: "") { k ->
+        if (srcs.length() > 1) head.addView(chipRow(listOf("" to "全部來源") + (0 until srcs.length()).map { val s = srcs.getJSONArray(it); s.optString(0) to s.optString(1) }, vocSrc ?: "") { k ->
             vocSrc = k.ifEmpty { null }; pickVocab(); render()
         })
         vocCount = text("", 12f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }.also { head.addView(it) }

@@ -101,6 +101,15 @@ pub fn vocab_sources(words: &[VocabWord]) -> Vec<String> {
     s
 }
 
+/// 來源給人看的名字；後端記的是匯入時的代號。不認得的照原字
+pub fn source_name(source: &str) -> &str {
+    match source {
+        "olp-en-cefrj" => "CEFR-J 單字表",
+        "oxford-5000" => "牛津 5000",
+        s => s,
+    }
+}
+
 /// 照來源（None 是全部）、搜尋字篩，回留下的位置（同網頁：不分大小寫，比字、詞性、等級、來源）
 pub fn vocab_filter(words: &[VocabWord], query: &str, source: Option<&str>) -> Vec<usize> {
     let q = query.trim().to_lowercase();
@@ -110,9 +119,15 @@ pub fn vocab_filter(words: &[VocabWord], query: &str, source: Option<&str>) -> V
         .filter(|(_, w)| source.is_none_or(|s| w.source.eq_ignore_ascii_case(s)))
         .filter(|(_, w)| {
             q.is_empty()
-                || [&w.word, &w.part_of_speech, &w.cefr_level, &w.source]
-                    .iter()
-                    .any(|f| f.to_lowercase().contains(&q))
+                || [
+                    &w.word,
+                    &w.part_of_speech,
+                    &w.cefr_level,
+                    &w.source,
+                    source_name(&w.source),
+                ]
+                .iter()
+                .any(|f| f.to_lowercase().contains(&q))
         })
         .map(|(i, _)| i)
         .collect()
@@ -397,6 +412,18 @@ mod tests {
         assert_eq!(vocab_filter(&all, "VERB", None).len(), 2);
         assert_eq!(vocab_filter(&all, "verb", Some("OXFORD")), [2]);
         assert_eq!(vocab_filter(&all, "c1", None).len(), 1);
+        let all = [w("run", "verb", "a1", "oxford-5000")];
+        assert_eq!(
+            vocab_filter(&all, "牛津", None),
+            [0],
+            "照畫面上的名字也找得到"
+        );
+        assert_eq!(
+            vocab_filter(&all, "", Some("oxford-5000")),
+            [0],
+            "篩來源照舊用代號"
+        );
+        assert_eq!(source_name("別的"), "別的");
     }
 
     #[test]

@@ -247,7 +247,7 @@ public final class NativeNook {
     public static native String podcasts();
     /** 改一個來源：what 是 on（n 是 1／0）、limit（n 集）→ {} 或 {"error","login"} */
     public static native String podcastDo(long id, String what, long n);
-    /** 單字庫：{"words":[[字,詞性,等級,來源]],"sources":[來源]}（會連網） */
+    /** 單字庫：{"words":[[字,詞性,等級,來源的名字]],"sources":[[來源,來源的名字]]}（會連網） */
     public static native String vocab();
     /** 影音「統計」（會連網）：{"days":[{"day","seconds","label","time"}],"since"}，舊到新、最後一筆是今天；{"error","login"} */
     public static native String mediaDaily();

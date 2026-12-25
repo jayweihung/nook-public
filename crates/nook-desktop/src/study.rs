@@ -356,13 +356,16 @@ impl Root {
         for src in s.sources.clone() {
             let on = s.source.as_deref() == Some(src.as_str());
             sources.push(
-                chip(format!("voc-{src}").into(), src.clone(), on).on_click(cx.listener(
-                    move |r, _, _, cx| {
-                        r.media.study.source = Some(src.clone());
-                        r.vocab_refilter(cx);
-                        cx.notify();
-                    },
-                )),
+                chip(
+                    format!("voc-{src}").into(),
+                    quiz::source_name(&src).into(),
+                    on,
+                )
+                .on_click(cx.listener(move |r, _, _, cx| {
+                    r.media.study.source = Some(src.clone());
+                    r.vocab_refilter(cx);
+                    cx.notify();
+                })),
             );
         }
         let toolbar = div()
@@ -815,7 +818,7 @@ fn word_card(i: usize, w: &VocabWord, t: &Tokens, cx: &mut Context<Root>) -> Any
                 .text_color(rgb(t.muted))
                 .child(
                     div().flex_1().min_w_0().truncate().child(
-                        [w.part_of_speech.as_str(), w.source.as_str()]
+                        [w.part_of_speech.as_str(), quiz::source_name(&w.source)]
                             .into_iter()
                             .filter(|s| !s.is_empty())
                             .collect::<Vec<_>>()

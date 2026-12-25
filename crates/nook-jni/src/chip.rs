@@ -1762,6 +1762,16 @@ b11 c
             "第 2／2 題",
             "從上次那題接"
         );
+        // 今天再考：開到期的那題，之前的答案清掉
+        let mut b = ExBrowse::default();
+        let labs = json!({"total": 2, "right": 1, "again": ["on"]});
+        b.got_labs(serde_json::from_value(json!({ "lamp": labs })).unwrap());
+        lock(&STATE).browse = Some(b);
+        let d = &again("lamp")["drill"];
+        assert_eq!(
+            (&d["place"], &d["settled"], &d["covered"]),
+            (&json!("第 1／2 題"), &json!(false), &json!(true))
+        );
         act("close", 0., 0.);
         assert!(journey::drill_view("lamp", "lamp_tb.vcd").is_null());
         forget();

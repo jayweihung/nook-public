@@ -28,7 +28,7 @@ pub fn forget() {
     *lock(&QUIZ) = None;
 }
 
-/// 連網拿單字庫：`{"words":[[字,詞性,等級,來源]],"sources":[來源]}`，搜尋用 [`vocab_pick`]
+/// 連網拿單字庫：`{"words":[[字,詞性,等級,來源]],"sources":[[來源,給人看的名字]]}`，搜尋用 [`vocab_pick`]
 pub fn vocab() -> Value {
     match api() {
         Ok(a) => vocab_of(&a),
@@ -47,8 +47,8 @@ pub(crate) fn vocab_of(a: &Client) -> Value {
         return fail("拿到一半登出了");
     }
     let v = json!({
-        "words": got.iter().map(|w| json!([w.word, w.part_of_speech, w.cefr_level.to_uppercase(), w.source])).collect::<Vec<_>>(),
-        "sources": quiz::vocab_sources(&got),
+        "words": got.iter().map(|w| json!([w.word, w.part_of_speech, w.cefr_level.to_uppercase(), quiz::source_name(&w.source)])).collect::<Vec<_>>(),
+        "sources": quiz::vocab_sources(&got).iter().map(|s| json!([s, quiz::source_name(s)])).collect::<Vec<_>>(),
     });
     *g = got;
     v
@@ -254,5 +254,27 @@ mod tests {
         crate::set_token("https://x.org", None).unwrap();
         assert!(vocab_pick("", None).is_empty());
         assert_eq!(quiz_do("next", 0)["error"], "還沒有題目");
+    }
+
+    /// 篩選鈕要代號（拿來篩）和名字（給人看）兩樣，少一樣 Kotlin 那邊就對不起來
+    #[test]
+    fn 單字庫的來源_代號和名字都給() {
+        use std::io::{Read, Write};
+        let _g = crate::test_global();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0; 4096]).unwrap();
+            let body = r#"[{"word":"apple","part_of_speech":"noun","cefr_level":"a1","source":"oxford-5000"}]"#;
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        crate::set_token(&site, Some("k".into())).unwrap();
+        let v = vocab();
+        h.join().unwrap();
+        assert_eq!(v["sources"], json!([["oxford-5000", "牛津 5000"]]));
+        assert_eq!(v["words"], json!([["apple", "noun", "A1", "牛津 5000"]]));
+        assert_eq!(vocab_pick("", Some("oxford-5000")), [0]);
+        crate::set_token("https://x.org", None).unwrap();
     }
 }
