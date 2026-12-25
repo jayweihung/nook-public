@@ -1836,6 +1836,8 @@ impl Root {
                         let none = natasha::no_reply(&c.chat, &tail);
                         r.natasha_lines(topic.as_deref(), c.chat);
                         r.natasha.lines.spoke(now_secs());
+                        // 剛問的那句在字幕上做記號（#1211）：開著影音才拿
+                        r.media_asked(cx);
                         if now {
                             r.natasha_closed(rest, last, none, tail, cx);
                         }

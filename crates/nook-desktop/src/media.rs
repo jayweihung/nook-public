@@ -7,7 +7,7 @@
 //! shortcut: 沒做迷你播放器、關 App 時存位置；之後要再加
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,6 +28,7 @@ use gpui_kit::{
     Task, Window,
 };
 use nook_core::api::{ApiError, Client};
+use nook_core::asked;
 use nook_core::items::{Item, Pick};
 use nook_core::look;
 use nook_core::media::{
@@ -333,6 +334,14 @@ struct Player {
     zh_all: bool,
     /// 沒全開時點那句旁邊的「中」看的那一句
     zh_one: Option<usize>,
+    /// 這集問過 Natasha 的地方（#1211），舊的在前；開一集、她回完一句重拿
+    asked: Vec<asked::Mark>,
+    /// 每句字幕問過哪幾則（`asked` 的索引）
+    asked_on: BTreeMap<usize, Vec<usize>>,
+    /// 展開了哪一句的問答
+    asked_open: Option<usize>,
+    /// 框裡打開來看的舊問答（他說的那則 id）；最新的一則一直開著
+    asked_old: HashSet<i64>,
     lines: ListState,
     /// 聽力教材捲到哪
     study_scroll: ScrollHandle,
@@ -394,7 +403,39 @@ impl Player {
     fn set_cues(&mut self, cues: Vec<Cue>) {
         self.words = split_words(&cues, self.lesson.as_ref());
         self.cues = cues;
+        let m = std::mem::take(&mut self.asked);
+        self.set_asked(m);
         self.relist();
+    }
+
+    /// 問過的地方換了、字幕換了：重新掛到每一句；展開的那句沒有了就收起來
+    fn set_asked(&mut self, marks: Vec<asked::Mark>) {
+        let on = asked::on_cues(&self.cues, &marks);
+        // 記號多了、少了的那幾句重量高度（不整份重量：他捲在哪就留在哪）
+        let changed: Vec<usize> = (self.asked_on.keys().chain(on.keys()))
+            .copied()
+            .filter(|i| self.asked_on.get(i) != on.get(i) && *i < self.cues.len())
+            .collect();
+        (self.asked_on, self.asked) = (on, marks);
+        self.asked_open = self.asked_open.filter(|i| self.asked_on.contains_key(i));
+        for i in changed {
+            self.lines.splice(i..i + 1, 1);
+        }
+    }
+
+    /// 展開、收起某一句的問答
+    fn toggle_asked(&mut self, i: usize) {
+        let was = self.asked_open.replace(i);
+        if was == Some(i) {
+            self.asked_open = None;
+        }
+        for j in [was, Some(i)]
+            .into_iter()
+            .flatten()
+            .filter(|j| *j < self.cues.len())
+        {
+            self.lines.splice(j..j + 1, 1);
+        }
     }
 
     /// 字幕清單從頭量（換一批、換練習方式）
@@ -815,6 +856,10 @@ impl Root {
             zh: Vec::new(),
             zh_all: false,
             zh_one: None,
+            asked: Vec::new(),
+            asked_on: BTreeMap::new(),
+            asked_open: None,
+            asked_old: HashSet::new(),
             // 每句的高度一開始就量好：只量畫過的，捲軸會越捲越短、拉不到最下面
             lines: ListState::new(0, ListAlignment::Top, px(400.)).measure_all(),
             study_scroll: ScrollHandle::new(),
@@ -916,6 +961,30 @@ impl Root {
         .detach();
     }
 
+    /// 這集問過 Natasha 的地方（#1211）：開一集、她回完一句都重拿；拿不到照舊用手上的（記號只是少幾個，不擋播放）
+    pub(crate) fn media_asked(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let Some(p) = self.media.player.as_ref() else {
+            return;
+        };
+        let (seq, vid) = (p.seq, p.asset.video_id.clone());
+        cx.spawn(async move |this, cx| {
+            let got = (cx.background_executor())
+                .spawn(async move { api.asked_media(&vid) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                let (Some(p), Ok(m)) = (r.media.player.as_mut(), got) else {
+                    return;
+                };
+                if p.seq == seq && p.asked != m {
+                    p.set_asked(m);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 拿開著的這集的音檔網址、字幕、上次的位置，好了就播；再試一次也走這裡
     fn episode_load(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
@@ -943,6 +1012,8 @@ impl Root {
                     cx.notify();
                     return;
                 }
+                // 問過的地方跟字幕一起拿；先到後到都會掛到字幕上（set_cues、set_asked 各自重掛）
+                r.media_asked(cx);
                 let p = r.media.player.as_mut().expect("剛看過");
                 p.loading = false;
                 match one {
@@ -3291,6 +3362,39 @@ impl Root {
                 // 每句都擺一顆太吵：滑到那句才出，打開的、正在念的那句一直在
                 .child(if one || on { b } else { ui::reveal(b, "cue") })
         });
+        // 問過 Natasha 的句子（#1211）：旁邊一個記號寫問過幾次，點了在這句下面看當時的問答
+        let asked_n = p.asked_on.get(&i).map_or(0, Vec::len);
+        let asked_open = p.asked_open == Some(i);
+        let asked_btn = (asked_n > 0).then(|| {
+            let tip = if asked_open {
+                "收起問過的"
+            } else {
+                "看問過 Natasha 的回答"
+            };
+            div()
+                .flex_none()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .h(tx(CUE_LH))
+                .flex()
+                .items_center()
+                .child(
+                    Button::new(("asked", i))
+                        .ghost()
+                        .xsmall()
+                        .icon(Lucide::MessageCircle)
+                        .label(asked_n.to_string())
+                        .tooltip(tip)
+                        .accessibility_label(format!("這句問過 Natasha {asked_n} 次，{tip}"))
+                        .selected(asked_open)
+                        .on_click(cx.listener(move |r, _, _, cx| {
+                            if let Some(p) = r.media.player.as_mut() {
+                                p.toggle_asked(i);
+                            }
+                            cx.notify();
+                        })),
+                )
+        });
+        let asked_box = asked_open.then(|| self.asked_box(i, t, cx));
         cue_line(("cue", i), on, past, start, t)
             .group("cue")
             // 廣告句留著但淡掉、斜體、標「廣告」（同網頁：藏起來時間會跳一段說不出為什麼）
@@ -3339,10 +3443,119 @@ impl Root {
                                                 .document_order(i as u64 * 2 + 1),
                                         ),
                                 )
-                            }),
+                            })
+                            .children(asked_box),
                     ),
             )
             .children(zh_btn)
+            .children(asked_btn)
+            .into_any_element()
+    }
+
+    /// 展開的那句問過的問答：照時間排，最新的一則打開，舊的收成一行（點了打開）。
+    /// 點框裡不算點這句（不跳過去），字選得起來
+    fn asked_box(&self, i: usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let Some(p) = self.media.player.as_ref() else {
+            return div().into_any_element();
+        };
+        let list = p.asked_on.get(&i).map_or(&[][..], Vec::as_slice);
+        let line = p.cues.get(i).map_or("", |c| c.text.as_str());
+        let last = list.len().saturating_sub(1);
+        let rows = list.iter().enumerate().filter_map(|(k, &m)| {
+            let m = p.asked.get(m)?;
+            let open = k == last || p.asked_old.contains(&m.id);
+            let id = m.id;
+            let head = div()
+                .id(("asked-head", id as u64))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(tx(12.5))
+                .line_height(tx(18.))
+                .text_color(rgb(t.muted))
+                .when(k != last, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.text_color(rgb(t.fg)))
+                        .on_click(cx.listener(move |r, _, _, cx| {
+                            if let Some(p) = r.media.player.as_mut() {
+                                if !p.asked_old.remove(&id) {
+                                    p.asked_old.insert(id);
+                                }
+                                p.lines.splice(i..i + 1, 1);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(if open {
+                                Lucide::ChevronDown
+                            } else {
+                                Lucide::ChevronRight
+                            })
+                            .size(px(12.)),
+                        )
+                })
+                .child(asked::head(m, line))
+                .when(!open, |d| {
+                    let said: String = m.said.trim().chars().take(30).collect();
+                    d.child(div().min_w_0().truncate().child(format!("你：{said}")))
+                });
+            let body = open.then(|| {
+                let answer = m.answer.clone().filter(|a| !a.trim().is_empty());
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_color(rgb(t.fg))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(SelectableText::new(
+                                ("asked-said", id as u64),
+                                format!("你：{}", m.said.trim()),
+                            )),
+                    )
+                    .child(match answer {
+                        Some(a) => TextView::markdown(("asked-answer", id as u64), a)
+                            .selectable(true)
+                            .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
+                            .into_any_element(),
+                        None if m.reply.is_none() => div()
+                            .text_color(rgb(t.muted))
+                            .child("她還沒回這句")
+                            .into_any_element(),
+                        None => div()
+                            .text_color(rgb(t.muted))
+                            .child("她有回，這版後端還沒給回答的內容；打開 Natasha 的對話看")
+                            .into_any_element(),
+                    })
+            });
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(head)
+                    .children(body),
+            )
+        });
+        div()
+            .id(("asked-box", i))
+            .mt(px(8.))
+            .p(px(12.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(t.line))
+            .bg(rgb(t.panel))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .text_size(tx(14.))
+            .line_height(tx(21.))
+            .font_weight(FontWeight::NORMAL)
+            .cursor_default()
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .children(rows)
             .into_any_element()
     }
 }

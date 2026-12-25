@@ -305,6 +305,12 @@ class NookActivity : Activity() {
     private var natFrom = 0
     /** 影音：講解展開在第幾句下面（不換頁、不分割畫面，站長 12/23 #1037）；-1 沒開 */
     private var natCue = -1
+    /** 影音：問過 Natasha 的句子（#1211，mediaAsked 的 on）：第幾句→那句的問答（舊的在前）；askedRaw 是原樣，沒變不重畫 */
+    private var asked: Map<Int, JSONArray> = emptyMap()
+    private var askedRaw = ""
+    /** 記號點開的那句（-1 沒開）；舊的問答點開了哪幾則（最新的一直開著） */
+    private var askedOpen = -1
+    private val askedOld = mutableSetOf<Long>()
     /** 展開之後問了幾次：只列這幾次的，更早的在「整段對話」 */
     private var natCueAsks = 0
     private var cueChat: LinearLayout? = null
@@ -803,7 +809,7 @@ class NookActivity : Activity() {
         // 回到前景、離上次查超過 6 小時：自己查一次新版，有的話「設定」後面加一個點
         if (signedIn && upPct < 0 && (upAt == 0L || SystemClock.elapsedRealtime() - upAt > 6 * 3600_000L)) checkUpdate()
         // 畫面被收掉又開（服務還在播）：把那集拿回來
-        if (signedIn && ep == null) NativeNook.mediaNow()?.let { ep = JSONObject(it); if (tab != 5 && !keepTab) tab = 1; render() }
+        if (signedIn && ep == null) NativeNook.mediaNow()?.let { ep = JSONObject(it); if (tab != 5 && !keepTab) tab = 1; render(); askedLoad() }
         keepTab = false // 只管重建後第一次回前景
         if (ep != null) withCtl { c ->
             // 服務已經停了（沒在播時被系統收掉，位置停下時存過）：那集不算開著
@@ -2839,7 +2845,63 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 if (natNotes == null) natSpeak(j.optJSONArray("say"))
                 natLines?.let { a -> (a.length() - 1 downTo 0).map { a.getJSONObject(it) }.firstOrNull { !it.optBoolean("mine") } }.let { natNotesEnd(it?.optString("body")) }
                 natFill()
+                askedLoad() // 剛問的那句多一個記號
             }
+        }
+    }
+
+    private fun askedClear() { asked = emptyMap(); askedRaw = ""; askedOpen = -1; askedOld.clear() }
+
+    /** 重拿開著的這集問過的句子；換了集、內容沒變就不動 */
+    private fun askedLoad() {
+        val id = ep?.optString("id")?.takeIf { it.isNotEmpty() } ?: return
+        load.execute {
+            val j = JSONObject(NativeNook.mediaAsked())
+            ui.post {
+                if (isDestroyed || ep?.optString("id") != id || str(j, "vid") != id) return@post
+                val on = j.optJSONArray("on") ?: JSONArray()
+                if (on.toString() == askedRaw) return@post
+                askedRaw = on.toString()
+                asked = (0 until on.length()).associate { on.getJSONArray(it).let { r -> r.getInt(0) to r.getJSONArray(1) } }
+                if (askedOpen !in asked) askedOpen = -1
+                cueAdapter.notifyDataSetChanged()
+            }
+        }
+    }
+
+    private fun toggleAsked(i: Int) {
+        askedOpen = if (askedOpen == i) -1 else i
+        cueAdapter.notifyDataSetChanged()
+    }
+
+    /** 記號點開的框：只列問這句的，照時間排；最新的展開，舊的收成一行（點了再開） */
+    private fun askedCard(i: Int, rows: JSONArray) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        isClickable = true // 點框裡不算點這句（不跳過去）
+        setPadding(dp(14), dp(10), dp(14), dp(10))
+        background = round(ROW_R, blend(tone("card"), col(R.color.fg), 0.04f))
+        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(72), 0, dp(16), dp(8)) }
+        val last = rows.length() - 1
+        for (k in 0..last) {
+            val m = rows.getJSONObject(k)
+            val id = m.optLong("id")
+            val open = k == last || id in askedOld
+            val head = text(m.optString("head"), 12f, col(R.color.muted)).apply {
+                setPadding(0, if (k == 0) 0 else dp(10), 0, dp(4))
+                if (k != last) {
+                    minHeight = dp(40); gravity = Gravity.CENTER_VERTICAL
+                    compoundDrawablePadding = dp(4)
+                    setCompoundDrawablesRelative(getDrawable(if (open) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right)!!.mutate().apply { setBounds(0, 0, dp(14), dp(14)); setTint(col(R.color.muted)) }, null, null, null)
+                    contentDescription = (if (open) "收起 " else "打開 ") + m.optString("when") + " 問的"
+                    setOnClickListener { if (!askedOld.remove(id)) askedOld += id; cueAdapter.notifyDataSetChanged() }
+                }
+            }
+            addView(head)
+            if (!open) continue
+            addView(text("你：" + m.optString("said"), 15f, col(R.color.fg)).apply { typeface = SEMI; setTextIsSelectable(true) })
+            val a = str(m, "answer")
+            if (a != null) addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, 0); Rich(this@NookActivity).fill(this, a) })
+            else addView(text(if (m.optBoolean("replied")) "她有回，這版後端還沒給回答的內容；打開 Natasha 的對話看" else "她還沒回這句", 14f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, 0) })
         }
     }
 
@@ -4242,6 +4304,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         stopEpisode()
         ep = JSONObject().put("id", id).put("title", a.optString("title")); epNote = "打開中…"
         curCue = -1; loopNow = JSONObject(); mode = 0; syncShadow(); lessonOn = false; lessonPics.clear()
+        askedClear()
         cueFollow = true; cueList.setSelection(0)
         render()
         val mine = ep
@@ -4260,6 +4323,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 ep = j; epNote = null; zhOne = -1
                 cueAdapter.notifyDataSetChanged()
                 render()
+                askedLoad() // 拿不到就沒記號，不擋播放
                 withCtl { c -> if (ep === j) play(c, j, hold = hold) }
             }
         }
@@ -4276,6 +4340,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun closeEpisode() {
         stopEpisode()
         ep = null; epNote = null; curCue = -1; mode = 0; lessonOn = false; lessonPics.clear()
+        askedClear()
         loadMedia(after = true)
     }
 
@@ -5270,7 +5335,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         cueAdapter.notifyDataSetChanged()
     }
 
-    private class CueRow(val at: TextView, val line: TextView, val zh: TextView, val one: TextView)
+    private class CueRow(val at: TextView, val line: TextView, val zh: TextView, val one: TextView, val ask: TextView)
 
     private inner class CueAdapter : BaseAdapter() {
         private fun cues() = ep?.optJSONArray("cues") ?: JSONArray()
@@ -5278,11 +5343,25 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         override fun getItem(i: Int): JSONArray = cues().getJSONArray(i)
         override fun getItemId(i: Int) = i.toLong()
         // 講解展開的那句自成一種：重用時不跟別句換來換去，選字、捲動才留得住
-        override fun getViewTypeCount() = 2
-        override fun getItemViewType(i: Int) = if (i == natCue && mode != 1) 1 else 0
+        override fun getViewTypeCount() = 3
+        override fun getItemViewType(i: Int) = when {
+            i == natCue && mode != 1 -> 1
+            i == askedOpen && mode == 0 && i in asked -> 2
+            else -> 0
+        }
 
         override fun getView(i: Int, old: View?, parent: ViewGroup): View {
             if (getItemViewType(i) == 0) return row(i, old)
+            if (getItemViewType(i) == 2) {
+                val box = (old as? LinearLayout)?.takeIf { it.tag == "asked" } ?: LinearLayout(this@NookActivity).apply { orientation = LinearLayout.VERTICAL; tag = "asked" }
+                val v = row(i, box.getChildAt(0))
+                if (v.parent == null) box.addView(v, 0)
+                // 框裡有能選的字，清單不會送點擊：這句自己接
+                v.setOnClickListener { closeTalk(); NativeNook.mediaPick(i); seekTo(getItem(i).getLong(0)) }
+                while (box.childCount > 1) box.removeViewAt(1)
+                asked[i]?.let { box.addView(askedCard(i, it)) }
+                return box
+            }
             val box = (old as? LinearLayout)?.takeIf { it.tag == "talk" } ?: LinearLayout(this@NookActivity).apply { orientation = LinearLayout.VERTICAL; tag = "talk" }
             val v = row(i, box.getChildAt(0))
             if (v.parent == null) box.addView(v, 0)
@@ -5311,7 +5390,14 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     isFocusable = false // 不然整列點不到
                 }
                 addView(one, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(4) })
-                tag = CueRow(at, line, zh, one)
+                // 問過 Natasha 的句子（#1211）：記號＋問過幾次，點了在這句下面看當時的問答
+                val ask = text("", 13f, col(R.color.muted)).apply {
+                    gravity = Gravity.CENTER; setPadding(dp(12), 0, dp(12), 0); isFocusable = false
+                    compoundDrawablePadding = dp(3)
+                    setCompoundDrawablesRelative(getDrawable(R.drawable.ic_message_circle)!!.mutate().apply { setBounds(0, 0, dp(16), dp(16)); setTint(col(R.color.muted)) }, null, null, null)
+                }
+                addView(ask, LinearLayout.LayoutParams(WRAP_CONTENT, dp(48)))
+                tag = CueRow(at, line, zh, one, ask)
             }
             val r = v.tag as CueRow
             val c = getItem(i)
@@ -5324,6 +5410,13 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             r.one.visibility = if (hasZh && !zhAll && (on || i == zhOne)) View.VISIBLE else View.GONE
             r.one.setTextColor(col(if (i == zhOne) R.color.accent else R.color.muted))
             r.one.setOnClickListener { toggleZhOne(i) }
+            val n = if (mode == 0) asked[i]?.length() ?: 0 else 0
+            r.ask.visibility = if (n > 0) View.VISIBLE else View.GONE
+            r.ask.text = n.toString()
+            r.ask.setTextColor(col(if (i == askedOpen) R.color.accent else R.color.muted))
+            r.ask.compoundDrawablesRelative[0]?.setTint(col(if (i == askedOpen) R.color.accent else R.color.muted))
+            r.ask.contentDescription = "這句問過 Natasha $n 次，" + if (i == askedOpen) "收起" else "看她之前的回答"
+            r.ask.setOnClickListener { toggleAsked(i) }
             // 廣告句變淡（同網頁）；正在念的標亮
             r.line.setTextColor(col(if (c.optBoolean(3)) R.color.muted else R.color.fg))
             r.line.typeface = if (on) SEMI else Typeface.DEFAULT

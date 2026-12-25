@@ -2,6 +2,7 @@
 
 pub mod anna;
 pub mod api;
+pub mod asked;
 pub mod audio;
 pub mod avatar_file;
 pub mod board;

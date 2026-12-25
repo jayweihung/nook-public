@@ -198,6 +198,8 @@ public final class NativeNook {
     public static native byte[] mediaFigure(int i, int w, int h);
     /** 正在播的那集（mediaOpen 回的那份）；沒有是 null */
     public static native String mediaNow();
+    /** 正在播的那集問過 Natasha 的句子（會連網）：{"vid","on":[[第幾句,[{"id","when","head","said","answer"|null,"replied"}]]]}，每句舊的在前；拿不到是 {"vid":null,"on":[]} */
+    public static native String mediaAsked();
     /** 音檔網址過期時重拿：{"url"} */
     public static native String mediaUrl();
     /** 播放器報位置（ms）；到時間或剛停下就存。錯誤或 null（會連網） */

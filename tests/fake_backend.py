@@ -20,6 +20,30 @@ MEDIA = [
     {"id": 3, "video_id": "v3", "title": "訪談 #400", "source": "pod", "source_name": "節目 C"},
 ]
 
+# 第一集的字幕和問過 Natasha 的地方（#1211）：第三句問了兩次（中間問過別句），第六句問了一次還沒回
+CUES = [[0, 4000, "So today we're building a tiny GPT from scratch.", False],
+        [4000, 4500, "First we need a tokenizer that turns text into numbers.", False],
+        [8500, 5000, "Attention lets every token look back at the tokens before it.", False],
+        [13500, 4000, "That's the whole trick, really.", False],
+        [17500, 5000, "Then we stack a few of these blocks on top of each other.", False],
+        [22500, 4500, "And train it to predict the next character.", False],
+        [27000, 4000, "Let's look at the loss curve.", False]]
+MARKS = [
+    {"id": 41, "at": "2026-12-25T16:19:00Z", "said": "attention 是怎麼往回看的？", "reply": 42,
+     "answer": "每個字算一個**查詢**，跟前面每個字的**鍵**比像不像，越像的那個字的**值**拿越多。"
+               "只往回看，是因為訓練時要猜下一個字，不能偷看答案。", "position_ms": 9000,
+     "selection": "Attention lets every token look back at the tokens before it."},
+    {"id": 43, "at": "2026-12-25T16:22:00Z", "said": "tokenizer 一定要用字元嗎？", "reply": 44,
+     "answer": "不一定。這集用字元是因為最簡單；GPT-2 用 BPE，把常一起出現的字母合成一塊。", "position_ms": 5000,
+     "selection": "First we need a tokenizer that turns text into numbers."},
+    {"id": 45, "at": "2026-12-27T13:05:00Z", "said": "再講一次，為什麼不能看後面的字？", "reply": 46,
+     "answer": "想像考試時答案卷就放在旁邊：模型會直接抄，學不到怎麼猜。所以把後面的字**遮起來**，"
+               "每個位置只看得到自己和前面。", "position_ms": 11000,
+     "selection": "Attention lets every token look back at the tokens before it."},
+    {"id": 47, "at": "2026-12-27T13:10:00Z", "said": "為什麼是猜下一個字元？", "reply": None, "position_ms": 23000,
+     "selection": "And train it to predict the next character."},
+]
+
 COUNTER = """// 4 位元計數器：每個時脈加一，rst 拉高歸零
 module counter (
     input  wire       clk,
@@ -183,6 +207,10 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(200, {"results": [{"path": s + ".md", "slug": s, "title": t, "snippet": "…" + w + "…"}
                                                for s, t in PAGES if s != "index"]})
         if p == "/knowledge/video_assets":
+            vid = q.get("video_id", [""])[0]
+            if vid and "cues" in q.get("fields", [""])[0].split(","):
+                return self.send(200, [dict(m, cues=CUES if m["video_id"] == "v1" else [])
+                                       for m in MEDIA if m["video_id"] == vid])
             return self.send(200, MEDIA)
         # 這幾支給空的就好（沒播過、沒讀過、沒有到期的卡、還沒跟 Natasha 說過話），免得畫面上掛「伺服器回 404」
         if p in ("/knowledge/video_assets/playback", "/knowledge/wiki/history", "/knowledge/wiki/review"):
@@ -196,6 +224,8 @@ class H(http.server.BaseHTTPRequestHandler):
         if p == "/knowledge/agents/tutor/courses/mine":
             return self.send(200, [])
         if p == "/knowledge/agents/chief":
+            if "marks" in q.get("fields", [""])[0].split(","):
+                return self.send(200, {"marks": MARKS if q.get("media", [""])[0] == "v1" else []})
             return self.send(200, {"chat": []})
         if p == "/api/v1/eda/examples":
             return self.send(200, {"examples": [{"id": "counter", "title": "4 位元計數器", "level": "入門", **NOTE,

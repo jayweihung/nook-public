@@ -10,6 +10,7 @@ use jni::objects::{JClass, JIntArray, JString};
 use jni::sys::{jboolean, jbyteArray, jdouble, jint, jlong, jstring};
 use jni::JNIEnv;
 use nook_core::api::{ApiError, Client};
+use nook_core::asked;
 use nook_core::items::{Item, Pick};
 use nook_core::media::{
     self, Asset, ClozeLevel, Cue, Illustration, Lesson, Loop, Playback, Saver, Sentence, Shadow,
@@ -542,12 +543,48 @@ fn loop_view(lp: Loop) -> Value {
     })
 }
 
+/// 開著的這集問過 Natasha 的句子（規則同桌面，nook_core::asked）：
+/// `{"vid","on":[[第幾句,[{"id","when":"12/26 00:19","head":框裡那則的標題（含時間，asked::head）,"said","answer":她的回答|null,"replied":有回}]]]}`，
+/// 每句的問答舊的在前；沒開著一集或拿不到回 `{"vid":null,"on":[]}`（畫面就不畫記號，不擋播放）
+pub fn asked() -> Value {
+    let none = json!({ "vid": null, "on": [] });
+    let Some(vid) = play().as_ref().map(|p| p.vid.clone()) else {
+        return none;
+    };
+    // 網路在鎖外面拿：跟每秒的 mediaTick 不搶
+    let Ok(marks) = api().and_then(|a| a.asked_media(&vid)) else {
+        return none;
+    };
+    let g = play();
+    let Some(p) = g.as_ref().filter(|p| p.vid == vid) else {
+        return none;
+    };
+    let on = asked::on_cues(&p.cues, &marks).into_iter().map(|(i, ms)| {
+        let line = p.cues.get(i).map_or("", |c| c.text.as_str());
+        let rows = ms.iter().map(|&k| {
+            let m = &marks[k];
+            json!({ "id": m.id, "when": m.when(), "head": asked::head(m, line), "said": m.said,
+                    "answer": m.answer, "replied": m.reply.is_some() })
+        });
+        json!([i, rows.collect::<Vec<_>>()])
+    });
+    json!({ "vid": vid, "on": on.collect::<Vec<_>>() })
+}
+
 /// 登出、金鑰失效：忘掉正在播的（不存）
 pub fn forget() {
     *play() = None;
 }
 
 // ---- JNI ----
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_mediaAsked<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(asked())))
+}
 
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_mediaList<'l>(
