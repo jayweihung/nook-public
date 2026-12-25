@@ -7,9 +7,11 @@
 //! 她同一時間只回一句。連說兩句時哪一句先回由後端定：說完重讀整串，跟著它給的那一句，回完再重讀接下一句。
 //! 她正在寫的字（[`Talk::writing`]）裡的連結和圖不能點；存好的那則（[`Talk::lines`]）只有 [`Line::sources`] 能點。
 
+pub mod hold;
 pub mod trail;
 pub mod typing;
 
+pub use hold::hold_only;
 use serde::Deserialize;
 use serde_json::{json, Value};
 

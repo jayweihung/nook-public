@@ -31,6 +31,8 @@ gpui_kit::assets::icon_assets!(
         MessageCircle,
         Mic,
         NotebookPen,
+        Pin,
+        PinOff,
         Radio,
         Repeat1,
         RotateCcw,

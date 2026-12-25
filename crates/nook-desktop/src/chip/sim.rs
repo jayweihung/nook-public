@@ -689,6 +689,8 @@ impl Root {
         });
         at.text = with_note(x.as_deref(), true, sim, |max| match doc {
             _ if self.sweeping().is_some() => self.sweeping().map(|s| s.tell(max)),
+            // 自己寫：只講題目和結果，他寫的字不給
+            _ if self.writing().is_some() => self.writing().map(|w| w.tell().join("\n")),
             super::Doc::Src(s) => Some(s.tell(&self.chip.src_scroll, max)),
             super::Doc::Wave(o) => o.tell((&at.design, &at.file), max),
             super::Doc::Gds(g) => Some(g.tell(max)),
@@ -1397,6 +1399,11 @@ fn sim_synth(y: &Synth, t: &Tokens) -> AnyElement {
 /// 比對的結果：一句結論，底下一段一列；對不上的那格標紅寫 `SystemC≠Verilog`。
 /// 訊號多時左右捲
 fn sim_compare(id: &str, v: &Compare, t: &Tokens) -> AnyElement {
+    compare_table(id, v, true, t)
+}
+
+/// 比對表；`summary` 是要不要先寫一句結論（「自己寫」上面已經有一句了）
+pub(super) fn compare_table(id: &str, v: &Compare, summary: bool, t: &Tokens) -> AnyElement {
     let bad = !v.ok || v.bad > 0 || v.total == 0;
     let row = |cells: Vec<(String, bool)>, head: bool| {
         div()
@@ -1425,12 +1432,14 @@ fn sim_compare(id: &str, v: &Compare, t: &Tokens) -> AnyElement {
         .border_1()
         .border_color(rgb(t.line))
         .text_size(tx(12.))
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .when(bad, |d| d.text_color(rgb(t.warn)))
-                .child(v.summary()),
-        )
+        .when(summary, |d| {
+            d.child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(bad, |d| d.text_color(rgb(t.warn)))
+                    .child(v.summary()),
+            )
+        })
         .children((v.bad > 0).then(|| {
             div()
                 .text_color(rgb(t.muted))

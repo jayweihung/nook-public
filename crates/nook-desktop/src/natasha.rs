@@ -24,7 +24,7 @@ use gpui_kit::{
     Stateful, Subscription, Task, Window,
 };
 use nook_core::api::{ApiError, Client};
-use nook_core::chat::{Event, Hers, Said};
+use nook_core::chat::{hold_only, Event, Hers, Said};
 use nook_core::look::{mix, Figure};
 use nook_core::natasha::{
     self, BookAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
@@ -133,6 +133,8 @@ pub struct Natasha {
     fitting: usize,
     /// 說的那句沒送：下次畫輸入框時放進去
     unsaid: Option<String>,
+    /// 他只說了「等一下」：她停著安靜等（不念、寫好的先收著），他下一句（說或打字）再接
+    wait: bool,
     /// 對話串裡附過的圖。剛送出、還沒拿到後端 id 的用負的暫時編號
     pictures: HashMap<i64, Seen>,
     /// 使用者放行給她看的那一個本機檔（換檔、關 App 就要再按）
@@ -232,9 +234,23 @@ impl Natasha {
         true
     }
 
+    /// 他說了「等一下」：念到一半的停著，還在寫的收著先不念，咳嗽、聽不出字的也不接著念
+    fn wait_for_him(&mut self) {
+        self.wait = true;
+        self.unsaid = None;
+    }
+
+    /// 不等了（他說了新的一句、按了繼續、結束聊天）：回之前是不是在等
+    fn go_on(&mut self) -> bool {
+        std::mem::take(&mut self.wait)
+    }
+
     /// 他在錄、在聽寫，或一直聊時他開口了還沒講完：她先不出聲
     fn holding(&self) -> bool {
-        self.rec.is_some() || self.hearing || self.chat.as_ref().is_some_and(|c| c.held)
+        self.rec.is_some()
+            || self.hearing
+            || self.wait
+            || self.chat.as_ref().is_some_and(|c| c.held)
     }
 
     /// 打斷正在跟的那一輪：記成跟完了，打斷沒送到後端、拿對話串時還列著也不接回來念
@@ -1067,6 +1083,11 @@ impl Root {
         if self.natasha_api().is_none() {
             return false;
         }
+        // 只是叫她等：人對談時對方停下來安靜等，不會回一段話
+        if hold_only(&text) {
+            self.natasha_wait(cx);
+            return true;
+        }
         let n = &mut self.natasha;
         let why = if n.fitting > 0 {
             Some(FITTING)
@@ -1086,6 +1107,16 @@ impl Root {
         let seeing = self.seeing(cx);
         self.natasha_say_with(text, seeing, shots, spoken, None, cx);
         true
+    }
+
+    /// 他說了「等一下」：念到一半的停在那裡，還在寫的照樣寫完但先不念；這句不送、不留、她不回
+    fn natasha_wait(&mut self, cx: &mut Context<Self>) {
+        let n = &mut self.natasha;
+        n.wait_for_him();
+        if let Some(s) = &n.speaker {
+            s.pause(true);
+        }
+        cx.notify();
     }
 
     /// 附圖：貼上的、選的檔在背景縮好，放到輸入列上面等下一句；多的不收
@@ -1221,6 +1252,8 @@ impl Root {
         if self.natasha_api().is_none() || text.is_empty() {
             return;
         }
+        // 說了新的一句（打字、講的、按鈕問的）就不等了：她的回答照常念（審查 4453194）
+        self.natasha.go_on();
         if self.natasha.pressed {
             // 按下說話鍵時停過、該打斷的打斷了；這段時間她的話只寫不念（held），送出後接著念
             if let Some(s) = &self.natasha.speaker {
@@ -1705,6 +1738,14 @@ impl Root {
 
     /// 暫停／繼續；念完了按就從頭再念
     fn natasha_pause(&mut self, cx: &mut Context<Self>) {
+        // 「等一下」之後按繼續＝不等了：停的接著念，收著的後半段也念（審查 4453194）
+        if self.natasha.go_on() {
+            if let Some(sp) = &self.natasha.speaker {
+                sp.pause(false);
+            }
+            cx.notify();
+            return;
+        }
         let Some(sp) = self.natasha.speaker.as_ref() else {
             return;
         };
@@ -1876,6 +1917,7 @@ impl Root {
             return;
         }
         n.mute = true;
+        n.wait = false;
         if let Some(s) = &n.speaker {
             s.stop();
             s.pause(false);
@@ -2037,6 +2079,13 @@ impl Root {
             }
             Said::Error { why, .. } => self.natasha.note = Some(why.into()),
             Said::Again | Said::Drop => {}
+            // 只是叫她等：一直停著（不從停的地方接著念），他下一句再接
+            Said::Hold => {
+                if let Some(c) = &mut self.natasha.chat {
+                    c.held = false;
+                }
+                return self.natasha_wait(cx);
+            }
             Said::Text(said) => {
                 let n = &mut self.natasha;
                 let over = n.chat.as_ref().is_some_and(|c| c.over);
@@ -2060,11 +2109,11 @@ impl Root {
                 self.natasha.unsaid = Some(said);
             }
         }
-        // 不是在問她（一聲咳嗽、聽不出字）：從停的地方接著念
+        // 不是在問她（一聲咳嗽、聽不出字）：從停的地方接著念；他說過「等一下」的照樣停著（審查 4453194）
         let n = &mut self.natasha;
         if let Some(c) = (n.chat.as_mut()).filter(|c| !c.mic.talking() && c.wait == 0) {
             c.held = false;
-            if let Some(s) = &n.speaker {
+            if let Some(s) = n.speaker.as_ref().filter(|_| !n.wait) {
                 s.pause(false);
             }
         }
@@ -3312,6 +3361,27 @@ mod tests {
         n.hearing = false;
         assert!(!n.hold("第一句。第二句。", &[], true));
         assert_eq!(n.held, None);
+    }
+
+    #[test]
+    fn 等一下之後_咳嗽不念_新的一句或按繼續才念() {
+        let mut n = Natasha {
+            unsaid: Some("剛剛沒送的".into()),
+            ..Default::default()
+        };
+        n.wait_for_him();
+        assert_eq!(n.unsaid, None);
+        // 還在寫的收著不念；咳一聲、聽不出字（聽寫回 Again／Drop）不動 wait，照樣收著
+        assert!(n.hold("第一句。", &[], false));
+        assert!(n.holding());
+        assert!(n.hold("第一句。第二句。", &[], true));
+        // 說了新的一句（按鈕問也走 natasha_say_with）或按繼續：不等了，照常念
+        assert!(n.go_on());
+        assert!(!n.holding());
+        assert!(!n.hold("第一句。第二句。", &[], true));
+        assert_eq!(n.held, None);
+        // 沒在等時按繼續照舊是暫停／繼續
+        assert!(!n.go_on());
     }
 
     #[test]

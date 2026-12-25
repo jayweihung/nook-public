@@ -304,6 +304,8 @@ pub enum Doing {
     Play,
     /// 改數值看曲線
     Sweep,
+    /// 自己寫 Verilog 跟標準答案比（他寫的字不給 Natasha）
+    Write,
     /// 十二站
     Station,
 }
@@ -341,6 +343,11 @@ pub fn starters(topic: Option<&str>, doing: Doing) -> &'static [&'static str] {
                 "這幾個旋鈕各會讓電路怎麼變？",
                 "撥哪一個差最多？為什麼？",
                 "出一個目標讓我撥出來",
+            ],
+            Doing::Write => &[
+                "這一題要從哪裡下手？",
+                "給我一點提示，先不要說答案",
+                "這幾個輸入輸出各是什麼意思？",
             ],
             Doing::Station => &["這一站在做什麼？", "這一站沒做好會怎樣？", "考我這一站兩題"],
         },

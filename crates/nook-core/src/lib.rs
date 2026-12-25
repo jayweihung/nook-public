@@ -53,6 +53,7 @@ pub mod wiki;
 pub mod wiki_queue;
 pub mod wiki_read;
 pub mod wiki_sources;
+pub mod write;
 pub mod yt;
 
 /// 登出各平台共用的那段：叫後端撤掉這把金鑰、清掉下載的書和晶片頁下載的檔（`eda`，見 [`eda::dir`]）。

@@ -13,6 +13,7 @@ use nook_core::journey::{
 };
 use nook_core::natasha::Doing;
 use nook_core::play::Play;
+use nook_core::write::Write;
 use nook_draw::play::{Maze, Placing, PLACE_GOAL};
 
 use super::*;
@@ -267,6 +268,7 @@ impl Root {
         match (self.drilling(), &self.chip.cur) {
             _ if self.chip.about => vec![],
             (Some(d), _) => d.say(&self.chip.jr.study),
+            _ if self.writing().is_some() => self.writing().map(Write::tell).unwrap_or_default(),
             (_, Some(super::Doc::Wave(o))) => {
                 let mut v = self.play_on(o).map(Play::tell).unwrap_or_default();
                 let at = o.cursor.unwrap_or(o.range.0);
@@ -284,6 +286,7 @@ impl Root {
             _ if self.chip.about => Doing::Look,
             (Some(d), _) => d.doing(&self.chip.jr.study),
             _ if self.sweeping().is_some() => Doing::Sweep,
+            _ if self.writing().is_some() => Doing::Write,
             (_, Some(super::Doc::Wave(o))) if self.play_on(o).is_some() => Doing::Play,
             _ => Doing::Look,
         }
@@ -704,6 +707,7 @@ impl Root {
         j.drill_on = j.drill.is_some();
         j.drill_scroll.set_offset(Default::default());
         self.chip.sweep.on = false;
+        self.chip.write.on = false;
         self.jr_drill_wave(cx);
     }
 

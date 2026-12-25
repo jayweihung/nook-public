@@ -3,9 +3,9 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jboolean, jint, jlong, jstring};
+use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
-use nook_core::chat::{Event, Hers, Live, Said};
+use nook_core::chat::{hold_only, Event, Hers, Live, Said};
 use serde_json::{json, Value};
 
 use crate::natasha::samples;
@@ -63,7 +63,7 @@ pub fn hear(id: i64, pcm: &[u8], hers: i32) -> i64 {
     kind | i64::from(h.talking) << 4 | i64::from(h.barge) << 5 | i64::from(n) << 8
 }
 
-/// 第 `n` 次的聲音拿去聽寫，等到他真的講完才回：`{"text"}`；作廢、結束了 `{"drop"}`；沒聽到字、聽到的是她自己
+/// 第 `n` 次的聲音拿去聽寫，等到他真的講完才回：`{"text"}`；只說了「等一下」這類 `{"hold"}`；作廢、結束了 `{"drop"}`；沒聽到字、聽到的是她自己
 /// （`hers`：她正在念的那兩句）`{"again"}`；失敗 `{"error","login","end"}`，`end` 是連續失敗、不聊了
 pub fn say(id: i64, n: u32, hers: &str) -> Value {
     let said = live(id).map_or(Said::Drop, |l| {
@@ -72,6 +72,7 @@ pub fn say(id: i64, n: u32, hers: &str) -> Value {
     match said {
         Said::Drop => json!({ "drop": true }),
         Said::Text(t) => json!({ "text": t }),
+        Said::Hold => json!({ "hold": true }),
         Said::Again => json!({ "again": true }),
         Said::Error { why, login, end } => json!({ "error": why, "login": login, "end": end }),
     }
@@ -112,6 +113,22 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatSay<'l>(
     call(env, |env| {
         let hers = string(env, &hers)?;
         Ok(text(say(id, n.max(0) as u32, &hers)))
+    })
+}
+
+/// 說的、打的這句只是叫她等（「等一下」「wait」「ちょっと待って」「잠깐만」）：她停著安靜等，不送、不回
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_holdOnly<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    said: JString<'l>,
+) -> jboolean {
+    guard(&mut env, JNI_FALSE, |env| {
+        Ok(if hold_only(&string(env, &said)?) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        })
     })
 }
 

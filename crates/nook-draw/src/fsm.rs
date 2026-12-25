@@ -132,6 +132,8 @@ impl Fsm {
         let narrow = w < 420.0;
         let r = match (narrow, n > 6) {
             (true, true) => 23.0,
+            // 四個以內位置夠，圈大一點，名字下面的小字才不會被截掉
+            (true, false) if n <= 4 && w >= 300.0 => 34.0,
             (true, false) => 28.0,
             (false, _) => 34.0,
         };

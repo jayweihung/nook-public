@@ -5485,6 +5485,7 @@ dependencies = [
 name = "nook-core"
 version = "0.1.0"
 dependencies = [
+ "common-chat",
  "gdsii",
  "merman",
  "ratex-font",

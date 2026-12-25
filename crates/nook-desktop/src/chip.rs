@@ -20,6 +20,7 @@ mod src;
 mod sweep;
 mod tabs;
 mod trig;
+mod write;
 
 use examples::{explain, para, part};
 
@@ -89,6 +90,8 @@ pub(crate) struct Chip {
     dec: decode::Panel,
     board: board::Panel,
     sweep: sweep::Panel,
+    /// 自己寫 Verilog 跟標準答案比（#1194）
+    write: write::Panel,
     /// 一顆晶片的旅程（#1148）
     jr: journey::Panel,
     /// 模擬結果、範例的檔在快取裡叫 wave.fst 這種名字：記下好認的標題（adder · Icarus · 12/19 21:43）
@@ -546,6 +549,7 @@ impl Root {
                 c.dirty = true;
                 c.about = false;
                 c.sweep.on = false;
+                c.write.on = false;
                 c.cur = Some(d);
                 self.jr_look(cx);
             }
@@ -849,6 +853,7 @@ impl Root {
             && self.section == crate::Section::Chip
             && !self.chip.about
             && self.sweeping().is_none()
+            && self.writing().is_none()
             && matches!(self.chip.cur, Some(Doc::Src(_)))
             && !window.context_stack().iter().any(|c| c.contains("Input"))
         {
@@ -866,13 +871,15 @@ impl Root {
             return;
         }
         // 說明分頁：波形、版圖的鍵都不動，Esc 回主畫面
-        if self.chip.about || self.chip.sweep.on && self.sweeping().is_some() {
+        let own = self.chip.sweep.on && self.sweeping().is_some() || self.writing().is_some();
+        if self.chip.about || own {
             if ev.keystroke.key != "escape" {
                 return;
             }
-            // 說明蓋在「改數值」上面：先收說明
+            // 說明蓋在「改數值」「自己寫」上面：先收說明
             if !std::mem::take(&mut self.chip.about) {
                 self.chip.sweep.on = false;
+                self.chip.write.on = false;
             }
             cx.notify();
             cx.stop_propagation();
@@ -937,6 +944,7 @@ impl Root {
         self.trig_prepare(window, cx);
         self.dec_prepare(window, cx);
         self.sweep_prepare(window, cx);
+        self.write_prepare(window, cx);
         self.chip_swap_gds(window);
         match self.chip.cur {
             Some(Doc::Wave(_)) => self.chip_prepare_wave(cx),
@@ -1220,7 +1228,9 @@ impl Root {
         let covered = drill.is_some_and(|d| d.covered(&self.chip.jr.study));
         // 「改數值」拿整塊：主畫面的讀數、鈕、左欄都收起來
         let sweep = self.sweeping().filter(|_| !about);
-        let bare = about || covered || sweep.is_some();
+        // 「自己寫」也拿整塊（動手題開著時不會開）
+        let write = self.writing().filter(|_| !about && drill.is_none());
+        let bare = about || covered || sweep.is_some() || write.is_some();
         let (info, hint, body) = match d {
             Doc::Wave(o) => (
                 {
@@ -1290,6 +1300,11 @@ impl Root {
                 None,
                 "點旋鈕的格子換數值 · 點一項量測放大到那段 · Tab 換分頁 · Esc 回到主畫面",
             )
+        } else if write.is_some() {
+            (
+                None,
+                "寫好按「送出」跟標準答案比 · 寫的字只存在這台 · 點框外再按 Tab 換分頁 · Esc 回到主畫面",
+            )
         } else if covered {
             (None, "Tab 換分頁")
         } else {
@@ -1305,7 +1320,7 @@ impl Root {
         let left = match d {
             _ if about && !matches!(d, Doc::Src(_)) => None,
             // 動手題的題目放這一邊
-            _ if drill.is_some() || sweep.is_some() => None,
+            _ if drill.is_some() || sweep.is_some() || write.is_some() => None,
             Doc::Wave(o) => Some(self.chip_tree(o, t, cx)),
             Doc::Gds(g) => Some(self.chip_layers(g, t, cx)),
             Doc::Scope(s) => Some(self.chip_measures(s, t, cx)),
@@ -1396,7 +1411,7 @@ impl Root {
                 _ => None,
             })
             .when(
-                !about && sweep.is_none() && matches!(d, Doc::Src(_)),
+                !about && sweep.is_none() && write.is_none() && matches!(d, Doc::Src(_)),
                 |bar| {
                     bar.child(
                         Button::new("chip-ask")
@@ -1459,6 +1474,8 @@ impl Root {
         } else if let Some(s) = sweep {
             // 題目佔了一邊：曲線在上、旋鈕在下
             self.sweep_view(s, tight || drill.is_some(), t, cx)
+        } else if let Some(w) = write {
+            self.write_view(w, tight, t, cx)
         } else if let Some(d) = drill.filter(|_| covered) {
             self.jr_cover(d, t, cx)
         } else {

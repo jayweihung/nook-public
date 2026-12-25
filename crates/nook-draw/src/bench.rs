@@ -14,6 +14,8 @@ const FSM_MAX_W: f64 = 460.0;
 /// 疊著放、整塊不到這麼寬時（手機），狀態圖只用這麼寬
 const STACK_W: f64 = 500.0;
 const STACK_FSM_W: f64 = 300.0;
+/// 為了一眼看完整張最多縮到幾倍：再小字看不清楚，改用捲的
+const MIN_SCALE: f64 = 0.6;
 
 /// 狀態圖和那一刻的樣子（[`Fsm::prims`] 的參數）
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -64,6 +66,19 @@ impl Bench {
             let (_, y, fw) = self.place(w);
             board.max(y + s.fsm.height(fw, m))
         })
+    }
+
+    /// 有狀態圖、高度只給 `max_h` 時怎麼放：回（排版的寬, 畫出來縮幾倍），兩個相乘還是 `w`。
+    /// 用比較寬的版面排（排得下就並排，矮很多）再整張縮小；`max_h` 是 0 不限。
+    pub fn fit(&self, w: f64, max_h: f64, m: &dyn TextMeasurer) -> (f64, f64) {
+        let mut s = 1.0;
+        while self.states.is_some() && max_h > 0.0 && self.height(w / s, m) * s > max_h {
+            if s <= MIN_SCALE {
+                break;
+            }
+            s = f64::max(s - 0.05, MIN_SCALE);
+        }
+        (w / s, s)
     }
 
     /// 現在的狀態在整塊圖上從多高到多高：放不下要捲的畫面捲到這裡
@@ -135,6 +150,21 @@ mod tests {
                 seen: vec![true, false],
             }),
         }
+    }
+
+    // mutation：不縮（手機下面兩個狀態切半）、縮過頭（字看不見）、沒有狀態圖也縮 → 紅
+    #[test]
+    fn 高度不夠整張縮小_最多到下限() {
+        let (s, m) = (bench(), EstMeasurer);
+        let full = s.height(600.0, &m);
+        assert_eq!(s.fit(600.0, 0.0, &m), (600.0, 1.0));
+        assert_eq!(s.fit(600.0, full, &m), (600.0, 1.0));
+        let (lw, k) = s.fit(600.0, full * 0.85, &m);
+        assert!(k < 1.0 && (lw * k - 600.0).abs() < 1e-9);
+        assert!(s.height(lw, &m) * k <= full * 0.85);
+        assert_eq!(s.fit(600.0, 10.0, &m).1, MIN_SCALE);
+        let only = Bench { states: None, ..s };
+        assert_eq!(only.fit(600.0, 10.0, &m), (600.0, 1.0));
     }
 
     // mutation：hit 不扣左上角 → 寬的時候點狀態點不到；窄的沒往下排 → 高度等於板子

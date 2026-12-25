@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+pub use common_chat::hold_only;
+
 use crate::api::ApiError;
 use crate::ear::{Floor, FRAME};
 use crate::natasha::{rms, wav};
@@ -404,6 +406,8 @@ pub enum Said {
     /// 作廢或結束了：不顯示、不送、不留
     Drop,
     Text(String),
+    /// 只說了「等一下」這類（[`common_chat::hold_only`]）：她停下來安靜等，這句不送、不顯示、她不回
+    Hold,
     /// 沒聽到字，或聽到的是她自己
     Again,
     /// `end`：連續失敗，不聊了
@@ -485,6 +489,7 @@ impl Live {
                 self.with(|c| c.echoed(loudness(&pcm)));
                 Said::Again
             }
+            Ok(t) if common_chat::hold_only(&t) => Said::Hold,
             Ok(t) => Said::Text(t.trim().to_owned()),
             Err(e) => Said::Error {
                 why: match &e {
@@ -723,7 +728,7 @@ mod tests {
         };
         assert_eq!(hear(0.1, "計數器把 q 加一"), Some((Said::Again, true)));
         assert_eq!(hear(0.1, "計數器把 q 加一"), None, "一樣大聲的不算插話了");
-        let real = Said::Text("等一下".into());
+        let real = Said::Hold;
         assert_eq!(hear(0.4, "等一下"), Some((real, true)), "他講得比較大聲");
         for _ in 0..5 {
             hear(0.4, "計數器八 q 加一");
@@ -732,7 +737,7 @@ mod tests {
             live.hear(&[], Hers::Quiet).unwrap().barge,
             "聽到幾次都還在聽"
         );
-        let real = Said::Text("等一下".into());
+        let real = Said::Hold;
         assert_eq!(hear(0.8, "等一下"), Some((real, true)));
     }
 

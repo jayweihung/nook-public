@@ -317,6 +317,8 @@ class NookActivity : Activity() {
     /** 一直聊（按到「結束」為止）；她被插話時先停著，聽完是什麼再決定接著念還是回新的 */
     @Volatile private var talk: Talk? = null
     private var chatHeld = false
+    /** 他說了「等一下」：咳嗽、聽不出字也不接著念，他下一句（說、打字、按鈕問）或按繼續才出聲 */
+    private var natStay = false
     /** 聽寫中的有幾句 */
     private var chatWait = 0
     /** 結束聊天時她還在寫的那一輪：字照樣寫完，不念 */
@@ -2711,6 +2713,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     /** 自己打的、說的一句：附著的圖跟著送（講解、整理重點那些鈕走 [natSay]，不帶圖）。沒送的回 false，打的字留著。
      *  spoken：用講的、等著聽，她先回一句短的 */
     private fun natTell(s: String, spoken: Boolean = false): Boolean {
+        if (NativeNook.holdOnly(s)) { natWait(); return true } // 只是叫她等：人對談時對方停下來安靜等，不會回一段話
         val why = if (pictures.fitting > 0) Pictures.FITTING else if (s.isEmpty() && pictures.any) Pictures.NEED_WORDS else null
         if (why != null) { natNote = why; natFill() }
         if (why != null || s.isEmpty()) return false
@@ -2726,6 +2729,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     }
 
     private fun natPut(t: String, here: String, notes: String? = null, shots: List<Pictures.Shot> = emptyList(), spoken: Boolean = false) {
+        natStay = false // 新的一句就不等了（審查 4453194）
         natHush()
         if (tab == 6) classroom.lesson.hold() // 上課時在旁邊問她：老師先停
         if (notes == null) hot.still() // 整理重點不念出來，影片照播
@@ -2884,6 +2888,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 
     /** 播放鍵：還在念就暫停／繼續，念完了從頭再念 */
     private fun natPause() {
+        if (natStay) { natStay = false; speaker.pause(false); return natBarFill() } // 「等一下」之後按繼續＝不等了
         if (!speaker.speaking) return natSeek(0)
         speaker.pause(!speaker.paused)
         natBarFill()
@@ -3063,7 +3068,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         c.close()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         speaker.low = false; speaker.kept = false
-        chatHeld = false; chatMute = natSeq
+        chatHeld = false; chatMute = natSeq; natStay = false
         if (why != null) natNote = why
         natFill(); natBarTick()
     }
@@ -3091,13 +3096,17 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     }
 
     private fun chatHold() { chatHeld = true; speaker.pause(true) }
-    /** 不是在問她（一聲咳嗽、聽不出字、聽到的是她自己）：從停的地方接著念 */
-    private fun chatResume(c: Talk) { if (chatHeld && !c.talking && chatWait == 0) { chatHeld = false; speaker.pause(false) } }
+    /** 他只說了「等一下」（說的、打的都算）：念到一半的停在那裡，還在寫的寫完先不念；這句不送、不留、她不回。
+     *  他下一句（說或打字）走 [natSay]，先停她再接 */
+    private fun natWait() { chatHeld = false; natStay = true; if (natSpeaker.isInitialized()) speaker.pause(true); natFill() }
+    /** 不是在問她（一聲咳嗽、聽不出字、聽到的是她自己）：從停的地方接著念；他說過「等一下」的照樣停著 */
+    private fun chatResume(c: Talk) { if (chatHeld && !c.talking && chatWait == 0) { chatHeld = false; if (!natStay) speaker.pause(false) } }
 
     private fun chatGot(c: Talk, j: JSONObject) {
         if (j.optBoolean("login")) return signOut("登入過期了，請重新登入")
         if (j.optBoolean("end")) return chatEnd("連續聽不到，先結束了，可以打字")
         str(j, "error")?.let { natNote = it; natFill() }
+        if (j.optBoolean("hold")) return natWait()
         val said = str(j, "text") ?: return chatResume(c)
         chatHeld = false
         // 用講的就是一句話，跟打字一樣；會改資料的照舊要在畫面上按

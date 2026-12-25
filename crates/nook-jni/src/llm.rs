@@ -13,11 +13,14 @@ use crate::{call, lock, string, text};
 
 static DESK: LazyLock<Mutex<Desk>> = LazyLock::new(|| Mutex::new(Desk::default()));
 
-/// `nook_core::llm::View` 加上 honest（提醒那句）、ask（替使用者問 Natasha 的那句）
+/// `nook_core::llm::View` 加上 honest（提醒那句）、ask（替使用者問 Natasha 的那句）、
+/// pinned（有沒有釘住一份在比）、export（「複製 JSON」要放進剪貼簿的那份設定）
 fn json(d: &Desk) -> Value {
     let mut v = json!(d.view());
     v["honest"] = json!(HONEST);
     v["ask"] = json!(d.ask());
+    v["pinned"] = json!(d.pinned());
+    v["export"] = json!(d.export());
     v
 }
 
@@ -28,6 +31,8 @@ fn act(d: &mut Desk, what: &str, a: i32, b: i32) {
         "set" => _ = d.set(n(a), n(b)),
         "fix" => d.fix(),
         "reset" => d.reset(),
+        "pin" => d.pin(),
+        "unpin" => d.unpin(),
         "new" => *d = Desk::default(),
         _ => {}
     }
@@ -71,7 +76,7 @@ mod tests {
         let mut d = Desk::default();
         let v = json(&d);
         assert_eq!(v["total"]["value"], "7,155,360");
-        for k in ["honest", "ask", "line", "norm"] {
+        for k in ["honest", "ask", "line", "export"] {
             assert!(!v[k].as_str().unwrap().is_empty(), "{k}");
         }
         // Kotlin 照這幾個字挑畫法
@@ -100,6 +105,16 @@ mod tests {
             act(&mut d, what, a, b);
         }
         assert_eq!(json(&d)["total"]["value"], "124,439,808");
+        // 釘住一份，撥一個旋鈕就有並排比；設定 JSON 跟著現在的走
+        act(&mut d, "pin", 0, 0);
+        act(&mut d, "set", 0, 2);
+        let v = json(&d);
+        assert_eq!(v["pinned"], true);
+        assert!(!v["compare"]["rows"].as_array().unwrap().is_empty());
+        let e: Value = serde_json::from_str(v["export"].as_str().unwrap()).unwrap();
+        assert_eq!(e["format"], "nook-llm");
+        act(&mut d, "unpin", 0, 0);
+        assert!(json(&d)["compare"].is_null());
         act(&mut d, "new", 0, 0);
         assert_eq!(d, Desk::default());
     }

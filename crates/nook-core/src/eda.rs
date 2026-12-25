@@ -244,6 +244,11 @@ pub struct Run {
     /// 只有 GET /runs/{id}、後段流程跑完才有：每一站的結果
     #[serde(deserialize_with = "lenient_one")]
     pub stages: Option<crate::flow::Stages>,
+    /// 自己寫（#1194）才有：他送的那份；清單不帶
+    pub code: Option<String>,
+    /// 自己寫編不過時標在哪一行
+    #[serde(deserialize_with = "lenient")]
+    pub errors: Vec<crate::write::CodeError>,
 }
 
 /// SystemC 模型和 Verilog 跑同一組輸入，輸入不變的每一段比一次最後穩定的值（後端比的）
@@ -308,7 +313,7 @@ impl Compare {
         s
     }
 
-    fn bad_names(&self, t: f64) -> String {
+    pub(crate) fn bad_names(&self, t: f64) -> String {
         let row = self.rows.iter().find(|r| r.t == t);
         let names: Vec<&str> = (row.into_iter().flat_map(|r| &r.bad))
             .filter_map(|&i| self.signals.get(i))
@@ -443,6 +448,7 @@ impl Run {
             .chain(&[
                 (crate::flow::FLOW, "後段流程"),
                 (crate::play::FLOW, "自己撥"),
+                (crate::write::FLOW, "自己寫"),
             ])
             .find(|(f, _)| *f == self.flow)
             .map_or(self.flow.as_str(), |(_, l)| l)
@@ -555,6 +561,9 @@ pub struct Example {
     /// 動手題（#1147）；只有完整內容才有
     #[serde(deserialize_with = "lenient")]
     pub labs: Vec<crate::journey::Lab>,
+    /// 自己寫 Verilog、跟標準答案比（#1194）；只有單筆完整內容才有
+    #[serde(deserialize_with = "lenient_one")]
+    pub write: Option<crate::write::Spec>,
     /// 學習路線上的第幾個、學完會什麼；只有 [`Client::eda_examples_head`] 拿的那幾個有
     #[serde(deserialize_with = "lenient_one")]
     pub path: Option<PathStep>,
@@ -605,6 +614,11 @@ impl Example {
     /// 可以自己撥開關的才有
     pub fn playable(&self) -> Option<&crate::play::Spec> {
         self.play.as_ref().filter(|p| p.ok())
+    }
+
+    /// 有題目可以自己寫
+    pub fn writable(&self) -> Option<&crate::write::Spec> {
+        self.write.as_ref().filter(|w| w.ok())
     }
 
     /// 有先算好的曲線可以改數值看
@@ -1344,7 +1358,7 @@ impl ExBrowse {
 
 /// 範例檔名只收後端用的字元 [A-Za-z0-9._-]，不能 . 開頭（擋 ..、隱藏檔；沒有 /、\ 就拼不出別的路徑），
 /// 也不能是 Windows 的保留名或 . 結尾（Windows 會指到裝置或去掉那個點）
-fn safe_name(n: &str) -> bool {
+pub(crate) fn safe_name(n: &str) -> bool {
     !n.is_empty()
         && !n.starts_with('.')
         && !n.ends_with('.')

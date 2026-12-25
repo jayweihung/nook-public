@@ -34,6 +34,7 @@ use serde_json::{json, Value};
 
 mod play;
 mod sweep;
+mod write;
 
 use crate::{api, api_err, call, fail, guard, journey, lock, opt_string, string, text, LATE};
 
@@ -46,6 +47,7 @@ static STATE: Mutex<Chip> = Mutex::new(Chip {
     note: None,
     play: None,
     sweep: None,
+    write: None,
 });
 /// 開一次檔加 1：下載到一半又點了別的，回來時對不上就丟掉
 static ROUND: AtomicU64 = AtomicU64::new(0);
@@ -64,6 +66,8 @@ struct Chip {
     play: Option<play::Playing>,
     /// 改數值馬上看的那個範例（#1147）
     sweep: Option<sweep::Panel>,
+    /// 自己寫 Verilog 的那個範例（#1194）
+    write: Option<write::Panel>,
 }
 
 struct Doc {
@@ -100,7 +104,7 @@ struct Opened {
     /// 狀態圖（#1121）；範例沒給、這個檔接不上是 None
     machine: Option<Machine>,
     /// 上次畫的板子和寬（點的時候看點到哪個零件、哪個狀態）
-    board: Option<(bench::Bench, f64)>,
+    board: Option<(bench::Bench, f64, f64)>,
 }
 
 impl Opened {
@@ -159,6 +163,7 @@ pub(crate) fn forget() {
     g.full.clear();
     g.play = None;
     g.sweep = None;
+    g.write = None;
     g.doc = None;
     g.note = None;
 }
@@ -749,6 +754,10 @@ pub(crate) fn doing() -> Option<(Doing, Vec<String>)> {
     if g.sweep.as_ref().and_then(|p| p.over(d)).is_some() {
         return Some((Doing::Sweep, vec![]));
     }
+    // 自己寫：只講題目和結果，他寫的字不給
+    if let Some(say) = write::tell(&g, d) {
+        return Some((Doing::Write, say));
+    }
     let play = g.play.as_ref().and_then(|p| p.on(&d.path));
     let (doing, mut say) = play.map_or((Doing::Look, vec![]), |p| (Doing::Play, p.tell()));
     if let Body::Wave(o) = &d.body {
@@ -771,10 +780,18 @@ pub(crate) fn title_of(seen: &str) -> Option<String> {
 pub(crate) fn seen(lines: Option<Range<usize>>, pick: Option<Range<usize>>) -> Option<ChipAt> {
     let mut g = lock(&STATE);
     let Chip {
-        full, doc, sweep, ..
+        full,
+        doc,
+        sweep,
+        write,
+        ..
     } = &mut *g;
     let d = doc.as_mut()?;
     let sweep = sweep.as_ref().and_then(|p| p.over(d)).cloned();
+    // 自己寫：只講題目和結果，他寫的字不給
+    let write = (write.as_ref())
+        .and_then(|p| p.over(d))
+        .map(|w| w.tell().join("\n"));
     let file = d.path.file_name()?.to_string_lossy().into_owned();
     let id = d.ex.as_deref()?;
     let ex = full.iter().find(|e| e.id == id)?;
@@ -782,6 +799,7 @@ pub(crate) fn seen(lines: Option<Range<usize>>, pick: Option<Range<usize>>) -> O
     let text = chip_text::with_note(Some(ex), false, None, |max| match &mut d.body {
         // 蓋在檔上面：他看的是曲線
         _ if sweep.is_some() => sweep.as_ref().map(|s| s.tell(max)),
+        _ if write.is_some() => write.clone(),
         Body::Wave(o) => {
             wave_at = o.cursor.map(|c| cw::fmt_time(o.scale, c));
             let (win, c) = (o.win, o.cursor);
@@ -847,6 +865,7 @@ pub fn view() -> Value {
 
 fn view_of(g: &mut Chip) -> Value {
     sweep::settle(g);
+    write::settle(g);
     let note = g.note.take();
     let Some(d) = g.doc.as_ref() else {
         return json!({ "kind": "none", "note": note });
@@ -870,8 +889,12 @@ fn view_of(g: &mut Chip) -> Value {
         "labs": ex.is_some_and(|e| Drill::new(e, None).is_some()),
         "drill": ex.map(|e| journey::drill_view(&e.id, &name)),
         "sweep": sweep::json(g.sweep.as_ref(), d, ex),
+        "write": write::json(g.write.as_ref(), d, ex),
         "note": note,
     });
+    if let Some(e) = ex.filter(|_| g.write.as_ref().is_some_and(|p| p.wave_of(d))) {
+        v["title"] = format!("自己寫：{}", e.title).into();
+    }
     match &d.body {
         Body::Wave(o) => {
             v["kind"] = "wave".into();
@@ -913,7 +936,7 @@ fn wave_json(o: &Opened) -> Value {
         // 狀態圖下面那一行：現在在哪、怎麼來的、接下來等什麼
         "state": o.machine.as_ref().map(|m| m.say(o.cursor.unwrap_or(o.range.0))),
         // 現在的狀態在上次畫的那張板子上從多高到多高：板子要捲的時候捲到看得見
-        "stateAt": o.board.as_ref().and_then(|(b, w)| b.now_span(*w)).map(|s| [s.0, s.1]),
+        "stateAt": o.board.as_ref().and_then(|(b, w, k)| b.now_span(*w).map(|s| [s.0 * k, s.1 * k])),
         "modules": o.tree.iter().filter(|m| !m.signals.is_empty()).map(|m| json!({
             "path": m.path,
             "signals": m.signals.iter().map(|s| json!({
@@ -1006,8 +1029,9 @@ fn png_layers(w: f64, h: f64, dpr: f64, at: &[((f64, f64), &[Prim])]) -> Option<
         .flatten()
 }
 
-/// 會亮的板子畫成 w 寬（CSS 像素）的 PNG，多高照零件排幾排；照游標那一刻的值亮，沒放游標是檔頭
-pub fn board_png(w: f64, dpr: f64) -> Option<Vec<u8>> {
+/// 會亮的板子畫成 w 寬（CSS 像素）的 PNG，多高照零件排幾排；有狀態圖、高過 `max_h`（0 不限）就整張縮小
+/// （[`bench::Bench::fit`]，圖還是 w 寬）。照游標那一刻的值亮，沒放游標是檔頭
+pub fn board_png(w: f64, dpr: f64, max_h: f64) -> Option<Vec<u8>> {
     if !(w >= 1.0 && dpr > 0.0) {
         return None;
     }
@@ -1050,12 +1074,13 @@ pub fn board_png(w: f64, dpr: f64) -> Option<Vec<u8>> {
         board: db::Board { parts },
         states: o.machine.as_ref().map(|m| states(m, t)),
     };
+    let (w, k) = b.fit(w, max_h, &EstMeasurer);
     let h = b.height(w, &EstMeasurer);
     let layers = b.layers(w, &chip_theme::WAVE, &EstMeasurer);
-    o.board = Some((b, w));
+    o.board = Some((b, w, k));
     drop(g);
     let layers: Vec<_> = (layers.iter()).map(|(at, p)| (*at, p.as_slice())).collect();
-    png_layers(w, h, dpr, &layers)
+    png_layers(w, h, dpr * k, &layers)
 }
 
 /// 操作（不連網，讀檔的只有載入新勾的訊號）：
@@ -1074,9 +1099,17 @@ pub fn board_png(w: f64, dpr: f64) -> Option<Vec<u8>> {
 ///   一次）、`play-off` 回原來的波形、`play-run` 跑一次、`play-more` 多跑幾拍、`play-stop` 不等了、`play-clear` 全部清掉、
 ///   `play-remove` a=拿掉第幾次；回的 `play.busy` 是 true 就接著叫 chipPlay
 /// - 動手題：`lab-go` a=第幾題、`lab-peek` 先看波形、`lab-off` 回一般的波形、`lab-look` 停到那一刻（答完了的）
+/// - 自己寫（#1194）：`write-on`、`write-off`、`write-send` 送出（回的 `write.busy` 是 true 就接著叫 chipWrite）、
+///   `write-stop` 不等了、`write-reset` 放回起頭；框裡的字用 chipWriteCode 給
 /// - `close` 關掉檔
 pub fn act(what: &str, a: f64, b: f64) -> Value {
     let mut g = lock(&STATE);
+    // 改數值、動手題跟自己寫搶同一塊：開了那邊就收起這邊
+    if what == "sweep-on" || what.starts_with("lab-") && what != "lab-off" {
+        if let Some(p) = &mut g.write {
+            p.off();
+        }
+    }
     if what == "close" || what.starts_with("lab-") {
         journey::drill_do(if what == "close" { "lab-off" } else { what }, a);
     }
@@ -1099,6 +1132,10 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
     }
     if what.starts_with("play-") {
         play::act(&mut g, what, a);
+        return view_of(&mut g);
+    }
+    if what.starts_with("write-") {
+        write::act(&mut g, what);
         return view_of(&mut g);
     }
     let Chip { doc, play, .. } = &mut *g;
@@ -1198,7 +1235,7 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
             o.win = cw::show(o.win, o.range.0, o.range);
         }
         "board-tap" => {
-            let hit = o.board.as_ref().and_then(|(d, w)| d.hit(*w, a, b));
+            let hit = (o.board.as_ref()).and_then(|(d, w, k)| d.hit(*w, a / k, b / k));
             // 點狀態：跳到下一次走進去的那一刻
             if let (Some(bench::Hit::State(i)), Some(m)) = (hit, &o.machine) {
                 match m.enter(i, o.cursor.unwrap_or(o.range.0)) {
@@ -1456,16 +1493,45 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipPlay<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipWrite<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(write::step())))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipWriteCode<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    code: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let code = string(env, &code)?;
+        Ok(text(write::code(&code)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipWriteWave<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(write::wave())))
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipBoard<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
     w: jdouble,
     dpr: jdouble,
+    max_h: jdouble,
 ) -> jbyteArray {
     guard(
         &mut env,
         std::ptr::null_mut(),
-        |env| match std::panic::catch_unwind(|| board_png(w, dpr))
+        |env| match std::panic::catch_unwind(|| board_png(w, dpr, max_h))
             .ok()
             .flatten()
         {
@@ -1615,7 +1681,7 @@ b11 c
             body,
         });
         assert_eq!(view()["wave"]["board"], json!(["go", "out"]));
-        let png = board_png(360., 2.).unwrap();
+        let png = board_png(360., 2., 0.).unwrap();
         assert!(png.starts_with(b"\x89PNG"));
         let at = |v: &Value| v["wave"]["cursor"].as_str().map(str::to_owned);
         // 時脈在 5 變過，板子上沒有它：第一步就到 10
@@ -1636,7 +1702,7 @@ b11 c
                 panic!("不是波形");
             };
             o.picked.clear();
-            let (b, w) = o.board.as_ref().unwrap();
+            let (b, w, _) = o.board.as_ref().unwrap();
             let hit = (0..90).find_map(|y| {
                 (0..360)
                     .find(|&x| {
@@ -1687,16 +1753,18 @@ b11 c
                 .as_array()
                 .unwrap()
                 .contains(&json!("狀態圖")));
-            assert_eq!(&board_png(360., 1.).unwrap()[1..4], b"PNG");
+            assert_eq!(&board_png(360., 1., 40.).unwrap()[1..4], b"PNG");
             let (x, y) = {
                 let g = lock(&STATE);
                 let Some(Body::Wave(o)) = g.doc.as_ref().map(|d| &d.body) else {
                     panic!("不是波形");
                 };
-                let (b, w) = o.board.as_ref().unwrap();
+                // 限高 40 會整張縮小：點的是畫面上的座標
+                let (b, w, k) = o.board.as_ref().unwrap();
+                assert!(*k < 1.0, "{k}");
                 (0..500)
                     .flat_map(|y| (0..360).map(move |x| (f64::from(x), f64::from(y))))
-                    .find(|&(x, y)| b.hit(*w, x, y) == Some(bench::Hit::State(1)))
+                    .find(|&(x, y)| b.hit(*w, x / k, y / k) == Some(bench::Hit::State(1)))
                     .unwrap()
             };
             let v = act("board-tap", x, y);
@@ -1779,13 +1847,13 @@ b11 c
         assert_eq!(act("board-edge", 1., 0.)["play"]["beat"], "第 1 拍（5 ns）");
 
         // 點開關那格撥過去；點燈不算
-        board_png(360., 1.).unwrap();
+        board_png(360., 1., 0.).unwrap();
         let spot = |part: usize| {
             let g = lock(&STATE);
             let Some(Body::Wave(o)) = g.doc.as_ref().map(|d| &d.body) else {
                 panic!("不是波形");
             };
-            let (b, w) = o.board.as_ref().unwrap();
+            let (b, w, _) = o.board.as_ref().unwrap();
             (0..120)
                 .flat_map(|y| (0..360).map(move |x| (f64::from(x), f64::from(y))))
                 .find(|&(x, y)| {
@@ -1877,6 +1945,7 @@ b11 c
             note: None,
             play: None,
             sweep: None,
+            write: None,
         };
         let v = view();
         assert_eq!((&v["labs"], &v["drill"]), (&json!(true), &Value::Null));

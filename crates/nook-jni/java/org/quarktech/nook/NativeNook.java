@@ -323,12 +323,19 @@ public final class NativeNook {
     public static native String chipDo(String what, double a, double b);
     /** 自己撥開關：送出去、看跑到哪的一步（會連網、會等一下）：chipView 的 play.busy 是 true 就一直叫。回的同 chipView；沒有要做的是 {"stale":true} */
     public static native String chipPlay();
+    /** 自己寫 Verilog（#1194）：送出去、看跑到哪的一步（會連網、會等一下）：chipView 的 write.busy 是 true 就一直叫。
+     *  回的同 chipView；沒有要做的是 {"stale":true} */
+    public static native String chipWrite();
+    /** 自己寫：框裡的字換了（只存在這台，不給 Natasha）。回 moved（「重來」能不能按）、stale（結果是改之前的）、say */
+    public static native String chipWriteCode(String code);
+    /** 自己寫：下載標準答案、你的、比對疊在一起的波形，換成開著的檔（會連網）。回的同 chipView；{"error"} */
+    public static native String chipWriteWave();
     /** 波形畫進 w×h（dp）、dpr 倍的 PNG；沒開波形是 null（不連網，但要一點時間） */
     public static native byte[] chipWave(double w, double h, double dpr);
     /** 改數值的曲線畫進 w×h（dp）、dpr 倍的 PNG；沒開著、這個組合沒有算是 null（不連網，但要一點時間） */
     public static native byte[] chipSweep(double w, double h, double dpr);
     /** 會亮的板子畫成 w 寬（dp）、dpr 倍的 PNG，多高看圖；這個檔接不出板子是 null（不連網，但要一點時間） */
-    public static native byte[] chipBoard(double w, double dpr);
+    public static native byte[] chipBoard(double w, double dpr, double maxH);
     /** LLM 頁（模型設計台）現在的樣子（不連網、很快）：{starts:[{name,note,size}],start,line,
      *  knobs:[{name,group,why,kind（slide、pick、menu、switch）,options,at,hint,was（改過才有）}],norm,bad:{why,fix}|null,
      *  total:{value,note},parts:[{name,share,value,percent,formula,sub}],groups:[{name,facts:[{key,name,value,note,formula,sub,versus}]}],
@@ -419,10 +426,12 @@ public final class NativeNook {
     /** 麥克風一塊一塊給（hers：她 0 沒事、1 在想、2 在念）：最低 4 位是什麼事（1 他開口、2 她先小聲、3 還回去、4 插話、
      *  5 要聽寫、6 太久沒人、7 滿 30 分鐘），第 5 位他正在講，第 6 位她在念時也聽得到，8 位以上是第幾次聽寫；結束了 -1。不連網 */
     public static native long chatHear(long id, byte[] pcm, int len, int hers);
-    /** 第 n 次聽寫，等他真的講完才回：{"text"}、{"drop"}、{"again","note"?}、{"error","login","end"}。hers：她正在念的那兩句 */
+    /** 第 n 次聽寫，等他真的講完才回：{"text"}、{"hold"}（只說了等一下）、{"drop"}、{"again","note"?}、{"error","login","end"}。hers：她正在念的那兩句 */
     public static native String chatSay(long id, int n, String hers);
     /** 結束：手上的聲音丟掉，還在聽寫的不算 */
     public static native void chatEnd();
+    /** 說的、打的這句只是叫她等（「等一下」「wait」「ちょっと待って」「잠깐만」）：她停著安靜等，不送、不回。不連網 */
+    public static native boolean holdOnly(String said);
     /** 念一句：{"rate"}，接著 natashaTtsRead 讀 s16le 單聲道；{"error","busy"} */
     public static native String natashaTts(String text);
     /** 用老師的聲音念一句（上課，#603）：同 natashaTts，一樣用 natashaTtsRead 讀 */

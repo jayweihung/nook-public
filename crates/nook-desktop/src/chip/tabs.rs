@@ -27,6 +27,8 @@ pub(super) enum Tab {
     Step(String, usize),
     /// 這個範例改數值看曲線（範例的 id）
     Sweep(String),
+    /// 這個範例自己寫 Verilog 跟標準答案比（範例的 id）
+    Write(String),
     /// 這個範例的動手題（範例的 id）：題目在旁邊，波形、板子照樣看得到
     Labs(String),
 }
@@ -40,9 +42,11 @@ impl Root {
         let steps = self.ex_step_tabs(d.path());
         let labs = (self.jr_has(d.path())).map(|id| ("動手題".into(), Tab::Labs(id)));
         let sweep = (self.sweep_has(d.path())).map(|id| ("改數值".into(), Tab::Sweep(id)));
-        if steps.len() > 1 || sweep.is_some() {
+        let write = (self.write_has(d.path())).map(|id| ("自己寫".into(), Tab::Write(id)));
+        if steps.len() > 1 || sweep.is_some() || write.is_some() {
             v.extend(steps);
             v.extend(sweep);
+            v.extend(write);
             v.extend(labs);
             v.push(("說明".into(), Tab::About));
             return v;
@@ -99,7 +103,10 @@ impl Root {
             None if self.sweeping().is_some() => {
                 Tab::Sweep(self.chip.sweep.ex().unwrap_or_default().into())
             }
-            None => Tab::Main,
+            None => match self.writing() {
+                Some(w) => Tab::Write(w.ex.clone()),
+                None => Tab::Main,
+            },
         }
     }
 
@@ -108,6 +115,7 @@ impl Root {
         if tab != Tab::About {
             self.chip.jr.drill_on = false;
             self.chip.sweep.on = false;
+            self.chip.write.on = false;
         }
         match tab {
             Tab::Main => self.chip.about = false,
@@ -127,6 +135,10 @@ impl Root {
             Tab::Sweep(id) => {
                 self.chip.about = false;
                 self.sweep_open(&id, cx);
+            }
+            Tab::Write(id) => {
+                self.chip.about = false;
+                self.write_open(&id, cx);
             }
             Tab::Labs(id) => {
                 self.chip.about = false;
