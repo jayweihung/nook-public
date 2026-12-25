@@ -569,7 +569,8 @@ pub(crate) fn place_at(slug: &str, scroll: f32, height: f32) -> Option<String> {
     })
 }
 
-/// 頁裡的一張站內圖，`path` 是 [`IMG_BASE`] 後面那段；帶金鑰拿，看檔頭不是 png／jpeg／gif／webp 的不給
+/// 頁裡的一張站內圖，`path` 是 [`IMG_BASE`] 後面那段；帶金鑰拿，看檔頭不是 png／jpeg／gif／webp 的不給。
+/// 這頁真的有、但拿不到的給 [`wiki::NO_IMAGE`]（唯一會給的 SVG）；不是這頁的是 None
 pub fn image(path: &str) -> Option<Vec<u8>> {
     let (seq, n) = path.split_once('/')?;
     let (seq, n): (u64, usize) = (seq.parse().ok()?, n.parse().ok()?);
@@ -587,13 +588,14 @@ pub fn image(path: &str) -> Option<Vec<u8>> {
     let (_, path) = wiki::images(&md, dir(&slug, site.as_deref()))
         .into_iter()
         .find(|(u, _)| *u == url)?;
-    let b = api().ok()?.wiki_image(&path).ok()?;
-    let webp = b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP";
-    (webp
-        || b.starts_with(b"\x89PNG\r\n\x1a\n")
-        || b.starts_with(&[0xFF, 0xD8, 0xFF])
-        || b.starts_with(b"GIF8"))
-    .then_some(b)
+    let got = api().and_then(|a| a.wiki_image(&path)).ok();
+    let known = |b: &Vec<u8>| {
+        let webp = b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP";
+        webp || b.starts_with(b"\x89PNG\r\n\x1a\n")
+            || b.starts_with(&[0xFF, 0xD8, 0xFF])
+            || b.starts_with(b"GIF8")
+    };
+    Some(got.filter(known).unwrap_or_else(|| wiki::NO_IMAGE.into()))
 }
 
 fn esc(s: &str) -> String {
@@ -1805,7 +1807,11 @@ mod tests {
         let seq = &html[at..at + html[at..].find('/').unwrap()];
         assert_eq!(load_tree(false)["page"], Value::Null); // 沒變不重畫，也不再連網
         assert!(image(&format!("{seq}/0")).unwrap().starts_with(b"\x89PNG"));
-        assert!(image(&format!("{seq}/1")).is_none()); // 回來的不是圖
+        // 回來的不是圖：原位寫拿不到
+        assert_eq!(
+            image(&format!("{seq}/1")).unwrap(),
+            wiki::NO_IMAGE.as_bytes()
+        );
         for bad in ["0/0", "x/0", "../../x", "", &format!("{seq}/9")] {
             assert!(image(bad).is_none(), "{bad}");
         }

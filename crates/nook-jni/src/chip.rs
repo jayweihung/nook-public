@@ -261,7 +261,7 @@ fn reload(f: impl FnOnce(&mut ExBrowse) -> bool) -> Value {
         let (go, gen, q) = browsing(login, |b| (f(b), b.gen, b.head()))?;
         let mut note = None;
         if go {
-            let p = api.eda_examples_page(&q, 0, 1).map_err(api_err)?;
+            let p = api.eda_examples_head(&q).map_err(api_err)?;
             for l in browsing(login, |b| b.got_head(gen, p))? {
                 note = fetch(login, &api, gen, &l)?.or(note);
             }
@@ -280,7 +280,7 @@ fn fetch(login: u64, a: &Client, gen: u64, level: &str) -> Result<Option<String>
     Ok(note)
 }
 
-/// 清單：`{q,source,total,sources:[{id,label,count}],sections:[{level,count,open,loading,more,items:[見 item_json]}],note}`；
+/// 清單：`{q,source,total,sources:[{id,label,count}],path:[同 items，多 no、goal],sections:[{level,count,open,loading,more,items:[見 item_json]}],note}`；
 /// sections 是 null 是還沒讀到；`old` 是還有更新前的（[`ExBrowse::old`]）；`rev` 一次比一次大，比手上小的是晚到的舊樣子。
 /// 拿著 [`STATE`] 的鎖叫，rev 才照先後
 fn list_json(b: &ExBrowse, note: Option<String>) -> Value {
@@ -292,6 +292,11 @@ fn list_json(b: &ExBrowse, note: Option<String>) -> Value {
         "source": b.source,
         "total": b.total(),
         "sources": b.sources.iter().map(|(s, n)| json!({ "id": s, "label": eda::source_label(s), "count": n })).collect::<Vec<_>>(),
+        "path": b.route().iter().filter_map(|e| {
+            let (mut v, p) = (item_json(e), e.path.as_ref()?);
+            (v["no"], v["goal"]) = (json!(p.no), json!(p.goal));
+            Some(v)
+        }).collect::<Vec<_>>(),
         "sections": b.sections.as_ref().map(|ss| ss.iter().map(|s| json!({
             "level": s.level,
             "count": s.count,

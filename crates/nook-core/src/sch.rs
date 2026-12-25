@@ -534,6 +534,7 @@ fn add_words(b: &mut Option<Bounds>, s: &Shape) {
         x,
         y,
         rot,
+        flip,
         yscale,
         hcenter,
         text,
@@ -554,17 +555,26 @@ fn add_words(b: &mut Option<Bounds>, s: &Shape) {
     if rot % 2 == 1 {
         // 直的字畫面上橫著寫、置中（nook-draw 的 sch::upright）：rot 1 往下、rot 3 往上，一組最多抓三行
         let tall = step * rows.max(3.);
-        let up = match (*hcenter, *rot) {
-            (true, _) => tall / 2.,
-            (_, 1) => 0.,
-            _ => tall,
+        let up = if *hcenter {
+            tall / 2.
+        } else if (*rot == 3) != *flip {
+            tall
+        } else {
+            0.
         };
         Bounds::add(b, x - len / 2., y - up);
         Bounds::add(b, x + len / 2., y - up + tall);
     } else {
-        let left = if *hcenter { len / 2. } else { 0. };
-        Bounds::add(b, x - left, *y);
-        Bounds::add(b, x - left + len, y + px + step * (rows - 1.));
+        // 翻轉或轉半圈的往左長（兩個都有就抵消）；轉半圈的整塊在起寫點上面
+        let left = match (*hcenter, *flip != (*rot == 2)) {
+            (true, _) => len / 2.,
+            (_, true) => len,
+            _ => 0.,
+        };
+        let tall = px + step * (rows - 1.);
+        let top = if *rot == 2 { y - tall } else { *y };
+        Bounds::add(b, x - left, top);
+        Bounds::add(b, x - left + len, top + tall);
     }
 }
 
@@ -1410,6 +1420,21 @@ T {Title} 0 -300 0 0 0.4 0.4 {font=Monospace layer=8}
         };
         let r = b("OUT", 0, 0.2);
         assert!(r.x2 > 815. && r.x2 < 830., "{r:?}");
+        // 翻轉的往左長、轉半圈的往左上長
+        for (rot, flip, up) in [(0, 1, false), (2, 0, true)] {
+            let sch = format!("L 4 0 0 800 400 {{}}\nT {{OUT}} 0 0 {rot} {flip} 0.2 0.2 {{}}\n");
+            let r = SchView::parse(&sch, |_| None).unwrap().bounds.unwrap();
+            assert!(
+                r.x1 < -15. && r.x2 == 800. && (r.y1 < 0.) == up,
+                "{rot} {flip} {r:?}"
+            );
+        }
+        // 翻轉的直字往反方向長：rot 1 往上、rot 3 往下
+        for (rot, up) in [(1, true), (3, false)] {
+            let sch = format!("L 4 0 0 800 400 {{}}\nT {{OUT}} 0 0 {rot} 1 0.2 0.2 {{}}\n");
+            let r = SchView::parse(&sch, |_| None).unwrap().bounds.unwrap();
+            assert_eq!(r.y1 < 0., up, "{rot} {r:?}");
+        }
         let r = b("OUT", 1, 0.2);
         assert!(r.y2 > 430. && r.y2 < 445. && r.y1 == 0., "{r:?}");
         // 整段指令：寬照最長那行、高照行數（最多一成）

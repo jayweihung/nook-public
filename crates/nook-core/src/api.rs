@@ -1888,6 +1888,55 @@ pub(crate) mod tests {
         path(4, "get /api/v1/eda/examples/inv/files/inv.sch ");
     }
 
+    /// 學習路線跟各級個數一起拿、照順序；舊後端回整包（沒寫第幾個）當沒有，路線讀不到清單照舊；搜尋時不拿
+    #[test]
+    fn 範例清單_學習路線() {
+        let head = || {
+            reply(
+                "200 OK",
+                "",
+                r#"{"examples":[],"levels":["入門"],"total":7,"counts":{"level":{"入門":7}}}"#
+                    .as_bytes(),
+            )
+        };
+        let (base, h) = serve_many(vec![
+            head(),
+            reply(
+                "200 OK",
+                "",
+                r#"{"examples":[{"id":"b","path":{"no":2,"goal":"乙"}},{"id":"a","path":{"no":1,"goal":"甲"}}]}"#.as_bytes(),
+            ),
+            head(),
+            reply("200 OK", "", br#"{"examples":[{"id":"a"}]}"#),
+            head(),
+            reply("422 Unprocessable Entity", "", b"{}"),
+            head(),
+        ]);
+        let c = client(&base);
+        let all = crate::eda::ExQuery::default();
+        let p = c.eda_examples_head(&all).unwrap().path.unwrap();
+        assert_eq!(
+            p.iter()
+                .map(|x| (x.id.as_str(), x.path.as_ref().unwrap().goal.as_str()))
+                .collect::<Vec<_>>(),
+            [("a", "甲"), ("b", "乙")]
+        );
+        assert_eq!(c.eda_examples_head(&all).unwrap().path.unwrap().len(), 0);
+        let p = c.eda_examples_head(&all).unwrap();
+        assert!(p.path.is_none() && p.total == Some(7));
+        let q = crate::eda::ExQuery {
+            q: "alu".into(),
+            ..Default::default()
+        };
+        assert!(c.eda_examples_head(&q).unwrap().path.is_none());
+        let heads = h.join().unwrap();
+        assert!(
+            heads[1].starts_with("get /api/v1/eda/examples?fields=summary&path=1 "),
+            "{}",
+            heads[1]
+        );
+    }
+
     /// #854：新後端照它給的；舊後端（沒有 total）在本機篩。帶的參數照順序，搜尋字截 100 字；詳情 id 先核
     #[test]
     fn 範例清單_分頁和詳情() {

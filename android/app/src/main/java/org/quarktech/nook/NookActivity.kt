@@ -1998,7 +1998,9 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                             // 站內圖（CSP 只准這段）：Rust 帶金鑰拿，網頁看不到金鑰。種類 Rust 看檔頭濾過，WebView 自己認
                             val img = req.url.toString().takeIf { it.startsWith("$WIKI_URL/img/") } ?: return notFound()
                             val b = NativeNook.wikiImage(img.removePrefix("$WIKI_URL/img/")) ?: return notFound()
-                            return WebResourceResponse("image/*", null, 200, "OK", mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(b))
+                            // WebView 不會自己認出 SVG；給的 SVG 只有「這張圖還拿不到」那塊
+                            val kind = if (b[0] == '<'.code.toByte()) "image/svg+xml" else "image/*"
+                            return WebResourceResponse(kind, null, 200, "OK", mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(b))
                         }
                         // 網頁程序死了（記憶體不夠）：沒接的話整個 App 跟著閃退。換一個，重開這頁
                         override fun onRenderProcessGone(v: WebView, d: android.webkit.RenderProcessGoneDetail): Boolean {

@@ -34,7 +34,7 @@ use crate::wiki::peek::Peeks;
 use crate::wiki::tall::Tall;
 use crate::wiki::{
     cols_min, column, image_format, load_scale, save_scale, svg_images, toc, tree_list, Body,
-    Maths, Tree, PAGE_MAX_W, SCALE_MAX, SCALE_MIN, SCALE_STEP,
+    Maths, Tree, TreeAt, PAGE_MAX_W, SCALE_MAX, SCALE_MIN, SCALE_STEP,
 };
 use crate::{split, ui, Root, Section};
 
@@ -90,6 +90,7 @@ pub(crate) struct LocalWiki {
     /// 開著的原檔，蓋在頁上
     src: Option<Src>,
     open: HashSet<String>,
+    tree_at: TreeAt,
     page: Option<Shown>,
     trail: Vec<String>,
     query: Option<(Entity<InputState>, Subscription)>,
@@ -151,6 +152,7 @@ impl LocalWiki {
             grants: Vec::new(),
             src: None,
             open: HashSet::new(),
+            tree_at: TreeAt::default(),
             page: None,
             trail: Vec::new(),
             query: None,
@@ -1210,7 +1212,8 @@ impl Render for LocalWiki {
         };
         let cur = self.page.as_ref().map(|p| p.slug.as_str());
         let shut = split::folded(split::WIKI);
-        let tree = (!shut).then(|| tree_list(&self.tree, cur, &self.open, None, t, cx));
+        let tree =
+            (!shut).then(|| tree_list(&self.tree, cur, &self.open, None, &self.tree_at, t, cx));
         let (left, right) = if self.main_w < cols_min(shut) {
             (contents, None)
         } else {

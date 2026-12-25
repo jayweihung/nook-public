@@ -551,6 +551,17 @@ pub struct Example {
     /// 動手題（#1147）；只有完整內容才有
     #[serde(deserialize_with = "lenient")]
     pub labs: Vec<crate::journey::Lab>,
+    /// 學習路線上的第幾個、學完會什麼；只有 [`Client::eda_examples_head`] 拿的那幾個有
+    #[serde(deserialize_with = "lenient_one")]
+    pub path: Option<PathStep>,
+}
+
+/// 學習路線的一站：第幾個（1 起）、學完會什麼
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct PathStep {
+    pub no: usize,
+    pub goal: String,
 }
 
 impl Example {
@@ -813,6 +824,9 @@ pub struct ExPage {
     /// 篩完共幾個；舊後端（#854 前）沒有，[`Client::eda_examples_page`] 在本機篩完補上
     pub total: Option<usize>,
     pub counts: ExCounts,
+    /// 學習路線（[`Client::eda_examples_head`] 另外拿的）；沒拿或沒拿成是 None
+    #[serde(skip)]
+    pub path: Option<Vec<Example>>,
 }
 
 /// 來源集的名字：內建、自訂照中文，認得的外部設計集用原專案的名字（Tiny Tapeout 一期一集：tt07、ttsky25a），
@@ -951,6 +965,7 @@ fn local_page(all: Examples, qr: &ExQuery, offset: usize, limit: usize) -> ExPag
         levels,
         total: Some(total),
         counts,
+        path: None,
     }
 }
 
@@ -987,9 +1002,11 @@ pub struct ExBrowse {
     pub sections: Option<Vec<ExSection>>,
     /// 來源集和個數（照搜尋算），多的在前
     pub sources: Vec<(String, usize)>,
+    /// 學習路線，照順序；畫的時候用 [`Self::route`]
+    path: Vec<Example>,
     /// 換搜尋、來源、重新整理加一：晚回來的舊結果對不上就丟
     pub gen: u64,
-    /// 按過標題後記住開著哪幾級（沒按過：打開第一個有範例的；搜尋時有結果的全打開）
+    /// 按過標題後記住開著哪幾級（沒按過：有學習路線就都收著，沒有才打開第一個有範例的；搜尋時有結果的全打開）
     opened: Option<Vec<String>>,
     /// 手上的是更新前的（重新整理還沒拿到各級個數、或沒拿成）
     behind: bool,
@@ -1060,7 +1077,11 @@ impl ExBrowse {
         if gen != self.gen {
             return Vec::new();
         }
+        if let Some(p) = page.path {
+            self.path = p;
+        }
         let search = !self.q.is_empty();
+        let routed = !self.route().is_empty();
         let mut have: std::collections::HashMap<String, Vec<Example>> =
             (self.sections.take().into_iter().flatten())
                 .map(|s| (s.level, s.items))
@@ -1073,7 +1094,7 @@ impl ExBrowse {
                     && match &self.opened {
                         _ if search => true,
                         Some(o) => o.contains(l),
-                        None => std::mem::take(&mut first),
+                        None => !routed && std::mem::take(&mut first),
                     };
                 let items = have.remove(l).unwrap_or_default();
                 ExSection {
@@ -1173,9 +1194,18 @@ impl ExBrowse {
         self.sections.iter().flatten().map(|s| s.count).sum()
     }
 
+    /// 照順序學的那幾個，放在各級前面；在搜尋、挑來源時不放（空的）
+    pub fn route(&self) -> &[Example] {
+        if self.q.is_empty() && self.source.is_none() {
+            &self.path
+        } else {
+            &[]
+        }
+    }
+
     /// 已拿到的範例
     pub fn all(&self) -> impl Iterator<Item = &Example> {
-        self.sections.iter().flatten().flat_map(|s| &s.items)
+        (self.path.iter()).chain(self.sections.iter().flatten().flat_map(|s| &s.items))
     }
 
     pub fn find(&self, id: &str) -> Option<&Example> {
@@ -2107,10 +2137,29 @@ impl Client {
         Ok(local_page(all, qr, offset, limit))
     }
 
+    /// 各級個數（只要個數，拿 1 個），沒在搜尋、挑來源時連學習路線一起。路線沒拿成不算錯：清單照舊
+    pub fn eda_examples_head(&self, qr: &ExQuery) -> Result<ExPage> {
+        let mut page = self.eda_examples_page(qr, 0, 1)?;
+        if qr.q.trim().is_empty() && qr.source.is_none() {
+            let query = [("fields", "summary".to_owned()), ("path", "1".to_owned())];
+            page.path = (self
+                .get_kept::<Examples>("/api/v1/eda/examples", &query)
+                .ok())
+            .map(|p| {
+                // 舊後端不認 path、回整包：沒帶第幾個的不算
+                let mut l = p.examples;
+                l.retain(|x| x.path.is_some());
+                l.sort_by_key(|x| x.path.as_ref().map(|p| p.no));
+                l
+            });
+        }
+        Ok(page)
+    }
+
     /// 一次把 `b` 的各級個數、打開的那幾級第一頁拿完，缺一頁就整個不算；給 [`Client::last`] 用
     pub fn eda_examples_fill(&self, b: &mut ExBrowse) -> Result<()> {
         let gen = b.gen;
-        let head = self.eda_examples_page(&b.head(), 0, 1)?;
+        let head = self.eda_examples_head(&b.head())?;
         for l in b.got_head(gen, head) {
             let (q, offset) = b.page_query(&l);
             let page = self.eda_examples_page(&q, offset, EX_PAGE)?;
@@ -2753,7 +2802,44 @@ mod tests {
                 level: levels.iter().map(|(l, n)| ((*l).into(), *n)).collect(),
                 source: sources.iter().map(|(s, n)| ((*s).into(), *n)).collect(),
             },
+            path: None,
         }
+    }
+
+    // mutation：搜尋時還放路線、有路線還自動打開一級、沒拿成就把手上的路線清掉 → 紅
+    #[test]
+    fn 範例清單_照順序學放最前面() {
+        let step = |no| Example {
+            id: format!("p{no}"),
+            path: Some(PathStep {
+                no,
+                goal: "會數數".into(),
+            }),
+            ..Default::default()
+        };
+        let head = |path| ExPage {
+            path,
+            ..page(&[("入門", 84), ("基礎", 5)], &[("builtin", 89)], vec![])
+        };
+        let mut b = ExBrowse::default();
+        assert!(b.set("", None));
+        assert!(b
+            .got_head(b.gen, head(Some(vec![step(1), step(2)])))
+            .is_empty());
+        assert_eq!(b.route().len(), 2);
+        assert_eq!(b.total(), 89);
+        assert_eq!(b.find("p2").unwrap().path.as_ref().unwrap().no, 2);
+        // 搜尋、挑來源：只看結果
+        assert!(b.set("alu", None));
+        assert!(b.route().is_empty());
+        assert_eq!(b.got_head(b.gen, head(None)), ["入門", "基礎"]);
+        assert!(b.set("", Some("builtin".into())));
+        assert!(b.route().is_empty());
+        assert_eq!(b.got_head(b.gen, head(None)), ["入門"]);
+        // 回來：這次沒拿成，手上的留著
+        assert!(b.set("", None));
+        assert!(b.got_head(b.gen, head(None)).is_empty());
+        assert_eq!(b.route().len(), 2);
     }
 
     // mutation：舊的 gen 沒丟、offset 對不上照樣接、拿到 0 個還一直說有更多、搜尋時沒全打開 → 紅

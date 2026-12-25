@@ -14,7 +14,7 @@ use gpui_kit::{
     Window,
 };
 use nook_core::api::{ApiError, Client};
-use nook_core::eda::{self, ExBrowse, ExPage, ExQuery, ExSection, Example, EX_PAGE};
+use nook_core::eda::{self, ExBrowse, ExPage, ExQuery, Example, EX_PAGE};
 use nook_core::natasha::design_query;
 
 use std::borrow::Cow;
@@ -204,7 +204,7 @@ impl Root {
             let a = api.clone();
             let got = cx
                 .background_executor()
-                .spawn(async move { a.eda_examples_page(&q, 0, 1) })
+                .spawn(async move { a.eda_examples_head(&q) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if !r.same_api(&api) || gen != r.chip.ex.browse.gen {
@@ -604,6 +604,15 @@ impl Root {
                 format!("找不到「{}」", e.browse.q)
             }));
         }
+        // 照順序學放最前面，各級收在底下
+        let route = e.browse.route();
+        if !route.is_empty() {
+            col = col.child(div().pt(px(4.)).child(small("照順序學".into())));
+            for x in route {
+                col = col.child(self.ex_item(x, true, t, cx));
+            }
+            col = col.child(div().pt(px(8.)).child(small("全部範例".into())));
+        }
         // 各級一段：標題寫個數、點了收合；沒有的級別不畫
         for (n, sec) in sections.iter().enumerate().filter(|(_, s)| s.count > 0) {
             let level = sec.level.clone();
@@ -637,7 +646,7 @@ impl Root {
                 continue;
             }
             for x in &sec.items {
-                col = col.child(self.ex_item(x, t, cx));
+                col = col.child(self.ex_item(x, false, t, cx));
             }
             if sec.loading {
                 let level = sec.level.clone();
@@ -706,7 +715,8 @@ impl Root {
         )
     }
 
-    /// 還沒開檔時右邊那一大塊：左邊展開的那幾級範例，一個一張卡，看得到在講什麼；沒有範例可列回 None
+    /// 還沒開檔時右邊那一大塊，一個一張卡，看得到在講什麼：左邊有展開哪一級就列那幾級，
+    /// 都收著就列照順序學的（學完會什麼）；沒有範例可列回 None
     pub(super) fn ex_cards(
         &self,
         w: f32,
@@ -718,13 +728,20 @@ impl Root {
         let mut open = (sections.iter())
             .filter(|s| s.open && !s.items.is_empty())
             .peekable();
-        open.peek()?;
+        let route = e.browse.route();
+        if open.peek().is_none() && route.is_empty() {
+            return None;
+        }
         let busy = e.fetching.is_some() || self.chip.loading;
         let cols = ((w / 280.) as u16).clamp(1, 4);
         let muted = |s: String| div().text_size(tx(13.)).text_color(rgb(t.muted)).child(s);
-        let level = |s: &ExSection, cx: &mut Context<Self>| {
-            let cards = s.items.iter().map(|x| {
+        let level = |name: String, items: &[Example], cx: &mut Context<Self>| {
+            let cards = items.iter().map(|x| {
                 let x0 = x.clone();
+                let (title, say) = match &x.path {
+                    Some(p) => (format!("{}　{}", p.no, x.title), &p.goal),
+                    None => (x.title.clone(), &x.story),
+                };
                 div()
                     .id(SharedString::from(format!("ex-card-{}", x.id)))
                     .min_w_0()
@@ -736,8 +753,8 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(x.title.clone()))
-                    .children((!x.story.is_empty()).then(|| muted(x.story.clone()).line_clamp(3)))
+                    .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                    .children((!say.is_empty()).then(|| muted(say.clone()).line_clamp(3)))
                     .when(e.fetching.as_ref() == Some(&x.id), |d| {
                         d.child(self.ex_waiting(t, cx))
                     })
@@ -752,10 +769,15 @@ impl Root {
                 .flex()
                 .flex_col()
                 .gap(px(10.))
-                .child(muted(s.level.clone()))
+                .child(muted(name))
                 .child(div().grid().grid_cols(cols).gap(px(12.)).children(cards))
         };
-        let list = open.map(|s| level(s, cx)).collect::<Vec<_>>();
+        let mut list = open
+            .map(|s| level(s.level.clone(), &s.items, cx))
+            .collect::<Vec<_>>();
+        if list.is_empty() {
+            list.push(level("照順序學，學完會什麼".into(), route, cx));
+        }
         Some(
             div()
                 .id("ex-cards")
@@ -798,15 +820,21 @@ impl Root {
     }
 
     /// 一個範例：標題一列；下載中底下寫一行（說明在「說明」分頁，見 ex_card）
-    fn ex_item(&self, x: &Example, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn ex_item(&self, x: &Example, route: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let e = &self.chip.ex;
-        let on = e.pick.as_deref() == Some(x.id.as_str());
+        // 路線上有的，底下那級又列到時只當一列，不再展開一份
+        let on = e.pick.as_deref() == Some(x.id.as_str())
+            && (route || !e.browse.route().iter().any(|p| p.id == x.id));
+        let title = match x.path.as_ref().filter(|_| route) {
+            Some(p) => format!("{}　{}", p.no, x.title),
+            None => x.title.clone(),
+        };
         // 點開的那個用完整內容（五步要檔名）
         let x = if on { e.get(&x.id).unwrap_or(x) } else { x };
         let busy = e.fetching.is_some() || self.chip.loading;
         let x0 = x.clone();
         let row = div()
-            .id(SharedString::from(format!("chip-example-{}", x.id)))
+            .id(SharedString::from(format!("chip-example-{route}-{}", x.id)))
             .px(px(8.))
             .py(px(4.))
             .rounded(px(6.))
@@ -824,8 +852,8 @@ impl Root {
                 d.cursor_pointer()
                     .on_click(cx.listener(move |r, _, _, cx| r.ex_open(x0.clone(), None, cx)))
             })
-            .child(x.title.clone());
-        let fetching = e.fetching.as_deref() == Some(x.id.as_str());
+            .child(title);
+        let fetching = on && e.fetching.as_deref() == Some(x.id.as_str());
         if !on && !fetching {
             return row.into_any_element();
         }

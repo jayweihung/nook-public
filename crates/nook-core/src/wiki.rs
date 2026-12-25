@@ -614,6 +614,10 @@ impl Client {
     }
 }
 
+/// 站內圖拿不到時畫在原位的那塊：不寫的話，標題下面一片空白，看不出這裡有圖。
+/// 剛放進 Wiki 的圖要等網站重建才拿得到。灰字在淺底、深底都看得到
+pub const NO_IMAGE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="480" height="76" viewBox="0 0 480 76"><rect x="1" y="1" width="478" height="74" rx="10" fill="none" stroke="#7d7871" stroke-opacity=".45"/><g fill="#7d7871" font-family="sans-serif" text-anchor="middle"><text x="240" y="33" font-size="16">這張圖還拿不到</text><text x="240" y="57" font-size="13">剛放進 Wiki 的要等網站更新，晚點再打開這頁</text></g></svg>"##;
+
 /// markdown（[`prepare`] 之前或之後都可以）裡的站內圖 `![說明](路徑)` → （網址原字, `/wiki/…`），照出現順序、不重複，最多 [`MAX_IMGS`] 張。
 /// `dir` 是這頁原稿的資料夾（/tree 的 file 去掉檔名，保留大小寫：Quartz 輸出的圖照原稿路徑放）。
 /// 外站（有 `:`）、`/` 開頭、跳出 wiki 根目錄、帶 `?` `#`、不是 png／jpg／jpeg／gif／webp 的不收；程式碼區塊裡的不算

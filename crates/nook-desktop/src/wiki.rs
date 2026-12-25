@@ -117,6 +117,7 @@ pub struct Wiki {
     index_note: Option<SharedString>,
     /// 探索樹展開的資料夾（slug）
     open: HashSet<String>,
+    tree_at: TreeAt,
     /// 內文字級（百分比，同網頁 A-／A+）；None 是還沒從這台讀
     scale: Option<u32>,
     /// 這頁拿到的站內圖：markdown 裡的網址原字 → 圖（換頁清掉）
@@ -291,17 +292,43 @@ impl Tree for Root {
     }
 }
 
+/// 探索樹捲到哪。換了一頁（從搜尋、連結、上次的地方開的）就捲到那一列一次，之後自己捲開不拉回來
+#[derive(Default)]
+pub(crate) struct TreeAt {
+    scroll: ScrollHandle,
+    seen: std::cell::RefCell<String>,
+}
+
+impl TreeAt {
+    /// `n` 是那一列在捲動區裡排第幾；樹還沒到、那列還沒畫出來就等下次
+    fn follow(&self, cur: Option<&str>, n: Option<usize>) {
+        if let (Some(cur), Some(n)) = (cur, n) {
+            if *self.seen.borrow() != cur {
+                *self.seen.borrow_mut() = cur.to_owned();
+                self.scroll.scroll_to_item(n);
+            }
+        }
+    }
+}
+
 /// 左欄的探索樹：展開的才畫，開著的那頁標出來
 pub(crate) fn tree_list<V: Tree>(
     tree: &[Node],
     cur: Option<&str>,
     open: &HashSet<String>,
     note: Option<SharedString>,
+    at: &TreeAt,
     t: &Tokens,
     cx: &mut Context<V>,
 ) -> AnyElement {
+    let rows = wiki::tree_rows(tree, open);
+    // 上面還有「探索」和那句話
+    let above = 1 + usize::from(note.is_some());
+    let here = rows.iter().position(|(_, n)| cur == Some(n.slug.as_str()));
+    at.follow(cur, here.map(|i| i + above));
     div()
         .id("wiki-tree")
+        .track_scroll(&at.scroll)
         .w_full()
         // 高度跟著內容（目錄緊接在下面），太長才縮、自己捲
         .flex_shrink_1()
@@ -319,7 +346,7 @@ pub(crate) fn tree_list<V: Tree>(
                 .child("探索"),
         )
         .children(note.map(|n| div().text_size(tx(12.)).text_color(rgb(t.muted)).child(n)))
-        .children(tree_items(wiki::tree_rows(tree, open), cur, open, t, cx))
+        .children(tree_items(rows, cur, open, t, cx))
         .into_any_element()
 }
 
@@ -662,7 +689,10 @@ impl Root {
         self.wiki.index = Some(i);
         self.wiki.tree = t;
         // 頁比樹先到：圖是照 slug 猜的資料夾拿的，現在有原稿路徑了再拿一次
-        if self.wiki.page.is_some() && self.wiki.imgs.is_empty() {
+        let missed = |i: &gpui_kit::Image| i.bytes() == wiki::NO_IMAGE.as_bytes();
+        if self.wiki.page.is_some()
+            && (self.wiki.imgs.is_empty() || self.wiki.imgs.values().any(|i| missed(i)))
+        {
             self.wiki_images(cx);
         }
     }
@@ -838,7 +868,7 @@ impl Root {
         .detach();
     }
 
-    /// 開著的那頁的站內圖：背景一張張拿（限張數、大小），全部回來再畫；拿不到的留著位置
+    /// 開著的那頁的站內圖：背景一張張拿（限張數、大小），全部回來再畫；拿不到的在原位寫一句
     fn wiki_images(&mut self, cx: &mut Context<Self>) {
         let w = &mut self.wiki;
         w.img_seq += 1;
@@ -861,6 +891,8 @@ impl Root {
             return;
         }
         let seq = w.img_seq;
+        // 樹還沒到，資料夾是猜的：先不說拿不到，樹到了 put_index 會再拿一次
+        let sure = w.index.is_some();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let (got, auth) = cx
@@ -868,14 +900,14 @@ impl Root {
                 .spawn(async move {
                     let mut got = std::collections::HashMap::new();
                     for (url, path) in list {
-                        match a.wiki_image(&path) {
-                            Ok(b) => {
-                                if let Some(f) = image_format(&b) {
-                                    got.insert(url, Arc::new(gpui_kit::Image::from_bytes(f, b)));
-                                }
-                            }
+                        let b = match a.wiki_image(&path) {
+                            Ok(b) => image_format(&b).map(|f| (f, b)),
                             Err(ApiError::Unauthorized) => return (got, true),
-                            Err(_) => {}
+                            Err(_) => None,
+                        };
+                        let none = || (gpui_kit::ImageFormat::Svg, wiki::NO_IMAGE.into());
+                        if let Some((f, b)) = b.or_else(|| sure.then(none)) {
+                            got.insert(url, Arc::new(gpui_kit::Image::from_bytes(f, b)));
                         }
                     }
                     (got, false)
@@ -1270,7 +1302,7 @@ impl Root {
         // 頁那邊已經有「再試一次」就不放第二顆，按那顆分類也重拿
         let again = (again && w.note.is_none())
             .then(|| late::retry("wiki-tree", cx, Self::wiki_load_index));
-        let list = tree_list(&w.tree, cur, &w.open, note, t, cx);
+        let list = tree_list(&w.tree, cur, &w.open, note, &w.tree_at, t, cx);
         match again {
             Some(b) => div()
                 .flex()

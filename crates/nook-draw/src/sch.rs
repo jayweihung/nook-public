@@ -243,31 +243,37 @@ const COLUMN_GAP: f64 = 40.0;
 
 /// 直字橫著寫要放哪：shapes 的索引 → (中線的圖座標 x, 這一組第幾行的頂端離起寫點幾倍行高)。
 /// 直排時一欄一欄的（名字、值、m=1）在清單裡相鄰、同方向、同一個起寫高度；照閱讀順序疊成幾行：
-/// rot 1 由右到左、往下長，rot 3 由左到右、往上長（字尾在起寫點）
+/// rot 1 由右到左、rot 3 由左到右；往下長還是往上長看字串方向：rot 1 往下、rot 3 往上，翻轉的相反
 fn upright(shapes: &[Shape]) -> std::collections::HashMap<usize, (f64, f64)> {
     let key = |i: usize| match &shapes[i] {
         Shape::Text {
             rot: r @ (1 | 3),
             x,
             y,
+            flip,
             hcenter,
             ..
-        } => Some((*r, *x, *y, *hcenter)),
+        } => Some((*r, *flip, *x, *y, *hcenter)),
         _ => None,
     };
     let mut at = std::collections::HashMap::new();
     let mut i = 0;
     while i < shapes.len() {
-        let Some((rot, mut x, y, hcenter)) = key(i) else {
+        let Some((rot, flip, mut x, y, hcenter)) = key(i) else {
             i += 1;
             continue;
         };
         let mut group = vec![(i, x)];
-        while let Some((r, nx, ny, nh)) = (i + group.len() < shapes.len())
+        while let Some((r, nf, nx, ny, nh)) = (i + group.len() < shapes.len())
             .then(|| key(i + group.len()))
             .flatten()
         {
-            if r != rot || nh != hcenter || (ny - y).abs() > 0.01 || (nx - x).abs() > COLUMN_GAP {
+            if r != rot
+                || nf != flip
+                || nh != hcenter
+                || (ny - y).abs() > 0.01
+                || (nx - x).abs() > COLUMN_GAP
+            {
                 break;
             }
             x = nx;
@@ -284,10 +290,12 @@ fn upright(shapes: &[Shape]) -> std::collections::HashMap<usize, (f64, f64)> {
         };
         let n = group.iter().map(|g| rows(g.0)).sum::<usize>() as f64;
         let mid = group.iter().map(|g| g.1).sum::<f64>() / group.len() as f64;
-        let up = match (hcenter, rot) {
-            (true, _) => n / 2.0,
-            (false, 1) => 0.0,
-            _ => n,
+        let up = if hcenter {
+            n / 2.0
+        } else if (rot == 3) != flip {
+            n
+        } else {
+            0.0
         };
         let mut line = 0;
         for (idx, _) in group {
@@ -440,8 +448,8 @@ pub fn prims(
                 layer,
                 x,
                 y,
-                rot: _,
-                flip: _,
+                rot,
+                flip,
                 xscale: _,
                 yscale,
                 hcenter,
@@ -469,15 +477,21 @@ pub fn prims(
                     ),
                     None => (
                         sx,
-                        // 沒置中：(x, y) 是字框上緣，Prim 沒有 top 基線，往下推一個字高當字基線
+                        // 沒置中：(x, y) 是字框上緣，Prim 沒有 top 基線，往下推一個字高當字基線。
+                        // rot 2 是轉了半圈：(x, y) 是字框下緣，最後一行的基線在它上面一個下緣
                         if *vcenter {
                             sy - step * (rows as f64 - 1.0) / 2.0
+                        } else if *rot == 2 {
+                            sy - below * 15.0 / FONTHEIGHT - step * (rows as f64 - 1.0)
                         } else {
                             sy + below
                         },
                         0.0,
+                        // 往左長：翻轉或轉半圈（兩個都有就抵消）
                         if *hcenter {
                             TextAlign::Center
+                        } else if *flip != (*rot == 2) {
+                            TextAlign::Right
                         } else {
                             TextAlign::Left
                         },
@@ -683,6 +697,90 @@ mod tests {
         let n = ps.iter().filter(|p| matches!(p, Prim::Rect { .. })).count();
         assert_eq!(n, 4, "兩條導線各兩端一個點");
         assert!(net_prims(&shapes, &[99], &CAM, 400.0, 300.0, 0).is_empty());
+    }
+
+    // mutation：不看翻轉（輸入腳位的名字壓在自己的符號上）、rot 2 照 rot 0 畫、翻轉的直字往反方向長 → 紅
+    #[test]
+    fn flipped_text_grows_the_other_way() {
+        let t = |rot, flip| Shape::Text {
+            layer: TEXT_LAYER,
+            x: 10.0,
+            y: 100.0,
+            rot,
+            flip,
+            xscale: 0.4,
+            yscale: 0.4,
+            hcenter: false,
+            vcenter: false,
+            text: "OUT".into(),
+        };
+        let at = |rot, flip| {
+            prims(&[t(rot, flip)], &CAM, 800.0, 600.0, &C, None)
+                .iter()
+                .find_map(|p| match p {
+                    Prim::Text { y, align, .. } => Some((*align, *y)),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let sy = CAM.pt(0.0, 100.0).1;
+        for (rot, flip, align, above) in [
+            (0, false, TextAlign::Left, false),
+            (0, true, TextAlign::Right, false),
+            (2, false, TextAlign::Right, true),
+            (2, true, TextAlign::Left, true),
+        ] {
+            let got = at(rot, flip);
+            assert_eq!((got.0, got.1 < sy), (align, above), "rot {rot} flip {flip}");
+        }
+        for (rot, flip, above) in [
+            (1, false, false),
+            (1, true, true),
+            (3, false, true),
+            (3, true, false),
+        ] {
+            assert_eq!(at(rot, flip).1 < sy, above, "rot {rot} flip {flip}");
+        }
+    }
+
+    // mutation：翻轉不同的兩欄併成一組、轉半圈的多行字往下長 → 紅
+    #[test]
+    fn flip_splits_groups_and_half_turn_stacks_upward() {
+        let t = |rot, flip, x, text: &str| Shape::Text {
+            layer: TEXT_LAYER,
+            x,
+            y: 100.0,
+            rot,
+            flip,
+            xscale: 0.4,
+            yscale: 0.4,
+            hcenter: false,
+            vcenter: false,
+            text: text.into(),
+        };
+        let at = |shapes: &[Shape]| -> Vec<(f64, f64)> {
+            prims(shapes, &CAM, 800.0, 600.0, &C, None)
+                .iter()
+                .filter_map(|p| match p {
+                    Prim::Text { x, y, .. } => Some((*x, *y)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let two = at(&[t(1, false, 50.0, "a"), t(1, true, 62.5, "b")]);
+        assert_eq!(
+            (two[0].0, two[1].0),
+            (CAM.pt(50.0, 0.0).0, CAM.pt(62.5, 0.0).0),
+            "各在自己的欄"
+        );
+        let (sy, step) = (CAM.pt(0.0, 100.0).1, 65.0 * 0.4 * CAM.scale);
+        let half = at(&[t(2, false, 50.0, "one\ntwo")]);
+        assert!((half[1].1 - half[0].1 - step).abs() < 1e-9, "{half:?}");
+        // 最後一行的基線貼在起寫點上面一個下緣
+        assert!(
+            (sy - half[1].1 - 15.0 * 0.4 * CAM.scale).abs() < 1e-9,
+            "{half:?}"
+        );
     }
 
     // mutation：換行的字整段當一行、行距亂給、起寫點捲出畫面就整段不見、置中只放第一行 → 紅

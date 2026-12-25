@@ -61,6 +61,9 @@ internal class Chip(private val act: NookActivity) {
     /** chipView／chipDo 回的；kind 是 none 就是看清單 */
     private var doc: JSONObject? = null
     private var busy: String? = null
+    /** 清單上點的是哪一張卡：打開中、打不開的那句寫在它底下（清單捲到下面時，寫在最上面看不到） */
+    private var tapped: String? = null
+    private var placed = false
     /** 最後一次打開的那步，再試一次用 */
     private var retry: (() -> Unit)? = null
     /** 原始碼要亮、捲到的那行（從 1 起），0 是沒有 */
@@ -232,13 +235,21 @@ internal class Chip(private val act: NookActivity) {
             }
         }
         journey.today()?.let(box0::addView)
-        busy?.let { box0.addView(if (it == "讀取中…") act.say("chip", it, calm && list != null) { load() } else opening(it)) }
+        val top = box0.childCount
+        placed = false
+        busy?.takeIf { it == "讀取中…" }?.let { box0.addView(act.say("chip", it, calm && list != null) { load() }) }
         note?.let { box0.addView(act.say("chip", it) { load() }) }
         val secs = l?.optJSONArray("sections")
         l?.takeIf { !it.optBoolean("old") }?.let { str(it, "note") }?.let { box0.addView(line(it)) }
         // 拿新的時舊的留著（按標題、再載入時畫面不跳）
         if (l != null && secs != null) {
             if (l.optInt("total") == 0 && busy == null) box0.addView(act.blank(R.drawable.ic_cpu, str(l, "q")?.let { "找不到「$it」" } ?: "還沒有範例"))
+            // 照順序學放最前面，各級收在底下
+            l.optJSONArray("path")?.takeIf { it.length() > 0 }?.let {
+                box0.addView(act.heading("照順序學"))
+                cards(box0, "path", it)
+                box0.addView(act.heading("全部範例"))
+            }
             // 各級一段：標題寫個數、點了收合，沒有的級別不畫
             for (k in 0 until secs.length()) {
                 val sec = secs.getJSONObject(k)
@@ -251,20 +262,15 @@ internal class Chip(private val act: NookActivity) {
                     setOnClickListener { tap(lv, JSONObject(NativeNook.chipExLevel(lv))) }
                 })
                 if (!open) continue
-                val items = sec.optJSONArray("items") ?: JSONArray()
-                // 寬的一排放兩、三個，同一排一樣高
-                val row = (act.roomW / 340).coerceIn(1, 3)
-                for (r in 0 until items.length() step row) box0.addView(LinearLayout(act).apply {
-                    setPadding(dp(12), 0, dp(12), 0)
-                    for (i in r until r + row) addView(if (i < items.length()) card(items.getJSONObject(i)) else View(act),
-                        LinearLayout.LayoutParams(0, if (row == 1) WRAP_CONTENT else MATCH_PARENT, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
-                })
+                cards(box0, lv, sec.optJSONArray("items") ?: JSONArray())
                 val more = sec.optInt("more")
                 if (sec.optBoolean("loading")) box0.addView(act.say("chip-$lv", "讀取中…") { page(lv); act.render() })
                 else if (more > 0) box0.addView(act.button("再載入（還有 $more 個）", false) { tap(lv, JSONObject(NativeNook.chipExMore(lv))) },
                     LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins(dp(8), dp(4), 0, 0) })
             }
         }
+        // 不是從卡片點的（連結、十二站），或那張卡現在收著：照舊寫在最上面
+        busy?.takeIf { it != "讀取中…" && !placed }?.let { box0.addView(opening(it), top) }
         return act.keepPage("晶片", head, box0)
     }
 
@@ -273,18 +279,34 @@ internal class Chip(private val act: NookActivity) {
 
     private fun line(s: String) = text(s, 14f, col(R.color.muted)).apply { setPadding(dp(16), dp(8), dp(16), dp(8)) }
 
-    /** 清單上的一個：標題、來源和作者、有哪幾步（摘要沒有檔，點了才拿完整內容） */
-    private fun card(x: JSONObject) = LinearLayout(act).apply {
+    /** 一串範例卡：寬的一排放兩、三個，同一排一樣高。at 是哪一段（同一個範例可能在兩段都有） */
+    private fun cards(to: LinearLayout, at: String, items: JSONArray) {
+        val row = (act.roomW / 340).coerceIn(1, 3)
+        for (r in 0 until items.length() step row) {
+            to.addView(LinearLayout(act).apply {
+                setPadding(dp(12), 0, dp(12), 0)
+                for (i in r until r + row) addView(if (i < items.length()) card(items.getJSONObject(i), at) else View(act),
+                    LinearLayout.LayoutParams(0, if (row == 1) WRAP_CONTENT else MATCH_PARENT, 1f).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
+            })
+            busy?.takeIf { it != "讀取中…" && (r until minOf(r + row, items.length())).any { i -> tapped == "$at/${items.getJSONObject(i).optString("id")}" } }
+                ?.let { to.addView(opening(it)); placed = true }
+        }
+    }
+
+    /** 清單上的一個：標題、來源和作者、有哪幾步（摘要沒有檔，點了才拿完整內容）；照順序學的前面寫第幾個、底下寫學完會什麼 */
+    private fun card(x: JSONObject, at: String) = LinearLayout(act).apply {
         orientation = LinearLayout.VERTICAL
         background = act.ripple(14, act.round(14, act.tone("card")))
         setPadding(dp(16), dp(12), dp(16), dp(12))
-        addView(text(x.optString("title"), 16f, col(R.color.fg), true))
-        str(x, "meta")?.let { addView(text(it, 12f, col(R.color.accent)).apply { setPadding(0, dp(2), 0, 0) }) }
-        str(x, "story")?.let { addView(text(it, 14f, col(R.color.muted)).apply { maxLines = 3; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(4), 0, 0) }) }
+        val title = (if (x.has("no")) "${x.optInt("no")}　" else "") + x.optString("title")
+        val goal = str(x, "goal")
+        addView(text(title, 16f, col(R.color.fg), true))
+        if (goal == null) str(x, "meta")?.let { addView(text(it, 12f, col(R.color.accent)).apply { setPadding(0, dp(2), 0, 0) }) }
+        (goal ?: str(x, "story"))?.let { addView(text(it, 14f, col(R.color.muted)).apply { maxLines = 3; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(4), 0, 0) }) }
         str(x, "has")?.let { addView(text("有：$it", 12f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, 0) }) }
-        contentDescription = x.optString("title")
+        contentDescription = title
         val id = x.optString("id")
-        setOnClickListener { open(id, -1) }
+        setOnClickListener { tapped = "$at/$id"; open(id, -1) }
     }
 
     /** 五步一排：有檔的點了開（cur 是現在開的檔索引，null 是在清單上），缺的灰掉、點了說原因 */
@@ -301,7 +323,7 @@ internal class Chip(private val act: NookActivity) {
     private fun open(id: String, file: Int) = open(0) { NativeNook.chipOpen(id, file) }
 
     /** 從 Natasha 的連結來：哪個設計的哪個檔、亮第幾行（0 是沒說）、波形的哪一刻和哪條訊號（null 是沒說） */
-    fun openAt(design: String, file: String, line: Int, time: String?, sig: String?) = open(line) { NativeNook.chipOpenAt(design, file, time, sig) }
+    fun openAt(design: String, file: String, line: Int, time: String?, sig: String?) { tapped = null; open(line) { NativeNook.chipOpenAt(design, file, time, sig) } }
 
     /** 打開某一步的那句（OPEN_NOTE、「打不開：」）：等太久、打不開都能再試一次 */
     private fun opening(s: String) = act.say("chipOpen", s) { retry?.invoke() }
