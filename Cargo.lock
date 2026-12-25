@@ -1215,6 +1215,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "common-avatar-gpui"
+version = "0.1.0"
+dependencies = [
+ "common-avatar",
+ "gpui-kit",
+ "image",
+]
+
+[[package]]
 name = "common-chart"
 version = "0.1.0"
 dependencies = [
@@ -5511,6 +5520,7 @@ dependencies = [
  "block2 0.6.2",
  "chrono",
  "common-auth",
+ "common-avatar-gpui",
  "common-chart-gpui",
  "cpal",
  "gpui",

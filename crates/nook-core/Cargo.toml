@@ -44,3 +44,7 @@ ratex-font = "=0.1.16"
 ratex-katex-fonts = "=0.1.16"
 # 讀字型的線條（merman、gpui 本來就帶了這版）
 ttf-parser = "=0.25.1"
+
+[features]
+# 造隨機權重的假模型檔（llm::run::sample）：只給別的 crate 的測試用，正式版不開
+sample = []

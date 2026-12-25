@@ -2674,7 +2674,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             6 -> j.put("screen", if (classroom.lesson.shown) "classroom" else "natasha")
             // 開著哪個範例的哪個檔、內容、波形游標由 Rust 補，這裡只給原始碼看得到哪幾行、選了哪些字；沒開檔 Rust 當一般聊天
             Chip.TAB -> { j.put("screen", "chip"); chip.seenLines()?.let { (a, b) -> j.put("from", a).put("to", b) }; chip.picked()?.let { (a, b) -> j.put("pick_from", a).put("pick_to", b) } }
-            // 現在設計的那幾行字由 Rust 補
+            // 現在設計的那幾行字由 Rust 補；開著 LLM 學習路的一站，Rust 改成晶片頁的那條（#1195）
             Llm.TAB -> j.put("screen", "llm")
             else -> j.put("screen", "natasha")
         }
@@ -2880,6 +2880,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     /** 從第 i 句重新念到最後（上一句、下一句、重聽、點一句） */
     private fun natSeek(i: Int) {
         if (i !in natScript.indices) return
+        if (natStay) { natStay = false; speaker.pause(false) } // 「等一下」之後點某一句＝要聽了（審查 9575eec）
         speaker.stop()
         for (k in i until natScript.size) speaker.say(natScript[k], k + 1)
         natAt = i; natAway = false
@@ -3428,7 +3429,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 
     // ---- 返回：報告、閱讀器、我的劃線退一層（Android 13 起走預覽式返回）；其他時候交給系統（回桌面） ----
 
-    private fun canBack() = (tab == 2 && wikiCanBack()) || (tab == 3 && hot.canBack()) || (tab == 6 && classroom.lesson.shown) || (tab == Chip.TAB && chip.shown) || reading != null || ((mine != null || library.shown || wikiSrc.kind != null) && tab == 0) || (ep != null && tab == 1) || natBack || natW > 0 || natSheet
+    private fun canBack() = (tab == 2 && wikiCanBack()) || (tab == 3 && hot.canBack()) || (tab == 6 && classroom.lesson.shown) || (tab == Chip.TAB && chip.shown) || (tab == Llm.TAB && llm.shown) || reading != null || ((mine != null || library.shown || wikiSrc.kind != null) && tab == 0) || (ep != null && tab == 1) || natBack || natW > 0 || natSheet
     /** 她那頁是從別頁過來的：返回、左上角的鈕回那一頁 */
     private val natBack get() = tab == 4 && reading == null && natW == 0 && natFrom != 4
 
@@ -3446,6 +3447,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             tab == 3 && hot.canBack() -> hot.back()
             tab == 6 && classroom.lesson.shown -> classroom.lesson.close()
             tab == Chip.TAB && chip.shown -> chip.back()
+            tab == Llm.TAB && llm.shown -> llm.close()
             mine != null && tab == 0 -> { mine = null; render() }
             library.shown && tab == 0 -> library.show(false)
             wikiSrc.kind != null && tab == 0 -> { wikiSrc.kind = null; render() }
@@ -3956,10 +3958,11 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
     }.getOrNull()
 
-    @Deprecated("只用在匯出筆記、下載原檔選存檔位置、附圖")
+    @Deprecated("只用在匯出筆記、下載原檔選存檔位置、附圖、選模型檔")
     override fun onActivityResult(req: Int, code: Int, data: Intent?) {
         @Suppress("DEPRECATION") super.onActivityResult(req, code, data)
         if (req == Pictures.REQ_PICK || req == Pictures.REQ_PHOTO) return pictures.back(req, code, data)
+        if (req == LlmRun.REQ_PICK) return llm.back(code, data)
         if (req == REQ_SAVE_BOOK) {
             val b = saveBookOf.also { saveBookOf = null } ?: return
             data?.data?.takeIf { code == RESULT_OK }?.let { saveBookTo(b, it) }

@@ -343,25 +343,39 @@ public final class NativeNook {
     public static native String llmView();
     /** 動一下，回的同 llmView：begin（a=第幾個起點）、set（a=第幾個旋鈕、b=第幾格）、fix（照建議改）、reset（回到起點）、new（登出，全部重來） */
     public static native String llmDo(String what, int a, int b);
-    /** 一顆晶片的旅程（#1148，會連網）：回的同 journeyView；{"error","login"} */
-    public static native String journeyLoad();
-    /** 十二站現在的樣子（不連網）；後端還沒有這塊是 {}：
+    /** 跑自己的模型（不連網、很快）：{info:{files,settings:[{name,plain,value}],params,vocab,memory:[{name,plain,value}],most,start}|null,
+     *  talk:{running,count,want,prompt,made,how,speed:{rate,each}|null,read,kv,end,error,last,steps:[{i,pos,token,p,share,top:[{token,p,share,bar,picked}],took}]|null}|null,busy} */
+    public static native String llmOwnView();
+    /** 讀選的檔（會讀一陣子，背景執行緒叫）：files 是 [{name,fd,size}]，fd 用 detachFd() 交出來、Rust 關；回的同 llmOwnView 或 {"error"}（白話的原因，原本的模型留著） */
+    public static native String llmOwnOpen(String files);
+    /** 寫 n 個字（一直算到寫完、寫滿或停，背景執行緒叫）；temp 是溫度 ×100。回的同 llmOwnView 或 {"error"} */
+    public static native String llmOwnGo(String prompt, int n, int temp);
+    /** stop（停）、close（丟掉模型）、step（a=第幾步：{i,pos,from,token,p,before,after,how,layers,heads,took}）、
+     *  look（a=第幾步、b=第幾層、c=第幾頭，負的是平均：{cells:[{t,w,bar}],top:[{t,at,p}],say}）；沒有的是 null */
+    public static native String llmOwnDo(String what, int a, int b, int c);
+    /** 學習路（會連網）：ex 是 counter-4bit（一顆晶片的旅程，#1148）或 llm-from-scratch（LLM 學習路，#1195），兩條各記各的；
+     *  journeyView、journeyDo、journeyMark、journeyAnswer、journeyAsk 也帶 ex；journeyFlow、journeyPicture 只有晶片那條。回的同 journeyView；{"error","login"} */
+    public static native String journeyLoad(String ex);
+    /** 這條學習路現在的樣子（不連網）；後端還沒有這塊是 {}：
      *  {open,at,progress,today:{line,title,one},stations:[{label,done}],due:[{at,label}],own:{ex,lab,label},next,st:{title,one,goal,myth,note,break:{do,see,fix},
-     *  game:{kind,head,how,now,moved,step,all},labs:[{id,kind,q,code,unit,hint,options:[{text,mark}],told:{ok,head,why}}],read:[{slug,title}],missing,flow}}。
+     *  game:{kind,head,how,now,moved,step,all},labs:[{id,kind,q,code,unit,hint,options:[{text,mark}],told:{ok,head,why}}],read:[{slug,title}],missing,flow,look}}。
+     *  look 只有 LLM 那條有：設計台這站要看的那塊 {kind 是 params、flops、kv,bad,total,parts（params）,flops（flops）,facts（kv）}，欄位同 llmView；
+     *  own、game、flow 只有晶片那條有。
      *  flow 是後段流程（nook_core::flow::View，這一站沒有是 null）：{how,clocks:[{value,label,on}],utils:[同],can,sending,busy:{line,steps:[{name,state 是 done、now、todo}],stopping},
      *  bad,again,now,was,stopped,tip,here,rows:[{name,now,was,diff}],notes,pic 是 path、clock、jam,shapes:[{label}],stale 該讀一輪,every 有在跑時隔幾秒再讀,layout 拿好的版圖標題} */
-    public static native String journeyView();
-    /** 不連網：open（a＝第幾站，-1 是今天接著的那站；接著叫 journeyMark）、close、tap（a、b＝棋盤上的座標，w＝棋盤多寬，dp）、place-new、maze（a＝第幾步）；
+    public static native String journeyView(String ex);
+    /** 不連網：open（a＝第幾站，-1 是今天接著的那站；接著叫 journeyMark。LLM 那條順便把設計台擺成那站的起點）、close；
+     *  晶片那條還有 tap（a、b＝棋盤上的座標，w＝棋盤多寬，dp）、place-new、maze（a＝第幾步）；
      *  後段流程：clock、util（a＝轉到多少）、run、stop（接著叫 journeyFlow 同一個字）、again（再讀一次，接著叫 journeyFlow("read")）。回的同 journeyView */
-    public static native String journeyDo(String what, double a, double b, double w);
+    public static native String journeyDo(String ex, String what, double a, double b, double w);
     /** 後端記下看到開著的這一站（會連網）；回的同 journeyView，{"error","login"} */
-    public static native String journeyMark();
+    public static native String journeyMark(String ex);
     /** 後段流程（會連網）：read 讀一輪、run 送跑、stop 取消、shape 拿第 i 份版圖（接著 journeyPicture("layout")）。回的同 journeyView，沒讀到、沒送成寫在 flow.bad；登入過期、版圖打不開是 {"error","login"} */
     public static native String journeyFlow(String what, int i);
     /** 答一題（會連網）：fill 是填的字，null 就是選第 pick 個。回的同 journeyView；沒送成、填的不是數字是 {"error","login"} */
-    public static native String journeyAnswer(String lab, int pick, String fill);
+    public static native String journeyAnswer(String ex, String lab, int pick, String fill);
     /** 「跟 Natasha 討論今天的」問的那句；她看得到什麼由 Rust 補 */
-    public static native String journeyAsk();
+    public static native String journeyAsk(String ex);
     /** 動手的圖：kind 是 place、maze，後段流程的 path、clock、jam、layout（拿好的那份版圖），w 寬（dp）、dpr 倍的 PNG，多高看圖；沒有是 null（不連網，但要一點時間） */
     public static native byte[] journeyPicture(String kind, double w, double dpr);
     /** 第 n 張黑板的圖，等比放進 w×h 像素的 PNG；沒有是 null（不連網，但要一點時間） */

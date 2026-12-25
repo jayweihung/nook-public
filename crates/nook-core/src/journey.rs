@@ -15,6 +15,17 @@ use crate::wave::{sig_at, Module, SigId};
 
 /// 走完整條流程的那顆設計（後端範例的代號）
 pub const EXAMPLE: &str = "counter-4bit";
+/// LLM 頁的學習路（#1195）：同一種站和題，每站多帶一組設計台的設定
+pub const LLM: &str = "llm-from-scratch";
+
+/// 這條路叫什麼：上面那塊的小字、跟 Natasha 講的
+pub fn name(ex: &str) -> &'static str {
+    if ex == LLM {
+        "LLM 學習路"
+    } else {
+        "一顆晶片的旅程"
+    }
+}
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
@@ -69,6 +80,11 @@ pub struct Station {
     pub read: Vec<Read>,
     /// 還沒有的內容，照實寫
     pub missing: String,
+    /// LLM 學習路才有：這站在設計台擺的那組（設計台匯出的 nook-llm JSON）
+    #[serde(deserialize_with = "lenient_one")]
+    pub design: Option<serde_json::Value>,
+    /// 擺好之後看哪一塊：params、flops、kv
+    pub look: String,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -309,15 +325,15 @@ impl Journey {
         format!("做完 {n}／{} 站", self.stations.len())
     }
 
-    /// 晶片首頁那塊上面的小字
-    pub fn line(&self) -> String {
+    /// 首頁那塊上面的小字；`ex` 是哪一條（[`EXAMPLE`]、[`LLM`]）
+    pub fn line(&self, ex: &str) -> String {
         let due = self.due().len() + self.own().len();
         let again = if due > 0 {
             format!(" · 今天再考 {due} 題")
         } else {
             String::new()
         };
-        format!("一顆晶片的旅程 · {}{again}", self.progress())
+        format!("{} · {}{again}", name(ex), self.progress())
     }
 
     /// 該再考的題在哪一站（後端給的順序；站裡沒有的不算）
@@ -351,13 +367,18 @@ impl Journey {
     }
 
     /// 「跟 Natasha 討論今天的」：問的那句，和跟著送的資料（她看得到的字，一條一件事）
-    pub fn ask(&self, at: usize) -> Option<(String, Vec<String>)> {
+    pub fn ask(&self, ex: &str, at: usize) -> Option<(String, Vec<String>)> {
         let s = self.stations.get(at)?;
+        let (what, path) = if ex == LLM {
+            ("LLM", "LLM 學習路")
+        } else {
+            ("晶片設計", "晶片十二站")
+        };
         let ask = format!(
-            "我們來討論今天的晶片設計：第 {} 站「{}」。先考我兩題，一次問一題，等我答了再補我不懂的；講得好懂一點",
+            "我們來討論今天的{what}：第 {} 站「{}」。先考我兩題，一次問一題，等我答了再補我不懂的；講得好懂一點",
             s.no, s.title
         );
-        let mut say = vec![format!("晶片十二站第 {} 站：{}", s.no, s.title)];
+        let mut say = vec![format!("{path}第 {} 站：{}", s.no, s.title)];
         let mut put = |k: &str, v: &str| {
             if !v.is_empty() {
                 say.push(format!("{k}：{v}"));
@@ -406,8 +427,8 @@ impl Study {
     }
 
     /// 「跟 Natasha 討論今天的」：[`Journey::ask`] 加上這一站跑出來的數字
-    pub fn ask(&self) -> Option<(String, Vec<String>)> {
-        let (ask, mut say) = self.all.ask(self.at)?;
+    pub fn ask(&self, ex: &str) -> Option<(String, Vec<String>)> {
+        let (ask, mut say) = self.all.ask(ex, self.at)?;
         say.extend(self.flow_view().iter().flat_map(flow::View::say));
         Some((ask, say))
     }
@@ -678,15 +699,16 @@ impl Drill {
 }
 
 impl Client {
-    /// 十二站；後端還沒有這塊、或這個範例沒有就是 None
-    pub fn eda_journey(&self) -> Result<Option<Journey>> {
+    /// 一條學習路（[`EXAMPLE`] 十二站、[`LLM`] 六站）；後端還沒有這塊、或這個範例沒有就是 None
+    pub fn eda_journey(&self, ex: &str) -> Result<Option<Journey>> {
+        safe_id(ex)?;
         #[derive(Default, Deserialize)]
         #[serde(default)]
         struct Got {
             #[serde(deserialize_with = "lenient_one")]
             journey: Option<Journey>,
         }
-        let path = format!("/api/v1/eda/examples/{EXAMPLE}");
+        let path = format!("/api/v1/eda/examples/{ex}");
         match self.get_json::<Got>(&path, &[("panel", "journey".into())]) {
             Ok(g) => Ok(g.journey.filter(|j| !j.stations.is_empty())),
             Err(ApiError::Http(404)) => Ok(None),
@@ -707,9 +729,10 @@ impl Client {
     }
 
     /// 看到哪一站了
-    pub fn eda_station(&self, key: &str) -> Result<Progress> {
+    pub fn eda_station(&self, ex: &str, key: &str) -> Result<Progress> {
+        safe_id(ex)?;
         safe_id(key)?;
-        let path = format!("/api/v1/eda/examples/{EXAMPLE}/journey");
+        let path = format!("/api/v1/eda/examples/{ex}/journey");
         let body = serde_json::json!({ "at": key });
         Ok(check(self.post(&path, &body)?)?.body_mut().read_json()?)
     }
@@ -739,7 +762,7 @@ mod tests {
                  "break": {"do": "拿掉 else", "see": "栓鎖", "fix": "補上"}, "game": null,
                  "labs": [{"id": "s-tool", "kind": "predict", "q": "會一樣嗎？", "options": ["會", "不一定"], "answer": 1, "why": "不該帶", "hint": "想想它認得什麼"}, 7],
                  "read": [{"kind": "wiki", "slug": "a/b", "title": "b"}]},
-                {"key": "timing", "no": 6, "title": "時序", "labs": [{"id": "t-hold", "kind": "calc", "q": "幾 ps？", "unit": "ps"}]},
+                {"key": "timing", "no": 6, "title": "時序", "look": "kv", "design": {"name": "gpt2", "layers": 12}, "labs": [{"id": "t-hold", "kind": "calc", "q": "幾 ps？", "unit": "ps"}]},
                 {"key": "place", "no": 8, "title": "擺位", "game": "place", "done": true},
                 {"key": "x", "no": 9, "title": "新的", "game": "沒看過的"}
             ]
@@ -755,6 +778,10 @@ mod tests {
         assert_eq!(j.stations[0].broken.as_ref().unwrap().act, "拿掉 else");
         assert_eq!(j.stations[2].game, Some(Game::Place));
         assert_eq!(j.stations[3].game, None);
+        // LLM 那條的站帶設計台起點和「看這裡」（#1195）
+        assert_eq!(j.stations[1].look, "kv");
+        assert_eq!(j.stations[1].design.as_ref().unwrap()["layers"], 12);
+        assert!(j.stations[0].design.is_none() && j.stations[0].look.is_empty());
         assert_eq!(j.here(), 0);
         assert_eq!(j.progress(), "做完 1／4 站");
         let due = j.due();
@@ -892,26 +919,33 @@ mod tests {
         let (base, h) = serve_many(vec![
             reply("200 OK", "", flat.as_bytes()),
             reply("200 OK", "", ans.as_bytes()),
+            reply("200 OK", "", flat.as_bytes()),
         ]);
         let c = client(&base);
-        let p = c.eda_station("timing").unwrap();
+        let p = c.eda_station(EXAMPLE, "timing").unwrap();
         assert_eq!(
             (p.now.as_deref(), &p.done[..]),
             (Some("timing"), &["synth".to_owned()][..])
         );
         let v = c.eda_answer("adder", "t", Answer::Num(2.5)).unwrap();
         assert_eq!(v.journey, Some(p));
+        // LLM 學習路記看到哪一站，記在它自己那條（#1195）
+        c.eda_station(LLM, "tokens").unwrap();
         let sent = h.join().unwrap();
         assert!(sent[0].starts_with("post /api/v1/eda/examples/counter-4bit/journey "));
         assert!(sent[0].contains(r#""at": "timing""#));
         assert!(sent[1].starts_with("post /api/v1/eda/examples/adder/labs/t "));
         assert!(sent[1].contains(r#""answer": 2.5"#));
+        assert!(sent[2].starts_with("post /api/v1/eda/examples/llm-from-scratch/journey "));
     }
 
     #[test]
     fn 首頁那句_迷宮和擺元件那句() {
         let j = sample();
-        assert_eq!(j.line(), "一顆晶片的旅程 · 做完 1／4 站 · 今天再考 2 題");
+        assert_eq!(
+            j.line(EXAMPLE),
+            "一顆晶片的旅程 · 做完 1／4 站 · 今天再考 2 題"
+        );
         assert_eq!(maze_line(0, 9, 19), None);
         assert!(maze_line(9, 9, 19).unwrap().starts_with("第 9 圈"));
         assert!(maze_line(10, 9, 19).unwrap().starts_with("碰到終點"));
@@ -1072,12 +1106,18 @@ mod tests {
 
     #[test]
     fn 給她的話_帶今天看的和答錯的() {
-        let (ask, say) = sample().ask(0).unwrap();
-        assert!(ask.contains("第 5 站「合成」") && ask.contains("先考我兩題"));
+        let (ask, say) = sample().ask(EXAMPLE, 0).unwrap();
+        assert!(ask.contains("今天的晶片設計：第 5 站「合成」") && ask.contains("先考我兩題"));
+        assert_eq!(say[0], "晶片十二站第 5 站：合成");
         assert!(say.iter().any(|s| s == "今天也看了：時序"));
         assert!(say.iter().any(|s| s == "今天答錯的題：會一樣嗎？"));
         assert!(!say.iter().any(|s| s.contains("今天也看了：合成")));
-        assert!(sample().ask(9).is_none());
+        assert!(sample().ask(EXAMPLE, 9).is_none());
+        // LLM 那條講成 LLM，不說晶片（#1195）
+        let (ask, say) = sample().ask(LLM, 0).unwrap();
+        assert!(ask.contains("今天的LLM：第 5 站") && !ask.contains("晶片"));
+        assert_eq!(say[0], "LLM 學習路第 5 站：合成");
+        assert!(sample().line(LLM).starts_with("LLM 學習路 · 做完 1／4 站"));
     }
 
     #[test]

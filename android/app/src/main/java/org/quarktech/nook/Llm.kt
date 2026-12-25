@@ -23,6 +23,7 @@ import org.json.JSONObject
  * 算式和字都在 Rust（nook-jni llm.rs），這裡只畫。名字是技術名詞，旁邊淡一點的是白話；進階和訓練那兩組
  * 旋鈕預設收起。內螢幕左旋鈕右結果，各捲各的；外螢幕一欄，
  * 捲到看不到總參數時，最上面浮一條寫著它，撥下面的旋鈕也看得到數字在動。
+ * 最上面一塊是 LLM 學習路（#1195，跟晶片頁的十二站同一套 Journey）：開一站時設計台擺成那站的起點，站頁的「看設計台這裡」用 [look] 畫。
  */
 internal class Llm(private val act: NookActivity) {
     private var v = JSONObject()
@@ -44,6 +45,15 @@ internal class Llm(private val act: NookActivity) {
     private var words = emptyList<(JSONObject) -> Unit>()
     /** 正按著拉桿 */
     private var held = false
+    private val run by lazy { LlmRun(act) }
+    /** LLM 學習路六站 */
+    private val journey = Journey(act, Journey.LLM, desk = ::look)
+
+    /** 開著學習路的一站 */
+    val shown get() = journey.shown
+
+    /** 返回：學習路的站頁回設計台 */
+    fun close() = journey.back()
 
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
@@ -55,13 +65,25 @@ internal class Llm(private val act: NookActivity) {
     /** 選項裡的數字是名字的一部分（「Llama 3」「· 14,336」），不要被畫淡 */
     private fun whole(s: String) = s.replace(' ', '\u00a0')
 
-    /** 登出：設計的那份也從頭 */
-    fun reset() { NativeNook.llmDo("new", 0, 0); open.clear(); unfold.clear() }
+    /** 登出：設計的那份、讀進來的模型都從頭 */
+    fun reset() { NativeNook.llmDo("new", 0, 0); open.clear(); unfold.clear(); run.reset(); journey.reset(); mode = DESK }
+
+    /** 選模型檔回來（NookActivity.onActivityResult 轉過來） */
+    fun back(code: Int, data: android.content.Intent?) = run.back(code, data)
+
+    /** 標題列：右邊切設計台、跑模型 */
+    private fun head() = act.topBar(act.title("LLM"), View(act).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) },
+        act.segments(listOf(DESK to "設計台", RUN to "跑模型"), mode) { mode = it; act.render() })
 
     fun page(): View {
+        // 學習路的一站：設計台已經擺成那站的起點，站頁裡看那塊數字
+        if (journey.shown) { strip = null; float = {}; top = null; total = null; facts = null; alert = null; knobs = null; return journey.page() }
+        if (mode == RUN) { strip = null; float = {}; return run.page(head()) }
         v = JSONObject(NativeNook.llmView())
         held = false; strip = null; float = {}
-        val head = act.topBar(act.title("LLM"))
+        val head = head()
+        // 今天接著哪一站；後端還沒有這塊就沒有
+        val today = journey.today()
         val at = v.getInt("start")
         val starts = act.chipRow(v.getJSONArray("starts").each().mapIndexed { i, s -> i.toString() to whole(s.getString("name")) }, at.toString()) {
             act.scrolledTo.remove(KEY); act.scrolledTo.remove(KEY + "2")
@@ -83,7 +105,7 @@ internal class Llm(private val act: NookActivity) {
             facts.setPadding(dp(8), 0, dp(16), dp(24))
             fill()
             return stack().apply {
-                addView(head); addView(starts); addView(top)
+                addView(head); today?.let(::addView); addView(starts); addView(top)
                 addView(LinearLayout(act).apply {
                     isBaselineAligned = false
                     addView(act.keepPage(KEY, knobs), LinearLayout.LayoutParams(0, MATCH_PARENT, 44f))
@@ -94,7 +116,7 @@ internal class Llm(private val act: NookActivity) {
         knobs.setPadding(dp(16), 0, dp(16), 0)
         facts.setPadding(dp(16), 0, dp(16), dp(24))
         total.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), 0) }
-        val page = act.scrollPage(head, starts, top, total, knobs, facts)
+        val page = act.scrollPage(*listOfNotNull(head, today, starts, top, total, knobs, facts).toTypedArray())
         val bar = LinearLayout(act).apply {
             gravity = Gravity.CENTER_VERTICAL; isClickable = true
             background = GradientDrawable().apply { setColor(col(R.color.bg)); setStroke(1, col(R.color.line)) }
@@ -189,26 +211,7 @@ internal class Llm(private val act: NookActivity) {
     private fun fillTotal() {
         val box = total ?: return
         box.removeAllViews()
-        val now = v.getJSONObject("total")
-        box.addView(text(now.getString("value"), 34f, col(R.color.fg), true).apply { maxLines = 1; setAutoSizeTextTypeUniformWithConfiguration(20, 34, 1, android.util.TypedValue.COMPLEX_UNIT_SP) }, LinearLayout.LayoutParams(MATCH_PARENT, dp(46)))
-        box.addView(text(now.getString("note"), 13f, col(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
-        val parts = v.getJSONArray("parts").each()
-        box.addView(LinearLayout(act).apply {
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO // 下面的清單念得到
-            background = act.round(IN_R, act.tone("card")); clipToOutline = true
-            parts.zip(TONES).filter { it.first.getDouble("share") > 0 }.forEachIndexed { i, (p, c) ->
-                addView(View(act).apply { setBackgroundColor(act.tone(c)) }, LinearLayout.LayoutParams(dp(2), MATCH_PARENT, p.getDouble("share").toFloat()).apply { if (i > 0) marginStart = dp(2) })
-            }
-        }, LinearLayout.LayoutParams(MATCH_PARENT, dp(28)).apply { topMargin = dp(12); bottomMargin = dp(6) })
-        for ((p, c) in parts.zip(TONES)) {
-            val name = p.getString("name")
-            box.addView(row(name, listOf(p.getString("formula"), p.getString("sub")), "") {
-                addView(View(act).apply { background = act.round(3, act.tone(c)); if (p.getDouble("share") == 0.0) alpha = .35f }, LinearLayout.LayoutParams(dp(10), dp(10)).apply { marginEnd = dp(8) })
-                addView(named(name, p.getString("plain")), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                addView(text(p.getString("percent"), 13f, col(R.color.muted)))
-                addView(text(p.getString("value"), 14f, col(R.color.fg)).apply { gravity = Gravity.END; minWidth = dp(116) })
-            })
-        }
+        total(box, v.getJSONObject("total"), v.getJSONArray("parts").each()) { fillTotal(); fillFacts() }
         box.addView(View(act).apply { setBackgroundColor(col(R.color.line)) }, LinearLayout.LayoutParams(MATCH_PARENT, 1).apply { topMargin = dp(6); bottomMargin = dp(10) })
         fun small(s: String) = box.addView(text(s, 12f, col(R.color.muted)).apply { setPadding(0, dp(2), 0, dp(4)) })
         if (v.getJSONArray("changes").length() == 0) return small("動一個旋鈕，這裡會說換到什麼、賠掉什麼。")
@@ -218,6 +221,42 @@ internal class Llm(private val act: NookActivity) {
             addView(text(v.getJSONArray(key).words().joinToString("、").ifEmpty { "沒有算得出來的" }, 14f, col(R.color.fg)).apply { setPadding(dp(8), 0, 0, 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         })
         small(v.getString("honest"))
+    }
+
+    /** 總參數、分段長條、六塊各多少（設計台和學習路「看設計台這裡」共用）；redo 是點開一列看式子後重畫 */
+    private fun total(box: LinearLayout, now: JSONObject, parts: List<JSONObject>, redo: () -> Unit) {
+        box.addView(text(now.getString("value"), 34f, col(R.color.fg), true).apply { maxLines = 1; setAutoSizeTextTypeUniformWithConfiguration(20, 34, 1, android.util.TypedValue.COMPLEX_UNIT_SP) }, LinearLayout.LayoutParams(MATCH_PARENT, dp(46)))
+        box.addView(text(now.getString("note"), 13f, col(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+        box.addView(LinearLayout(act).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO // 下面的清單念得到
+            background = act.round(IN_R, act.tone("card")); clipToOutline = true
+            parts.zip(TONES).filter { it.first.getDouble("share") > 0 }.forEachIndexed { i, (p, c) ->
+                addView(View(act).apply { setBackgroundColor(act.tone(c)) }, LinearLayout.LayoutParams(dp(2), MATCH_PARENT, p.getDouble("share").toFloat()).apply { if (i > 0) marginStart = dp(2) })
+            }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, dp(28)).apply { topMargin = dp(12); bottomMargin = dp(6) })
+        for ((p, c) in parts.zip(TONES)) {
+            val name = p.getString("name")
+            box.addView(row(name, listOf(p.getString("formula"), p.getString("sub")), "", redo) {
+                addView(View(act).apply { background = act.round(3, act.tone(c)); if (p.getDouble("share") == 0.0) alpha = .35f }, LinearLayout.LayoutParams(dp(10), dp(10)).apply { marginEnd = dp(8) })
+                addView(named(name, p.getString("plain")), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(text(p.getString("percent"), 13f, col(R.color.muted)))
+                addView(text(p.getString("value"), 14f, col(R.color.fg)).apply { gravity = Gravity.END; minWidth = dp(116) })
+            })
+        }
+    }
+
+    /** LLM 學習路這站要看設計台的哪一塊（同電腦版 llm_look）：總參數、FLOPs 拆開，或推論那組（KV 快取在裡面）。
+     *  數字照設計台現在的（nook-jni llm.rs 的 look）；設定不行時畫淡，數字是上一份可以用的 */
+    private fun look(l: JSONObject): View? {
+        val redo = { act.refresh() }
+        val box = when (l.optString("kind")) {
+            "params" -> card().also { total(it, l.getJSONObject("total"), l.getJSONArray("parts").each(), redo) }
+            "flops" -> flops(l.getJSONObject("flops"), redo)
+            "kv" -> card().also { facts(it, l.getJSONArray("facts").each(), redo) }
+            else -> return null
+        }
+        if (l.optBoolean("bad")) box.alpha = .4f
+        return box
     }
 
     /** 技術名詞，下面一行淡一點的白話 */
@@ -239,18 +278,22 @@ internal class Llm(private val act: NookActivity) {
         val box = facts ?: return
         box.removeAllViews()
         v.optJSONObject("compare")?.let { box.addView(compare(it), cardParams()) }
-        box.addView(flops(v.getJSONObject("flops")), cardParams())
+        val redo = { fillTotal(); fillFacts() }
+        box.addView(flops(v.getJSONObject("flops"), redo), cardParams())
         for (g in v.getJSONArray("groups").each()) {
             box.addView(text(g.getString("name"), 15f, col(R.color.fg), true).apply { setPadding(0, dp(20), 0, dp(4)) })
-            g.getJSONArray("facts").each().forEachIndexed { i, f ->
-                if (i > 0) box.addView(View(act).apply { setBackgroundColor(col(R.color.line)) }, LinearLayout.LayoutParams(MATCH_PARENT, 1))
-                box.addView(row(f.getString("key"), listOf(f.getString("formula"), f.getString("sub")), f.getString("note")) {
-                    addView(named(f.getString("name"), f.getString("plain")), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-                    str(f, "versus")?.let { addView(text(it, 12f, col(R.color.muted)).apply { setPadding(dp(8), 0, 0, 0) }) }
-                    addView(text(f.getString("value"), 14f, col(R.color.fg), true).apply { setPadding(dp(8), 0, 0, 0); gravity = Gravity.END })
-                })
-            }
+            facts(box, g.getJSONArray("facts").each(), redo)
         }
+    }
+
+    /** 一組的數字，一列一個，中間隔一條線 */
+    private fun facts(box: LinearLayout, all: List<JSONObject>, redo: () -> Unit) = all.forEachIndexed { i, f ->
+        if (i > 0) box.addView(View(act).apply { setBackgroundColor(col(R.color.line)) }, LinearLayout.LayoutParams(MATCH_PARENT, 1))
+        box.addView(row(f.getString("key"), listOf(f.getString("formula"), f.getString("sub")), f.getString("note"), redo) {
+            addView(named(f.getString("name"), f.getString("plain")), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            str(f, "versus")?.let { addView(text(it, 12f, col(R.color.muted)).apply { setPadding(dp(8), 0, 0, 0) }) }
+            addView(text(f.getString("value"), 14f, col(R.color.fg), true).apply { setPadding(dp(8), 0, 0, 0); gravity = Gravity.END })
+        })
     }
 
     /** 釘住的 A 跟現在的 B 一列一列比；下面寫旋鈕哪裡不一樣 */
@@ -273,7 +316,7 @@ internal class Llm(private val act: NookActivity) {
     }
 
     /** FLOPs 拆成七塊：佔幾成、每 token、整段（外螢幕放不下整段那欄，合計寫在下面）；點一列看式子 */
-    private fun flops(f: JSONObject) = card().apply {
+    private fun flops(f: JSONObject, redo: () -> Unit) = card().apply {
         val whole = act.wide
         val m = col(R.color.muted)
         addView(text("FLOPs 拆開", 15f, col(R.color.fg), true).apply { setPadding(0, 0, 0, dp(6)) })
@@ -286,7 +329,7 @@ internal class Llm(private val act: NookActivity) {
         val rows = f.getJSONArray("rows").each()
         rows.forEachIndexed { i, r ->
             if (i > 0) addView(View(act).apply { setBackgroundColor(col(R.color.line)) }, LinearLayout.LayoutParams(MATCH_PARENT, 1))
-            addView(row(r.getString("key"), listOf(r.getString("formula"), r.getString("sub")), "") {
+            addView(row(r.getString("key"), listOf(r.getString("formula"), r.getString("sub")), "", redo) {
                 addView(named(r.getString("name"), r.getString("plain")), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 addView(cell(r.getString("percent"), 64, m))
                 addView(cell(r.getString("token"), 80, bold = true))
@@ -305,15 +348,15 @@ internal class Llm(private val act: NookActivity) {
         addView(text(if (whole) note else "$note。整段合計 ${f.getString("whole")}", 12f, m).apply { setPadding(0, dp(8), 0, 0) })
     }
 
-    /** 一列，點一下在下面展開：式子、代進去的數、前提 */
-    private fun row(key: String, sums: List<String>, note: String, fill: LinearLayout.() -> Unit) = stack().apply {
+    /** 一列，點一下在下面展開：式子、代進去的數、前提；redo 是展開收起後重畫那幾塊 */
+    private fun row(key: String, sums: List<String>, note: String, redo: () -> Unit, fill: LinearLayout.() -> Unit) = stack().apply {
         val on = key in open
         addView(LinearLayout(act).apply {
             gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(44); background = act.ripple(ROW_R)
             fill()
             addView(act.icon(if (on) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right, col(R.color.muted), 16).apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(6) })
             stateDescription = if (on) "已展開式子" else "點一下看式子"
-            setOnClickListener { if (!open.remove(key)) open.add(key); fillTotal(); fillFacts() }
+            setOnClickListener { if (!open.remove(key)) open.add(key); redo() }
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         if (!on) return@apply
         for (s in sums) if (s.isNotEmpty()) addView(text(s, 13f, col(R.color.fg)).apply { setTextIsSelectable(true) })
@@ -413,6 +456,10 @@ internal class Llm(private val act: NookActivity) {
         const val TAB = 8
         /** 捲到哪記在這個名字底下（NookActivity.scrolledTo） */
         private const val KEY = "llm"
+        private const val DESK = "desk"
+        private const val RUN = "run"
+        /** 「設計台」或「跑模型」（跑自己訓練的模型，LlmRun）。跟 Rust 讀進來的模型一樣跟著行程走：改字級重建畫面後還在同一邊 */
+        private var mode = DESK
         /** 六塊的顏色（同電腦版 llm.rs） */
         private val TONES = listOf("series1", "series6", "series2", "series3", "series5", "series4")
     }

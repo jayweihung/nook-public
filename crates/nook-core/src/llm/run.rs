@@ -77,6 +77,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::Read;
 use std::path::Path;
 
 use serde_json::Value;
@@ -254,6 +255,11 @@ impl fmt::Display for RunError {
 }
 
 impl std::error::Error for RunError {}
+
+/// 這個設計的模型檔最大多大：長度、標頭上限，加上每個數最多 4 byte（F32）再多留一成
+pub fn most_bytes(cfg: &Config) -> u128 {
+    u128::from(8 + MAX_HEADER) + cfg.params().total().saturating_mul(44) / 10
+}
 
 /// 這裡還不能跑的設計：回它叫什麼，都能跑時回 `None`。
 /// `bits`、`kv_bits`、訓練那幾項跟往前算無關，不看。
@@ -943,15 +949,39 @@ impl Model {
             return Err(LoadError::Unsupported(what));
         }
         let io = |e: std::io::Error| LoadError::Io(e.to_string());
-        let size = std::fs::metadata(path).map_err(io)?.len();
-        let most = u128::from(8 + MAX_HEADER) + cfg.params().total().saturating_mul(44) / 10;
-        if u128::from(size) > most {
-            return Err(LoadError::TooBig {
-                size,
-                limit: most.min(u128::from(u64::MAX)) as u64,
-            });
+        let mut f = std::fs::File::open(path).map_err(io)?;
+        let size = f.metadata().map_err(io)?.len();
+        Model::read(cfg, Vec::new(), size, &mut f)
+    }
+
+    /// 從開著的檔讀：`head` 是已經讀出來的開頭，`size` 是整個檔多大（不知道寫 0）。
+    /// 先看設計能不能跑、大小合不合理；不知道多大的，讀到超過這個設計最大的檔就停
+    pub fn read(
+        cfg: &Config,
+        head: Vec<u8>,
+        size: u64,
+        rest: &mut impl Read,
+    ) -> Result<Model, LoadError> {
+        if let Some(what) = unsupported(cfg) {
+            return Err(LoadError::Unsupported(what));
         }
-        Model::load(cfg, &std::fs::read(path).map_err(io)?)
+        let most = most_bytes(cfg);
+        let too_big = |size: u64| LoadError::TooBig {
+            size,
+            limit: most.min(u128::from(u64::MAX)) as u64,
+        };
+        if u128::from(size) > most {
+            return Err(too_big(size));
+        }
+        let mut bytes = head;
+        let room = (most + 1).saturating_sub(bytes.len() as u128);
+        rest.take(room.min(u128::from(u64::MAX)) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| LoadError::Io(e.to_string()))?;
+        if bytes.len() as u128 > most {
+            return Err(too_big(bytes.len() as u64));
+        }
+        Model::load(cfg, &bytes)
     }
 
     pub fn config(&self) -> &Config {
@@ -960,6 +990,34 @@ impl Model {
 
     pub fn vocab(&self) -> usize {
         self.emb.out()
+    }
+
+    /// 讀進來的權重一共幾個數（都是 f32），照真的放在記憶體裡的數
+    pub fn floats(&self) -> usize {
+        let lin = |l: &Lin| l.w.len() + l.b.as_ref().map_or(0, Vec::len);
+        let norm =
+            |n: &Normalizer| n.w.as_ref().map_or(0, Vec::len) + n.b.as_ref().map_or(0, Vec::len);
+        let layers: usize = (self.layers.iter())
+            .map(|l| {
+                norm(&l.attn_norm)
+                    + [&l.wq, &l.wk, &l.wv, &l.wo, &l.w1, &l.w2]
+                        .into_iter()
+                        .map(lin)
+                        .sum::<usize>()
+                    + l.w3.as_ref().map_or(0, lin)
+                    + norm(&l.ffn_norm)
+            })
+            .sum();
+        lin(&self.emb)
+            + self.pos.as_ref().map_or(0, Vec::len)
+            + layers
+            + norm(&self.norm)
+            + self.out.as_ref().map_or(0, lin)
+    }
+
+    /// KV 快取每個 token 佔幾個數（每層 K、V 各一份）
+    pub fn kv_floats(&self) -> usize {
+        self.layers.len() * 2 * self.kv * self.s
     }
 
     /// 最多寫幾個 token：學的位置只有上下文那麼長，其他的可以給長一點（量外推用）
@@ -1575,12 +1633,96 @@ impl Chars {
     }
 }
 
+/// 造假模型檔：隨機權重存成 safetensors，測試和量速度用（nook-core 自己的測試、`sample` 功能開著時別的 crate 的測試）
+#[cfg(any(test, feature = "sample"))]
+pub mod sample {
+    use super::{layout, Rng};
+    use serde_json::Value;
+
+    use crate::llm::Config;
+
+    /// (名字, 形狀, 數字)
+    pub type Tensors = Vec<(String, Vec<usize>, Vec<f32>)>;
+
+    /// 隨機權重：正規化的權重在 1 附近（1/128 的倍數），其他在 ±0.4 之內（1/64 的倍數），F16、BF16 都存得剛好
+    pub fn random(cfg: &Config, seed: u64) -> Tensors {
+        let mut rng = Rng::new(seed);
+        layout(cfg)
+            .into_iter()
+            .map(|(name, shape)| {
+                let n = shape.iter().product();
+                let norm = name.ends_with("norm.weight");
+                let v = (0..n)
+                    .map(|_| {
+                        let k = (rng.f32() * 51.) as i32 - 25;
+                        if norm {
+                            1. + k as f32 / 128.
+                        } else {
+                            k as f32 / 64.
+                        }
+                    })
+                    .collect();
+                (name, shape, v)
+            })
+            .collect()
+    }
+
+    /// f32 轉半精度：只給 1/64、1/256 的倍數這種一定存得剛好的數用
+    fn to_f16(x: f32) -> u16 {
+        if x == 0. {
+            return 0;
+        }
+        let b = x.to_bits();
+        let sign = ((b >> 16) & 0x8000) as u16;
+        let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+        assert!((1..31).contains(&exp), "{x}");
+        sign | ((exp as u16) << 10) | ((b >> 13) & 0x3ff) as u16
+    }
+
+    pub fn encode(x: f32, dtype: &str) -> Vec<u8> {
+        match dtype {
+            "F16" => to_f16(x).to_le_bytes().to_vec(),
+            "BF16" => ((x.to_bits() >> 16) as u16).to_le_bytes().to_vec(),
+            _ => x.to_le_bytes().to_vec(),
+        }
+    }
+
+    /// 寫成 safetensors：資料照順序接著放
+    pub fn save(ts: &Tensors, dtype: &str) -> Vec<u8> {
+        let mut head = serde_json::Map::new();
+        head.insert("__metadata__".into(), serde_json::json!({"format": "pt"}));
+        let mut data = Vec::new();
+        for (name, shape, v) in ts {
+            let begin = data.len();
+            for &x in v {
+                data.extend(encode(x, dtype));
+            }
+            head.insert(
+                name.clone(),
+                serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [begin, data.len()]}),
+            );
+        }
+        with_header(&serde_json::to_vec(&Value::Object(head)).unwrap(), &data)
+    }
+
+    pub fn with_header(head: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut out = (head.len() as u64).to_le_bytes().to_vec();
+        out.extend(head);
+        out.extend(data);
+        out
+    }
+
+    /// 一整份：隨機權重的 F32 模型檔
+    pub fn file(cfg: &Config, seed: u64) -> Vec<u8> {
+        save(&random(cfg, seed), "F32")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{Ffw, Train, PRESETS};
+    use super::sample::{encode, random, save, with_header, Tensors};
     use super::*;
-
-    type Tensors = Vec<(String, Vec<usize>, Vec<f32>)>;
 
     /// 正規化、線性層帶不帶偏移
     type Style = (Norm, bool);
@@ -1631,74 +1773,6 @@ mod tests {
                 }
             }
         }
-        out
-    }
-
-    /// 隨機權重：正規化的權重在 1 附近（1/128 的倍數），其他在 ±0.4 之內（1/64 的倍數），F16、BF16 都存得剛好
-    fn random(cfg: &Config, seed: u64) -> Tensors {
-        let mut rng = Rng::new(seed);
-        layout(cfg)
-            .into_iter()
-            .map(|(name, shape)| {
-                let n = shape.iter().product();
-                let norm = name.ends_with("norm.weight");
-                let v = (0..n)
-                    .map(|_| {
-                        let k = (rng.f32() * 51.) as i32 - 25;
-                        if norm {
-                            1. + k as f32 / 128.
-                        } else {
-                            k as f32 / 64.
-                        }
-                    })
-                    .collect();
-                (name, shape, v)
-            })
-            .collect()
-    }
-
-    /// f32 轉半精度：只給 1/64、1/256 的倍數這種一定存得剛好的數用
-    fn to_f16(x: f32) -> u16 {
-        if x == 0. {
-            return 0;
-        }
-        let b = x.to_bits();
-        let sign = ((b >> 16) & 0x8000) as u16;
-        let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
-        assert!((1..31).contains(&exp), "{x}");
-        sign | ((exp as u16) << 10) | ((b >> 13) & 0x3ff) as u16
-    }
-
-    fn encode(x: f32, dtype: &str) -> Vec<u8> {
-        match dtype {
-            "F16" => to_f16(x).to_le_bytes().to_vec(),
-            "BF16" => ((x.to_bits() >> 16) as u16).to_le_bytes().to_vec(),
-            _ => x.to_le_bytes().to_vec(),
-        }
-    }
-
-    /// 寫成 safetensors：資料照順序接著放
-    fn save(ts: &Tensors, dtype: &str) -> Vec<u8> {
-        let mut head = serde_json::Map::new();
-        head.insert("__metadata__".into(), serde_json::json!({"format": "pt"}));
-        let mut data = Vec::new();
-        for (name, shape, v) in ts {
-            let begin = data.len();
-            for &x in v {
-                data.extend(encode(x, dtype));
-            }
-            head.insert(
-                name.clone(),
-                serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [begin, data.len()]}),
-            );
-        }
-        with_header(&serde_json::to_vec(&Value::Object(head)).unwrap(), &data)
-    }
-
-    fn with_header(head: &[u8], data: &[u8]) -> Vec<u8> {
-        let mut out = (head.len() as u64).to_le_bytes().to_vec();
-        out.extend(head);
-        out.extend(data);
         out
     }
 

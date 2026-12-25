@@ -17,6 +17,7 @@ use nook_core::natasha::{
 };
 use nook_core::reader::At;
 use nook_core::typing;
+use nook_draw::avatar::file::{self as model_file, Fetch, No};
 use serde_json::{json, Value};
 
 use crate::{api, api_err, call, fail, guard, open, opt_string, string, text};
@@ -186,7 +187,7 @@ fn seeing_of(here: &Value, full: bool) -> Seeing {
             }
             // 沒開檔、開著十二站（#1148）：那一串和看得到的都是旅程的
             if out.chip.is_none() {
-                if let Some((at, say)) = crate::journey::seen() {
+                if let Some((at, say)) = crate::journey::seen(nook_core::journey::EXAMPLE) {
                     out.chip = Some(at);
                     out.visible = if full { say } else { vec![] };
                 }
@@ -201,9 +202,19 @@ fn seeing_of(here: &Value, full: bool) -> Seeing {
                 out.screen = "natasha";
             }
         }
-        // LLM 頁：後端的 screen 沒有這一頁，照一般聊天，設計用文字帶
-        _ if full && here.get("screen").and_then(Value::as_str) == Some("llm") => {
-            out.visible = crate::llm::seen();
+        // LLM 頁：後端的 screen 沒有這一頁，照一般聊天，設計用文字帶。
+        // 開著 LLM 學習路的一站：算晶片頁那條的 llm-from-scratch，後端照它帶題目和進度（#1195，同電腦版）
+        _ if here.get("screen").and_then(Value::as_str) == Some("llm") => {
+            if let Some((at, say)) = crate::journey::seen(nook_core::journey::LLM) {
+                out.screen = "chip";
+                out.chip = Some(at);
+                if full {
+                    out.visible = say;
+                }
+            }
+            if full {
+                out.visible.extend(crate::llm::seen());
+            }
         }
         _ => {}
     }
@@ -225,8 +236,10 @@ pub fn topic(here: &str) -> Value {
 
 fn label(t: Option<&str>) -> String {
     natasha::topic_label(t, |kind, key| match kind {
-        "chip" => crate::chip::title_of(key)
-            .or_else(|| (key == nook_core::journey::EXAMPLE).then(|| "一顆晶片的旅程".into())),
+        "chip" => crate::chip::title_of(key).or_else(|| {
+            use nook_core::journey::{name, EXAMPLE, LLM};
+            [EXAMPLE, LLM].contains(&key).then(|| name(key).into())
+        }),
         "wiki" => crate::wiki::title_of(key),
         "book" => crate::book_title_of(key),
         "media" => crate::media::title_of(key).or_else(|| crate::trend::title_of(key)),
@@ -453,9 +466,14 @@ pub fn model(dir: &str, tutor: Option<&str>) -> Value {
         Err(_) if path.is_file() => return ok,
         Err(e) => return api_err(e),
     };
-    match avatar_file::load(&api, dir, tutor, &stop) {
+    let who = tutor.map(str::to_owned);
+    let fetch: Fetch = Arc::new(move |have| {
+        avatar_file::fetch(&api, who.as_deref(), have).map_err(|e| e.map_or(No::Refused, No::Lost))
+    });
+    match model_file::load(&fetch, dir, &avatar_file::file_name(tutor), &stop) {
         Ok(_) => ok,
-        Err(e) => fail(e),
+        Err(No::Refused) => fail(avatar_file::REFUSED),
+        Err(No::Lost(e)) => fail(e),
     }
 }
 
@@ -463,14 +481,14 @@ pub fn model(dir: &str, tutor: Option<&str>) -> Value {
 pub fn stop_models() {
     let old = MODELS.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some(stop) = old {
-        avatar_file::halt(&stop);
+        model_file::halt(&stop);
     }
 }
 
 /// 登出、沒登入：先停掉下載再刪檔，一起做；分開叫的話，背景抓新外型的會在刪完之後又寫回來（審查 2b0bef8）
 pub fn forget_models(dir: &str) {
     stop_models();
-    avatar_file::forget(std::path::Path::new(dir));
+    model_file::forget(std::path::Path::new(dir));
 }
 
 // ---- JNI ----
@@ -502,9 +520,16 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaStarters<'l>(
 ) -> jstring {
     call(env, |env| {
         let t = string(env, &topic)?;
+        // LLM 學習路開著一站、在聊它那串：也是「這一站」那幾句
+        let llm = format!("chip:{}", nook_core::journey::LLM);
         let doing = match crate::chip::doing() {
+            _ if t == llm && crate::journey::seen(nook_core::journey::LLM).is_some() => {
+                natasha::Doing::Station
+            }
             Some(d) => d.0,
-            None if crate::journey::seen().is_some() => natasha::Doing::Station,
+            None if crate::journey::seen(nook_core::journey::EXAMPLE).is_some() => {
+                natasha::Doing::Station
+            }
             None => natasha::Doing::Look,
         };
         let l = natasha::starters((!t.is_empty()).then_some(t.as_str()), doing);
@@ -787,12 +812,32 @@ mod tests {
 
     #[test]
     fn llm_page_goes_as_words() {
+        let _g = crate::test_global();
+        crate::journey::forget();
         let here = json!({"screen": "llm"});
         let s = seeing(&here);
         assert_eq!(s.screen, "natasha");
         assert!(s.visible[0].starts_with("模型設計台"));
         assert!(s.visible.len() <= 50 && s.visible.iter().all(|x| x.chars().count() <= 100));
         assert!(seeing_of(&here, false).visible.is_empty());
+        // 開著 LLM 學習路的一站：算晶片頁的 llm-from-scratch，她看得到那站和設計台（同電腦版）
+        crate::journey::tests::llm_open_one();
+        let s = seeing(&here);
+        assert_eq!(s.screen, "chip");
+        let c = s.chip.as_ref().unwrap();
+        assert_eq!(
+            (c.design.as_str(), c.file.as_str()),
+            (nook_core::journey::LLM, nook_core::natasha::NO_FILE)
+        );
+        assert_eq!(s.visible[0], "LLM 學習路第 1 站：切字");
+        assert!(s.visible.iter().any(|x| x.starts_with("模型設計台")));
+        let t = topic(&here.to_string());
+        assert_eq!(
+            (t["topic"].as_str(), t["label"].as_str()),
+            (Some("chip:llm-from-scratch"), Some("LLM 學習路"))
+        );
+        crate::journey::forget();
+        assert_eq!(seeing(&here).screen, "natasha");
     }
 
     #[test]

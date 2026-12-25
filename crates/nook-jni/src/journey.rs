@@ -1,5 +1,8 @@
 //! 一顆晶片的旅程（#1148）：晶片設計十二站，跟電腦版 chip/journey.rs 同一份 core（nook_core::journey）和兩個動手的圖
 //! （nook_draw::play）。這裡只留開著哪一站、這次答了什麼、動手的圖擺到哪；進度在後端，不存這台。
+//! LLM 頁的 LLM 學習路六站（#1195）也走這裡：JNI 函式帶 ex（[`EXAMPLE`]、[`LLM`]），兩條的進度、開著哪站各記各的；
+//! 動手玩、後段流程、範例的動手題只有晶片那條有。LLM 那條開一站時設計台擺成那站的起點（llm.rs）。
+//! 先鎖這裡的再鎖 llm.rs 的設計台。
 //! 範例的動手題（#1147）答了什麼也在這（nook_core::journey::Drill）；波形開在 chip.rs，它的 view 帶著題目。
 //! 先鎖 chip.rs 的再鎖這裡的，反過來會互等。
 //! 後段流程那塊（nook_core::flow）也在這：跑、讀進度走 journeyFlow，版圖下載後畫成一張圖（手機沒有版圖檢視）。
@@ -17,7 +20,7 @@ use nook_core::flow::{Knobs, Shape, Stages};
 use nook_core::gds::{Layout, Rect};
 use nook_core::journey::{
     maze_line, not_sent, number, place_done, place_how, Answer, Drill, Game, Lab, Look, Study,
-    Turn, Verdict, EXAMPLE, MAZE_HOW, NOT_NUMBER,
+    Turn, Verdict, EXAMPLE, LLM, MAZE_HOW, NOT_NUMBER,
 };
 use nook_core::natasha::{ChipAt, Doing, NO_FILE};
 use nook_draw::chip_theme;
@@ -31,7 +34,10 @@ use serde_json::{json, Value};
 use crate::chip::png;
 use crate::{api, api_err, call, fail, guard, lock, opt_string, string, text, LATE};
 
+/// 晶片那條（動手題、後段流程也在這）
 static STATE: LazyLock<Mutex<Seat>> = LazyLock::new(Mutex::default);
+/// LLM 學習路那條：只用到站、開著哪站、答了什麼
+static LLM_STATE: LazyLock<Mutex<Seat>> = LazyLock::new(Mutex::default);
 /// 登出一次加 1：連網到一半登出，回來就丟掉
 static LOGIN: AtomicU64 = AtomicU64::new(0);
 
@@ -68,13 +74,13 @@ impl Seat {
         Some(&self.study).filter(|s| !s.all.stations.is_empty())
     }
 
-    /// 這題是哪個範例的：開著的動手題，或十二站的
-    fn lab(&self, id: &str) -> Option<(String, Lab)> {
+    /// 這題是哪個範例的：開著的動手題，或這條學習路（`ex`）的站
+    fn lab(&self, ex: &str, id: &str) -> Option<(String, Lab)> {
         let drill = self.drill.as_ref().filter(|_| self.drill_on);
         let of = |ex: &str, l: &Lab| (ex.to_owned(), l.clone());
         (drill.and_then(|d| Some(of(&d.ex, d.labs.iter().find(|l| l.id == id)?)))).or_else(|| {
             let mut all = self.study.all.stations.iter().flat_map(|s| &s.labs);
-            Some(of(EXAMPLE, all.find(|l| l.id == id)?))
+            Some(of(ex, all.find(|l| l.id == id)?))
         })
     }
 }
@@ -88,19 +94,31 @@ impl Seat {
     }
 }
 
+/// 哪一條：`ex` 是 [`LLM`] 是 LLM 學習路，其他都當晶片那條（[`EXAMPLE`]）
+fn which(ex: &str) -> (&'static str, &'static Mutex<Seat>) {
+    if ex == LLM {
+        (LLM, &LLM_STATE)
+    } else {
+        (EXAMPLE, &STATE)
+    }
+}
+
 /// 登出、換帳號
 pub(crate) fn forget() {
     LOGIN.fetch_add(1, Ordering::SeqCst);
     *lock(&STATE) = Seat::default();
+    *lock(&LLM_STATE) = Seat::default();
 }
 
-/// 給 Natasha：十二站開著時她看得到的，和這串是哪顆晶片（同電腦版 chip_where、jr_seen）
-pub(crate) fn seen() -> Option<(ChipAt, Vec<String>)> {
-    let g = lock(&STATE);
+/// 給 Natasha：這條學習路（`ex`）開著一站時她看得到的，和這串是哪顆晶片（同電腦版 chip_where、jr_seen）。
+/// LLM 那條也算晶片頁的 llm-from-scratch（同電腦版 natasha.rs 的 Section::Llm）
+pub(crate) fn seen(ex: &str) -> Option<(ChipAt, Vec<String>)> {
+    let (ex, seat) = which(ex);
+    let g = lock(seat);
     let s = g.study().filter(|_| g.open)?;
-    let (_, say) = s.ask()?;
+    let (_, say) = s.ask(ex)?;
     let at = ChipAt {
-        design: EXAMPLE.into(),
+        design: ex.into(),
         file: NO_FILE.into(),
         ..Default::default()
     };
@@ -108,14 +126,15 @@ pub(crate) fn seen() -> Option<(ChipAt, Vec<String>)> {
 }
 
 /// 現在的樣子（欄位見 NativeNook.journeyView）；後端還沒有這塊是 {}
-fn view_of(g: &Seat) -> Value {
+fn view_of(g: &Seat, ex: &str) -> Value {
     let Some(s) = g.study() else { return json!({}) };
+    let chip = ex == EXAMPLE;
     let (all, here) = (&s.all, s.all.here());
     let due = all.due();
     let mut out = json!({
         "open": g.open, "at": s.at, "progress": all.progress(),
         "today": all.stations.get(here).map(|n| json!({
-            "line": all.line(), "title": format!("第 {} 站：{}", n.no, n.title), "one": n.one,
+            "line": all.line(ex), "title": format!("第 {} 站：{}", n.no, n.title), "one": n.one,
         })),
         "stations": all.stations.iter().map(|x| json!({
             "label": format!("{} {}", x.no, x.title), "done": x.done,
@@ -123,8 +142,8 @@ fn view_of(g: &Seat) -> Value {
         "due": due.iter().map(|(i, _)| json!({
             "at": i, "label": format!("第 {} 站的題", all.stations[*i].no),
         })).collect::<Vec<_>>(),
-        // 上次答錯的動手題：開哪個範例、從哪一題
-        "own": all.own().first().map(|id| json!({"ex": EXAMPLE, "lab": id, "label": "計數器的動手題"})),
+        // 上次答錯的動手題：開哪個範例、從哪一題（只有晶片那條有）
+        "own": all.own().first().filter(|_| chip).map(|id| json!({"ex": EXAMPLE, "lab": id, "label": "計數器的動手題"})),
         "next": all.stations.get(s.at + 1).map(|n| format!("下一站：{}", n.title)),
     });
     let Some(st) = s.station() else { return out };
@@ -132,11 +151,13 @@ fn view_of(g: &Seat) -> Value {
     out["st"] = json!({
         "title": format!("第 {} 站：{}", st.no, st.title), "one": st.one, "goal": st.goal, "myth": st.myth, "note": st.note,
         "break": st.broken.as_ref().map(|b| json!({"do": b.act, "see": b.see, "fix": b.fix})),
-        "game": game(g, st.game), "labs": st.labs.iter().map(|l| lab_json(s, l, due.iter().any(|(_, d)| d.id == l.id))).collect::<Vec<_>>(),
+        "game": game(g, st.game.filter(|_| chip)), "labs": st.labs.iter().map(|l| lab_json(s, l, due.iter().any(|(_, d)| d.id == l.id))).collect::<Vec<_>>(),
         "read": read.map(|r| json!({
             "slug": r.slug, "title": if r.title.is_empty() { &r.slug } else { &r.title },
         })).collect::<Vec<_>>(),
-        "missing": st.missing, "flow": flow(g, s),
+        "missing": st.missing, "flow": if chip { flow(g, s) } else { Value::Null },
+        // LLM 那條：設計台這一站要看的那塊（llm.rs 的 look），旋鈕回設計台撥
+        "look": if chip { Value::Null } else { crate::llm::look(&st.look) },
     });
     out
 }
@@ -271,31 +292,42 @@ fn game(g: &Seat, kind: Option<Game>) -> Value {
     }
 }
 
+/// 晶片那條現在的樣子（後段流程、動手題那幾個用）
 pub fn view() -> Value {
-    view_of(&lock(&STATE))
+    view_of(&lock(&STATE), EXAMPLE)
 }
 
-/// 拿十二站（連網）。重拿時開著的那站、答過的留著
-pub fn load() -> Value {
+/// 這條學習路現在的樣子
+pub fn view_ex(ex: &str) -> Value {
+    let (ex, seat) = which(ex);
+    view_of(&lock(seat), ex)
+}
+
+/// 拿這條學習路（連網）。重拿時開著的那站、答過的留著
+pub fn load(ex: &str) -> Value {
+    let (ex, seat) = which(ex);
     let login = LOGIN.load(Ordering::SeqCst);
-    let n = lock(&STATE).study.send();
-    let got = match api().and_then(|a| a.eda_journey()) {
+    let n = lock(seat).study.send();
+    let got = match api().and_then(|a| a.eda_journey(ex)) {
         Ok(j) => j,
         Err(e) => return api_err(e),
     };
-    let mut g = lock(&STATE);
+    let mut g = lock(seat);
     if LOGIN.load(Ordering::SeqCst) != login {
         return fail(LATE);
     }
     let open = g.open;
     g.study.load(n, got.unwrap_or_default(), open);
-    view_of(&g)
+    view_of(&g, ex)
 }
 
-/// 不連網的操作：open（a＝第幾站，-1 是今天接著的那站）、close、tap（a、b＝棋盤寬 w 的座標，dp）、place-new、maze（a＝第幾步）；
+/// 不連網的操作：open（a＝第幾站，-1 是今天接著的那站；LLM 那條順便把設計台擺成那站的起點）、close；
+/// 晶片那條還有 tap（a、b＝棋盤寬 w 的座標，dp）、place-new、maze（a＝第幾步）；
 /// 後段流程：clock、util（a＝轉到多少）、run、stop（接著叫 journeyFlow）、again（再讀一次）
-fn act(what: &str, a: f64, b: f64, w: f64) -> Value {
-    let mut g = lock(&STATE);
+fn act(ex: &str, what: &str, a: f64, b: f64, w: f64) -> Value {
+    let (ex, seat) = which(ex);
+    let mut g = lock(seat);
+    let chip = ex == EXAMPLE;
     match what {
         "open" => {
             if g.study().is_some() {
@@ -309,9 +341,17 @@ fn act(what: &str, a: f64, b: f64, w: f64) -> Value {
                     (a as usize).min(s.all.stations.len().saturating_sub(1))
                 };
                 (g.open, g.place, g.maze, g.layout) = (true, None, 0, None);
+                // 讀不懂的設定不動設計台：站頁照樣開，看的是原本的數字
+                if let Some(d) = (g.study.station())
+                    .and_then(|s| s.design.as_ref())
+                    .filter(|_| !chip)
+                {
+                    let _ = crate::llm::open(d);
+                }
             }
         }
         "close" => g.open = false,
+        _ if !chip => {}
         "tap" if w > 0. => g.place.get_or_insert_with(Placing::lesson).tap(w, a, b),
         "place-new" => g.place = None,
         "clock" | "util" => {
@@ -335,26 +375,28 @@ fn act(what: &str, a: f64, b: f64, w: f64) -> Value {
         "maze" => g.maze = (a.max(0.) as usize).min(Maze::lesson().route().steps()),
         _ => {}
     }
-    view_of(&g)
+    view_of(&g, ex)
 }
 
-/// 送一次，回來時同一個帳號才算；回的是現在的樣子
+/// 送一次（`ex` 那條），回來時同一個帳號才算；回的是現在的樣子
 fn send<T>(
+    ex: &str,
     ask: impl FnOnce(&nook_core::api::Client) -> Result<T, ApiError>,
     back: impl FnOnce(&mut Seat, u64, T),
     bad: impl FnOnce(ApiError) -> Value,
 ) -> Value {
+    let (ex, seat) = which(ex);
     let login = LOGIN.load(Ordering::SeqCst);
-    let n = lock(&STATE).study.send();
+    let n = lock(seat).study.send();
     let got = api().and_then(|a| ask(&a));
-    let mut g = lock(&STATE);
+    let mut g = lock(seat);
     if LOGIN.load(Ordering::SeqCst) != login {
         return fail(LATE);
     }
     match got {
         Ok(v) => {
             back(&mut g, n, v);
-            view_of(&g)
+            view_of(&g, ex)
         }
         Err(e) => bad(e),
     }
@@ -377,7 +419,7 @@ pub fn flow_do(what: &str, i: usize) -> Value {
         put(&mut g);
         match e {
             Some(e) => api_err(e),
-            None => view_of(&g),
+            None => view_of(&g, EXAMPLE),
         }
     };
     let out = |e: &ApiError| matches!(e, ApiError::Unauthorized).then_some(ApiError::Unauthorized);
@@ -461,19 +503,23 @@ pub fn flow_do(what: &str, i: usize) -> Value {
     }
 }
 
-/// 後端記下看到這一站（連網），下次從這站接
-pub fn mark() -> Value {
-    let key = lock(&STATE).study.station().map(|s| s.key.clone());
+/// 後端記下看到這條學習路（`ex`）的這一站（連網），下次從這站接
+pub fn mark(ex: &str) -> Value {
+    let (ex, seat) = which(ex);
+    let key = lock(seat).study.station().map(|s| s.key.clone());
     let Some(key) = key else { return fail(LATE) };
     send(
-        |a| a.eda_station(&key),
+        ex,
+        |a| a.eda_station(ex, &key),
         |g, n, p| g.study.moved(n, p),
         api_err,
     )
 }
 
-/// 答一題（連網）：`fill` 是填的字，沒有就是選第 `pick` 個。沒送成、填的不是數字是 {"error","login"}
-pub fn answer(lab: &str, pick: i32, fill: Option<&str>) -> Value {
+/// 答 `ex` 那條的一題（連網）：`fill` 是填的字，沒有就是選第 `pick` 個。沒送成、填的不是數字是 {"error","login"}。
+/// 晶片那條也收範例的動手題
+pub fn answer(ex: &str, lab: &str, pick: i32, fill: Option<&str>) -> Value {
+    let (line, seat) = which(ex);
     let a = match fill {
         Some(s) => match number(s) {
             Some(n) => Answer::Num(n),
@@ -482,14 +528,15 @@ pub fn answer(lab: &str, pick: i32, fill: Option<&str>) -> Value {
         None => Answer::Pick(pick.max(0) as usize),
     };
     let (ex, lab, me) = {
-        let mut g = lock(&STATE);
-        let Some((ex, l)) = g.lab(lab) else {
+        let mut g = lock(seat);
+        let Some((ex, l)) = g.lab(line, lab) else {
             return fail(LATE);
         };
         g.tries += 1;
         (ex, l, g.tries)
     };
     send(
+        line,
         |c| c.eda_answer(&ex, &lab.id, a),
         |g, n, v| g.got(me, n, &lab, a, v),
         |e| json!({ "error": not_sent(&e), "login": matches!(e, ApiError::Unauthorized) }),
@@ -633,30 +680,33 @@ pub fn picture(kind: &str, w: f64, dpr: f64) -> Option<Vec<u8>> {
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_journeyLoad<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
+    ex: JString<'l>,
 ) -> jstring {
-    call(env, |_| Ok(text(load())))
+    call(env, |env| Ok(text(load(&string(env, &ex)?))))
 }
 
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_journeyView<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
+    ex: JString<'l>,
 ) -> jstring {
-    call(env, |_| Ok(text(view())))
+    call(env, |env| Ok(text(view_ex(&string(env, &ex)?))))
 }
 
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_journeyDo<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
+    ex: JString<'l>,
     what: JString<'l>,
     a: jdouble,
     b: jdouble,
     w: jdouble,
 ) -> jstring {
     call(env, |env| {
-        let what = string(env, &what)?;
-        Ok(text(act(&what, a, b, w)))
+        let (ex, what) = (string(env, &ex)?, string(env, &what)?);
+        Ok(text(act(&ex, &what, a, b, w)))
     })
 }
 
@@ -664,8 +714,9 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_journeyDo<'l>(
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_journeyMark<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
+    ex: JString<'l>,
 ) -> jstring {
-    call(env, |_| Ok(text(mark())))
+    call(env, |env| Ok(text(mark(&string(env, &ex)?))))
 }
 
 #[no_mangle]
@@ -685,13 +736,18 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_journeyFlow<'l>(
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_journeyAnswer<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
+    ex: JString<'l>,
     lab: JString<'l>,
     pick: jint,
     fill: JString<'l>,
 ) -> jstring {
     call(env, |env| {
-        let (lab, fill) = (string(env, &lab)?, opt_string(env, &fill)?);
-        Ok(text(answer(&lab, pick, fill.as_deref())))
+        let (ex, lab, fill) = (
+            string(env, &ex)?,
+            string(env, &lab)?,
+            opt_string(env, &fill)?,
+        );
+        Ok(text(answer(&ex, &lab, pick, fill.as_deref())))
     })
 }
 
@@ -699,11 +755,13 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_journeyAnswer<'l>(
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_journeyAsk<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
+    ex: JString<'l>,
 ) -> jstring {
-    call(env, |_| {
-        let g = lock(&STATE);
+    call(env, |env| {
+        let (ex, seat) = which(&string(env, &ex)?);
+        let g = lock(seat);
         let s = g.study();
-        Ok(s.and_then(Study::ask).map(|(ask, _)| ask))
+        Ok(s.and_then(|s| s.ask(ex)).map(|(ask, _)| ask))
     })
 }
 
@@ -735,7 +793,7 @@ pub(crate) mod tests {
     /// 後端判好了第 `pick` 個
     pub(crate) fn judged(id: &str, pick: usize, ok: bool) {
         let mut g = lock(&STATE);
-        let l = g.lab(id).unwrap().1;
+        let l = g.lab(EXAMPLE, id).unwrap().1;
         g.tries += 1;
         let (me, n) = (g.tries, g.study.send());
         let v = || serde_json::from_value(json!({"ok": ok, "why": "因為"})).unwrap();
@@ -746,6 +804,15 @@ pub(crate) mod tests {
             "等太久又送一次：前一次晚回來不算"
         );
         g.got(me, n, &l, Answer::Pick(pick), v());
+    }
+
+    /// LLM 那條有一站、開著（給 Natasha 的測試）
+    pub(crate) fn llm_open_one() {
+        let all = json!({"stations": [{"key": "tokens", "no": 1, "title": "切字", "look": "params", "goal": "算得出嵌入層多大"}]});
+        lock(&LLM_STATE)
+            .study
+            .load(0, serde_json::from_value(all).unwrap(), false);
+        act(LLM, "open", 0., 0., 0.);
     }
 
     fn sit() {
@@ -769,7 +836,7 @@ pub(crate) mod tests {
         let _g = crate::test_global();
         forget();
         assert_eq!(view(), json!({}), "後端還沒有這塊");
-        assert!(answer("s", 0, None)["error"].is_string());
+        assert!(answer(EXAMPLE, "s", 0, None)["error"].is_string());
         sit();
         let v = view();
         assert_eq!(
@@ -780,16 +847,16 @@ pub(crate) mod tests {
             v["today"]["line"],
             "一顆晶片的旅程 · 做完 1／3 站 · 今天再考 1 題"
         );
-        assert_eq!(seen(), None, "沒開著不給她");
+        assert_eq!(seen(EXAMPLE), None, "沒開著不給她");
 
-        let v = act("open", -1., 0., 0.);
+        let v = act(EXAMPLE, "open", -1., 0., 0.);
         assert_eq!(v["at"], 1);
         assert_eq!(v["st"]["read"], json!([{"slug": "a/b", "title": "a/b"}]));
         assert_eq!(v["st"]["labs"][0]["kind"], "算算看 · 上次答錯，再考一次");
-        assert_eq!(seen().unwrap().0.design, EXAMPLE);
+        assert_eq!(seen(EXAMPLE).unwrap().0.design, EXAMPLE);
         assert_eq!(v["st"]["game"]["moved"], false);
         // 填的不是數字：不送
-        assert_eq!(answer("t", 0, Some("很多"))["error"], NOT_NUMBER);
+        assert_eq!(answer(EXAMPLE, "t", 0, Some("很多"))["error"], NOT_NUMBER);
 
         // 點棋盤：點得到格子就算動過；換站重新開始
         let before = picture("place", 360., 1.).unwrap();
@@ -801,23 +868,26 @@ pub(crate) mod tests {
                     .is_some_and(|(c, r)| p.block_at(c, r).is_some())
             })
             .unwrap();
-        assert_eq!(act("tap", x, y, 360.)["st"]["game"]["moved"], true);
+        assert_eq!(act(EXAMPLE, "tap", x, y, 360.)["st"]["game"]["moved"], true);
         assert_ne!(
             picture("place", 360., 1.).unwrap(),
             before,
             "拿著的那顆畫得不一樣"
         );
-        assert_eq!(act("open", 1., 0., 0.)["st"]["game"]["moved"], false);
+        assert_eq!(
+            act(EXAMPLE, "open", 1., 0., 0.)["st"]["game"]["moved"],
+            false
+        );
 
-        let v = act("open", 99., 0., 0.);
+        let v = act(EXAMPLE, "open", 99., 0., 0.);
         assert_eq!(v["at"], 2, "沒有那一站停在最後");
         assert!(v["next"].is_null());
-        let v = act("maze", 999., 0., 0.);
+        let v = act(EXAMPLE, "maze", 999., 0., 0.);
         assert_eq!(v["st"]["game"]["step"], v["st"]["game"]["all"]);
         assert!(picture("maze", 360., 1.).is_some() && picture("x", 360., 1.).is_none());
 
         // 答完：選的那個有記號
-        act("open", 0., 0., 0.);
+        act(EXAMPLE, "open", 0., 0., 0.);
         judged("s", 1, false);
         let v = view();
         let l = &v["st"]["labs"][0];
@@ -829,6 +899,78 @@ pub(crate) mod tests {
         forget();
         assert_eq!(view(), json!({}));
     }
+    #[test]
+    fn llm_學習路_各記各的_開站擺設計台() {
+        let _g = crate::test_global();
+        forget();
+        // 後端的三站（設定照後端 llm-from-scratch 那份）
+        let tokens: Value = serde_json::from_str(r#"{"bias": false, "d_ff": 64, "d_model": 16, "expect_params": 13328, "ffn": "gelu", "format": "nook-llm", "global_every": 0, "kv_bits": 16, "mla_latent": 0, "n_ctx": 128, "n_experts": 1, "n_heads": 2, "n_kv_heads": 2, "n_layers": 4, "n_shared_experts": 0, "norm": "none", "norm_position": "pre", "pos_encoding": "alibi", "qk_norm": false, "sliding_window": 0, "tie_embeddings": true, "top_k": 1, "train_tokens": 266560, "version": 1, "vocab_size": 65, "weight_bits": 16}"#).unwrap();
+        let attention: Value = serde_json::from_str(r#"{"bias": true, "d_ff": 3072, "d_model": 768, "expect_params": 124439808, "ffn": "gelu", "format": "nook-llm", "global_every": 0, "kv_bits": 16, "mla_latent": 0, "n_ctx": 1024, "n_experts": 1, "n_heads": 12, "n_kv_heads": 12, "n_layers": 12, "n_shared_experts": 0, "norm": "layernorm", "norm_position": "pre", "pos_encoding": "learned", "qk_norm": false, "sliding_window": 0, "tie_embeddings": true, "top_k": 1, "train_tokens": 2488796160, "version": 1, "vocab_size": 50257, "weight_bits": 16}"#).unwrap();
+        let spec: Value = serde_json::from_str(r#"{"bias": false, "d_ff": 11008, "d_model": 4096, "expect_params": 6738415616, "ffn": "swiglu", "format": "nook-llm", "global_every": 0, "kv_bits": 16, "mla_latent": 0, "n_ctx": 4096, "n_experts": 1, "n_heads": 32, "n_kv_heads": 32, "n_layers": 32, "n_shared_experts": 0, "norm": "rmsnorm", "norm_position": "pre", "pos_encoding": "rope", "qk_norm": false, "sliding_window": 0, "tie_embeddings": false, "top_k": 1, "train_tokens": 134768312320, "version": 1, "vocab_size": 32000, "weight_bits": 16}"#).unwrap();
+        let all = json!({
+            "now": "tokens", "again": [],
+            "stations": [
+                {"key": "tokens", "no": 1, "title": "切字", "look": "params", "design": tokens,
+                 "labs": [{"id": "tok-bpe", "kind": "predict", "q": "會？", "options": ["變多", "變少"]}]},
+                {"key": "attention", "no": 3, "title": "注意力", "look": "flops", "design": attention, "game": "place"},
+                {"key": "spec", "no": 5, "title": "定規格", "look": "kv", "design": spec}
+            ]
+        });
+        lock(&LLM_STATE)
+            .study
+            .load(0, serde_json::from_value(all).unwrap(), false);
+        sit();
+        let v = view_ex(LLM);
+        assert_eq!(v["today"]["line"], "LLM 學習路 · 做完 0／3 站");
+        assert!(v["own"].is_null(), "範例的動手題只有晶片那條有");
+        assert_eq!(seen(LLM), None, "沒開著不給她");
+
+        // 開第 1 站：設計台擺成那站的起點，看的是總參數
+        let v = act(LLM, "open", -1., 0., 0.);
+        assert_eq!(
+            (v["open"].as_bool(), v["at"].as_u64()),
+            (Some(true), Some(0))
+        );
+        assert_eq!(v["st"]["look"]["kind"], "params");
+        assert_eq!(v["st"]["look"]["total"]["value"], "13,328");
+        assert!(v["st"]["look"]["parts"]
+            .as_array()
+            .is_some_and(|p| !p.is_empty()));
+        assert!(v["st"]["game"].is_null() && v["st"]["flow"].is_null());
+        // 晶片那條不跟著開
+        assert_eq!(view_ex(EXAMPLE)["open"], false);
+        assert_eq!(seen(EXAMPLE), None);
+        let (at, say) = seen(LLM).unwrap();
+        assert_eq!(at.design, LLM);
+        assert_eq!(say[0], "LLM 學習路第 1 站：切字");
+
+        // 換到注意力：設計台換到別的起點，看算力；動手玩的只有晶片那條
+        let v = act(LLM, "open", 1., 0., 0.);
+        assert_eq!(v["st"]["look"]["kind"], "flops");
+        assert!(v["st"]["look"]["flops"]["rows"].is_array());
+        assert!(v["st"]["game"].is_null());
+        assert_eq!(act(LLM, "tap", 1., 1., 360.)["st"]["game"], Value::Null);
+        assert!(crate::llm::look("params")["total"]["value"] != "13,328");
+        // 定規格：推論那組（KV 快取在裡面）
+        let v = act(LLM, "open", 2., 0., 0.);
+        assert_eq!(v["st"]["look"]["kind"], "kv");
+        assert!(v["st"]["look"]["facts"]
+            .as_array()
+            .is_some_and(|f| !f.is_empty()));
+        assert!(crate::llm::look("?").is_null());
+
+        // 答題用的是 LLM 那條的 ex；晶片那條的題找不到
+        assert!(lock(&LLM_STATE)
+            .lab(LLM, "tok-bpe")
+            .is_some_and(|(ex, _)| ex == LLM));
+        assert!(lock(&STATE).lab(EXAMPLE, "tok-bpe").is_none());
+        assert_eq!(answer(LLM, "s", 0, None)["error"], LATE, "晶片那條的題");
+
+        act(LLM, "close", 0., 0., 0.);
+        assert_eq!(seen(LLM), None);
+        forget();
+        assert_eq!(view_ex(LLM), json!({}));
+    }
     /// 後端要有後段流程那份（真的跑出來的，同 nook-core 的測試）
     fn with_flow(key: &str, game: Value) {
         let mut l: Value =
@@ -839,7 +981,7 @@ pub(crate) mod tests {
         lock(&STATE)
             .study
             .load(0, serde_json::from_value(all).unwrap(), false);
-        act("open", 0., 0., 0.);
+        act(EXAMPLE, "open", 0., 0., 0.);
     }
 
     #[test]
@@ -847,7 +989,7 @@ pub(crate) mod tests {
         let _g = crate::test_global();
         forget();
         sit();
-        act("open", 0., 0., 0.);
+        act(EXAMPLE, "open", 0., 0., 0.);
         assert!(view()["st"]["flow"].is_null(), "後端還沒有旋鈕就沒有這塊");
         assert!(picture("path", 360., 1.).is_none());
 
@@ -861,7 +1003,7 @@ pub(crate) mod tests {
             assert!(picture("layout", 360., 1.).is_none(), "還沒拿版圖");
         }
         // 她看得到這一站的數字
-        assert!(seen().unwrap().1.iter().any(|l| l.contains("線長")));
+        assert!(seen(EXAMPLE).unwrap().1.iter().any(|l| l.contains("線長")));
 
         let f = |v: Value| v["st"]["flow"].clone();
         let on = |v: &Value, k: &str| {
@@ -870,24 +1012,24 @@ pub(crate) mod tests {
                 .map(|p| p["value"].as_f64().unwrap())
                 .collect::<Vec<_>>()
         };
-        act("clock", 10., 0., 0.);
-        let v = f(act("util", 50., 0., 0.));
+        act(EXAMPLE, "clock", 10., 0., 0.);
+        let v = f(act(EXAMPLE, "util", 50., 0., 0.));
         assert_eq!((on(&v, "clocks"), on(&v, "utils")), (vec![10.], vec![50.]));
         assert_eq!(
-            on(&f(act("util", 51., 0., 0.)), "utils"),
+            on(&f(act(EXAMPLE, "util", 51., 0., 0.)), "utils"),
             [50.],
             "沒有的選項不轉"
         );
 
-        let v = f(act("run", 0., 0., 0.));
+        let v = f(act(EXAMPLE, "run", 0., 0., 0.));
         assert_eq!((&v["sending"], &v["can"]), (&json!(true), &json!(false)));
         let k = lock(&STATE).to_run.unwrap();
         assert_eq!((k.clock_ns, k.util), (10., 50.));
-        act("run", 0., 0., 0.);
+        act(EXAMPLE, "run", 0., 0., 0.);
         assert!(lock(&STATE).to_run.is_none(), "還在送，按第二次不再送一次");
         // 等太久不等了：送的那次晚回來不算
         let was = lock(&STATE).runs;
-        assert_eq!(f(act("again", 0., 0., 0.))["sending"], false);
+        assert_eq!(f(act(EXAMPLE, "again", 0., 0., 0.))["sending"], false);
         assert_ne!(lock(&STATE).runs, was);
         forget();
     }
@@ -946,7 +1088,7 @@ pub(crate) mod tests {
             "紅藍沒有對調"
         );
         assert_ne!(at(200, 100), corner, "中間有方塊");
-        act("open", 0., 0., 0.);
+        act(EXAMPLE, "open", 0., 0., 0.);
         assert!(picture("layout", 200., 2.).is_none());
         forget();
     }

@@ -818,8 +818,10 @@ impl Root {
             };
         }
         natasha::topic_label(topic, |kind, key| match kind {
-            "chip" => (self.chip_example_title(key))
-                .or_else(|| (key == nook_core::journey::EXAMPLE).then(|| "一顆晶片的旅程".into())),
+            "chip" => (self.chip_example_title(key)).or_else(|| {
+                use nook_core::journey::{name, EXAMPLE, LLM};
+                [EXAMPLE, LLM].contains(&key).then(|| name(key).into())
+            }),
             "wiki" => self.wiki_title_of(key),
             "book" => (self.reading.as_ref())
                 .filter(|b| b.id.to_string() == key)
@@ -943,9 +945,23 @@ impl Root {
                 }
             }
             // 後端的 screen 是固定名單，沒有這一頁：畫面留 natasha，設計用文字帶
+            // 開著學習路的一站：算晶片頁那條的 llm-from-scratch，後端照它帶題目和進度（#1195）
             Section::Llm => {
+                let j = &self.llm.jr;
+                let station = (j.study.ask(nook_core::journey::LLM)).filter(|_| j.open);
+                if let Some((_, say)) = &station {
+                    s.screen = "chip";
+                    s.chip = Some(nook_core::natasha::ChipAt {
+                        design: nook_core::journey::LLM.into(),
+                        file: nook_core::natasha::NO_FILE.into(),
+                        ..Default::default()
+                    });
+                    if full {
+                        s.visible = say.clone();
+                    }
+                }
                 if full {
-                    s.visible = self.llm.desk.seen();
+                    s.visible.extend(self.llm.desk.seen());
                 }
             }
             // 設定：只送頁名和選項名稱，不送帳號、金鑰、伺服器位址、電腦路徑（#1196）
@@ -1687,9 +1703,14 @@ impl Root {
     /// 從第 i 句重新念到最後（上一句、下一句、重聽、點一句）；念過的幾句有存，不用再等念稿
     fn natasha_seek(&mut self, i: usize, cx: &mut Context<Self>) {
         let n = &mut self.natasha;
-        let Some(sp) = n.speaker.as_ref() else { return };
-        if i >= n.script.len() {
+        if n.speaker.is_none() || i >= n.script.len() {
             return;
+        }
+        // 「等一下」之後點某一句＝要聽了：不等了，從那句念（審查 9575eec）
+        let resume = n.go_on();
+        let Some(sp) = n.speaker.as_ref() else { return };
+        if resume {
+            sp.pause(false);
         }
         sp.stop();
         for (j, s) in n.script.iter().enumerate().skip(i) {
@@ -3375,7 +3396,7 @@ mod tests {
         assert!(n.hold("第一句。", &[], false));
         assert!(n.holding());
         assert!(n.hold("第一句。第二句。", &[], true));
-        // 說了新的一句（按鈕問也走 natasha_say_with）或按繼續：不等了，照常念
+        // 說了新的一句（按鈕問也走 natasha_say_with）、點念稿某一句或按繼續：不等了，照常念
         assert!(n.go_on());
         assert!(!n.holding());
         assert!(!n.hold("第一句。第二句。", &[], true));

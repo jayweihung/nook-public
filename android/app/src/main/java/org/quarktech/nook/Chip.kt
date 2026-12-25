@@ -123,7 +123,7 @@ internal class Chip(private val act: NookActivity) {
     private fun text(s: String, size: Float, c: Int, bold: Boolean = false) = act.text(s, size, c, bold)
 
     /** 一顆晶片的旅程（#1148）：清單最上面那塊和十二站的頁 */
-    private val journey = Journey(act, { ex, lab -> open(0, LABS) { NativeNook.chipLabs(ex, lab) } }, { busy?.takeIf { tapped == LABS }?.let(::opening) }) {
+    private val journey = Journey(act, Journey.CHIP, { ex, lab -> open(0, LABS) { NativeNook.chipLabs(ex, lab) } }, { busy?.takeIf { tapped == LABS }?.let(::opening) }) {
         mineDay = null
         // 答完停在那一刻；底下是對錯和接著做什麼
         if (drill != null) { doc = JSONObject(NativeNook.chipDo("lab-look", 0.0, 0.0)); labEnd = true }
@@ -692,7 +692,8 @@ internal class Chip(private val act: NookActivity) {
             typeface = Typeface.MONOSPACE; textSize = 13f; setTextColor(col(R.color.fg))
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            setHorizontallyScrolling(true); isHorizontalScrollBarEnabled = false
+            // 不折行、外面包左右捲（下面）：EditText 自己左右捲只跟著游標，手指拖不動，長行後半看不到
+            setHorizontallyScrolling(false)
             gravity = Gravity.TOP or Gravity.START; minLines = 12
             background = null; setPadding(dp(4), dp(10), dp(10), dp(10))
             contentDescription = "Verilog 程式"
@@ -707,7 +708,10 @@ internal class Chip(private val act: NookActivity) {
         val row = LinearLayout(act).apply {
             background = act.round(8, tone("panel")).apply { setStroke(dp(1), col(R.color.line)) }
             addView(nums, LinearLayout.LayoutParams(WRAP_CONTENT, MATCH_PARENT))
-            addView(edit, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(HorizontalScrollView(act).apply {
+                isFillViewport = true; isHorizontalScrollBarEnabled = false
+                addView(edit, android.widget.FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
         writeRow = row
         numbers(edit.text, w.optJSONArray("marks"))

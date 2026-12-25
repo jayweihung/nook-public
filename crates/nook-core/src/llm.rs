@@ -5,13 +5,15 @@
 
 mod deep;
 mod desk;
+/// 跑自己的模型：選檔讀進來、生成、每一步拆開看，畫面要的字和數都在這裡（電腦、手機同一份）
+pub mod own;
 /// 跑自己訓練的模型：讀 safetensors、前向、取樣、拆開看
 pub mod run;
 
 pub use deep::{Bound, Cards, Fit, Load, Roof, CHINCHILLA};
 pub use desk::{
-    Bad, Change, CmpRow, Compare, Desk, Fact, FlopRow, Flops, Kind, Knob, Part, Preset, View,
-    EXPORT_KEYS, PRESETS,
+    settings, Bad, Change, CmpRow, Compare, Desk, Fact, FlopRow, Flops, Kind, Knob, Part, Preset,
+    Setting, View, EXPORT_KEYS, PRESETS,
 };
 
 /// 位置編碼

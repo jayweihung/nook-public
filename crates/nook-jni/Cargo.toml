@@ -25,3 +25,7 @@ serde_json = "=1.0.157"
 markdown = "=1.0.0"
 # 上課黑板的圖（svg）轉成 PNG 給 Kotlin；跟 gpui 用的同版
 resvg = { version = "=0.46.0", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+
+[dev-dependencies]
+# 測試用的假模型檔（llm::run::sample）；只在測試時開
+nook-core = { path = "../nook-core", features = ["sample"] }

@@ -19,6 +19,7 @@ use gpui_kit::{
 };
 use nook_core::llm::{Compare, Desk, Fact, Flops, Kind, Knob, Part, View};
 
+use crate::chip::journey::Jr;
 use crate::theme::{px, tx, Tokens};
 use crate::{ui, Root};
 
@@ -44,6 +45,8 @@ pub(crate) struct Llm {
     unfold: HashSet<&'static str>,
     /// 剛複製了設定：按鈕寫「已複製」，下一次撥旋鈕就換回來
     copied: bool,
+    /// LLM 學習路（#1195）：六站、題目、進度跟晶片那條同一套，進度在後端
+    pub(crate) jr: crate::chip::journey::Panel,
 }
 
 enum Dial {
@@ -77,8 +80,49 @@ impl Root {
         cx.notify();
     }
 
+    /// 學習路開了一站：設計台擺成這站的起點（站帶的 nook-llm 設定）；讀不懂的不動
+    pub(crate) fn llm_open(&mut self, v: &serde_json::Value) {
+        if self.llm.desk.open(v).is_ok() {
+            self.llm.copied = false;
+        }
+    }
+
+    /// 學習路這站要看設計台的哪一塊：參數、算力，或推論那組（KV 快取在裡面）
+    pub(crate) fn llm_look(
+        &self,
+        look: &str,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let v = self.llm.desk.view();
+        let pair = self.main_w - SIDE_W - GAP >= PAIR_W;
+        let part = match look {
+            "params" => self.llm_total(&v, pair, t, cx),
+            "flops" => self.llm_flops(&v.flops, pair, t, cx),
+            "kv" => {
+                let g = v.groups.iter().find(|g| g.name == "推論")?;
+                let n = g.facts.len();
+                div().flex().flex_col().children(
+                    (g.facts.iter().enumerate()).map(|(i, f)| self.llm_fact(f, i + 1 == n, t, cx)),
+                )
+            }
+            _ => return None,
+        };
+        Some(
+            (div().flex().flex_col().gap(px(8.)))
+                .child(ui::heading("看設計台這裡"))
+                .child(
+                    (div().text_size(tx(13.)).text_color(rgb(t.muted)))
+                        .child("左邊旋鈕已經擺成這站的起點，撥一撥，數字跟著變"),
+                )
+                .child(part.when(v.bad.is_some(), |d| d.opacity(0.4)))
+                .into_any_element(),
+        )
+    }
+
     /// 畫之前要 window 才能做的：建拉桿和選單，跟旋鈕對齊（main.rs 的 render 叫）
     pub(crate) fn llm_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.jr_prepare(Jr::Llm, window, cx);
         let knobs = self.llm.desk.view().knobs;
         if self.llm.dials.is_empty() {
             self.llm.dials = (knobs.iter().enumerate())
@@ -176,7 +220,17 @@ impl Root {
         };
         let top = self.llm_starts(&v, t, cx);
         let knobs = self.llm_knobs(&v, wide, t, cx);
-        let result = self.llm_result(&v, result_w, t, cx);
+        // 學習路開著一站：右邊（窄的時候上面）是那站；沒開，結果上面放今天接著哪站
+        let station = (self.llm.jr.open)
+            .then(|| self.jr_view(Jr::Llm, t, cx))
+            .flatten();
+        let studying = station.is_some();
+        let result = match station {
+            Some(s) => div().size_full().child(s),
+            None => (div().flex().flex_col().gap(px(24.)))
+                .children(self.jr_today(Jr::Llm, t, cx))
+                .child(self.llm_result(&v, result_w, t, cx)),
+        };
         let page = |id: &'static str| {
             (div().id(id))
                 .h_full()
@@ -191,7 +245,15 @@ impl Root {
                 .child(
                     (div().flex_1().min_h_0().flex().gap(px(GAP)))
                         .child(page("llm-side").w(px(SIDE_W)).flex_none().child(knobs))
-                        .child(
+                        .child(if studying {
+                            // 那站自己會捲：外面不再包一層捲的
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(result)
+                                .into_any_element()
+                        } else {
                             // 兩邊留一點：滑過一列的底色、卡片的邊不會被切掉
                             page("llm-main")
                                 .flex_1()
@@ -199,9 +261,17 @@ impl Root {
                                 .pt(px(1.))
                                 .px(px(8.))
                                 .mx(px(-8.))
-                                .child(result),
-                        ),
+                                .child(result)
+                                .into_any_element()
+                        }),
                 )
+                .into_any_element();
+        }
+        // 窄的時候整頁給那站（旋鈕要撥，回到清單或拉寬視窗）
+        if studying {
+            return (div().flex_1().min_h_0().flex().flex_col().gap(px(20.)))
+                .child(top)
+                .child(div().flex_1().min_h_0().child(result))
                 .into_any_element();
         }
         (div().flex_1().min_h_0())

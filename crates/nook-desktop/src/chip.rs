@@ -11,7 +11,7 @@ mod decode;
 mod examples;
 mod flow;
 mod gds;
-mod journey;
+pub(crate) mod journey;
 mod play;
 mod sch;
 mod scope;
@@ -940,7 +940,7 @@ impl Root {
     pub(crate) fn chip_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sim_prepare(cx);
         self.ex_prepare(window, cx);
-        self.jr_prepare(window, cx);
+        self.jr_prepare(journey::Jr::Chip, window, cx);
         self.trig_prepare(window, cx);
         self.dec_prepare(window, cx);
         self.sweep_prepare(window, cx);
@@ -1066,7 +1066,7 @@ impl Root {
             // 右邊放不下首頁卡片時，今天這一站放在清單最上面
             .children(
                 (!roomy && c.cur.is_none())
-                    .then(|| self.jr_today(t, cx))
+                    .then(|| self.jr_today(journey::Jr::Chip, t, cx))
                     .flatten()
                     .map(|d| div().mt(px(12.)).child(d)),
             )
@@ -1115,7 +1115,9 @@ impl Root {
                     }))
             }));
         let main = match &c.cur {
-            None if c.jr.open => (self.jr_view(t, cx)).unwrap_or_else(|| div().into_any_element()),
+            None if c.jr.open => {
+                (self.jr_view(journey::Jr::Chip, t, cx)).unwrap_or_else(|| div().into_any_element())
+            }
             None => {
                 let w = self.main_w - self.pane_w(&crate::split::CHIP_LIST) - 14.;
                 let list = self.ex_cards(w, t, cx).unwrap_or_else(|| {
@@ -1131,7 +1133,7 @@ impl Root {
             .into_any_element()
                 });
                 (div().size_full().flex().flex_col().gap(px(16.)))
-                    .children(self.jr_today(t, cx))
+                    .children(self.jr_today(journey::Jr::Chip, t, cx))
                     .child(div().flex_1().min_h_0().flex().flex_col().child(list))
                     .into_any_element()
             }

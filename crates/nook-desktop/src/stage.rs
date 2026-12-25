@@ -7,16 +7,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gpui_kit::prelude::*;
-use gpui_kit::{div, img, point, rgb, BoxShadow, Hsla, ImageSource, RenderImage};
+use gpui_kit::{rgb, Hsla, RenderImage};
 use nook_core::api::Client;
 use nook_core::avatar_file;
 use nook_core::look::Figure;
+use nook_draw::avatar::file::{self as model_file, Fetch, No};
 use nook_draw::avatar::render::{Offscreen, RenderError};
 use nook_draw::avatar::{Avatar, AvatarInput, AvatarState};
 
-use crate::theme::{self, px, tx, Tokens};
-use crate::ui;
+use crate::theme::{self, Tokens};
 
 /// 畫布高（像素，人的寬是 2/3）：角落最大 204 點高、只露頭和肩膀，2 倍像素剛好不用放大
 const FINE: u32 = 940;
@@ -48,7 +47,7 @@ fn model_dir() -> Option<PathBuf> {
 /// 登出、金鑰失效：模型一起刪。先停掉人物再叫
 pub fn forget_model() {
     if let Some(dir) = model_dir() {
-        avatar_file::forget(&dir);
+        model_file::forget(&dir);
     }
 }
 
@@ -68,7 +67,7 @@ pub fn corner_size(big: bool) -> (f32, f32) {
     }
 }
 
-/// 右下角的人物，Natasha 和老師同一塊：像直播主，去背的上半身站在下面那列後面，沒有框。
+/// 右下角的人物，Natasha 和老師同一塊：像直播主，去背的上半身站在下面那列後面，沒有框（畫法在 common-avatar-gpui，跟 qt-app 同一份）。
 /// 背後一圈主色的光淡到邊緣就沒了，`loud`（0..1）越大越亮。還沒畫好是圓裡一個字
 pub fn corner(
     frame: Option<Arc<RenderImage>>,
@@ -77,52 +76,10 @@ pub fn corner(
     big: bool,
     t: &Tokens,
 ) -> gpui_kit::Div {
+    // 畫面縮放照乘（common 那份不知道 Nook 的縮放）；還沒畫好那個字不跟著字大小設定
     let (w, h) = corner_size(big);
-    let glow = w * 0.3;
-    let at = |size: f32| {
-        div()
-            .absolute()
-            .top(px((h - size) / 2.))
-            .left(px((w - size) / 2.))
-            .size(px(size))
-            .rounded_full()
-    };
-    let base = div()
-        .relative()
-        .flex_none()
-        .w(px(w))
-        .h(px(h))
-        .overflow_hidden()
-        .child(at(glow).shadow(vec![BoxShadow {
-            color: Hsla::from(rgb(t.accent)).opacity(0.2 + 0.2 * loud),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(w * 0.3),
-            spread_radius: px(0.),
-            inset: false,
-        }]));
-    let Some(f) = frame else {
-        return base.child(
-            at(w * 0.45)
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(ui::tint(t.accent, 0x24))
-                .text_color(rgb(t.accent))
-                .text_size(tx(w * 0.18))
-                .child(name),
-        );
-    };
-    // 只露頭和肩膀：框很小，臉要夠大才看得出表情
-    let fh = h * 2.3;
-    let fw = fh * 2. / 3.;
-    base.child(
-        img(ImageSource::Render(f))
-            .absolute()
-            .top_0()
-            .left(px((w - fw) / 2.))
-            .w(px(fw))
-            .h(px(fh)),
-    )
+    let z = theme::zoom();
+    common_avatar_gpui::corner(frame, name, loud, (w * z, h * z), Hsla::from(rgb(t.accent)))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -179,7 +136,15 @@ impl Stage {
         std::thread::spawn(move || {
             let ready = (|| {
                 let dir = model_dir().ok_or("沒有放模型的資料夾")?;
-                let bytes = avatar_file::load(&api, &dir, tutor.as_deref(), &stop)?;
+                let name = avatar_file::file_name(tutor.as_deref());
+                let fetch: Fetch = Arc::new(move |have| {
+                    avatar_file::fetch(&api, tutor.as_deref(), have)
+                        .map_err(|e| e.map_or(No::Refused, No::Lost))
+                });
+                let bytes = model_file::load(&fetch, &dir, &name, &stop).map_err(|e| match e {
+                    No::Refused => avatar_file::REFUSED.to_string(),
+                    No::Lost(e) => e,
+                })?;
                 let avatar = Avatar::load(&bytes).map_err(|e| format!("模型讀不了：{e}"))?;
                 let h = fine();
                 let gpu = canvas(&avatar, h).map_err(|e| format!("GPU 起不來：{e}"))?;

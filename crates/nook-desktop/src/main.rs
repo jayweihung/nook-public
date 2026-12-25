@@ -627,7 +627,7 @@ impl Root {
             Ok("whatsnew") => root.open_whats_new(cx),
             Ok("media") => root.go(Section::Media, cx),
             Ok("hot") => root.go(Section::Hot, cx),
-            Ok("llm") => root.go(Section::Llm, cx),
+            Ok(s) if s.starts_with("llm") => root.go(Section::Llm, cx),
             Ok(s) if s.starts_with("chip") => root.go(Section::Chip, cx),
             Ok(s) if s.starts_with("classroom") => root.go(Section::Classroom, cx),
             _ => {}

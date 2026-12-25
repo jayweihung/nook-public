@@ -730,6 +730,35 @@ fn on_off(on: bool) -> &'static str {
     }
 }
 
+/// 讀進來的模型的一項設定，名詞跟設計台的旋鈕一樣
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Setting {
+    pub name: &'static str,
+    pub plain: &'static str,
+    pub value: String,
+}
+
+/// 跑自己的模型時列的設定：跑得動的那幾項。MoE、MLA、滑動窗這些跑不了的讀檔時就擋了，一定是關的；
+/// 權重精度、KV 精度、訓練那幾項跟往前算無關，不列
+pub fn settings(c: &Config) -> Vec<Setting> {
+    use Dial::*;
+    [
+        Layers, Width, Heads, Kv, Pos, Ffn, Ffw, Context, Vocab, Tie, Norm, Bias,
+    ]
+    .into_iter()
+    .map(|d| Setting {
+        name: d.name(),
+        plain: d.plain(),
+        value: if d == Vocab {
+            comma(c.vocab.into())
+        } else {
+            let (all, at) = d.options(c);
+            all[at].clone()
+        },
+    })
+    .collect()
+}
+
 /// 畫面上的一個旋鈕
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Knob {
@@ -900,6 +929,19 @@ impl Desk {
         if let Some(p) = PRESETS.get(i) {
             (self.start, self.now, self.good) = (i, p.config, p.config);
         }
+    }
+
+    /// 照匯出的 nook-llm 設定擺好（學習路每站的起點，#1195）：就是哪個起點就換到那個起點；
+    /// 不是的話起點不動、旋鈕照它，看得出跟起點差在哪。讀不懂的不動，回原因
+    pub fn open(&mut self, v: &Value) -> Result<(), String> {
+        let c = Config::import(v)?;
+        // 多卡那幾項沒匯出，比匯出來的那份
+        let same = c.export();
+        match PRESETS.iter().position(|p| p.config.export() == same) {
+            Some(i) => self.begin(i),
+            None => (self.now, self.good) = (c, c),
+        }
+        Ok(())
     }
 
     /// 回到現在這個起點
@@ -2236,7 +2278,7 @@ fn trade(c: &Config, base: &Config) -> (Vec<String>, Vec<String>) {
 }
 
 /// 1,234,567
-fn comma(n: u128) -> String {
+pub(super) fn comma(n: u128) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() * 4 / 3);
     for (i, c) in s.chars().enumerate() {
@@ -2249,7 +2291,7 @@ fn comma(n: u128) -> String {
 }
 
 /// 三位有效數字，後面的 0 不寫；上千的只留整數
-fn short(v: f64) -> String {
+pub(super) fn short(v: f64) -> String {
     if !v.is_finite() {
         return "∞".into();
     }
@@ -2340,7 +2382,7 @@ fn sci(v: f64) -> String {
 }
 
 /// 0.42 秒、35 毫秒、3.2 分
-fn secs(s: f64) -> String {
+pub(super) fn secs(s: f64) -> String {
     match s {
         s if s < 1e-3 => format!("{} 微秒", short(s * 1e6)),
         s if s < 1. => format!("{} 毫秒", short(s * 1e3)),
@@ -2350,7 +2392,7 @@ fn secs(s: f64) -> String {
     }
 }
 
-fn bytes(n: u128) -> String {
+pub(super) fn bytes(n: u128) -> String {
     const UNITS: [&str; 6] = ["bytes", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let (mut v, mut u) = (n as f64, 0);
     while v >= 999.5 && u + 1 < UNITS.len() {
@@ -2360,7 +2402,7 @@ fn bytes(n: u128) -> String {
     format!("{} {}", short(v), UNITS[u])
 }
 
-fn percent(share: f64) -> String {
+pub(super) fn percent(share: f64) -> String {
     match share * 100. {
         0. => "0%".into(),
         p if p < 0.1 => "不到 0.1%".into(),
@@ -2851,6 +2893,21 @@ mod tests {
         let keys: Vec<&String> = j.as_object().unwrap().keys().collect();
         assert_eq!(keys.len(), 26);
         assert!(keys.iter().all(|k| EXPORT_KEYS.contains(&k.as_str())));
+    }
+
+    #[test]
+    fn open_lands_on_the_preset_or_keeps_the_start() {
+        let mut d = Desk::default();
+        let v = |c: &Config| serde_json::from_str::<Value>(&c.export()).unwrap();
+        d.open(&v(&PRESETS[0].config)).unwrap();
+        assert_eq!((d.start, d.changed()), (0, false));
+        let mut c = PRESETS[2].config;
+        c.layers += 2;
+        d.open(&v(&c)).unwrap();
+        assert_eq!((d.start, d.changed(), d.now.layers), (0, true, c.layers));
+        let was = d.clone();
+        assert!(d.open(&json!({"n_layers": 1})).is_err());
+        assert_eq!(d, was, "讀不懂的不動");
     }
 
     fn back(c: &Config) -> Result<Config, String> {
