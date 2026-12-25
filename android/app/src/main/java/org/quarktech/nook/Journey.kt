@@ -211,7 +211,7 @@ internal class Journey(
         // LLM 那條：設計台已經擺成這站的起點，這站要看的那塊數字
         st.optJSONObject("look")?.let { l -> desk?.invoke(l) }?.let { box ->
             head("看設計台這裡")
-            put(text("設計台已經擺成這站的起點；回設計台撥一撥，這裡的數字跟著變", 13f, col(R.color.muted)), 4)
+            put(text("設計台照這站的起點擺好了；回設計台撥一撥，這裡的數字跟著變，撥過的再進來還在", 13f, col(R.color.muted)), 4)
             put(box, 8)
             put(act.soft("回設計台撥撥看") { back() }, 6, WRAP_CONTENT)
         }

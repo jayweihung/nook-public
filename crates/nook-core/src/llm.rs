@@ -23,7 +23,7 @@ pub use desk::{
 };
 
 /// 位置編碼
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Pos {
     /// 每個位置學一排數字
     Learned,
@@ -33,7 +33,7 @@ pub enum Pos {
 }
 
 /// 前饋種類
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Ffn {
     Gelu,
     SwiGlu,
@@ -52,7 +52,7 @@ impl Ffn {
 }
 
 /// 前饋寬度
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Ffw {
     /// 照種類：GELU、ReLU² 是四倍；SwiGLU 是三分之八倍再往上湊整
     Auto,
@@ -61,7 +61,7 @@ pub enum Ffw {
 }
 
 /// 正規化種類
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Norm {
     /// RMSNorm：每格一個縮放
     Rms,
@@ -83,7 +83,7 @@ impl Norm {
 }
 
 /// 訓練怎麼跑：只影響訓練和多卡那幾個數字，不改模型
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Train {
     /// 訓練幾百萬個 token；0 是照 Chinchilla 的 20 × 參數
     pub mtokens: u32,
@@ -100,7 +100,7 @@ pub struct Train {
     pub zero: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Config {
     pub layers: u32,
     pub width: u32,

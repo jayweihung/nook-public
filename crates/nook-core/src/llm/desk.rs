@@ -1,7 +1,7 @@
 //! 設計台：起點、旋鈕、寫在畫面上的字。兩邊的畫面照 [`View`] 畫，不自己算、不自己湊字。
 //! 名詞直接寫技術的（d_model、n_kv_heads、FLOPs/token…），旁邊一句短白話。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::deep::{Bound, Cards, Roof, CHINCHILLA};
@@ -102,7 +102,7 @@ pub const PRESETS: [Preset; 7] = [
     Preset {
         key: "teller",
         name: "迷你說書人",
-        note: "26 萬個參數，只讀過小朋友的故事，已經寫得出短句",
+        note: "只讀過小朋友的故事，已經寫得出短句",
         config: Config {
             layers: 5,
             width: 64,
@@ -909,6 +909,12 @@ pub struct Desk {
     good: Config,
     /// 釘住拿來並排比的：名字、設定。只在記憶體裡
     pin: Option<(String, Config)>,
+    /// 學習路上次擺的那一站的起點（[`Desk::enter`]）；換起點、回到起點就清掉
+    entered: Option<Config>,
+}
+
+fn desk_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("llm").join("desk.json")
 }
 
 impl Default for Desk {
@@ -919,6 +925,7 @@ impl Default for Desk {
             now: c,
             good: c,
             pin: None,
+            entered: None,
         }
     }
 }
@@ -928,6 +935,7 @@ impl Desk {
     pub fn begin(&mut self, i: usize) {
         if let Some(p) = PRESETS.get(i) {
             (self.start, self.now, self.good) = (i, p.config, p.config);
+            self.entered = None;
         }
     }
 
@@ -940,6 +948,16 @@ impl Desk {
         match PRESETS.iter().position(|p| p.config.export() == same) {
             Some(i) => self.begin(i),
             None => (self.now, self.good) = (c, c),
+        }
+        Ok(())
+    }
+
+    /// 進學習路的一站：擺成那站的起點；再進同一站（中間沒換起點）留著撥過的
+    pub fn enter(&mut self, v: &Value) -> Result<(), String> {
+        let c = Config::import(v)?;
+        if self.entered != Some(c) {
+            self.open(v)?;
+            self.entered = Some(c);
         }
         Ok(())
     }
@@ -1004,6 +1022,45 @@ impl Desk {
     /// 旋鈕現在擺的這份；設定不能用（畫面照上一份可以用的畫）是 None
     pub fn current(&self) -> Option<Config> {
         self.now.check().is_ok().then_some(self.now)
+    }
+
+    /// 撥到哪記在這台：關掉 App 再開還是同一個起點、同一份旋鈕（`<eda 資料夾>/llm/desk.json`，登出跟晶片的下載一起刪）。
+    /// 整份記，不走匯出的格式（那份沒有多卡的幾項）；存不了就算了
+    pub fn store(&self, dir: &std::path::Path) {
+        let p = desk_path(dir);
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let v = json!({
+            "start": PRESETS[self.start].key,
+            "now": self.now,
+            "good": self.good,
+            "entered": self.entered,
+        });
+        let _ = std::fs::write(p, v.to_string());
+    }
+
+    /// 上次記的；沒記過、讀不懂就是一開始那樣
+    pub fn stored(dir: &std::path::Path) -> Desk {
+        let mut d = Desk::default();
+        let Some(v) = std::fs::read(desk_path(dir))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        else {
+            return d;
+        };
+        let key = v.get("start").and_then(Value::as_str);
+        if let Some(i) = PRESETS.iter().position(|p| Some(p.key) == key) {
+            d.begin(i);
+        }
+        let read = |k: &str| v.get(k).and_then(|c| Config::deserialize(c).ok());
+        if let (Some(now), Some(good)) = (read("now"), read("good")) {
+            if good.check().is_ok() {
+                (d.now, d.good) = (now, good);
+                d.entered = read("entered");
+            }
+        }
+        d
     }
 
     fn bad(&self) -> Option<Bad> {
@@ -2693,6 +2750,86 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn 每個起點每個旋鈕_撥過的關掉再開都在() {
+        let dir = std::env::temp_dir().join(format!("nook-desk-dials-{}", std::process::id()));
+        let (mut n, mut lost) = (0, vec![]);
+        for (start, p) in PRESETS.iter().enumerate() {
+            for (k, dial) in DIALS.iter().enumerate() {
+                let mut d = Desk::default();
+                d.begin(start);
+                for i in 0..dial.options(&d.now).0.len() {
+                    d.begin(start);
+                    d.set(k, i);
+                    d.store(&dir);
+                    n += 1;
+                    if Desk::stored(&dir) != d {
+                        lost.push((p.key, dial.name(), i));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(n > 1000, "{n}");
+        assert!(
+            lost.is_empty(),
+            "掉了 {}：{:?}",
+            lost.len(),
+            &lost[..lost.len().min(9)]
+        );
+    }
+
+    #[test]
+    fn 再進同一站_撥過的留著() {
+        let station = PRESETS[0].config.export_value();
+        let layers = DIALS.iter().position(|x| x.name() == "n_layers").unwrap();
+        let mut d = Desk::default();
+        d.enter(&station).unwrap();
+        assert!(d.set(layers, 0));
+        let turned = d.now;
+        d.enter(&station).unwrap();
+        assert_eq!(d.now, turned);
+        // 關掉再開也一樣
+        let dir = std::env::temp_dir().join(format!("nook-desk-enter-{}", std::process::id()));
+        d.store(&dir);
+        let mut k = Desk::stored(&dir);
+        k.enter(&station).unwrap();
+        assert_eq!(k.now, turned);
+        let _ = std::fs::remove_dir_all(&dir);
+        // 中間換過起點、按過回到起點：重新擺成這站的
+        for leave in [|d: &mut Desk| d.begin(1), |d: &mut Desk| d.reset()] {
+            let mut d = k.clone();
+            leave(&mut d);
+            d.enter(&station).unwrap();
+            assert_eq!(d.now, PRESETS[0].config);
+        }
+    }
+
+    #[test]
+    fn 撥到哪記下來_關掉再開接回() {
+        let dir = std::env::temp_dir().join(format!("nook-desk-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // 沒記過：一開始那樣
+        assert_eq!(Desk::stored(&dir).start, START);
+        let mut d = Desk::default();
+        d.begin(0);
+        d.store(&dir);
+        let k = Desk::stored(&dir);
+        assert_eq!((k.start, k.now, k.changed()), (0, PRESETS[0].config, false));
+        // 起點撥過：起點和旋鈕都接回，看得出改過
+        let mut d = Desk::default();
+        d.begin(1);
+        let layers = DIALS.iter().position(|x| x.name() == "n_layers").unwrap();
+        assert!(d.set(layers, 0));
+        d.store(&dir);
+        let k = Desk::stored(&dir);
+        assert_eq!((k.start, k.now, k.changed()), (1, d.now, true));
+        // 壞掉的檔：一開始那樣
+        std::fs::write(desk_path(&dir), "{").unwrap();
+        assert_eq!(Desk::stored(&dir).start, START);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
 
     fn at(desk: &Desk, k: usize) -> (Vec<String>, usize) {

@@ -28,6 +28,8 @@ use crate::links::safe_id;
 
 pub const FLOW: &str = "train";
 pub const DESIGN: &str = "llm";
+/// 訓練資料（後端現在只有 shakespeare_char 一份）有幾種字：詞表要一樣，不一樣後端會退回。後端多了別的資料要跟著改
+pub const DATA_VOCAB: u32 = 65;
 /// 訓練機的顯示卡記憶體上限（後端照這個擋）
 pub const GPU_BYTES: u128 = 7 << 30;
 /// 按了取消到真的停下，最多大約這麼久：訓練機下一次回報才收得到
@@ -58,6 +60,11 @@ pub fn ready(desk: &Desk) -> Result<Value, String> {
             "模型太大：光是權重和優化器就要 {}，訓練機的顯示卡只有 {}。把層數、寬度或詞表調小再送",
             bytes(least),
             bytes(GPU_BYTES)
+        ));
+    }
+    if c.vocab != DATA_VOCAB {
+        return Err(format!(
+            "詞表要是 {DATA_VOCAB}：訓練資料是莎士比亞的字元，只有 {DATA_VOCAB} 種字。把 vocab_size 撥到 {DATA_VOCAB}，或從「小字母模型」開始"
         ));
     }
     Ok(c.export_value())
@@ -669,7 +676,7 @@ impl Trainer {
         let wait = self.waiting(now);
         let mut v = View {
             tone: Tone::Calm,
-            say: "按「送去訓練」：把左邊旋鈕選的這份設定送到家裡的訓練機，練好可以拿來寫字".into(),
+            say: "按「送去訓練」：把旋鈕選的這份設定送到家裡的訓練機，練好可以拿來寫字".into(),
             busy: self.live.is_some(),
             stopping: false,
             cancel: "取消訓練",
@@ -896,8 +903,11 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
 
+    /// 送得出去的那個起點：詞表跟訓練資料一樣（[`DATA_VOCAB`]）
     fn desk() -> Desk {
-        Desk::default()
+        let mut d = Desk::default();
+        d.begin(PRESETS.iter().position(|p| p.key == "letters").unwrap());
+        d
     }
 
     fn dir(name: &str) -> PathBuf {
@@ -1391,6 +1401,13 @@ mod tests {
         d.set(k, i);
         assert!(d.current().is_none());
         assert!(ready(&d).unwrap_err().starts_with("現在的設定不能用"));
+        // 詞表跟訓練資料不一樣：按之前就說，不用送了才被後端退
+        let d = Desk::default();
+        assert_ne!(d.current().unwrap().vocab, DATA_VOCAB);
+        let e = ready(&d).unwrap_err();
+        assert!(e.starts_with("詞表要是 65"), "{e}");
+        let v = Trainer::new(None).view(&d, Instant::now());
+        assert_eq!((v.send, v.why_not.as_deref()), (false, Some(e.as_str())));
     }
 
     #[test]

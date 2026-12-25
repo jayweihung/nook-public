@@ -60,6 +60,16 @@ pub(crate) struct Llm {
     pub(crate) code: code::Panel,
 }
 
+impl Llm {
+    /// 開 App 時：設計台接回上次撥到哪（登出時跟晶片的下載一起刪）
+    pub(crate) fn stored() -> Llm {
+        Llm {
+            desk: nook_core::eda::dir().map_or_else(Desk::default, |d| Desk::stored(&d)),
+            ..Default::default()
+        }
+    }
+}
+
 enum Dial {
     Slide {
         at: Entity<SliderState>,
@@ -88,15 +98,24 @@ impl Root {
     fn llm_do(&mut self, f: impl FnOnce(&mut Desk), cx: &mut Context<Self>) {
         f(&mut self.llm.desk);
         self.llm.copied = false;
+        self.llm_store();
         cx.notify();
+    }
+
+    /// 設計台撥到哪記在這台，關掉再開接回（[`Desk::store`]）
+    pub(crate) fn llm_store(&self) {
+        if let Some(d) = nook_core::eda::dir() {
+            self.llm.desk.store(&d);
+        }
     }
 
     /// 學習路開了一站：設計台擺成這站的起點（站帶的 nook-llm 設定）；讀不懂的不動
     pub(crate) fn llm_open(&mut self, v: &serde_json::Value) {
         // 開著的課撥到哪先記下來，回那課還是撥過的（#107）
         self.map_hold();
-        if self.llm.desk.open(v).is_ok() {
+        if self.llm.desk.enter(v).is_ok() {
             self.llm.copied = false;
+            self.llm_store();
         }
     }
 
@@ -126,7 +145,7 @@ impl Root {
                 .child(ui::heading("看設計台這裡"))
                 .child(
                     (div().text_size(tx(13.)).text_color(rgb(t.muted)))
-                        .child("旋鈕已經擺成這裡的起點，撥一撥，數字跟著變"),
+                        .child("旋鈕照這裡的起點擺好了，撥一撥，數字跟著變；撥過的再進來還在"),
                 )
                 .child(part.when(v.bad.is_some(), |d| d.opacity(0.4)))
                 .into_any_element(),

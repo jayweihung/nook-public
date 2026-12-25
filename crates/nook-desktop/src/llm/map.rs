@@ -131,6 +131,7 @@ impl Root {
                 r.llm.jr.more = (p.tour.lesson.as_ref()).map_or(vec![], |l| l.labs.clone());
                 if p.tour.place(&mut r.llm.desk) {
                     r.llm.copied = false;
+                    r.llm_store();
                 }
                 cx.notify();
             });

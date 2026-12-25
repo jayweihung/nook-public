@@ -25,6 +25,27 @@ use serde_json::{json, Value};
 use crate::{api, api_err, call, fail, lock, string, text, LATE};
 
 static DESK: LazyLock<Mutex<Desk>> = LazyLock::new(|| Mutex::new(Desk::default()));
+/// 設計台讀過這台記的了沒（eda 資料夾 init 時才有，所以第一次用才讀）
+static DESK_READ: AtomicBool = AtomicBool::new(false);
+
+/// 設計台：第一次用時接回上次撥到哪（同電腦版，[`Desk::stored`]）
+fn desk() -> std::sync::MutexGuard<'static, Desk> {
+    let mut g = lock(&DESK);
+    if !DESK_READ.load(Ordering::SeqCst) {
+        if let Some(d) = crate::chip::dir() {
+            *g = Desk::stored(d);
+            DESK_READ.store(true, Ordering::SeqCst);
+        }
+    }
+    g
+}
+
+/// 撥到哪記在這台，關掉再開接回（[`Desk::store`]）
+fn store(d: &Desk) {
+    if let Some(dir) = crate::chip::dir() {
+        d.store(dir);
+    }
+}
 
 /// 跑自己的模型：讀進來的那個、這次寫的紀錄、停的按鈕
 #[derive(Default)]
@@ -232,7 +253,7 @@ fn act(d: &mut Desk, what: &str, a: i32, b: i32) {
 
 /// 給 Natasha 看的幾行（有送去訓練的那筆，多一行練到哪）
 pub fn seen() -> Vec<String> {
-    let d = lock(&DESK);
+    let d = desk();
     let mut out = d.seen();
     out.extend(lock(&TRAIN).as_ref().and_then(|t| t.tell(&d)));
     out
@@ -282,14 +303,14 @@ fn train_json(t: &Trainer, d: &Desk) -> Value {
 
 /// 現在怎樣（不連網）
 fn train_view() -> Value {
-    let d = lock(&DESK);
+    let d = desk();
     let mut g = lock(&TRAIN);
     train_json(trainer(&mut g), &d)
 }
 
 /// `send`（送旋鈕現在這份）、`stop`（取消）；回的同 [`train_view`]，接著要叫 [`train_step`]
 fn train_do(what: &str) -> Value {
-    let d = lock(&DESK);
+    let d = desk();
     let mut g = lock(&TRAIN);
     let t = trainer(&mut g);
     match what {
@@ -313,7 +334,7 @@ fn train_step() -> Value {
     };
     std::thread::sleep(Duration::from_millis(ms));
     let got = api.eda_train(&want);
-    let d = lock(&DESK);
+    let d = desk();
     let mut g = lock(&TRAIN);
     if TRAIN_LOGIN.load(Ordering::SeqCst) != login {
         return stale();
@@ -361,19 +382,25 @@ fn train_use() -> Value {
 
 /// LLM 學習路開了一站（#1195，同電腦版 llm_open）：設計台擺成那站的起點（站帶的 nook-llm 設定）；讀不懂的不動，回原因
 pub(crate) fn open(v: &Value) -> Result<(), String> {
-    lock(&DESK).open(v)
+    let mut d = desk();
+    d.enter(v)?;
+    store(&d);
+    Ok(())
 }
 
 /// LLM 全圖（#1195，llm_map.rs）：照課擺設計台、記下撥過的
 pub(crate) fn with_desk<R>(f: impl FnOnce(&mut Desk) -> R) -> R {
-    f(&mut lock(&DESK))
+    let mut d = desk();
+    let r = f(&mut d);
+    store(&d);
+    r
 }
 
 /// LLM 學習路這站要看設計台的哪一塊（同電腦版 llm_look），欄位同 llmView 的那幾塊：
 /// params 是總參數那塊 {total,parts}、flops 是 {flops}、kv 是推論那組 {facts}；都帶 kind 和 bad（設定不行，數字是上一份可以用的）。
 /// 不認得的、沒有那組是 null
 pub(crate) fn look(kind: &str) -> Value {
-    let v = lock(&DESK).view();
+    let v = desk().view();
     let mut out = match kind {
         "params" => json!({"total": v.total, "parts": v.parts}),
         "flops" => json!({"flops": v.flops}),
@@ -393,7 +420,7 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_llmView<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
 ) -> jstring {
-    call(env, |_| Ok(text(json(&lock(&DESK)))))
+    call(env, |_| Ok(text(json(&desk()))))
 }
 
 #[no_mangle]
@@ -406,8 +433,12 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_llmDo<'l>(
 ) -> jstring {
     call(env, |env| {
         let what = string(env, &what)?;
-        let mut d = lock(&DESK);
+        let mut d = desk();
         act(&mut d, &what, a, b);
+        // 登出時（new）不寫：記的檔跟晶片的下載一起刪了
+        if what != "new" {
+            store(&d);
+        }
         Ok(text(json(&d)))
     })
 }
@@ -793,7 +824,8 @@ mod tests {
         let _g = crate::test_global();
         crate::test_cache();
         crate::set_token("https://x.org", None).unwrap();
-        act(&mut lock(&DESK), "new", 0, 0);
+        act(&mut desk(), "new", 0, 0);
+        act(&mut desk(), "begin", 0, 0); // 小字母：詞表跟訓練資料一樣才送得出去
         own_do(&LAB, "close", 0, 0, 0);
         let v = train_view();
         assert_eq!(
@@ -868,7 +900,8 @@ mod tests {
         let _g = crate::test_global();
         crate::test_cache();
         crate::set_token("https://x.org", None).unwrap();
-        act(&mut lock(&DESK), "new", 0, 0);
+        act(&mut desk(), "new", 0, 0);
+        act(&mut desk(), "begin", 0, 0); // 小字母：詞表跟訓練資料一樣才送得出去
         let (site, _asked) = serve_train(|line| {
             if line.starts_with("post /api/v1/eda/runs ") {
                 std::thread::sleep(Duration::from_millis(800));

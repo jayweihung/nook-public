@@ -161,7 +161,7 @@ impl Root {
                     .primary()
                     .icon(Lucide::Play)
                     .label("送去訓練")
-                    .tooltip("只送左邊旋鈕選的這份設定（複製 JSON 那份），練好可以拿來寫字")
+                    .tooltip("只送旋鈕選的這份設定（複製 JSON 那份），練好可以拿來寫字")
                     .disabled(!v.send)
                     .on_click(cx.listener(|r, _, _, cx| r.train_send(cx))),
             )

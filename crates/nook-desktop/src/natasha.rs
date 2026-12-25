@@ -2777,8 +2777,10 @@ impl Root {
             // 她連著回的幾則接成一則：要找的是第二則也框這則
             let lit = goto.is_some_and(|g| l.has(g));
             if lit && n.goto_scroll.replace(false) {
-                // 前一則放在最上面：跳到的那則上面看得到前文（「像剛剛講的」）
-                n.scroll.scroll_to_item(kids.saturating_sub(1).max(1));
+                // 前一則放在最上面：跳到的那則上面看得到前文（「像剛剛講的」）。
+                // 不用 scroll_to_item：它只捲到剛好看得到，往下跳時前一則貼在底，跳到的那則落在下面看不到
+                n.scroll
+                    .scroll_to_top_of_item(kids.saturating_sub(1).max(1));
             }
             kids += 1;
             list = list.child(bubble(

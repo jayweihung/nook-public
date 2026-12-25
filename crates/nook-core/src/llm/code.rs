@@ -476,7 +476,7 @@ impl Code {
 
     fn live_say(l: &Live) -> String {
         match l.status.as_str() {
-            "queued" if !l.worker.online => format!("排隊中。{}", l.worker.text()),
+            "queued" if !l.worker.online || l.worker.busy => format!("排隊中。{}", l.worker.text()),
             "queued" => "排隊中，馬上就輪到".into(),
             _ if l.looks >= SLOW => "比平常久，還在跑：跑太久的那個檢查會自己停掉".into(),
             "running" => "在沙箱裡跑…通常幾秒".into(),
@@ -629,6 +629,12 @@ mod tests {
         let (a, ms) = c.ask().unwrap();
         assert_eq!((&a.what, ms), (&What::Look("r1".into()), LOOK_MS.0));
         assert!(c.ask().is_none(), "上一步還沒回來");
+        // 機器忙著時不能說「馬上就輪到」：照後端給的原因講
+        let busy = serde_json::json!({"id": "r1", "status": "queued",
+            "worker": {"online": true, "busy": true, "reason": "主機忙（load 高）"}});
+        assert_eq!(c.got(&a, Ok(got(busy))), None);
+        assert_eq!(c.view().say, "排隊中。模擬機忙：主機忙（load 高）");
+        let (a, _) = c.ask().unwrap();
         assert_eq!(c.got(&a, Ok(got(last))), Some(mode));
         assert!(!c.busy());
     }

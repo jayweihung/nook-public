@@ -359,7 +359,9 @@ impl Play {
                 Tone::Busy,
                 match l.status.as_str() {
                     "running" => "在跑".into(),
-                    "queued" if !l.worker.online => format!("排隊中。{}", l.worker.text()),
+                    "queued" if !l.worker.online || l.worker.busy => {
+                        format!("排隊中。{}", l.worker.text())
+                    }
                     "queued" => "排隊中".into(),
                     _ => "送出去跑".into(),
                 },

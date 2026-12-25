@@ -377,7 +377,7 @@ impl Write {
 
     fn live_say(l: &Live) -> String {
         match l.status.as_str() {
-            "queued" if !l.worker.online => format!("排隊中。{}", l.worker.text()),
+            "queued" if !l.worker.online || l.worker.busy => format!("排隊中。{}", l.worker.text()),
             "queued" => "排隊中，馬上就輪到".into(),
             _ if l.looks >= SLOW => "比平常久，還在跑：最多 30 秒，停不下來會自己停掉".into(),
             "running" => "在編譯、跑測試…通常 3 秒".into(),

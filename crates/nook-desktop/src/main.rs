@@ -570,7 +570,7 @@ impl Root {
             settings: settings::Settings::default(),
             classroom: classroom::Classroom::default(),
             chip: chip::Chip::default(),
-            llm: llm::Llm::default(),
+            llm: llm::Llm::stored(),
             _player_inbox,
             _video_inbox,
             _anim_inbox,
