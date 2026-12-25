@@ -10,7 +10,7 @@ pub use guess::Guess;
 use serde::Deserialize;
 
 use crate::api::lenient;
-use crate::scope::{self, Load, ROWS};
+use crate::scope::{self, Load, Measure};
 
 /// 範例的 `sweep`
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -20,6 +20,8 @@ pub struct Spec {
     pub vdd: f64,
     pub corner: String,
     pub temp_c: f64,
+    /// 電路的種類：`astable` 是會自己跳的（555），量測表換一份；沒寫是邏輯閘、電阻電容那種
+    pub kind: String,
     #[serde(deserialize_with = "lenient")]
     pub knobs: Vec<Knob>,
     #[serde(deserialize_with = "lenient")]
@@ -175,6 +177,11 @@ impl Sweep {
 
     pub fn spec(&self) -> &Spec {
         &self.spec
+    }
+
+    /// 量測表的列：key、名字、怎麼量的
+    pub fn table(&self) -> &'static [(&'static str, &'static str, &'static str)] {
+        scope::rows(&self.spec.kind)
     }
 
     /// 條件一行；電阻電容那種沒有元件、製程的就不寫
@@ -460,18 +467,16 @@ impl Sweep {
         let all = self.range()?;
         let marks = [self.now(), self.before()].into_iter().flatten();
         let m = key.and_then(|k| {
-            (marks.filter_map(|l| l.mark(k)))
-                .map(|m| (m.t0, m.t1))
-                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            (marks.filter_map(|l| l.span(k))).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
         });
         Some(m.map_or(all, |(a, b)| scope::around(a, b, all)))
     }
 
     /// 題目在講的那一項（後端的 `sweep_row`，`rise_ps` 這種）；沒寫、沒量到的照剛打開那樣挑
     pub fn pick(&self, row: &str) -> Option<&'static str> {
-        let row = row.trim_end_matches("_ps");
+        let row = scope::row_key(row);
         let l = self.now()?;
-        (ROWS.iter().map(|r| r.0))
+        (self.table().iter().map(|r| r.0))
             .find(|k| *k == row && l.measure.get(k).is_some())
             .or_else(|| self.first())
     }
@@ -480,7 +485,7 @@ impl Sweep {
     pub fn first(&self) -> Option<&'static str> {
         let l = self.now()?;
         let mark = |k: &'static str| Some((k, l.mark(k)?.t0));
-        (ROWS.iter().filter_map(|r| mark(r.0)))
+        (self.table().iter().filter_map(|r| mark(r.0)))
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|m| m.0)
     }
@@ -509,7 +514,7 @@ impl Sweep {
     pub fn rows(&self) -> Vec<Row> {
         let (now, was) = (self.now(), self.before());
         let text = |l: Option<&Load>, k| l.map(|l| l.measure.text(k)).filter(|s| s != "—");
-        (ROWS.iter())
+        (self.table().iter())
             .filter_map(|&(key, name, how)| {
                 let (a, before) = (text(now, key), text(was, key));
                 (a.is_some() || before.is_some()).then(|| Row {
@@ -549,8 +554,8 @@ impl Sweep {
         let (Some(a), Some(b)) = (self.before(), self.now()) else {
             return turned;
         };
-        let best = (ROWS.iter())
-            .filter(|(k, ..)| !k.starts_with('v'))
+        let best = (self.table().iter())
+            .filter(|(k, ..)| Measure::slow_key(k))
             .filter_map(|(k, name, _)| {
                 let (x, y) = (a.measure.get(k)?, b.measure.get(k)?);
                 (x > 0. && y > 0.).then(|| ((y / x).ln().abs(), *k, *name, y / x))
@@ -580,6 +585,8 @@ impl Sweep {
     pub fn from(&self) -> &'static str {
         if self.here.live.is_some() {
             "中間的值是 App 用充放電的式子算的，式子跟每一格 ngspice 的答案都對過"
+        } else if self.spec.kind == "astable" {
+            "這一格是模擬機用 555 的簡化行為模型先算好的，不是用公式估的"
         } else {
             "這一格是 ngspice 先算好的，不是用公式估的"
         }
@@ -596,7 +603,7 @@ impl Sweep {
             v.join("、")
         };
         let list = |l: &Load| -> String {
-            let v: Vec<String> = (ROWS.iter())
+            let v: Vec<String> = (self.table().iter())
                 .filter(|(k, ..)| l.measure.get(k).is_some())
                 .map(|(k, name, _)| format!("{name} {}", l.measure.text(k)))
                 .collect();
@@ -746,6 +753,62 @@ mod tests {
         assert_eq!(s.win(None), Some((0., 2.)));
     }
 
+    /// PR 6902 的 555（會自己跳，kind astable，36 格，最長 23 ms）
+    fn t555() -> Sweep {
+        let s = include_str!("../tests/data/timer-555.json");
+        Sweep::new(serde_json::from_str(s).unwrap()).unwrap()
+    }
+
+    // mutation：kind 沒讀 → 表是延遲、上升那份，一列都沒有；頻率算成越大越慢 → 「快了」寫成「慢了」
+    #[test]
+    fn 會自己跳的_量測換一份表() {
+        let mut s = t555();
+        assert_eq!(s.spec.runs.len(), 36);
+        assert!(
+            !s.can_guess() && !s.smooth(),
+            "沒有輸入、不是電阻配 fF 電容：不猜、不拖"
+        );
+        assert!(s.from().contains("行為模型"));
+        assert!(s.setup().starts_with("timer555"));
+        let r = s.rows();
+        let names: Vec<&str> = r.iter().map(|r| r.name).collect();
+        assert_eq!(
+            names,
+            [
+                "頻率",
+                "週期",
+                "1 的時間",
+                "0 的時間",
+                "1 占幾成",
+                "第一段 1",
+                "電容最高",
+                "電容最低"
+            ]
+        );
+        let now: Vec<&str> = r.iter().map(|r| r.now.as_str()).collect();
+        assert_eq!(
+            now,
+            ["6.8 kHz", "147 µs", "76.2 µs", "70.9 µs", "51.8%", "121 µs", "3.33 V", "1.67 V"]
+        );
+        assert_eq!(s.pick("freq_hz"), Some("freq"), "題目的 sweep_row 去掉單位");
+        assert_eq!(s.pick("duty_pct"), Some("duty"));
+        let (a, b) = s.win(Some("period")).unwrap();
+        assert!(
+            a < 191728.6 && b > 338850.3 && b - a < 455800.,
+            "看一個 1 加一個 0：{a} {b}"
+        );
+        assert!(s.set(2, 2));
+        assert_eq!(
+            s.say(Some("period")),
+            "電容 10 nF → 100 nF：週期從 147 µs 變 1.47 ms，慢了 10.0 倍"
+        );
+        assert!(s.tell(9999).contains("頻率 680 Hz"));
+        s.show(None, Some(&[2, 3, 2]));
+        assert_eq!(s.range().map(|r| r.1), Some(2.285e7));
+        assert_eq!(scope::time(2.285e7), "22.9 ms");
+        assert_eq!(scope::time(1500.), "1.5 µs");
+    }
+
     /// 正式站那份（ngspice 算的 16 格）
     fn rc() -> Sweep {
         let s = include_str!("../tests/data/rc-charge.json");
@@ -763,7 +826,7 @@ mod tests {
                 .curve(&vals, &s.spec.runs[0].curve, 1.8)
                 .unwrap();
             assert!(l.sound());
-            for (k, ..) in ROWS {
+            for (k, ..) in scope::ROWS {
                 let (a, b) = (l.measure.get(k).unwrap(), r.curve.measure.get(k).unwrap());
                 assert!(
                     (a - b).abs() <= (b * 0.01).max(0.2),

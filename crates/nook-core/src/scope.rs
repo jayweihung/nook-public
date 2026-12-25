@@ -48,6 +48,15 @@ pub struct Measure {
     pub delay_rise_ps: Option<f64>,
     pub vmax: Option<f64>,
     pub vmin: Option<f64>,
+    // 會自己跳的（555，kind astable）：頻率、一個週期、1 和 0 各多久、1 占幾成、通電後第一段 1、電容電壓上下
+    pub freq_hz: Option<f64>,
+    pub period_us: Option<f64>,
+    pub high_us: Option<f64>,
+    pub low_us: Option<f64>,
+    pub duty_pct: Option<f64>,
+    pub first_high_us: Option<f64>,
+    pub c_max: Option<f64>,
+    pub c_min: Option<f64>,
 }
 
 /// 一個量測量的是哪一段
@@ -78,6 +87,39 @@ pub const ROWS: [(&str, &str, &str); 6] = [
     ("vmin", "最低電壓", "輸出掉到最低幾伏特（會比 0 低一點點）"),
 ];
 
+/// 會自己跳的電路（sweep 的 kind 是 astable）的量測表
+pub const ASTABLE: [(&str, &str, &str); 8] = [
+    ("freq", "頻率", "一秒跳幾次（1 加 0 算一次）"),
+    ("period", "週期", "一次 1 加一次 0 共多久"),
+    ("high", "1 的時間", "輸出是 1 多久（電容在充電）"),
+    ("low", "0 的時間", "輸出是 0 多久（電容在放電）"),
+    ("duty", "1 占幾成", "1 的時間除以週期"),
+    (
+        "first_high",
+        "第一段 1",
+        "一通電電容從 0 開始充，第一段 1 比較長",
+    ),
+    ("c_max", "電容最高", "電容充到最高幾伏特（約電源的 2/3）"),
+    ("c_min", "電容最低", "電容放到最低幾伏特（約電源的 1/3）"),
+];
+
+/// 這種電路的量測表：kind 是 astable 的用 [`ASTABLE`]，其他（邏輯閘、電阻電容）用 [`ROWS`]
+pub fn rows(kind: &str) -> &'static [(&'static str, &'static str, &'static str)] {
+    if kind == "astable" {
+        &ASTABLE
+    } else {
+        &ROWS
+    }
+}
+
+/// 後端寫的量測名（題目的 `sweep_row`：`rise_ps`、`freq_hz`）去掉單位，變成表上的 key
+pub fn row_key(name: &str) -> &str {
+    ["_ps", "_us", "_hz", "_pct"]
+        .iter()
+        .find_map(|u| name.strip_suffix(u))
+        .unwrap_or(name)
+}
+
 impl Measure {
     pub(crate) fn get(&self, key: &str) -> Option<f64> {
         match key {
@@ -87,6 +129,14 @@ impl Measure {
             "delay_rise" => self.delay_rise_ps,
             "vmax" => self.vmax,
             "vmin" => self.vmin,
+            "freq" => self.freq_hz,
+            "period" => self.period_us,
+            "high" => self.high_us,
+            "low" => self.low_us,
+            "duty" => self.duty_pct,
+            "first_high" => self.first_high_us,
+            "c_max" => self.c_max,
+            "c_min" => self.c_min,
             _ => None,
         }
         .filter(|v| v.is_finite())
@@ -96,9 +146,50 @@ impl Measure {
     pub fn text(&self, key: &str) -> String {
         match self.get(key) {
             None => "—".into(),
-            Some(v) if key.starts_with('v') => format!("{v:.2} V"),
+            Some(v) if key.starts_with('v') || key.starts_with("c_") => format!("{v:.2} V"),
+            Some(v) if key == "freq" => hz(v),
+            Some(v) if key == "duty" => format!("{v:.1}%"),
+            Some(v) if matches!(key, "period" | "high" | "low" | "first_high") => us(v),
             Some(v) => format!("{v:.1} ps"),
         }
+    }
+
+    /// 時間類的量測：數字越大越慢（拿來寫「慢了幾倍」）；電壓、頻率、比例不算
+    pub fn slow_key(key: &str) -> bool {
+        !(key.starts_with('v') || key.starts_with("c_") || key == "freq" || key == "duty")
+    }
+}
+
+/// 頻率：`6.87 kHz`、`680 Hz`，三位有效數字
+pub fn hz(v: f64) -> String {
+    let (v, u) = match v.abs() {
+        a if a >= 1e6 => (v / 1e6, "MHz"),
+        a if a >= 1e3 => (v / 1e3, "kHz"),
+        _ => (v, "Hz"),
+    };
+    format!("{} {u}", sig3(v))
+}
+
+/// 量到的時間（後端給 µs）：`146 µs`、`1.46 ms`、`850 ns`
+fn us(v: f64) -> String {
+    match v.abs() {
+        a if a < 1. => format!("{} ns", sig3(v * 1e3)),
+        a if a < 1e3 => format!("{} µs", sig3(v)),
+        _ => format!("{} ms", sig3(v / 1e3)),
+    }
+}
+
+/// 三位有效數字，不補多的 0：`146`、`6.87`、`0.25`
+fn sig3(v: f64) -> String {
+    if v == 0. || !v.is_finite() {
+        return format!("{v}");
+    }
+    let d = (2 - v.abs().log10().floor() as i32).max(0) as usize;
+    let s = format!("{v:.d$}");
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
     }
 }
 
@@ -123,6 +214,18 @@ impl Load {
 
     pub fn mark(&self, kind: &str) -> Option<&Mark> {
         self.marks.iter().find(|m| m.kind == kind && m.t1 > m.t0)
+    }
+
+    /// 放大到量的那段：週期、頻率、1 占幾成沒有自己的標記，看一個 1 加一個 0
+    pub fn span(&self, key: &str) -> Option<(f64, f64)> {
+        let one = |k| self.mark(k).map(|m| (m.t0, m.t1));
+        match key {
+            "period" | "freq" | "duty" => {
+                let (a, b) = (one("high")?, one("low")?);
+                Some((a.0.min(b.0), a.1.max(b.1)))
+            }
+            k => one(k),
+        }
     }
 
     /// 負載的名字：`5 fF`
@@ -199,12 +302,13 @@ impl Spice {
     }
 }
 
-/// 時間：不到 1 ns 寫 ps
+/// 時間：不到 1 ns 寫 ps；到 1 µs 以上換 µs、ms（555 一段可以長到幾十 ms）
 pub fn time(ns: f64) -> String {
-    if ns.abs() < 1. {
-        format!("{:.1} ps", ns * 1000.)
-    } else {
-        format!("{ns:.4} ns")
+    match ns.abs() {
+        a if a < 1. => format!("{:.1} ps", ns * 1000.),
+        a if a < 1e3 => format!("{ns:.4} ns"),
+        a if a < 1e6 => format!("{} µs", sig3(ns / 1e3)),
+        _ => format!("{} ms", sig3(ns / 1e6)),
     }
 }
 

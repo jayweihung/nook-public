@@ -1,4 +1,4 @@
-//! 示波器（#936）：輸入、輸出的電壓疊在同一張圖，橫的是時間（ns）、直的是電壓；
+//! 示波器（#936）：輸入、輸出的電壓疊在同一張圖，橫的是時間（資料是 ns，軸照長短寫 ns、µs、ms）、直的是電壓；
 //! 0、一半、電源三條虛線，量測的那段鋪一塊淡底。輸出 qt-chart 的 Prim（CSS 像素、pr=1）。
 //! 只畫：量測後端量好、縮放和讀電壓在 core。
 use qt_chart::render::text::{make_font, TextMeasurer};
@@ -95,6 +95,17 @@ pub fn time_at(win: (f64, f64), w: f64, x: f64) -> Option<f64> {
     (0.0..=1.0)
         .contains(&k)
         .then_some(win.0 + k * (win.1 - win.0))
+}
+
+/// 時間軸用哪個單位（時間都是 ns）：看的這段有多長。回 (單位字, 一個單位是幾 ns)
+fn axis_unit(span_ns: f64) -> (&'static str, f64) {
+    if span_ns >= 2e6 {
+        ("ms", 1e6)
+    } else if span_ns >= 2e3 {
+        ("µs", 1e3)
+    } else {
+        ("ns", 1.)
+    }
 }
 
 /// 刻度間距：1、2、5 × 10^k
@@ -225,16 +236,17 @@ impl Scope {
                 });
             }
         }
-        // 時間刻度
-        let step = tick_step(b - a, plot_w(w));
+        // 時間刻度：照看的這段多長寫 ns、µs、ms（555 一段長到幾十 ms）
+        let (unit, per) = axis_unit(b - a);
+        let step = tick_step((b - a) / per, plot_w(w));
         let digits = (-step.log10().floor()).max(0.0) as usize;
-        let first = (a / step).ceil();
-        for k in 0..((b - a) / step) as usize + 2 {
+        let first = (a / per / step).ceil();
+        for k in 0..((b - a) / per / step) as usize + 2 {
             let t = (first + k as f64) * step;
-            if t > b {
+            if t * per > b {
                 break;
             }
-            let x = x(t);
+            let x = x(t * per);
             out.push(Prim::Rect {
                 x: x - 0.5,
                 y: TOP,
@@ -252,7 +264,7 @@ impl Scope {
                 ));
             }
         }
-        out.push(text("ns".into(), 6.0, h - 6.0, c.muted, TextAlign::Left));
+        out.push(text(unit.into(), 6.0, h - 6.0, c.muted, TextAlign::Left));
         // 0、一半、電源
         for v in [0.0, self.vdd / 2.0, self.vdd] {
             let y = y(v);
@@ -470,6 +482,33 @@ mod tests {
     fn p_y(p: &[Prim]) -> f64 {
         let rev: Vec<Prim> = p.iter().rev().cloned().collect();
         line(&rev)[1].1
+    }
+
+    fn words(p: &[Prim]) -> Vec<String> {
+        (p.iter())
+            .filter_map(|p| match p {
+                Prim::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // mutation：單位寫死 ns → 555 的 23 ms 寫成 23000000 ns；刻度沒除單位 → 字是 5000000
+    #[test]
+    fn 時間軸照長短換單位() {
+        let s = scope(vec![0., 2.3e7], vec![0., 1.8]);
+        let w = words(&s.prims(&look(0., 2.3e7), 500., 300., &C, &FixedWidthMeasurer));
+        assert!(
+            w.contains(&"ms".to_string()) && w.contains(&"10".to_string()),
+            "{w:?}"
+        );
+        let w = words(&s.prims(&look(0., 1.5e4), 500., 300., &C, &FixedWidthMeasurer));
+        assert!(
+            w.contains(&"µs".to_string()) && w.contains(&"10".to_string()),
+            "{w:?}"
+        );
+        let w = words(&s.prims(&look(0., 3.), 500., 300., &C, &FixedWidthMeasurer));
+        assert!(w.contains(&"ns".to_string()), "{w:?}");
     }
 
     #[test]

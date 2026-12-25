@@ -190,10 +190,10 @@ fn scope(p: &Panel) -> Option<(ds::Scope, ds::Look)> {
             .collect(),
         guess: s.drawn(),
     };
-    let band = p.pick.filter(|_| !s.is_guessing()).and_then(|k| l.mark(k));
+    let band = p.pick.filter(|_| !s.is_guessing()).and_then(|k| l.span(k));
     let look = ds::Look {
         win,
-        band: band.map(|m| (m.t0, m.t1)),
+        band,
         ..Default::default()
     };
     Some((view, look))

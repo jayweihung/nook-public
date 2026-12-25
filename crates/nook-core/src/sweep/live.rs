@@ -151,6 +151,7 @@ fn measure(t: &[f64], a: &[f64], y: &[f64], vdd: f64) -> (Measure, Vec<Mark>) {
         delay_fall_ps: ps("delay_fall", id, id.and_then(|x| at(0.5, false, x))),
         vmax: y.iter().copied().reduce(f64::max),
         vmin: y.iter().copied().reduce(f64::min),
+        ..Measure::default()
     };
     (m, marks)
 }
