@@ -225,6 +225,17 @@ mod tests {
         assert_eq!(act2("sweep-off", 0., 0.)["sweep"]["on"], false);
         let src = seen(None, None).unwrap().text.unwrap();
         assert!(src.contains("module inv"), "{src}");
+
+        // 在做動手題時打開：題目收起來，不然關掉曲線又冒出來
+        let labs: Example = serde_json::from_value(json!({
+            "id": "inv", "title": "反相器", "files": [{"name": "inv.v"}],
+            "labs": [{"id": "a", "kind": "predict", "wave": "inv.v", "q": "？", "options": ["會", "不會"]}]
+        }))
+        .unwrap();
+        journey::drill(&labs, None).unwrap();
+        assert!(journey::drill_view("inv", "inv.v").is_object());
+        act2("sweep-on", 0., 0.);
+        assert!(journey::drill_view("inv", "inv.v").is_null());
         forget();
         assert!(lock(&STATE).sweep.is_none());
     }

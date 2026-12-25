@@ -218,14 +218,23 @@ impl SchView {
             });
         }
         let bounds = {
-            let mut b = None;
+            let (mut b, mut words) = (None, None);
             let mut at = 0;
             for (from, to) in skip.iter().copied().chain([(cx.out.len(), cx.out.len())]) {
                 if let Some(r) = Bounds::of(&cx.out[at..from]) {
                     Bounds::add(&mut b, r.x1, r.y1);
                     Bounds::add(&mut b, r.x2, r.y2);
                 }
+                (cx.out[at..from].iter()).for_each(|s| add_words(&mut words, s));
                 at = to;
+            }
+            // 字最多讓四邊各多一成：腳位名字看得到就好，整段的模擬指令、亂寫的大字不會把電路擠成一小塊
+            if let (Some(n), Some(w)) = (b.as_mut(), words) {
+                let more = (n.x2 - n.x1).max(n.y2 - n.y1) * 0.1;
+                n.x1 = n.x1.min(w.x1.max(n.x1 - more));
+                n.y1 = n.y1.min(w.y1.max(n.y1 - more));
+                n.x2 = n.x2.max(w.x2.min(n.x2 + more));
+                n.y2 = n.y2.max(w.y2.min(n.y2 + more));
             }
             // 整張都是標題框時還是要有範圍（也不刪，不然什麼都不剩）
             b.or_else(|| {
@@ -510,11 +519,52 @@ impl Bounds {
                 Shape::Poly { pts, .. } => {
                     pts.iter().for_each(|(x, y)| Bounds::add(&mut b, *x, *y))
                 }
-                // shortcut: 文字只算錨點（core 不知道字型寬度），字常超出圖框一點；要準再由畫面量字補
+                // 文字只算錨點：元件的框照這個點選，字不算。整張圖的範圍另外算字（[`add_words`]）
                 Shape::Text { x, y, .. } => Bounds::add(&mut b, *x, *y),
             }
         }
         b
+    }
+}
+
+/// 整張圖的範圍算進字：放整張時最右邊的腳位名字才不會被切掉。
+/// shortcut: core 不知道字型寬度，一個字當 0.6 個字級寬（中文當 1 個）；要準再由畫面量字補
+fn add_words(b: &mut Option<Bounds>, s: &Shape) {
+    let Shape::Text {
+        x,
+        y,
+        rot,
+        yscale,
+        hcenter,
+        text,
+        ..
+    } = s
+    else {
+        return;
+    };
+    // 同 nook-draw 的字級：xschem 的字高 40、大寫字高是字級的 0.72
+    let px = 40. * yscale / 0.72;
+    let wide = |c: char| if c.is_ascii() { 0.6 } else { 1. };
+    // 原檔換行的分行畫：寬是最長那行，高照行數
+    let row = |l: &str| px * l.chars().map(wide).sum::<f64>();
+    let len = text.lines().map(row).fold(0., f64::max);
+    let rows = text.lines().count().max(1) as f64;
+    // 同 nook-draw 的行距
+    let step = px * 65. / 40. * 0.72;
+    if rot % 2 == 1 {
+        // 直的字畫面上橫著寫、置中（nook-draw 的 sch::upright）：rot 1 往下、rot 3 往上，一組最多抓三行
+        let tall = step * rows.max(3.);
+        let up = match (*hcenter, *rot) {
+            (true, _) => tall / 2.,
+            (_, 1) => 0.,
+            _ => tall,
+        };
+        Bounds::add(b, x - len / 2., y - up);
+        Bounds::add(b, x + len / 2., y - up + tall);
+    } else {
+        let left = if *hcenter { len / 2. } else { 0. };
+        Bounds::add(b, x - left, *y);
+        Bounds::add(b, x - left + len, y + px + step * (rows - 1.));
     }
 }
 
@@ -1344,10 +1394,34 @@ T {Title} 0 -300 0 0 0.4 0.4 {font=Monospace layer=8}
             Some(Bounds {
                 x1: 0.0,
                 y1: -300.0,
-                x2: 115.0,
+                x2: 145.0,
                 y2: 0.0
             })
         );
+    }
+
+    // mutation：範圍不算字 → 最右邊的腳位名字被畫面切掉；不限一成 → 圖上有整段模擬指令時電路縮成一小塊
+    #[test]
+    fn 整張的範圍算進字_最多多一成() {
+        let b = |text: &str, rot: u8, size: f64| {
+            let sch =
+                format!("L 4 0 0 800 400 {{}}\nT {{{text}}} 800 400 {rot} 0 {size} {size} {{}}\n");
+            SchView::parse(&sch, |_| None).unwrap().bounds.unwrap()
+        };
+        let r = b("OUT", 0, 0.2);
+        assert!(r.x2 > 815. && r.x2 < 830., "{r:?}");
+        let r = b("OUT", 1, 0.2);
+        assert!(r.y2 > 430. && r.y2 < 445. && r.y1 == 0., "{r:?}");
+        // 整段指令：寬照最長那行、高照行數（最多一成）
+        let r = b(&"tran 1n 100n\n".repeat(3), 0, 0.2);
+        assert!(
+            r.x2 > 875. && r.x2 <= 880. && r.y2 > 435. && r.y2 < 440.,
+            "{r:?}"
+        );
+        let r = b(&"tran 1n 100n\n".repeat(20), 0, 0.2);
+        assert_eq!(r.y2, 480., "{r:?}");
+        let r = b("OUT", 3, 1e9);
+        assert_eq!((r.x1, r.y1, r.x2), (-80., -80., 880.), "{r:?}");
     }
 
     // mutation：標題框還算進 fit 範圍（電路縮成一小塊）、整張只有標題框時沒範圍 → 紅

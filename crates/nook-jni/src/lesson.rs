@@ -216,10 +216,7 @@ impl Sitting {
             })
             .collect();
         // 最新答完的那題有延伸問題：點了直接問
-        let follow = (h.asks.last())
-            .filter(|a| a.answer.is_some())
-            .map(|a| a.questions.iter().take(3).collect::<Vec<_>>())
-            .unwrap_or_default();
+        let follow = h.asks.last().map(|a| a.follow()).unwrap_or_default();
         let key = hand::slide_key(self.seat.lesson_id(), slide);
         v["hand"] = json!({
             "asks": asks, "follow": follow, "asking": h.asking,

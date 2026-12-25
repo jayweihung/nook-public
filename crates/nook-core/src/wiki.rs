@@ -227,6 +227,39 @@ impl Hit {
     pub fn label(&self) -> &str {
         self.title.as_deref().unwrap_or_else(|| self.target())
     }
+
+    /// 在哪個分類、哪本書底下（「健康 › 聰明睡眠」）；最上層的頁沒有。樹還沒拿到就用路徑上的字
+    pub fn place(&self, pages: Option<&BTreeMap<String, Entry>>) -> Option<String> {
+        let names: Vec<String> = ancestors(norm_slug(self.target()))
+            .into_iter()
+            .map(|a| {
+                pages
+                    .and_then(|ps| ps.get(&a))
+                    .map(|e| e.title.trim())
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| a.rsplit('/').next().unwrap_or(&a))
+                    .to_owned()
+            })
+            .collect();
+        (!names.is_empty()).then(|| names.join(" › "))
+    }
+
+    /// 摘要拿掉 markdown 記號：標題的 `##`、引用的 `>`（兩邊有英數的是比大小，留著）、連結和粗體
+    pub fn excerpt(&self) -> Option<String> {
+        let s = self.snippet.as_deref()?;
+        let words: Vec<&str> = s.split_whitespace().collect();
+        let ascii = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '$');
+        let kept: Vec<&str> = (words.iter().enumerate())
+            .filter(|&(i, w)| {
+                let quote = *w == ">"
+                    && !ascii(i.checked_sub(1).and_then(|p| words[p].chars().last()))
+                    && !ascii(words.get(i + 1).and_then(|n| n.chars().next()));
+                !quote && !(w.len() <= 6 && w.bytes().all(|b| b == b'#'))
+            })
+            .map(|(_, w)| *w)
+            .collect();
+        Some(plain(&kept.join(" "))).filter(|s| !s.is_empty())
+    }
 }
 
 #[derive(Deserialize)]
@@ -2034,6 +2067,46 @@ mod tests {
             ("RSI".to_owned(), Some("財經投資/rsi".to_owned())),
             ("不存在".to_owned(), None),
         ])
+    }
+
+    #[test]
+    fn hit_says_where_and_reads_clean() {
+        let hit = |path: &str, snippet: &str| Hit {
+            path: path.into(),
+            slug: None,
+            title: None,
+            snippet: Some(snippet.into()),
+        };
+        let pages: BTreeMap<String, Entry> =
+            [("health/sleep-smarter", "聰明睡眠"), ("health", " ")]
+                .map(|(k, t)| {
+                    let e = Entry {
+                        title: t.into(),
+                        ..Entry::default()
+                    };
+                    (k.to_owned(), e)
+                })
+                .into();
+        let h = hit("health/sleep-smarter/synthesis.md", "");
+        assert_eq!(h.place(Some(&pages)).unwrap(), "health › 聰明睡眠");
+        assert_eq!(h.place(None).unwrap(), "health › sleep-smarter");
+        // 書自己的首頁寫它在哪個分類，不把自己再寫一次
+        let own = hit("health/sleep-smarter/index.md", "");
+        assert_eq!(own.place(None).unwrap(), "health");
+        assert_eq!(hit("index.md", "").place(None), None);
+
+        let clean = |s: &str| hit("a.md", s).excerpt();
+        assert_eq!(
+            clean("建議。  ## 它不是壞人 > 皮質醇 **已經** 變成話題").unwrap(),
+            "建議。 它不是壞人 皮質醇 已經 變成話題"
+        );
+        assert_eq!(
+            clean("上限 200 毫克 ([英國 NHS](https://www.nhs.uk/preg…").unwrap(),
+            "上限 200 毫克 (英國 NHS"
+        );
+        assert_eq!(clean("當 a > b 時").unwrap(), "當 a > b 時");
+        assert_eq!(clean("C# 和 #標籤").unwrap(), "C# 和 #標籤");
+        assert_eq!(clean("## >"), None);
     }
 
     #[test]

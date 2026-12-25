@@ -4,7 +4,7 @@ use jni::objects::{JClass, JString};
 use jni::sys::jstring;
 use jni::JNIEnv;
 use nook_core::api::ApiError;
-use nook_core::links::{self, Link};
+use nook_core::links::{self, Host, Link};
 use serde_json::{json, Value};
 
 use crate::{api, call, string, text};
@@ -19,7 +19,7 @@ fn pending() -> Value {
     }
 }
 
-/// 設定頁那組：`{"group","rows":[{"id","machine","scopes":[{"text","danger"}],"times","revoke","revokeHelp","note"}],
+/// 設定頁那組：`{"group","hosts":[{"name","summary","rows":[{"id","scopes":[{"text","danger"}],"times","revoke","revokeHelp","note"}]}],
 /// "enroll":{"label","help","url"}|null,"page","log","hide","loading"}`；後端沒有這支（404）是 `{}`。
 /// err 是剛剛中止沒成功、或讀不到的原因；site 是組「允許新機器登記」網址用的
 fn rows_json(got: Result<Option<Vec<Link>>, ApiError>, site: &str) -> Value {
@@ -34,20 +34,25 @@ fn rows_json(got: Result<Option<Vec<Link>>, ApiError>, site: &str) -> Value {
         .and(links::enroll_url(site))
         .map(|url| json!({"label": links::ENROLL_LABEL, "help": links::ENROLL_HELP, "url": url}));
     let rows = rows.unwrap_or_default();
-    let rows: Vec<Value> = rows
-        .iter()
-        .map(|l| {
+    let row = |l: &Link| {
+        json!({
+            "id": l.id, "times": l.times(),
+            "revoke": l.revoke_label(), "revokeHelp": l.revoke_help(),
+            // 機器那筆：鈕旁邊明寫會撤整台
+            "note": l.is_machine().then_some(l.revoke_help()),
+            "scopes": l.scope_lines().iter().map(|s| json!({"text": s.text, "danger": s.danger})).collect::<Vec<_>>(),
+        })
+    };
+    let hosts: Vec<Value> = (Host::group(&rows).iter())
+        .map(|h| {
             json!({
-                "id": l.id, "machine": l.machine, "times": l.times(),
-                "revoke": l.revoke_label(), "revokeHelp": l.revoke_help(),
-                // 機器那筆：鈕旁邊明寫會撤整台
-                "note": l.is_machine().then_some(l.revoke_help()),
-                "scopes": l.scope_lines().iter().map(|s| json!({"text": s.text, "danger": s.danger})).collect::<Vec<_>>(),
+                "name": h.name, "summary": h.summary(),
+                "rows": h.links.iter().map(row).collect::<Vec<_>>(),
             })
         })
         .collect();
     json!({
-        "group": links::GROUP, "rows": rows, "error": err, "enroll": enroll,
+        "group": links::GROUP, "hosts": hosts, "error": err, "enroll": enroll,
         // 中止開網站的連結頁按（Nook 金鑰只讀，資安審查 #6086）
         "page": links::enroll_url(site),
         "log": links::LOG_LABEL, "hide": links::LOG_HIDE, "loading": links::LOG_LOADING,
@@ -101,7 +106,7 @@ mod tests {
         assert_eq!(rows_json(Ok(None), SITE), json!({}));
         // 有這支、還沒有連著的：只放「允許新機器登記」
         let v = rows_json(Ok(Some(vec![])), SITE);
-        assert_eq!(v["rows"], json!([]));
+        assert_eq!(v["hosts"], json!([]));
         assert_eq!(v["enroll"]["url"], "https://www.quarktech.org/links");
         let l: Link = serde_json::from_value(json!({
             "id": "u-1", "status": "active", "machine": "home",
@@ -110,18 +115,18 @@ mod tests {
         .unwrap();
         let v = rows_json(Ok(Some(vec![l])), SITE);
         assert_eq!(
-            v["rows"][0]["scopes"][0],
+            v["hosts"][0]["rows"][0]["scopes"][0],
             json!({"text": "看持股", "danger": true})
         );
-        assert_eq!(v["rows"][0]["times"], "還沒用過");
-        assert_eq!(v["rows"][0]["revoke"], "中止");
+        assert_eq!(v["hosts"][0]["rows"][0]["times"], "還沒用過");
+        assert_eq!(v["hosts"][0]["rows"][0]["revoke"], "中止");
         // 中止開網站的連結頁
         assert_eq!(v["page"], "https://www.quarktech.org/links");
         assert_eq!(v["error"], Value::Null);
         let v = rows_json(Err(ApiError::Http(401)), SITE);
         assert_eq!(
             (
-                v["rows"].as_array().unwrap().len(),
+                v["hosts"].as_array().unwrap().len(),
                 &v["error"],
                 &v["enroll"]
             ),

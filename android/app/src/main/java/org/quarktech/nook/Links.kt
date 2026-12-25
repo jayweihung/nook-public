@@ -20,6 +20,8 @@ internal class Links(private val act: NookActivity) {
     private var pending: JSONObject? = null
     /** 設定頁那組（NativeNook.links 回的）；null 是還沒讀 */
     private var list: JSONObject? = null
+    /** 展開的那台機器：平常一台一列，點了才列它的連結 */
+    private var host: String? = null
     /** 展開紀錄的那筆、它的紀錄（null 是讀取中） */
     private var open: String? = null
     private var log: List<String>? = null
@@ -54,7 +56,7 @@ internal class Links(private val act: NookActivity) {
     fun pause() = act.ui.removeCallbacks(poll)
 
     fun reset() {
-        epoch++; pending = null; list = null; open = null; log = null
+        epoch++; pending = null; list = null; host = null; open = null; log = null
         act.ui.removeCallbacks(poll)
     }
 
@@ -110,31 +112,48 @@ internal class Links(private val act: NookActivity) {
         }
     }
 
+    /** 展開後的一條：能做什麼、時間、看紀錄、中止 */
+    private fun one(r: JSONObject, j: JSONObject): View {
+        val id = r.getString("id")
+        return LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(32), dp(10), dp(12), dp(10))
+            val sc = r.getJSONArray("scopes")
+            for (k in 0 until sc.length()) sc.getJSONObject(k).let { s ->
+                addView(act.text(s.getString("text"), 13f, col(if (s.optBoolean("danger")) R.color.warn else R.color.fg)))
+            }
+            addView(act.text(r.getString("times"), 13f, col(R.color.muted)))
+            if (!r.isNull("note")) addView(act.text(r.getString("note"), 13f, col(R.color.warn)))
+            if (open == id) log?.forEach { addView(act.text(it, 13f, col(R.color.muted))) }
+                ?: addView(act.say("linkLog", j.getString("loading")) { loadLog(id) })
+            addView(LinearLayout(act).apply {
+                gravity = Gravity.END
+                addView(act.button(j.getString(if (open == id) "hide" else "log"), false) { showLog(id) })
+                // 中止在網站的連結頁按（Nook 金鑰只讀）
+                if (!j.isNull("page")) addView(act.button(r.getString("revoke"), false) { go(j.getString("page")) }
+                    .apply { setTextColor(col(R.color.warn)); contentDescription = r.optString("revokeHelp") })
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        }
+    }
+
     /** 設定頁「連結」那組：組名和每一列（最後是「允許新機器登記」）；後端沒有這支是 null，整組不畫 */
     fun rows(): Pair<String, List<View>>? {
         val j = list ?: return null
-        val rows = j.optJSONArray("rows") ?: return null
-        val views = (0 until rows.length()).map { i ->
-            val r = rows.getJSONObject(i); val id = r.getString("id")
-            LinearLayout(act).apply {
-                orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(10), dp(12), dp(10))
-                addView(act.text(r.getString("machine"), 16f, col(R.color.fg)))
-                val sc = r.getJSONArray("scopes")
-                for (k in 0 until sc.length()) sc.getJSONObject(k).let { s ->
-                    addView(act.text(s.getString("text"), 13f, col(if (s.optBoolean("danger")) R.color.warn else R.color.fg)))
-                }
-                addView(act.text(r.getString("times"), 13f, col(R.color.muted)))
-                if (!r.isNull("note")) addView(act.text(r.getString("note"), 13f, col(R.color.warn)))
-                if (open == id) log?.forEach { addView(act.text(it, 13f, col(R.color.muted))) }
-                    ?: addView(act.say("linkLog", j.getString("loading")) { loadLog(id) })
+        val hosts = j.optJSONArray("hosts") ?: return null
+        val views = (0 until hosts.length()).flatMap { i ->
+            val h = hosts.getJSONObject(i); val name = h.getString("name"); val on = host == name
+            val rows = h.getJSONArray("rows")
+            val flip = { host = if (on) null else name; open = null; act.render() }
+            val head = LinearLayout(act).apply {
+                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(10), dp(12), dp(10))
                 addView(LinearLayout(act).apply {
-                    gravity = Gravity.END
-                    addView(act.button(j.getString(if (open == id) "hide" else "log"), false) { showLog(id) })
-                    // 中止在網站的連結頁按（Nook 金鑰只讀）
-                    if (!j.isNull("page")) addView(act.button(r.getString("revoke"), false) { go(j.getString("page")) }
-                        .apply { setTextColor(col(R.color.warn)); contentDescription = r.optString("revokeHelp") })
-                }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+                    orientation = LinearLayout.VERTICAL
+                    addView(act.text(name, 16f, col(R.color.fg)))
+                    addView(act.text(h.getString("summary"), 13f, col(R.color.muted)))
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dp(12) })
+                addView(act.button(if (on) "收起" else "看連結", false) { flip() }.apply { contentDescription = if (on) "收起 $name 的連結" else "看 $name 的連結" })
+                setOnClickListener { flip() }
             }
+            listOf(head) + if (on) (0 until rows.length()).map { one(rows.getJSONObject(it), j) } else emptyList()
         }
         val err = j.optString("error").takeIf { !j.isNull("error") && it.isNotEmpty() }
         // 允許新機器登記：開網站那頁（網址 nook-core 組好、核過是本站），Passkey 在那頁按

@@ -280,6 +280,14 @@ pub fn status_words(s: &AskStatus, now_ms: i64) -> String {
 }
 
 impl Ask {
+    /// 答完可以點著問的延伸問題：鈕上不排 markdown，拿掉反引號這些記號
+    pub fn follow(&self) -> Vec<String> {
+        let l = self.answer.as_ref().map(|_| self.questions.iter().take(3));
+        (l.into_iter().flatten())
+            .map(|q| crate::wiki::plain(q))
+            .collect()
+    }
+
     /// 這一題下面寫的字：答案、錯誤、正在盯的進度、不盯了
     pub fn words(&self, now_ms: i64) -> String {
         if let Some(a) = self.answer.as_ref().filter(|a| !a.is_empty()) {
@@ -796,6 +804,19 @@ mod tests {
         h.open("1:b".into());
         h.loaded("1:b", Vec::new());
         assert_eq!(h.past_line(), Some("這張還沒問過"));
+    }
+
+    #[test]
+    fn 延伸問題的鈕_答完才有_不露記號() {
+        let mut a = Ask {
+            questions: ["`is_mt76()` 認**哪個**？", "二", "三", "四"]
+                .map(Into::into)
+                .into(),
+            ..Ask::default()
+        };
+        assert!(a.follow().is_empty());
+        a.answer = Some("好".into());
+        assert_eq!(a.follow(), ["is_mt76() 認哪個？", "二", "三"]);
     }
 
     #[test]

@@ -256,14 +256,16 @@ impl Sweep {
         match best {
             None => turned,
             Some((d, ..)) if d < 0.01 => format!("{turned}：快慢幾乎沒變"),
-            Some((_, k, name, r)) => format!(
+            Some((d, k, name, r)) => format!(
                 "{turned}：{name}從 {} 變 {}，{}",
                 a.measure.text(k),
                 b.measure.text(k),
-                if r > 1. {
-                    format!("慢了 {r:.1} 倍")
-                } else {
-                    format!("快了 {:.1} 倍", 1. / r)
+                match (r > 1., d < 0.18) {
+                    // 差不到兩成寫幾倍會變「1.0 倍」，改寫百分比
+                    (true, true) => format!("慢了 {:.0}%", (r - 1.) * 100.),
+                    (true, _) => format!("慢了 {r:.1} 倍"),
+                    (_, true) => format!("快了 {:.0}%", (1. / r - 1.) * 100.),
+                    _ => format!("快了 {:.1} 倍", 1. / r),
                 }
             ),
         }
@@ -367,6 +369,22 @@ mod tests {
         );
         assert!(s.set(1, 0));
         assert!(s.say(None).ends_with("快慢幾乎沒變"));
+        // 差一點點寫百分比，不寫「1.0 倍」
+        for (from, to, want) in [
+            (14.8, 15.5, "慢了 5%"),
+            (15.5, 14.8, "快了 5%"),
+            (10., 12., "慢了 1.2 倍"),
+        ] {
+            let mut s = sweep();
+            for (i, ps) in [(1, from), (2, to)] {
+                let r = json!({"at": [i, 0], "t": [0, 1], "signals": [], "measure": {"delay_fall_ps": ps}});
+                let l: Load = serde_json::from_value(r).unwrap();
+                let old = s.spec.runs.iter_mut().find(|r| r.at == [i, 0]).unwrap();
+                old.curve.measure = l.measure;
+            }
+            assert!(s.set(0, 2));
+            assert!(s.say(None).ends_with(want), "{}", s.say(None));
+        }
     }
 
     // mutation：只看現在這條的那段 → 上一條比較慢的那段跑出畫面

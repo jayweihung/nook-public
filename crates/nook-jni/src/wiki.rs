@@ -1067,15 +1067,24 @@ pub fn tick(scroll: f32, height: f32, active: bool, seen: bool, hold: bool) -> V
     json!({})
 }
 
-/// 搜尋：`{"hits":[{"slug","label","snippet"}]}`
+/// 搜尋：`{"hits":[{"slug","label","place","snippet"}]}`（place 是在哪個分類、哪本書底下）
 pub fn search(q: &str) -> Value {
     match api().and_then(|a| a.wiki_search(q)) {
-        Ok(hits) => json!({
-            "hits": hits
-                .iter()
-                .map(|h| json!({ "slug": h.target(), "label": h.label(), "snippet": h.snippet }))
-                .collect::<Vec<_>>()
-        }),
+        Ok(hits) => {
+            let site = old_site().ok();
+            let pages = site.as_ref().map(|s| &s.index.pages);
+            json!({
+                "hits": hits
+                    .iter()
+                    .map(|h| json!({
+                        "slug": h.target(),
+                        "label": h.label(),
+                        "place": h.place(pages),
+                        "snippet": h.excerpt(),
+                    }))
+                    .collect::<Vec<_>>()
+            })
+        }
         Err(e) => api_err(e),
     }
 }

@@ -439,6 +439,18 @@ impl Player {
         self.rough = (top.item_ix..=i).any(|q| self.lines.bounds_for_item(q).is_none());
     }
 
+    /// 停著時也標亮、捲到目前那句（從連結開到 2:19、接上次的位置、拉進度條）；有動到就要重畫。
+    /// 跟著過的那句不再拉，使用者停著時可以捲到別處看
+    fn follow_still(&mut self) -> bool {
+        let cur = media::cue_at(&self.cues, self.now());
+        let was = (self.cur, self.at_line, self.placed);
+        self.cur = cur;
+        if let Some(i) = cur {
+            self.follow(i);
+        }
+        was != (self.cur, self.at_line, self.placed)
+    }
+
     fn dur_s(&self) -> Option<f64> {
         self.dur_ms
             .map(|d| d as f64 / 1000.)
@@ -1253,9 +1265,15 @@ impl Root {
     /// 每 1/30 秒：循環到尾巴跳回去；換句了就重畫、捲到那句，不然每 1/4 秒重畫一次時間
     fn media_tick(&mut self, cx: &mut Context<Self>) {
         let shadow = self.media.shadow;
-        let Some(p) = self.media.player.as_mut().filter(|p| p.playing) else {
+        let Some(p) = self.media.player.as_mut() else {
             return;
         };
+        if !p.playing {
+            if self.section == Section::Media && p.follow_still() {
+                cx.notify();
+            }
+            return;
+        }
         let mut js = None;
         if let Some(b) = p.lp.back(&p.cues, p.now()) {
             p.set(b);
@@ -3119,6 +3137,16 @@ impl Root {
                     }
                 })
             })
+            // 觸控板輕點：按下和放開在同一次重畫之前，下面整個視窗的那支還沒裝上
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|r, _: &MouseUpEvent, _, cx| {
+                    if let Some(ms) = r.media.player.as_mut().and_then(|p| p.scrub.take()) {
+                        r.seek_to(ms);
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .relative()

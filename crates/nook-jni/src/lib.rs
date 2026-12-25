@@ -1302,6 +1302,16 @@ pub(crate) fn test_global() -> MutexGuard<'static, ()> {
     G.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 等到假後端收到那一次（固定睡多久，機器忙的時候會還沒送到）
+#[cfg(test)]
+fn wait_for(ok: impl Fn() -> bool) {
+    let from = std::time::Instant::now();
+    while !ok() {
+        assert!(from.elapsed().as_secs() < 20, "等不到");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// 書的快取只開得了一次：測試共用一個資料夾。多一層 books：熱門的 trend.json 放在它旁邊
 #[cfg(test)]
 pub(crate) fn test_cache() -> std::path::PathBuf {
@@ -1556,7 +1566,7 @@ mod tests {
         let load = || trend::trend_do(&json!({"op": "load"}));
         let first = |v: &Value| v["groups"][0]["rows"][0]["topic"].clone();
         let old = std::thread::spawn(load);
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        wait_for(|| LISTS.load(Ordering::SeqCst) == 1);
         assert_eq!(first(&load()), "新的");
         assert_eq!(first(&old.join().unwrap()), "新的", "晚回來的丟掉");
         set_token("https://x.org", None).unwrap();
@@ -1630,6 +1640,7 @@ mod tests {
     #[test]
     fn 範例清單更新到一半按標題_更新還在() {
         static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+        static SLOW: AtomicU64 = AtomicU64::new(0);
         const NEW: &str = r#"{"examples":[{"id":"n","title":"新","level":"入門"}],"levels":["入門"],"total":1,"counts":{"level":{"入門":1},"source":{}}}"#;
         let _g = test_global();
         test_cache();
@@ -1638,7 +1649,10 @@ mod tests {
                 0,
                 r#"{"examples":[{"id":"o","title":"舊","level":"入門"}],"levels":["入門"],"total":1,"counts":{"level":{"入門":1},"source":{}}}"#,
             ),
-            1 => (500, NEW),
+            1 => {
+                SLOW.fetch_add(1, Ordering::SeqCst);
+                (500, NEW)
+            }
             _ => (0, "壞掉"),
         });
         set_token(&site, Some("k".into())).unwrap();
@@ -1660,7 +1674,7 @@ mod tests {
         again();
         MODE.store(1, Ordering::SeqCst);
         let t = std::thread::spawn(chip::examples);
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        wait_for(|| SLOW.load(Ordering::SeqCst) > 0);
         let shut = chip::level("入門");
         is(&shut, "舊", false, true);
         let new = t.join().unwrap();

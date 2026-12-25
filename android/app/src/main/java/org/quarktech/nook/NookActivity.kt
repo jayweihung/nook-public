@@ -1206,7 +1206,6 @@ class NookActivity : Activity() {
         val low = !wide || settingsTwo // 兩欄時一欄只有半寬
         fun pick(key: String, vararg xs: Pair<String, String>, set: (String) -> Unit) = segments(xs.toList(), key, set)
         versionCard()
-        links.rows()?.let { (name, rows) -> group(name, *rows.toTypedArray()) }
         group("外觀",
             row("深淺色", null, pick(look.getString("mode"), "system" to "系統", "light" to "淺色", "dark" to "深色") { setLook("mode:$it") }, low),
             themes("淺色主題", themeRow(false, keys.getString(1))),
@@ -1229,6 +1228,7 @@ class NookActivity : Activity() {
                     .setPositiveButton("清掉") { _, _ -> JSONObject(NativeNook.savedBooks(true)).let { r -> if (!r.isNull("error")) toast(r.getString("error")) }; render() }
                     .setNegativeButton("不要", null).show()
             }))
+        links.rows()?.let { (name, rows) -> group(name, *rows.toTypedArray()) }
         group("帳號",
             row("已連結 QuarkTech", linkNote ?: "權限有變、或要換帳號時，重新連結換一把新的金鑰", button("重新連結", false) { signIn() }),
             row("登出", "這支手機上的金鑰會刪掉", button("登出", false) {
@@ -1863,13 +1863,14 @@ img{display:none}img.site{display:block;max-width:100%;height:auto;margin:12px 0
 ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 </style>${wikiTop.also { wikiTopIn = it }}</head><body>$body</body></html>"""
 
-    private fun wikiRow(title: String, sub: String?, indent: Int, onClick: () -> Unit) = LinearLayout(this).apply {
+    private fun wikiRow(title: String, sub: String?, indent: Int, place: String? = null, onClick: () -> Unit) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         minimumHeight = dp(48)
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(16 + indent), dp(8), dp(16), dp(8))
         background = ripple(0)
         addView(text(title, 16f, col(R.color.fg)))
+        place?.let { addView(text(it, 12f, col(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }) }
         sub?.let { addView(text(it, 13f, col(R.color.muted)).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }) }
         setOnClickListener { onClick() }
     }
@@ -1938,7 +1939,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             wikiReview -> review.view(head)
             hits != null -> {
                 for (i in 0 until hits.length()) hits.optJSONObject(i)?.let { h ->
-                    head.addView(wikiRow(h.optString("label"), str(h, "snippet"), 0) { openWiki(h.optString("slug"), true) })
+                    head.addView(wikiRow(h.optString("label"), str(h, "snippet"), 0, str(h, "place")) { openWiki(h.optString("slug"), true) })
                 }
                 scrollPage(head)
             }

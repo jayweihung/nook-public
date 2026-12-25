@@ -472,11 +472,11 @@ impl Root {
                                 }),
                         ),
                     )
-                    .children(self.links_group(t, cx))
                     .child(group("外觀").child(self.look_rows(t, cx)))
                     .child(group("大小").child(self.size_rows(t, cx)))
                     .child(group("開啟和通知").child(self.start_rows(t, cx)))
                     .child(group("Natasha").child(self.natasha_rows(t, cx)))
+                    .children(self.links_group(t, cx))
                     .child(group("下載的書").child(card(t).child(self.book_rows(t, cx))))
                     .child(
                         group("快速鍵").child(card(t).py(px(10.)).children(

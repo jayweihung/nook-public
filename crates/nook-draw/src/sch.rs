@@ -2,7 +2,8 @@
 //! 座標是整張圖的座標、y 朝下；螢幕 = 圖 × scale + (ox, oy)。顏色照 xschem 預設：導線、符號、腳位、文字各一色。
 //! 型別跟 core 的 sch.rs 欄位一樣（不互相依賴，桌面那邊 map）。同一類的線合成一條路徑；畫面外的、小到看不見的圖元不畫。
 //! 字高照 xschem.h：FONTHEIGHT（基線上 40）× yscale × 縮放；沒置中的字 (x, y) 是字框上緣，基線在下面一個 FONTHEIGHT。
-//! 已知限制（shortcut）：Prim::Text 不能旋轉，rot 1／3 的字改一字一行直排（字仍是正的）；字寬照系統字型、不是 xschem 的向量字，跟 xschem 的字寬會有出入。
+//! 直的字（rot 1／3，電腦版的 Prim::Text 不能旋轉）改成橫著寫：同一組（名字、值、m=1）照閱讀順序一行一個疊在原本起寫的地方（[`upright`]）。
+//! 已知限制（shortcut）：字寬照系統字型、不是 xschem 的向量字，跟 xschem 的字寬會有出入。
 use qt_chart::render::text::make_font;
 use qt_chart::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
 
@@ -235,6 +236,68 @@ pub fn net_prims(
     out
 }
 
+/// 一行到下一行是字級的幾倍：照 xschem 的（字高 40＋下緣 15＋留白 10），整段指令才不會比原檔長
+const LINE: f64 = (FONTHEIGHT + 15.0 + 10.0) / FONTHEIGHT * CAP;
+/// 同一組直字的欄距最多這麼遠（圖座標）；res.sym 是 12.5
+const COLUMN_GAP: f64 = 40.0;
+
+/// 直字橫著寫要放哪：shapes 的索引 → (中線的圖座標 x, 這一組第幾行的頂端離起寫點幾倍行高)。
+/// 直排時一欄一欄的（名字、值、m=1）在清單裡相鄰、同方向、同一個起寫高度；照閱讀順序疊成幾行：
+/// rot 1 由右到左、往下長，rot 3 由左到右、往上長（字尾在起寫點）
+fn upright(shapes: &[Shape]) -> std::collections::HashMap<usize, (f64, f64)> {
+    let key = |i: usize| match &shapes[i] {
+        Shape::Text {
+            rot: r @ (1 | 3),
+            x,
+            y,
+            hcenter,
+            ..
+        } => Some((*r, *x, *y, *hcenter)),
+        _ => None,
+    };
+    let mut at = std::collections::HashMap::new();
+    let mut i = 0;
+    while i < shapes.len() {
+        let Some((rot, mut x, y, hcenter)) = key(i) else {
+            i += 1;
+            continue;
+        };
+        let mut group = vec![(i, x)];
+        while let Some((r, nx, ny, nh)) = (i + group.len() < shapes.len())
+            .then(|| key(i + group.len()))
+            .flatten()
+        {
+            if r != rot || nh != hcenter || (ny - y).abs() > 0.01 || (nx - x).abs() > COLUMN_GAP {
+                break;
+            }
+            x = nx;
+            group.push((i + group.len(), nx));
+        }
+        i += group.len();
+        group.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if rot == 1 {
+            group.reverse();
+        }
+        let rows = |i: usize| match &shapes[i] {
+            Shape::Text { text, .. } => text.lines().count(),
+            _ => 0,
+        };
+        let n = group.iter().map(|g| rows(g.0)).sum::<usize>() as f64;
+        let mid = group.iter().map(|g| g.1).sum::<f64>() / group.len() as f64;
+        let up = match (hcenter, rot) {
+            (true, _) => n / 2.0,
+            (false, 1) => 0.0,
+            _ => n,
+        };
+        let mut line = 0;
+        for (idx, _) in group {
+            at.insert(idx, (mid, line as f64 - up));
+            line += rows(idx);
+        }
+    }
+    at
+}
+
 /// 畫 w×h 的電路圖。`sel` 是滑鼠停著的元件範圍（圖座標 x1,y1,x2,y2），畫一圈外框
 pub fn prims(
     shapes: &[Shape],
@@ -258,7 +321,8 @@ pub fn prims(
     };
     let mut over: Vec<Prim> = vec![]; // 填色、文字：畫在線的上面或下面都行，放最後
     let font = |px: f64| make_font(px, "sans-serif", None);
-    for sh in shapes {
+    let stacked = upright(shapes);
+    for (at, sh) in shapes.iter().enumerate() {
         match sh {
             Shape::Wire {
                 x1,
@@ -376,7 +440,7 @@ pub fn prims(
                 layer,
                 x,
                 y,
-                rot,
+                rot: _,
                 flip: _,
                 xscale: _,
                 yscale,
@@ -387,66 +451,58 @@ pub fn prims(
                 let asc = FONTHEIGHT * yscale * s;
                 let px = (asc / CAP).min(MAX_TEXT_PX);
                 let (sx, sy) = cam.pt(*x, *y);
-                if !px.is_finite()
-                    || px < MIN_TEXT_PX
-                    || (!matches!(rot, 1 | 3) && clip.out(sx, sy - px, sx, sy + px))
-                    || text.is_empty()
-                {
+                if !px.is_finite() || px < MIN_TEXT_PX || text.is_empty() {
                     continue;
                 }
-                // shortcut: Prim::Text 不能旋轉（gpui 字是 atlas 字形），垂直字（rot 1／3）改一個字一行直排、
-                // 字仍是正的；組合字元會被拆成兩行。qt-chart 能轉字再換掉。
-                // 位置照 xschem 的 text_bbox：rot 1 從原點往下長、字在原點左邊；rot 3 往上長、字尾在原點、
-                // 字在原點右邊。hcenter 沿字串方向置中、vcenter 字欄對齊原點。放反會壓到元件和隔壁的字。
-                if matches!(rot, 1 | 3) {
-                    let chars: Vec<char> = text.chars().collect();
-                    let step = px * 1.1;
-                    let len = step * chars.len() as f64;
-                    let top = match (*hcenter, *rot) {
-                        (true, _) => sy - len / 2.0,
-                        (false, 1) => sy,
-                        _ => sy - len,
-                    };
-                    let half = asc.min(px * CAP) / 2.0;
-                    let col = match (*vcenter, *rot) {
-                        (true, _) => sx,
-                        (false, 1) => sx - half,
-                        _ => sx + half,
-                    };
-                    if clip.out(col - px, top, col + px, top + len) {
+                // 原檔換行的照樣分行（Prim::Text 只畫一行）；(x, first) 是第一行，往下一行加 step
+                let step = px * LINE;
+                let below = asc.min(px * CAP); // 字框上緣到基線
+                let rows = text.lines().count();
+                let (x, first, half, align, baseline) = match stacked.get(&at) {
+                    Some(&(mid, line)) => (
+                        cam.pt(mid, *y).0,
+                        sy + line * step + below,
+                        // 字寬在這裡量不到，抓寬一點，畫面外的才不畫
+                        px * text.chars().count() as f64 / 2.0,
+                        TextAlign::Center,
+                        TextBaseline::Alphabetic,
+                    ),
+                    None => (
+                        sx,
+                        // 沒置中：(x, y) 是字框上緣，Prim 沒有 top 基線，往下推一個字高當字基線
+                        if *vcenter {
+                            sy - step * (rows as f64 - 1.0) / 2.0
+                        } else {
+                            sy + below
+                        },
+                        0.0,
+                        if *hcenter {
+                            TextAlign::Center
+                        } else {
+                            TextAlign::Left
+                        },
+                        if *vcenter {
+                            TextBaseline::Middle
+                        } else {
+                            TextBaseline::Alphabetic
+                        },
+                    ),
+                };
+                for (i, row) in text.lines().enumerate() {
+                    let y = first + i as f64 * step;
+                    if row.is_empty() || clip.out(x - half, y - px, x + half, y + px) {
                         continue;
                     }
-                    for (i, ch) in chars.iter().enumerate() {
-                        over.push(Prim::Text {
-                            text: ch.to_string(),
-                            x: col,
-                            y: top + step * (i as f64 + 0.8),
-                            font: font(px),
-                            color: css(layer_color(*layer, c)),
-                            align: TextAlign::Center,
-                            baseline: TextBaseline::Alphabetic,
-                        });
-                    }
-                    continue;
+                    over.push(Prim::Text {
+                        text: row.to_string(),
+                        x,
+                        y,
+                        font: font(px),
+                        color: css(layer_color(*layer, c)),
+                        align,
+                        baseline,
+                    });
                 }
-                over.push(Prim::Text {
-                    text: text.clone(),
-                    x: sx,
-                    // 沒置中：(x, y) 是字框上緣，Prim 沒有 top 基線，往下推一個字高當字基線
-                    y: if *vcenter { sy } else { sy + asc.min(px * CAP) },
-                    font: font(px),
-                    color: css(layer_color(*layer, c)),
-                    align: if *hcenter {
-                        TextAlign::Center
-                    } else {
-                        TextAlign::Left
-                    },
-                    baseline: if *vcenter {
-                        TextBaseline::Middle
-                    } else {
-                        TextBaseline::Alphabetic
-                    },
-                });
             }
         }
     }
@@ -629,39 +685,84 @@ mod tests {
         assert!(net_prims(&shapes, &[99], &CAM, 400.0, 300.0, 0).is_empty());
     }
 
-    // mutation：rot 1／3 仍畫成水平一整串、方向放反（rot 1 要往下、在原點左邊；rot 3 往上、在右邊）→ 紅
+    // mutation：換行的字整段當一行、行距亂給、起寫點捲出畫面就整段不見、置中只放第一行 → 紅
     #[test]
-    fn vertical_text_stacks() {
-        let t = |rot| Shape::Text {
+    fn multiline_text_draws_each_line() {
+        let t = |y, vcenter| Shape::Text {
             layer: TEXT_LAYER,
-            x: 0.0,
-            y: 100.0,
-            rot,
+            x: 10.0,
+            y,
+            rot: 0,
             flip: false,
             xscale: 0.4,
             yscale: 0.4,
             hcenter: false,
-            vcenter: false,
-            text: "AB".into(),
+            vcenter,
+            text: ".tran 1n\r\n\n.save all\n".into(),
         };
-        let at = |rot| -> Vec<(f64, f64)> {
-            prims(&[t(rot)], &CAM, 400.0, 300.0, &C, None)
+        let at = |s: Shape| -> Vec<(String, f64)> {
+            prims(&[s], &CAM, 800.0, 600.0, &C, None)
                 .iter()
                 .filter_map(|p| match p {
-                    Prim::Text { x, y, text, .. } if text.len() == 1 => Some((*x, *y)),
+                    Prim::Text { y, text, .. } => Some((text.clone(), *y)),
                     _ => None,
                 })
                 .collect()
         };
-        let (r1, r3) = (at(1), at(3));
-        let (ax, ay) = CAM.pt(0.0, 100.0);
-        assert_eq!((r1.len(), r3.len()), (2, 2), "一字一行");
-        assert!(r1[0].1 < r1[1].1 && r3[0].1 < r3[1].1, "字頭在上");
-        // 字基線在字框下緣附近，第一個字的基線仍在原點下面
-        assert!(r1[0].1 > ay && r3[1].1 <= ay, "rot 1 往下長、rot 3 往上長");
-        assert!(
-            r1[0].0 < ax && r3[0].0 > ax,
-            "rot 1 在原點左邊、rot 3 在右邊"
+        let step = 65.0 * 0.4 * CAM.scale;
+        let top = at(t(100.0, false));
+        assert_eq!(
+            top.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(),
+            [".tran 1n", ".save all"]
+        );
+        assert!((top[1].1 - top[0].1 - 2.0 * step).abs() < 1e-9, "{top:?}");
+        let mid = at(t(100.0, true));
+        assert!(((mid[0].1 + mid[1].1) / 2.0 - CAM.pt(0.0, 100.0).1).abs() < 1e-9);
+        // 起寫點在畫面上面外面，第三行還看得到
+        let cut = at(t(-CAM.oy / CAM.scale - 2.0 * step / CAM.scale, false));
+        assert_eq!(cut.len(), 1, "{cut:?}");
+        assert_eq!(cut[0].0, ".save all");
+    }
+
+    // mutation：直字又拆成一字一行、三欄的閱讀順序排反、rot 3 往下長、不相干的兩個字被併成一組 → 紅
+    #[test]
+    fn vertical_text_reads_sideways() {
+        let t = |rot, x, text: &str| Shape::Text {
+            layer: TEXT_LAYER,
+            x,
+            y: 100.0,
+            rot,
+            flip: false,
+            xscale: 0.2,
+            yscale: 0.2,
+            hcenter: false,
+            vcenter: false,
+            text: text.into(),
+        };
+        let at = |shapes: &[Shape]| -> Vec<(String, f64, f64)> {
+            prims(shapes, &CAM, 800.0, 600.0, &C, None)
+                .iter()
+                .filter_map(|p| match p {
+                    Prim::Text { x, y, text, .. } => Some((text.clone(), *x, *y)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let (ax, ay) = CAM.pt(50.0, 100.0);
+        // rot 1：最右邊那欄是第一行
+        let r1 = at(&[t(1, 62.5, "R1"), t(1, 50.0, "5k"), t(1, 37.5, "m=1")]);
+        assert_eq!(r1.len(), 3, "整串寫、不拆字");
+        assert!(r1.iter().all(|p| p.1 == ax && p.2 > ay), "{r1:?}");
+        assert!(r1[0].2 < r1[1].2 && r1[1].2 < r1[2].2, "{r1:?}");
+        // rot 3：最左邊那欄是第一行，整組寫在起寫點上面
+        let r3 = at(&[t(3, 37.5, "R1"), t(3, 50.0, "5k"), t(3, 62.5, "m=1")]);
+        assert!(r3[0].2 < r3[1].2 && r3[2].2 <= ay, "{r3:?}");
+        // 隔很遠的兩個不是一組：各自在自己的位置
+        let far = at(&[t(1, 0.0, "a"), t(1, 300.0, "b")]);
+        assert_eq!(far[0].2, far[1].2);
+        assert_eq!(
+            (far[0].1, far[1].1),
+            (CAM.pt(0.0, 0.0).0, CAM.pt(300.0, 0.0).0)
         );
     }
 

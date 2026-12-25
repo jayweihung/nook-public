@@ -122,6 +122,48 @@ impl Link {
     }
 }
 
+/// 設定頁的一列：一台機器和它的連結。連結一多，一條一列會把別的設定擠到很下面
+#[derive(Debug, Clone, Default)]
+pub struct Host {
+    pub name: String,
+    pub links: Vec<Link>,
+}
+
+impl Host {
+    /// 照機器的名字分，順序照後端給的
+    pub fn group(links: &[Link]) -> Vec<Host> {
+        let mut out: Vec<Host> = Vec::new();
+        for l in links {
+            match out.iter_mut().find(|h| h.name == l.machine) {
+                Some(h) => h.links.push(l.clone()),
+                None => out.push(Host {
+                    name: l.machine.clone(),
+                    links: vec![l.clone()],
+                }),
+            }
+        }
+        out
+    }
+
+    /// 名字下面那行：`3 條連結 · 上次用 12/25 10:03`；機器登記本身不算一條
+    pub fn summary(&self) -> String {
+        let n = self.links.iter().filter(|l| !l.is_machine()).count();
+        let what = match n {
+            0 => "只登記了機器，沒有連結".into(),
+            n => format!("{n} 條連結"),
+        };
+        let last = (self.links.iter())
+            .filter_map(|l| l.last_used_at.as_deref())
+            .filter_map(|s| Some((crate::trend::iso_ms(s)?, s)))
+            .max_by_key(|(ms, _)| *ms)
+            .and_then(|(_, s)| tpe_md_hm(s));
+        match last {
+            Some(t) => format!("{what} · 上次用 {t}"),
+            None => format!("{what} · 還沒用過"),
+        }
+    }
+}
+
 /// `GET …/{id}/log` 的一筆
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Event {
@@ -504,6 +546,34 @@ mod tests {
         assert_eq!(enroll_url(SITE).as_deref(), Some(u));
         assert_eq!(enroll_url("https://www.quarktech.org/").as_deref(), Some(u));
         assert_eq!(enroll_url(""), None);
+    }
+
+    #[test]
+    fn 設定頁一台機器一列() {
+        let l = |machine: &str, kind: &str, used: Option<&str>| Link {
+            machine: machine.into(),
+            kind: kind.into(),
+            last_used_at: used.map(Into::into),
+            ..Default::default()
+        };
+        let hosts = Host::group(&[
+            l("home", "link", Some("2026-12-25T01:00:00Z")),
+            l("mac", "machine", None),
+            l("home", "link", Some("2026-12-25T02:03:00+00:00")),
+            l("home", "machine", None),
+            l("air", "link", None),
+        ]);
+        let got: Vec<_> = (hosts.iter())
+            .map(|h| (h.name.as_str(), h.links.len(), h.summary()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("home", 3, "2 條連結 · 上次用 12/25 10:03".to_owned()),
+                ("mac", 1, "只登記了機器，沒有連結 · 還沒用過".into()),
+                ("air", 1, "1 條連結 · 還沒用過".into()),
+            ]
+        );
     }
 
     #[test]

@@ -466,23 +466,20 @@ impl Root {
         }
         d = d.children(self.answer_bar(s, t, cx));
         // 最新答完的那題有延伸問題：點了直接問
-        let follow = h
-            .asks
-            .last()
-            .filter(|a| a.answer.is_some() && !a.questions.is_empty())
-            .map(|a| a.questions.clone())
-            .unwrap_or_default();
+        let follow = h.asks.last().map(|a| a.follow()).unwrap_or_default();
         if !follow.is_empty() {
-            d = d.child(ui::wrap().gap(px(8.)).children(
-                follow.into_iter().take(3).enumerate().map(|(i, q)| {
-                    let send = q.clone();
-                    ui::chip(("hand-follow", i), q, false, t)
-                        .disabled(h.asking)
-                        .on_click(cx.listener(move |r, _, _, cx| {
-                            r.hand_send(send.clone(), cx);
-                        }))
-                }),
-            ));
+            d = d.child(
+                ui::wrap()
+                    .gap(px(8.))
+                    .children(follow.into_iter().enumerate().map(|(i, q)| {
+                        let send = q.clone();
+                        ui::chip(("hand-follow", i), q, false, t)
+                            .disabled(h.asking)
+                            .on_click(cx.listener(move |r, _, _, cx| {
+                                r.hand_send(send.clone(), cx);
+                            }))
+                    })),
+            );
         }
         Some(d.into_any_element())
     }

@@ -1598,6 +1598,7 @@ impl Root {
             return ui::empty(Lucide::Search, title, Some("換個字再按 Enter".into()), t)
                 .into_any_element();
         }
+        let pages = self.wiki.index.as_ref().map(|i| &i.pages);
         div()
             .id("wiki-hits")
             .flex_1()
@@ -1624,9 +1625,17 @@ impl Root {
                             .font_weight(FontWeight::MEDIUM)
                             .child(h.label().to_owned()),
                     )
+                    .children(h.place(pages).map(|p| {
+                        div()
+                            .pt(px(2.))
+                            .text_size(tx(12.))
+                            .text_color(rgb(t.muted))
+                            .truncate()
+                            .child(p)
+                    }))
                     .children(
-                        h.snippet.as_deref().map(|s| {
-                            ui::hit_snippet(s, self.wiki.hits_w.get(), PAGE_MAX_W + 24., t)
+                        h.excerpt().map(|s| {
+                            ui::hit_snippet(&s, self.wiki.hits_w.get(), PAGE_MAX_W + 24., t)
                         }),
                     )
                     .on_click(cx.listener(move |r, _, _, cx| r.open_wiki(slug.clone(), true, cx)))

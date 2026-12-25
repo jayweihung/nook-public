@@ -1,12 +1,12 @@
 //! 連結（#679，字和規則在 nook_core::links）：上方提示條「有一筆連結待你核准」（新機器是「有一台新機器要登記」）＋「去核准」開網站那頁；
-//! 設定頁列連著的機器、展開看紀錄、可以中止。核准只在網站上用 Passkey 做，這裡沒有同意鈕。
+//! 設定頁一台機器一列，展開看它的連結和紀錄、可以中止。核准只在網站上用 Passkey 做，這裡沒有同意鈕。
 
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::Sizable;
+use gpui_kit::component::{IconName, Sizable};
 use gpui_kit::{div, prelude::*, rgb, AnyElement, Context, SharedString};
-use nook_core::links::{self, Link, Pending};
+use nook_core::links::{self, Host, Link, Pending};
 
 use crate::settings::{card, group, row};
 use crate::theme::{px, tx, Tokens};
@@ -20,6 +20,8 @@ pub(crate) struct Links {
     armed: bool,
     /// 設定頁：連著的；None 是還沒讀到、或後端沒有這支（404）
     active: Option<Vec<Link>>,
+    /// 展開的那台機器：平常一台一列，點了才列它的連結
+    host: Option<String>,
     /// 展開紀錄的那筆、紀錄每一行（None 是讀取中）
     open: Option<(String, Option<Vec<String>>)>,
     note: Option<SharedString>,
@@ -117,6 +119,14 @@ impl Root {
         .detach();
     }
 
+    /// 展開、收起一台機器
+    fn links_host(&mut self, name: &str, cx: &mut Context<Self>) {
+        let l = &mut self.links;
+        l.host = (l.host.as_deref() != Some(name)).then(|| name.to_owned());
+        l.open = None;
+        cx.notify();
+    }
+
     /// 展開、收起一筆的紀錄
     fn links_log(&mut self, id: String, cx: &mut Context<Self>) {
         if self.links.open.as_ref().is_some_and(|(o, _)| *o == id) {
@@ -167,18 +177,18 @@ impl Root {
         // 允許登記、中止都在網站的連結頁按（Nook 金鑰只讀，資安審查 #6086）
         let page = (self.api.as_ref()).and_then(|a| links::enroll_url(a.site()));
         let enroll = page.clone().filter(|_| s.active.is_some());
-        let rows = active.iter().enumerate().map(|(i, l)| {
+        let one = |i: usize, l: &Link, cx: &mut Context<Self>| {
             let id = l.id.clone();
             let log = s.open.as_ref().filter(|(o, _)| *o == l.id).map(|(_, v)| v);
-            row(t, i == 0)
+            row(t, false)
                 .items_start()
+                .pl(px(16.))
                 .child(
                     div()
                         .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(l.machine.clone())
                         .children(l.scope_lines().into_iter().map(|sc| {
                             div()
                                 .text_size(tx(12.))
@@ -244,7 +254,55 @@ impl Root {
                                 )
                         })),
                 )
-        });
+        };
+        let hosts = Host::group(active);
+        let mut n = 0;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (i, h) in hosts.iter().enumerate() {
+            let on = s.host.as_deref() == Some(h.name.as_str());
+            let (name, again) = (h.name.clone(), h.name.clone());
+            let head = row(t, i == 0)
+                .id(("link-host", i))
+                .cursor_pointer()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(h.name.clone())
+                        .child(
+                            div()
+                                .text_size(tx(12.))
+                                .text_color(rgb(t.muted))
+                                .child(h.summary()),
+                        ),
+                )
+                .child(
+                    Button::new(("link-host-open", i))
+                        .ghost()
+                        .small()
+                        .icon(if on {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .label(if on { "收起" } else { "看連結" })
+                        .on_click(cx.listener(move |r, _, _, cx| {
+                            // 整列也點得到：不要一次算兩下
+                            cx.stop_propagation();
+                            r.links_host(&again, cx);
+                        })),
+                )
+                .on_click(cx.listener(move |r, _, _, cx| r.links_host(&name, cx)));
+            rows.push(head.into_any_element());
+            for l in &h.links {
+                if on {
+                    rows.push(one(n, l, cx).into_any_element());
+                }
+                n += 1;
+            }
+        }
         Some(
             group(links::GROUP)
                 .child(card(t).children(rows).children(enroll.map(|url| {

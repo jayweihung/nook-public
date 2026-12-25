@@ -25,6 +25,8 @@ pub(super) struct Sch {
     doc: SchView,
     /// 量到畫面大小之前是 None
     pub(super) cam: Option<Camera>,
+    /// 上次照多大的畫面放的
+    size: (f64, f64),
     /// 滑鼠停著的元件（insts 的索引）
     hover: Option<usize>,
     /// 點選的網路（doc.nets 的索引）；Esc 取消在 chip.rs 的 chip_key
@@ -33,6 +35,7 @@ pub(super) struct Sch {
 
 impl Sch {
     pub(super) fn fit(&mut self, w: f64, h: f64) {
+        self.size = (w, h);
         if let Some(b) = self.doc.bounds {
             self.cam = Some(Camera::fit(b, w, h));
         }
@@ -215,6 +218,7 @@ impl Root {
                         shapes: Arc::new(shapes.into_iter().filter_map(to_draw).collect()),
                         doc,
                         cam: None,
+                        size: (0., 0.),
                         hover: None,
                         net: None,
                     }))
@@ -225,12 +229,15 @@ impl Root {
         .detach();
     }
 
-    /// 第一次量到畫面大小：整張放進去
+    /// 第一次量到畫面大小：整張放進去。還停在「整張」（沒縮放、沒拖過）時大小變了就重新放：
+    /// 剛從波形換過來那一下，量到的還是波形那塊的大小，照它放會縮成一小塊
     pub(super) fn chip_prepare_sch(&mut self) {
         let size = self.chip.area.get().size;
         let (w, h) = (f64::from(unpx(size.width)), f64::from(unpx(size.height)));
         if let Some(Doc::Sch(s)) = self.chip.cur.as_mut() {
-            if s.cam.is_none() && w >= 1. && h >= 1. {
+            let whole = s.doc.bounds.map(|b| Camera::fit(b, s.size.0, s.size.1));
+            let moved = s.cam.is_some() && s.cam != whole;
+            if !moved && s.size != (w, h) && w >= 1. && h >= 1. {
                 s.fit(w, h);
             }
         }

@@ -122,8 +122,12 @@ pub(crate) fn step_line(
     status: Option<&str>,
     progress: Option<&serde_json::Value>,
 ) -> Option<String> {
-    // 停著、暫停的原因優先（排隊的也會有，例如「影音暫停中」），沒有才寫做到哪
     let said = |k| Some(progress?.get(k)?.as_str()?.trim()).filter(|s| !s.is_empty());
+    // 沒整理成：寫為什麼（跟整理名單同一句），不然只看到能再排一次，排了還是一樣
+    if status == Some("failed") {
+        return said("error").map(|e| format!("Wiki 沒整理成：{e}"));
+    }
+    // 停著、暫停的原因優先（排隊的也會有，例如「影音暫停中」），沒有才寫做到哪
     let line = said("wait").or_else(|| said("label"))?;
     wiki_running(status).then(|| format!("Wiki：{line}"))
 }
@@ -1847,6 +1851,13 @@ mod tests {
         assert_eq!(wiki_badge(&a).as_deref(), Some("W 排隊"));
         let a = w(Some("pending"), serde_json::json!({"wait": "影音暫停中"}));
         assert_eq!(wiki_step(&a).as_deref(), Some("Wiki：影音暫停中"));
+        // 沒整理成：寫為什麼；沒給原因、或後來做完了就不寫
+        let why = serde_json::json!({"label": "已寫 2 頁", "error": "這個檔打不開"});
+        let a = wiki_step(&w(Some("failed"), why.clone()));
+        assert_eq!(a.as_deref(), Some("Wiki 沒整理成：這個檔打不開"));
+        assert_eq!(step(Some("failed"), l()), None);
+        let a = wiki_step(&w(Some("done"), why));
+        assert_eq!(a, None);
         let done = w(Some("done"), null.clone());
         assert_eq!(wiki_badge(&done).unwrap(), "W ✓");
         assert_eq!(done.wiki_page(), Some("media/x"));
