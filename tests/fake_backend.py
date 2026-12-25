@@ -44,6 +44,20 @@ MARKS = [
      "selection": "And train it to predict the next character."},
 ]
 
+def _chat_v1():
+    out = []
+    for m in MARKS:
+        out.append({"id": m["id"], "from": "me", "body": m["said"], "at": m["at"]})
+        if m["reply"]:
+            out.append({"id": m["reply"], "from": "manager.chief", "body": m["answer"], "at": m["at"]})
+            out.append({"id": m["reply"] + 100, "from": "me", "body": "好，那下一段呢？", "at": m["at"]})
+            out.append({"id": m["reply"] + 101, "from": "manager.chief", "body": "下一段在講怎麼把字變成向量，" * 6,
+                        "at": m["at"]})
+    return out
+
+
+CHAT_V1 = _chat_v1()
+
 COUNTER = """// 4 位元計數器：每個時脈加一，rst 拉高歸零
 module counter (
     input  wire       clk,
@@ -226,6 +240,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if p == "/knowledge/agents/chief":
             if "marks" in q.get("fields", [""])[0].split(","):
                 return self.send(200, {"marks": MARKS if q.get("media", [""])[0] == "v1" else []})
+            # 影片 v1 那串：字幕記號的問答（id 跟 MARKS 一樣），中間夾別的話（「到對話裡看前後」用）
+            if q.get("topic", [""])[0] == "media:v1":
+                return self.send(200, {"chat": CHAT_V1})
             return self.send(200, {"chat": []})
         if p == "/api/v1/eda/examples":
             return self.send(200, {"examples": [{"id": "counter", "title": "4 位元計數器", "level": "入門", **NOTE,

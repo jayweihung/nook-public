@@ -59,7 +59,7 @@ fn hush() {
 fn lines(chat: &[Line]) -> Value {
     chat.iter()
         .map(|l| {
-            json!({ "mine": !l.hers(), "body": l.body, "sources": l.sources, "moods": l.moods,
+            json!({ "id": l.id, "ids": l.ids, "mine": !l.hers(), "body": l.body, "sources": l.sources, "moods": l.moods,
             "pictures": l.pictures.iter().map(|p| p.id).collect::<Vec<_>>() })
         })
         .collect()

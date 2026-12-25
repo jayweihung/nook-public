@@ -342,6 +342,8 @@ struct Player {
     asked_open: Option<usize>,
     /// 框裡打開來看的舊問答（他說的那則 id）；最新的一則一直開著
     asked_old: HashSet<i64>,
+    /// 按了「到對話裡看前後」、對話裡找不到的那幾則（比拿回來的還早）
+    asked_far: HashSet<i64>,
     lines: ListState,
     /// 聽力教材捲到哪
     study_scroll: ScrollHandle,
@@ -860,6 +862,7 @@ impl Root {
             asked_on: BTreeMap::new(),
             asked_open: None,
             asked_old: HashSet::new(),
+            asked_far: HashSet::new(),
             // 每句的高度一開始就量好：只量畫過的，捲軸會越捲越短、拉不到最下面
             lines: ListState::new(0, ListAlignment::Top, px(400.)).measure_all(),
             study_scroll: ScrollHandle::new(),
@@ -1487,6 +1490,17 @@ impl Root {
         p.relist();
         p.lines.scroll_to(top);
         p.at_line = at;
+    }
+
+    /// 字幕框裡那則在 Natasha 的對話裡找不到：連結換成「比對話裡拿回來的還早」，那句重量高度
+    pub(crate) fn media_asked_far(&mut self, id: i64) {
+        let Some(p) = self.media.player.as_mut() else {
+            return;
+        };
+        p.asked_far.insert(id);
+        if let Some(i) = p.asked_open.filter(|&i| i < p.cues.len()) {
+            p.lines.splice(i..i + 1, 1);
+        }
     }
 
     /// 沒全開時看某一句的中譯，再點一次收起來
@@ -3527,6 +3541,33 @@ impl Root {
                             .text_color(rgb(t.muted))
                             .child("她有回，這版後端還沒給回答的內容；打開 Natasha 的對話看")
                             .into_any_element(),
+                    })
+                    // 回答說「像剛剛講的」時要看前文：跳到對話裡那一刻
+                    .child(if p.asked_far.contains(&id) {
+                        div()
+                            .text_size(tx(12.5))
+                            .text_color(rgb(t.muted))
+                            .child("這則比對話裡拿回來的還早，打開 Natasha 往上翻「這頁以前聊過」")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id(("asked-goto", id as u64))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(tx(12.5))
+                            .text_color(rgb(t.muted))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(t.fg)))
+                            .child(Icon::new(Lucide::MessageCircle).size(px(12.)))
+                            .child("到對話裡看前後")
+                            .on_click(cx.listener(move |r, _, _, cx| {
+                                if !r.natasha_goto(id, cx) {
+                                    r.media_asked_far(id);
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element()
                     })
             });
             Some(

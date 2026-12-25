@@ -98,6 +98,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+/** 字幕框跳到對話裡那則：框起來多久（毫秒，同電腦版） */
+private const val GOTO_LIT = 4000L
+
 /**
  * Nook 第 1 步（#311）：登入 → 書庫書架 → 點書下載、在閱讀器打開，進度和劃線存回後端。
  * 資料都走 nook-jni（NativeNook），這裡只畫。照 qt-app 用平台的 View；androidx 只有 Reader 的 webkit 和影音的 Media3（PlayerService）。
@@ -311,6 +314,11 @@ class NookActivity : Activity() {
     /** 記號點開的那句（-1 沒開）；舊的問答點開了哪幾則（最新的一直開著） */
     private var askedOpen = -1
     private val askedOld = mutableSetOf<Long>()
+    /** 字幕框按「到對話裡看前後」要找的那則（-1 沒有）、框到什麼時候（0 還沒捲過去） */
+    private var natGoto = -1L
+    private var natGotoLit = 0L
+    /** 對話裡找不到的那幾則（比拿回來的還早）：框裡的連結換成一句說明 */
+    private val askedFar = mutableSetOf<Long>()
     /** 展開之後問了幾次：只列這幾次的，更早的在「整段對話」 */
     private var natCueAsks = 0
     private var cueChat: LinearLayout? = null
@@ -2850,7 +2858,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         }
     }
 
-    private fun askedClear() { asked = emptyMap(); askedRaw = ""; askedOpen = -1; askedOld.clear() }
+    private fun askedClear() { asked = emptyMap(); askedRaw = ""; askedOpen = -1; askedOld.clear(); askedFar.clear() }
 
     /** 重拿開著的這集問過的句子；換了集、內容沒變就不動 */
     private fun askedLoad() {
@@ -2902,6 +2910,13 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             val a = str(m, "answer")
             if (a != null) addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, 0); Rich(this@NookActivity).fill(this, a) })
             else addView(text(if (m.optBoolean("replied")) "她有回，這版後端還沒給回答的內容；打開 Natasha 的對話看" else "她還沒回這句", 14f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, 0) })
+            // 回答說「像剛剛講的」時要看前文：跳到對話裡那一刻
+            addView(if (id in askedFar) text("這則比對話裡拿回來的還早，那裡找不到", 13f, col(R.color.muted)).apply { setPadding(0, dp(6), 0, 0) }
+            else text("到對話裡看前後", 13f, col(R.color.muted)).apply {
+                minHeight = dp(40); gravity = Gravity.CENTER_VERTICAL; compoundDrawablePadding = dp(6)
+                setCompoundDrawablesRelative(getDrawable(R.drawable.ic_message_circle)!!.mutate().apply { setBounds(0, 0, dp(14), dp(14)); setTint(col(R.color.muted)) }, null, null, null)
+                setOnClickListener { natGoto = id; natGotoLit = 0; goTab(4) }
+            })
         }
     }
 
@@ -3265,12 +3280,12 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     internal fun tone(k: String) = look.getJSONObject("c").getInt(if (k == "card" && !look.getBoolean("dark")) "panel" else k) or (0xFF shl 24)
     private fun blend(a: Int, b: Int, k: Float) = ArgbEvaluator().evaluate(k, a, b) as Int
 
-    private fun bubble(s: String, mine: Boolean, line: Int = -1, sources: JSONArray? = null) = LinearLayout(this).apply {
+    private fun bubble(s: String, mine: Boolean, line: Int = -1, sources: JSONArray? = null, lit: Boolean = false) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         if (mine) addView(text(s, 15f, col(R.color.fg)).apply { setTextIsSelectable(true); maxWidth = dp(640) }) else natHers(this, line, s, sources)
         setPadding(dp(14), dp(9), dp(14), dp(9))
         val card = tone("card")
-        background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(if (mine) blend(card, col(R.color.accent), 0.28f) else blend(card, col(R.color.fg), 0.05f)) }
+        background = GradientDrawable().apply { cornerRadius = dp(18).toFloat(); setColor(if (mine) blend(card, col(R.color.accent), 0.28f) else blend(card, col(R.color.fg), 0.05f)); if (lit) setStroke(dp(2), col(R.color.accent)) }
         layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
             gravity = if (mine) Gravity.END else Gravity.START
             setMargins(if (mine) dp(40) else 0, dp(4), if (mine) 0 else dp(40), dp(4))
@@ -3334,10 +3349,13 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val again = !here && look.getBoolean("voice") && natJob < 0 && !natAsking && natNotes == null
         // 展開在字幕下面的：從這次第一個問題之後列起（那句「講解這句」是按鈕代問的，不用列）
         val from = if (!here) 0 else natLines?.let { a -> ((0 until a.length()).filter { a.optJSONObject(it)?.optBoolean("mine") == true }.takeLast(natCueAsks).firstOrNull() ?: (a.length() - 1)) + 1 } ?: 0
+        val goto = natGotoFind(here)
+        var gotoView: View? = null
         natLines?.let { a -> for (i in from until a.length()) a.optJSONObject(i)?.let { l ->
             val mine = l.optBoolean("mine"); val body = l.optString("body")
             pictures.views(l.optJSONArray("pictures"))?.let(c::addView)
-            c.addView(bubble(body, mine, i, l.optJSONArray("sources")))
+            val lit = goto && isLine(l, natGoto)
+            c.addView(bubble(body, mine, i, l.optJSONArray("sources"), lit).also { if (lit) gotoView = it })
             if (again && !mine && body.isNotBlank()) c.addView(text("▶ 再念一次", 12f, col(R.color.accent)).apply {
                 contentDescription = "從頭再念這則"
                 setPadding(dp(14), dp(2), dp(14), dp(6))
@@ -3358,6 +3376,33 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         for (s in listOfNotNull(natLooking.takeIf { natTyped.isNotEmpty() }, natNote.takeIf { !opening })) c.addView(text(s, 13f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, dp(4)) })
         natUnsent?.let { (t, ctx, shots) -> c.addView(button("再送一次", false) { natLines?.let { a -> a.remove(a.length() - 1) }; if (natCue >= 0) natCueAsks--; natPut(t, ctx, shots = shots) }) }
         natKeep()
+        // 第一次畫到要找的那則：捲到它上面留一段（看得到前文），之後他自己捲不拉回來
+        val v = gotoView
+        if (v != null && natGotoLit == 0L) {
+            natGotoLit = SystemClock.uptimeMillis() + GOTO_LIT
+            natScroll?.let { sc -> sc.post { runCatching {
+                val r = Rect(); v.getDrawingRect(r); sc.offsetDescendantRectToMyCoords(v, r)
+                natTouch = false; sc.scrollTo(0, maxOf(0, r.top - dp(96)))
+            } } }
+            ui.postDelayed({ if (natGoto >= 0 && SystemClock.uptimeMillis() >= natGotoLit) { natGoto = -1; natFill() } }, GOTO_LIT + 50)
+        }
+    }
+
+    /** 對話裡這則是不是 `id`：她連著回的幾則後端接成一則，其他幾則的 id 在 ids */
+    private fun isLine(l: JSONObject, id: Long) = l.optLong("id", -2) == id || l.optJSONArray("ids")?.let { a -> (0 until a.length()).any { a.optLong(it, -2) == id } } == true
+
+    /** 字幕框要找的那則：對話拿回來、換成那集那串了才找。找到回 true（框起來、捲過去）；
+     *  拿完了還是沒有，那則記成「比拿回來的還早」、不找了 */
+    private fun natGotoFind(here: Boolean): Boolean {
+        if (natGoto < 0 || here || natLoad != 2) return false
+        if (natGotoLit != 0L) return SystemClock.uptimeMillis() < natGotoLit
+        if (str(JSONObject(NativeNook.natashaTopic(natHere())), "topic") != natTopic) return false
+        val a = natLines ?: return false
+        if ((0 until a.length()).any { a.optJSONObject(it)?.let { l -> isLine(l, natGoto) } == true }) { natAway = true; return true }
+        // 人已經在這頁了：在這裡說一聲，字幕框那則也改說明
+        askedFar += natGoto; natGoto = -1; cueAdapter.notifyDataSetChanged()
+        natNote = "字幕框那則比這裡拿回來的對話還早，這裡找不到"
+        return false
     }
 
     /** 捲到最新一句。不用 fullScroll：它會把焦點從輸入框搶到泡泡上 */

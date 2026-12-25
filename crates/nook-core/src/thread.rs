@@ -4,6 +4,10 @@
 /// 對話串的一則。後端存好的 `id` 是正的；還沒送到、只在畫面上的用負的
 pub trait Row {
     fn id(&self) -> i64;
+    /// 這則是不是 `id`：後端把她連著回的幾則接成一則時，其他幾則的 id 也算
+    fn has(&self, id: i64) -> bool {
+        self.id() == id
+    }
 }
 
 /// 離上一句超過這麼久再換頁，就換成那頁以前的，不接在同一條上（後端給她看的前文也是這麼久）
@@ -19,6 +23,15 @@ pub struct Part<L> {
     /// 這一串裡 id 在這之前的是以前聊的，收在 `older`，按了才展開
     since: i64,
     pub older: Vec<L>,
+}
+
+/// 某一則在對話的哪裡（[`Thread::spot`]）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spot {
+    /// 畫在對話裡，第幾則
+    Line(usize),
+    /// 收在第幾段的「這頁以前聊過」
+    Folded(usize),
 }
 
 /// 換頁之後要做什麼
@@ -186,6 +199,17 @@ impl<L: Row> Thread<L> {
         }
     }
 
+    /// 某一則在哪（字幕框「到對話裡看前後」，#1211）：已經畫在對話裡的第幾則，
+    /// 或收在第幾段的「這頁以前聊過」裡（先 [`Thread::unfold`] 再找一次）
+    pub fn spot(&self, id: i64) -> Option<Spot> {
+        if let Some(i) = self.lines.iter().position(|l| l.has(id)) {
+            return Some(Spot::Line(i));
+        }
+        (self.parts.iter())
+            .position(|p| p.older.iter().any(|l| l.has(id)))
+            .map(Spot::Folded)
+    }
+
     /// 這一串最後的那一段
     fn part(&self, topic: Option<&str>) -> Option<usize> {
         (self.parts.iter()).rposition(|p| p.topic.as_deref() == topic)
@@ -249,6 +273,18 @@ mod tests {
 
     fn froms(t: &Thread<i64>) -> Vec<usize> {
         t.parts().iter().map(|p| p.from).collect()
+    }
+
+    #[test]
+    fn 找某一則_畫著的_收著的_沒有的() {
+        let mut t = book();
+        t.turn(some("wiki:x"), "頁".into(), 110);
+        t.older(Some("wiki:x"), vec![-7, 0]);
+        assert_eq!(t.spot(2), Some(Spot::Line(1)));
+        assert_eq!(t.spot(-7), Some(Spot::Folded(1)));
+        assert_eq!(t.spot(99), None);
+        t.unfold(1);
+        assert_eq!(t.spot(-7), Some(Spot::Line(2)));
     }
 
     #[test]

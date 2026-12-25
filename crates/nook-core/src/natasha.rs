@@ -399,6 +399,9 @@ pub fn mood_at(moods: &[MoodAt], text: &str, byte: usize) -> Option<String> {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Line {
     pub id: i64,
+    /// 她連著回的幾則後端接成一則時，第一則以外的 id（找某一則時也算這則）
+    #[serde(default, deserialize_with = "crate::api::lenient")]
+    pub ids: Vec<i64>,
     pub from: String,
     #[serde(default)]
     pub body: String,
@@ -422,6 +425,9 @@ pub struct Line {
 impl crate::thread::Row for Line {
     fn id(&self) -> i64 {
         self.id
+    }
+    fn has(&self, id: i64) -> bool {
+        self.id == id || self.ids.contains(&id)
     }
 }
 
@@ -1001,6 +1007,24 @@ mod tests {
     use super::*;
 
     /// 模型換了才下載：帶存的 ETag 問，304、沒給 ETag、標記一樣都不下載
+    /// 她連著回的幾則後端接成一則：找第二則的 id 也找得到這則（#1211 到對話裡看前後）
+    #[test]
+    fn 接成一則的_其他_id_也找得到() {
+        use crate::thread::{Spot, Thread};
+        let rows: Vec<Line> = serde_json::from_value(serde_json::json!([
+            {"id": 5, "from": "me", "body": "問"},
+            {"id": 6, "from": NATASHA, "body": "答一。答二。", "ids": [7, 8]},
+            {"id": 9, "from": "me", "body": "再問", "ids": "壞的"},
+        ]))
+        .unwrap();
+        assert!(rows[2].ids.is_empty(), "ids 壞了不擋整串");
+        let mut t = Thread::new(Some("media:v1".into()), "這集".into());
+        t.merge(Some("media:v1"), rows, |_| false);
+        assert_eq!(t.spot(7), Some(Spot::Line(1)));
+        assert_eq!(t.spot(6), Some(Spot::Line(1)));
+        assert_eq!(t.spot(10), None);
+    }
+
     #[test]
     fn 人物模型換了才重抓() {
         use crate::api::tests::{client, reply, serve_many};
@@ -1232,6 +1256,7 @@ mod tests {
     fn 收尾沒回才講() {
         let l = |from: &str| Line {
             id: 1,
+            ids: Vec::new(),
             from: from.into(),
             body: "x".into(),
             at: None,
