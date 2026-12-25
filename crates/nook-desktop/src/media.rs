@@ -342,8 +342,8 @@ struct Player {
     asked_open: Option<usize>,
     /// 框裡打開來看的舊問答（他說的那則 id）；最新的一則一直開著
     asked_old: HashSet<i64>,
-    /// 按了「到對話裡看前後」、對話裡找不到的那幾則（比拿回來的還早）
-    asked_far: HashSet<i64>,
+    /// 按了「到對話裡看前後」沒找到的那幾則：None 是拿過前後那段還是沒有；Some 是沒拿到的原因（鈕留著再按）
+    asked_far: HashMap<i64, Option<String>>,
     lines: ListState,
     /// 聽力教材捲到哪
     study_scroll: ScrollHandle,
@@ -862,7 +862,7 @@ impl Root {
             asked_on: BTreeMap::new(),
             asked_open: None,
             asked_old: HashSet::new(),
-            asked_far: HashSet::new(),
+            asked_far: HashMap::new(),
             // 每句的高度一開始就量好：只量畫過的，捲軸會越捲越短、拉不到最下面
             lines: ListState::new(0, ListAlignment::Top, px(400.)).measure_all(),
             study_scroll: ScrollHandle::new(),
@@ -1492,12 +1492,12 @@ impl Root {
         p.at_line = at;
     }
 
-    /// 字幕框裡那則在 Natasha 的對話裡找不到：連結換成「比對話裡拿回來的還早」，那句重量高度
-    pub(crate) fn media_asked_far(&mut self, id: i64) {
+    /// 字幕框裡那則沒跳成：`why` None 是 Natasha 的對話裡找不到，Some 是沒拿到對話的原因。那句重量高度
+    pub(crate) fn media_asked_far(&mut self, id: i64, why: Option<String>) {
         let Some(p) = self.media.player.as_mut() else {
             return;
         };
-        p.asked_far.insert(id);
+        p.asked_far.insert(id, why);
         if let Some(i) = p.asked_open.filter(|&i| i < p.cues.len()) {
             p.lines.splice(i..i + 1, 1);
         }
@@ -3543,11 +3543,11 @@ impl Root {
                             .into_any_element(),
                     })
                     // 回答說「像剛剛講的」時要看前文：跳到對話裡那一刻
-                    .child(if p.asked_far.contains(&id) {
+                    .child(if let Some(None) = p.asked_far.get(&id) {
                         div()
                             .text_size(tx(12.5))
                             .text_color(rgb(t.muted))
-                            .child("這則比對話裡拿回來的還早，打開 Natasha 往上翻「這頁以前聊過」")
+                            .child("Natasha 的對話裡找不到這則")
                             .into_any_element()
                     } else {
                         div()
@@ -3562,13 +3562,22 @@ impl Root {
                             .child(Icon::new(Lucide::MessageCircle).size(px(12.)))
                             .child("到對話裡看前後")
                             .on_click(cx.listener(move |r, _, _, cx| {
+                                if let Some(p) = r.media.player.as_mut() {
+                                    p.asked_far.remove(&id);
+                                }
                                 if !r.natasha_goto(id, cx) {
-                                    r.media_asked_far(id);
+                                    r.media_asked_far(id, None);
                                 }
                                 cx.notify();
                             }))
                             .into_any_element()
                     })
+                    .children(p.asked_far.get(&id).cloned().flatten().map(|why| {
+                        div()
+                            .text_size(tx(12.5))
+                            .text_color(rgb(t.muted))
+                            .child(format!("沒拿到那段對話（{why}），再按一次"))
+                    }))
             });
             Some(
                 div()

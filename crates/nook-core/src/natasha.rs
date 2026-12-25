@@ -565,6 +565,19 @@ impl Client {
         Ok(c)
     }
 
+    /// `topic` 那一串裡 `id` 那則前後的一段（舊的在前）：字幕框要找的那則比最近拿回來的還早（#1211）。
+    /// 那則不在這一串就是空的
+    pub fn chat_around(&self, topic: Option<&str>, id: i64) -> Result<Vec<Line>> {
+        let mut q = vec![("fields", "chat".to_owned()), ("around", id.to_string())];
+        q.extend(topic.map(|t| ("topic", t.to_owned())));
+        let mut c: Chat = self.get_json("/knowledge/agents/chief", &q)?;
+        if !c.chat.iter().any(|l| l.id == id || l.ids.contains(&id)) {
+            return Ok(Vec::new());
+        }
+        c.chat.sort_by_key(|l| l.id);
+        Ok(c.chat)
+    }
+
     /// 說一句；她還在回上一句的話後端先打斷那句。`pictures` 是附的圖（[`Client::send_picture`] 給的 id）；
     /// `spoken`：用講的、等著聽回答，她會先回一句短的
     pub fn say(&self, text: &str, seeing: Seeing, pictures: &[i64], spoken: bool) -> Result<Said> {
@@ -1006,7 +1019,6 @@ pub fn rms(samples: &[i16]) -> f32 {
 mod tests {
     use super::*;
 
-    /// 模型換了才下載：帶存的 ETag 問，304、沒給 ETag、標記一樣都不下載
     /// 她連著回的幾則後端接成一則：找第二則的 id 也找得到這則（#1211 到對話裡看前後）
     #[test]
     fn 接成一則的_其他_id_也找得到() {
@@ -1025,6 +1037,7 @@ mod tests {
         assert_eq!(t.spot(10), None);
     }
 
+    /// 模型換了才下載：帶存的 ETag 問，304、沒給 ETag、標記一樣都不下載
     #[test]
     fn 人物模型換了才重抓() {
         use crate::api::tests::{client, reply, serve_many};
@@ -1074,6 +1087,29 @@ mod tests {
             one(1).contains("/chief?fields=chat,live&topic=wiki:a "),
             "{}",
             one(1)
+        );
+    }
+
+    /// 字幕框那則比最近拿回來的還早：帶 around 拿那則前後；接成一則的第二則也找得到；不在這串是空的
+    #[test]
+    fn 拿某一則前後那段() {
+        use crate::api::tests::{client, reply, serve_many};
+        let near = br#"{"chat":[{"id":9,"from":"chief","body":"b"},{"id":5,"ids":[6],"from":"chief","body":"a"},{"id":4,"from":"jay","body":"q"}]}"#;
+        let (base, h) = serve_many(vec![
+            reply("200 OK", "", near),
+            reply("200 OK", "", near),
+            reply("200 OK", "", br#"{"chat":[]}"#),
+        ]);
+        let c = client(&base);
+        let ids = |v: Vec<Line>| v.iter().map(|l| l.id).collect::<Vec<_>>();
+        assert_eq!(ids(c.chat_around(Some("media:3"), 4).unwrap()), [4, 5, 9]);
+        assert_eq!(ids(c.chat_around(Some("media:3"), 6).unwrap()), [4, 5, 9]);
+        assert!(c.chat_around(Some("media:3"), 77).unwrap().is_empty());
+        let heads = h.join().unwrap();
+        let one = heads[0].lines().next().unwrap().replace("%3a", ":");
+        assert!(
+            one.contains("/chief?fields=chat&around=4&topic=media:3 "),
+            "{one}"
         );
     }
 

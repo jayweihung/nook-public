@@ -276,6 +276,16 @@ pub fn chat(here: &str) -> Value {
     }
 }
 
+/// 字幕框要找的那則不在拿回來的對話裡（#1211）：`topic`（空的是一般那串）那一串 `id` 前後那段，
+/// 舊的在前：`{"lines"}`；那則不在這一串 lines 是空的。Kotlin 照 id 排進對話（已經有的不再放）
+pub fn around(topic: &str, id: i64) -> Value {
+    let topic = Some(topic).filter(|t| !t.is_empty());
+    match api().and_then(|a| a.chat_around(topic, id)) {
+        Ok(rows) => json!({ "lines": lines(&rows) }),
+        Err(e) => api_err(e),
+    }
+}
+
 /// 說一句：`{"job":…|null}`（null：她現在排不進去，下次醒來才回）。pictures 是 [`send_picture`] 拿到的 id；
 /// spoken：用講的、等著聽，她先回一句短的
 pub fn say(text: &str, here: &str, pictures: &[i64], spoken: bool) -> Value {
@@ -504,6 +514,16 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaChat<'l>(
     here: JString<'l>,
 ) -> jstring {
     call(env, |env| Ok(text(chat(&string(env, &here)?))))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaAround<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    topic: JString<'l>,
+    id: jlong,
+) -> jstring {
+    call(env, |env| Ok(text(around(&string(env, &topic)?, id))))
 }
 
 #[no_mangle]
@@ -802,6 +822,62 @@ mod tests {
     }
 
     use super::*;
+
+    /// 字幕框那則不在拿回來的對話裡（#1211）：拿前後那段，照 id 排；不在這串是空的；登入過期照說
+    #[test]
+    fn 拿某一則前後那段() {
+        use std::io::{Read, Write};
+        let _g = crate::test_global();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", l.local_addr().unwrap());
+        let out: [(u16, &str); 3] = [
+            (
+                200,
+                r#"{"chat":[{"id":3,"from":"jay","body":"問"},{"id":4,"ids":[5],"from":"manager.chief","body":"答"},{"id":20,"from":"jay","body":"新"}]}"#,
+            ),
+            (200, r#"{"chat":[]}"#),
+            (401, "{}"),
+        ];
+        let got = std::thread::spawn(move || {
+            let mut heads = Vec::new();
+            // out 放前面：回完三個就停，不再等第四個連線
+            for ((code, body), s) in out.into_iter().zip(l.incoming()) {
+                let mut s = s.unwrap();
+                let (mut req, mut buf) = (Vec::new(), [0; 8192]);
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                }
+                heads.push(
+                    String::from_utf8_lossy(&req)
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned(),
+                );
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            heads
+        });
+        crate::set_token(&site, Some("k".into())).unwrap();
+        let v = around("media:v1", 5);
+        let ids: Vec<_> = (v["lines"].as_array().unwrap().iter())
+            .map(|l| l["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, [3, 4, 20]);
+        assert_eq!(v["lines"][1]["ids"], json!([5]));
+        assert_eq!(around("", 99)["lines"], json!([]));
+        assert_eq!(around("media:v1", 5)["login"], json!(true));
+        let heads = got.join().unwrap();
+        let h = heads[0].replace("%3a", ":").replace("%3A", ":");
+        assert!(h.contains("fields=chat&around=5&topic=media:v1 "), "{h}");
+        assert!(!heads[1].contains("topic="), "{}", heads[1]);
+        crate::set_token(&site, None).unwrap();
+    }
 
     #[test]
     fn 語氣交給手機_對話串照原樣_正在寫的是最近那句() {

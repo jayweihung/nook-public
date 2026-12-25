@@ -448,6 +448,8 @@ public final class NativeNook {
     public static native String natashaSentences(String body, String moods);
     /** Natasha 對話串（舊的在前），here 那一頁的那一串（#870）：{"lines":[{"mine","body"}],"job":還在寫的那輪|null,"topic","label"} */
     public static native String natashaChat(String here);
+    /** 字幕框要找的那則不在拿回來的對話裡（#1211）：topic（空的是一般那串）那一串 id 前後那段，舊的在前：{"lines":[…]}（那則不在這串是空的）或 {"error","login"}。會連網 */
+    public static native String natashaAround(String topic, long id);
     /** 這一串還沒說過話時列的幾句 ["…"]；topic 空的是一般那串 */
     public static native String natashaStarters(String topic);
     /** 這一頁（natHere 那份）歸哪一串對話，不連網：{"topic":鍵|null,"label"}（#870） */

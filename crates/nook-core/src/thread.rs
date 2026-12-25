@@ -185,6 +185,51 @@ impl<L: Row> Thread<L> {
         true
     }
 
+    /// 後端給的 `topic` 那一串某一則前後那段 `rows`（字幕框要找的不在畫面上，#1211）：哪裡都還沒有的照 id 排進去。
+    /// 比那一段畫著的還早的收進那一段的「以前聊過」；落在畫著的中間（先跳過更早的、留下缺口）的直接插進對話。
+    /// 回插進對話的那幾則現在在第幾則（由小到大）；畫面上已經沒有這一串回 None
+    pub fn around(&mut self, topic: Option<&str>, mut rows: Vec<L>) -> Option<Vec<usize>> {
+        let i = self.part(topic)?;
+        let has = |ls: &[L], id: i64| ls.iter().any(|l| l.id() == id);
+        rows.retain(|l| {
+            l.id() > 0
+                && !has(&self.lines, l.id())
+                && !self.parts.iter().any(|p| has(&p.older, l.id()))
+        });
+        rows.sort_by_key(L::id);
+        rows.dedup_by_key(|l| l.id());
+        let mut put = Vec::new();
+        for l in rows {
+            let (from, to) = self.range(i);
+            let shown = &self.lines[from..to];
+            // 後端存好的才有順序；還在送的（負的）不算
+            let Some(last) = shown.iter().rposition(|x| x.id() > 0) else {
+                self.parts[i].older.push(l);
+                continue;
+            };
+            let first = shown.iter().position(|x| x.id() > 0).unwrap_or(last);
+            if l.id() < shown[first].id() {
+                self.parts[i].older.push(l);
+                continue;
+            }
+            let at = from
+                + (shown.iter().position(|x| x.id() > l.id()))
+                    .filter(|&k| k <= last)
+                    .unwrap_or(last + 1);
+            self.lines.insert(at, l);
+            for p in &mut self.parts[i + 1..] {
+                p.from += 1;
+            }
+            for k in put.iter_mut().filter(|k| **k >= at) {
+                *k += 1;
+            }
+            put.push(at);
+        }
+        self.parts[i].older.sort_by_key(L::id);
+        put.sort_unstable();
+        Some(put)
+    }
+
     /// 展開第 `i` 段以前聊的
     pub fn unfold(&mut self, i: usize) {
         let Some(p) = self.parts.get_mut(i) else {
@@ -285,6 +330,64 @@ mod tests {
         assert_eq!(t.spot(99), None);
         t.unfold(1);
         assert_eq!(t.spot(-7), Some(Spot::Line(2)));
+    }
+
+    /// 書 a 最近拿回來 20–22；要找的 5 比這還早：拿 5 前後那段（3–6、20、21），比畫著的還早的收進「以前聊過」
+    #[test]
+    fn 比拿回來的還早_拿前後那段收進以前聊過() {
+        let mut t = Thread::new(some("book:a"), "書".into());
+        assert!(t.merge(Some("book:a"), vec![20, 21, 22], |_| false));
+        assert_eq!(t.spot(5), None);
+        assert_eq!(
+            t.around(Some("book:a"), vec![6, 5, 4, 3, 20, 21]),
+            Some(vec![])
+        );
+        assert_eq!(t.lines(), &[20, 21, 22][..]);
+        assert_eq!(t.parts()[0].older, vec![3, 4, 5, 6]);
+        assert_eq!(t.spot(5), Some(Spot::Folded(0)));
+        // 再拿一次同一段不會多出兩份；已經收著的照 id 排
+        t.around(Some("book:a"), vec![1, 2, 3, 4]);
+        assert_eq!(t.parts()[0].older, vec![1, 2, 3, 4, 5, 6]);
+        t.unfold(0);
+        assert_eq!(t.spot(5), Some(Spot::Line(4)));
+        // 換到別串了：不收
+        t.spoke(100);
+        t.turn(some("wiki:x"), "頁".into(), 110);
+        assert_eq!(t.around(Some("media:9"), vec![1]), None);
+    }
+
+    /// 先跳過很早的（1–6 展開了），再找中間缺口裡的 12：插進 6 和 20 中間，照 id 排、不重複；
+    /// 後面那段跟著移，還在送的（負的）留在最後
+    #[test]
+    fn 先跳很早的再找中間的_插進缺口() {
+        let mut t = Thread::new(some("book:a"), "書".into());
+        t.merge(Some("book:a"), vec![20, 21], |_| false);
+        t.around(Some("book:a"), vec![1, 2, 5, 6]);
+        t.unfold(0);
+        t.push(-3);
+        assert_eq!(t.lines(), &[1, 2, 5, 6, 20, 21, -3][..]);
+        assert_eq!(
+            t.around(Some("book:a"), vec![4, 11, 12, 6, 13, 20]),
+            Some(vec![2, 5, 6, 7])
+        );
+        assert_eq!(t.lines(), &[1, 2, 4, 5, 6, 11, 12, 13, 20, 21, -3][..]);
+        assert_eq!(t.spot(12), Some(Spot::Line(6)));
+        // 比最後那則還新、後端先回的：接在存好的後面、還在送的前面
+        assert_eq!(t.around(Some("book:a"), vec![30]), Some(vec![10]));
+        assert_eq!(t.lines()[10..], [30, -3]);
+    }
+
+    /// 換頁之後找前一段的：插在那一段裡，後面那段的起點跟著移
+    #[test]
+    fn 插進前一段_後面那段跟著移() {
+        let mut t = book();
+        t.turn(some("wiki:x"), "頁".into(), 110);
+        t.push(30);
+        assert_eq!(froms(&t), [0, 2]);
+        // 2 已經畫著不再放；3 插在第一段的 2 後面，第二段從 3 起
+        assert_eq!(t.around(Some("book:a"), vec![2, 3]), Some(vec![2]));
+        assert_eq!(t.lines(), &[1, 2, 3, 30][..]);
+        assert_eq!(froms(&t), [0, 3]);
     }
 
     #[test]

@@ -317,8 +317,8 @@ class NookActivity : Activity() {
     /** 字幕框按「到對話裡看前後」要找的那則（-1 沒有）、框到什麼時候（0 還沒捲過去） */
     private var natGoto = -1L
     private var natGotoLit = 0L
-    /** 對話裡找不到的那幾則（比拿回來的還早）：框裡的連結換成一句說明 */
-    private val askedFar = mutableSetOf<Long>()
+    /** 按了「到對話裡看前後」沒跳成的：null 是拿過前後那段還是沒有，字是沒拿到的原因（鈕留著再按） */
+    private val askedFar = mutableMapOf<Long, String?>()
     /** 展開之後問了幾次：只列這幾次的，更早的在「整段對話」 */
     private var natCueAsks = 0
     private var cueChat: LinearLayout? = null
@@ -2911,12 +2911,14 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             if (a != null) addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, 0); Rich(this@NookActivity).fill(this, a) })
             else addView(text(if (m.optBoolean("replied")) "她有回，這版後端還沒給回答的內容；打開 Natasha 的對話看" else "她還沒回這句", 14f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, 0) })
             // 回答說「像剛剛講的」時要看前文：跳到對話裡那一刻
-            addView(if (id in askedFar) text("這則比對話裡拿回來的還早，那裡找不到", 13f, col(R.color.muted)).apply { setPadding(0, dp(6), 0, 0) }
+            val far = askedFar[id]
+            addView(if (askedFar.containsKey(id) && far == null) text("Natasha 的對話裡找不到這則", 13f, col(R.color.muted)).apply { setPadding(0, dp(6), 0, 0) }
             else text("到對話裡看前後", 13f, col(R.color.muted)).apply {
                 minHeight = dp(40); gravity = Gravity.CENTER_VERTICAL; compoundDrawablePadding = dp(6)
                 setCompoundDrawablesRelative(getDrawable(R.drawable.ic_message_circle)!!.mutate().apply { setBounds(0, 0, dp(14), dp(14)); setTint(col(R.color.muted)) }, null, null, null)
-                setOnClickListener { natGoto = id; natGotoLit = 0; goTab(4) }
+                setOnClickListener { askedFar.remove(id); natGoto = id; natGotoLit = 0; goTab(4) }
             })
+            if (far != null) addView(text("沒拿到那段對話（$far），再按一次", 13f, col(R.color.muted)))
         }
     }
 
@@ -3392,17 +3394,59 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun isLine(l: JSONObject, id: Long) = l.optLong("id", -2) == id || l.optJSONArray("ids")?.let { a -> (0 until a.length()).any { a.optLong(it, -2) == id } } == true
 
     /** 字幕框要找的那則：對話拿回來、換成那集那串了才找。找到回 true（框起來、捲過去）；
-     *  拿完了還是沒有，那則記成「比拿回來的還早」、不找了 */
+     *  比拿回來的還早就去拿那則前後那段（[natAroundGet]），拿過還是沒有才記成找不到、不找了 */
     private fun natGotoFind(here: Boolean): Boolean {
         if (natGoto < 0 || here || natLoad != 2) return false
         if (natGotoLit != 0L) return SystemClock.uptimeMillis() < natGotoLit
         if (str(JSONObject(NativeNook.natashaTopic(natHere())), "topic") != natTopic) return false
         val a = natLines ?: return false
         if ((0 until a.length()).any { a.optJSONObject(it)?.let { l -> isLine(l, natGoto) } == true }) { natAway = true; return true }
+        if (natAround != natGoto) { natAroundGet(natGoto); return false }
         // 人已經在這頁了：在這裡說一聲，字幕框那則也改說明
-        askedFar += natGoto; natGoto = -1; cueAdapter.notifyDataSetChanged()
-        natNote = "字幕框那則比這裡拿回來的對話還早，這裡找不到"
+        askedFar[natGoto] = null; natGoto = -1; cueAdapter.notifyDataSetChanged()
+        natNote = "字幕框那則在 Natasha 的對話裡找不到"
         return false
+    }
+
+    /** 剛拿回前後那段、正在找的那則（只在那次找，之後對話重拿再按會重新拿）、正在拿的那則（#1211） */
+    private var natAround = -1L
+    private var natAroundBusy = -1L
+
+    /** 字幕框要找的那則不在拿回來的對話裡：拿那則前後那段，照 id 排進對話（已經有的不再放），再找一次；
+     *  後端說不在這串才算找不到。拿的時候換了串、換了要找的就不管；拿不到，字幕框和這裡寫原因，鈕留著再按 */
+    private fun natAroundGet(id: Long) {
+        if (natAroundBusy == id) return
+        natAroundBusy = id
+        val (epoch, topic) = natEpoch to natTopic
+        load.execute {
+            val j = JSONObject(NativeNook.natashaAround(topic ?: "", id))
+            ui.post {
+                if (natAroundBusy == id) natAroundBusy = -1
+                if (isDestroyed || natEpoch != epoch || natTopic != topic || natGoto != id) return@post
+                if (j.optBoolean("login")) { signOut("登入過期了，請重新登入"); return@post }
+                if (j.has("error")) {
+                    askedFar[id] = j.optString("error"); natGoto = -1; cueAdapter.notifyDataSetChanged()
+                    natNote = "沒拿到字幕框那則前後的對話：" + j.optString("error"); natFill()
+                    return@post
+                }
+                val got = j.optJSONArray("lines") ?: JSONArray()
+                val all = natLines?.let { a -> (0 until a.length()).map { a.get(it) } }.orEmpty().toMutableList()
+                val id0 = { o: Any? -> (o as? JSONObject)?.optLong("id", -1) ?: -1 }
+                val have = all.map(id0).toHashSet()
+                for (k in 0 until got.length()) {
+                    val l = got.optJSONObject(k) ?: continue
+                    val lid = id0(l)
+                    if (lid <= 0 || !have.add(lid)) continue
+                    // 照 id 插：存好的（正的）才有順序，還在送的（負的）留在最後
+                    val last = all.indexOfLast { id0(it) > 0 }
+                    val at = all.indexOfFirst { id0(it) > lid }.takeIf { it in 0..last } ?: (last + 1)
+                    all.add(at, l)
+                    natReread?.let { r -> if (at <= r) natReread = r + 1 } // 在重念的那則往後移
+                }
+                natLines = JSONArray(all); pictures.again()
+                natAround = id; natFill(); natAround = -1
+            }
+        }
     }
 
     /** 捲到最新一句。不用 fullScroll：它會把焦點從輸入框搶到泡泡上 */

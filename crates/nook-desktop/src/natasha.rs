@@ -32,7 +32,7 @@ use nook_core::natasha::{
 use nook_core::picture::{Picture, FITTING, MAX, NEED_WORDS, TOO_MANY};
 use nook_core::reader::{self, At};
 use nook_core::spot::{opens, Source};
-use nook_core::thread::{Spot, Thread, Turned};
+use nook_core::thread::{Row as _, Spot, Thread, Turned};
 use nook_core::typing;
 use nook_core::{api::TrendRow, media, trend};
 use nook_draw::avatar::{AvatarState, Mood};
@@ -158,6 +158,8 @@ pub struct Natasha {
     goto_scroll: std::cell::Cell<bool>,
     /// 按的時候對話還沒拿回來（欄收著、載入中、換頁拿以前聊的還在路上）：拿回來再找這則
     goto_wait: Option<i64>,
+    /// 剛拿回前後那段、正在找的那則（[`Root::natasha_around`]）：這次找不到就說找不到，不再拿
+    around: Option<i64>,
     /// 拿以前聊的還在路上幾次（[`Root::natasha_older`]）
     older_busy: u32,
 }
@@ -724,6 +726,11 @@ impl Root {
                 let Some(c) = r.natasha_done(r.natasha.seq, got) else {
                     if r.api.is_some() {
                         r.natasha.missed = Some(loads);
+                        // 字幕框按了等這份的：不要一直等，寫拿不到的原因（鈕留著可以再按）
+                        if let Some(id) = r.natasha.goto_wait.take() {
+                            let why = r.natasha.note.as_ref().map(|s| s.to_string());
+                            r.media_asked_far(id, Some(why.unwrap_or_else(|| "沒拿到對話".into())));
+                        }
                         cx.notify();
                     }
                     return;
@@ -2767,7 +2774,8 @@ impl Root {
                         (l.pictures.iter()).map(|p| seen_view(n.pictures.get(&p.id), t)),
                     ));
             }
-            let lit = goto == Some(l.id);
+            // 她連著回的幾則接成一則：要找的是第二則也框這則
+            let lit = goto.is_some_and(|g| l.has(g));
             if lit && n.goto_scroll.replace(false) {
                 // 前一則放在最上面：跳到的那則上面看得到前文（「像剛剛講的」）
                 n.scroll.scroll_to_item(kids.saturating_sub(1).max(1));
@@ -2920,7 +2928,8 @@ impl Root {
             s => s,
         };
         if !matches!(spot, Some(Spot::Line(_))) {
-            return false;
+            // 比最近拿回來的還早：去拿那則前後那段；拿過還是沒有才算找不到
+            return self.natasha.around != Some(id) && self.natasha_around(id, cx);
         }
         self.natasha_show();
         let n = &mut self.natasha;
@@ -2937,6 +2946,52 @@ impl Root {
         true
     }
 
+    /// 字幕框要找的那則比對話裡拿回來的還早（#1211）：打開她的欄，拿那則前後那段收進「這頁以前聊過」，再找一次。
+    /// 拿的時候換了串、登出就不管；拿不到，字幕框寫原因、鈕留著可以再按
+    fn natasha_around(&mut self, id: i64, cx: &mut Context<Self>) -> bool {
+        let Some(api) = self.natasha_api() else {
+            return false;
+        };
+        let topic = self.natasha.lines.topic().map(str::to_owned);
+        self.natasha_show();
+        cx.spawn(async move |this, cx| {
+            let (a, t) = (api.clone(), topic.clone());
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.chat_around(t.as_deref(), id) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) || r.natasha.lines.topic() != topic.as_deref() {
+                    return;
+                }
+                match got {
+                    Ok(rows) => {
+                        let n = &mut r.natasha;
+                        let put = n.lines.around(topic.as_deref(), rows).unwrap_or_default();
+                        // 插在正在重念的那則前面的，那則往後移
+                        if let Some(at) = n.replay.as_mut() {
+                            for k in put {
+                                *at += usize::from(k <= *at);
+                            }
+                        }
+                        // 只在拿回來的這次找：之後對話重拿、換串回來再按，會重新拿
+                        n.around = Some(id);
+                        let found = r.natasha_goto(id, cx);
+                        r.natasha.around = None;
+                        if !found {
+                            r.media_asked_far(id, None);
+                        }
+                    }
+                    Err(ApiError::Unauthorized) => r.expired(),
+                    Err(e) => r.media_asked_far(id, Some(e.to_string())),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
     /// 對話拿回來了：按的時候還沒拿到的那則再找一次；拿完了還是沒有，字幕框改說「比對話裡拿回來的還早」
     fn natasha_goto_again(&mut self, cx: &mut Context<Self>) {
         let n = &self.natasha;
@@ -2947,7 +3002,7 @@ impl Root {
             return;
         };
         if !self.natasha_goto(id, cx) {
-            self.media_asked_far(id);
+            self.media_asked_far(id, None);
             cx.notify();
         }
     }
