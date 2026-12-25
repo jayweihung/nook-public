@@ -661,6 +661,16 @@ mod tests {
     }
 
     #[test]
+    fn 不能再搶先送時又開口_先送的照樣作廢() {
+        let mut c = Chat::new(true);
+        run(&mut c, &sound(&[(0.5, 0.0), (0.8, 0.3), (1.0, 0.0)]), QUIET);
+        let s = [(0.5, 0.0), (0.8, 0.3), (0.5, 0.0), (0.8, 0.3), (1.0, 0.0)];
+        let e = run(&mut c, &sound(&s), QUIET);
+        assert_eq!(kinds(&e), [Event::Talk, Event::Send(2), Event::Send(3)]);
+        assert_eq!(c.settled(2), Some(false), "只有前半句");
+    }
+
+    #[test]
     fn 認得出她自己的聲音和編出來的字() {
         let hers = "上升邊來的時候，計數器把 q 加一。放開 rst 之後才開始數。";
         assert!(echo("計數器把Q加一，放開", hers));

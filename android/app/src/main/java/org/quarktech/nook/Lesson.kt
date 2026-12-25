@@ -898,7 +898,7 @@ internal class Lesson(private val act: NookActivity) {
         val side = dp(if (act.roomW >= 800) 200 else 240) // 分兩欄時一欄放得下
         val img = SpinView(act).apply { contentDescription = "$what，拖著可以轉"; background = act.round(10, NativeNook.propPaper()) }
         val told = text(if (had == null) "$what（載入中…）" else "$what（拖著可以轉）", 13f, ink("faint"))
-        b.addView(img, LinearLayout.LayoutParams(side, side))
+        b.addView(img, LinearLayout.LayoutParams(side, side).apply { gravity = Gravity.CENTER_HORIZONTAL })
         b.addView(told)
         if (had != null) { img.spin = had.second; return }
         val e = epoch

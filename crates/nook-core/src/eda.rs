@@ -439,7 +439,10 @@ impl Run {
 
     fn flow_label(&self) -> &str {
         (FLOWS.iter())
-            .chain(&[(crate::flow::FLOW, "後段流程")])
+            .chain(&[
+                (crate::flow::FLOW, "後段流程"),
+                (crate::play::FLOW, "自己撥"),
+            ])
             .find(|(f, _)| *f == self.flow)
             .map_or(self.flow.as_str(), |(_, l)| l)
     }
@@ -539,12 +542,29 @@ pub struct Example {
     /// 會亮的板子：這個範例說好哪條訊號接哪種零件（#1147）
     #[serde(deserialize_with = "lenient_one")]
     pub board: Option<crate::board::Spec>,
+    /// 板子上的開關可以自己撥、再跑一次（#1147）；後端還沒有、這個範例不行是 None
+    #[serde(deserialize_with = "lenient_one")]
+    pub play: Option<crate::play::Spec>,
     /// 動手題（#1147）；只有完整內容才有
     #[serde(deserialize_with = "lenient")]
     pub labs: Vec<crate::journey::Lab>,
 }
 
 impl Example {
+    /// 可以自己撥開關的才有
+    pub fn playable(&self) -> Option<&crate::play::Spec> {
+        self.play.as_ref().filter(|p| p.ok())
+    }
+
+    /// `file` 這個波形的板子怎麼接：範例說好的那個檔，或自己撥的那幾次跑出來的（訊號名一樣）
+    pub fn board_for(&self, file: &str) -> Option<crate::board::Spec> {
+        let mut b = self.board.clone()?;
+        if self.playable().is_some() && ["wave.fst", "wave.vcd"].contains(&file) {
+            b.wave = file.into();
+        }
+        Some(b)
+    }
+
     /// 給 Natasha 的設計名：有登記的用設計名（後端讀得到原始碼），沒有的用標題，至少講得出在看什麼；
     /// 太長的照 [`design_key`] 截（跟送出去的一樣，找回來才對得上）
     pub fn seen_name(&self) -> Cow<'_, str> {

@@ -29,6 +29,7 @@ pub mod media;
 pub mod natasha;
 pub mod picture;
 pub mod place;
+pub mod play;
 pub mod podcast;
 pub mod proto;
 pub mod quiz;

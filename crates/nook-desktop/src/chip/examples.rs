@@ -92,6 +92,12 @@ impl Root {
         e.get(e.shown.get(path)?)
     }
 
+    /// 自己撥開關跑出來的波形，也算這個範例的
+    pub(super) fn ex_shown(&mut self, path: &Path, id: &str) -> Option<&Example> {
+        self.chip.ex.shown.insert(path.to_owned(), id.to_owned());
+        self.chip.ex.get(id)
+    }
+
     /// 正在下載範例的檔
     pub(super) fn ex_busy(&self) -> bool {
         self.chip.ex.fetching.is_some()

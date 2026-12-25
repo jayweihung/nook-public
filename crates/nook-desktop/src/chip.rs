@@ -12,6 +12,7 @@ mod examples;
 mod flow;
 mod gds;
 mod journey;
+mod play;
 mod sch;
 mod scope;
 mod sim;
@@ -416,7 +417,7 @@ impl Root {
         }
         self.chip_loading(cx);
         // 範例自己說好的板子
-        let said = self.ex_of(&path).and_then(|x| x.board.clone());
+        let said = (self.ex_of(&path)).and_then(|x| x.board_for(&file_name(&path)));
         cx.spawn(async move |this, cx| {
             let p = path.clone();
             let got = cx
@@ -433,7 +434,9 @@ impl Root {
             let _ = this.update(cx, |r, cx| {
                 let got = got.map(|(w, tree, range, scale, slots)| {
                     // 這個設計存過視圖：照它勾、設進位、回到那段時間；不然先勾最上層有訊號的模組前 8 個
-                    let saved = (r.sim_view_for(&path)).map(|v| v.apply(&tree, scale, range));
+                    let kept = r.play_kept(&path);
+                    let saved = (kept.as_ref().or(r.sim_view_for(&path)))
+                        .map(|v| v.apply(&tree, scale, range));
                     let saved = saved.filter(|a| !a.signals.is_empty() || a.time.is_some());
                     let picked: Vec<SigId> = match &saved {
                         Some(a) if !a.signals.is_empty() => a.signals.iter().map(|s| s.0).collect(),

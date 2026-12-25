@@ -45,7 +45,13 @@ fn input_stream(
     };
     let err = move |e: cpal::Error| {
         eprintln!("nook: 錄音：{e}");
-        lost.store(true, Ordering::Relaxed);
+        // 一時來不及收、排不到優先的，聲音還會繼續來；其他的當裝置不見了
+        if !matches!(
+            e.kind(),
+            cpal::ErrorKind::Xrun | cpal::ErrorKind::RealtimeDenied
+        ) {
+            lost.store(true, Ordering::Relaxed);
+        }
     };
     let stream = match cfg.sample_format() {
         SampleFormat::F32 => dev.build_input_stream(

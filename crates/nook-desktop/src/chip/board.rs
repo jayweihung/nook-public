@@ -20,6 +20,8 @@ pub(super) struct Panel {
     /// 正在播的是第幾次；停了是 None
     playing: Option<u64>,
     runs: u64,
+    /// 自己撥開關（chip/play.rs）
+    pub(super) play: super::play::Panel,
     area: Rc<Cell<Bounds<Pixels>>>,
 }
 
@@ -41,6 +43,19 @@ fn to_draw(slots: &[cb::Slot], lit: &[String]) -> db::Board {
 }
 
 impl Root {
+    /// 照游標那一刻畫；自己撥的時候，輸入照撥的畫成開關
+    fn board_now(&self, o: &Opened) -> db::Board {
+        let mut b = to_draw(&o.slots, &o.lit);
+        if let Some(p) = self.play_on(o) {
+            for (s, d) in o.slots.iter().zip(&mut b.parts) {
+                if let Some(i) = p.input(&o.tree, s) {
+                    (d.kind, d.bits) = (db::Kind::Switch, p.bits(i, o.cursor.unwrap_or(o.range.0)));
+                }
+            }
+        }
+        b
+    }
+
     pub(super) fn board_toggle(&mut self, cx: &mut Context<Self>) {
         self.chip.board.off = !self.chip.board.off;
         self.chip.board.playing = None;
@@ -67,6 +82,9 @@ impl Root {
             return;
         };
         let (ids, from) = (cb::ids(&o.slots), o.cursor.unwrap_or(o.range.0));
+        if self.play_step(from, fwd, cx) {
+            return;
+        }
         let none = if fwd {
             "後面沒有變化了"
         } else {
@@ -162,10 +180,14 @@ impl Root {
     fn board_pick(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         let (x, y, w, _) = local(&self.chip.board.area, at);
         let fit = self.chip_fit();
-        let Some(o) = self.chip.wave_mut() else {
+        let Some(Doc::Wave(o)) = self.chip.cur.as_ref() else {
             return;
         };
-        let Some((i, _)) = to_draw(&o.slots, &o.lit).hit(w, x, y) else {
+        let Some((i, bit)) = self.board_now(o).hit(w, x, y) else {
+            return;
+        };
+        self.play_flip(i, bit);
+        let Some(o) = self.chip.wave_mut() else {
             return;
         };
         for &id in &o.slots[i].sigs {
@@ -189,7 +211,10 @@ impl Root {
         if o.slots.is_empty() || self.chip.board.off || unpx(w) <= 0. {
             return None;
         }
-        let board = to_draw(&o.slots, &o.lit);
+        let board = self.board_now(o);
+        let play = self.play_on(o);
+        // 第一次跑還沒回來、沒跑成：開著的還是原來的波形，在這裡說
+        let first = self.play_first(o);
         let h = board.height(f64::from(unpx(w))) as f32;
         let playing = self.chip.board.playing.is_some();
         let step = |id: &'static str, icon, tip: &'static str| {
@@ -201,13 +226,22 @@ impl Root {
             .items_center()
             .gap(px(2.))
             .pb(px(4.))
+            .flex_wrap()
             .child(
                 step("board-first", Lucide::SkipBack, "回到開頭")
                     .on_click(cx.listener(|r, _, _, cx| r.board_rewind(cx))),
             )
             .child(
-                step("board-prev", Lucide::ChevronLeft, "上一步")
-                    .on_click(cx.listener(|r, _, _, cx| r.board_step(false, cx))),
+                step(
+                    "board-prev",
+                    Lucide::ChevronLeft,
+                    if play.is_some() {
+                        "上一拍"
+                    } else {
+                        "上一步"
+                    },
+                )
+                .on_click(cx.listener(|r, _, _, cx| r.board_step(false, cx))),
             )
             .child(
                 Button::new("board-play")
@@ -218,8 +252,16 @@ impl Root {
                     .on_click(cx.listener(|r, _, _, cx| r.board_play(cx))),
             )
             .child(
-                step("board-next", Lucide::ChevronRight, "下一步")
-                    .on_click(cx.listener(|r, _, _, cx| r.board_step(true, cx))),
+                step(
+                    "board-next",
+                    Lucide::ChevronRight,
+                    if play.is_some() {
+                        "下一拍"
+                    } else {
+                        "下一步"
+                    },
+                )
+                .on_click(cx.listener(|r, _, _, cx| r.board_step(true, cx))),
             )
             .child(
                 div()
@@ -229,11 +271,19 @@ impl Root {
                     .pl(px(8.))
                     .text_size(tx(12.))
                     .text_color(rgb(t.muted))
-                    .child(format!(
-                        "{} · 開關是輸入、燈是輸出 · 點零件，下面的波形就選那一條",
-                        cw::fmt_time(o.scale, o.cursor.unwrap_or(o.range.0))
-                    )),
-            );
+                    .child({
+                        let t = o.cursor.unwrap_or(o.range.0);
+                        let at = cw::fmt_time(o.scale, t);
+                        match play {
+                            Some(p) => format!("第 {} 拍（{at}）", p.beat(t)),
+                            None if first.is_some() => first.unwrap_or_default(),
+                            None => format!(
+                                "{at} · 開關是輸入、燈是輸出 · 點零件，下面的波形就選那一條"
+                            ),
+                        }
+                    }),
+            )
+            .children(self.play_button(o, cx));
         let colors = chip_theme::WAVE;
         let paint = surface(self.chip.board.area.clone(), move |b, window, cx| {
             let m = qt_chart_gpui::GpuiMeasurer::new(window, cx, zoom);
@@ -247,6 +297,7 @@ impl Root {
                 .flex_none()
                 .pb(px(8.))
                 .child(bar)
+                .children(play.map(|p| self.play_bar(p, t, cx)))
                 .child(
                     div()
                         .id("chip-board-area")

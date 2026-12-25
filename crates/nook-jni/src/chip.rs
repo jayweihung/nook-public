@@ -30,6 +30,8 @@ use qt_chart::render::svg::{svg, Layer};
 use qt_chart::render::Prim;
 use serde_json::{json, Value};
 
+mod play;
+
 use crate::{api, api_err, call, fail, guard, journey, lock, opt_string, string, text, LATE};
 
 /// 範例下載到哪（App 私人資料夾旁邊的 eda/）；init 時設
@@ -39,6 +41,7 @@ static STATE: Mutex<Chip> = Mutex::new(Chip {
     full: Vec::new(),
     doc: None,
     note: None,
+    play: None,
 });
 /// 開一次檔加 1：下載到一半又點了別的，回來時對不上就丟掉
 static ROUND: AtomicU64 = AtomicU64::new(0);
@@ -56,6 +59,8 @@ struct Chip {
     doc: Option<Doc>,
     /// 最近一次的錯誤或說明，view 裡帶一次
     note: Option<String>,
+    /// 自己撥開關的那個範例（#1147）
+    play: Option<play::Playing>,
 }
 
 struct Doc {
@@ -147,6 +152,7 @@ pub(crate) fn forget() {
     let mut g = lock(&STATE);
     g.browse = None;
     g.full.clear();
+    g.play = None;
     g.doc = None;
     g.note = None;
 }
@@ -777,6 +783,12 @@ fn view_of(g: &mut Chip) -> Value {
         Body::Wave(o) => {
             v["kind"] = "wave".into();
             v["wave"] = wave_json(o);
+            v["play"] = play::json(g.play.as_ref(), d, ex, o);
+            // 自己撥的那個檔：步驟列照樣亮在「波形」
+            if let Some((x, e)) = (g.play.as_ref().filter(|x| x.on(&d.path).is_some())).zip(ex) {
+                v["file"] = x.first_file().into();
+                v["title"] = format!("自己撥：{}", e.title).into();
+            }
         }
         Body::Src(lines) => {
             v["kind"] = "src".into();
@@ -870,7 +882,10 @@ pub fn board_png(w: f64, dpr: f64) -> Option<Vec<u8>> {
         return None;
     }
     let mut g = lock(&STATE);
-    let Some(Body::Wave(o)) = g.doc.as_mut().map(|d| &mut d.body) else {
+    let Chip { doc, play, .. } = &mut *g;
+    let Some(d) = doc else { return None };
+    let on = play.as_ref().and_then(|x| x.on(&d.path));
+    let Body::Wave(o) = &mut d.body else {
         return None;
     };
     if o.slots.is_empty() {
@@ -891,13 +906,16 @@ pub fn board_png(w: f64, dpr: f64) -> Option<Vec<u8>> {
         cb::Kind::SevenSeg => db::Kind::SevenSeg,
         cb::Kind::Traffic => db::Kind::Traffic,
     };
-    let parts = (o.slots.iter().zip(lit))
+    let mut parts: Vec<_> = (o.slots.iter().zip(lit))
         .map(|(s, bits)| db::Part {
             kind: kind(s.kind),
             name: s.name.clone(),
             bits,
         })
         .collect();
+    if let Some(p) = on {
+        play::switches(p, o, t, &mut parts);
+    }
     let b = db::Board { parts };
     let (h, prims) = (b.height(w), b.prims(w, &chip_theme::WAVE, &EstMeasurer));
     o.board = Some((b, w));
@@ -917,6 +935,9 @@ pub fn board_png(w: f64, dpr: f64) -> Option<Vec<u8>> {
 /// - `board-play` a=1 是剛按播放：往後一步，已經在最後就從頭；沒有下一步時回的多一個 `stop`
 /// - `board-first` 游標回到檔頭
 /// - `board-tap` a=x、b=y：點零件，那幾條加進波形、選起來
+/// - 自己撥開關（在撥的時候，`board-edge` 一拍一拍走、`board-tap` 點到輸入就撥過去）：`play-on` 開始撥（第一次先跑
+///   一次）、`play-off` 回原來的波形、`play-run` 跑一次、`play-more` 多跑幾拍、`play-stop` 不等了、`play-clear` 全部清掉、
+///   `play-remove` a=拿掉第幾次；回的 `play.busy` 是 true 就接著叫 chipPlay
 /// - 動手題：`lab-go` a=第幾題、`lab-peek` 先看波形、`lab-off` 回一般的波形、`lab-look` 停到那一刻（答完了的）
 /// - `close` 關掉檔
 pub fn act(what: &str, a: f64, b: f64) -> Value {
@@ -930,7 +951,15 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
         g.doc = None;
         return view_of(&mut g);
     }
-    let Some(Body::Wave(o)) = g.doc.as_mut().map(|d| &mut d.body) else {
+    if what.starts_with("play-") {
+        play::act(&mut g, what, a);
+        return view_of(&mut g);
+    }
+    let Chip { doc, play, .. } = &mut *g;
+    let on =
+        (doc.as_ref()).is_some_and(|d| (play.as_ref()).is_some_and(|x| x.on(&d.path).is_some()));
+    let play = play.as_mut().filter(|_| on).map(|x| &mut x.p);
+    let Some(Body::Wave(o)) = doc.as_mut().map(|d| &mut d.body) else {
         return view_of(&mut g);
     };
     let (mut note, mut stop) = (None, false);
@@ -971,6 +1000,16 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
                     }
                     None => o.picked.push(id),
                 }
+            }
+        }
+        "board-edge" if on => {
+            let from = o.cursor.unwrap_or(o.range.0);
+            let to = play.and_then(|p| p.turn_beat(from, a > 0.5, o.range.1));
+            if let Some(t) = to {
+                o.cursor = Some(t);
+                o.win = cw::show(o.win, t, o.range);
+            } else if a > 0.5 {
+                note = Some("到最後一拍了；按「多跑幾拍」再往後看".to_string());
             }
         }
         "board-edge" | "board-play" => {
@@ -1014,6 +1053,12 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
         }
         "board-tap" => {
             let hit = o.board.as_ref().and_then(|(d, w)| d.hit(*w, a, b));
+            let input = hit.and_then(|(i, bit)| Some((o.slots.get(i)?, bit?)));
+            if let (Some(p), Some((s, bit))) = (play, input) {
+                if let Some(i) = p.input(&o.tree, s) {
+                    p.flip(i, bit as u32, o.cursor.unwrap_or(o.range.0));
+                }
+            }
             let sigs = hit
                 .and_then(|(i, _)| o.slots.get(i))
                 .map(|s| s.sigs.clone());
@@ -1222,6 +1267,14 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipDo<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipPlay<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(play::step())))
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipBoard<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -1398,6 +1451,125 @@ b11 c
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // mutation：撥到輸出、燈也當開關 → 多一筆；換了波形不照原本的時間 → 游標不見；在看原始碼還換 → kind 變 wave
+    #[test]
+    fn 自己撥開關_先跑一次_撥了再跑_停在同一拍() {
+        use nook_core::play::Got;
+        let _g = crate::test_global();
+        forget();
+        let dir = std::env::temp_dir().join(format!("nook-play-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, new) = (dir.join("lamp_tb.vcd"), dir.join("wave.vcd"));
+        std::fs::write(&path, LAMP).unwrap();
+        std::fs::write(&new, LAMP).unwrap();
+        let ex: Example = serde_json::from_value(json!({
+            "id": "lamp", "title": "燈", "files": [{"name": "lamp_tb.vcd"}],
+            "board": {"wave": "lamp_tb.vcd", "parts": [
+                {"kind": "switch", "sig": "tb.go", "name": "開關"}, {"kind": "led", "sig": "tb.out", "name": "燈"}]},
+            "play": {"design": "lamp", "step": 5, "inputs": [{"sig": "tb.go", "name": "開關 go", "width": 1, "init": 0}]}
+        }))
+        .unwrap();
+        let body = load(&path, ex.board.as_ref()).unwrap();
+        {
+            let mut g = lock(&STATE);
+            g.full = vec![ex];
+            g.doc = Some(Doc {
+                ex: Some("lamp".into()),
+                path: path.clone(),
+                body,
+            });
+        }
+        assert_eq!(view()["play"]["on"], false);
+        let v = act("play-on", 0., 0.);
+        assert_eq!(
+            (&v["play"]["on"], &v["play"]["busy"]),
+            (&json!(false), &json!(true))
+        );
+        let done = |p: &Path| {
+            let mut g = lock(&STATE);
+            let x = g.play.as_mut().unwrap();
+            let was = x.p.wave().map(Path::to_owned);
+            let (want, _) = x.p.ask().unwrap();
+            assert!(x.p.got(&want, Ok(Got::Wave(p.to_owned()))));
+            play::arrived(&mut g, was);
+        };
+        done(&new);
+        let v = view();
+        assert_eq!(
+            (&v["play"]["on"], &v["file"]),
+            (&json!(true), &json!("lamp_tb.vcd"))
+        );
+        assert_eq!(v["title"], "自己撥：燈");
+        assert_eq!(act("board-edge", 1., 0.)["play"]["beat"], "第 1 拍（5 ns）");
+
+        // 點開關那格撥過去；點燈不算
+        board_png(360., 1.).unwrap();
+        let spot = |part: usize| {
+            let g = lock(&STATE);
+            let Some(Body::Wave(o)) = g.doc.as_ref().map(|d| &d.body) else {
+                panic!("不是波形");
+            };
+            let (b, w) = o.board.as_ref().unwrap();
+            (0..120)
+                .flat_map(|y| (0..360).map(move |x| (f64::from(x), f64::from(y))))
+                .find(|&(x, y)| {
+                    b.hit(*w, x, y)
+                        .is_some_and(|h| h.0 == part && h.1.is_some())
+                })
+                .unwrap()
+        };
+        let (x, y) = spot(1);
+        assert_eq!(act("board-tap", x, y)["play"]["pokes"], json!([]));
+        let (x, y) = spot(0);
+        let v = act("board-tap", x, y);
+        assert_eq!(v["play"]["pokes"], json!(["第 1 拍 開關 go 撥成 1"]));
+        assert_eq!(v["play"]["tone"], "stale");
+
+        act("play-run", 0., 0.);
+        done(&new);
+        let v = view();
+        assert_eq!(
+            (&v["play"]["tone"], &v["wave"]["cursor"]),
+            (&json!("calm"), &json!("5 ns"))
+        );
+
+        // 回原來的；再按一次接著撥，不重跑
+        let v = act("play-off", 0., 0.);
+        assert_eq!(
+            (&v["play"]["on"], &v["title"]),
+            (&json!(false), &json!("燈"))
+        );
+        let v = act("play-on", 0., 0.);
+        assert_eq!(
+            (&v["play"]["on"], &v["play"]["busy"]),
+            (&json!(true), &json!(false))
+        );
+
+        // 跑的時候回原來的：跑完不拉回來，要看再按
+        act("play-more", 0., 0.);
+        act("play-off", 0., 0.);
+        done(&new);
+        assert_eq!(view()["play"]["on"], false);
+        let v = act("play-on", 0., 0.);
+        assert_eq!(
+            (&v["play"]["on"], &v["play"]["busy"]),
+            (&json!(true), &json!(false))
+        );
+
+        // 跑的時候去看原始碼：不拉回來
+        act("play-more", 0., 0.);
+        lock(&STATE).doc = Some(Doc {
+            ex: Some("lamp".into()),
+            path: dir.join("lamp.v"),
+            body: Body::Src(colored("module lamp;")),
+        });
+        done(&new);
+        assert_eq!(view()["kind"], "src");
+        forget();
+        assert!(lock(&STATE).play.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // mutation：沒答完就給那一刻 → 答案先被看到；關掉檔題目還開著 → 開別的波形也冒出題目
     #[test]
     fn 動手題_先蓋著_答完停在那一刻_換別的檔就沒有() {
@@ -1427,6 +1599,7 @@ b11 c
                 body,
             }),
             note: None,
+            play: None,
         };
         let v = view();
         assert_eq!((&v["labs"], &v["drill"]), (&json!(true), &Value::Null));
