@@ -49,6 +49,26 @@ pub(crate) struct Stats {
 }
 
 impl Root {
+    /// 給 Natasha 看的（#1196）：上面那行、近 30 天有聽的那幾天（分鐘）
+    pub(crate) fn stats_seen(&self) -> Vec<String> {
+        let mut out = vec!["統計".to_owned()];
+        let Some(days) = &self.media.study.stats.days else {
+            return out;
+        };
+        if let Some((day, time)) =
+            media::listened_line(days, self.media.study.stats.picked.as_deref())
+        {
+            out.push(format!("{day}：{time}"));
+        }
+        out.extend(
+            days[days.len().saturating_sub(30)..]
+                .iter()
+                .filter(|d| d.seconds > 0)
+                .map(|d| format!("{} 聽了 {} 分鐘", d.day, d.seconds.div_ceil(60))),
+        );
+        out
+    }
+
     /// 切到這頁就重拿（剛聽的也算進來），舊的先留著看
     pub(crate) fn load_stats(&mut self, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };

@@ -108,6 +108,34 @@ impl Root {
         self.chip.ex.get(id)
     }
 
+    /// 給 Natasha 看的（#1196）：還沒開檔時晶片頁的範例清單（開著檔是空的）（學習路線、各級、展開那級的範例名）。
+    /// 只送後端的範例，「我的設計」和這台的檔不送
+    pub(crate) fn ex_seen(&self) -> Vec<String> {
+        if self.chip.cur.is_some() {
+            return Vec::new();
+        }
+        let b = &self.chip.ex.browse;
+        let mut out = vec!["晶片頁的範例清單".to_owned()];
+        if !b.q.trim().is_empty() {
+            out.push(format!("搜尋「{}」", b.q.trim()));
+        }
+        let route = b.route();
+        if !route.is_empty() {
+            out.push("【照順序學】".to_owned());
+            out.extend(route.iter().map(|x| match &x.path {
+                Some(p) => format!("{} {}", p.no, x.title),
+                None => x.title.clone(),
+            }));
+        }
+        for s in b.sections.iter().flatten() {
+            out.push(format!("【{}】{} 個", s.level, s.count));
+            if s.open {
+                out.extend(s.items.iter().map(|x| x.title.clone()));
+            }
+        }
+        out
+    }
+
     /// 正在下載範例的檔
     pub(super) fn ex_busy(&self) -> bool {
         self.chip.ex.fetching.is_some()

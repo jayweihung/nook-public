@@ -125,16 +125,16 @@ class NookActivity : Activity() {
         const val OPEN_CLASSROOM = "/nook/open/classroom"
         // appassets 是 Android 留給 App 自己攔的網域，不會真的連出去
         const val WIKI_URL = "https://appassets.androidplatform.net/wiki"
-        val TABS = listOf("館藏", "影音", "Wiki", "熱門", "Natasha", "設定", "教室", "晶片")
+        val TABS = listOf("館藏", "影音", "Wiki", "熱門", "Natasha", "設定", "教室", "晶片", "LLM")
         /** 導覽列、選單的順序（同桌面側欄）；號碼是 tab */
-        val ORDER = listOf(0, 1, 2, 3, 6, 7, 4, 5)
+        val ORDER = listOf(0, 1, 2, 3, 6, 7, 8, 4, 5)
         /** 等多久算太久 */
         const val SLOW = 8_000L
         /** 拿不到的說法都這樣開頭：[say] 會給「再試一次」 */
         val BAD = listOf("拿不到", "打不開", "搜尋不到：", "圖書館載入失敗", "無法載入", "讀不到")
         /** 照 TABS 的順序 */
         val NAV = intArrayOf(R.drawable.ic_library_big, R.drawable.ic_headphones, R.drawable.ic_book_open_text, R.drawable.ic_flame,
-            R.drawable.ic_message_circle, R.drawable.ic_settings, R.drawable.ic_graduation_cap, R.drawable.ic_cpu)
+            R.drawable.ic_message_circle, R.drawable.ic_settings, R.drawable.ic_graduation_cap, R.drawable.ic_cpu, R.drawable.ic_brain_circuit)
     }
 
     private val vault = KeyVault("nook-key", KEY_PREFS)
@@ -190,6 +190,8 @@ class NookActivity : Activity() {
     private val wikiSrc by lazy { WikiSrc(this) }
     /** 晶片（#757）：範例、波形、原始碼；狀態在 Rust，畫面在 Chip.kt */
     private val chip by lazy { Chip(this) }
+    /** 模型設計台：算式和狀態在 Rust，畫面在 Llm.kt */
+    private val llm by lazy { Llm(this) }
 
     // Wiki（第 4 步）：開著的那頁 {slug,title,html,csp}、返回用的上一頁、搜尋結果或書目（有就顯示清單）
     private var wiki: JSONObject? = null
@@ -905,6 +907,7 @@ class NookActivity : Activity() {
             tab == 4 -> natashaView(false)
             tab == 5 -> settingsView()
             tab == Chip.TAB -> chip.page()
+            tab == Llm.TAB -> llm.page()
             else -> classroom.page()
         }
         val content = if (natSheet) natOver(main) else if (natW == 0) main else LinearLayout(this).apply {
@@ -2669,6 +2672,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             6 -> j.put("screen", if (classroom.lesson.shown) "classroom" else "natasha")
             // 開著哪個範例的哪個檔、內容、波形游標由 Rust 補，這裡只給原始碼看得到哪幾行、選了哪些字；沒開檔 Rust 當一般聊天
             Chip.TAB -> { j.put("screen", "chip"); chip.seenLines()?.let { (a, b) -> j.put("from", a).put("to", b) }; chip.picked()?.let { (a, b) -> j.put("pick_from", a).put("pick_to", b) } }
+            // 現在設計的那幾行字由 Rust 補
+            Llm.TAB -> j.put("screen", "llm")
             else -> j.put("screen", "natasha")
         }
         return j.toString()
@@ -3575,7 +3580,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         if (tab != 5) tab = 0 // 其他頁的內容都清掉了，再登入從館藏開始；設定頁留著，要看「已重新連結」
         placeFile.delete()
         library.reset(); links.reset(); wikiSrc.reset(); scrolledTo.clear()
-        signedIn = false; reading = null; readFull = false; bookTab = -1; books = JSONArray(); resume = JSONArray(); domains = null; shelfTotal = 0; shelfPick.clear(); shelfPick.sort = null; shelfBox?.setText(""); mine = null; hot.reset(); classroom.reset(); chip.reset(); covers.clear(); note = say
+        signedIn = false; reading = null; readFull = false; bookTab = -1; books = JSONArray(); resume = JSONArray(); domains = null; shelfTotal = 0; shelfPick.clear(); shelfPick.sort = null; shelfBox?.setText(""); mine = null; hot.reset(); classroom.reset(); chip.reset(); llm.reset(); covers.clear(); note = say
         media = null; ep = null; epNote = null; mediaNote = null; mediaSrc = null; mediaCat = null; sugAll = false; thumbs.evictAll(); thumbBad.clear(); epShown = JSONArray(); epAdapter.notifyDataSetChanged()
         podDlg?.dismiss(); podDlg = null; peekDlg?.dismiss(); anna.close(); wikiQueue.close(); find.close()
         setMode(0); study = 0; stats.reset(); quiz = null; quizNote = null; voc = null; vocNote = null; vocSrc = null; vocBox.setText("")

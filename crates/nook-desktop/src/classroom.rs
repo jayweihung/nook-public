@@ -1649,6 +1649,39 @@ impl Root {
         d
     }
 
+    /// 給 Natasha 看的（#1196）：沒在上課時的教室首頁，我在上的課、各學院的老師、點開的那位老師
+    pub(crate) fn classroom_seen(&self) -> Vec<String> {
+        let c = &self.classroom;
+        let mut out = vec!["教室".to_owned()];
+        let Some(roster) = &c.roster else { return out };
+        let name = |id: &str| {
+            roster
+                .tutors
+                .get(id)
+                .map_or(id.to_owned(), |t| t.topic.clone())
+        };
+        if !c.mine.is_empty() {
+            out.push("【我在上的課】".to_owned());
+            out.extend(c.mine.iter().map(|m| match m.due {
+                0 => name(&m.tutor),
+                n => format!("{}（{n} 節要複習）", name(&m.tutor)),
+            }));
+        }
+        for col in &roster.colleges {
+            let tutors: Vec<String> = (col.order.iter())
+                .filter(|id| roster.tutors.contains_key(*id))
+                .map(|id| name(id))
+                .collect();
+            if !tutors.is_empty() {
+                out.push(format!("【{}】{}", col.name, tutors.join("、")));
+            }
+        }
+        if let Some(tu) = &c.tutor {
+            out.push(format!("點開的老師：{}", name(tu)));
+        }
+        out
+    }
+
     pub(crate) fn classroom_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         if self.api.is_none() {
             return self.shelf_view(t, cx);

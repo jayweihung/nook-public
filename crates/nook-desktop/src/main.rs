@@ -20,6 +20,7 @@ mod late;
 mod lesson;
 mod library;
 mod links;
+mod llm;
 mod local_natasha;
 mod local_say;
 mod local_src;
@@ -84,8 +85,10 @@ actions!(
         ShowHot,
         ShowClassroom,
         ShowChip,
+        ShowLlm,
         ShowSettings,
         ToggleNatasha,
+        ZoomNatasha,
         ZoomIn,
         ZoomOut,
         ZoomReset,
@@ -118,19 +121,21 @@ enum Section {
     Hot,
     Classroom,
     Chip,
+    Llm,
     Natasha,
     Settings,
 }
 
 impl Section {
-    /// 側欄由上到下；分隔線在熱門和 Natasha 中間。設定另外放在側欄最下面
-    const ALL: [Section; 7] = [
+    /// 側欄由上到下是前 7 個；設定另外放在側欄最下面。Natasha 不在側欄，是放大她時的那頁（[`Root::natasha_zoom`]）
+    const ALL: [Section; 8] = [
         Section::Library,
         Section::Media,
         Section::Wiki,
         Section::Hot,
         Section::Classroom,
         Section::Chip,
+        Section::Llm,
         Section::Natasha,
     ];
 
@@ -142,6 +147,7 @@ impl Section {
             Section::Hot => "熱門",
             Section::Classroom => "教室",
             Section::Chip => "晶片",
+            Section::Llm => "LLM",
             Section::Natasha => "Natasha",
             Section::Settings => "設定",
         }
@@ -155,6 +161,7 @@ impl Section {
             Section::Hot => Lucide::Flame,
             Section::Classroom => Lucide::GraduationCap,
             Section::Chip => Lucide::Cpu,
+            Section::Llm => Lucide::BrainCircuit,
             Section::Natasha => Lucide::MessageCircle,
             Section::Settings => Lucide::Settings,
         }
@@ -301,6 +308,8 @@ struct Root {
     signing_in: bool,
     _inbox: Task<()>,
     natasha_open: bool,
+    /// 放大 Natasha（section 是 Natasha）之前在看哪一頁：她看的、側欄亮的、縮回去的都是這頁
+    natasha_from: Section,
     drawer_open: bool,
     /// 中間內容區多寬（扣掉側欄、右欄、左右留白；每次畫時算）
     main_w: f32,
@@ -347,6 +356,7 @@ struct Root {
     settings: settings::Settings,
     classroom: classroom::Classroom,
     chip: chip::Chip,
+    llm: llm::Llm,
     _player_inbox: Task<()>,
     _video_inbox: Task<()>,
     _anim_inbox: Task<()>,
@@ -560,6 +570,7 @@ impl Root {
             settings: settings::Settings::default(),
             classroom: classroom::Classroom::default(),
             chip: chip::Chip::default(),
+            llm: llm::Llm::default(),
             _player_inbox,
             _video_inbox,
             _anim_inbox,
@@ -570,6 +581,7 @@ impl Root {
             section: Section::Library,
             book_from: None,
             natasha_open: true,
+            natasha_from: Section::Library,
             drawer_open: false,
             main_w: 0.,
             view_w: 0.,
@@ -600,17 +612,22 @@ impl Root {
         #[cfg(debug_assertions)]
         root.debug_input(window, cx);
         root.snap(window, cx);
-        // NOOK_OPEN 開 App 就切到那一頁：library、media、wiki、hot、classroom、chip、natasha、settings 正式版也認（配 NOOK_SHOT），
+        // NOOK_OPEN 開 App 就切到那一頁：library、media、wiki、hot、classroom、chip、llm、natasha、settings 正式版也認（配 NOOK_SHOT），
         // 指到某一項的（chip:<範例 id>、chip:sim:<設計>[:wave]、lesson:…、wiki:…，下面那些）只有 debug 版
         match std::env::var("NOOK_OPEN").as_deref() {
             Ok("library") => root.go(Section::Library, cx),
             Ok("wiki") => root.go(Section::Wiki, cx),
-            Ok("natasha") => root.section = Section::Natasha,
+            // 側欄沒有她了：開在館藏、她放大
+            Ok("natasha") => {
+                root.go(Section::Library, cx);
+                root.natasha_zoom(cx);
+            }
             Ok("settings") => root.go(Section::Settings, cx),
             #[cfg(debug_assertions)]
             Ok("whatsnew") => root.open_whats_new(cx),
             Ok("media") => root.go(Section::Media, cx),
             Ok("hot") => root.go(Section::Hot, cx),
+            Ok("llm") => root.go(Section::Llm, cx),
             Ok(s) if s.starts_with("chip") => root.go(Section::Chip, cx),
             Ok(s) if s.starts_with("classroom") => root.go(Section::Classroom, cx),
             _ => {}
@@ -762,6 +779,14 @@ impl Root {
             }
         })
         .detach();
+    }
+
+    /// 在看哪一頁：放大 Natasha 時是放大前那頁（她看的、側欄亮的都是這頁）
+    fn page(&self) -> Section {
+        match self.section {
+            Section::Natasha => self.natasha_from,
+            s => s,
+        }
     }
 
     /// 背景拿的東西回來時，還是不是送出時那把金鑰（中間登出、換金鑰就丟掉）
@@ -1546,6 +1571,7 @@ impl Root {
         self.classroom_reset();
         // 背景還在算的波形回來時核對 Arc，對不上就丟
         self.chip = chip::Chip::default();
+        self.llm = llm::Llm::default();
     }
 
     /// 登出：畫面回登入，背景撤金鑰、清本機
@@ -1622,6 +1648,19 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// 給 Natasha 看的「我的劃線」（#1196）：哪本書、劃的那段、筆記
+    fn mine_seen(&self, m: &Mine) -> Vec<String> {
+        let mut out = vec!["我的劃線".to_owned()];
+        out.extend(m.items.iter().map(|a| {
+            let mut s = format!("《{}》{}", mine_title(a), a.selected_text);
+            if let Some(n) = a.note.as_deref().filter(|n| !n.trim().is_empty()) {
+                s += &format!("（筆記：{n}）");
+            }
+            s
+        }));
+        out
     }
 
     /// 我的劃線：連著同一本書的放一組，書名在上面；每則左邊一條是劃線的顏色
@@ -1893,6 +1932,10 @@ impl Root {
             self.last_save();
         }
         let was = std::mem::replace(&mut self.section, s);
+        // 放大 Natasha（關書回她那頁也走這裡）：記著底下是哪頁
+        if s == Section::Natasha && was != Section::Natasha {
+            self.natasha_from = was;
+        }
         self.book_from = None;
         // 離開教室：這句不念了，回來再從這句念（同手機版）
         if (was == Section::Classroom) != (s == Section::Classroom) {
@@ -1900,7 +1943,7 @@ impl Root {
         }
         self.drawer_open = false;
         self.ask_pick = None;
-        if s != Section::Settings {
+        if s != Section::Settings && s != Section::Natasha {
             theme::remember(s.title());
         }
         if s == Section::Hot {
@@ -1926,7 +1969,8 @@ impl Root {
 
     fn sidebar(&self, t: &Tokens, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let row = |s: Section, cx: &mut Context<Self>| {
-            let on = s == self.section;
+            // 放大 Natasha 時亮的是底下那頁
+            let on = s == self.page();
             // 後面的記號：沒看過的幾則、有新版。要注意的（新報告、Reddit 擋了）才用警告色
             let mark = match s {
                 Section::Hot => self.hot_badge().map(|(n, alert)| {
@@ -2024,9 +2068,8 @@ impl Root {
             .bg(rgb(t.panel))
             .border_r_1()
             .border_color(rgb(t.line))
-            .children(Section::ALL[..6].iter().map(|&s| row(s, cx)))
-            .child(div().h_px().mx(px(6.)).my(px(6.)).bg(rgb(t.line)))
-            .child(row(Section::Natasha, cx))
+            // 她不是一頁，是每頁都在的右欄（#1196）：側欄沒有她
+            .children(Section::ALL[..7].iter().map(|&s| row(s, cx)))
             .child(div().flex_1())
             .child(row(Section::Settings, cx))
     }
@@ -2050,14 +2093,31 @@ impl Root {
             .bg(rgb(t.panel))
             .child(body)
             .child(
-                div().absolute().top(px(8.)).right(px(8.)).child(
-                    Button::new("natasha-close")
-                        .ghost()
-                        .small()
-                        .icon(IconName::Close)
-                        .tooltip(format!("收起（{MOD}\\）"))
-                        .on_click(cx.listener(|r, _, _, cx| r.natasha_toggle(cx))),
-                ),
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .flex()
+                    .gap(px(4.))
+                    // 開著本機的東西時她整欄不連後端，放大也沒東西看
+                    .when(!self.natasha_local(), |d| {
+                        d.child(
+                            Button::new("natasha-zoom")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Maximize)
+                                .tooltip(format!("放大（{MOD}⇧\\）"))
+                                .on_click(cx.listener(|r, _, _, cx| r.natasha_zoom(cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("natasha-close")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .tooltip(format!("收起（{MOD}\\）"))
+                            .on_click(cx.listener(|r, _, _, cx| r.natasha_toggle(cx))),
+                    ),
             );
         let panel = panel.text_selection_scope(Pane::Hers.scope(cx));
         div().flex().flex_none().h_full().child(line).child(panel)
@@ -2169,17 +2229,43 @@ impl Render for Root {
         if self.section == Section::Chip {
             self.chip_prepare(window, cx);
         }
+        if self.section == Section::Llm {
+            self.llm_prepare(window, cx);
+        }
         let open = if self.in_lesson() {
             self.classroom.ask_natasha
         } else {
             self.natasha_open
         };
         let side = open && self.section != Section::Natasha && !full;
+        // 收起時右緣留一條窄邊放她的小頭像，點了打開；窄視窗不留（#1196）
+        let strip = !open && self.section != Section::Natasha && !full && lay != Layout::Narrow;
         let natasha_w = self.pane_w(&split::NATASHA);
-        self.main_w = room - if side && dock { natasha_w } else { 0. };
+        self.main_w = room
+            - if side && dock { natasha_w } else { 0. }
+            - if strip { natasha::STRIP_W } else { 0. };
         self.local_prepare(cx);
-        let natasha_page = (self.section == Section::Natasha)
-            .then(|| self.natasha_body(self.main_w + 64., t, window, cx));
+        let natasha_page = (self.section == Section::Natasha).then(|| {
+            let body = self.natasha_body(self.main_w + 64., t, window, cx);
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(body)
+                .child(
+                    div().absolute().top(px(8.)).right(px(8.)).child(
+                        Button::new("natasha-unzoom")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Minimize)
+                            .tooltip(format!("縮回{}（Esc）", self.natasha_from.title()))
+                            .on_click(cx.listener(|r, _, _, cx| r.natasha_unzoom(cx))),
+                    ),
+                )
+        });
+        let natasha_strip = strip.then(|| self.natasha_strip(t, cx));
         let natasha_panel = side.then(|| self.natasha_panel(t, window, cx));
         if natasha_page.is_none() && natasha_panel.is_none() {
             self.natasha_hidden();
@@ -2585,6 +2671,9 @@ impl Render for Root {
             .when(self.section == Section::Chip, |d| {
                 d.child(ui::enter("in-chip", self.chip_view(t, cx)))
             })
+            .when(self.section == Section::Llm, |d| {
+                d.child(ui::enter("in-llm", self.llm_view(t, cx)))
+            })
             .when(self.section == Section::Settings, |d| {
                 d.child(ui::enter("in-set", self.settings_view(t, cx)))
             })
@@ -2637,6 +2726,9 @@ impl Render for Root {
             }))
             .capture_any_mouse_up(cx.listener(Self::ask_pick_up))
             .on_key_down(cx.listener(|r, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                if r.natasha_zoom_key(ev, cx) {
+                    return cx.stop_propagation();
+                }
                 r.media_key(ev, window, cx);
                 r.lesson_key(ev, window, cx);
                 r.chip_key(ev, window, cx);
@@ -2648,11 +2740,13 @@ impl Render for Root {
             .on_action(cx.listener(|r, _: &ShowHot, _, cx| r.go(Section::Hot, cx)))
             .on_action(cx.listener(|r, _: &ShowClassroom, _, cx| r.go(Section::Classroom, cx)))
             .on_action(cx.listener(|r, _: &ShowChip, _, cx| r.go(Section::Chip, cx)))
+            .on_action(cx.listener(|r, _: &ShowLlm, _, cx| r.go(Section::Llm, cx)))
             .on_action(cx.listener(|r, _: &ShowSettings, _, cx| r.go(Section::Settings, cx)))
             .on_action(cx.listener(|r, _: &ZoomIn, w, cx| r.set_look(|l| l.zoom_by(1), w, cx)))
             .on_action(cx.listener(|r, _: &ZoomOut, w, cx| r.set_look(|l| l.zoom_by(-1), w, cx)))
             .on_action(cx.listener(|r, _: &ZoomReset, w, cx| r.set_look(|l| l.zoom = 100, w, cx)))
             .on_action(cx.listener(|r, _: &ToggleNatasha, _, cx| r.natasha_toggle(cx)))
+            .on_action(cx.listener(|r, _: &ZoomNatasha, _, cx| r.natasha_zoom(cx)))
             .on_action(cx.listener(|r, _: &OpenPalette, w, cx| r.palette_toggle(w, cx)))
             .size_full()
             .flex()
@@ -2675,6 +2769,7 @@ impl Render for Root {
                         d.child(self.splitter(&split::SIDEBAR, t, cx))
                     })
                     .child(center.text_selection_scope(Pane::Main.scope(cx)))
+                    .children(natasha_strip)
                     .when_some(natasha_panel, |d, panel| {
                         if dock {
                             d.child(panel)
@@ -2759,8 +2854,12 @@ fn main() {
             KeyBinding::new(k!("4"), ShowHot, None),
             KeyBinding::new(k!("5"), ShowClassroom, None),
             KeyBinding::new(k!("6"), ShowChip, None),
+            KeyBinding::new(k!("7"), ShowLlm, None),
             KeyBinding::new(k!(","), ShowSettings, None),
             KeyBinding::new(k!("\\"), ToggleNatasha, None),
+            // 同一個鍵：有的鍵盤配置送的是 shift-\，有的是 |
+            KeyBinding::new(k!("shift-\\"), ZoomNatasha, None),
+            KeyBinding::new(k!("|"), ZoomNatasha, None),
             KeyBinding::new(k!("="), ZoomIn, None),
             KeyBinding::new(k!("+"), ZoomIn, None),
             KeyBinding::new(k!("-"), ZoomOut, None),
@@ -2782,6 +2881,7 @@ fn main() {
                 MenuItem::action("熱門", ShowHot),
                 MenuItem::action("教室", ShowClassroom),
                 MenuItem::action("晶片", ShowChip),
+                MenuItem::action("LLM", ShowLlm),
                 MenuItem::separator(),
                 MenuItem::action("放大", ZoomIn),
                 MenuItem::action("縮小", ZoomOut),
@@ -3221,7 +3321,8 @@ mod tests {
             "ctrl-1"
         };
         assert_eq!(k!("1"), want);
-        // 分隔線下面只有 Natasha，沒有數字鍵
-        assert_eq!(Section::ALL[6], Section::Natasha);
+        // 側欄只列前 7 個；最後的 Natasha 是放大用的，沒有數字鍵
+        assert_eq!(Section::ALL[7], Section::Natasha);
+        assert!(!Section::ALL[..7].contains(&Section::Natasha));
     }
 }

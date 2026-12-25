@@ -1,0 +1,308 @@
+package org.quarktech.nook
+
+import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * LLM 頁：模型設計台（同電腦版 llm.rs）。撥旋鈕，參數、記憶體、運算、速度馬上跟著變。
+ * 算式和字都在 Rust（nook-jni llm.rs），這裡只畫。內螢幕左旋鈕右結果，各捲各的；外螢幕一欄，
+ * 捲到看不到總參數時，最上面浮一條寫著它，撥下面的旋鈕也看得到數字在動。
+ */
+internal class Llm(private val act: NookActivity) {
+    private var v = JSONObject()
+    /** 展開看式子的那幾列 */
+    private val open = HashSet<String>()
+    /** 每次撥都重填的幾塊：起點下面那句、總參數、其他數字、說明不行的那塊 */
+    private var top: LinearLayout? = null
+    private var total: LinearLayout? = null
+    private var facts: LinearLayout? = null
+    private var alert: LinearLayout? = null
+    private var knobs: LinearLayout? = null
+    /** 浮在最上面那條（外螢幕才有） */
+    private var strip: LinearLayout? = null
+    /** 照捲到哪、行不行，決定那條要不要出來 */
+    private var float: () -> Unit = {}
+    /** 拖拉桿時只換這些字，拉桿本身不重做（手還按著） */
+    private var words = emptyList<(JSONObject) -> Unit>()
+    /** 正按著拉桿 */
+    private var held = false
+
+    private fun col(id: Int) = act.col(id)
+    private fun dp(n: Int) = act.dp(n)
+    private fun text(s: String, size: Float, c: Int, bold: Boolean = false) = act.text(s, size, c, bold).apply { fontFeatureSettings = "tnum" }
+    private fun str(o: JSONObject, k: String) = act.str(o, k)
+    private fun JSONArray.each() = (0 until length()).map(::getJSONObject)
+    private fun JSONArray.words() = (0 until length()).map(::getString)
+    private fun stack() = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+    /** 選項裡的數字是名字的一部分（「Llama 3」「· 14,336」），不要被畫淡 */
+    private fun whole(s: String) = s.replace(' ', '\u00a0')
+
+    /** 登出：設計的那份也從頭 */
+    fun reset() { NativeNook.llmDo("new", 0, 0); open.clear() }
+
+    fun page(): View {
+        v = JSONObject(NativeNook.llmView())
+        held = false; strip = null; float = {}
+        val head = act.topBar(act.title("LLM"))
+        val at = v.getInt("start")
+        val starts = act.chipRow(v.getJSONArray("starts").each().mapIndexed { i, s -> i.toString() to whole(s.getString("name")) }, at.toString()) {
+            act.scrolledTo.remove(KEY); act.scrolledTo.remove(KEY + "2")
+            NativeNook.llmDo("begin", it.toInt(), 0); act.render()
+        }
+        // 選到的那個在右邊看不到的地方：捲到中間
+        starts.post { (starts.getChildAt(0) as LinearLayout).getChildAt(at)?.let { starts.scrollTo(it.left + it.width / 2 - starts.width / 2, 0) } }
+        val top = stack().also { top = it }
+        val total = stack().also { total = it }
+        val facts = stack().also { facts = it }
+        val alert = stack().also { alert = it }
+        val knobs = stack().also { knobs = it }
+        total.background = act.round(CARD_R, act.tone("card")); total.setPadding(dp(16), dp(14), dp(16), dp(10))
+        if (act.wide) {
+            knobs.setPadding(dp(16), 0, dp(16), dp(24))
+            val right = act.keepPage(KEY + "2", alert, total, facts)
+            total.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(8), 0, dp(16), 0) }
+            alert.setPadding(dp(8), 0, dp(16), 0)
+            facts.setPadding(dp(8), 0, dp(16), dp(24))
+            fill()
+            return stack().apply {
+                addView(head); addView(starts); addView(top)
+                addView(LinearLayout(act).apply {
+                    isBaselineAligned = false
+                    addView(act.keepPage(KEY, knobs), LinearLayout.LayoutParams(0, MATCH_PARENT, 44f))
+                    addView(right, LinearLayout.LayoutParams(0, MATCH_PARENT, 56f))
+                }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            }
+        }
+        knobs.setPadding(dp(16), 0, dp(16), 0)
+        facts.setPadding(dp(16), 0, dp(16), dp(24))
+        total.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), 0) }
+        val page = act.scrollPage(head, starts, top, total, knobs, facts)
+        val bar = LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL; isClickable = true
+            background = GradientDrawable().apply { setColor(col(R.color.bg)); setStroke(1, col(R.color.line)) }
+            setPadding(dp(16), dp(8), dp(16), dp(8)); visibility = View.GONE
+        }.also { strip = it }
+        float = { bar.visibility = if (v.isNull("bad") && page.scrollY < total.top + dp(56)) View.GONE else View.VISIBLE }
+        fill()
+        // 拖的時候上面那幾行變長變短，旋鈕不能從手指底下跑掉
+        knobs.addOnLayoutChangeListener { _, _, t, _, _, _, was, _, _ -> if (held && t != was) page.scrollBy(0, t - was) }
+        val y = act.scrolledTo[KEY] ?: 0
+        page.post { page.scrollTo(0, y); float(); page.setOnScrollChangeListener { _, _, n, _, _ -> act.scrolledTo[KEY] = n; float() } }
+        return FrameLayout(act).apply {
+            addView(page, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(bar, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+        }
+    }
+
+    /** 撥一格：旋鈕也重排（有的旋鈕能選幾格跟著別的變），捲到哪留著 */
+    private fun turn(what: String, a: Int = 0, b: Int = 0) { v = JSONObject(NativeNook.llmDo(what, a, b)); fill() }
+
+    /** 拖著拉桿：拉桿不重做，只換字和結果 */
+    private fun drag(k: Int, i: Int) {
+        v = JSONObject(NativeNook.llmDo("set", k, i))
+        val ks = v.getJSONArray("knobs").each()
+        words.forEachIndexed { n, f -> f(ks[n]) }
+        fillResult()
+    }
+
+    private fun fill() { fillKnobs(); fillResult() }
+
+    private fun fillResult() { fillTop(); fillTotal(); fillAlert(); fillFacts(); float() }
+
+    /** 是什麼模型、改了什麼（一行，點了看全部）；回到起點、問 Natasha */
+    private fun fillTop() {
+        val box = top ?: return
+        box.removeAllViews()
+        val line = v.getString("line")
+        box.addView(text(line, 13f, col(R.color.muted)).apply {
+            // 固定幾行：改得多也不會把下面推走
+            val n = if (act.wide) 1 else 2
+            setPadding(dp(16), dp(4), dp(16), dp(4)); setLines(n); ellipsize = TextUtils.TruncateAt.END
+            setOnClickListener { minLines = n; maxLines = if (maxLines == n) 99 else n }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        box.addView(LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), 0, dp(16), dp(8))
+            addView(act.soft("請 Natasha 講") { act.natGo(); act.natSay(v.getString("ask")) })
+            if (v.getJSONArray("changes").length() > 0) addView(act.button("回到起點", false) { turn("reset") }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(4) })
+        })
+    }
+
+    /** 這樣設不行：為什麼、按一下改好。外螢幕寫在浮著那條，下面不會被推走 */
+    private fun fillAlert() {
+        val bad = v.optJSONObject("bad")
+        val now = v.getJSONObject("total")
+        alert?.removeAllViews()
+        val why = bad?.let {
+            stack().apply {
+                addView(text(it.getString("why"), 14f, col(R.color.warn)))
+                addView(act.button(it.getString("fix"), true) { turn("fix") }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+            }
+        }
+        for (b in listOf(total, facts)) b?.alpha = if (bad == null) 1f else .4f
+        val bar = strip
+        if (bar == null) {
+            why?.let { alert?.addView(it.apply { background = act.round(ROW_R, act.tone("card")); setPadding(dp(16), dp(12), dp(16), dp(8)) }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(12) }) }
+            return
+        }
+        bar.removeAllViews()
+        if (why != null) return bar.addView(why, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        bar.addView(text(now.getString("value"), 18f, col(R.color.fg), true))
+        bar.addView(text(now.getString("note"), 12f, col(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(8), 0, 0, 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+    }
+
+    /** 主角：總參數、一條分段長條、六塊各多少、換到和賠掉什麼 */
+    private fun fillTotal() {
+        val box = total ?: return
+        box.removeAllViews()
+        val now = v.getJSONObject("total")
+        box.addView(text(now.getString("value"), 34f, col(R.color.fg), true).apply { maxLines = 1; setAutoSizeTextTypeUniformWithConfiguration(20, 34, 1, android.util.TypedValue.COMPLEX_UNIT_SP) }, LinearLayout.LayoutParams(MATCH_PARENT, dp(46)))
+        box.addView(text(now.getString("note"), 13f, col(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+        val parts = v.getJSONArray("parts").each()
+        box.addView(LinearLayout(act).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO // 下面的清單念得到
+            background = act.round(IN_R, act.tone("card")); clipToOutline = true
+            parts.zip(TONES).filter { it.first.getDouble("share") > 0 }.forEachIndexed { i, (p, c) ->
+                addView(View(act).apply { setBackgroundColor(act.tone(c)) }, LinearLayout.LayoutParams(dp(2), MATCH_PARENT, p.getDouble("share").toFloat()).apply { if (i > 0) marginStart = dp(2) })
+            }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, dp(28)).apply { topMargin = dp(12); bottomMargin = dp(6) })
+        for ((p, c) in parts.zip(TONES)) {
+            val name = p.getString("name")
+            box.addView(row(name, listOf(p.getString("formula"), p.getString("sub")), "") {
+                addView(View(act).apply { background = act.round(3, act.tone(c)); if (p.getDouble("share") == 0.0) alpha = .35f }, LinearLayout.LayoutParams(dp(10), dp(10)).apply { marginEnd = dp(8) })
+                addView(text(name, 14f, col(R.color.fg)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(text(p.getString("percent"), 13f, col(R.color.muted)))
+                addView(text(p.getString("value"), 14f, col(R.color.fg)).apply { gravity = Gravity.END; minWidth = dp(116) })
+            })
+        }
+        box.addView(View(act).apply { setBackgroundColor(col(R.color.line)) }, LinearLayout.LayoutParams(MATCH_PARENT, 1).apply { topMargin = dp(6); bottomMargin = dp(10) })
+        fun small(s: String) = box.addView(text(s, 12f, col(R.color.muted)).apply { setPadding(0, dp(2), 0, dp(4)) })
+        if (v.getJSONArray("changes").length() == 0) return small("動一個旋鈕，這裡會說換到什麼、賠掉什麼。")
+        for ((name, key, c) in listOf(Triple("換到", "gain", R.color.ok), Triple("賠掉", "cost", R.color.warn))) box.addView(LinearLayout(act).apply {
+            isBaselineAligned = false; setPadding(0, 0, 0, dp(4))
+            addView(text(name, 14f, col(c), true))
+            addView(text(v.getJSONArray(key).words().joinToString("、").ifEmpty { "沒有算得出來的" }, 14f, col(R.color.fg)).apply { setPadding(dp(8), 0, 0, 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        })
+        small(v.getString("honest"))
+    }
+
+    /** 用的時候、訓練的時候：一列一個數字 */
+    private fun fillFacts() {
+        val box = facts ?: return
+        box.removeAllViews()
+        for (g in v.getJSONArray("groups").each()) {
+            box.addView(text(g.getString("name"), 15f, col(R.color.fg), true).apply { setPadding(0, dp(20), 0, dp(4)) })
+            g.getJSONArray("facts").each().forEachIndexed { i, f ->
+                if (i > 0) box.addView(View(act).apply { setBackgroundColor(col(R.color.line)) }, LinearLayout.LayoutParams(MATCH_PARENT, 1))
+                box.addView(row(f.getString("key"), listOf(f.getString("formula"), f.getString("sub")), f.getString("note")) {
+                    addView(text(f.getString("name"), 14f, col(R.color.fg)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    str(f, "versus")?.let { addView(text(it, 12f, col(R.color.muted)).apply { setPadding(dp(8), 0, 0, 0) }) }
+                    addView(text(f.getString("value"), 14f, col(R.color.fg), true).apply { setPadding(dp(8), 0, 0, 0) })
+                })
+            }
+        }
+    }
+
+    /** 一列，點一下在下面展開：式子、代進去的數、前提 */
+    private fun row(key: String, sums: List<String>, note: String, fill: LinearLayout.() -> Unit) = stack().apply {
+        val on = key in open
+        addView(LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(44); background = act.ripple(ROW_R)
+            fill()
+            addView(act.icon(if (on) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right, col(R.color.muted), 16).apply { (layoutParams as LinearLayout.LayoutParams).marginStart = dp(6) })
+            stateDescription = if (on) "已展開式子" else "點一下看式子"
+            setOnClickListener { if (!open.remove(key)) open.add(key); fillTotal(); fillFacts() }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        if (!on) return@apply
+        for (s in sums) if (s.isNotEmpty()) addView(text(s, 13f, col(R.color.fg)).apply { setTextIsSelectable(true) })
+        if (note.isNotEmpty()) addView(text(note, 13f, col(R.color.muted)))
+        addView(View(act), LinearLayout.LayoutParams(MATCH_PARENT, dp(10)))
+    }
+
+    private fun fillKnobs() {
+        val box = knobs ?: return
+        box.removeAllViews()
+        var group = ""
+        words = v.getJSONArray("knobs").each().mapIndexed { k, knob ->
+            if (knob.getString("group") != group) {
+                group = knob.getString("group")
+                box.addView(text(group, 15f, col(R.color.fg), true).apply { setPadding(0, dp(if (k == 0 && act.wide) 4 else 20), 0, dp(4)) })
+            }
+            knob(box, k, knob)
+        }
+        box.addView(text(v.getString("norm"), 12f, col(R.color.muted)).apply { setPadding(0, dp(12), 0, 0) })
+    }
+
+    /** 畫一個旋鈕，回「換字」：拖別的旋鈕時照新的改名字旁邊那幾個字 */
+    private fun knob(box: LinearLayout, k: Int, knob: JSONObject): (JSONObject) -> Unit {
+        val name = knob.getString("name"); val kind = knob.getString("kind")
+        val was = text("", 12f, col(R.color.muted)); val value = text("", 15f, col(R.color.fg), true).apply { setPadding(dp(6), 0, 0, 0) }
+        val hint = text("", 12f, col(R.color.muted))
+        var bar: SeekBar? = null; var menu: FrameLayout? = null
+        val dropdown = { opts: List<String>, at: Int ->
+            act.dropdown(whole(opts[at]), opts.mapIndexed { i, s -> i.toString() to whole(s) }, at.toString()) { turn("set", k, it.toInt()) }.apply {
+                background = act.ripple(ROW_R, act.round(ROW_R, col(R.color.panel))); setTextColor(col(R.color.fg)); setPadding(dp(14), 0, dp(12), 0)
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START; contentDescription = "$name：${opts[at]}"
+            }
+        }
+        var had = ""
+        val put = { j: JSONObject ->
+            val old = str(j, "was"); val opts = j.getJSONArray("options")
+            was.text = if (old == null) "" else if (kind == "slide") "$old →" else "起點 $old"
+            if (kind == "slide") value.text = opts.getString(j.getInt("at"))
+            hint.text = j.getString("hint"); hint.visibility = if (hint.text.isEmpty()) View.GONE else View.VISIBLE
+            // KV 頭數能選幾個、停在哪跟著頭數變；自己正在拖的那支已經在對的地方
+            bar?.let { b -> b.max = maxOf(1, opts.length() - 1); b.isEnabled = opts.length() > 1; if (b.progress != j.getInt("at")) b.progress = j.getInt("at"); b.stateDescription = value.text }
+            // 前饋寬度的選項寫著算出來的寬度，跟著寬度變
+            menu?.takeIf { had != opts.toString() }?.let { had = opts.toString(); it.removeAllViews(); it.addView(dropdown(opts.words(), j.getInt("at"))) }
+            Unit
+        }
+        val head = LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(if (kind == "switch") 48 else 32); setPadding(0, dp(if (kind == "switch") 0 else 6), 0, 0)
+            addView(text(name, 14f, col(R.color.fg)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(was); if (kind == "slide") addView(value)
+            // 這個旋鈕是什麼：點名字那行看
+            tooltipText = knob.getString("why"); setOnClickListener { performLongClick() }
+        }
+        box.addView(head)
+        val opts = knob.getJSONArray("options").words(); val at = knob.getInt("at")
+        when (kind) {
+            "slide" -> box.addView(act.slider().apply {
+                bar = this; contentDescription = name; minimumHeight = dp(44)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(b: SeekBar, p: Int, user: Boolean) { if (user) drag(k, p) }
+                    override fun onStartTrackingTouch(b: SeekBar) { held = true }
+                    override fun onStopTrackingTouch(b: SeekBar) { held = false }
+                })
+            }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            "pick" -> box.addView(act.sideRow(listOf(act.segments(opts.mapIndexed { i, s -> i.toString() to s }, at.toString()) { turn("set", k, it.toInt()) }), 0))
+            "menu" -> box.addView(FrameLayout(act).also { menu = it }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4) })
+            else -> head.addView(android.widget.Switch(act).apply {
+                isChecked = at == 1; contentDescription = name; minHeight = dp(48); setPadding(dp(8), 0, 0, 0)
+                setOnCheckedChangeListener { _, on -> turn("set", k, if (on) 1 else 0) }
+            })
+        }
+        box.addView(hint)
+        put(knob)
+        return put
+    }
+
+    companion object {
+        /** NookActivity.TABS 裡的號碼 */
+        const val TAB = 8
+        /** 捲到哪記在這個名字底下（NookActivity.scrolledTo） */
+        private const val KEY = "llm"
+        /** 六塊的顏色（同電腦版 llm.rs） */
+        private val TONES = listOf("series1", "series6", "series2", "series3", "series5", "series4")
+    }
+}

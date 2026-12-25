@@ -328,6 +328,13 @@ public final class NativeNook {
     public static native byte[] chipSweep(double w, double h, double dpr);
     /** 會亮的板子畫成 w 寬（dp）、dpr 倍的 PNG，多高看圖；這個檔接不出板子是 null（不連網，但要一點時間） */
     public static native byte[] chipBoard(double w, double dpr);
+    /** LLM 頁（模型設計台）現在的樣子（不連網、很快）：{starts:[{name,note,size}],start,line,
+     *  knobs:[{name,group,why,kind（slide、pick、menu、switch）,options,at,hint,was（改過才有）}],norm,bad:{why,fix}|null,
+     *  total:{value,note},parts:[{name,share,value,percent,formula,sub}],groups:[{name,facts:[{key,name,value,note,formula,sub,versus}]}],
+     *  changes,gain,cost,honest,ask}。設定不行（bad）時數字是上一份可以用的 */
+    public static native String llmView();
+    /** 動一下，回的同 llmView：begin（a=第幾個起點）、set（a=第幾個旋鈕、b=第幾格）、fix（照建議改）、reset（回到起點）、new（登出，全部重來） */
+    public static native String llmDo(String what, int a, int b);
     /** 一顆晶片的旅程（#1148，會連網）：回的同 journeyView；{"error","login"} */
     public static native String journeyLoad();
     /** 十二站現在的樣子（不連網）；後端還沒有這塊是 {}：

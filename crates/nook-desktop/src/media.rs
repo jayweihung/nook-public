@@ -1036,6 +1036,8 @@ impl Root {
                 .take(VISIBLE_MAX)
                 .map(|a| a.title.clone())
                 .collect(),
+            // 測驗、單字庫、統計（#1196）
+            None => self.study_seen(),
             _ => Vec::new(),
         }
     }

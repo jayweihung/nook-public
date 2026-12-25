@@ -362,8 +362,15 @@ impl Root {
 
     /// 給 Natasha 的 visible：書架（圖書館開著就是圖書館）篩選、排序後的書名；劃線、原始碼、網站那幾頁沒有書單
     pub(crate) fn library_titles(&self, cx: &App) -> Vec<String> {
-        if self.api.is_none() || self.mine.is_some() || self.wiki_src.tab.is_some() {
+        if self.api.is_none() {
             return Vec::new();
+        }
+        // 原始碼、網站：只送後端登記的，這台的資料夾不送（#1196）
+        if self.wiki_src.tab.is_some() {
+            return self.wiki_src_seen();
+        }
+        if let Some(m) = &self.mine {
+            return self.mine_seen(m);
         }
         if self.catalog.shown {
             return self.catalog_titles();

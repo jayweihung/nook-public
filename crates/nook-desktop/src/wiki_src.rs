@@ -450,6 +450,26 @@ impl Root {
             .child(buttons)
     }
 
+    /// 給 Natasha 看的（#1196）：分頁名和後端登記的來源網址。這台電腦的資料夾（原始碼分頁也混著列）不送
+    pub(crate) fn wiki_src_seen(&self) -> Vec<String> {
+        let s = &self.wiki_src;
+        let Some(kind) = s.tab else { return Vec::new() };
+        let name = match kind {
+            "repo" => "原始碼",
+            "site" => "網站",
+            _ => "文件",
+        };
+        let mut out = vec![name.to_owned()];
+        if let Some(Some(l)) = &s.list {
+            out.extend(
+                (l.sources.iter())
+                    .filter(|w| w.kind == kind)
+                    .map(|w| format!("{}（{}）", w.url, w.status)),
+            );
+        }
+        out
+    }
+
     /// 「原始碼」「網站」分頁
     pub(crate) fn wiki_src_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.wiki_src;

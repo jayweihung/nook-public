@@ -639,6 +639,57 @@ impl Root {
         self.wiki_open_book(s, &c.book_title, pos, seek, cx);
     }
 
+    /// 給 Natasha 看的（#1196）：蓋在 Wiki 上的複習、閱讀紀錄畫面上的字（底下那頁她看不到，不送）
+    pub(super) fn wiki_panel_seen(&self, p: Panel) -> Vec<String> {
+        let read = &self.wiki.read;
+        if p == Panel::Review {
+            let mut out = vec!["Wiki 每日複習".to_owned()];
+            if let Some(c) = read.deck.as_ref().and_then(|d| d.cards.first()) {
+                out.push(format!("《{}》{}", c.book_title, c.heading));
+                // 翻面前只看得到題目那面
+                if read.flipped || c.highlight() {
+                    out.extend(c.claims.iter().cloned());
+                }
+            }
+            return out;
+        }
+        let name = TABS.iter().find(|x| x.0 == p).map_or("閱讀紀錄", |x| x.1);
+        let mut out = vec![format!("Wiki 閱讀紀錄：{name}")];
+        let Some(h) = &read.history else { return out };
+        match p {
+            Panel::History => out.extend((h.entries.iter().take(40)).map(|e| {
+                format!(
+                    "{} {} {}",
+                    e.day,
+                    h.label(&e.path),
+                    core::duration(e.seconds)
+                )
+            })),
+            Panel::Books => {
+                for b in &h.books {
+                    out.push(format!("【{}】", b.title));
+                    out.extend(b.pages.iter().map(|s| {
+                        b.titles
+                            .get(s)
+                            .cloned()
+                            .unwrap_or_else(|| leaf(s).to_owned())
+                    }));
+                }
+            }
+            Panel::Map => out.extend(
+                h.level_map()
+                    .iter()
+                    .map(|n| format!("{}（{}）", n.title, n.level)),
+            ),
+            _ => out.extend(
+                h.rows()
+                    .iter()
+                    .map(|r| format!("{} {}/{}", r.title, r.read, r.total)),
+            ),
+        }
+        out
+    }
+
     fn wiki_review_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let read = &self.wiki.read;
         let muted = |s: String| div().text_color(rgb(t.muted)).child(s);

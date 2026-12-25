@@ -37,6 +37,7 @@ mod hold;
 mod journey;
 mod lesson;
 mod links;
+mod llm;
 mod media;
 mod natasha;
 mod podcast;

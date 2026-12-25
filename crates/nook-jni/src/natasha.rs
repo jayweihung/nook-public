@@ -201,6 +201,10 @@ fn seeing_of(here: &Value, full: bool) -> Seeing {
                 out.screen = "natasha";
             }
         }
+        // LLM 頁：後端的 screen 沒有這一頁，照一般聊天，設計用文字帶
+        _ if full && here.get("screen").and_then(Value::as_str) == Some("llm") => {
+            out.visible = crate::llm::seen();
+        }
         _ => {}
     }
     if let Some(v) = here.get("visible").and_then(Value::as_array) {
@@ -779,6 +783,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(live_view(&l, Value::Null)["mood"], "serious");
+    }
+
+    #[test]
+    fn llm_page_goes_as_words() {
+        let here = json!({"screen": "llm"});
+        let s = seeing(&here);
+        assert_eq!(s.screen, "natasha");
+        assert!(s.visible[0].starts_with("模型設計台"));
+        assert!(s.visible.len() <= 50 && s.visible.iter().all(|x| x.chars().count() <= 100));
+        assert!(seeing_of(&here, false).visible.is_empty());
     }
 
     #[test]

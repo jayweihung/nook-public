@@ -1936,6 +1936,66 @@ impl Root {
         ]
     }
 
+    /// 給 Natasha 看的（#1196）：熱門、影片、報告三個分頁上列的標題，照畫面的分組和順序
+    pub(crate) fn hot_seen(&self) -> Vec<String> {
+        let Some(h) = &self.hot else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let group = |title: &str, xs: Vec<String>, out: &mut Vec<String>| {
+            if !title.is_empty() {
+                out.push(format!("【{title}】"));
+            }
+            out.extend(xs);
+        };
+        match h.tab {
+            Tab::Hot => {
+                out.push("熱門".to_owned());
+                let my = h.my_topics();
+                let topics = |xs: &[&TrendRow]| xs.iter().map(|r| r.topic.clone()).collect();
+                if let Pick::Starred(u) = &h.pick {
+                    let all = [my.clone(), h.list.cats.clone()].concat();
+                    for (g, xs) in trend::starred_cards(&h.favs, &all) {
+                        if u == "*" || g == *u {
+                            let xs: Vec<&TrendRow> = xs.iter().collect();
+                            group(&trend::star_group_title(&g), topics(&xs), &mut out);
+                        }
+                    }
+                } else {
+                    let p = h.pick.key();
+                    for (title, xs) in hot::pick(&h.list, &my, &p, &h.site, h.sort, now_ms()) {
+                        group(&title, topics(&xs), &mut out);
+                    }
+                }
+            }
+            Tab::Videos => {
+                out.push("影片".to_owned());
+                let name = |x: &TrendVideo| x.title.clone().unwrap_or_else(|| x.id.clone());
+                for (u, xs) in Self::star_video_groups(h) {
+                    group(
+                        &trend::star_group_title(&u),
+                        xs.iter().map(name).collect(),
+                        &mut out,
+                    );
+                }
+                for (q, _, xs) in Self::video_groups(h) {
+                    group(&q, xs.into_iter().map(name).collect(), &mut out);
+                }
+            }
+            Tab::Reports => {
+                out.push("報告".to_owned());
+                out.extend(h.reports.iter().map(|r| {
+                    if r.topic.is_empty() {
+                        r.name.clone()
+                    } else {
+                        r.topic.clone()
+                    }
+                }));
+            }
+        }
+        out
+    }
+
     /// 給 Natasha 的 context：熱門在哪個分頁、開著哪份報告
     pub(crate) fn hot_at(&self) -> (&'static str, Option<String>) {
         match &self.hot {

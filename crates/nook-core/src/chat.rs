@@ -887,4 +887,13 @@ mod tests {
         assert!(made_up("謝謝觀看！"));
         assert!(!made_up("謝謝"));
     }
+
+    #[test]
+    fn 她自己在問時_聽到同樣的問句還是她的() {
+        let hers = "懂了嗎？要不要我再講一次上升邊那段？";
+        assert!(echo("要不要我再講一次上升邊那段？", hers));
+        assert!(echo("要不要我再講一次上升邊那段", hers));
+        // 她在問，他拿別的事來問：還是他的
+        assert!(!echo("那為什麼要等上升邊才加？", hers));
+    }
 }

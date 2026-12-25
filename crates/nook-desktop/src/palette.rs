@@ -24,7 +24,10 @@ const RECENT: usize = 6;
 #[derive(Clone)]
 pub(crate) enum Go {
     Page(Section),
+    /// 放大／縮回 Natasha（側欄沒有她這頁了，#1196）
     Natasha,
+    /// 右欄打開／收起
+    NatashaSide,
     /// 1 放大、-1 縮小、0 回原本大小
     Zoom(i32),
     Book(Book),
@@ -135,9 +138,16 @@ fn pages_and_commands() -> Vec<Pick> {
         page(Section::Hot, "4"),
         page(Section::Classroom, "5"),
         page(Section::Chip, "6"),
+        page(Section::Llm, "7"),
         page(Section::Settings, ","),
         Pick::new(
             Go::Natasha,
+            "放大／縮回 Natasha",
+            format!("{MOD}⇧\\"),
+            Lucide::MessageCircle,
+        ),
+        Pick::new(
+            Go::NatashaSide,
             "打開／收起 Natasha",
             format!("{MOD}\\"),
             Lucide::MessageCircle,
@@ -263,7 +273,8 @@ impl Root {
         self.palette_close(window, cx);
         match pick.go {
             Go::Page(s) => self.go(s, cx),
-            Go::Natasha => self.natasha_toggle(cx),
+            Go::Natasha => self.natasha_zoom(cx),
+            Go::NatashaSide => self.natasha_toggle(cx),
             Go::Zoom(n) => self.set_look(
                 |l| {
                     if n == 0 {

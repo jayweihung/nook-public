@@ -28,6 +28,8 @@ pub(crate) struct Last {
     chip: Option<PathBuf>,
     /// Natasha 欄
     natasha: bool,
+    /// Natasha 放大著（`page` 是放大前那頁）
+    big: bool,
     win: Option<Win>,
 }
 
@@ -128,12 +130,12 @@ impl Root {
         if off() {
             return;
         }
-        if self.api.is_some() && self.section != Section::Settings {
-            let wiki = (self.section == Section::Wiki && !self.wiki_local())
+        if self.api.is_some() && self.page() != Section::Settings {
+            let wiki = (self.page() == Section::Wiki && !self.wiki_local())
                 .then(|| self.wiki_at())
                 .flatten();
             self.last = Last {
-                page: self.section.title().into(),
+                page: self.page().title().into(),
                 book: (self.reading.as_ref())
                     .map(|b| (b.id, b.kind.ext().into(), b.title.to_string())),
                 book_from: self.book_from.map(|s| s.title().into()),
@@ -148,6 +150,7 @@ impl Root {
                 study: self.media.study.tab,
                 chip: self.chip_path(),
                 natasha: self.natasha_open,
+                big: self.section == Section::Natasha,
                 win: self.last.win.take(),
             };
         }
@@ -175,14 +178,18 @@ impl Root {
         if off() || !look.reopen || self.api.is_none() {
             return;
         }
-        let find = |t: &str| Section::ALL.into_iter().find(|s| s.title() == t);
+        let find = |t: &str| page_of(t).map(|(s, _)| s);
         // 還沒記過（剛更新到有這功能的版本）：照舊回上次那一區
-        let Some(page) = find(&l.page) else {
-            if let Some(s) = find(&look.last) {
+        let Some((page, big)) = page_of(&l.page) else {
+            if let Some((s, big)) = page_of(&look.last) {
                 self.go(s, cx);
+                if big {
+                    self.natasha_zoom(cx);
+                }
             }
             return;
         };
+        let big = big || l.big;
         // 先把檔裡的地方拿掉，一分鐘後或離開時再記：接回去的那頁會讓 App 當掉時，下次開不會又當一次
         self.last_saved = Last {
             win: l.win.clone(),
@@ -229,7 +236,21 @@ impl Root {
             _ => self.go(page, cx),
         }
         self.book_from = l.book_from.as_deref().and_then(find);
+        if big {
+            self.natasha_zoom(cx);
+        }
     }
+}
+
+/// 記著的區名換回哪一區、要不要放大 Natasha。側欄以前有「Natasha」這頁（#1196 拿掉了），
+/// 記著它的舊檔開回館藏、她放大
+fn page_of(title: &str) -> Option<(Section, bool)> {
+    let s = Section::ALL.into_iter().find(|s| s.title() == title)?;
+    Some(if s == Section::Natasha {
+        (Section::Library, true)
+    } else {
+        (s, false)
+    })
 }
 
 #[cfg(test)]
@@ -247,6 +268,15 @@ mod tests {
             fit([1400., -80., 1000., 700.], w, h),
             [440., 0., 1000., 700.]
         );
+    }
+
+    #[test]
+    fn 舊檔記著natasha頁_開回館藏放大() {
+        assert_eq!(page_of("Natasha"), Some((Section::Library, true)));
+        assert_eq!(page_of(Section::Wiki.title()), Some((Section::Wiki, false)));
+        assert_eq!(page_of("沒有這頁"), None);
+        let l: Last = serde_json::from_str(r#"{"page":"Natasha"}"#).unwrap();
+        assert!(!l.big);
     }
 
     #[test]

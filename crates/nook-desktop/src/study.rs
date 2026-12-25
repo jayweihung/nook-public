@@ -310,6 +310,61 @@ impl Root {
         }
     }
 
+    /// 給 Natasha 看的（#1196）：測驗、單字庫、統計畫面上的字。測驗還沒作答不送句子（畫面上也還沒有）
+    pub(crate) fn study_seen(&self) -> Vec<String> {
+        let s = &self.media.study;
+        match s.tab {
+            Tab::Video => Vec::new(),
+            Tab::Quiz => {
+                let mut out = vec!["聽力測驗".to_owned()];
+                let Some(q) = &s.quiz else { return out };
+                if let Some(done) = q.done {
+                    out.push(format!("測完了：聽力在 {}", LEVELS[done].to_uppercase()));
+                    out.push(format!("答對 {} / {} 題", q.correct, q.answered));
+                    return out;
+                }
+                let Some(cur) = q.current().filter(|_| q.running) else {
+                    out.push(format!("還沒開始：{MAX_QUESTIONS} 題，從 A1 到 C1"));
+                    return out;
+                };
+                let answered = q.answered_current();
+                out.push(format!(
+                    "第 {} 題，程度 {}",
+                    (q.answered + usize::from(!answered)).min(MAX_QUESTIONS),
+                    LEVELS[q.level].to_uppercase()
+                ));
+                if !cur.question.is_empty() {
+                    out.push(cur.question.clone());
+                }
+                out.extend(
+                    (cur.options.iter().enumerate())
+                        .map(|(i, o)| format!("{}. {o}", char::from(b'A' + (i as u8 % 26)))),
+                );
+                if answered {
+                    out.push(cur.sentence.clone());
+                    if let Some(a) = q.last {
+                        out.push(if a.correct { "答對了" } else { "答錯了" }.to_owned());
+                    }
+                }
+                out
+            }
+            Tab::Vocab => {
+                let mut out = vec!["單字庫".to_owned()];
+                if let Some(words) = &s.words {
+                    out.extend(s.shown.iter().filter_map(|&i| words.get(i)).map(|w| {
+                        [w.word.as_str(), &w.part_of_speech, &w.cefr_level]
+                            .into_iter()
+                            .filter(|x| !x.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    }));
+                }
+                out
+            }
+            Tab::Stats => self.stats_seen(),
+        }
+    }
+
     /// 標題列的重新整理只重拿影音清單；聽力測驗、單字庫不畫（單字庫自己有一顆），統計切過去就重拿
     pub(crate) fn on_episodes(&self) -> bool {
         self.media.study.tab == Tab::Video

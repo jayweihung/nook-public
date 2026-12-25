@@ -521,11 +521,12 @@ impl Root {
     }
 
     /// 給 Natasha 的 context：開著的那頁（首頁的路徑是空的，後端認 index）
+    /// 搜尋結果、複習、閱讀紀錄蓋著時是 None：底下那頁他看不到（#1196）
     pub(crate) fn wiki_slug(&self) -> Option<String> {
         if self.wiki_local() {
             return None;
         }
-        self.wiki.page.as_ref().map(|p| match p.slug.as_str() {
+        self.wiki_page_shown().map(|p| match p.slug.as_str() {
             "" => "index".to_owned(),
             s => s.to_owned(),
         })
@@ -573,12 +574,17 @@ impl Root {
         self.ask_pick = None;
     }
 
-    /// 給 Natasha 的 visible：搜尋結果的標題，首頁是左欄探索樹看得到的列
+    /// 給 Natasha 的 visible：搜尋結果的標題、蓋在上面的複習和閱讀紀錄，首頁是左欄探索樹看得到的列
     pub(crate) fn wiki_visible(&self) -> Vec<String> {
         let w = &self.wiki;
-        if let Some((_, hits)) = &w.hits {
-            let hits = hits.iter().take(VISIBLE_MAX);
-            return hits.map(|h| h.label().to_owned()).collect();
+        if let Some((q, hits)) = &w.hits {
+            let hits = hits.iter().take(VISIBLE_MAX - 1);
+            return std::iter::once(format!("Wiki 搜尋「{q}」"))
+                .chain(hits.map(|h| h.label().to_owned()))
+                .collect();
+        }
+        if let Some(p) = w.panel {
+            return self.wiki_panel_seen(p);
         }
         if split::folded(split::WIKI) || !self.wiki_page_shown().is_some_and(|p| p.slug.is_empty())
         {

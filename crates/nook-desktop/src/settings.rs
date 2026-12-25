@@ -93,6 +93,25 @@ fn keys() -> [(String, &'static str); 13] {
     ]
 }
 
+/// 給 Natasha 看的設定頁（#1196）：只有頁名和選項名稱。帳號、金鑰、伺服器位址、電腦路徑、選了什麼都不送
+pub(crate) fn seen() -> Vec<String> {
+    let mut out: Vec<String> = [
+        "設定",
+        "版本：這台裝的、改動紀錄、重開換新版",
+        "外觀：深淺色、深色主題、淺色主題",
+        "大小：字大小、縮放",
+        "開啟和通知：打開 Nook 時、熱門的通知",
+        "Natasha：把回覆念出來、人物",
+        "下載的書：清掉",
+        "帳號：登入、重新連結、登出",
+    ]
+    .map(String::from)
+    .into();
+    let what: Vec<&str> = keys().iter().map(|(_, w)| *w).collect();
+    out.push(format!("快速鍵：{}", what.join("、")));
+    out
+}
+
 fn mb(n: u64) -> String {
     format!("{:.1} MB", n as f64 / 1048576.)
 }

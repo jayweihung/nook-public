@@ -412,6 +412,12 @@ pub struct Line {
     pub pictures: Vec<Picture>,
 }
 
+impl crate::thread::Row for Line {
+    fn id(&self) -> i64 {
+        self.id
+    }
+}
+
 impl Line {
     pub fn hers(&self) -> bool {
         self.from == NATASHA
