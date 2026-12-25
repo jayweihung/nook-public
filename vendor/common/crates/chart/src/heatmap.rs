@@ -234,6 +234,10 @@ impl Heatmap {
         let [l, _, t, _] = o.margin;
         let (xa, ya) = self.axes();
         let (w, h) = (xa.len, ya.len);
+        // 版面還沒排好、視窗比邊界還小：沒有畫圖區
+        if w <= 0.0 || h <= 0.0 {
+            return Vec::new();
+        }
         let x_nt = if o.x_nticks > 0.0 {
             o.x_nticks
         } else {
@@ -397,7 +401,10 @@ impl Heatmap {
             out.push(Prim::Text {
                 text: s,
                 x: x + LEGEND_BAR + 4.0,
-                y: (t + q * h).clamp(t + LEGEND_FONT / 2.0, t + h - LEGEND_FONT / 2.0),
+                // 圖例比一行字還矮時 clamp 的上下界會顛倒，用 min／max
+                y: (t + q * h)
+                    .min(t + h - LEGEND_FONT / 2.0)
+                    .max(t + LEGEND_FONT / 2.0),
                 font: make_font(LEGEND_FONT, FONT_FAMILY, None),
                 color: o.font_color.clone(),
                 align: TextAlign::Left,

@@ -243,6 +243,13 @@ impl Root {
         }
     }
 
+    /// 開、關「只看有波形的」
+    fn ex_wave(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.chip.ex.browse.set_wave(on) {
+            self.ex_load_head(cx);
+        }
+    }
+
     /// 重新整理：同樣的搜尋、篩選整個重拿
     pub(super) fn ex_load(&mut self, cx: &mut Context<Self>) {
         if self.old.contains_key("examples") {
@@ -259,7 +266,7 @@ impl Root {
         let Some(api) = self.api.clone() else { return };
         let b = &self.chip.ex.browse;
         let blank = b.sections.is_none();
-        let last = (blank && b.q.is_empty() && b.source.is_none()).then(|| b.clone());
+        let last = (blank && b.q.is_empty() && b.source.is_none() && !b.wave).then(|| b.clone());
         if blank {
             self.old.remove("examples");
         }
@@ -785,10 +792,13 @@ impl Root {
         col.into_any_element()
     }
 
-    /// 來源篩選：全部、內建、各個收進來的設計集，後面寫個數；只有一個來源時不畫
+    /// 來源篩選：全部、內建、各個收進來的設計集，後面寫個數（只有一個來源時不畫）；
+    /// 旁邊「有波形 N」按了只看有波形的（一個都沒有時不畫）
     fn ex_sources(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let b = &self.chip.ex.browse;
-        if b.sources.len() < 2 && b.source.is_none() {
+        let pick = b.sources.len() >= 2 || b.source.is_some();
+        let wave = b.waves > 0 || b.wave;
+        if !pick && !wave {
             return None;
         }
         let all: usize = b.sources.iter().map(|(_, n)| n).sum();
@@ -801,22 +811,39 @@ impl Root {
         }
         let on = keys.iter().position(|k| *k == b.source).unwrap_or(0);
         let root = cx.entity();
+        let menu = pick.then(|| {
+            ui::pick_menu(
+                "ex-src",
+                Lucide::ListFilter,
+                "只看哪個來源",
+                names,
+                on,
+                move |i, _, cx| {
+                    let set = keys.get(i).cloned().flatten();
+                    root.update(cx, |r, cx| r.ex_source(set, cx));
+                },
+                t,
+            )
+        });
+        let only = b.wave;
+        let chip = wave.then(|| {
+            ui::chip("ex-wave", format!("有波形 {}", b.waves), only, t)
+                .tooltip(if only {
+                    "按了看全部"
+                } else {
+                    "只看有波形的"
+                })
+                .on_click(cx.listener(move |r, _, _, cx| r.ex_wave(!only, cx)))
+        });
         Some(
             div()
                 .flex()
-                .ml(px(-8.))
-                .child(ui::pick_menu(
-                    "ex-src",
-                    Lucide::ListFilter,
-                    "只看哪個來源",
-                    names,
-                    on,
-                    move |i, _, cx| {
-                        let set = keys.get(i).cloned().flatten();
-                        root.update(cx, |r, cx| r.ex_source(set, cx));
-                    },
-                    t,
-                ))
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .when(pick, |d| d.ml(px(-8.)))
+                .children(menu)
+                .children(chip)
                 .into_any_element(),
         )
     }
@@ -856,7 +883,20 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(title),
+                            )
+                            .children(x.has_wave().then(|| self.ex_wave_mark(t))),
+                    )
                     .children((!say.is_empty()).then(|| muted(say.clone()).line_clamp(3)))
                     .children((!low).then(|| self.ex_labs(x, true, t, cx)).flatten())
                     .when(e.fetching.as_ref() == Some(&x.id), |d| {
@@ -1013,6 +1053,21 @@ impl Root {
         Some(row.into_any_element())
     }
 
+    /// 有波形的範例標題後面那個小圖示
+    fn ex_wave_mark(&self, t: &Tokens) -> AnyElement {
+        div()
+            .id("ex-wave-mark")
+            .flex_none()
+            .pt(px(2.))
+            .child(
+                Icon::new(Lucide::AudioLines)
+                    .size(px(12.))
+                    .text_color(rgb(t.muted)),
+            )
+            .tooltip(|w, cx| gpui_kit::component::tooltip::Tooltip::new("有波形").build(w, cx))
+            .into_any_element()
+    }
+
     /// 一個範例：標題一列；下載中底下寫一行（說明在「說明」分頁，見 ex_card）
     fn ex_item(&self, x: &Example, route: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let e = &self.chip.ex;
@@ -1057,6 +1112,7 @@ impl Root {
             .items_start()
             .gap(px(6.))
             .child(div().flex_1().min_w_0().child(title))
+            .children(x.has_wave().then(|| self.ex_wave_mark(t)))
             .children(route.then(|| self.ex_labs(&x1, false, t, cx)).flatten());
         let fetching = on && e.fetching.as_deref() == Some(x.id.as_str());
         if !on && !fetching {

@@ -781,6 +781,46 @@ fn in_pane_pill_limits() {
     assert_eq!(x_of(&mut c), x);
 }
 
+/// 整排都蓋得到 K 棒時（手機橫屏的支撐、關口）：圖中間只少蓋幾根不值得滑過去，留在價格軸附近
+#[test]
+fn in_pane_pill_stays_near_axis_when_nothing_is_clean() {
+    let o = ChartOptions {
+        pills_min_ticks: 100,
+        dropped_pills_in_pane: true,
+        ..Default::default()
+    };
+    let mut c = Chart::new(o, Box::new(FixedWidthMeasurer), 640.0, 400.0);
+    // 每根都跨過 120，只有中間三根（第 32～34 根）在下面
+    c.set_data(
+        (0..60)
+            .map(|i| {
+                let v = if (32..35).contains(&i) { 100.0 } else { 120.0 };
+                Bar {
+                    time: HorzTime::Timestamp(1_600_000_000 + i * 86400),
+                    open: v,
+                    high: v + 2.0,
+                    low: v - 2.0,
+                    close: v,
+                    volume: 0.0,
+                }
+            })
+            .collect(),
+    );
+    c.fit_content();
+    c.set_axis_pills(vec![fixed("撞", 120.0)]);
+    let f = c.render();
+    let x = f
+        .overlay
+        .iter()
+        .find_map(|p| match p {
+            Prim::Text { text, x, .. } if text == "撞" => Some(*x),
+            _ => None,
+        })
+        .unwrap();
+    let pw = f.layout.pane_width;
+    assert!(x > pw - 100.0, "{x} {pw}");
+}
+
 /// 左軸也能設最小寬
 #[test]
 fn left_axis_min_width() {

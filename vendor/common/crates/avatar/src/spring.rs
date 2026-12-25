@@ -203,8 +203,8 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::avatar::model::{Model, Node};
-    use crate::avatar::pose::Rest;
+    use crate::model::{Model, Node};
+    use crate::pose::Rest;
     use serde_json::json;
     use std::collections::HashMap;
 

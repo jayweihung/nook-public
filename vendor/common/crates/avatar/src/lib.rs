@@ -4,12 +4,14 @@ use std::collections::HashMap;
 
 use glam::{EulerRot, Mat4, Quat, Vec3};
 
+pub mod file;
 pub mod model;
 pub mod motion;
 pub mod pose;
 pub mod prop;
 pub mod render;
 pub mod spring;
+pub mod stage;
 
 pub use model::LoadError;
 pub use motion::{AvatarState, Mood, Side};

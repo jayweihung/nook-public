@@ -850,20 +850,24 @@ pub const EX_PAGE: usize = 50;
 /// 搜尋字最長幾個字（後端上限 100）
 const EX_Q_MAX: usize = 100;
 
-/// 範例清單的篩選（#854）：搜尋字、難度、來源集
+/// 範例清單的篩選（#854）：搜尋字、難度、來源集、只看有波形的
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExQuery {
     pub q: String,
     pub level: Option<String>,
     pub source: Option<String>,
+    pub wave: bool,
 }
 
-/// 各級、各來源集有幾個（照搜尋算；各級的照來源篩、各來源集的照難度篩，不套自己那一項）
+/// 各級、各來源集有幾個（照搜尋算；各級的照來源篩、各來源集的照難度篩，不套自己那一項；
+/// 都照「只看有波形的」篩）
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ExCounts {
     pub level: std::collections::BTreeMap<String, usize>,
     pub source: std::collections::BTreeMap<String, usize>,
+    /// 照搜尋、難度、來源篩完，有波形的有幾個（不套「只看有波形的」）；舊後端沒有是 0
+    pub wave: usize,
 }
 
 /// 範例清單的一頁（帶了篩選或分頁參數的回應）
@@ -963,6 +967,17 @@ impl Example {
         self.files.is_empty()
     }
 
+    /// 有沒有波形：摘要照後端說的那步狀態，完整的看波形那步有沒有檔
+    pub fn has_wave(&self) -> bool {
+        if self.is_summary() {
+            self.steps.get("wave").is_some_and(|s| s.state == "ok")
+        } else {
+            self.steps()
+                .iter()
+                .any(|s| s.key == "wave" && s.file.is_some())
+        }
+    }
+
     /// 出處：摘要直接帶授權和原網址；完整的放在每個檔上，取第一個有值的
     pub fn credit(&self) -> Credit {
         let pick = |own: &str, of: fn(&ExampleFile) -> &str| {
@@ -1001,14 +1016,19 @@ fn local_page(all: Examples, qr: &ExQuery, offset: usize, limit: usize) -> ExPag
     let mut counts = ExCounts::default();
     let mut hits = Vec::new();
     for x in list.into_iter().filter(|x| x.hit(&q)) {
-        if src_ok(&x) {
+        let wave = x.has_wave();
+        let wave_ok = !qr.wave || wave;
+        if src_ok(&x) && wave_ok {
             *counts.level.entry(x.level.clone()).or_default() += 1;
         }
-        if lv_ok(&x) {
+        if lv_ok(&x) && wave_ok {
             *counts.source.entry(x.set().to_owned()).or_default() += 1;
         }
         if lv_ok(&x) && src_ok(&x) {
-            hits.push(x);
+            counts.wave += usize::from(wave);
+            if wave_ok {
+                hits.push(x);
+            }
         }
     }
     let total = hits.len();
@@ -1050,6 +1070,10 @@ impl ExSection {
 pub struct ExBrowse {
     pub q: String,
     pub source: Option<String>,
+    /// 只看有波形的
+    pub wave: bool,
+    /// 有波形的有幾個（照搜尋、來源算，不管有沒有只看有波形的）
+    pub waves: usize,
     /// None：還沒讀到各級個數
     pub sections: Option<Vec<ExSection>>,
     /// 來源集和個數（照搜尋算），多的在前
@@ -1078,6 +1102,16 @@ impl ExBrowse {
         true
     }
 
+    /// 開、關「只看有波形的」；一樣就回 false
+    pub fn set_wave(&mut self, on: bool) -> bool {
+        if on == self.wave {
+            return false;
+        }
+        self.wave = on;
+        self.reset();
+        true
+    }
+
     /// 重新整理：同樣的篩選整個重拿
     pub fn reset(&mut self) {
         self.renew();
@@ -1100,9 +1134,9 @@ impl ExBrowse {
         self.behind || (self.sections.iter().flatten()).any(|s| s.open && s.stale)
     }
 
-    /// 還沒有東西時先放上次存的（正在拿的那次照樣算數）；已經有、換過搜尋或來源就不放，回 false
+    /// 還沒有東西時先放上次存的（正在拿的那次照樣算數）；已經有、換過搜尋、來源或只看有波形的就不放，回 false
     pub fn put_last(&mut self, last: ExBrowse) -> bool {
-        if self.sections.is_some() || !self.q.is_empty() || self.source.is_some() {
+        if self.sections.is_some() || !self.q.is_empty() || self.source.is_some() || self.wave {
             return false;
         }
         *self = ExBrowse {
@@ -1124,6 +1158,7 @@ impl ExBrowse {
             q: self.q.clone(),
             level: level.map(str::to_owned),
             source: self.source.clone(),
+            wave: self.wave,
         }
     }
 
@@ -1168,6 +1203,7 @@ impl ExBrowse {
         let mut sources: Vec<(String, usize)> = page.counts.source.into_iter().collect();
         sources.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         self.sources = sources;
+        self.waves = page.counts.wave;
         self.sections = Some(sections);
         self.behind = false;
         load
@@ -1248,9 +1284,9 @@ impl ExBrowse {
         self.sections.iter().flatten().map(|s| s.count).sum()
     }
 
-    /// 照順序學的那幾個，放在各級前面；在搜尋、挑來源時不放（空的）
+    /// 照順序學的那幾個，放在各級前面；在搜尋、挑來源、只看有波形的時不放（空的）
     pub fn route(&self) -> &[Example] {
-        if self.q.is_empty() && self.source.is_none() {
+        if self.q.is_empty() && self.source.is_none() && !self.wave {
             &self.path
         } else {
             &[]
@@ -2214,6 +2250,9 @@ impl Client {
         if let Some(s) = &qr.source {
             query.push(("source", s.clone()));
         }
+        if qr.wave {
+            query.push(("wave", "1".to_owned()));
+        }
         // 沒搜尋的第一頁存一份給下次開頁；搜尋字不存
         let page: ExPage = if qr.q.trim().is_empty() && offset == 0 {
             self.get_kept("/api/v1/eda/examples", &query)?
@@ -2230,10 +2269,10 @@ impl Client {
         Ok(local_page(all, qr, offset, limit))
     }
 
-    /// 各級個數（只要個數，拿 1 個），沒在搜尋、挑來源時連學習路線一起。路線沒拿成不算錯：清單照舊
+    /// 各級個數（只要個數，拿 1 個），沒在搜尋、挑來源、只看有波形的時連學習路線一起。路線沒拿成不算錯：清單照舊
     pub fn eda_examples_head(&self, qr: &ExQuery) -> Result<ExPage> {
         let mut page = self.eda_examples_page(qr, 0, 1)?;
-        if qr.q.trim().is_empty() && qr.source.is_none() {
+        if qr.q.trim().is_empty() && qr.source.is_none() && !qr.wave {
             let query = [("fields", "summary".to_owned()), ("path", "1".to_owned())];
             page.path = (self
                 .get_kept::<Examples>("/api/v1/eda/examples", &query)
@@ -2864,6 +2903,7 @@ mod tests {
             q: q.into(),
             level: level.map(Into::into),
             source: source.map(Into::into),
+            wave: false,
         };
         fn ids(p: &ExPage) -> Vec<&str> {
             p.examples.iter().map(|x| x.id.as_str()).collect()
@@ -2904,9 +2944,111 @@ mod tests {
             counts: ExCounts {
                 level: levels.iter().map(|(l, n)| ((*l).into(), *n)).collect(),
                 source: sources.iter().map(|(s, n)| ((*s).into(), *n)).collect(),
+                wave: 0,
             },
             path: None,
         }
+    }
+
+    // mutation：不照波形篩、波形個數套了自己那一項或沒套難度來源、完整的不看檔 → 紅
+    #[test]
+    fn 範例清單_舊後端只看有波形的() {
+        let waved = |id: &str, level: &str, set: &str| {
+            let mut x = ex(id, level, set);
+            x.steps.insert(
+                "wave".into(),
+                StepInfo {
+                    state: "ok".into(),
+                    ..Default::default()
+                },
+            );
+            x
+        };
+        let mut skip = ex("skip", "入門", "");
+        skip.steps.insert(
+            "wave".into(),
+            StepInfo {
+                state: "skip".into(),
+                ..Default::default()
+            },
+        );
+        // 舊後端回整包、帶檔：照副檔名
+        let mut full = ex("full", "進階", "");
+        full.files = vec![ExampleFile {
+            name: "full.vcd".into(),
+            ..Default::default()
+        }];
+        assert!(full.has_wave() && !skip.has_wave() && !ex("x", "", "").has_wave());
+        let all = Examples {
+            examples: vec![
+                waved("nand", "入門", ""),
+                skip,
+                waved("tt", "進階", "tinytapeout"),
+                full,
+                ex("inv", "進階", ""),
+            ],
+            levels: vec!["入門".into(), "進階".into()],
+        };
+        let ids = |p: &ExPage| p.examples.iter().map(|x| x.id.clone()).collect::<Vec<_>>();
+        let qr = |level: Option<&str>, source: Option<&str>, wave| ExQuery {
+            level: level.map(Into::into),
+            source: source.map(Into::into),
+            wave,
+            ..Default::default()
+        };
+        // 沒開：照樣全列，旁邊的個數照算
+        let p = local_page(all.clone(), &qr(None, None, false), 0, 50);
+        assert_eq!((p.total, p.counts.wave), (Some(5), 3));
+        let p = local_page(all.clone(), &qr(None, None, true), 0, 50);
+        assert_eq!(ids(&p), ["nand", "tt", "full"]);
+        assert_eq!((p.total, p.counts.wave), (Some(3), 3));
+        assert_eq!(p.counts.level["入門"], 1);
+        assert_eq!(p.counts.level["進階"], 2);
+        assert_eq!(p.counts.source["builtin"], 2);
+        // 波形個數照難度、來源篩
+        let p = local_page(all.clone(), &qr(Some("進階"), None, true), 0, 50);
+        assert_eq!(
+            (ids(&p), p.counts.wave),
+            (vec!["tt".into(), "full".into()], 2)
+        );
+        let p = local_page(all, &qr(None, Some("builtin"), false), 0, 50);
+        assert_eq!((p.total, p.counts.wave), (Some(4), 2));
+    }
+
+    #[test]
+    fn 範例清單_波形個數舊回應沒有是零() {
+        let p: ExPage =
+            serde_json::from_str(r#"{"examples":[],"total":3,"counts":{"level":{"入門":3}}}"#)
+                .unwrap();
+        assert_eq!(p.counts.wave, 0);
+        let p: ExPage = serde_json::from_str(
+            r#"{"examples":[{"id":"a","steps":{"wave":{"state":"ok"}}},{"id":"b"}],"total":2,"counts":{"wave":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(p.counts.wave, 1);
+        assert!(p.examples[0].has_wave() && !p.examples[1].has_wave());
+    }
+
+    // mutation：開了不重拿、沒帶進篩選、波形個數沒記、開著還放路線或上次存的 → 紅
+    #[test]
+    fn 範例清單_只看有波形的() {
+        let mut b = ExBrowse::default();
+        assert!(b.set("", None));
+        let mut p = page(&[("入門", 3)], &[("builtin", 3)], vec![]);
+        p.counts.wave = 2;
+        p.path = Some(vec![ex("p1", "", "")]);
+        b.got_head(b.gen, p);
+        assert_eq!((b.waves, b.route().len()), (2, 1));
+        assert!(!b.head().wave);
+        let gen = b.gen;
+        assert!(b.set_wave(true));
+        assert!(b.gen > gen && b.sections.is_none());
+        assert!(!b.set_wave(true));
+        assert!(b.head().wave && b.page_query("入門").0.wave);
+        assert!(b.route().is_empty());
+        assert!(!b.put_last(ExBrowse::default()));
+        assert!(b.set_wave(false));
+        assert!(!b.head().wave);
     }
 
     // mutation：搜尋時還放路線、有路線還自動打開一級、沒拿成就把手上的路線清掉 → 紅

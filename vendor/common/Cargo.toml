@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/auth", "crates/chart", "crates/chart-gpui"]
-# 預設不編 chart-gpui（GPUI，Linux 要一堆系統函式庫）；用它的 App 自己編
-default-members = ["crates/auth", "crates/chart"]
+members = ["crates/auth", "crates/avatar", "crates/avatar-gpui", "crates/chart", "crates/chart-gpui", "crates/chat"]
+# 預設不編 chart-gpui、avatar-gpui（GPUI，Linux 要一堆系統函式庫）；用它的 App 自己編
+default-members = ["crates/auth", "crates/avatar", "crates/chart", "crates/chat"]
 
 [workspace.package]
 edition = "2021"

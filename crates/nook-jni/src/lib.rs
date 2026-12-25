@@ -1610,7 +1610,7 @@ mod tests {
             none(last(p, None, 0.));
         }
         // 晶片的範例清單：搜尋的不存、已經有的不蓋
-        chip::find("反", "");
+        chip::find("反", "", false);
         chip::forget();
         none(last("chip", None, 0.));
         let item = |v: &Value| v["sections"][0]["items"][0]["title"].clone();

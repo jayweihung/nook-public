@@ -1,4 +1,4 @@
-//! 畫 Natasha 量效能：`cargo run --release -p nook-draw --example avatar_frame -- <模型.vrm> [輸出.png] [幀數] [left|point]`（left：內容在左邊，閒著時轉過去看；point：指著左邊的內容）
+//! 畫 Natasha 量效能：`cargo run --release -p common-avatar --example avatar_frame -- <模型.vrm> [輸出.png] [幀數] [left|point]`（left：內容在左邊，閒著時轉過去看；point：指著左邊的內容）
 //! 前一半閒著、後一半講話（音量用正弦波假裝），印每一段的 p50／p95 和用的 GPU，
 //! 存閒著最後一幀（<輸出>-idle.png）和講話最後一幀的 PNG。
 //! 第 5 個參數給語氣（happy…thinking）就用那個語氣；另存 <輸出>-mood.png：講話中、嘴閉著、語氣開始 0.3 秒後。
@@ -7,7 +7,7 @@
 //! 模型不放進 repo（授權不可再散佈），從後端下載的或本機的路徑給它。
 use std::time::Instant;
 
-use nook_draw::avatar::{render::Offscreen, Avatar, AvatarInput, AvatarState, Mood, Side};
+use common_avatar::{render::Offscreen, Avatar, AvatarInput, AvatarState, Mood, Side};
 
 fn pct(v: &mut [f64], p: f64) -> f64 {
     v.sort_by(f64::total_cmp);

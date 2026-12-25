@@ -163,6 +163,7 @@ impl Offscreen {
                 format,
                 usage,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
         };
         let msaa = target(
@@ -311,6 +312,7 @@ impl Offscreen {
                 format: COLOR,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             for (lv, i) in std::iter::once(img).chain(&smaller).enumerate() {
                 queue.write_texture(
@@ -681,7 +683,7 @@ mod tests {
     // 寬高 0 要回錯、不能 panic（不用開 GPU 就擋下）
     #[test]
     fn zero_size_is_error() {
-        let m = crate::avatar::model::tests::tiny();
+        let m = crate::model::tests::tiny();
         assert!(matches!(
             Offscreen::new(&m, 0, 10),
             Err(RenderError::BadSize(0, 10))

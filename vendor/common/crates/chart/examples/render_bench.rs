@@ -8,14 +8,19 @@
 //!   tick：收到一筆新價到算好圖形（App 個股頁：主圖＋量＋3 條均線＋外資、投信兩個副圖）。
 //!     update_*：只改最後一根（Chart::update）；set_*：整份重給（分時圖、一目雲走這條）；各含照 App 重給均線、副圖
 //!   cursor_*：只動十字線的 frame（render_cursor）
+//!   static：靜態圖畫一格：類股熱力圖、成分熱力圖、貢獻桑基、貢獻瀑布、10 條線的多線圖（900×600）
 //!
 //! 輸出一行 JSON（單位微秒）。量字用固定寬度（不含真的字型量測，那是畫圖層的成本）。
 use common_chart::chart::{
     Bar, Chart, ChartOptions, Histogram, HistogramOptions, Line, LineOptions, Theme,
 };
+use common_chart::heatmap::{Heatmap, HeatmapOptions};
 use common_chart::model::horz_scale_time::HorzTime;
 use common_chart::render::text::FixedWidthMeasurer;
+use common_chart::sankey::{ContribSector, ContribStock, Sankey};
 use common_chart::stack::ChartStack;
+use common_chart::treemap::Treemap;
+use common_chart::waterfall::Waterfall;
 use std::time::Instant;
 
 fn bars(n: usize) -> Vec<Bar> {
@@ -68,6 +73,9 @@ fn main() {
             tick(frames, &data[2000 - n..]);
         }
         return;
+    }
+    if std::env::args().nth(2).as_deref() == Some("static") {
+        return statics(frames, &data);
     }
     let mut opts = ChartOptions::quarktech(Theme::Dark);
     opts.pixel_ratio = 2.0;
@@ -125,6 +133,81 @@ fn main() {
         pct(&tc, 0.5),
         pct(&tc, 0.95)
     );
+}
+
+fn time_us<T>(frames: usize, name: &str, mut f: impl FnMut() -> Vec<T>) {
+    let mut t = Vec::with_capacity(frames);
+    let mut prims = 0;
+    for _ in 0..frames {
+        let start = Instant::now();
+        let out = std::hint::black_box(f());
+        t.push(start.elapsed().as_secs_f64() * 1e6);
+        prims = out.len();
+    }
+    t.sort_by(f64::total_cmp);
+    println!(
+        "{{\"bench\":\"common-chart static {name}\",\"frames\":{frames},\"prims\":{prims},\"p50_us\":{:.1},\"p95_us\":{:.1}}}",
+        pct(&t, 0.5),
+        pct(&t, 0.95)
+    );
+}
+
+fn statics(frames: usize, data: &[Bar]) {
+    let (w, h) = (900.0, 600.0);
+    let sectors: Vec<ContribSector> = (0..30)
+        .map(|i| ContribSector {
+            industry: format!("類股{i}"),
+            points: (i as f64 - 14.5) * 3.0,
+            count: 20,
+        })
+        .collect();
+    let movers: Vec<ContribStock> = (0..300)
+        .map(|i| ContribStock {
+            symbol: format!("{}", 1000 + i),
+            name: format!("股{i}"),
+            industry: format!("類股{}", i % 30),
+            points: (i % 17) as f64 - 8.0,
+        })
+        .collect();
+    let treemap = Treemap::contribution(true, w, h, &sectors, None);
+    time_us(frames, "treemap", || treemap.render(&FixedWidthMeasurer));
+    let mut options = HeatmapOptions::quarktech(true);
+    (options.width, options.height) = (w, h);
+    let heat = Heatmap {
+        options,
+        x: (0..60).map(|i| format!("12/{i}")).collect(),
+        y: (0..30).map(|i| format!("類股{i}")).collect(),
+        z: (0..30)
+            .map(|r| (0..60).map(|c| Some(((r * c) % 13) as f64 - 6.0)).collect())
+            .collect(),
+        hover_values: Vec::new(),
+    };
+    time_us(frames, "heatmap", || heat.render());
+    let sankey = Sankey::contribution(true, w, h, &sectors, &movers, None);
+    time_us(frames, "sankey", || sankey.render());
+    let waterfall = Waterfall::contribution(true, w, h, &sectors, 23000.0, 23000.0);
+    time_us(frames, "waterfall", || waterfall.render());
+    let mut opts = ChartOptions::quarktech(Theme::Dark);
+    opts.pixel_ratio = 2.0;
+    opts.volume = None;
+    let mut multi = Chart::new(opts, Box::new(FixedWidthMeasurer), w, h);
+    let d = &data[data.len() - 500..];
+    multi.set_times(d.iter().map(|b| b.time).collect());
+    multi.set_lines(
+        (1..=10)
+            .map(|k| Line {
+                values: ma(d, k * 3),
+                options: LineOptions::moving_average("#facc15"),
+            })
+            .collect(),
+    );
+    multi.fit_content();
+    let mut i = 0;
+    time_us(frames, "multiline 10x500", || {
+        i += 1;
+        multi.set_crosshair_position((i * 7 % 800) as f64, (i * 13 % 500) as f64);
+        multi.render().pane.to_vec()
+    });
 }
 
 /// 一張 K 線格的小圖：第 k 檔取不同的 60 根

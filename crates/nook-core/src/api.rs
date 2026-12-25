@@ -1888,7 +1888,7 @@ pub(crate) mod tests {
         path(4, "get /api/v1/eda/examples/inv/files/inv.sch ");
     }
 
-    /// 學習路線跟各級個數一起拿、照順序；舊後端回整包（沒寫第幾個）當沒有，路線讀不到清單照舊；搜尋時不拿
+    /// 學習路線跟各級個數一起拿、照順序；舊後端回整包（沒寫第幾個）當沒有，路線讀不到清單照舊；搜尋、只看有波形的時不拿
     #[test]
     fn 範例清單_學習路線() {
         let head = || {
@@ -1911,6 +1911,7 @@ pub(crate) mod tests {
             head(),
             reply("422 Unprocessable Entity", "", b"{}"),
             head(),
+            head(),
         ]);
         let c = client(&base);
         let all = crate::eda::ExQuery::default();
@@ -1924,12 +1925,19 @@ pub(crate) mod tests {
         assert_eq!(c.eda_examples_head(&all).unwrap().path.unwrap().len(), 0);
         let p = c.eda_examples_head(&all).unwrap();
         assert!(p.path.is_none() && p.total == Some(7));
+        // 只看有波形的：拿了路線就會吃掉下一次的回應
+        let wave = crate::eda::ExQuery {
+            wave: true,
+            ..Default::default()
+        };
+        assert!(c.eda_examples_head(&wave).unwrap().path.is_none());
         let q = crate::eda::ExQuery {
             q: "alu".into(),
             ..Default::default()
         };
         assert!(c.eda_examples_head(&q).unwrap().path.is_none());
         let heads = h.join().unwrap();
+        assert!(heads[6].contains("&wave=1 "), "{}", heads[6]);
         assert!(
             heads[1].starts_with("get /api/v1/eda/examples?fields=summary&path=1 "),
             "{}",
@@ -1977,6 +1985,7 @@ pub(crate) mod tests {
             q: "x".repeat(120),
             level: Some("入門".into()),
             source: Some("tinytapeout".into()),
+            wave: true,
         };
         let p = c.eda_examples_page(&q, 50, 50).unwrap();
         assert_eq!((p.total, p.examples[0].is_summary()), (Some(7), true));
@@ -1994,7 +2003,7 @@ pub(crate) mod tests {
         let heads = h.join().unwrap();
         let x100 = "x".repeat(100);
         assert!(heads[0].starts_with(&format!(
-            "get /api/v1/eda/examples?fields=summary&offset=50&limit=50&q={x100}&level=%e5%85%a5%e9%96%80&source=tinytapeout "
+            "get /api/v1/eda/examples?fields=summary&offset=50&limit=50&q={x100}&level=%e5%85%a5%e9%96%80&source=tinytapeout&wave=1 "
         )), "{}", heads[0]);
         assert!(
             heads[1]

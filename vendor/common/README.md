@@ -7,6 +7,10 @@ qt-app 和 Nook 共用的程式（#764）。新的共用程式也放這裡；只
 | `crates/auth`（common-auth） | 登入拿金鑰（PKCE）、金鑰放系統保管；`android/` 是 Android 的 KeyVault | nook-app |
 | `crates/chart`（common-chart） | K 線、統計圖的算圖層，輸出 `Prim`；`tests/fixtures` 是答案檔 | qt-chart |
 | `crates/chart-gpui`（common-chart-gpui） | `Prim` 畫到 GPUI | qt-chart |
+| `crates/chat`（common-chat） | 跟 Natasha 的對話：一輪怎麼跑、邊寫邊出字；不連網、沒有金鑰 | qt-app |
+| `crates/avatar`（common-avatar） | 人物（Natasha、老師）：讀 VRM、動作和表情、離屏畫、模型檔的快取；不連網、沒有金鑰 | nook-chart |
+| `crates/avatar-gpui`（common-avatar-gpui） | 人物貼到 GPUI 右下角 | nook-chart |
+| `android/avatar` | 人物貼到 Android 的 View | nook-chart |
 | `android/draw` | `Prim`（wire 的 byte）畫到 Android Canvas | qt-chart |
 
 `Prim` 加一種時，`chart/src/render`（mod、svg、wire）、`chart-gpui`、`android/draw` 要在同一個 commit 改。
@@ -25,7 +29,7 @@ qt-chart = { path = "../../vendor/common/crates/chart", package = "common-chart"
 2. 先推 common 的 `ci`（`git push ci HEAD:main`）：CI 的 Linux 機器跑排版、測試、clippy（管線 common，只測 main，結果在 CI/CD 頁）。
 3. 綠了，App 那邊把子模組指到這個 commit，再推 App 的 ci。
 
-`chart-gpui`（GPUI）和 `android/draw` 在這裡的 CI 不編，由 qt-app、Nook 的 CI 編到。
+`chart-gpui`、`avatar-gpui`（GPUI）和 `android/draw`、`android/avatar` 在這裡的 CI 不編，由 qt-app、Nook 的 CI 編到。
 
 ## 來源
 

@@ -413,19 +413,11 @@ fn strip(s: &State) -> Value {
     if step.is_none() && source.is_none() {
         return Value::Null;
     }
-    let skipped = step.as_ref().filter(|x| !x.skipped.is_empty()).map(|x| {
-        let names: Vec<String> = x.skipped.iter().take(4).map(|p| h.label(p)).collect();
-        format!(
-            "你跳過了前面 {} 頁：{}{}",
-            x.skipped.len(),
-            names.join("、"),
-            if x.skipped.len() > 4 { "…" } else { "" }
-        )
-    });
+    let skipped = step.as_ref().and_then(|x| x.missed(|p| h.label(p)));
     json!({
         "book": b.title,
-        "step": step.as_ref().map(|x| format!("{} · 建議順序第 {}/{} 步", b.title, x.step, x.total)),
-        "next": step.as_ref().map(|x| json!({ "slug": x.next, "label": format!("下一頁：{}", h.label(&x.next)) })),
+        "step": step.as_ref().map(|x| x.head(&b.title)),
+        "next": step.as_ref().map(|x| json!({ "slug": x.next, "label": x.go(&h.label(&x.next)) })),
         "skipped": skipped,
         "source": source,
     })
@@ -1645,11 +1637,13 @@ mod tests {
         assert_eq!(quiet("pre")["pre"], Value::Null);
         // 跳著讀：前面沒讀的列出來；先不提醒之後同一本書都不提，原書鈕還在
         let v = super::page("fin/kd");
-        assert_eq!(
-            v["strip"]["skipped"],
-            json!("你跳過了前面 2 頁：技術分析、均線")
-        );
+        assert_eq!(v["strip"]["skipped"], json!("沒讀的：技術分析、均線"));
         assert_eq!(v["strip"]["next"]["slug"], json!("fin"));
+        assert_eq!(v["strip"]["next"]["label"], json!("先補第 1 步：技術分析"));
+        assert_eq!(
+            v["strip"]["step"],
+            json!("技術分析 · 這頁前面還有 2 頁沒讀")
+        );
         let q = quiet("next");
         assert_eq!(
             (&q["strip"]["next"], &q["strip"]["source"]),

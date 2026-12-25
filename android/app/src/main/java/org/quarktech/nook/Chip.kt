@@ -56,7 +56,7 @@ internal class Chip(private val act: NookActivity) {
             setOnEditorActionListener { v, _, _ ->
                 act.getSystemService(android.view.inputmethod.InputMethodManager::class.java).hideSoftInputFromWindow(v.windowToken, 0)
                 val (q, src) = text.toString() to (list?.let { str(it, "source") } ?: "")
-                ask { NativeNook.chipExFind(q, src) }
+                ask { NativeNook.chipExFind(q, src, list?.optBoolean("wave") ?: false) }
                 true
             }
         }
@@ -246,19 +246,27 @@ internal class Chip(private val act: NookActivity) {
         val head = act.topBar(act.title("晶片"), act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { journey.load(); load() })
         box0.addView(act.searchField(box), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(8)) })
         val l = list
-        // 來源篩選：全部、內建、收進來的設計集，後面寫個數；只有一個來源不畫
-        l?.optJSONArray("sources")?.let { ss ->
+        // 來源篩選：全部、內建、收進來的設計集，後面寫個數（只有一個來源不畫）；最後「有波形 N」按了只看有波形的（一個都沒有不畫）
+        if (l != null) {
+            val chips = mutableListOf<View>()
+            val wave = l.optBoolean("wave")
             val cur = str(l, "source")
-            if (ss.length() > 1 || cur != null) {
-                val all = (0 until ss.length()).sumOf { ss.getJSONObject(it).optInt("count") }
-                val chips = mutableListOf<View>(act.chip("全部 $all", cur == null) { if (cur != null) ask { NativeNook.chipExFind(box.text.toString(), "") } })
-                for (i in 0 until ss.length()) {
-                    val o = ss.getJSONObject(i)
-                    val id = o.optString("id")
-                    chips += act.chip("${o.optString("label")} ${o.optInt("count")}", id == cur) { if (id != cur) ask { NativeNook.chipExFind(box.text.toString(), id) } }
+            l.optJSONArray("sources")?.let { ss ->
+                if (ss.length() > 1 || cur != null) {
+                    val all = (0 until ss.length()).sumOf { ss.getJSONObject(it).optInt("count") }
+                    chips += act.chip("全部 $all", cur == null) { if (cur != null) ask { NativeNook.chipExFind(box.text.toString(), "", wave) } }
+                    for (i in 0 until ss.length()) {
+                        val o = ss.getJSONObject(i)
+                        val id = o.optString("id")
+                        chips += act.chip("${o.optString("label")} ${o.optInt("count")}", id == cur) { if (id != cur) ask { NativeNook.chipExFind(box.text.toString(), id, wave) } }
+                    }
                 }
-                box0.addView(act.sideRow(chips))
             }
+            val waves = l.optInt("waves")
+            if (waves > 0 || wave) chips += act.chip("有波形 $waves", wave) { ask { NativeNook.chipExFind(box.text.toString(), cur ?: "", !wave) } }.apply {
+                contentDescription = if (wave) "只看有波形的 $waves 個，點了看全部" else "有波形的 $waves 個，點了只看這些"
+            }
+            if (chips.isNotEmpty()) box0.addView(act.sideRow(chips))
         }
         journey.today()?.let(box0::addView)
         val top = box0.childCount
@@ -330,7 +338,14 @@ internal class Chip(private val act: NookActivity) {
         setPadding(dp(16), dp(12), dp(16), dp(12))
         val title = (if (x.has("no")) "${x.optInt("no")}　" else "") + x.optString("title")
         val goal = str(x, "goal")
-        addView(text(title, 16f, col(R.color.fg), true))
+        // 有波形的標題後面放個小圖示
+        val wave = x.optBoolean("wave")
+        addView(text(title, 16f, col(R.color.fg), true).apply {
+            if (wave) {
+                setCompoundDrawablesRelative(null, null, act.getDrawable(R.drawable.ic_audio_lines)!!.mutate().apply { setBounds(0, 0, dp(14), dp(14)) }, null)
+                compoundDrawablePadding = dp(6); compoundDrawableTintList = android.content.res.ColorStateList.valueOf(col(R.color.muted))
+            }
+        }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         if (goal == null) str(x, "meta")?.let { addView(text(it, 12f, col(R.color.accent)).apply { setPadding(0, dp(2), 0, 0) }) }
         (goal ?: str(x, "story"))?.let { addView(text(it, 14f, col(R.color.muted)).apply { maxLines = 3; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(4), 0, 0) }) }
         // 照順序學的只寫學完會什麼；有哪幾步在別的清單才拿來挑
@@ -346,7 +361,7 @@ internal class Chip(private val act: NookActivity) {
             addView(text(labs.optString("say"), 13f, col(R.color.muted)))
             str(labs, "again")?.let { s -> addView(act.chip(s, true) { open(0, "$at/$id") { NativeNook.chipAgain(id) } }.apply { isSelected = false }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) }) }
         })
-        contentDescription = listOfNotNull(title, labs?.let { str(it, "next") }, labs?.optString("say")).joinToString("，")
+        contentDescription = listOfNotNull(title, "有波形".takeIf { wave }, labs?.let { str(it, "next") }, labs?.optString("say")).joinToString("，")
         setOnClickListener { open(0, "$at/$id") { NativeNook.chipOpen(id, -1) } }
     }
 

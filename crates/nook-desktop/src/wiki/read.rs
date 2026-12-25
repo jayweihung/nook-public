@@ -489,8 +489,8 @@ impl Root {
                 .small()
                 .icon(Lucide::Layers)
                 // 今天還有卡才寫張數
-                .when(n > 0, |b| b.label(n.to_string()))
-                .tooltip("每日複習卡")
+                .when(n > 0, |b| b.label(format!("複習 {n}")))
+                .tooltip("每日複習卡：今天還有幾張")
                 .accessibility_label("每日複習卡")
                 .selected(panel == Some(Panel::Review))
                 .on_click(cx.listener(|r, _, _, cx| r.wiki_toggle_panel(Panel::Review, cx)))
@@ -1199,41 +1199,25 @@ impl Root {
             None => text.child(small().child(b.title.clone())),
             Some(s) => {
                 let next = s.next.clone();
-                let skipped: Vec<_> = s.skipped.iter().take(4).map(|p| h.label(p)).collect();
-                text.child(small().child(format!(
-                    "{} · 建議順序第 {}/{} 步",
-                    b.title, s.step, s.total
-                )))
-                .child(
-                    div()
-                        .id("wiki-next")
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(tx(15.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .cursor_pointer()
-                        .hover(|d| d.text_color(rgb(t.accent)))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .child(format!("下一頁：{}", h.label(&s.next))),
-                        )
-                        .child(Icon::new(IconName::ArrowRight).size(px(14.)).flex_none())
-                        .on_click(
-                            cx.listener(move |r, _, _, cx| r.open_wiki(next.clone(), true, cx)),
-                        ),
-                )
-                .when(!skipped.is_empty(), |d| {
-                    let line = div().text_size(tx(12.)).text_color(rgb(t.muted));
-                    d.child(line.child(format!(
-                        "你跳過了前面 {} 頁：{}{}",
-                        s.skipped.len(),
-                        skipped.join("、"),
-                        if s.skipped.len() > 4 { "…" } else { "" }
-                    )))
-                })
+                let missed = s.missed(|p| h.label(p));
+                text.child(small().child(s.head(&b.title)))
+                    .child(
+                        div()
+                            .id("wiki-next")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(tx(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(|d| d.text_color(rgb(t.accent)))
+                            .child(div().min_w_0().truncate().child(s.go(&h.label(&s.next))))
+                            .child(Icon::new(IconName::ArrowRight).size(px(14.)).flex_none())
+                            .on_click(
+                                cx.listener(move |r, _, _, cx| r.open_wiki(next.clone(), true, cx)),
+                            ),
+                    )
+                    .children(missed.map(|m| small().child(m)))
             }
         };
         let book = b.book.clone();

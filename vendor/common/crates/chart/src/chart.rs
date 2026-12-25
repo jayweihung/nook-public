@@ -3716,8 +3716,13 @@ impl Chart {
         axis_pills::de_overlap(&mut shown, self.pill_top(), self.price_area_bottom());
         let want = self.options.pills_min_ticks;
         let alternate = self.options.pills_keep_alternate_ticks;
-        // 兩個都沒開時 crowded 一定是 false
-        let marks = self.axis_scale(left).marks();
+        // 兩個都沒開時 crowded 一定是 false，刻度就不算了：marks() 每格都在排刻度字，拿掉這個判斷重畫慢約一成
+        // （結果一樣，突變檢查抓不出差別）
+        let marks = if want > 0 || alternate {
+            self.axis_scale(left).marks()
+        } else {
+            Vec::new()
+        };
         let crowded = |ps: &[Pill]| {
             let h: Vec<bool> = marks
                 .iter()
@@ -4800,7 +4805,8 @@ impl Chart {
     }
 
     /// 移進圖區的膠囊右緣放哪：從貼著價格軸往左找第一個不蓋到 K 棒、線、量柱、標記的位置，
-    /// 整排都會蓋到就放蓋到最少的（一樣少取靠右的；蓋到一個標記或型態字算蓋到 100 根 K 棒，寧可蓋 K 棒）。最遠滑到圖寬一半，再遠就看不出跟價格軸的關係；
+    /// 整排都會蓋到就放蓋到最少的，離價格軸每遠 12px 多算一根：圖中間只少蓋幾根不值得滑過去
+    /// （一樣取靠右的；蓋到一個標記或型態字算蓋到 100 根 K 棒，寧可蓋 K 棒）。最遠滑到圖寬一半，再遠就看不出跟價格軸的關係；
     /// 上次的位置沒有比較差就留著（拖動時不跳）；
     /// App 給的保留區（`set_pill_keepout`）寧可蓋到 K 棒也不進去。
     /// shortcut: 不避開副圖的直方圖，被擋到時再加
@@ -4816,9 +4822,9 @@ impl Chart {
         let half = axis_pills::PILL_H / 2.0;
         let start = self.pane_width - axis_pills::RIGHT_INSET;
         let farthest = start.min(self.pane_width / 2.0 + w);
-        let hits = |right: f64| {
+        let cost = |right: f64| {
             let r = [right - w, p.y - half, right, p.y + half];
-            self.series_hits(r)
+            let n = self.series_hits(r)
                 + self.volume_hits(r)
                 // 標記和型態字：蓋到就看不到是什麼，比蓋到一整顆膠囊寬的 K 棒還糟（一根算一個）
                 + 100 * marks.iter().filter(|&&m| overlaps(r, m)).count()
@@ -4827,19 +4833,25 @@ impl Chart {
                         .pill_keepout
                         .iter()
                         .filter(|&&k| overlaps(r, k))
-                        .count()
+                        .count();
+            // 什麼都沒蓋到的位置多遠都好
+            if n == 0 {
+                0
+            } else {
+                n + ((start - right) / STEP).round() as usize
+            }
         };
         let mut spots = self.pill_spots.borrow_mut();
         let last = spots
             .get(&p.label)
             .copied()
             .filter(|x| (farthest..=start).contains(x))
-            .map(|x| (hits(x), x));
+            .map(|x| (cost(x), x));
         let mut best = last.unwrap_or((usize::MAX, start));
         let mut right = start;
         // 右半邊都蓋到標記或交易線的框（委託一多排滿右半邊）才再往左找到左緣
         while (best.0 > 0 && right >= farthest) || (best.0 >= 100 && right >= w) {
-            let n = hits(right);
+            let n = cost(right);
             if n < best.0 {
                 best = (n, right);
             }

@@ -166,7 +166,7 @@ pub fn morphed(p: &super::model::Prim, weights: &[f32]) -> (Vec<[f32; 3]>, Vec<[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::avatar::model::{Model, Node};
+    use crate::model::{Model, Node};
     use glam::Vec3;
 
     fn chain() -> Model {

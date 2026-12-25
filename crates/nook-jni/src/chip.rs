@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use jni::objects::{JClass, JString};
-use jni::sys::{jbyteArray, jdouble, jint, jstring};
+use jni::sys::{jboolean, jbyteArray, jdouble, jint, jstring};
 use jni::JNIEnv;
 use nook_core::api::Client;
 use nook_core::board as cb;
@@ -188,11 +188,11 @@ pub(crate) fn examples_of(a: &Client) -> Value {
     .unwrap_or_else(|v| v)
 }
 
-/// 搜尋、換來源（連網；`source` 空的是全部）：跟上次一樣、也更新過就不重拿
-pub fn find(q: &str, source: &str) -> Value {
+/// 搜尋、換來源、開關只看有波形的（連網；`source` 空的是全部）：跟上次一樣、也更新過就不重拿
+pub fn find(q: &str, source: &str, wave: bool) -> Value {
     let src = Some(source.to_owned()).filter(|s| !s.is_empty());
     reload(|b| {
-        let new = b.set(q, src);
+        let new = b.set(q, src) | b.set_wave(wave);
         if !new && b.old() {
             b.renew();
             return true;
@@ -295,7 +295,7 @@ fn fetch(login: u64, a: &Client, gen: u64, level: &str) -> Result<Option<String>
     Ok(note)
 }
 
-/// 清單：`{q,source,total,sources:[{id,label,count}],route:「照順序學」那塊的標題,path:[同 items，多 no、goal、
+/// 清單：`{q,source,wave:只看有波形的,waves:有波形的個數,total,sources:[{id,label,count}],route:「照順序學」那塊的標題,path:[同 items，多 no、goal、
 /// labs（見 [`labs_json`]）],sections:[{level,count,open,loading,more,items:[見 item_json]}],note}`；
 /// sections 是 null 是還沒讀到；`old` 是還有更新前的（[`ExBrowse::old`]）；`rev` 一次比一次大，比手上小的是晚到的舊樣子。
 /// 拿著 [`STATE`] 的鎖叫，rev 才照先後
@@ -306,6 +306,8 @@ fn list_json(b: &ExBrowse, note: Option<String>) -> Value {
         "old": b.old(),
         "q": b.q,
         "source": b.source,
+        "wave": b.wave,
+        "waves": b.waves,
         "total": b.total(),
         "sources": b.sources.iter().map(|(s, n)| json!({ "id": s, "label": eda::source_label(s), "count": n })).collect::<Vec<_>>(),
         "route": b.route_title(),
@@ -336,7 +338,8 @@ fn labs_json(b: &ExBrowse, id: &str) -> Value {
     )
 }
 
-/// 清單上的一個：`{id,title,story,meta,has}`；meta 是「來源 · 作者 · 授權 · 標籤」，has 是有哪幾步（摘要照後端的狀態）
+/// 清單上的一個：`{id,title,story,meta,has,wave}`；meta 是「來源 · 作者 · 授權 · 標籤」，has 是有哪幾步（摘要照後端的狀態），
+/// wave 是有沒有波形
 fn item_json(e: &Example) -> Value {
     let mut meta = vec![e.credit().line()];
     meta.extend(e.tags.iter().take(4).cloned());
@@ -357,6 +360,7 @@ fn item_json(e: &Example) -> Value {
         "story": e.story,
         "meta": meta.join(" · "),
         "has": has.join("、"),
+        "wave": e.has_wave(),
     })
 }
 
@@ -1332,10 +1336,11 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipExFind<'l>(
     _: JClass<'l>,
     q: JString<'l>,
     source: JString<'l>,
+    wave: jboolean,
 ) -> jstring {
     call(env, |env| {
         let (q, s) = (string(env, &q)?, string(env, &source)?);
-        Ok(text(find(&q, &s)))
+        Ok(text(find(&q, &s, wave != 0)))
     })
 }
 
@@ -1977,6 +1982,32 @@ b11 c
         assert_eq!(v[2]["why"], "不用模擬");
         assert_eq!(v[3]["file"], -1);
         assert_eq!(v[3]["why"], "在電腦版按這一步跑 Yosys 合成");
+    }
+
+    // mutation：清單沒帶只看有波形的、個數、每個有沒有波形 → 紅
+    #[test]
+    fn 範例清單帶波形() {
+        let mut x = Example {
+            id: "a".into(),
+            ..Default::default()
+        };
+        assert_eq!(item_json(&x)["wave"], false);
+        x.steps.insert(
+            "wave".into(),
+            eda::StepInfo {
+                state: "ok".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(item_json(&x)["wave"], true);
+        let mut b = ExBrowse::default();
+        b.set_wave(true);
+        b.waves = 4;
+        let v = list_json(&b, None);
+        assert_eq!(
+            (v["wave"].clone(), v["waves"].clone()),
+            (json!(true), json!(4))
+        );
     }
 
     #[test]

@@ -435,6 +435,9 @@ pub(crate) fn toc<V: Tree>(
     Some(
         div()
             .id("wiki-toc")
+            // 寬度跟著欄：不然捲動區照最長那行撐開，超出欄的部分被直接切掉、看不到「…」
+            .w_full()
+            .min_w_0()
             .max_h(px(360.))
             .overflow_y_scroll()
             .flex()
@@ -455,6 +458,8 @@ pub(crate) fn toc<V: Tree>(
                     // 不縮：標題多的時候捲，不是每一列壓扁（字被切掉）
                     .flex_none()
                     .pl(px(if s.level == 3 { 20. } else { 8. }))
+                    // 右邊留一點：外層欄的右緣會切掉幾個像素，剛好放得下的標題最後一個字被切一半
+                    .pr(px(8.))
                     .py(px(4.))
                     .rounded(px(crate::ui::R))
                     .text_size(tx(13.))
@@ -1276,6 +1281,8 @@ impl Root {
                             .children(left_toc.map(|c| {
                                 div()
                                     .flex_none()
+                                    .w_full()
+                                    .min_w_0()
                                     .max_h(relative(0.45))
                                     .flex()
                                     .flex_col()

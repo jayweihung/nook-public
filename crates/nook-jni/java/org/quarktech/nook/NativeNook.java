@@ -287,13 +287,14 @@ public final class NativeNook {
     /** 過了 ms：老師寫到一半的字再長出來一點：{"hand":同 lessonView,"go":還要再叫}；換了張、下課了是 null。不連網 */
     public static native String lessonHandStep(long ms);
     /** 晶片頁（#757、#854）範例清單，重拿（會連網，chipExFind、chipExPage 也是）：
-     *  {rev,old,q,source,total,sources:[{id,label,count}],route,path:[同 items，多 {no,goal,labs:{say,done,next,again}}],sections:[{level,count,open,loading,more,items:[{id,title,story,meta,has}]}],note}；{"error","login"}。
+     *  {rev,old,q,source,wave,waves,total,sources:[{id,label,count}],route,path:[同 items，多 {no,goal,labs:{say,done,next,again}}],sections:[{level,count,open,loading,more,items:[{id,title,story,meta,has,wave}]}],note}；{"error","login"}。
+     *  wave 是只看有波形的、waves 是有波形的個數（照搜尋、來源算）；items 的 wave 是這個有沒有波形。
      *  old 是還有更新前的；rev 比手上小的是晚到的舊樣子，丟掉 */
     public static native String chipExamples();
     /** 照順序學每個做到哪（連網），回的同 chipExamples；清單正在換的時候是 {"error"}，下次拿清單就有 */
     public static native String chipMine();
-    /** 搜尋、換來源（source 空的是全部）；回的同 chipExamples */
-    public static native String chipExFind(String q, String source);
+    /** 搜尋、換來源（source 空的是全部）、開關只看有波形的；回的同 chipExamples */
+    public static native String chipExFind(String q, String source, boolean wave);
     /** 按一級的標題：開或收，不連網；多一個 load，true 要接著叫 chipExPage */
     public static native String chipExLevel(String level);
     /** 一級的「再載入」：標成在拿，不連網；同樣看 load */

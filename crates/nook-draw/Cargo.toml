@@ -6,15 +6,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-bytemuck = { version = "1.25.2", features = ["derive"] }
-glam = "0.30"
-gltf = "1"
-# 道具貼圖：解開前先看尺寸（gltf、resvg 已經帶了這版）
+# 人物（讀模型、動作、離屏畫、教室的道具）放 common，跟 qt-app 共用
+common-avatar = { path = "../../vendor/common/crates/avatar" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-pollster = "0.4"
 # 統計圖、K 線圖輸出 qt-chart 的 Prim（vendor/common 子模組，跟 qt-app 共用）
 qt-chart = { path = "../../vendor/common/crates/chart", package = "common-chart" }
 serde_json = "1"
 # 版圖在背景畫成一張圖（gpui、resvg 已經帶了這版）
 tiny-skia = "=0.11.4"
-wgpu = "=30.0.2"

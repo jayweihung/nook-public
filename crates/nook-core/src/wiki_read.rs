@@ -273,6 +273,36 @@ pub struct NextStep {
     pub skipped: Vec<String>,
 }
 
+impl NextStep {
+    /// 提醒條第一行：照順序讀的寫第幾步；跳著讀的寫這頁前面還有幾頁沒讀（next 會是最前面沒讀的那頁）
+    pub fn head(&self, book: &str) -> String {
+        if self.skipped.is_empty() {
+            format!("{book} · 建議順序第 {}/{} 步", self.step, self.total)
+        } else {
+            format!("{book} · 這頁前面還有 {} 頁沒讀", self.skipped.len())
+        }
+    }
+
+    /// 去 next 那顆鈕的字；label 是 next 的頁名
+    pub fn go(&self, label: &str) -> String {
+        if self.skipped.is_empty() {
+            format!("下一頁：{label}")
+        } else {
+            format!("先補第 {} 步：{label}", self.step)
+        }
+    }
+
+    /// 沒讀的那幾頁，只寫前四個名字；沒跳過是 None
+    pub fn missed(&self, label: impl Fn(&str) -> String) -> Option<String> {
+        if self.skipped.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = self.skipped.iter().take(4).map(|p| label(p)).collect();
+        let more = if self.skipped.len() > 4 { "…" } else { "" };
+        Some(format!("沒讀的：{}{more}", names.join("、")))
+    }
+}
+
 /// 先修檢查的一項
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrereqRow {
