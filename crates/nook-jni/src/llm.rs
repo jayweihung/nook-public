@@ -3,19 +3,26 @@
 //!
 //! 「跑自己的模型」也在這裡：讀檔、生成、每一步拆開看都在 `nook_core::llm::own`，這裡只轉 JSON。
 //! 生成在 Kotlin 的背景執行緒叫 [`own_go`]（會一直算到寫完），畫面另外定時拿 [`own_view`] 畫進度。
+//!
+//! 「送去訓練」（#1195）：狀態和每一步怎麼說在 `nook_core::llm::train`（電腦版同一份）；連網的一步一步由 Kotlin 叫
+//! llmTrainStep，練好的「拿來寫字」下載三個檔交給上面那個跑模型。
 
 use std::fs::File;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use jni::objects::{JClass, JString};
 use jni::sys::{jint, jstring};
 use jni::JNIEnv;
-use nook_core::llm::own::{Ask, Own, Picked, Talk};
+use nook_core::llm::own::{Ask, Opening, Own, Picked, Talk};
+use nook_core::llm::train::{Tone, Trainer, FILES};
 use nook_core::llm::{Desk, HONEST};
 use serde_json::{json, Value};
 
-use crate::{call, fail, lock, string, text};
+use crate::{api, api_err, call, fail, lock, string, text, LATE};
 
 static DESK: LazyLock<Mutex<Desk>> = LazyLock::new(|| Mutex::new(Desk::default()));
 
@@ -64,18 +71,33 @@ fn own_view(lab: &Lab) -> Value {
     })
 }
 
-/// 換一個模型：讀不進來回 `{"error"}`，原本讀進來的那個留著
+/// 換一個模型：讀不進來回 `{"error"}`。三個檔不齊、設定或詞表不能用時原本的留著；
+/// 那些都過了才放掉原本的再讀模型檔（大模型換大模型不會兩份同時佔著），
+/// 這時讀不進來回 `{"error", "dropped": true}`，畫面要把原本的拿掉
 fn own_open(lab: &Lab, files: Vec<Picked<File>>) -> Value {
-    own_load(lab, || Own::open(files))
+    own_load(lab, || Own::check(files))
 }
 
-/// [`own_open`] 的本體：`read` 是真的去讀檔那段（測試在讀的時候按登出）
-fn own_load(lab: &Lab, read: impl FnOnce() -> Result<Own, String>) -> Value {
+/// [`own_open`] 的本體：`check` 是讀檔前的檢查（測試在這時按登出）
+fn own_load<R: Read>(lab: &Lab, check: impl FnOnce() -> Result<Opening<R>, String>) -> Value {
     let Some(_busy) = Busy::take(&lab.busy) else {
         return fail(BUSY);
     };
     let was = lock(&lab.own).1;
-    match read() {
+    let opening = match check() {
+        Ok(o) => o,
+        Err(e) => return fail(e),
+    };
+    // 手機上 684MB 換 684MB，舊的留到讀完會衝到 1.5GB
+    let dropped = {
+        let mut own = lock(&lab.own);
+        let had = own.1 == was && own.0.take().is_some();
+        if had {
+            *lock(&lab.talk) = Arc::default();
+        }
+        had
+    };
+    match opening.read() {
         Ok(o) => {
             let mut own = lock(&lab.own);
             // 讀的時候關掉了（登出）：讀好的不放回來
@@ -86,6 +108,10 @@ fn own_load(lab: &Lab, read: impl FnOnce() -> Result<Own, String>) -> Value {
             drop((own, _busy));
             own_view(lab)
         }
+        Err(e) if dropped => json!({
+            "error": format!("{e}（原本讀進來的那個已經放掉了，要用再選一次）"),
+            "dropped": true,
+        }),
         Err(e) => fail(e),
     }
 }
@@ -204,14 +230,143 @@ fn act(d: &mut Desk, what: &str, a: i32, b: i32) {
     }
 }
 
-/// 給 Natasha 看的幾行
+/// 給 Natasha 看的幾行（有送去訓練的那筆，多一行練到哪）
 pub fn seen() -> Vec<String> {
-    lock(&DESK).seen()
+    let d = lock(&DESK);
+    let mut out = d.seen();
+    out.extend(lock(&TRAIN).as_ref().and_then(|t| t.tell(&d)));
+    out
+}
+
+/// 送去訓練：在跑、練完的那筆。第一次用才建，建的時候接回上次記的那筆（eda/train/last.json）
+static TRAIN: Mutex<Option<Trainer>> = Mutex::new(None);
+/// 登出一次加 1：連網到一半登出，回來就丟掉
+static TRAIN_LOGIN: AtomicU64 = AtomicU64::new(0);
+
+fn trainer(g: &mut Option<Trainer>) -> &mut Trainer {
+    g.get_or_insert_with(|| Trainer::new(crate::chip::dir().map(Path::to_path_buf)))
+}
+
+/// 登出、換帳號：在跑的那筆不再看（記的那筆跟著快取一起清）
+pub(crate) fn forget_train() {
+    TRAIN_LOGIN.fetch_add(1, Ordering::SeqCst);
+    *lock(&TRAIN) = None;
+}
+
+/// 畫面要的：`nook_core::llm::train::View` 的欄位，加 ticking（正在停、等 429 倒數，每秒重畫）
+fn train_json(t: &Trainer, d: &Desk) -> Value {
+    let now = Instant::now();
+    let v = t.view(d, now);
+    json!({
+        "tone": match v.tone {
+            Tone::Calm => "calm",
+            Tone::Busy => "busy",
+            Tone::Good => "good",
+            Tone::Bad => "bad",
+        },
+        "say": v.say,
+        "busy": v.busy,
+        "stopping": v.stopping,
+        "cancel": v.cancel,
+        "send": v.send,
+        "why_not": v.why_not,
+        "hint": v.hint,
+        "facts": v.facts,
+        "usable": v.usable,
+        "unusable": v.unusable,
+        "ticking": t.ticking(now),
+        // 要接著叫 train_step：有在跑的，或要查一次清單（沒記的、練完的）
+        "pump": t.wants(),
+    })
+}
+
+/// 現在怎樣（不連網）
+fn train_view() -> Value {
+    let d = lock(&DESK);
+    let mut g = lock(&TRAIN);
+    train_json(trainer(&mut g), &d)
+}
+
+/// `send`（送旋鈕現在這份）、`stop`（取消）；回的同 [`train_view`]，接著要叫 [`train_step`]
+fn train_do(what: &str) -> Value {
+    let d = lock(&DESK);
+    let mut g = lock(&TRAIN);
+    let t = trainer(&mut g);
+    match what {
+        "send" => _ = t.send(&d, Instant::now()),
+        "stop" => _ = t.stop(Instant::now()),
+        _ => {}
+    }
+    train_json(t, &d)
+}
+
+/// 送出去、看練到哪、取消的一步（連網，會先等一下）；沒有要做的（另一步在跑、沒有在練的）是 {"stale":true}
+fn train_step() -> Value {
+    let login = TRAIN_LOGIN.load(Ordering::SeqCst);
+    let stale = || json!({ "stale": true });
+    let api = match api() {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    let Some((want, ms)) = trainer(&mut lock(&TRAIN)).ask() else {
+        return stale();
+    };
+    std::thread::sleep(Duration::from_millis(ms));
+    let got = api.eda_train(&want);
+    let d = lock(&DESK);
+    let mut g = lock(&TRAIN);
+    if TRAIN_LOGIN.load(Ordering::SeqCst) != login {
+        return stale();
+    }
+    let t = trainer(&mut g);
+    t.got(&want, got, Instant::now());
+    train_json(t, &d)
+}
+
+/// 拿來寫字（連網、下載）：設定、模型、詞表下載下來核過 sha256，交給跑模型；回的同 [`own_view`]，不行是 {"error"}
+fn train_use() -> Value {
+    let login = TRAIN_LOGIN.load(Ordering::SeqCst);
+    let api = match api() {
+        Ok(a) => a,
+        Err(e) => return api_err(e),
+    };
+    let Some(dir) = crate::chip::dir() else {
+        return fail("找不到快取資料夾，存不了模型檔");
+    };
+    let Some(got) = lock(&TRAIN).as_ref().and_then(|t| t.usable().cloned()) else {
+        return fail("這筆沒有練好的模型可以拿");
+    };
+    let paths = match api.train_files(&got, dir) {
+        Ok(p) => p,
+        Err(e) => return fail(format!("模型檔沒拿到：{e}")),
+    };
+    if TRAIN_LOGIN.load(Ordering::SeqCst) != login {
+        return fail(LATE);
+    }
+    let files = (paths.iter().zip(FILES))
+        .map(|(p, name)| {
+            let file = File::open(p)?;
+            Ok(Picked {
+                name: name.to_string(),
+                size: file.metadata()?.len(),
+                file,
+            })
+        })
+        .collect::<std::io::Result<Vec<_>>>();
+    match files {
+        Ok(fs) => own_open(&LAB, fs),
+        Err(e) => fail(format!("下載的模型檔打不開：{e}")),
+    }
 }
 
 /// LLM 學習路開了一站（#1195，同電腦版 llm_open）：設計台擺成那站的起點（站帶的 nook-llm 設定）；讀不懂的不動，回原因
 pub(crate) fn open(v: &Value) -> Result<(), String> {
     lock(&DESK).open(v)
+}
+
+/// LLM 全圖（#1195，llm_map.rs）：照課擺設計台、記下撥過的
+pub(crate) fn with_desk<R>(f: impl FnOnce(&mut Desk) -> R) -> R {
+    f(&mut lock(&DESK))
 }
 
 /// LLM 學習路這站要看設計台的哪一塊（同電腦版 llm_look），欄位同 llmView 的那幾塊：
@@ -309,6 +464,42 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_llmOwnDo<'l>(
         let v = own_do(&LAB, &what, a, b, c);
         Ok((!v.is_null()).then(|| v.to_string()))
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_llmTrain<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(train_view())))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_llmTrainDo<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    what: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let what = string(env, &what)?;
+        Ok(text(train_do(&what)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_llmTrainStep<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(train_step())))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_llmTrainUse<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(train_use())))
 }
 
 #[cfg(test)]
@@ -474,7 +665,24 @@ mod tests {
         bad.remove(0);
         let v = own_open(&lab, bad);
         assert!(v["error"].as_str().unwrap().starts_with("還少設定檔"));
+        assert!(v["dropped"].is_null());
         assert!(!own_view(&lab)["info"].is_null());
+
+        // 檢查都過、模型檔讀到一半壞了：原本的已經放掉（不跟新的同時佔著），說一聲
+        let cut = dir.join("cut.safetensors");
+        let whole = std::fs::read(&fs[1].1).unwrap();
+        std::fs::write(&cut, &whole[..whole.len() - 8]).unwrap();
+        let mut bad = picked(&fs);
+        bad[1] = Picked {
+            name: "cut.safetensors".into(),
+            size: 0,
+            file: File::open(&cut).unwrap(),
+        };
+        let v = own_open(&lab, bad);
+        assert_eq!(v["dropped"], true, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("已經放掉了"), "{v}");
+        assert!(own_view(&lab)["info"].is_null());
+        assert!(!own_open(&lab, picked(&fs))["info"].is_null());
 
         // 寫的時候不能換模型、不能再寫；按停會停
         let busy = Busy::take(&lab.busy).unwrap();
@@ -497,7 +705,7 @@ mod tests {
         drop(busy);
         let v = own_load(&lab, || {
             assert!(own_do(&lab, "close", 0, 0, 0)["info"].is_null());
-            Own::open(picked(&fs))
+            Own::check(picked(&fs))
         });
         assert!(v["info"].is_null(), "讀到一半登出，讀好的不放回來");
         assert!(own_view(&lab)["info"].is_null());
@@ -525,5 +733,165 @@ mod tests {
             assert!(super::own_files(bad).is_err(), "{bad}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 假後端：照第一行回；收到的（第一行和 body）記下來
+    fn serve_train(
+        reply: impl Fn(&str) -> (&'static str, Vec<u8>) + Send + Sync + 'static,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", l.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (log, reply) = (seen.clone(), Arc::new(reply));
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let (mut s, log, reply) = (s.unwrap(), log.clone(), reply.clone());
+                std::thread::spawn(move || {
+                    let mut got = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    // 讀完標頭和 Content-Length 那麼長的 body
+                    let body_at = loop {
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        got.extend_from_slice(&buf[..n]);
+                        if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        if n == 0 {
+                            return;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&got[..body_at]).to_lowercase();
+                    let len = (head.lines())
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|n| n.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    while got.len() < body_at + len {
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        got.extend_from_slice(&buf[..n]);
+                    }
+                    let line = head.lines().next().unwrap_or("").to_string();
+                    let body = String::from_utf8_lossy(&got[body_at..]).into_owned();
+                    lock(&log).push(format!("{line} {body}"));
+                    let (status, out) = reply(&line);
+                    let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", out.len());
+                    let _ = s.write_all(&out);
+                });
+            }
+        });
+        (site, seen)
+    }
+
+    // mutation：取消鈕沒在練時能按 → busy 對不上；送的不是旋鈕那份 → 找不到 nook-llm；
+    // 拿來寫字沒交給跑模型 → info 是 null；登出不清 → 還在 busy
+    #[test]
+    fn 送去訓練_送出_練好_拿來寫字_登出從頭() {
+        use sha2::{Digest, Sha256};
+        let _g = crate::test_global();
+        crate::test_cache();
+        crate::set_token("https://x.org", None).unwrap();
+        act(&mut lock(&DESK), "new", 0, 0);
+        own_do(&LAB, "close", 0, 0, 0);
+        let v = train_view();
+        assert_eq!(
+            (&v["busy"], &v["send"], &v["cancel"]),
+            (&json!(false), &json!(true), &json!("取消訓練"))
+        );
+        let files: Vec<(String, Vec<u8>)> = (own_files(&tmp("train-src")).into_iter())
+            .map(|(n, p)| (n, std::fs::read(p).unwrap()))
+            .collect();
+        let arts: Vec<Value> = (files.iter())
+            .map(|(n, b)| json!({"name": n, "size": b.len(), "sha256": format!("{:x}", Sha256::digest(b))}))
+            .collect();
+        let done = json!({"id": "run9", "status": "done", "artifacts": arts, "model_url": "/m",
+            "result": {"status": "done", "steps": 40, "train_s": 12.5, "loss": 1.25}, "worker": {"online": true, "reason": null}})
+        .to_string();
+        let (site, asked) = serve_train(move |line| {
+            if line.starts_with("post /api/v1/eda/runs ") {
+                return ("202 Accepted", br#"{"id":"run9","status":"queued","worker":{"online":true,"busy":false,"reason":null}}"#.to_vec());
+            }
+            if line.starts_with("get /api/v1/eda/runs/run9 ") {
+                return ("200 OK", done.clone().into_bytes());
+            }
+            for (n, b) in &files {
+                if line.starts_with(&format!(
+                    "get /api/v1/eda/runs/run9/artifacts/{} ",
+                    n.to_lowercase()
+                )) {
+                    return ("200 OK", b.clone());
+                }
+            }
+            ("404 Not Found", b"{}".to_vec())
+        });
+        crate::set_token(&site, Some("k".into())).unwrap();
+        let v = train_do("send");
+        assert_eq!((&v["busy"], &v["send"]), (&json!(true), &json!(false)));
+        train_step(); // 送出去
+        assert!(lock(&TRAIN).as_ref().unwrap().busy());
+        let v = train_step(); // 讀進度：練好了
+        assert_eq!((&v["busy"], &v["usable"]), (&json!(false), &json!(true)));
+        assert!(
+            v["say"].as_str().unwrap().starts_with("練好了：40 步"),
+            "{v}"
+        );
+        assert!(seen().iter().any(|l| l.starts_with("送去訓練：練好了")));
+        let sent = lock(&asked).clone();
+        let body: Value = serde_json::from_str(
+            sent[0]
+                .split_once(" {")
+                .map(|x| x.1)
+                .map(|b| format!("{{{b}"))
+                .unwrap()
+                .as_str(),
+        )
+        .unwrap();
+        assert_eq!(
+            (&body["flow"], &body["design"]),
+            (&json!("train"), &json!("llm"))
+        );
+        assert_eq!(body["config"]["model"]["format"], "nook-llm");
+        assert_eq!(body.as_object().unwrap().len(), 3, "只送這三樣");
+        let own = train_use();
+        assert!(!own["info"].is_null(), "{own}");
+        // 登出：那筆不再看
+        crate::set_token("https://x.org", None).unwrap();
+        assert_eq!(train_view()["usable"], false);
+        own_do(&LAB, "close", 0, 0, 0);
+    }
+
+    // mutation：sign_out 不叫 forget_train → 回覆到了 busy、last.json 寫回、下一個帳號接著看 runold
+    #[test]
+    fn 等送出回覆時按登出_晚回來的丟掉_下一個帳號從頭() {
+        let _g = crate::test_global();
+        crate::test_cache();
+        crate::set_token("https://x.org", None).unwrap();
+        act(&mut lock(&DESK), "new", 0, 0);
+        let (site, _asked) = serve_train(|line| {
+            if line.starts_with("post /api/v1/eda/runs ") {
+                std::thread::sleep(Duration::from_millis(800));
+                return (
+                    "202 Accepted",
+                    br#"{"id":"runold","status":"queued"}"#.to_vec(),
+                );
+            }
+            ("404 Not Found", b"{}".to_vec())
+        });
+        crate::set_token(&site, Some("k".into())).unwrap();
+        assert_eq!(train_do("send")["busy"], true);
+        let step = std::thread::spawn(train_step);
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = crate::sign_out();
+        assert_eq!(step.join().unwrap()["stale"], true, "晚回來的丟掉");
+        let dir = crate::chip::dir().unwrap();
+        assert!(
+            nook_core::llm::train::kept(dir).is_none(),
+            "last.json 不寫回"
+        );
+        crate::set_token(&site, Some("k2".into())).unwrap();
+        let v = train_view();
+        assert_eq!((&v["busy"], &v["send"]), (&json!(false), &json!(true)));
     }
 }

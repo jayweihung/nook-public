@@ -1,0 +1,1257 @@
+//! LLM 全圖（#1195）：LLM 頁打開先看整條路。學的人自己的模型一版一版長大，五個主題各一條軌，
+//! 每條軌分幾步、每步幾課；點一課進課頁，四步由上往下：問題 → 自己做 → 真的工具 → 留下的。
+//! 全圖和課都在後端（`GET /eda/examples/llm-from-scratch?panel=map`、`?panel=lesson&lesson=<key>`），
+//! 判題、錯題再考、記到哪課沿用學習路那套（[`crate::journey`]）。這裡只有型別、狀態和兩邊共用的字；
+//! 電腦和手機畫的是同一份。後端還沒有全圖（404、沒有 map 欄位）是 None：照舊畫六站學習路。
+//!
+//! 欄位都寫寬鬆：少了用預設、多的略過、壞的一格略過，後端加欄位不用改 App。
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+use super::Desk;
+use crate::api::{lenient, lenient_one, ApiError, Client, Result};
+use crate::eda::web_link;
+use crate::journey::{Lab, Read, LLM};
+use crate::links::safe_id;
+
+/// 全圖：我的模型到哪、五個主題的軌、下一課、今天再考
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Map {
+    #[serde(deserialize_with = "text")]
+    pub title: String,
+    #[serde(deserialize_with = "text")]
+    pub one: String,
+    /// 我的模型現在第幾版（草案還沒有這欄；有就用，沒有照做到哪一步說）
+    #[serde(deserialize_with = "lenient_one")]
+    pub model: Option<Model>,
+    /// 主線以外的主題：數學、程式設計、兩個網站的課、其他方向……一個主題一條軌
+    #[serde(deserialize_with = "lenient")]
+    pub pre: Vec<Track>,
+    /// 主線分段，一段一條軌，段裡分步
+    #[serde(deserialize_with = "lenient")]
+    pub stages: Vec<Stage>,
+    #[serde(deserialize_with = "lenient_one")]
+    pub next: Option<Next>,
+    /// 上次答錯、今天再考的題
+    #[serde(deserialize_with = "lenient")]
+    pub again: Vec<Again>,
+    /// 課的出處和授權
+    #[serde(deserialize_with = "lenient")]
+    pub credits: Vec<Credit>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Model {
+    /// `v1`
+    #[serde(deserialize_with = "text")]
+    pub v: String,
+    #[serde(deserialize_with = "text")]
+    pub title: String,
+    #[serde(deserialize_with = "text")]
+    pub loss: String,
+}
+
+/// 主線以外的一個主題：直接是幾課
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Track {
+    pub key: String,
+    #[serde(default, deserialize_with = "text")]
+    pub title: String,
+    #[serde(default, deserialize_with = "text")]
+    pub one: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub lessons: Vec<Brief>,
+    #[serde(default = "yes", deserialize_with = "flag")]
+    pub ready: bool,
+    #[serde(default, deserialize_with = "count")]
+    pub done: Option<u32>,
+    #[serde(default, deserialize_with = "count")]
+    pub total: Option<u32>,
+}
+
+/// 主線的一段
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Stage {
+    pub key: String,
+    #[serde(default, deserialize_with = "text")]
+    pub no: String,
+    #[serde(default, deserialize_with = "text")]
+    pub title: String,
+    #[serde(default, deserialize_with = "text")]
+    pub one: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub steps: Vec<Step>,
+}
+
+/// 一段裡的一步：幾課做完，模型往前一點
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Step {
+    pub key: String,
+    #[serde(default, deserialize_with = "text")]
+    pub no: String,
+    #[serde(default, deserialize_with = "text")]
+    pub title: String,
+    #[serde(default, deserialize_with = "text")]
+    pub one: String,
+    /// 要先學過的主題或步（key）
+    #[serde(default, deserialize_with = "lenient")]
+    pub needs: Vec<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub unlocks: Vec<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub lessons: Vec<Brief>,
+    /// 這一步準備好沒（還在寫的課畫成淡的、點不進去）
+    #[serde(default = "yes", deserialize_with = "flag")]
+    pub ready: bool,
+    #[serde(default, deserialize_with = "count")]
+    pub done: Option<u32>,
+    #[serde(default, deserialize_with = "count")]
+    pub total: Option<u32>,
+}
+
+/// 全圖上的一課：點了才拿內容
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Brief {
+    pub key: String,
+    #[serde(default, deserialize_with = "text")]
+    pub title: String,
+    #[serde(default, deserialize_with = "flag")]
+    pub done: bool,
+    #[serde(default, deserialize_with = "text")]
+    pub kind: String,
+    #[serde(default = "yes", deserialize_with = "flag")]
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Next {
+    #[serde(deserialize_with = "text")]
+    pub lesson: String,
+    #[serde(deserialize_with = "text")]
+    pub title: String,
+}
+
+/// 今天再考的一題：哪課的
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Again {
+    pub lab: String,
+    #[serde(default, deserialize_with = "text")]
+    pub q: String,
+    #[serde(default, deserialize_with = "text")]
+    pub lesson: String,
+}
+
+/// 出處和授權：一句字，或 {title,url,license}
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Credit {
+    pub title: String,
+    /// 能點的網址；不是 https 的不給
+    pub url: Option<String>,
+    pub license: String,
+}
+
+impl<'de> Deserialize<'de> for Credit {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let s = |k: &str| v.get(k).map(plain).unwrap_or_default();
+        let c = match &v {
+            Value::String(t) => Credit {
+                title: t.trim().to_owned(),
+                ..Default::default()
+            },
+            Value::Object(_) => Credit {
+                title: [s("title"), s("name")]
+                    .into_iter()
+                    .find(|x| !x.is_empty())
+                    .unwrap_or_default(),
+                url: [s("url"), s("source")].iter().find_map(|u| web_link(u)),
+                license: s("license"),
+            },
+            _ => Credit::default(),
+        };
+        if c.title.is_empty() && c.url.is_none() {
+            return Err(serde::de::Error::custom("沒有出處"));
+        }
+        Ok(c)
+    }
+}
+
+/// 一課的內容
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Lesson {
+    pub key: String,
+    /// 在哪一步（[`Step::key`]）
+    #[serde(default, deserialize_with = "text")]
+    pub step: String,
+    /// `1.2`
+    #[serde(default, deserialize_with = "text")]
+    pub no: String,
+    #[serde(default, deserialize_with = "text")]
+    pub title: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub needs: Vec<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub unlocks: Vec<String>,
+    /// 上一課、下一課（後端已跳過準備中的）
+    #[serde(default, deserialize_with = "lenient_one")]
+    pub prev: Option<String>,
+    #[serde(default, deserialize_with = "lenient_one")]
+    pub next: Option<String>,
+    /// 第一步：做 LLM 時真的會卡住的一件事
+    #[serde(default, deserialize_with = "text")]
+    pub problem: String,
+    /// 第二步：自己做
+    #[serde(default, deserialize_with = "or_default")]
+    pub build: Build,
+    /// 第三步：同一件事在真模型上的數字
+    #[serde(default, deserialize_with = "lenient_one")]
+    pub real: Option<Real>,
+    /// 第四步：留下的
+    #[serde(default, deserialize_with = "text")]
+    pub keep: String,
+    #[serde(default, deserialize_with = "lenient")]
+    pub labs: Vec<Lab>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub terms: Vec<Term>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub read: Vec<Read>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub credits: Vec<Credit>,
+    #[serde(default = "yes", deserialize_with = "flag")]
+    pub ready: bool,
+}
+
+/// 自己做的那塊畫什麼
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Make {
+    /// 只有文字和題；App 不認得的種類也是這個
+    #[default]
+    None,
+    /// 設計台擺到 params 那組
+    Desk,
+    /// BPE 一步一步合併
+    Bpe,
+    /// 注意力：先畫說明，接設計台推論那組
+    Attn,
+}
+
+impl<'de> Deserialize<'de> for Make {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Ok(match Value::deserialize(d)?.as_str().unwrap_or_default() {
+            "desk" => Make::Desk,
+            "bpe" => Make::Bpe,
+            "attn" => Make::Attn,
+            _ => Make::None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Build {
+    pub kind: Make,
+    #[serde(deserialize_with = "text")]
+    pub say: String,
+    /// desk：設計台匯出的 nook-llm 設定；bpe：{text, merges}
+    pub params: Value,
+    /// 擺好之後看設計台哪一塊：params、flops、kv（沒寫：desk 看 params、attn 看 kv）
+    #[serde(deserialize_with = "text")]
+    pub look: String,
+}
+
+impl Build {
+    /// 要看設計台哪一塊
+    pub fn look(&self) -> &str {
+        match (self.look.as_str(), self.kind) {
+            ("", Make::Desk) => "params",
+            ("", Make::Attn) => "kv",
+            (l, _) => l,
+        }
+    }
+
+    /// bpe 的那段字和合併幾次
+    pub fn bpe(&self) -> Option<Bpe> {
+        let text = self.params.get("text")?.as_str()?.trim();
+        let merges = (self.params.get("merges").and_then(Value::as_u64)).unwrap_or(10);
+        (!text.is_empty()).then(|| Bpe::new(text, merges.min(200) as usize))
+    }
+}
+
+/// 真的工具：一張表，標出處
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Real {
+    #[serde(deserialize_with = "text")]
+    pub title: String,
+    #[serde(deserialize_with = "lenient")]
+    pub cols: Vec<String>,
+    /// 一列一列；數字也收成字，壞的一列略過
+    #[serde(deserialize_with = "rows")]
+    pub rows: Vec<Vec<String>>,
+    #[serde(deserialize_with = "text")]
+    pub source: String,
+    #[serde(deserialize_with = "text")]
+    pub note: String,
+}
+
+impl Real {
+    pub fn link(&self) -> Option<String> {
+        web_link(&self.source)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Serialize)]
+pub struct Term {
+    pub term: String,
+    #[serde(default, deserialize_with = "text")]
+    pub one: String,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// 字、數字都收成字；別的當空的
+fn plain(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn text<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(plain(&Value::deserialize(d)?))
+}
+
+/// 是不是：寫了不是 true 就當不是（ready 沒寫才算準備好，見 [`yes`]）
+fn flag<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(Value::deserialize(d)? == Value::Bool(true))
+}
+
+fn count<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<u32>, D::Error> {
+    Ok(Value::deserialize(d)?
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok()))
+}
+
+fn or_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    Ok(lenient_one(d)?.unwrap_or_default())
+}
+
+fn rows<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Vec<String>>, D::Error> {
+    let Value::Array(all) = Value::deserialize(d)? else {
+        return Ok(vec![]);
+    };
+    Ok((all.into_iter())
+        .filter_map(|r| match r {
+            Value::Array(c) => Some(c.iter().map(plain).collect()),
+            _ => None,
+        })
+        .collect())
+}
+
+/// 一條軌：主題或主線的一段。畫全圖用（電腦、手機同一份）
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Rail {
+    pub key: String,
+    /// `LLM 主線` 或 `第 1 段：做出來`
+    pub title: String,
+    pub one: String,
+    /// `做完 2／5 課`
+    pub progress: String,
+    pub steps: Vec<Stop>,
+}
+
+/// 軌上的一步；主題沒有分步的整條是一步，`title` 是空的
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Stop {
+    pub key: String,
+    /// `1 文字變數字`；主題的是空的
+    pub title: String,
+    pub one: String,
+    pub ready: bool,
+    /// `2／3`
+    pub count: String,
+    /// 要先學過的，寫成名字
+    pub needs: Vec<String>,
+    pub lessons: Vec<Dot>,
+}
+
+/// 全圖上的一課：做完、現在、沒準備好三種樣子
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Dot {
+    pub key: String,
+    pub title: String,
+    pub done: bool,
+    pub ready: bool,
+    /// 下一課就是這課
+    pub now: bool,
+}
+
+/// 上一課、下一課
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Near {
+    pub key: String,
+    pub title: String,
+}
+
+/// 一條軌：key、名字、一句、每一步（主題沒有分步）和它的課
+type Line<'a> = (&'a str, String, &'a str, Vec<Part<'a>>);
+/// 軌上的一步：主題是 None；課；後端給的做完幾課、一共幾課
+type Part<'a> = (Option<&'a Step>, &'a [Brief], Option<u32>, Option<u32>);
+
+impl Map {
+    /// 所有軌：主題、主線的段照後端的順序，「其他方向」排最後
+    fn tracks(&self) -> Vec<Line<'_>> {
+        fn pre(t: &Track) -> Line<'_> {
+            let one = vec![(None, &t.lessons[..], t.done, t.total)];
+            (t.key.as_str(), t.title.clone(), t.one.as_str(), one)
+        }
+        let mut out: Vec<_> = (self.pre.iter())
+            .filter(|t| t.key != "other")
+            .map(pre)
+            .collect();
+        out.extend(self.stages.iter().map(|s| {
+            let title = match (s.no.as_str(), s.title.as_str()) {
+                ("", t) => t.to_owned(),
+                (n, "") => format!("第 {n} 段"),
+                (n, t) => format!("第 {n} 段：{t}"),
+            };
+            let steps = (s.steps.iter())
+                .map(|x| (Some(x), &x.lessons[..], x.done, x.total))
+                .collect();
+            (s.key.as_str(), title, s.one.as_str(), steps)
+        }));
+        out.extend(self.pre.iter().filter(|t| t.key == "other").map(pre));
+        out
+    }
+
+    /// 全部的課，照軌的順序
+    pub fn lessons(&self) -> impl Iterator<Item = &Brief> {
+        let pre = self.pre.iter().flat_map(|t| &t.lessons);
+        let main = (self.stages.iter())
+            .flat_map(|s| &s.steps)
+            .flat_map(|x| &x.lessons);
+        pre.chain(main)
+    }
+
+    /// 這課在全圖上（還沒準備好的步裡的課也算沒準備好）
+    pub fn find(&self, key: &str) -> Option<Brief> {
+        let mut out = self.lessons().find(|l| l.key == key)?.clone();
+        let step = (self.stages.iter().flat_map(|s| &s.steps))
+            .find(|x| x.lessons.iter().any(|l| l.key == key));
+        let track = (self.pre.iter()).find(|t| t.lessons.iter().any(|l| l.key == key));
+        out.ready &= step.is_none_or(|s| s.ready) && track.is_none_or(|t| t.ready);
+        Some(out)
+    }
+
+    /// 這課那條軌的課，照順序（換軌不跳過去）
+    fn rail_of(&self, key: &str) -> Vec<Brief> {
+        let has = |ls: &[Brief]| ls.iter().any(|l| l.key == key);
+        let keys: Vec<&str> = match self.pre.iter().find(|t| has(&t.lessons)) {
+            Some(t) => t.lessons.iter().map(|l| l.key.as_str()).collect(),
+            None => (self.stages.iter())
+                .find(|s| s.steps.iter().any(|x| has(&x.lessons)))
+                .into_iter()
+                .flat_map(|s| &s.steps)
+                .flat_map(|x| &x.lessons)
+                .map(|l| l.key.as_str())
+                .collect(),
+        };
+        keys.into_iter().filter_map(|k| self.find(k)).collect()
+    }
+
+    /// 現在該上哪課：後端說的下一課（準備好的），沒有就第一個準備好、還沒做完的
+    pub fn now(&self) -> Option<String> {
+        let ready = |k: &str| self.find(k).is_some_and(|l| l.ready);
+        (self.next.as_ref().map(|n| n.lesson.clone()))
+            .filter(|k| ready(k))
+            .or_else(|| {
+                (self.lessons())
+                    .find(|l| !l.done && ready(&l.key))
+                    .map(|l| l.key.clone())
+            })
+    }
+
+    /// 下一課的名字：後端給的，沒有就全圖上的
+    pub fn now_title(&self) -> Option<String> {
+        let k = self.now()?;
+        let from_next = (self.next.as_ref())
+            .filter(|n| n.lesson == k && !n.title.is_empty())
+            .map(|n| n.title.clone());
+        from_next.or_else(|| self.find(&k).map(|l| l.title))
+    }
+
+    /// 最上面那行：我的模型現在第幾版
+    pub fn head(&self) -> String {
+        if let Some(m) = self.model.as_ref().filter(|m| !m.v.is_empty()) {
+            let mut s = format!("我的模型：{}", m.v);
+            if !m.title.is_empty() {
+                s += &format!(" {}", m.title);
+            }
+            if !m.loss.is_empty() {
+                s += &format!("（loss {}）", m.loss);
+            }
+            return s;
+        }
+        // 後端沒說第幾版：照做到哪一步說
+        let at =
+            (self.stages.iter().flat_map(|s| &s.steps)).rfind(|x| x.lessons.iter().any(|l| l.done));
+        match at {
+            Some(x) => format!("我的模型做到：{}", x.title),
+            None => "我的模型還沒開始：做完第一課就有 v0".into(),
+        }
+    }
+
+    /// `下一課：BPE…`；全做完是 None
+    pub fn next_line(&self) -> Option<String> {
+        Some(format!("下一課：{}", self.now_title()?))
+    }
+
+    /// 再考的題：在全圖上的課才算
+    pub fn due(&self) -> Vec<&Again> {
+        (self.again.iter())
+            .filter(|a| self.find(&a.lesson).is_some_and(|l| l.ready))
+            .collect()
+    }
+
+    /// `今天再考 2 題`；沒有是 None
+    pub fn again_line(&self) -> Option<String> {
+        let n = self.due().len();
+        (n > 0).then(|| format!("今天再考 {n} 題"))
+    }
+
+    /// `做完 3／27 課`
+    pub fn progress(&self) -> String {
+        let (d, t) = (self.tracks().iter()).flat_map(|x| &x.3).fold(
+            (0, 0),
+            |(d, t), (_, ls, done, total)| {
+                let (sd, st) = tally(ls, *done, *total);
+                (d + sd, t + st)
+            },
+        );
+        format!("做完 {d}／{t} 課")
+    }
+
+    /// 畫全圖要的：一條軌一條
+    pub fn rails(&self) -> Vec<Rail> {
+        let now = self.now();
+        let name = |k: &str| -> String {
+            let step = (self.stages.iter().flat_map(|s| &s.steps)).find(|x| x.key == k);
+            let track = self.pre.iter().find(|t| t.key == k);
+            (step.map(|x| x.title.clone()))
+                .or_else(|| track.map(|t| t.title.clone()))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| k.to_owned())
+        };
+        let ready_track = |k: &str| self.pre.iter().find(|t| t.key == k).is_none_or(|t| t.ready);
+        (self.tracks().into_iter())
+            .map(|(key, title, one, steps)| {
+                let (mut d, mut t) = (0, 0);
+                let stops = (steps.into_iter())
+                    .map(|(step, ls, done, total)| {
+                        let (sd, st) = tally(ls, done, total);
+                        (d, t) = (d + sd, t + st);
+                        let ready = step.map_or(ready_track(key), |s| s.ready);
+                        Stop {
+                            key: step.map_or(key, |s| &s.key).to_owned(),
+                            title: step.map_or(String::new(), |s| {
+                                format!("{} {}", s.no, s.title).trim().to_owned()
+                            }),
+                            one: step.map_or(String::new(), |s| s.one.clone()),
+                            ready,
+                            count: format!("{sd}／{st}"),
+                            needs: step
+                                .map_or(vec![], |s| s.needs.iter().map(|k| name(k)).collect()),
+                            lessons: (ls.iter())
+                                .map(|l| Dot {
+                                    key: l.key.clone(),
+                                    title: l.title.clone(),
+                                    done: l.done,
+                                    ready: l.ready && ready,
+                                    now: now.as_deref() == Some(&l.key),
+                                })
+                                .collect(),
+                        }
+                    })
+                    .collect();
+                Rail {
+                    key: key.to_owned(),
+                    title,
+                    one: one.to_owned(),
+                    progress: format!("做完 {d}／{t} 課"),
+                    steps: stops,
+                }
+            })
+            .collect()
+    }
+}
+
+/// 幾課做完、一共幾課：後端有給就照後端（可能還有沒列出來的課）
+fn tally(ls: &[Brief], done: Option<u32>, total: Option<u32>) -> (u32, u32) {
+    let listed = ls.len() as u32;
+    let d = done.unwrap_or_else(|| ls.iter().filter(|l| l.done).count() as u32);
+    let t = total.unwrap_or(listed).max(listed);
+    (d.min(t), t)
+}
+
+/// BPE 一步一步合併（自己做那塊）：每一步把最常一起出現的兩塊合成一塊
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Bpe {
+    pub text: String,
+    /// 第 0 步是一個字一塊；之後每一步合了哪兩塊、出現幾次、切成什麼樣
+    pub steps: Vec<BpeStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BpeStep {
+    /// 合了哪兩塊；第 0 步是空的
+    pub pair: (String, String),
+    pub seen: usize,
+    /// 每個詞切成幾塊（詞跟詞中間的空白不算）
+    pub words: Vec<Vec<String>>,
+    pub count: usize,
+}
+
+impl Bpe {
+    /// 合到 `merges` 次，或沒有再出現兩次以上的組合就停
+    pub fn new(text: &str, merges: usize) -> Bpe {
+        let mut words: Vec<Vec<String>> = (text.split_whitespace())
+            .map(|w| w.chars().map(String::from).collect())
+            .collect();
+        let snap = |w: &Vec<Vec<String>>, pair, seen| BpeStep {
+            pair,
+            seen,
+            count: w.iter().map(Vec::len).sum(),
+            words: w.clone(),
+        };
+        let mut steps = vec![snap(&words, Default::default(), 0)];
+        for _ in 0..merges {
+            // 數每一對；一樣多的取先出現的，每次結果都一樣
+            let mut seen: HashMap<(String, String), (usize, usize)> = HashMap::new();
+            let mut order = 0;
+            for w in &words {
+                for p in w.windows(2) {
+                    let e = seen
+                        .entry((p[0].clone(), p[1].clone()))
+                        .or_insert((0, order));
+                    e.0 += 1;
+                    order += 1;
+                }
+            }
+            let Some((pair, (n, _))) = (seen.into_iter())
+                .filter(|(_, (n, _))| *n >= 2)
+                .max_by(|a, b| a.1 .0.cmp(&b.1 .0).then(b.1 .1.cmp(&a.1 .1)))
+            else {
+                break;
+            };
+            for w in &mut words {
+                let mut out = Vec::with_capacity(w.len());
+                let mut i = 0;
+                while i < w.len() {
+                    if i + 1 < w.len() && w[i] == pair.0 && w[i + 1] == pair.1 {
+                        out.push(format!("{}{}", pair.0, pair.1));
+                        i += 2;
+                    } else {
+                        out.push(w[i].clone());
+                        i += 1;
+                    }
+                }
+                *w = out;
+            }
+            steps.push(snap(&words, pair, n));
+        }
+        Bpe {
+            text: text.to_owned(),
+            steps,
+        }
+    }
+
+    /// 第 `at` 步那句：`第 3 步：「l」+「o」→「lo」（出現 4 次），切成 18 塊`
+    pub fn line(&self, at: usize) -> String {
+        let Some(s) = self.steps.get(at) else {
+            return String::new();
+        };
+        if at == 0 {
+            return format!("一開始一個字母一塊，切成 {} 塊", s.count);
+        }
+        format!(
+            "第 {at} 步：「{}」+「{}」→「{}{}」（出現 {} 次），切成 {} 塊",
+            s.pair.0, s.pair.1, s.pair.0, s.pair.1, s.seen, s.count
+        )
+    }
+}
+
+/// 拿的狀態：還沒問、在拿、後端沒有、拿不到、拿到了
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum Fetch {
+    #[default]
+    Idle,
+    Wait,
+    /// 後端沒有（全圖：照舊畫學習路；課：這課還沒準備好）
+    Gone,
+    Fail(String),
+    Done,
+}
+
+/// 一次學習：全圖、開著哪課、每課撥過的設計台。電腦、手機同一份
+#[derive(Debug, Clone, Default)]
+pub struct Tour {
+    pub map: Option<Map>,
+    pub map_at: Fetch,
+    /// 開著的課（還在拿也算開著）
+    pub open: Option<String>,
+    pub lesson: Option<Lesson>,
+    pub lesson_at: Fetch,
+    /// 每課撥過的設計台（#107）：再進同一課照撥過的擺，不回到起點
+    desks: HashMap<String, Desk>,
+    /// 設計台現在是哪一課擺的
+    desk_at: Option<String>,
+    /// 問了第幾次：晚回來的那次不管
+    maps: u64,
+    lessons: u64,
+}
+
+impl Tour {
+    /// 後端沒有全圖：照舊畫學習路
+    pub fn gone(&self) -> bool {
+        self.map_at == Fetch::Gone
+    }
+
+    /// 要拿全圖：回這次的號碼。拿過的先留著畫
+    pub fn ask_map(&mut self) -> u64 {
+        self.maps += 1;
+        if self.map.is_none() {
+            self.map_at = Fetch::Wait;
+        }
+        self.maps
+    }
+
+    /// 全圖回來了。拿不到但有舊的：照舊的畫，下面寫一句
+    pub fn got_map(&mut self, n: u64, got: Result<Option<Map>>) {
+        if n != self.maps {
+            return;
+        }
+        match got {
+            Ok(Some(m)) => (self.map, self.map_at) = (Some(m), Fetch::Done),
+            Ok(None) => (self.map, self.map_at) = (None, Fetch::Gone),
+            Err(e) => self.map_at = Fetch::Fail(crate::eda::error_text(&e)),
+        }
+    }
+
+    /// 開一課：回這次的號碼，拿回來交給 [`Tour::got_lesson`]。同一課拿過的先留著畫
+    pub fn ask_lesson(&mut self, key: &str) -> u64 {
+        self.lessons += 1;
+        if self.lesson.as_ref().is_none_or(|l| l.key != key) {
+            self.lesson = None;
+        }
+        self.open = Some(key.to_owned());
+        self.lesson_at = Fetch::Wait;
+        self.lessons
+    }
+
+    /// 課回來了；換了課、又拿了一次的不算。回 true 是這次算數
+    pub fn got_lesson(&mut self, n: u64, key: &str, got: Result<Option<Lesson>>) -> bool {
+        if n != self.lessons || self.open.as_deref() != Some(key) {
+            return false;
+        }
+        match got {
+            Ok(Some(l)) if l.key == key => (self.lesson, self.lesson_at) = (Some(l), Fetch::Done),
+            Ok(_) => (self.lesson, self.lesson_at) = (None, Fetch::Gone),
+            Err(e) => self.lesson_at = Fetch::Fail(crate::eda::error_text(&e)),
+        }
+        true
+    }
+
+    /// 回全圖：設計台這課撥過的留著
+    pub fn close(&mut self, desk: &Desk) {
+        self.hold(desk);
+        self.open = None;
+        self.lessons += 1;
+    }
+
+    /// 開著的課拿到了：自己做是設計台的，照這課擺。這課撥過就照撥過的，第一次才照 params；
+    /// 設計台已經是這課的不動。回 true 是設計台換了
+    pub fn place(&mut self, desk: &mut Desk) -> bool {
+        let Some(l) = self.lesson.as_ref().filter(|l| l.build.kind == Make::Desk) else {
+            return false;
+        };
+        if self.desk_at.as_deref() == Some(l.key.as_str()) {
+            return false;
+        }
+        let key = l.key.clone();
+        let mut next = match self.desks.get(&key) {
+            Some(d) => d.clone(),
+            None => desk.clone(),
+        };
+        // 讀不懂的設定不動設計台：課頁照樣開，看的是原本的數字
+        if !self.desks.contains_key(&key) && next.open(&l.build.params).is_err() {
+            return false;
+        }
+        self.hold(desk);
+        *desk = next;
+        self.desk_at = Some(key);
+        true
+    }
+
+    /// 離開擺過設計台的那課（回全圖、換課、學習路的站要擺設計台）：記下這課撥到哪
+    pub fn hold(&mut self, desk: &Desk) {
+        if let Some(k) = self.desk_at.take() {
+            self.desks.insert(k, desk.clone());
+        }
+    }
+
+    /// 上一課、下一課：後端給的；那課在全圖上還沒準備好就往前（往後）找準備好的。後端沒給照全圖那條軌
+    pub fn near(&self) -> (Option<Near>, Option<Near>) {
+        let Some(key) = self.open.as_deref() else {
+            return (None, None);
+        };
+        let l = self.lesson.as_ref().filter(|l| l.key == key);
+        let map = self.map.as_ref();
+        let rail = map.map(|m| m.rail_of(key)).unwrap_or_default();
+        let at = rail.iter().position(|b| b.key == key);
+        let pick = |want: Option<&String>, back: bool| -> Option<Near> {
+            // 後端說的那課不在全圖上：信後端
+            if let Some(w) = want.filter(|w| !w.is_empty()) {
+                if map.and_then(|m| m.find(w)).is_none() {
+                    return Some(Near {
+                        key: w.clone(),
+                        title: w.clone(),
+                    });
+                }
+            }
+            let from = match (want.filter(|w| !w.is_empty()), at) {
+                (Some(w), _) => rail.iter().position(|b| &b.key == w)?,
+                (None, Some(i)) if back => i.checked_sub(1)?,
+                (None, Some(i)) => i + 1,
+                (None, None) => return None,
+            };
+            let ok = |b: &&Brief| b.ready && b.key != key;
+            let got = if back {
+                rail.get(..=from)?.iter().rev().find(ok)
+            } else {
+                rail.get(from..)?.iter().find(ok)
+            }?;
+            Some(Near {
+                key: got.key.clone(),
+                title: got.title.clone(),
+            })
+        };
+        (
+            pick(l.and_then(|l| l.prev.as_ref()), true),
+            pick(l.and_then(|l| l.next.as_ref()), false),
+        )
+    }
+
+    /// 給 Natasha 看的：開著哪課、這課在講什麼
+    pub fn seen(&self) -> Option<Vec<String>> {
+        let l = self.lesson.as_ref()?;
+        let mut say = vec![format!("LLM 全圖第 {} 課：{}", l.no, l.title)];
+        let mut put = |k: &str, v: &str| {
+            if !v.is_empty() {
+                say.push(format!("{k}：{}", v.chars().take(90).collect::<String>()));
+            }
+        };
+        put("問題", &l.problem);
+        put("自己做", &l.build.say);
+        put("留下的", &l.keep);
+        Some(say)
+    }
+
+    /// 「請 Natasha 講這課」問的那句
+    pub fn ask(&self) -> Option<String> {
+        let l = self.lesson.as_ref()?;
+        Some(format!(
+            "我們來上 LLM 全圖的第 {} 課「{}」。先用一個比方講這課的問題，再考我一題，一次問一題",
+            l.no, l.title
+        ))
+    }
+}
+
+impl Client {
+    /// LLM 全圖；後端還沒有這塊（404、沒有 map 欄位、不認得 panel）是 None
+    pub fn llm_map(&self) -> Result<Option<Map>> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Got {
+            #[serde(deserialize_with = "lenient_one")]
+            map: Option<Map>,
+        }
+        let path = format!("/api/v1/eda/examples/{LLM}");
+        match self.get_json::<Got>(&path, &[("panel", "map".into())]) {
+            Ok(g) => Ok(g.map.filter(|m| !m.pre.is_empty() || !m.stages.is_empty())),
+            Err(ApiError::Http(404 | 400 | 422)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 一課的內容；後端沒有這課（還沒準備好）是 None
+    pub fn llm_lesson(&self, key: &str) -> Result<Option<Lesson>> {
+        safe_id(key)?;
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Got {
+            #[serde(deserialize_with = "lenient_one")]
+            lesson: Option<Lesson>,
+        }
+        let path = format!("/api/v1/eda/examples/{LLM}");
+        let q = [("panel", "lesson".into()), ("lesson", key.to_owned())];
+        match self.get_json::<Got>(&path, &q) {
+            Ok(g) => Ok(g.lesson),
+            Err(ApiError::Http(404)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// 照草案的一份全圖：五個主題的軌，幾課還沒準備好（測試、截圖用）
+pub fn sample() -> Map {
+    serde_json::from_value(sample_json()).expect("sample")
+}
+
+/// 同一份，JSON（假後端也用）
+pub fn sample_json() -> Value {
+    let l = |k: &str, t: &str, done: bool, ready: bool| serde_json::json!({"key": k, "title": t, "done": done, "ready": ready, "kind": "build"});
+    serde_json::json!({
+        "title": "一個模型的一生", "one": "從一個神經元，到自己設計、訓練、上線一個模型",
+        "model": {"v": "v0", "title": "數次數的二字模型", "loss": 2.48},
+        "pre": [
+            {"key": "math", "title": "數學", "one": "每課最後算出一個真模型的數字", "lessons": [
+                l("math-1", "向量和點積", true, true), l("math-2", "矩陣乘", true, true),
+                l("math-3", "變換", false, true), l("math-4", "張量形狀", false, true),
+                l("math-5", "導數", false, false)]},
+            {"key": "code", "title": "程式設計", "one": "自己寫零件，沙箱跑、沙箱外判", "lessons": [
+                l("m01", "自己寫點積", true, true), l("m02", "自己寫矩陣乘", false, true),
+                l("m03", "形狀檢查", false, false)]},
+            {"key": "sites", "title": "兩個網站的課", "one": "收進主線的課，附授權", "ready": false, "total": 133, "lessons": [
+                l("site-01-01", "第 01 階段：數學基礎", false, false)]},
+            {"key": "other", "title": "其他方向", "one": "主線做完後接著排", "ready": false, "total": 396, "lessons": []}
+        ],
+        "stages": [
+            {"key": "build", "no": 1, "title": "LLM 主線：做出來", "one": "把零件一個一個寫出來", "steps": [
+                {"key": "text", "no": 1, "title": "文字變數字", "one": "切字、嵌入、取樣訓練資料",
+                 "needs": ["math"], "unlocks": ["attn"], "done": 1, "total": 3, "lessons": [
+                    l("tokens", "切字", true, true), l("text-2", "BPE：常一起出現的就合成一塊", false, true),
+                    l("next", "猜下一個字", false, true)]},
+                {"key": "attn", "no": 2, "title": "注意力", "one": "每個字回頭看前面哪幾個字",
+                 "needs": ["text"], "lessons": [
+                    l("attention", "注意力：誰看誰", false, true), l("attn-2", "多頭和 KV 快取", false, false)]},
+                {"key": "gpt", "no": 3, "title": "組成 GPT", "one": "嵌入、正規化、疊層", "needs": ["attn"], "lessons": [
+                    l("gpt-embed", "嵌入和位置", false, false), l("gpt-norm", "正規化放哪", false, false),
+                    l("stack", "疊幾層", false, true)]}
+            ]},
+            {"key": "design", "no": 2, "title": "專業設計", "one": "自己訂規格、算帳、拆真模型", "steps": [
+                {"key": "design", "no": 1, "title": "定規格", "one": "先算帳再動手", "lessons": [
+                    l("spec", "定規格", false, true)]},
+                {"key": "arch", "no": 2, "title": "拆真模型", "one": "從設定檔重算參數量", "lessons": [
+                    l("arch", "拆一個真模型", false, true)]}
+            ]}
+        ],
+        "next": {"lesson": "text-2", "title": "BPE：常一起出現的就合成一塊"},
+        "again": [
+            {"lab": "tok-bpe", "q": "同一段英文，BPE 詞表從 1000 加到 32000，切出來的 token 數會？", "lesson": "tokens"},
+            {"lab": "gone-lab", "q": "不在全圖上的課", "lesson": "nowhere"}
+        ],
+        "credits": [
+            {"title": "AI Engineering From Scratch", "url": "https://github.com/rohitg00/ai-engineering-from-scratch", "license": "MIT，Copyright (c) 2026 Rohit Ghumare"},
+            {"title": "Sebastian Raschka《Build a Large Language Model (From Scratch)》程式", "url": "https://github.com/rasbt/LLMs-from-scratch", "license": "Apache 2.0（只用程式，書的文字和圖不搬）"}
+        ]
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn lesson(v: Value) -> Lesson {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn 讀得懂草案_壞的那格略過() {
+        let m = sample();
+        assert_eq!(m.pre.len(), 4);
+        assert_eq!(m.stages[0].steps.len(), 3);
+        assert_eq!(m.head(), "我的模型：v0 數次數的二字模型（loss 2.48）");
+        assert_eq!(m.now().as_deref(), Some("text-2"));
+        assert_eq!(
+            m.next_line().unwrap(),
+            "下一課：BPE：常一起出現的就合成一塊"
+        );
+        assert_eq!(m.due().len(), 1, "不在全圖上的課的題不算");
+        assert_eq!(m.again_line().unwrap(), "今天再考 1 題");
+        assert_eq!(m.credits.len(), 2);
+        // 壞的課（沒有 key、不是物件）略過，別的照讀
+        let bad: Map = serde_json::from_value(json!({
+            "title": 3, "pre": [{"key": "math", "lessons": [{"title": "沒 key"}, 7, {"key": "a", "ready": "怪"}]}, "壞"],
+            "stages": "不是陣列", "next": 5, "again": [{"q": "沒 lab"}], "credits": ["MIT", {"x": 1}, 3]
+        }))
+        .unwrap();
+        assert_eq!(bad.title, "3");
+        assert_eq!(bad.pre.len(), 1);
+        assert_eq!(bad.pre[0].lessons.len(), 1);
+        assert!(!bad.pre[0].lessons[0].ready, "ready 壞了當沒準備好");
+        assert!(bad.stages.is_empty() && bad.next.is_none() && bad.again.is_empty());
+        assert_eq!(bad.credits.len(), 1);
+        assert_eq!(bad.head(), "我的模型還沒開始：做完第一課就有 v0");
+        // ready 沒寫算準備好
+        let m: Map =
+            serde_json::from_value(json!({"pre": [{"key": "a", "lessons": [{"key": "x"}]}]}))
+                .unwrap();
+        assert!(m.pre[0].lessons[0].ready && m.pre[0].ready);
+    }
+
+    #[test]
+    fn 軌_其他方向排最後_沒準備好的畫淡() {
+        let m = sample();
+        let rails = m.rails();
+        let keys: Vec<_> = rails.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["math", "code", "sites", "build", "design", "other"]);
+        let build = &rails[3];
+        assert_eq!(build.title, "第 1 段：LLM 主線：做出來");
+        assert_eq!(build.steps[0].title, "1 文字變數字");
+        assert_eq!(build.steps[0].count, "1／3");
+        assert_eq!(build.steps[0].needs, ["數學"]);
+        assert_eq!(build.steps[1].needs, ["文字變數字"]);
+        let text = &build.steps[0].lessons;
+        assert!(text[0].done && !text[0].now);
+        assert!(text[1].now && text[1].ready);
+        assert!(!build.steps[1].lessons[1].ready);
+        // 主題沒準備好：整條的課都淡
+        assert!(!rails[2].steps[0].ready && !rails[2].steps[0].lessons[0].ready);
+        assert_eq!(rails[2].progress, "做完 0／133 課");
+        assert_eq!(rails[0].steps[0].title, "", "主題沒有分步");
+        assert_eq!(m.progress(), "做完 4／547 課");
+    }
+
+    #[test]
+    fn 後端沒說下一課_接第一個準備好沒做完的() {
+        let mut m = sample();
+        m.next = None;
+        assert_eq!(m.now().as_deref(), Some("math-3"));
+        // 後端說的下一課還沒準備好：不帶他去
+        m.next = Some(Next {
+            lesson: "attn-2".into(),
+            title: "x".into(),
+        });
+        assert_eq!(m.now().as_deref(), Some("math-3"));
+        assert!(
+            m.find("site-01-01").is_some_and(|l| !l.ready),
+            "主題沒準備好，課也算沒準備好"
+        );
+    }
+
+    #[test]
+    fn 課_未知的種類當沒有_表格的數字收成字() {
+        let l = lesson(json!({
+            "key": "text-2", "no": 1.2, "title": "BPE", "prev": "tokens", "next": null,
+            "problem": "字元切太長", "build": {"kind": "serve", "say": "拆機器"},
+            "real": {"title": "切幾塊", "cols": ["模型", "詞表"], "rows": [["GPT-2", 50257], "壞的", [null, true]], "source": "https://a.b/c"},
+            "keep": "切字表", "labs": [{"id": "a", "q": "?"}, 3], "terms": [{"term": "token", "one": "一塊"}, {"one": "沒 term"}],
+            "credits": ["MIT"], "extra": {"沒看過": 1}
+        }));
+        assert_eq!(l.no, "1.2");
+        assert_eq!(l.build.kind, Make::None);
+        let real = l.real.as_ref().unwrap();
+        assert_eq!(real.rows, [vec!["GPT-2", "50257"], vec!["", ""]]);
+        assert_eq!(real.link().as_deref(), Some("https://a.b/c"));
+        assert_eq!((l.labs.len(), l.terms.len()), (1, 1));
+        assert_eq!(l.next, None);
+        let bpe = lesson(
+            json!({"key": "b", "build": {"kind": "bpe", "params": {"text": "low lower lowest", "merges": 3}}}),
+        );
+        assert_eq!(bpe.build.kind, Make::Bpe);
+        let b = bpe.build.bpe().unwrap();
+        assert_eq!(b.steps.len(), 4);
+        assert_eq!(b.steps[1].pair, ("l".into(), "o".into()));
+        assert_eq!(b.steps[2].pair, ("lo".into(), "w".into()));
+        assert_eq!(b.steps[0].count, 14);
+        assert_eq!(b.steps[2].count, 8);
+        assert_eq!(b.line(0), "一開始一個字母一塊，切成 14 塊");
+        assert_eq!(
+            b.line(2),
+            "第 2 步：「lo」+「w」→「low」（出現 3 次），切成 8 塊"
+        );
+        // build 整個壞了當沒有
+        assert_eq!(
+            lesson(json!({"key": "c", "build": 5})).build,
+            Build::default()
+        );
+        let d = lesson(json!({"key": "d", "build": {"kind": "desk"}}));
+        assert_eq!(d.build.look(), "params");
+        assert!(serde_json::from_value::<Lesson>(json!({"title": "沒 key"})).is_err());
+    }
+
+    fn tour(open: &str, prev: Option<&str>, next: Option<&str>) -> Tour {
+        let mut t = Tour {
+            map: Some(sample()),
+            ..Default::default()
+        };
+        let n = t.ask_lesson(open);
+        let l = lesson(json!({"key": open, "prev": prev, "next": next}));
+        assert!(t.got_lesson(n, open, Ok(Some(l))));
+        t
+    }
+
+    #[test]
+    fn 上一課下一課跳過沒準備好的() {
+        // 後端給的就照後端
+        let (p, n) = tour("text-2", Some("tokens"), Some("next")).near();
+        assert_eq!(
+            (p.unwrap().key, n.unwrap().key),
+            ("tokens".into(), "next".into())
+        );
+        // 後端給的下一課在全圖上還沒準備好：往後找準備好的（gpt-embed、gpt-norm 都還沒好）
+        let (_, n) = tour("attention", None, Some("attn-2")).near();
+        assert_eq!(
+            n.unwrap().key,
+            "stack",
+            "attn-2、gpt-embed、gpt-norm 都還沒好，跨到 stack"
+        );
+        let (p, _) = tour("stack", Some("gpt-norm"), None).near();
+        assert_eq!(p.unwrap().key, "attention");
+        // 後端沒給：照全圖那條軌（不跨到別條軌）
+        let (p, n) = tour("tokens", None, None).near();
+        assert_eq!((p, n.unwrap().key), (None, "text-2".into()));
+        let (p, n) = tour("math-4", None, None).near();
+        assert_eq!(
+            (p.unwrap().key, n),
+            ("math-3".into(), None),
+            "math-5 還沒好，也不跳到程式設計"
+        );
+        // 後端給的不在全圖上：信後端
+        let (_, n) = tour("math-4", None, Some("math-9")).near();
+        assert_eq!(n.unwrap().key, "math-9");
+    }
+
+    #[test]
+    fn 晚回來的不算_拿不到留著舊的() {
+        let mut t = Tour::default();
+        let a = t.ask_map();
+        assert_eq!(t.map_at, Fetch::Wait);
+        let b = t.ask_map();
+        t.got_map(a, Ok(None));
+        assert_eq!(t.map_at, Fetch::Wait, "舊的那次不算");
+        t.got_map(b, Ok(Some(sample())));
+        assert_eq!(t.map_at, Fetch::Done);
+        let c = t.ask_map();
+        assert_eq!(t.map_at, Fetch::Done, "有舊的照畫");
+        t.got_map(c, Err(ApiError::Network("斷了".into())));
+        assert!(matches!(t.map_at, Fetch::Fail(_)) && t.map.is_some());
+        let d = t.ask_map();
+        t.got_map(d, Ok(None));
+        assert!(t.gone() && t.map.is_none(), "後端拿掉了：回學習路");
+        // 課：換了課，前一課晚回來不算
+        let x = t.ask_lesson("tokens");
+        let y = t.ask_lesson("text-2");
+        assert!(!t.got_lesson(x, "tokens", Ok(Some(lesson(json!({"key": "tokens"}))))));
+        assert!(t.got_lesson(y, "text-2", Ok(None)));
+        assert_eq!(t.lesson_at, Fetch::Gone);
+        // 回全圖後才回來的不算
+        let z = t.ask_lesson("text-2");
+        t.close(&Desk::default());
+        assert!(!t.got_lesson(z, "text-2", Ok(Some(lesson(json!({"key": "text-2"}))))));
+        // 同一課開兩次：前一次晚回來（斷線）不能蓋掉這一次的
+        let first = t.ask_lesson("text-2");
+        let again = t.ask_lesson("text-2");
+        assert!(!t.got_lesson(first, "text-2", Err(ApiError::Network("斷了".into()))));
+        assert!(t.got_lesson(again, "text-2", Ok(Some(lesson(json!({"key": "text-2"}))))));
+        assert_eq!(t.lesson_at, Fetch::Done);
+    }
+
+    // #107：再進同一課，設計台照撥過的擺，不回起點；換一課照那課的起點
+    #[test]
+    fn 再進同一課留著撥過的設計台() {
+        let cfg = |i: usize| -> Value {
+            serde_json::from_str(&super::super::PRESETS[i].config.export()).unwrap()
+        };
+        let (gpt2, small) = (cfg(3), cfg(0));
+        let desk_lesson =
+            |k: &str, p: &Value| lesson(json!({"key": k, "build": {"kind": "desk", "params": p}}));
+        let mut t = Tour::default();
+        let mut desk = Desk::default();
+        let open = |t: &mut Tour, desk: &mut Desk, l: Lesson| {
+            let n = t.ask_lesson(&l.key.clone());
+            let k = l.key.clone();
+            t.got_lesson(n, &k, Ok(Some(l)));
+            t.place(desk)
+        };
+        assert!(open(&mut t, &mut desk, desk_lesson("spec", &gpt2)));
+        let first = desk.clone();
+        let k0 = desk.view().knobs[0].at;
+        desk.set(0, usize::from(k0 == 0));
+        assert_ne!(desk, first);
+        let mine = desk.clone();
+        // 同一課又拿了一次（重整）：設計台不動
+        assert!(!open(&mut t, &mut desk, desk_lesson("spec", &gpt2)));
+        assert_eq!(desk, mine);
+        // 回全圖再進來：還是撥過的
+        t.close(&desk);
+        desk = Desk::default();
+        assert!(open(&mut t, &mut desk, desk_lesson("spec", &gpt2)));
+        assert_eq!(desk, mine, "不回到起點");
+        // 換到另一課：照那課的起點；再回來還是撥過的
+        assert!(open(&mut t, &mut desk, desk_lesson("tokens", &small)));
+        assert_ne!(desk, mine);
+        let tokens = desk.clone();
+        assert!(open(&mut t, &mut desk, desk_lesson("spec", &gpt2)));
+        assert_eq!(desk, mine);
+        assert!(open(&mut t, &mut desk, desk_lesson("tokens", &small)));
+        assert_eq!(desk, tokens);
+        // 不是設計台的課不動設計台
+        assert!(!open(
+            &mut t,
+            &mut desk,
+            lesson(json!({"key": "x", "build": {"kind": "bpe"}}))
+        ));
+        assert_eq!(desk, tokens);
+        // 讀不懂的設定不動
+        t.close(&desk);
+        assert!(!open(
+            &mut t,
+            &mut desk,
+            desk_lesson("y", &json!({"n_layers": "壞"}))
+        ));
+        assert_eq!(desk, tokens);
+    }
+
+    #[test]
+    fn 連網_沒有全圖回_none() {
+        use crate::api::tests::{client, reply, serve_many};
+        let body = serde_json::to_vec(&json!({"map": sample_json()})).unwrap();
+        let (base, asked) = serve_many(vec![
+            reply("200 OK", "", &body),
+            reply("404 Not Found", "", b"{}"),
+            reply("200 OK", "", b"{\"id\": \"llm-from-scratch\"}"),
+            reply(
+                "200 OK",
+                "",
+                b"{\"lesson\": {\"key\": \"text-2\", \"title\": \"BPE\"}}",
+            ),
+            reply("404 Not Found", "", b"{}"),
+        ]);
+        let c = client(&base);
+        assert_eq!(c.llm_map().unwrap().unwrap().stages.len(), 2);
+        assert_eq!(c.llm_map().unwrap(), None);
+        assert_eq!(c.llm_map().unwrap(), None, "舊後端不認得 panel，回整個範例");
+        assert_eq!(c.llm_lesson("text-2").unwrap().unwrap().title, "BPE");
+        assert_eq!(c.llm_lesson("attn-2").unwrap(), None);
+        let heads = asked.join().unwrap();
+        assert!(heads[0].starts_with("get /api/v1/eda/examples/llm-from-scratch?panel=map "));
+        assert!(heads[3].contains("panel=lesson&lesson=text-2"));
+        assert!(c.llm_lesson("../x").is_err());
+    }
+}

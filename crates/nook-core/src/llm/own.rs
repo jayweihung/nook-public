@@ -167,9 +167,48 @@ fn model_error(name: &str, e: LoadError) -> String {
     format!("模型檔 {name} 讀不進來：{e}{hint}")
 }
 
+/// 檢查過、還沒讀模型的那三個檔：設定和詞表已經讀好，模型檔只讀了開頭
+pub struct Opening<R> {
+    cname: String,
+    cfg: Config,
+    model: Picked<R>,
+    head: Vec<u8>,
+    vname: String,
+    chars: Chars,
+}
+
+impl<R: Read> Opening<R> {
+    /// 讀模型檔（大的那段）
+    pub fn read(self) -> Result<Own, String> {
+        let Opening {
+            cname,
+            cfg,
+            model: mut m,
+            head,
+            vname,
+            chars,
+        } = self;
+        let file = m.size.max(head.len() as u64);
+        let model =
+            Model::read(&cfg, head, m.size, &mut m.file).map_err(|e| model_error(&m.name, e))?;
+        Ok(Own {
+            model,
+            chars,
+            names: [cname, m.name, vname],
+            file,
+        })
+    }
+}
+
 impl Own {
     /// 讀選的檔（三個一起選，順序不拘）；讀不進來回白話的原因
     pub fn open<R: Read>(files: Vec<Picked<R>>) -> Result<Own, String> {
+        Self::check(files)?.read()
+    }
+
+    /// 先做便宜的檢查：三個檔齊不齊、設定和詞表能不能用。
+    /// 過了才讀模型（[`Opening::read`]），換模型的人可以在這之間先放掉舊的
+    pub fn check<R: Read>(files: Vec<Picked<R>>) -> Result<Opening<R>, String> {
         let mut config: Option<(String, Config)> = None;
         let mut vocab: Option<(String, Vec<u8>)> = None;
         let mut model: Option<(Picked<R>, Vec<u8>)> = None;
@@ -214,19 +253,18 @@ impl Own {
         let (cname, cfg) = config.ok_or(
             "還少設定檔：訓練程式存的 config.json（設計台「複製 JSON」那份）。三個檔要一起選",
         )?;
-        let (mut m, head) =
+        let (m, head) =
             model.ok_or("還少模型檔：訓練程式存的 model.safetensors。三個檔要一起選")?;
         let (vname, vbytes) = vocab.ok_or("還少詞表：模型旁邊的 vocab.json。三個檔要一起選")?;
-        let file = m.size.max(head.len() as u64);
-        let model =
-            Model::read(&cfg, head, m.size, &mut m.file).map_err(|e| model_error(&m.name, e))?;
         let chars =
             Chars::parse(&vbytes, cfg.vocab).map_err(|e| format!("詞表 {vname} 不能用：{e}"))?;
-        Ok(Own {
-            model,
+        Ok(Opening {
+            cname,
+            cfg,
+            model: m,
+            head,
+            vname,
             chars,
-            names: [cname, m.name, vname],
-            file,
         })
     }
 

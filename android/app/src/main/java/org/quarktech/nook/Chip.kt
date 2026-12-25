@@ -687,9 +687,11 @@ internal class Chip(private val act: NookActivity) {
         writeRow?.takeIf { writeEx == ex && writeEdit != null }?.let { return it }
         val nums = text("", 13f, col(R.color.muted)).apply {
             typeface = Typeface.MONOSPACE; gravity = Gravity.END; setPadding(dp(8), dp(10), dp(6), dp(10))
+            // 行高寫死：有中文註解的那行不會比較高，行號才對得上
+            lineHeight = dp(21)
         }
         val edit = EditText(act).apply {
-            typeface = Typeface.MONOSPACE; textSize = 13f; setTextColor(col(R.color.fg))
+            typeface = Typeface.MONOSPACE; textSize = 13f; setTextColor(col(R.color.fg)); lineHeight = dp(21)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             // 不折行、外面包左右捲（下面）：EditText 自己左右捲只跟著游標，手指拖不動，長行後半看不到

@@ -485,20 +485,42 @@ fn entry(name: &str, v: &Value, data_len: usize) -> Result<Entry, LoadError> {
 }
 
 /// 讀檔、檢查，回每個張量轉好的 f32
-fn parse(cfg: &Config, bytes: &[u8]) -> Result<HashMap<String, Vec<f32>>, LoadError> {
-    let Some((len, rest)) = bytes.split_first_chunk::<8>() else {
+/// 照順序讀：先讀長度和標頭、全部核對過，再一個一個張量讀進來轉成 f32。
+/// 不先把整個檔放進記憶體，讀大模型時記憶體最多約一份模型，不是兩份（#1195）。
+/// `size` 是整個檔幾 byte（不知道給 None：讀完再看後面還有沒有東西）；`most` 是最多收幾 byte
+fn parse(
+    cfg: &Config,
+    r: &mut impl Read,
+    size: Option<u64>,
+    most: u128,
+) -> Result<HashMap<String, Vec<f32>>, LoadError> {
+    let io = |e: std::io::Error| LoadError::Io(e.to_string());
+    let eof = |e: &std::io::Error| e.kind() == std::io::ErrorKind::UnexpectedEof;
+    // 說的大小連標頭長度都裝不下（真的內容可能比較長）：不往下減
+    if size.is_some_and(|s| s < 8) {
         return Err(LoadError::Short);
-    };
-    let n = u64::from_le_bytes(*len);
+    }
+    let mut len = [0u8; 8];
+    r.read_exact(&mut len)
+        .map_err(|e| if eof(&e) { LoadError::Short } else { io(e) })?;
+    let n = u64::from_le_bytes(len);
     if n >= MAX_HEADER {
         return Err(LoadError::HeaderSize(n));
     }
-    let n = n as usize;
-    if n > rest.len() {
+    if size.is_some_and(|s| n > s - 8) {
         return Err(LoadError::HeaderPastEnd);
     }
-    let (head, data) = rest.split_at(n);
-    let head = serde_json::from_slice::<Strict>(head)
+    let mut head = vec![0u8; n as usize];
+    r.read_exact(&mut head).map_err(|e| {
+        if eof(&e) {
+            LoadError::HeaderPastEnd
+        } else {
+            io(e)
+        }
+    })?;
+    // 不知道多大：先當成夠大，讀張量時讀不到就是超出檔案
+    let data_len = size.map_or(usize::MAX, |s| (s - 8 - n) as usize);
+    let head = serde_json::from_slice::<Strict>(&head)
         .map_err(|e| LoadError::Json(e.to_string()))?
         .0;
     let Value::Object(map) = head else {
@@ -515,7 +537,7 @@ fn parse(cfg: &Config, bytes: &[u8]) -> Result<HashMap<String, Vec<f32>>, LoadEr
             }
             continue;
         }
-        entries.push(entry(name, v, data.len())?);
+        entries.push(entry(name, v, data_len)?);
     }
 
     let count = tensor_count(cfg);
@@ -562,37 +584,61 @@ fn parse(cfg: &Config, bytes: &[u8]) -> Result<HashMap<String, Vec<f32>>, LoadEr
         at = e.end;
         prev = Some(e);
     }
-    if at != data.len() {
-        return Err(LoadError::Trailing((data.len() - at) as u64));
+    if size.is_some() && at != data_len {
+        return Err(LoadError::Trailing((data_len - at) as u64));
+    }
+    let total = 8 + u128::from(n) + at as u128;
+    if total > most {
+        return Err(LoadError::TooBig {
+            size: total.min(u128::from(u64::MAX)) as u64,
+            limit: most.min(u128::from(u64::MAX)) as u64,
+        });
     }
 
+    // 照位置順序讀（上面核過沒有重疊、沒有空隙），每次讀一小段就轉
+    entries.sort_by_key(|e| e.begin);
+    let mut buf = vec![0u8; 64 * 1024];
     let mut out = HashMap::with_capacity(entries.len());
     for e in entries {
-        let raw = &data[e.begin..e.end];
-        let v: Vec<f32> = match e.dtype {
-            Dtype::F32 => raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_le_bytes(*b))
-                .collect(),
-            Dtype::F16 => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| f16_to_f32(u16::from_le_bytes(*b)))
-                .collect(),
-            Dtype::Bf16 => raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| bf16_to_f32(u16::from_le_bytes(*b)))
-                .collect(),
-        };
+        let width = e.dtype.size();
+        let mut v: Vec<f32> = Vec::with_capacity((e.end - e.begin) / width);
+        let mut left = e.end - e.begin;
+        while left > 0 {
+            let k = left.min(buf.len());
+            r.read_exact(&mut buf[..k]).map_err(|err| {
+                if eof(&err) {
+                    LoadError::OutOfFile(e.name.clone())
+                } else {
+                    io(err)
+                }
+            })?;
+            let raw = &buf[..k];
+            match e.dtype {
+                Dtype::F32 => v.extend(
+                    raw.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|b| f32::from_le_bytes(*b)),
+                ),
+                Dtype::F16 => v.extend(
+                    (raw.as_chunks::<2>().0.iter()).map(|b| f16_to_f32(u16::from_le_bytes(*b))),
+                ),
+                Dtype::Bf16 => v.extend(
+                    (raw.as_chunks::<2>().0.iter()).map(|b| bf16_to_f32(u16::from_le_bytes(*b))),
+                ),
+            }
+            left -= k;
+        }
         if !v.iter().all(|x| x.is_finite()) {
             return Err(LoadError::NotFinite(e.name));
         }
         out.insert(e.name, v);
+    }
+    // 最後一個張量後面不能還有東西：不知道多大的、或說的大小不準的（最多數到 most 為止）
+    let room = (most - total).min(u128::from(u64::MAX - 1)) as u64;
+    let extra = std::io::copy(&mut r.take(room + 1), &mut std::io::sink()).map_err(io)?;
+    if extra > 0 {
+        return Err(LoadError::Trailing(extra));
     }
     Ok(out)
 }
@@ -882,12 +928,22 @@ pub struct Model {
 impl Model {
     /// 從 safetensors 的內容讀，檢查見檔頭
     pub fn load(cfg: &Config, bytes: &[u8]) -> Result<Model, LoadError> {
+        Model::build(cfg, &mut &bytes[..], Some(bytes.len() as u64), u128::MAX)
+    }
+
+    /// 核對設定、照順序讀張量、組成模型（[`parse`]）
+    fn build(
+        cfg: &Config,
+        r: &mut impl Read,
+        size: Option<u64>,
+        most: u128,
+    ) -> Result<Model, LoadError> {
         if let Some(what) = unsupported(cfg) {
             return Err(LoadError::Unsupported(what));
         }
         cfg.check().map_err(LoadError::Config)?;
         let mut t = Tensors {
-            map: parse(cfg, bytes)?,
+            map: parse(cfg, r, size, most)?,
             norm: cfg.norm,
             bias: cfg.bias,
         };
@@ -973,15 +1029,9 @@ impl Model {
         if u128::from(size) > most {
             return Err(too_big(size));
         }
-        let mut bytes = head;
-        let room = (most + 1).saturating_sub(bytes.len() as u128);
-        rest.take(room.min(u128::from(u64::MAX)) as u64)
-            .read_to_end(&mut bytes)
-            .map_err(|e| LoadError::Io(e.to_string()))?;
-        if bytes.len() as u128 > most {
-            return Err(too_big(bytes.len() as u64));
-        }
-        Model::load(cfg, &bytes)
+        // 一邊讀一邊轉，不先把整個檔放進記憶體
+        let mut r = head.as_slice().chain(rest);
+        Model::build(cfg, &mut r, (size > 0).then_some(size), most)
     }
 
     pub fn config(&self) -> &Config {
@@ -2069,6 +2119,13 @@ mod tests {
             LoadError::HeaderPastEnd
         );
         assert_eq!(Model::load(&c, &good[..5]).unwrap_err(), LoadError::Short);
+        // 說的大小比 8 小、內容卻比較長：不減到負的
+        for s in [0, 1, 3, 7] {
+            assert_eq!(
+                parse(&c, &mut &good[..], Some(s), u128::MAX).unwrap_err(),
+                LoadError::Short
+            );
+        }
         assert!(matches!(
             Model::load(&c, &with_header(b"[1,2]", &data)),
             Err(LoadError::Json(_))
@@ -2483,6 +2540,46 @@ mod tests {
                 limit: most
             })
         );
+    }
+
+    /// 一邊讀一邊轉（不先整檔放進記憶體）：不知道大小、說的大小不準、讀到一半斷掉，
+    /// 結果都要跟整檔讀進來一樣
+    #[test]
+    fn read_in_order_matches_load() {
+        let c = small(Pos::Rope, Ffn::Relu2, LLAMA, 2, 2, true);
+        let good = save(&random(&c, 7), "F32");
+        let want = Model::load(&c, &good)
+            .unwrap()
+            .logits_all(&[1, 2, 3])
+            .unwrap();
+        let read = |bytes: &[u8], head: usize, size: u64| {
+            let (h, rest) = bytes.split_at(head);
+            Model::read(&c, h.to_vec(), size, &mut &rest[..])
+        };
+        for size in [0, good.len() as u64] {
+            for head in [0, 5, 100] {
+                let m = read(&good, head, size).unwrap();
+                assert_eq!(
+                    m.logits_all(&[1, 2, 3]).unwrap(),
+                    want,
+                    "size {size} head {head}"
+                );
+            }
+        }
+        // 後面多東西：不知道大小、或說的大小比真的小，都不收
+        let mut fat = good.clone();
+        fat.push(0);
+        assert_eq!(read(&fat, 0, 0).unwrap_err(), LoadError::Trailing(1));
+        assert_eq!(
+            read(&fat, 0, good.len() as u64).unwrap_err(),
+            LoadError::Trailing(1)
+        );
+        // 讀到一半斷掉：最後一個張量讀不完
+        let cut = &good[..good.len() - 4];
+        assert!(matches!(
+            read(cut, 0, 0).unwrap_err(),
+            LoadError::OutOfFile(_)
+        ));
     }
 
     /// 寬度 1 配前饋半倍 1 算出 0 寬：讀檔就回錯，不要跑到一半當掉

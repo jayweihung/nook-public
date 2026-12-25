@@ -24,6 +24,8 @@ import org.json.JSONObject
  * 旋鈕預設收起。內螢幕左旋鈕右結果，各捲各的；外螢幕一欄，
  * 捲到看不到總參數時，最上面浮一條寫著它，撥下面的旋鈕也看得到數字在動。
  * 最上面一塊是 LLM 學習路（#1195，跟晶片頁的十二站同一套 Journey）：開一站時設計台擺成那站的起點，站頁的「看設計台這裡」用 [look] 畫。
+ * 「送去訓練」那塊（#1195）：旋鈕這份送到家裡的訓練機，排隊、練到哪、取消、練好拿來寫字；每一步怎麼說在 Rust（nook_core::llm::train）。
+ * 後端有 LLM 全圖時先畫全圖（LlmMap），設計台從全圖、課頁進來。
  */
 internal class Llm(private val act: NookActivity) {
     private var v = JSONObject()
@@ -46,14 +48,27 @@ internal class Llm(private val act: NookActivity) {
     /** 正按著拉桿 */
     private var held = false
     private val run by lazy { LlmRun(act) }
+    /** 送去訓練那塊、上次拿到的樣子（NativeNook.llmTrain） */
+    private var train: LinearLayout? = null
+    private var tv = JSONObject()
+    /** 正在連網的那一步是第幾次（0 是沒有）；按了送出、取消就換一次，晚回來的丟掉 */
+    private var trainPumping = 0
+    private var trainPumps = 0
+    /** 每秒重畫在跑（正在停、等 429 倒數） */
+    private var ticking = false
+    /** 拿來寫字：下載中；沒拿成的原因 */
+    private var using = false
+    private var trainNote: String? = null
     /** LLM 學習路六站 */
-    private val journey = Journey(act, Journey.LLM, desk = ::look)
+    private val journey: Journey = Journey(act, Journey.LLM, desk = ::look, answered = { map.answered() })
+    /** 最上面是全圖和課頁（#1195，LlmMap）；後端還沒有全圖就照舊 */
+    private val map: LlmMap = LlmMap(act, journey, ::look)
 
-    /** 開著學習路的一站 */
-    val shown get() = journey.shown
+    /** 開著學習路的一站、全圖的一課，或從全圖切到設計台 */
+    val shown get() = journey.shown || map.shown
 
-    /** 返回：學習路的站頁回設計台 */
-    fun close() = journey.back()
+    /** 返回：學習路的站頁回設計台；課頁、設計台回全圖 */
+    fun close() = if (journey.shown) journey.back() else map.back()
 
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
@@ -66,7 +81,7 @@ internal class Llm(private val act: NookActivity) {
     private fun whole(s: String) = s.replace(' ', '\u00a0')
 
     /** 登出：設計的那份、讀進來的模型都從頭 */
-    fun reset() { NativeNook.llmDo("new", 0, 0); open.clear(); unfold.clear(); run.reset(); journey.reset(); mode = DESK }
+    fun reset() { NativeNook.llmDo("new", 0, 0); open.clear(); unfold.clear(); run.reset(); journey.reset(); map.reset(); mode = DESK; tv = JSONObject(); trainPumping = 0; using = false; trainNote = null }
 
     /** 選模型檔回來（NookActivity.onActivityResult 轉過來） */
     fun back(code: Int, data: android.content.Intent?) = run.back(code, data)
@@ -77,11 +92,16 @@ internal class Llm(private val act: NookActivity) {
 
     fun page(): View {
         // 學習路的一站：設計台已經擺成那站的起點，站頁裡看那塊數字
-        if (journey.shown) { strip = null; float = {}; top = null; total = null; facts = null; alert = null; knobs = null; return journey.page() }
-        if (mode == RUN) { strip = null; float = {}; return run.page(head()) }
+        if (journey.shown) { strip = null; float = {}; top = null; total = null; facts = null; alert = null; knobs = null; train = null; return journey.page() }
+        // 全圖、課頁；後端沒有全圖、切到設計台那頁才往下畫設計台
+        map.tick()
+        map.page()?.let { strip = null; float = {}; top = null; total = null; facts = null; alert = null; knobs = null; train = null; return it }
+        if (mode == RUN) { strip = null; float = {}; train = null; return run.page(head()) }
         v = JSONObject(NativeNook.llmView())
         held = false; strip = null; float = {}
         val head = head()
+        // 回全圖（回課頁）；全圖讀不到寫原因
+        val back = map.bar()
         // 今天接著哪一站；後端還沒有這塊就沒有
         val today = journey.today()
         val at = v.getInt("start")
@@ -96,16 +116,21 @@ internal class Llm(private val act: NookActivity) {
         val facts = stack().also { facts = it }
         val alert = stack().also { alert = it }
         val knobs = stack().also { knobs = it }
+        val train = stack().also { train = it }
+        train.background = act.round(CARD_R, act.tone("card")); train.setPadding(dp(16), dp(14), dp(16), dp(14))
+        tv = JSONObject(NativeNook.llmTrain())
+        trainPump(); trainTick()
         total.background = act.round(CARD_R, act.tone("card")); total.setPadding(dp(16), dp(14), dp(16), dp(10))
         if (act.wide) {
             knobs.setPadding(dp(16), 0, dp(16), dp(24))
-            val right = act.keepPage(KEY + "2", alert, total, facts)
+            val right = act.keepPage(KEY + "2", alert, train, total, facts)
+            train.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(8), 0, dp(16), dp(12)) }
             total.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(8), 0, dp(16), 0) }
             alert.setPadding(dp(8), 0, dp(16), 0)
             facts.setPadding(dp(8), 0, dp(16), dp(24))
             fill()
             return stack().apply {
-                addView(head); today?.let(::addView); addView(starts); addView(top)
+                addView(head); back?.let(::addView); today?.let(::addView); addView(starts); addView(top)
                 addView(LinearLayout(act).apply {
                     isBaselineAligned = false
                     addView(act.keepPage(KEY, knobs), LinearLayout.LayoutParams(0, MATCH_PARENT, 44f))
@@ -116,7 +141,8 @@ internal class Llm(private val act: NookActivity) {
         knobs.setPadding(dp(16), 0, dp(16), 0)
         facts.setPadding(dp(16), 0, dp(16), dp(24))
         total.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), 0) }
-        val page = act.scrollPage(*listOfNotNull(head, today, starts, top, total, knobs, facts).toTypedArray())
+        train.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), dp(12), dp(16), 0) }
+        val page = act.scrollPage(*listOfNotNull(head, back, today, starts, top, total, train, knobs, facts).toTypedArray())
         val bar = LinearLayout(act).apply {
             gravity = Gravity.CENTER_VERTICAL; isClickable = true
             background = GradientDrawable().apply { setColor(col(R.color.bg)); setStroke(1, col(R.color.line)) }
@@ -151,7 +177,110 @@ internal class Llm(private val act: NookActivity) {
 
     private fun fill() { fillKnobs(); fillResult() }
 
-    private fun fillResult() { fillTop(); fillTotal(); fillAlert(); fillFacts(); float() }
+    private fun fillResult() { fillTop(); fillTotal(); fillAlert(); fillFacts(); fillTrain(); float() }
+
+    // ---- 送去訓練 ----
+
+    /** 一句現在怎樣、送出和取消（取消一直擺著，沒在練時按不下去）、練完的數字、拿來寫字。設定是旋鈕那份，這裡沒有可以打字的地方 */
+    private fun fillTrain() {
+        val box = train ?: return
+        box.removeAllViews()
+        // 撥了旋鈕：能不能送、提醒那句跟著換
+        val t = JSONObject(NativeNook.llmTrain()).also { tv = it }
+        fun lp(top: Int) = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(top) }
+        box.addView(text("送去訓練", 16f, col(R.color.fg), true))
+        val good = t.optString("tone") == "good"
+        val c = when (t.optString("tone")) { "good" -> R.color.ok; "bad" -> R.color.warn; else -> R.color.fg }
+        box.addView(text(t.optString("say"), 14f, col(c), good).apply { setLineSpacing(0f, 1.2f) }, lp(6))
+        val facts = t.optJSONArray("facts") ?: JSONArray()
+        if (facts.length() > 0) box.addView(HorizontalScrollView(act).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(LinearLayout(act).apply {
+                for (i in 0 until facts.length()) {
+                    val f = facts.optJSONArray(i) ?: continue
+                    addView(stack().apply {
+                        addView(text(f.optString(0), 12f, col(R.color.muted)))
+                        addView(text(f.optString(1), 15f, col(R.color.fg), true))
+                    }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(20) })
+                }
+            })
+        }, lp(8))
+        val busy = t.optBoolean("busy")
+        str(t, "unusable")?.let { box.addView(text(it, 12f, col(R.color.muted)), lp(6)) }
+        // 在跑、等 429 的時候上面那句已經講了
+        if (!busy && t.optString("tone") != "bad") str(t, "why_not")?.let { box.addView(text(it, 12f, col(R.color.warn)), lp(6)) }
+        if (t.optBoolean("send")) str(t, "hint")?.let { box.addView(text(it, 12f, col(R.color.muted)), lp(6)) }
+        box.addView(LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            val gap = { LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) } }
+            val send = t.optBoolean("send")
+            addView(act.button("送去訓練", true) { if (send) trainDo("send") }.apply { isEnabled = send; alpha = if (send) 1f else .4f })
+            addView(act.button(t.optString("cancel", "取消訓練"), false) { if (busy) trainDo("stop") }.apply { isEnabled = busy; alpha = if (busy) 1f else .4f }, gap())
+            if (t.optBoolean("usable")) addView(act.button(if (using) "下載中…" else "拿來寫字", false) { trainUse() }.apply { isEnabled = !using }, gap())
+        }, lp(10))
+        trainNote?.let { box.addView(text(it, 12f, col(R.color.warn)), lp(6)) }
+    }
+
+    private fun trainDo(what: String) {
+        trainNote = null
+        tv = JSONObject(NativeNook.llmTrainDo(what))
+        trainPumping = 0 // 送出、取消要馬上送，不等正在等的那步
+        fillTrain(); trainPump(); trainTick()
+    }
+
+    /** 送出去、讀進度、取消，一步一步到結束；人在別頁也接著看 */
+    private fun trainPump() {
+        if (trainPumping != 0 || !tv.optBoolean("pump")) return
+        val n = ++trainPumps
+        trainPumping = n
+        act.load.execute {
+            val j = JSONObject(NativeNook.llmTrainStep())
+            act.ui.post {
+                if (n != trainPumping || act.isDestroyed) return@post
+                trainPumping = 0
+                if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
+                str(j, "error")?.let { return@post act.toast(it) }
+                if (j.optBoolean("stale")) {
+                    // 另一步還在路上（畫面重建前送的）：過一下再接
+                    tv = JSONObject(NativeNook.llmTrain())
+                    if (tv.optBoolean("pump")) act.ui.postDelayed({ if (!act.isDestroyed) trainPump() }, 1000)
+                    return@post
+                }
+                tv = j
+                if (train?.isAttachedToWindow == true) fillTrain()
+                trainPump(); trainTick()
+            }
+        }
+    }
+
+    /** 正在停、等 429 倒數：每秒重畫那句 */
+    private fun trainTick() {
+        if (ticking || !tv.optBoolean("ticking")) return
+        ticking = true
+        act.ui.postDelayed({
+            ticking = false
+            if (act.isDestroyed) return@postDelayed
+            tv = JSONObject(NativeNook.llmTrain())
+            if (train?.isAttachedToWindow == true) fillTrain()
+            trainTick()
+        }, 1000)
+    }
+
+    /** 拿來寫字：三個檔下載核過、交給「跑模型」，切過去 */
+    private fun trainUse() {
+        if (using) return
+        using = true; trainNote = null; fillTrain()
+        act.load.execute {
+            val j = JSONObject(NativeNook.llmTrainUse())
+            act.ui.post {
+                using = false
+                if (act.isDestroyed) return@post
+                if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
+                str(j, "error")?.let { trainNote = it; return@post fillTrain() }
+                mode = RUN; act.render()
+            }
+        }
+    }
 
     /** 是什麼模型、改了什麼（一行，點了看全部）；回到起點、問 Natasha */
     private fun fillTop() {

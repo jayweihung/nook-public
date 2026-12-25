@@ -20,6 +20,11 @@ use gpui_kit::{
 use nook_core::llm::{Compare, Desk, Fact, Flops, Kind, Knob, Part, View};
 
 use crate::chip::journey::Jr;
+
+/// LLM 全圖和課頁（#1195）
+mod code;
+mod map;
+mod train;
 use crate::theme::{px, tx, Tokens};
 use crate::{ui, Root};
 
@@ -47,6 +52,12 @@ pub(crate) struct Llm {
     copied: bool,
     /// LLM 學習路（#1195）：六站、題目、進度跟晶片那條同一套，進度在後端
     pub(crate) jr: crate::chip::journey::Panel,
+    /// 送去訓練（#1195）
+    pub(crate) train: train::Train,
+    /// LLM 全圖和課頁（#1195）：打開先是全圖；後端還沒有就照舊是設計台
+    pub(crate) map: map::Panel,
+    /// 程式練習（#1210）：全圖下面一塊，點一題進題目頁
+    pub(crate) code: code::Panel,
 }
 
 enum Dial {
@@ -82,6 +93,8 @@ impl Root {
 
     /// 學習路開了一站：設計台擺成這站的起點（站帶的 nook-llm 設定）；讀不懂的不動
     pub(crate) fn llm_open(&mut self, v: &serde_json::Value) {
+        // 開著的課撥到哪先記下來，回那課還是撥過的（#107）
+        self.map_hold();
         if self.llm.desk.open(v).is_ok() {
             self.llm.copied = false;
         }
@@ -113,7 +126,7 @@ impl Root {
                 .child(ui::heading("看設計台這裡"))
                 .child(
                     (div().text_size(tx(13.)).text_color(rgb(t.muted)))
-                        .child("左邊旋鈕已經擺成這站的起點，撥一撥，數字跟著變"),
+                        .child("旋鈕已經擺成這裡的起點，撥一撥，數字跟著變"),
                 )
                 .child(part.when(v.bad.is_some(), |d| d.opacity(0.4)))
                 .into_any_element(),
@@ -122,7 +135,10 @@ impl Root {
 
     /// 畫之前要 window 才能做的：建拉桿和選單，跟旋鈕對齊（main.rs 的 render 叫）
     pub(crate) fn llm_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.map_tick(cx);
+        self.code_prepare(window, cx);
         self.jr_prepare(Jr::Llm, window, cx);
+        self.train_prepare(cx);
         let knobs = self.llm.desk.view().knobs;
         if self.llm.dials.is_empty() {
             self.llm.dials = (knobs.iter().enumerate())
@@ -211,6 +227,10 @@ impl Root {
     }
 
     pub(crate) fn llm_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        // 打開先是全圖（課頁）；後端還沒有全圖、切到設計台才是下面這頁
+        if let Some(page) = self.map_page(t, cx) {
+            return div().flex_1().min_h_0().child(page).into_any_element();
+        }
         let v = self.llm.desk.view();
         let wide = self.main_w >= SPLIT_W;
         let result_w = if wide {
@@ -218,7 +238,9 @@ impl Root {
         } else {
             self.main_w
         };
-        let top = self.llm_starts(&v, t, cx);
+        let top = (div().flex().flex_none().flex_col().gap(px(8.)))
+            .children(self.map_bar(t, cx))
+            .child(self.llm_starts(&v, t, cx));
         let knobs = self.llm_knobs(&v, wide, t, cx);
         // 學習路開著一站：右邊（窄的時候上面）是那站；沒開，結果上面放今天接著哪站
         let station = (self.llm.jr.open)
@@ -551,6 +573,7 @@ impl Root {
             })
             .collect();
         (div().flex().flex_col().gap(px(24.)))
+            .child(self.train_card(t, cx))
             .children(v.bad.as_ref().map(|b| {
                 ui::alert(b.why.clone(), t).child(
                     Button::new("llm-fix")

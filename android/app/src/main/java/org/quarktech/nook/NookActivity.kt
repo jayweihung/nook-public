@@ -1620,7 +1620,7 @@ class NookActivity : Activity() {
         browse(url)
     }
 
-    private fun browse(url: String) {
+    internal fun browse(url: String) {
         try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (e: Exception) { toast("開不了瀏覽器") }
     }
 

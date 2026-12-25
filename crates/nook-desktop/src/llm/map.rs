@@ -1,0 +1,780 @@
+//! LLM 全圖和課頁（#1195）：LLM 頁打開先是全圖，我的模型到哪、下一課、今天再考，下面五個主題各一條軌；
+//! 點一課進課頁，四步由上往下（問題、自己做、真的工具、留下的），下面是題目、名詞、延伸閱讀。
+//! 全圖、課、狀態、每課撥過的設計台都在 `nook_core::llm::map`（手機同一份）；題目和判題沿用學習路（chip/journey.rs）。
+//! 後端還沒有全圖就照舊畫設計台和六站學習路；設計台從全圖、課頁都進得去，六站在設計台那頁。
+
+use gpui_kit::assets::IconName as Lucide;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Disableable, Icon, Sizable};
+use gpui_kit::{div, prelude::*, rgb, AnyElement, Context, Div, FontWeight, SharedString};
+use nook_core::journey::LLM;
+use nook_core::llm::map::{Bpe, Fetch, Lesson, Make, Map, Tour};
+
+use crate::chip::journey::Jr;
+use crate::theme::{px, tx, Tokens};
+use crate::wiki::today;
+use crate::{ui, Root};
+
+/// 一行字最寬到這裡
+const PAGE_W: f32 = 760.;
+/// 全圖的軌最寬到這裡
+const MAP_W: f32 = 1040.;
+/// 比這窄旋鈕排一欄
+const ONE_COL_W: f32 = 700.;
+/// 等太久那句的鍵
+const MAP_KEY: &str = "llm-map";
+const LESSON_KEY: &str = "llm-lesson";
+
+#[derive(Default)]
+pub(crate) struct Panel {
+    pub(crate) tour: Tour,
+    /// 從全圖（課頁）切到設計台那頁（六站學習路也在那）
+    pub(crate) desk: bool,
+    /// 哪一天問過（開著過夜，隔天再考的題才會出來）
+    asked: Option<i64>,
+    /// 答過題、開過課：回全圖時再拿一次
+    stale: bool,
+    /// BPE 走到第幾步（換課從頭）
+    bpe: usize,
+    /// 全圖、課頁各捲各的：回全圖還在原來的地方
+    scroll: gpui_kit::ScrollHandle,
+    lesson_scroll: gpui_kit::ScrollHandle,
+}
+
+/// 一段：說明字
+fn para(s: &str) -> Div {
+    div()
+        .text_size(tx(14.))
+        .line_height(tx(22.))
+        .child(s.to_owned())
+}
+
+fn muted(s: impl Into<SharedString>, t: &Tokens) -> Div {
+    div()
+        .text_size(tx(13.))
+        .text_color(rgb(t.muted))
+        .child(s.into())
+}
+
+impl Root {
+    /// LLM 頁每次畫之前（llm_prepare 叫）：今天還沒問過全圖就問
+    pub(crate) fn map_tick(&mut self, cx: &mut Context<Self>) {
+        if self.llm.map.asked != Some(today()) && self.api.is_some() {
+            self.map_load(cx);
+        }
+        self.code_tick(cx);
+    }
+
+    pub(crate) fn map_load(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let w = self.wait(MAP_KEY, cx);
+        let p = &mut self.llm.map;
+        (p.asked, p.stale) = (Some(today()), false);
+        let n = p.tour.ask_map();
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = (cx.background_executor())
+                .spawn(async move { a.llm_map() })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) || !r.newest(MAP_KEY, w) {
+                    return;
+                }
+                #[cfg(debug_assertions)]
+                let first = r.llm.map.tour.map.is_none();
+                r.llm.map.tour.got_map(n, got);
+                // 測試用：NOOK_OPEN=llm:lesson:<課 key> 直接開那課、llm:desk（llm:journey…）開設計台那頁
+                #[cfg(debug_assertions)]
+                if first {
+                    let open = std::env::var("NOOK_OPEN").unwrap_or_default();
+                    if let Some(k) = open.strip_prefix("llm:lesson:") {
+                        r.map_open(k.to_owned(), cx);
+                    } else if open.starts_with("llm:desk") || open.starts_with("llm:journey") {
+                        r.llm.map.desk = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 開一課：拿內容；後端記下看到這課（下次從這接）
+    pub(crate) fn map_open(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let p = &mut self.llm.map;
+        if p.tour.open.as_deref() != Some(key.as_str()) {
+            p.bpe = 0;
+            self.llm.jr.more.clear();
+            (p.lesson_scroll).set_offset(gpui_kit::point(px(0.), px(0.)));
+        }
+        // 換課：設計台上一課撥到哪記下來
+        p.tour.hold(&self.llm.desk);
+        (p.desk, p.stale) = (false, true);
+        let n = p.tour.ask_lesson(&key);
+        let w = self.wait(LESSON_KEY, cx);
+        cx.notify();
+        let (k, at) = (key.clone(), key.clone());
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = (cx.background_executor())
+                .spawn(async move { a.llm_lesson(&k) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if !r.same_api(&api) || !r.newest(LESSON_KEY, w) {
+                    return;
+                }
+                let p = &mut r.llm.map;
+                if !p.tour.got_lesson(n, &key, got) {
+                    return;
+                }
+                r.llm.jr.more = (p.tour.lesson.as_ref()).map_or(vec![], |l| l.labs.clone());
+                if p.tour.place(&mut r.llm.desk) {
+                    r.llm.copied = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        // 沒記成不吵：下次照後端記到的
+        self.jr_send(
+            Jr::Llm,
+            move |a| a.eda_station(LLM, &at),
+            move |r, n, got, _| {
+                if let Ok(p) = got {
+                    r.llm.jr.study.moved(n, p);
+                }
+            },
+            cx,
+        );
+    }
+
+    /// 回全圖：這課撥過的設計台留著；答過題就再拿一次全圖
+    fn map_close(&mut self, cx: &mut Context<Self>) {
+        let p = &mut self.llm.map;
+        p.tour.close(&self.llm.desk);
+        self.llm.jr.more.clear();
+        if p.stale {
+            self.map_load(cx);
+        }
+        cx.notify();
+    }
+
+    /// 答了一題：回全圖時再拿一次（做完幾課、再考的題會變）
+    pub(crate) fn map_answered(&mut self) {
+        self.llm.map.stale = true;
+    }
+
+    /// 學習路的站要擺設計台：開著的課撥到哪先記下來
+    pub(crate) fn map_hold(&mut self) {
+        self.llm.map.tour.hold(&self.llm.desk);
+    }
+
+    /// 給 Natasha 看的：開著的課（開著程式練習的一題就講那題）
+    pub(crate) fn map_seen(&self) -> Option<Vec<String>> {
+        let p = &self.llm.map;
+        if let Some(c) = self.coding().filter(|_| !p.desk) {
+            return Some(c.tell());
+        }
+        p.tour.open.as_ref().filter(|_| !p.desk)?;
+        p.tour.seen()
+    }
+
+    /// 全圖或課頁；後端沒有全圖、切到設計台那頁是 None（照舊畫設計台）
+    pub(crate) fn map_page(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = &self.llm.map;
+        if p.desk {
+            return None;
+        }
+        if let Some(c) = self.coding() {
+            return Some(self.code_page(c, t, cx));
+        }
+        if p.tour.open.is_some() {
+            return Some(self.map_lesson(t, cx));
+        }
+        match (&p.tour.map, &p.tour.map_at) {
+            (Some(m), _) => Some(self.map_whole(m, t, cx)),
+            (None, Fetch::Wait) => Some(self.map_waiting(t, cx)),
+            _ => None,
+        }
+    }
+
+    /// 設計台那頁最上面：回全圖（回課頁）；全圖讀不到寫原因、再試
+    pub(crate) fn map_bar(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = &self.llm.map;
+        if let (None, Fetch::Fail(e)) = (&p.tour.map, &p.tour.map_at) {
+            return Some(
+                (div().flex().flex_wrap().items_center().gap(px(12.)))
+                    .child(muted(format!("LLM 全圖讀不到：{e}"), t))
+                    .child(crate::late::retry(MAP_KEY, cx, |r, cx| r.map_load(cx)))
+                    .into_any_element(),
+            );
+        }
+        p.tour.map.as_ref()?;
+        let label = match p.tour.lesson.as_ref().filter(|_| p.tour.open.is_some()) {
+            Some(l) => format!("回第 {} 課：{}", l.no, l.title),
+            None => "回全圖".into(),
+        };
+        Some(
+            div()
+                .flex()
+                .child(
+                    Button::new("llm-map-back")
+                        .ghost()
+                        .small()
+                        .icon(Lucide::ArrowLeft)
+                        .label(label)
+                        .on_click(cx.listener(|r, _, _, cx| {
+                            r.llm.map.desk = false;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// 第一次拿全圖還沒回來：先說在讀，等太久給再試；設計台照樣可以先用
+    fn map_waiting(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let again = |r: &mut Root, cx: &mut Context<Root>| r.map_load(cx);
+        (div().flex().flex_col().gap(px(12.)).pt(px(8.)))
+            .child(ui::heading("LLM 全圖"))
+            .child(
+                self.late(MAP_KEY, t, cx, again)
+                    .unwrap_or_else(|| muted("載入中…", t)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .child(self.map_desk_button("llm-wait-desk", cx)),
+            )
+            .into_any_element()
+    }
+
+    fn map_desk_button(&self, id: &'static str, cx: &mut Context<Self>) -> Button {
+        Button::new(id)
+            .ghost()
+            .small()
+            .icon(Lucide::SlidersHorizontal)
+            .label("打開設計台")
+            .on_click(cx.listener(|r, _, _, cx| {
+                r.llm.map.desk = true;
+                cx.notify();
+            }))
+    }
+
+    /// 全圖：最上面我的模型、下一課、再考；下面一個主題一條軌
+    fn map_whole(&self, m: &Map, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.llm.map;
+        let now = m.now();
+        let go = now.clone().map(|k| {
+            Button::new("llm-map-go")
+                .primary()
+                .small()
+                .label("接著上")
+                .on_click(cx.listener(move |r, _, _, cx| r.map_open(k.clone(), cx)))
+        });
+        let due = m.due();
+        let again = (!due.is_empty()).then(|| {
+            (div().flex().flex_wrap().items_center().gap(px(4.)))
+                .child(muted(m.again_line().unwrap_or_default(), t).mr(px(4.)))
+                .children(due.iter().enumerate().map(|(i, a)| {
+                    let (lab, lesson) = (a.lab.clone(), a.lesson.clone());
+                    let q: String = a.q.chars().take(24).collect();
+                    let q = if q.chars().count() < a.q.chars().count() {
+                        format!("{q}…")
+                    } else {
+                        q
+                    };
+                    ui::chip(("llm-again", i), q, false, t).on_click(cx.listener(
+                        move |r, _, _, cx| {
+                            r.llm.jr.study.redo(std::slice::from_ref(&lab));
+                            r.map_open(lesson.clone(), cx);
+                        },
+                    ))
+                }))
+        });
+        let stale = match &p.tour.map_at {
+            Fetch::Fail(e) => Some(
+                (div().flex().flex_wrap().items_center().gap(px(8.)))
+                    .child(muted(format!("沒更新成：{e}"), t))
+                    .child(crate::late::retry(MAP_KEY, cx, |r, cx| r.map_load(cx))),
+            ),
+            _ => None,
+        };
+        let head = ui::card(t)
+            .flex_none()
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(muted(format!("{} · {}", m.title, m.progress()), t).text_size(tx(12.)))
+            .child(
+                div()
+                    .text_size(tx(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(m.head()),
+            )
+            .child(
+                (div().flex().flex_wrap().items_center().gap(px(12.)))
+                    .child(para(
+                        &m.next_line().unwrap_or_else(|| "全部的課都上完了".into()),
+                    ))
+                    .children(go),
+            )
+            .children(again)
+            .children(stale)
+            .child(
+                (div().flex().flex_wrap().gap(px(4.)).pt(px(2.)))
+                    .child(self.map_desk_button("llm-map-desk", cx)),
+            );
+        let rails = m.rails().into_iter().map(|rail| {
+            let steps = rail.steps.iter().map(|s| {
+                let dots = s.lessons.iter().map(|d| {
+                    let key = d.key.clone();
+                    let id = SharedString::from(format!("llm-dot-{}", d.key));
+                    let label = if d.ready {
+                        d.title.clone()
+                    } else {
+                        format!("{} · 準備中", d.title)
+                    };
+                    let b = ui::chip(id, label, d.now, t);
+                    let b = if d.done {
+                        b.icon(Icon::new(Lucide::Check).text_color(rgb(t.ok)))
+                    } else if d.now {
+                        b.icon(Icon::new(Lucide::ArrowRight).text_color(rgb(t.accent)))
+                    } else {
+                        b
+                    };
+                    if d.ready {
+                        b.on_click(cx.listener(move |r, _, _, cx| r.map_open(key.clone(), cx)))
+                            .into_any_element()
+                    } else {
+                        b.disabled(true).opacity(0.5).into_any_element()
+                    }
+                });
+                let head = (!s.title.is_empty()).then(|| {
+                    let mut tail = vec![s.count.clone()];
+                    if !s.needs.is_empty() {
+                        tail.push(format!("要先會：{}", s.needs.join("、")));
+                    }
+                    if !s.ready {
+                        tail.push("準備中".into());
+                    }
+                    (div().flex().flex_wrap().items_baseline().gap_x(px(8.)))
+                        .child(
+                            div()
+                                .text_size(tx(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(s.title.clone()),
+                        )
+                        .child(muted(tail.join(" · "), t).text_size(tx(12.)))
+                });
+                (div().flex().flex_col().gap(px(6.)))
+                    .when(!s.ready, |d| d.opacity(0.7))
+                    .children(head)
+                    .children(
+                        (!s.one.is_empty() && !s.title.is_empty()).then(|| muted(s.one.clone(), t)),
+                    )
+                    .child(
+                        (div().flex().flex_wrap().gap(px(4.)))
+                            .children(dots.collect::<Vec<_>>())
+                            .when(s.lessons.is_empty(), |d| d.child(muted("課還在排", t))),
+                    )
+            });
+            (div().flex().flex_col().gap(px(10.)).pt(px(4.)))
+                .child(
+                    (div().flex().flex_wrap().items_baseline().gap_x(px(10.)))
+                        .child(ui::heading(rail.title.clone()))
+                        .child(muted(rail.progress.clone(), t).text_size(tx(12.))),
+                )
+                .children((!rail.one.is_empty()).then(|| muted(rail.one.clone(), t)))
+                .child(
+                    (div().flex().flex_col().gap(px(14.)))
+                        .pl(px(12.))
+                        .border_l_2()
+                        .border_color(rgb(t.line))
+                        .children(steps.collect::<Vec<_>>()),
+                )
+        });
+        let rails: Vec<_> = rails.collect();
+        let credits =
+            (!m.credits.is_empty()).then(|| self.map_credits(&m.credits, "llm-map-credit", t, cx));
+        (div().id("llm-map"))
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&p.scroll)
+            .child(
+                (div().flex().flex_col().gap(px(24.)).pb(px(32.)))
+                    .max_w(px(MAP_W))
+                    .pt(px(1.))
+                    .px(px(1.))
+                    .child(head)
+                    .children((!m.one.is_empty()).then(|| muted(m.one.clone(), t)))
+                    .children(rails)
+                    .children(self.code_rail(t, cx))
+                    .children(credits),
+            )
+            .into_any_element()
+    }
+
+    /// 出處和授權：能點的開瀏覽器
+    fn map_credits(
+        &self,
+        all: &[nook_core::llm::map::Credit],
+        id: &'static str,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        (div().flex().flex_col().gap(px(4.)))
+            .child(ui::heading("出處和授權"))
+            .children(all.iter().enumerate().map(|(i, c)| {
+                let line = [c.title.as_str(), c.license.as_str()]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                let d = div().id((id, i)).text_size(tx(13.)).child(line);
+                match c.url.clone() {
+                    Some(u) => d
+                        .text_color(rgb(t.accent))
+                        .cursor_pointer()
+                        .hover(|d| d.underline())
+                        .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&u)))
+                        .into_any_element(),
+                    None => d.text_color(rgb(t.muted)).into_any_element(),
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// 課頁：四步由上往下，下面題目、名詞、延伸閱讀，最後上一課、下一課
+    fn map_lesson(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.llm.map;
+        let tour = &p.tour;
+        let l = tour.lesson.as_ref();
+        let title = match l {
+            Some(l) if !l.no.is_empty() => format!("第 {} 課：{}", l.no, l.title),
+            Some(l) => l.title.clone(),
+            None => (tour.open.as_ref())
+                .and_then(|k| tour.map.as_ref()?.find(k))
+                .map_or_else(String::new, |b| b.title),
+        };
+        let top = (div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .pb(px(8.)))
+        .child(
+            Button::new("llm-lesson-back")
+                .ghost()
+                .small()
+                .icon(Lucide::ArrowLeft)
+                .label("全圖")
+                .on_click(cx.listener(|r, _, _, cx| r.map_close(cx))),
+        )
+        .child(ui::heading(title).flex_1().min_w_0().truncate());
+        let again = |r: &mut Root, cx: &mut Context<Root>| {
+            if let Some(k) = r.llm.map.tour.open.clone() {
+                r.map_open(k, cx);
+            }
+        };
+        let state = match (&tour.lesson_at, l) {
+            (Fetch::Wait, None) => Some(
+                self.late(LESSON_KEY, t, cx, again)
+                    .unwrap_or_else(|| muted("載入中…", t)),
+            ),
+            (Fetch::Gone, _) => Some(muted("這課還在準備，先上別課", t)),
+            (Fetch::Fail(e), _) => Some(
+                (div().flex().flex_wrap().items_center().gap(px(12.)))
+                    .child(muted(
+                        if l.is_some() {
+                            format!("沒更新成：{e}")
+                        } else {
+                            format!("這課讀不到：{e}")
+                        },
+                        t,
+                    ))
+                    .child(crate::late::retry(LESSON_KEY, cx, again)),
+            ),
+            _ => None,
+        };
+        let body = (div().flex().flex_col().gap(px(24.)).max_w(px(PAGE_W)))
+            .children(state)
+            .children(l.map(|l| self.map_lesson_body(l, t, cx)));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(top)
+            .child(
+                (div().id("llm-lesson"))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&p.lesson_scroll)
+                    .pb(px(32.))
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
+    fn map_lesson_body(&self, l: &Lesson, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let tour = &self.llm.map.tour;
+        let map = tour.map.as_ref();
+        let name = |k: &String| {
+            map.and_then(|m| m.find(k))
+                .map_or_else(|| k.clone(), |b| b.title)
+        };
+        let needs = (!l.needs.is_empty()).then(|| {
+            muted(
+                format!(
+                    "先學過：{}",
+                    l.needs.iter().map(name).collect::<Vec<_>>().join("、")
+                ),
+                t,
+            )
+        });
+        let step = |n: usize, head: &str, body: Div| {
+            (div().flex().flex_col().gap(px(8.)))
+                .child(
+                    (div().flex().items_center().gap(px(8.)))
+                        .child(
+                            (div().flex_none().size(px(22.)).rounded_full())
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgb(t.sel))
+                                .text_size(tx(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(n.to_string()),
+                        )
+                        .child(ui::heading(head.to_owned())),
+                )
+                .child(body)
+        };
+        let due: Vec<&str> =
+            map.map_or(vec![], |m| m.due().iter().map(|a| a.lab.as_str()).collect());
+        let labs = (!l.labs.is_empty()).then(|| {
+            (div().flex().flex_col().gap(px(12.)))
+                .child(ui::heading("題目"))
+                .children(l.labs.iter().map(|x| {
+                    let again = due.contains(&x.id.as_str());
+                    self.jr_lab(Jr::Llm, x, again, t, cx)
+                }))
+        });
+        let terms = (!l.terms.is_empty()).then(|| {
+            (div().flex().flex_col().gap(px(6.)))
+                .child(ui::heading("名詞"))
+                .children(l.terms.iter().map(|x| {
+                    (div().flex().flex_wrap().gap_x(px(8.)).text_size(tx(14.)))
+                        .child(div().font_weight(FontWeight::MEDIUM).child(x.term.clone()))
+                        .child(div().text_color(rgb(t.muted)).child(x.one.clone()))
+                }))
+        });
+        let real = l.real.as_ref().map(|x| self.map_real(x, t, cx));
+        let build = self.map_build(l, t, cx);
+        let read = self.jr_read(&l.read, t, cx);
+        let credits = (!l.credits.is_empty())
+            .then(|| self.map_credits(&l.credits, "llm-lesson-credit", t, cx));
+        let (prev, next) = tour.near();
+        let nav =
+            |id: &'static str, n: Option<nook_core::llm::map::Near>, word: &str, primary: bool| {
+                n.map(|n| {
+                    let key = n.key.clone();
+                    let b = Button::new(id)
+                        .small()
+                        .label(format!("{word}：{}", n.title))
+                        .on_click(cx.listener(move |r, _, _, cx| r.map_open(key.clone(), cx)));
+                    if primary {
+                        b.primary()
+                    } else {
+                        b.secondary()
+                    }
+                })
+            };
+        let (prev, next) = (
+            nav("llm-prev", prev, "上一課", false),
+            nav("llm-next", next, "下一課", true),
+        );
+        (div().flex().flex_col().gap(px(24.)))
+            .child(
+                (div().flex().flex_col().gap(px(4.)))
+                    .child(
+                        div()
+                            .text_size(tx(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(l.title.clone()),
+                    )
+                    .children(needs),
+            )
+            .child(step(
+                1,
+                "問題",
+                para(if l.problem.is_empty() {
+                    "（這課的問題還沒寫）"
+                } else {
+                    &l.problem
+                }),
+            ))
+            .child(step(2, "自己做", build))
+            .children(real.map(|r| step(3, "真的工具", r)))
+            .children((!l.keep.is_empty()).then(|| step(4, "留下的", para(&l.keep))))
+            .children(labs)
+            .children(terms)
+            .children(read)
+            .children(credits)
+            .child(
+                (div().flex().flex_wrap().gap(px(8.)).pt(px(4.)))
+                    .children(prev)
+                    .children(next)
+                    .child(
+                        Button::new("llm-lesson-ask")
+                            .ghost()
+                            .small()
+                            .icon(Lucide::MessageCircle)
+                            .label("請 Natasha 講這課")
+                            .on_click(cx.listener(|r, _, _, cx| {
+                                if let Some(a) = r.llm.map.tour.ask() {
+                                    r.natasha_ask_chip(a, cx);
+                                }
+                            })),
+                    ),
+            )
+    }
+
+    /// 自己做：設計台照這課擺好（撥過的留著）、BPE 一步一步合、注意力接設計台推論那組；別的只有說明
+    fn map_build(&self, l: &Lesson, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let b = &l.build;
+        let say = (!b.say.is_empty()).then(|| para(&b.say));
+        let col = div().flex().flex_col().gap(px(12.)).children(say);
+        match b.kind {
+            Make::Desk => {
+                let v = self.llm.desk.view();
+                let params = b.params.clone();
+                col.child(muted(
+                    "設計台已經照這課擺好。撥過的會留著，下次進這課還是你撥的樣子",
+                    t,
+                ))
+                .children(self.llm_look(b.look(), t, cx))
+                .child(
+                    (div().flex().flex_col().gap(px(8.)))
+                        .child(ui::heading("旋鈕"))
+                        .child(self.llm_knobs(&v, self.main_w < ONE_COL_W, t, cx)),
+                )
+                .child(
+                    (div().flex().flex_wrap().gap(px(8.)))
+                        .child(
+                            Button::new("llm-lesson-reset")
+                                .ghost()
+                                .small()
+                                .icon(Lucide::RotateCcw)
+                                .label("回到這課的起點")
+                                .on_click(cx.listener(move |r, _, _, cx| {
+                                    let p = params.clone();
+                                    r.llm_do(|d| _ = d.open(&p), cx);
+                                })),
+                        )
+                        .child(self.map_desk_button("llm-lesson-desk", cx)),
+                )
+            }
+            Make::Bpe => match b.bpe() {
+                Some(x) => col.child(self.map_bpe(&x, t, cx)),
+                None => col,
+            },
+            Make::Attn => col
+                .child(muted(
+                    "先看設計台現在這個模型：每多看一個字，KV 快取就多存一份",
+                    t,
+                ))
+                .children(self.llm_look(b.look(), t, cx))
+                .child(
+                    div()
+                        .flex()
+                        .child(self.map_desk_button("llm-attn-desk", cx)),
+                ),
+            Make::None => col.when(b.say.is_empty(), |d| {
+                d.child(muted("這課不用動手，看完直接做題", t))
+            }),
+        }
+    }
+
+    /// BPE：一步一步合，每個詞切成幾塊畫出來
+    fn map_bpe(&self, x: &Bpe, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let last = x.steps.len().saturating_sub(1);
+        let at = self.llm.map.bpe.min(last);
+        let s = &x.steps[at];
+        let piece = |w: &String, new: bool| {
+            (div().px(px(6.)).py(px(2.)).rounded(px(4.)))
+                .text_size(tx(14.))
+                .font_family("monospace")
+                .bg(if new {
+                    ui::tint(t.accent, 0x40)
+                } else {
+                    rgb(t.hover)
+                })
+                .child(w.clone())
+        };
+        let merged = format!("{}{}", s.pair.0, s.pair.1);
+        let go = |id: &'static str, label: &'static str, to: usize, off: bool| {
+            Button::new(id)
+                .small()
+                .secondary()
+                .label(label)
+                .disabled(off)
+                .on_click(cx.listener(move |r, _, _, cx| {
+                    r.llm.map.bpe = to;
+                    cx.notify();
+                }))
+        };
+        ui::card(t)
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(muted(format!("「{}」", x.text), t))
+            .child(
+                (div().flex().flex_wrap().gap_x(px(14.)).gap_y(px(6.))).children(
+                    s.words.iter().map(|w| {
+                        (div().flex().gap(px(2.)))
+                            .children(w.iter().map(|p| piece(p, at > 0 && *p == merged)))
+                    }),
+                ),
+            )
+            .child(para(&x.line(at)))
+            .child(
+                (div().flex().flex_wrap().gap(px(8.)))
+                    .child(go("llm-bpe-back", "上一步", at.saturating_sub(1), at == 0))
+                    .child(go("llm-bpe-next", "合下一步", at + 1, at >= last))
+                    .child(go("llm-bpe-start", "從頭", 0, at == 0)),
+            )
+    }
+
+    /// 真的工具：一張表，下面寫出處
+    fn map_real(&self, x: &nook_core::llm::map::Real, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let row = |cells: Vec<String>, head: bool| {
+            (div().flex().gap(px(12.)).py(px(6.)))
+                .border_b_1()
+                .border_color(rgb(t.line))
+                .text_size(tx(13.))
+                .when(head, |d| d.text_color(rgb(t.muted)))
+                .children(cells.into_iter().map(|c| div().flex_1().min_w_0().child(c)))
+        };
+        let link = x.link().map(|u| {
+            let shown = u.clone();
+            (div().id("llm-real-src"))
+                .text_size(tx(13.))
+                .text_color(rgb(t.accent))
+                .cursor_pointer()
+                .hover(|d| d.underline())
+                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&u)))
+                .child(format!("出處：{shown}"))
+        });
+        (div().flex().flex_col().gap(px(8.)))
+            .children((!x.title.is_empty()).then(|| para(&x.title)))
+            .children((!x.cols.is_empty()).then(|| row(x.cols.clone(), true)))
+            .children(x.rows.iter().map(|r| row(r.clone(), false)))
+            .children((!x.note.is_empty()).then(|| muted(x.note.clone(), t)))
+            .children(link)
+    }
+}

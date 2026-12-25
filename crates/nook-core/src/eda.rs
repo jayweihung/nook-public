@@ -49,6 +49,8 @@ pub const ARTIFACTS: [&str; 9] = [
 pub struct Worker {
     pub online: bool,
     pub busy: bool,
+    /// 沒有原因時後端可能給 null（#1195 訓練機）
+    #[serde(deserialize_with = "null_str")]
     pub reason: String,
 }
 
@@ -111,6 +113,14 @@ fn loose_str<'de, D: serde::Deserializer<'de>>(
     Ok(serde_json::Value::deserialize(d)?
         .as_str()
         .map(str::to_owned))
+}
+
+/// 字串欄位給了 null（或別的型別）當空字串
+fn null_str<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?
+        .as_str()
+        .unwrap_or_default()
+        .to_owned())
 }
 
 /// 後端用正則解析設計的 Verilog（照設計 sha 快取）；解析失敗 modules 是空的、error 寫原因
@@ -2381,6 +2391,18 @@ impl Client {
         name: &str,
         sha: &str,
     ) -> std::result::Result<PathBuf, String> {
+        self.eda_fetch_max(url, dir, name, sha, crate::wave::MAX_BYTES)
+    }
+
+    /// 同 [`Self::eda_fetch`]，最多收 `max` 位元組（訓練出的模型檔照設計算上限，見 [`crate::llm::train`]）
+    pub(crate) fn eda_fetch_max(
+        &self,
+        url: &str,
+        dir: &Path,
+        name: &str,
+        sha: &str,
+        max: u64,
+    ) -> std::result::Result<PathBuf, String> {
         let want = sha.to_ascii_lowercase();
         if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("{name} 的 sha256 不對"));
@@ -2400,7 +2422,7 @@ impl Client {
         let part = dir.join(format!("{name}.{nth}.part"));
         let mut f = std::fs::File::create(&part).map_err(save)?;
         let mut out = Hashing(&mut f, Sha256::new());
-        let got = copy_limited(resp, &mut out, crate::wave::MAX_BYTES)
+        let got = copy_limited(resp, &mut out, max)
             .map(|_| sha_hex(out.1))
             .map_err(|e| format!("下載失敗：{e}"));
         drop(f);

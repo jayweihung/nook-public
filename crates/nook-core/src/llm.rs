@@ -3,12 +3,18 @@
 //! 這裡只管模型本身的數字；FLOPs 拆解、roofline、縮放定律、多卡在 [`deep`]；
 //! 旋鈕、寫在畫面上的字在 [`desk`]。電腦、手機同一份。
 
+/// 程式練習（#1210）：自己寫 Python 小題，後端沙箱跑、沙箱外判（電腦、手機同一份）
+pub mod code;
 mod deep;
 mod desk;
+/// LLM 全圖和課頁（#1195）：全圖、一課的內容、開著哪課、每課撥過的設計台（電腦、手機同一份）
+pub mod map;
 /// 跑自己的模型：選檔讀進來、生成、每一步拆開看，畫面要的字和數都在這裡（電腦、手機同一份）
 pub mod own;
 /// 跑自己訓練的模型：讀 safetensors、前向、取樣、拆開看
 pub mod run;
+/// 送去訓練：設計台的設定送到家裡的訓練機，看進度、取消、練好的拿來寫字
+pub mod train;
 
 pub use deep::{Bound, Cards, Fit, Load, Roof, CHINCHILLA};
 pub use desk::{

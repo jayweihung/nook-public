@@ -66,6 +66,8 @@ struct Seat {
     shapes: u64,
     /// 拿好的那份版圖：標題和圖；換站就收掉
     layout: Option<(String, Arc<Layout>)>,
+    /// LLM 全圖開著的那課的題（#1195，llm_map.rs 放進來）：判題、答了什麼跟六站同一份
+    more: Vec<Lab>,
 }
 
 impl Seat {
@@ -79,7 +81,7 @@ impl Seat {
         let drill = self.drill.as_ref().filter(|_| self.drill_on);
         let of = |ex: &str, l: &Lab| (ex.to_owned(), l.clone());
         (drill.and_then(|d| Some(of(&d.ex, d.labs.iter().find(|l| l.id == id)?)))).or_else(|| {
-            let mut all = self.study.all.stations.iter().flat_map(|s| &s.labs);
+            let mut all = (self.study.all.stations.iter().flat_map(|s| &s.labs)).chain(&self.more);
             Some(of(ex, all.find(|l| l.id == id)?))
         })
     }
@@ -204,6 +206,34 @@ pub(crate) fn drill(ex: &Example, lab: Option<&str>) -> Option<String> {
 /// 「今天再考」：這幾題之前答的不算，重新答
 pub(crate) fn redo(labs: &[String]) {
     lock(&STATE).study.redo(labs);
+}
+
+/// LLM 全圖開了一課（#1195）：這課的題放進 LLM 那條，答的時候找得到；關課是空的
+pub(crate) fn llm_more(labs: Vec<Lab>) {
+    lock(&LLM_STATE).more = labs;
+}
+
+/// LLM 全圖開著那課的題，欄位同 journeyView 的 st.labs；`due` 是今天再考的那幾題
+pub(crate) fn llm_labs(due: &[String]) -> Vec<Value> {
+    let g = lock(&LLM_STATE);
+    (g.more.iter())
+        .map(|l| lab_json(&g.study, l, due.contains(&l.id)))
+        .collect()
+}
+
+/// LLM 全圖的「今天再考」：這幾題之前答的不算，重新答
+pub(crate) fn llm_redo(labs: &[String]) {
+    lock(&LLM_STATE).study.redo(labs);
+}
+
+/// 後端記下 LLM 那條看到 `key` 這課（連網，全圖開一課時），下次從這接；沒記成不吵
+pub(crate) fn llm_mark(key: &str) {
+    let _ = send(
+        LLM,
+        |a| a.eda_station(LLM, key),
+        |g, n, p| g.study.moved(n, p),
+        api_err,
+    );
 }
 
 /// 動手題的操作：lab-go（a＝第幾題）、lab-peek（先看波形）、lab-off（回一般的波形）
@@ -346,6 +376,8 @@ fn act(ex: &str, what: &str, a: f64, b: f64, w: f64) -> Value {
                     .and_then(|s| s.design.as_ref())
                     .filter(|_| !chip)
                 {
+                    // 全圖開著的課撥過的設計台先記下來（先鎖這裡，再鎖全圖，再鎖設計台）
+                    crate::llm_map::hold();
                     let _ = crate::llm::open(d);
                 }
             }

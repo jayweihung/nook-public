@@ -164,6 +164,8 @@ internal class LlmRun(private val act: NookActivity) {
                 loading = false
                 loadErr = if (j.has("error")) j.getString("error") else null
                 if (!j.has("error")) { v = j; open.clear(); more = PAGE; layer = 0; head = -1 }
+                // 讀模型檔前已經放掉原本的（不兩份同時佔著）：畫面也拿掉
+                else if (j.optBoolean("dropped")) { v = JSONObject(); open.clear(); head = -1 }
                 redraw()
             }
         }

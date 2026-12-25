@@ -355,6 +355,15 @@ public final class NativeNook {
     /** stop（停）、close（丟掉模型）、step（a=第幾步：{i,pos,from,token,p,before,after,how,layers,heads,took}）、
      *  look（a=第幾步、b=第幾層、c=第幾頭，負的是平均：{cells:[{t,w,bar}],top:[{t,at,p}],say}）；沒有的是 null */
     public static native String llmOwnDo(String what, int a, int b, int c);
+    /** 送去訓練（不連網、很快）：{tone（calm、busy、good、bad）,say,busy,stopping,cancel（取消鈕的字）,send（能不能送）,
+     *  why_not,hint,facts:[[名字,數字]],usable（能拿來寫字）,unusable（不能的原因）,ticking（每秒重畫）} */
+    public static native String llmTrain();
+    /** send（送設計台現在這份）、stop（取消）；回的同 llmTrain，接著叫 llmTrainStep */
+    public static native String llmTrainDo(String what);
+    /** 送出去、讀進度、取消的一步（會先等一下再連網，背景執行緒叫）：回的同 llmTrain；沒有要做的是 {"stale":true}；{"error","login"} */
+    public static native String llmTrainStep();
+    /** 拿來寫字（連網、下載，背景執行緒叫）：三個檔下載核過交給跑模型，回的同 llmOwnView 或 {"error"} */
+    public static native String llmTrainUse();
     /** 學習路（會連網）：ex 是 counter-4bit（一顆晶片的旅程，#1148）或 llm-from-scratch（LLM 學習路，#1195），兩條各記各的；
      *  journeyView、journeyDo、journeyMark、journeyAnswer、journeyAsk 也帶 ex；journeyFlow、journeyPicture 只有晶片那條。回的同 journeyView；{"error","login"} */
     public static native String journeyLoad(String ex);
@@ -380,6 +389,35 @@ public final class NativeNook {
     public static native String journeyAsk(String ex);
     /** 動手的圖：kind 是 place、maze，後段流程的 path、clock、jam、layout（拿好的那份版圖），w 寬（dp）、dpr 倍的 PNG，多高看圖；沒有是 null（不連網，但要一點時間） */
     public static native byte[] journeyPicture(String kind, double w, double dpr);
+    /** LLM 全圖（#1195，會連網）：拿全圖。回的同 mapView；登入過期是 {"error","login"} */
+    public static native String mapLoad();
+    /** LLM 全圖現在的樣子（不連網）：{map_at（idle、wait、gone 是後端沒有全圖、fail、done）,map_error,
+     *  map:{title,one,progress,head,next,now,again,due:[{lab,lesson,label}],rails:[{key,title,one,progress,steps:[{key,title,one,ready,count,needs,
+     *  lessons:[{key,title,done,ready,now}]}]}],credits:[{line,url}]},open（開著的課 key）,title,lesson_at,lesson_error,stale（回全圖要再拿一次）,ask,
+     *  lesson:{key,no,title,needs,problem,build:{kind（desk、bpe、attn、none）,say,look（同 journeyView 的 st.look）,bpe:{text,at,last,line,words:[[{t,new}]]}},
+     *  real:{title,cols,rows,note,link},keep,labs（同 journeyView 的 st.labs，用 journeyAnswer("llm-from-scratch", …) 答）,terms:[{term,one}],read:[{slug,title}],credits,prev:{key,title},next:{key,title}}} */
+    public static native String mapView();
+    /** 拿 mapDo("open") 開的那課（會連網），順便記下看到這課。回的同 mapView；登入過期是 {"error","login"} */
+    public static native String mapLesson();
+    /** 不連網：open（key 那課，接著叫 mapLesson）、close（回全圖）、redo（key 那題今天再考）、bpe（a＝第幾步）、reset-desk（設計台回這課的起點）、
+     *  answered（答了一題，回全圖時再拿一次）。回的同 mapView */
+    public static native String mapDo(String what, String key, int a);
+    /** 「請 Natasha 講這課」問的那句；沒開課是 null */
+    public static native String mapAsk();
+    /** LLM 程式練習（#1210，會連網）：拿題目和進度。回的同 codeView；登入過期是 {"error","login"} */
+    public static native String codeLoad();
+    /** 程式練習現在的樣子（不連網）：{board:{summary,worker（排隊的機器不在線是一句，在線是 null）,problems:[{id,title,mark（new、tried、again、passed）}]},error,
+     *  open（開著的那題，沒有是 null）:{id,title,task,signature,examples:[{call,want}],tests,connects,limits,code,tone（calm、busy、good、bad）,say,
+     *  busy（在跑的是 run 還是 submit，沒在跑是 null）,stale（結果是改之前那份）,moved（「重來」能按）,line（錯在第幾行，從 1 起）,stdout,
+     *  checks:[{show,ok,explain,miss}]}} */
+    public static native String codeView();
+    /** 不連網：open（key 那題）、close（回全圖，寫的留著）、reset（放回起頭）、run（試跑）、submit（送出）、stop（不等了）。回的同 codeView；
+     *  run、submit 之後 open.busy 不是 null 就一直叫 codeStep */
+    public static native String codeDo(String what, String key);
+    /** 框裡的字換了（只存在這台，不給 Natasha）。回 moved、stale、tone、say */
+    public static native String codeEdit(String code);
+    /** 送出去、看跑到哪的一步（會連網、會等一下）。回的同 codeView；沒有要做的是 {"stale":true}；登入過期是 {"error","login"} */
+    public static native String codeStep();
     /** 第 n 張黑板的圖，等比放進 w×h 像素的 PNG；沒有是 null（不連網，但要一點時間） */
     public static native byte[] lessonFigure(int n, int w, int h);
     /** 第 n 張黑板那張圖的深度圖（原檔，灰階、越亮越近；會連網）；沒有是 null */

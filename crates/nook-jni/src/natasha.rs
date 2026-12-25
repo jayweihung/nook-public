@@ -205,7 +205,11 @@ fn seeing_of(here: &Value, full: bool) -> Seeing {
         // LLM 頁：後端的 screen 沒有這一頁，照一般聊天，設計用文字帶。
         // 開著 LLM 學習路的一站：算晶片頁那條的 llm-from-scratch，後端照它帶題目和進度（#1195，同電腦版）
         _ if here.get("screen").and_then(Value::as_str) == Some("llm") => {
-            if let Some((at, say)) = crate::journey::seen(nook_core::journey::LLM) {
+            // 開著程式練習的一題、全圖開著一課：也算那條（同電腦版 map_seen）
+            let seen = (crate::llm_code::seen())
+                .or_else(|| crate::journey::seen(nook_core::journey::LLM))
+                .or_else(crate::llm_map::seen);
+            if let Some((at, say)) = seen {
                 out.screen = "chip";
                 out.chip = Some(at);
                 if full {
@@ -523,7 +527,11 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaStarters<'l>(
         // LLM 學習路開著一站、在聊它那串：也是「這一站」那幾句
         let llm = format!("chip:{}", nook_core::journey::LLM);
         let doing = match crate::chip::doing() {
-            _ if t == llm && crate::journey::seen(nook_core::journey::LLM).is_some() => {
+            _ if t == llm
+                && (crate::journey::seen(nook_core::journey::LLM).is_some()
+                    || crate::llm_code::seen().is_some()
+                    || crate::llm_map::seen().is_some()) =>
+            {
                 natasha::Doing::Station
             }
             Some(d) => d.0,

@@ -1001,6 +1001,11 @@ impl Desk {
         self.good.export()
     }
 
+    /// 旋鈕現在擺的這份；設定不能用（畫面照上一份可以用的畫）是 None
+    pub fn current(&self) -> Option<Config> {
+        self.now.check().is_ok().then_some(self.now)
+    }
+
     fn bad(&self) -> Option<Bad> {
         let c = &self.now;
         let why = match c.check().err()? {
@@ -2486,6 +2491,11 @@ impl Config {
     /// 給訓練用的設定（format "nook-llm"）：欄位就是 [`EXPORT_KEYS`]。
     /// 多卡那幾項（micro-batch、卡數、切法）不寫，訓練程式自己定。
     pub fn export(&self) -> String {
+        serde_json::to_string_pretty(&self.export_value()).unwrap_or_default()
+    }
+
+    /// 同 [`Config::export`]，不轉成字（送去訓練時放進 body）
+    pub fn export_value(&self) -> Value {
         let c = self;
         let pos = match c.pos {
             Pos::Learned => "learned",
@@ -2503,7 +2513,7 @@ impl Config {
             Norm::Layer => "layernorm",
             Norm::Plain => "none",
         };
-        let v = json!({
+        json!({
             "format": "nook-llm",
             "version": 1,
             "n_layers": c.layers,
@@ -2530,8 +2540,7 @@ impl Config {
             "kv_bits": c.kv_bits,
             "train_tokens": c.tokens() as u64,
             "expect_params": c.params().total() as u64,
-        });
-        serde_json::to_string_pretty(&v).unwrap_or_default()
+        })
     }
 
     /// 讀回 [`Config::export`] 寫的 JSON。
@@ -2543,7 +2552,10 @@ impl Config {
     /// 設定本身不能用，都拒收。多卡那幾項沒匯出，讀回來是單卡的預設。
     ///
     /// 前饋寬度只存 d_ff：`Ffw::Halves(n)` 剛好等於照種類的寬度時，讀回來是 `Ffw::Auto`。
+    ///
+    /// 訓練程式存的 config.json 是送去訓練的那份（外面一層 model、data、train…）：取 model 那層。
     pub fn import(v: &Value) -> Result<Config, String> {
+        let v = v.get("model").filter(|m| m.is_object()).unwrap_or(v);
         let o = v.as_object().ok_or("最外層不是物件")?;
         if let Some(k) = o.keys().find(|k| !EXPORT_KEYS.contains(&k.as_str())) {
             let k: String = match k.char_indices().nth(KEY_SHOWN) {
@@ -3003,6 +3015,15 @@ mod tests {
     fn import_refuses_what_does_not_fit() {
         let good: Value = serde_json::from_str(&BASE.export()).unwrap();
         assert_eq!(Config::import(&good), Ok(BASE));
+        // 訓練存的那份外面多一層：只看 model，裡面多的照樣拒收
+        let saved = json!({"model": good, "data": {"name": "shakespeare"}, "train": {"steps": 10}});
+        assert_eq!(Config::import(&saved), Ok(BASE));
+        let mut bad = saved.clone();
+        bad["model"]["dropout"] = json!(0.1);
+        assert_eq!(
+            Config::import(&bad).unwrap_err(),
+            "多了 dropout，白名單裡沒有"
+        );
         let with = |k: &str, v: Value| {
             let mut j = good.clone();
             j[k] = v;

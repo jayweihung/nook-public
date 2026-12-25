@@ -29,3 +29,5 @@ resvg = { version = "=0.46.0", default-features = false, features = ["text", "sy
 [dev-dependencies]
 # 測試用的假模型檔（llm::run::sample）；只在測試時開
 nook-core = { path = "../nook-core", features = ["sample"] }
+# 送去訓練的測試：假後端給的檔要帶 sha256（nook-core 用的同版）
+sha2 = "=0.10.9"

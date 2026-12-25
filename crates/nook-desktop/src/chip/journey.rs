@@ -8,7 +8,7 @@ use gpui_kit::component::ActiveTheme;
 use gpui_kit::{Entity, Subscription};
 use nook_core::api::Client;
 use nook_core::journey::{
-    maze_line, name, not_sent, number, place_done, place_how, Answer, Drill, Game, Lab, Station,
+    maze_line, name, not_sent, number, place_done, place_how, Answer, Drill, Game, Lab, Read,
     Study, EXAMPLE, LLM, MAZE_HOW, NOT_NUMBER,
 };
 use nook_core::natasha::Doing;
@@ -90,6 +90,8 @@ pub(crate) struct Panel {
     drill_scroll: gpui_kit::ScrollHandle,
     /// 後段流程那塊
     pub(super) flow: super::flow::Panel,
+    /// LLM 全圖開著的那課的題（#1195）：判題、再考跟站的題同一套
+    pub(crate) more: Vec<Lab>,
 }
 
 impl Panel {
@@ -100,6 +102,7 @@ impl Panel {
             d.labs.iter().map(move |l| (ex, l))
         });
         let stations = self.study.all.stations.iter().flat_map(|s| &s.labs);
+        let stations = stations.chain(&self.more);
         (drill.chain(stations.map(|l| (ex, l))))
             .find(|(_, l)| l.id == id)
             .map(|(ex, l)| (ex.to_owned(), l.clone()))
@@ -143,6 +146,7 @@ impl Root {
         let drill = (w == Jr::Chip).then(|| self.drilling().and_then(Drill::lab));
         let new: Vec<Lab> = (drill.flatten().into_iter())
             .chain(station.into_iter().flat_map(|s| &s.labs))
+            .chain(&j.more)
             .filter(|l| l.options.is_empty() && !j.inputs.contains_key(&l.id))
             .cloned()
             .collect();
@@ -199,7 +203,7 @@ impl Root {
     }
 
     /// 送一次（答題、記看到哪一站），回來時同一個帳號才算
-    fn jr_send<T: Send + 'static>(
+    pub(crate) fn jr_send<T: Send + 'static>(
         &mut self,
         w: Jr,
         send: impl FnOnce(&Client) -> nook_core::api::Result<T> + Send + 'static,
@@ -290,6 +294,7 @@ impl Root {
                     Ok(v) => {
                         j.study.got(n, &lab, a, v);
                         if w == Jr::Llm {
+                            r.map_answered();
                             return;
                         }
                         r.ex_labs_changed();
@@ -529,7 +534,7 @@ impl Root {
                         self.jr_lab(w, l, again, t, cx)
                     }))
             }))
-            .children(self.jr_read(st, t, cx))
+            .children(self.jr_read(&st.read, t, cx))
             .children((!st.missing.is_empty()).then(|| part("還沒有的內容", &st.missing, t)))
             .child(
                 div()
@@ -579,8 +584,13 @@ impl Root {
     }
 
     /// 去哪裡查：Wiki 的頁
-    fn jr_read(&self, st: &Station, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let mut wiki = (st.read.iter())
+    pub(crate) fn jr_read(
+        &self,
+        read: &[Read],
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let mut wiki = (read.iter())
             .filter(|r| r.kind == "wiki" && !r.slug.is_empty())
             .peekable();
         wiki.peek()?;
@@ -611,7 +621,7 @@ impl Root {
     }
 
     /// 一題：選了（填了）就送後端判，對錯和為什麼寫在底下；答錯可以再答
-    fn jr_lab(
+    pub(crate) fn jr_lab(
         &self,
         w: Jr,
         l: &Lab,

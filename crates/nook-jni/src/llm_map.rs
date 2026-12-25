@@ -1,0 +1,424 @@
+//! LLM 全圖和課頁（#1195，同電腦版 llm/map.rs）：LLM 頁打開先是全圖，點一課進課頁。
+//! 全圖、課、狀態、每課撥過的設計台都在 `nook_core::llm::map`（電腦版同一份），這裡只轉 JSON。
+//! 課的題、判題、答了什麼沿用 LLM 學習路那條（journey.rs 的 LLM 那份）。
+//! 先鎖 journey.rs 的，再鎖這裡的，再鎖 llm.rs 的設計台；這裡鎖著時不叫 journey.rs。
+//! mapLoad、mapLesson 會連網，不要在 UI 執行緒叫；晚回來的不蓋掉後送的（Tour 的號碼）。
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+
+use jni::objects::{JClass, JString};
+use jni::sys::{jint, jstring};
+use jni::JNIEnv;
+use nook_core::api::ApiError;
+use nook_core::journey::LLM;
+use nook_core::llm::map::{Bpe, Fetch, Lesson, Make, Map, Tour};
+use nook_core::natasha::{ChipAt, NO_FILE};
+use serde_json::{json, Value};
+
+use crate::{api, api_err, call, lock, string, text};
+
+static MAP: LazyLock<Mutex<Seat>> = LazyLock::new(Mutex::default);
+/// 登出一次加 1：連網到一半登出，回來就丟掉
+static LOGIN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct Seat {
+    tour: Tour,
+    /// BPE 走到第幾步（換課從頭）
+    bpe: usize,
+    /// 答過題、開過課：回全圖時再拿一次
+    stale: bool,
+    /// 開課時拿到的號碼和哪課：mapLesson 照它拿
+    want: Option<(u64, String)>,
+}
+
+/// 登出、換帳號
+pub(crate) fn forget() {
+    LOGIN.fetch_add(1, Ordering::SeqCst);
+    *lock(&MAP) = Seat::default();
+}
+
+/// 學習路的站要擺設計台：開著的課撥到哪先記下來
+pub(crate) fn hold() {
+    let mut g = lock(&MAP);
+    crate::llm::with_desk(|d| g.tour.hold(d));
+}
+
+/// 給 Natasha：開著一課時她看得到的（同電腦版 map_seen），算晶片頁那條的 llm-from-scratch
+pub(crate) fn seen() -> Option<(ChipAt, Vec<String>)> {
+    let g = lock(&MAP);
+    g.tour.open.as_ref()?;
+    let say = g.tour.seen()?;
+    let at = ChipAt {
+        design: LLM.into(),
+        file: NO_FILE.into(),
+        ..Default::default()
+    };
+    Some((at, say))
+}
+
+fn fetch(f: &Fetch) -> (&'static str, Option<&str>) {
+    match f {
+        Fetch::Idle => ("idle", None),
+        Fetch::Wait => ("wait", None),
+        Fetch::Gone => ("gone", None),
+        Fetch::Fail(e) => ("fail", Some(e)),
+        Fetch::Done => ("done", None),
+    }
+}
+
+fn credits(all: &[nook_core::llm::map::Credit]) -> Vec<Value> {
+    (all.iter())
+        .map(|c| {
+            let line = [c.title.as_str(), c.license.as_str()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            json!({"line": line, "url": c.url})
+        })
+        .collect()
+}
+
+/// 全圖那頁要的字：最上面那塊、每條軌
+fn whole(m: &Map) -> Value {
+    json!({
+        "title": m.title, "one": m.one, "progress": m.progress(), "head": m.head(),
+        "next": m.next_line().unwrap_or_else(|| "全部的課都上完了".into()), "now": m.now(),
+        "again": m.again_line(),
+        "due": m.due().iter().map(|a| {
+            let q: String = a.q.chars().take(24).collect();
+            let q = if q.chars().count() < a.q.chars().count() { format!("{q}…") } else { q };
+            json!({"lab": a.lab, "lesson": a.lesson, "label": q})
+        }).collect::<Vec<_>>(),
+        "rails": m.rails(),
+        "credits": credits(&m.credits),
+    })
+}
+
+/// BPE 那塊：第 `at` 步每個詞切成幾塊，新合的那塊 new 是 true
+fn bpe(x: &Bpe, at: usize) -> Value {
+    let last = x.steps.len().saturating_sub(1);
+    let at = at.min(last);
+    let s = &x.steps[at];
+    let merged = format!("{}{}", s.pair.0, s.pair.1);
+    json!({
+        "text": format!("「{}」", x.text), "at": at, "last": last, "line": x.line(at),
+        "words": s.words.iter().map(|w| w.iter().map(|p| json!({"t": p, "new": at > 0 && *p == merged})).collect::<Vec<_>>()).collect::<Vec<_>>(),
+    })
+}
+
+/// 課頁要的字；題目另外從 journey.rs 補（`labs`）
+fn lesson(g: &Seat, l: &Lesson) -> Value {
+    let map = g.tour.map.as_ref();
+    let name = |k: &String| {
+        map.and_then(|m| m.find(k))
+            .map_or_else(|| k.clone(), |b| b.title)
+    };
+    let b = &l.build;
+    let kind = match b.kind {
+        Make::Desk => "desk",
+        Make::Bpe => "bpe",
+        Make::Attn => "attn",
+        Make::None => "none",
+    };
+    let look = match b.kind {
+        Make::Desk | Make::Attn => crate::llm::look(b.look()),
+        _ => Value::Null,
+    };
+    let (prev, next) = g.tour.near();
+    let read = (l.read.iter())
+        .filter(|r| r.kind == "wiki" && !r.slug.is_empty())
+        .map(|r| json!({"slug": r.slug, "title": if r.title.is_empty() { &r.slug } else { &r.title }}));
+    json!({
+        "key": l.key, "no": l.no, "title": l.title,
+        "needs": (!l.needs.is_empty()).then(|| format!("先學過：{}", l.needs.iter().map(name).collect::<Vec<_>>().join("、"))),
+        "problem": if l.problem.is_empty() { "（這課的問題還沒寫）" } else { &l.problem },
+        "build": {
+            "kind": kind, "say": b.say, "look": look,
+            "bpe": b.bpe().map(|x| bpe(&x, g.bpe)),
+        },
+        "real": l.real.as_ref().map(|x| json!({
+            "title": x.title, "cols": x.cols, "rows": x.rows, "note": x.note, "link": x.link(),
+        })),
+        "keep": l.keep,
+        "terms": l.terms.iter().map(|t| json!({"term": t.term, "one": t.one})).collect::<Vec<_>>(),
+        "read": read.collect::<Vec<_>>(),
+        "credits": credits(&l.credits),
+        "prev": prev, "next": next,
+    })
+}
+
+/// 現在的樣子（欄位見 NativeNook.mapView）
+fn view_of(g: &Seat, labs: Vec<Value>) -> Value {
+    let t = &g.tour;
+    let (map_at, map_err) = fetch(&t.map_at);
+    let (lesson_at, lesson_err) = fetch(&t.lesson_at);
+    let title = match t.lesson.as_ref() {
+        Some(l) if !l.no.is_empty() => format!("第 {} 課：{}", l.no, l.title),
+        Some(l) => l.title.clone(),
+        None => (t.open.as_ref())
+            .and_then(|k| t.map.as_ref()?.find(k))
+            .map_or_else(String::new, |b| b.title),
+    };
+    let mut l = t.lesson.as_ref().map(|l| lesson(g, l));
+    if let Some(l) = &mut l {
+        l["labs"] = json!(labs);
+    }
+    json!({
+        "map_at": map_at, "map_error": map_err, "map": t.map.as_ref().map(whole),
+        "open": t.open, "title": title, "lesson_at": lesson_at, "lesson_error": lesson_err,
+        "lesson": l, "stale": g.stale, "ask": t.ask(),
+    })
+}
+
+/// 現在的樣子；開著的課的題從 journey.rs 補（先放開這裡再叫它）
+pub fn view() -> Value {
+    let due: Vec<String> = {
+        let g = lock(&MAP);
+        let m = g.tour.map.as_ref();
+        m.map_or(vec![], |m| m.due().iter().map(|a| a.lab.clone()).collect())
+    };
+    let labs = crate::journey::llm_labs(&due);
+    view_of(&lock(&MAP), labs)
+}
+
+/// 拿全圖（連網）。拿過的先留著畫，拿不到寫原因
+pub fn load() -> Value {
+    let login = LOGIN.load(Ordering::SeqCst);
+    let n = {
+        let mut g = lock(&MAP);
+        g.stale = false;
+        g.tour.ask_map()
+    };
+    let got = api().and_then(|a| a.llm_map());
+    if let Err(ApiError::Unauthorized) = got {
+        return api_err(ApiError::Unauthorized);
+    }
+    {
+        let mut g = lock(&MAP);
+        if LOGIN.load(Ordering::SeqCst) != login {
+            return crate::fail(crate::LATE);
+        }
+        g.tour.got_map(n, got);
+    }
+    view()
+}
+
+/// 拿 mapDo("open") 開的那課（連網）；後端記下看到這課（沒記成不吵）
+pub fn fetch_lesson() -> Value {
+    let login = LOGIN.load(Ordering::SeqCst);
+    let Some((n, key)) = lock(&MAP).want.clone() else {
+        return view();
+    };
+    crate::journey::llm_mark(&key);
+    let got = api().and_then(|a| a.llm_lesson(&key));
+    if let Err(ApiError::Unauthorized) = got {
+        return api_err(ApiError::Unauthorized);
+    }
+    if LOGIN.load(Ordering::SeqCst) != login {
+        return crate::fail(crate::LATE);
+    }
+    took(n, &key, got);
+    view()
+}
+
+/// 課回來了：算數就照課擺設計台，課的題交給學習路那條
+fn took(n: u64, key: &str, got: Result<Option<Lesson>, ApiError>) {
+    let labs = {
+        let mut g = lock(&MAP);
+        let g = &mut *g;
+        if !g.tour.got_lesson(n, key, got) {
+            return;
+        }
+        crate::llm::with_desk(|d| g.tour.place(d));
+        g.tour.lesson.as_ref().map_or(vec![], |l| l.labs.clone())
+    };
+    crate::journey::llm_more(labs);
+}
+
+/// 不連網的操作：open（`key` 那課，接著叫 mapLesson）、close（回全圖；stale 是要再拿一次全圖）、
+/// redo（`key` 那題今天再考，之前答的不算）、bpe（a＝走到第幾步）、reset-desk（設計台回這課的起點）、answered（答了一題）
+fn act(what: &str, key: &str, a: i32) -> Value {
+    if what == "redo" {
+        crate::journey::llm_redo(&[key.to_owned()]);
+        return view();
+    }
+    let clear = {
+        let mut g = lock(&MAP);
+        let g = &mut *g;
+        match what {
+            "open" if !key.is_empty() => {
+                let fresh = g.tour.open.as_deref() != Some(key);
+                if fresh {
+                    g.bpe = 0;
+                }
+                // 換課：設計台上一課撥到哪記下來
+                crate::llm::with_desk(|d| g.tour.hold(d));
+                g.stale = true;
+                let n = g.tour.ask_lesson(key);
+                g.want = Some((n, key.to_owned()));
+                fresh
+            }
+            "close" => {
+                crate::llm::with_desk(|d| g.tour.close(d));
+                g.want = None;
+                true
+            }
+            "bpe" => {
+                g.bpe = a.max(0) as usize;
+                false
+            }
+            "reset-desk" => {
+                let l = g
+                    .tour
+                    .lesson
+                    .as_ref()
+                    .filter(|l| l.build.kind == Make::Desk);
+                if let Some(l) = l {
+                    let _ = crate::llm::open(&l.build.params);
+                }
+                false
+            }
+            "answered" => {
+                g.stale = true;
+                false
+            }
+            _ => false,
+        }
+    };
+    if clear {
+        crate::journey::llm_more(vec![]);
+    }
+    view()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_mapLoad<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(load())))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_mapView<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(view())))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_mapLesson<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(fetch_lesson())))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_mapDo<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    what: JString<'l>,
+    key: JString<'l>,
+    a: jint,
+) -> jstring {
+    call(env, |env| {
+        let (what, key) = (string(env, &what)?, string(env, &key)?);
+        Ok(text(act(&what, &key, a)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_mapAsk<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(lock(&MAP).tour.ask()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 全圖、學習路那條都是整個 App 一份：這裡的測試一個一個跑
+    static ONE: Mutex<()> = Mutex::new(());
+
+    fn got_map(m: Option<Map>) -> Value {
+        let n = lock(&MAP).tour.ask_map();
+        lock(&MAP).tour.got_map(n, Ok(m));
+        view()
+    }
+
+    /// 開一課：課的題接到學習路那條（判題找得到）、課頁帶得出題目；回全圖題目收掉、要再拿一次全圖
+    #[test]
+    fn 全圖_開課_題目接得上() {
+        let _g = lock(&ONE);
+        forget();
+        let v = got_map(Some(nook_core::llm::map::sample()));
+        assert_eq!(v["map_at"], "done", "{v}");
+        assert!(
+            v["map"]["rails"].as_array().is_some_and(|r| r.len() >= 5),
+            "{v}"
+        );
+        assert!(
+            v["map"]["head"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("我的模型")),
+            "{v}"
+        );
+        let v = act("open", "tokens", 0);
+        assert_eq!(v["lesson_at"], "wait");
+        assert_eq!(v["open"], "tokens");
+        let n = lock(&MAP).want.clone().unwrap().0;
+        let l = serde_json::from_value(json!({
+            "key": "tokens", "no": "1.1", "title": "字怎麼變成數字", "problem": "電腦只認數字",
+            "build": {"kind": "magic", "say": "看就好"},
+            "labs": [{"id": "tok-1", "kind": "calc", "q": "幾塊？", "unit": "塊"}],
+        }))
+        .unwrap();
+        took(n, "tokens", Ok(Some(l)));
+        let v = view();
+        assert_eq!(v["lesson_at"], "done", "{v}");
+        assert_eq!(v["title"], "第 1.1 課：字怎麼變成數字");
+        assert_eq!(v["lesson"]["labs"][0]["id"], "tok-1", "{v}");
+        // 不認得的動手種類當沒有
+        assert_eq!(v["lesson"]["build"]["kind"], "none");
+        let v = act("close", "", 0);
+        assert!(v["open"].is_null());
+        assert_eq!(v["stale"], true);
+        assert!(crate::journey::llm_labs(&[]).is_empty());
+        forget();
+    }
+
+    /// 晚回來的課不算：開了 A 又開 B，A 回來不蓋掉
+    #[test]
+    fn 晚回來的課不算() {
+        let _g = lock(&ONE);
+        forget();
+        got_map(Some(nook_core::llm::map::sample()));
+        act("open", "tokens", 0);
+        let a = lock(&MAP).want.clone().unwrap().0;
+        act("open", "attention", 0);
+        let l = serde_json::from_value(json!({"key": "tokens", "title": "切字"})).unwrap();
+        took(a, "tokens", Ok(Some(l)));
+        let v = view();
+        assert_eq!(v["open"], "attention");
+        assert_eq!(v["lesson_at"], "wait", "{v}");
+        forget();
+    }
+
+    /// 後端沒有全圖：gone（照舊畫設計台和學習路），不是錯
+    #[test]
+    fn 後端沒有全圖_是_gone() {
+        let _g = lock(&ONE);
+        forget();
+        let v = got_map(None);
+        assert_eq!(v["map_at"], "gone", "{v}");
+        assert!(v["map"].is_null());
+        forget();
+    }
+}

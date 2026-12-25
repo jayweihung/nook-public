@@ -966,7 +966,9 @@ impl Root {
             Section::Llm => {
                 let j = &self.llm.jr;
                 let station = (j.study.ask(nook_core::journey::LLM)).filter(|_| j.open);
-                if let Some((_, say)) = &station {
+                // 全圖開著一課（#1195）也算 llm-from-scratch
+                let station = station.map(|(_, say)| say).or_else(|| self.map_seen());
+                if let Some(say) = &station {
                     s.screen = "chip";
                     s.chip = Some(nook_core::natasha::ChipAt {
                         design: nook_core::journey::LLM.into(),
@@ -979,6 +981,8 @@ impl Root {
                 }
                 if full {
                     s.visible.extend(self.llm.desk.seen());
+                    // 送去訓練的那筆練到哪（同手機）
+                    s.visible.extend(self.llm.train.t.tell(&self.llm.desk));
                 }
             }
             // 設定：只送頁名和選項名稱，不送帳號、金鑰、伺服器位址、電腦路徑（#1196）

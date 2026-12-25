@@ -38,6 +38,8 @@ mod journey;
 mod lesson;
 mod links;
 mod llm;
+mod llm_code;
+mod llm_map;
 mod media;
 mod natasha;
 mod podcast;
@@ -179,7 +181,10 @@ pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
     drop(g);
     if !same {
         chip::forget(); // 換帳號：上一個帳號開的範例不留
+        llm::forget_train(); // 送去訓練的那筆也不再看
         journey::forget();
+        llm_map::forget();
+        llm_code::forget();
         lesson::forget(); // 同一把再設一次（Activity 重建）時，上到一半的課留著
     }
     if out {
@@ -862,6 +867,9 @@ pub fn sign_out() -> Option<String> {
     natasha::stop_models();
     lesson::forget();
     journey::forget();
+    llm::forget_train(); // 送去訓練那筆不再看；連網到一半的回來丟掉，不會把 last.json 寫回
+    llm_map::forget();
+    llm_code::forget();
     let errs: Vec<String> = [
         trend::forget(),
         nook_core::sign_out(api.as_deref(), CACHE.get(), chip::dir()).err(),
