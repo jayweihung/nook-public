@@ -30,6 +30,8 @@ pub struct Scope {
     pub t: Vec<f64>,
     pub traces: Vec<Trace>,
     pub vdd: f64,
+    /// 拿來比的上一條輸出（時間、電壓），畫成淡線
+    pub ghosts: Vec<(Vec<f64>, Vec<f64>)>,
 }
 
 /// 畫面現在的樣子
@@ -112,17 +114,18 @@ fn tick_step(span: f64, plot: f64) -> f64 {
 impl Scope {
     /// 電壓軸的上下：0 到電源，過衝也放得下，兩邊各留一點
     fn volts(&self) -> (f64, f64) {
-        let all = self.traces.iter().flat_map(|t| &t.v);
+        let ghosts = self.ghosts.iter().map(|g| &g.1);
+        let all = self.traces.iter().map(|t| &t.v).chain(ghosts).flatten();
         let (lo, hi) = all.fold((0f64, self.vdd), |(a, b), &v| (a.min(v), b.max(v)));
         let pad = (hi - lo) * 0.06;
         (lo - pad, hi + pad)
     }
 
     /// 畫面這段的線：窗外的不畫，左右邊各補到剛好切在邊上；同一個像素裡只留最高最低
-    fn path(&self, v: &[f64], look: &Look, w: f64, y: impl Fn(f64) -> f64) -> Vec<PathOp> {
+    fn path(t: &[f64], v: &[f64], look: &Look, w: f64, y: impl Fn(f64) -> f64) -> Vec<PathOp> {
         let (a, b) = look.win;
-        let n = self.t.len().min(v.len());
-        let t = &self.t[..n];
+        let n = t.len().min(v.len());
+        let t = &t[..n];
         let x = |t: f64| LEFT + (t - a) / (b - a) * plot_w(w);
         // 兩點中間照直線算
         let at = |i: usize, s: f64| {
@@ -254,11 +257,15 @@ impl Scope {
                 TextAlign::Right,
             ));
         }
+        for (t, v) in &self.ghosts {
+            let p = Self::path(t, v, look, w, y);
+            out.push(stroke(p, mix(c.bg, c.accent, 0.45), 1.5, vec![]));
+        }
         // 輸出最後畫，蓋在輸入上面
         for input in [true, false] {
             for (i, t) in self.traces.iter().enumerate() {
                 if t.input == input {
-                    let p = self.path(&t.v, look, w, y);
+                    let p = Self::path(&self.t, &t.v, look, w, y);
                     out.push(stroke(p, self.color(i, c), 1.75, vec![]));
                 }
             }
@@ -291,6 +298,11 @@ impl Scope {
             out.push(text(s, at, TOP - 9.0, self.color(i, c), TextAlign::Left));
             at += tw + 18.0;
         }
+        let s = "淡線：上一格";
+        if !self.ghosts.is_empty() && at + m.measure(s, &f).width <= w {
+            let color = mix(c.bg, c.accent, 0.6);
+            out.push(text(s.into(), at, TOP - 9.0, color, TextAlign::Left));
+        }
         out
     }
 }
@@ -306,6 +318,7 @@ mod tests {
         Scope {
             t,
             vdd: 1.8,
+            ghosts: vec![],
             traces: vec![Trace {
                 name: "Y".into(),
                 input: false,
@@ -371,6 +384,27 @@ mod tests {
             l.windows(2).all(|p| p[1].0 >= p[0].0 - 1.0),
             "不往回畫超過一個像素"
         );
+    }
+
+    // mutation：電壓軸沒算淡線 → 過衝的淡線跑到圖外；畫在上面 → 第一條就是現在的
+    #[test]
+    fn 淡線在底下_放得下() {
+        let mut s = scope(vec![0., 1.], vec![0., 1.8]);
+        s.ghosts = vec![(vec![0., 1.], vec![0., 3.])];
+        let p = s.prims(&look(0., 1.), 500., 300., &C, &FixedWidthMeasurer);
+        let g = line(&p);
+        assert!(g[1].1 >= TOP, "{g:?}");
+        let n = (p.iter())
+            .filter(|p| matches!(p, Prim::Stroke { dash, .. } if dash.is_empty()))
+            .count();
+        assert_eq!(n, 2);
+        assert!(line(&p)[1].1 < p_y(&p), "淡線先畫");
+    }
+
+    /// 最後一條實線的終點多高
+    fn p_y(p: &[Prim]) -> f64 {
+        let rev: Vec<Prim> = p.iter().rev().cloned().collect();
+        line(&rev)[1].1
     }
 
     #[test]

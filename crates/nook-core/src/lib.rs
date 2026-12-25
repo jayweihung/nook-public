@@ -41,6 +41,7 @@ pub mod seat;
 pub mod shelf;
 pub mod skip_test;
 pub mod spot;
+pub mod sweep;
 pub mod trend;
 pub mod tutor_books;
 pub mod wave;

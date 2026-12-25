@@ -1,0 +1,235 @@
+//! 改數值馬上看（#1147）：每一格的曲線後端都先算好了，撥到哪、差多少在 `nook_core::sweep`（電腦版同一份）；
+//! 這裡交畫面要的字和曲線圖，不連網。
+
+use nook_core::sweep::Sweep;
+use nook_draw::scope as ds;
+
+use super::*;
+
+pub(super) struct Panel {
+    ex: String,
+    s: Sweep,
+    /// 放大到哪一項量測，None 看整段
+    pick: Option<&'static str>,
+    /// 從哪個檔打開的；換了檔、去做動手題就收起來，撥到哪留著
+    on: Option<PathBuf>,
+}
+
+impl Panel {
+    /// 蓋在這個檔上面開著
+    pub(super) fn over(&self, d: &Doc) -> Option<&Sweep> {
+        (self.on.as_ref() == Some(&d.path) && d.ex.as_ref() == Some(&self.ex)).then_some(&self.s)
+    }
+}
+
+/// 換了檔、關檔、在做動手題：收起來
+pub(super) fn settle(g: &mut Chip) {
+    let Chip { doc, sweep, .. } = g;
+    let Some(p) = sweep else { return };
+    let over = doc.as_ref().is_some_and(|d| {
+        let name = d.path.file_name().unwrap_or_default().to_string_lossy();
+        p.over(d).is_some() && journey::drill_view(&p.ex, &name).is_null()
+    });
+    if !over {
+        p.on = None;
+    }
+}
+
+/// 給 Kotlin 的：這個範例沒有是 null；有但沒開著只有 `{"on":false}`
+pub(super) fn json(p: Option<&Panel>, d: &Doc, ex: Option<&Example>) -> Value {
+    if ex.and_then(|x| x.sweepable()).is_none() {
+        return Value::Null;
+    }
+    let Some((p, s)) = p.and_then(|p| Some((p, p.over(d)?))) else {
+        return json!({ "on": false });
+    };
+    json!({
+        "on": true,
+        "say": s.say(p.pick),
+        "ask": s.ask(p.pick),
+        "setup": s.setup(),
+        "moved": s.moved(),
+        "near": p.pick.is_some(),
+        "knobs": (s.spec().knobs.iter().enumerate()).map(|(i, k)| json!({
+            "name": k.name,
+            "why": k.why,
+            "at": s.at(i),
+            "cells": (0..k.values.len()).map(|v| k.text(v)).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "rows": s.rows().iter().map(|r| json!({
+            "name": r.name,
+            "how": r.how,
+            "now": r.now,
+            "before": r.before,
+            "on": p.pick == Some(r.key),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `sweep-on`、`sweep-off`、`sweep-set`（第 a 個旋鈕撥到第 b 格）、`sweep-pick`（量測表第 a 列）、
+/// `sweep-all`（看整段）、`sweep-reset`
+pub(super) fn act(g: &mut Chip, what: &str, a: f64, b: f64) {
+    let Some(d) = &g.doc else { return };
+    if what == "sweep-on" {
+        let Some(id) = d.ex.clone() else { return };
+        if g.sweep.as_ref().is_none_or(|p| p.ex != id) {
+            let ex = g.full.iter().find(|e| e.id == id);
+            let new = ex.and_then(|x| Sweep::new(x.sweepable()?.clone()));
+            g.sweep = new.map(|s| Panel {
+                ex: id,
+                pick: s.first(),
+                s,
+                on: None,
+            });
+        }
+        journey::drill_do("lab-off", 0.);
+        if let Some(p) = &mut g.sweep {
+            p.on = Some(d.path.clone());
+        }
+        return;
+    }
+    let Some(p) = &mut g.sweep else { return };
+    match what {
+        "sweep-off" => p.on = None,
+        "sweep-set" => _ = p.s.set(a as usize, b as usize),
+        "sweep-pick" => {
+            let key = p.s.rows().get(a as usize).map(|r| r.key);
+            p.pick = key.filter(|_| p.pick != key);
+        }
+        "sweep-all" => p.pick = None,
+        "sweep-reset" => p.s.reset(),
+        _ => {}
+    }
+}
+
+/// 曲線畫進 w×h（CSS 像素），dpr 倍出 PNG；沒開著、這個組合沒有算是 None
+pub fn png(w: f64, h: f64, dpr: f64) -> Option<Vec<u8>> {
+    if !(w >= 1.0 && h >= 1.0 && dpr > 0.0) {
+        return None;
+    }
+    let g = lock(&STATE);
+    let p = g.sweep.as_ref()?;
+    let s = p.over(g.doc.as_ref()?)?;
+    let (l, win) = (s.now()?, s.win(p.pick)?);
+    let view = ds::Scope {
+        t: l.t.clone(),
+        vdd: s.spec().vdd,
+        traces: (l.signals.iter())
+            .map(|x| ds::Trace {
+                name: x.name.clone(),
+                input: x.input,
+                v: x.v.clone(),
+                at: None,
+            })
+            .collect(),
+        ghosts: (s.before().into_iter())
+            .flat_map(|b| {
+                (b.signals.iter().filter(|x| !x.input)).map(|x| (b.t.clone(), x.v.clone()))
+            })
+            .collect(),
+    };
+    let look = ds::Look {
+        win,
+        band: p.pick.and_then(|k| l.mark(k)).map(|m| (m.t0, m.t1)),
+        ..Default::default()
+    };
+    drop(g);
+    super::png(
+        w,
+        h,
+        dpr,
+        &view.prims(&look, w, h, &chip_theme::COLORS, &EstMeasurer),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(name: &str) {
+        let mut g = lock(&STATE);
+        g.doc = Some(Doc {
+            ex: Some("inv".into()),
+            path: Path::new("/x/eda/1").join(name),
+            body: Body::Src(colored("module inv;\nendmodule")),
+        });
+    }
+
+    fn inv() {
+        let run = |i: u32, d: f64| {
+            json!({"at": [i], "t": [0, 0.1, 1],
+                   "signals": [{"name": "A", "input": true, "v": [0, 1.8, 1.8]},
+                               {"name": "Y", "v": [1.8, 1.8, 0]}],
+                   "measure": {"delay_fall_ps": d, "fall_ps": d},
+                   "marks": [{"kind": "delay_fall", "t0": 0.1, "t1": 0.1 + d / 1000.}]})
+        };
+        let ex: Example = serde_json::from_value(json!({
+            "id": "inv", "title": "反相器", "files": [{"name": "inv.v"}, {"name": "inv.sch"}],
+            "sweep": {"cell": "inv", "vdd": 1.8, "corner": "tt", "temp_c": 27,
+                "knobs": [{"key": "load", "name": "負載", "unit": "fF", "values": [5, 20, 50], "start": 0}],
+                "runs": [run(0, 30.), run(1, 90.)]}
+        }))
+        .unwrap();
+        lock(&STATE).full = vec![ex];
+        open("inv.v");
+    }
+
+    // mutation：撥了不換 → say、at 不對；換檔不收 → 打開電路圖還蓋著曲線；給 Natasha 的還是原始碼 → 她講錯東西
+    #[test]
+    fn 改數值_撥了馬上變_換檔就收起來_撥到哪留著() {
+        let _g = crate::test_global();
+        forget();
+        assert!(act2("sweep-on", 0., 0.)["sweep"].is_null());
+        inv();
+        assert_eq!(view()["sweep"], json!({ "on": false }));
+        assert!(png(300., 200., 1.).is_none());
+
+        let v = &act2("sweep-on", 0., 0.)["sweep"];
+        assert_eq!((&v["on"], &v["moved"]), (&json!(true), &json!(false)));
+        // 剛打開就放大到量的那段
+        assert_eq!(
+            (&v["near"], &v["rows"][0]["on"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(v["knobs"][0]["cells"], json!(["5 fF", "20 fF", "50 fF"]));
+        assert!(png(300., 200., 2.).unwrap().starts_with(b"\x89PNG"));
+
+        let v = &act2("sweep-set", 0., 1.)["sweep"];
+        assert_eq!(
+            (&v["knobs"][0]["at"], &v["moved"]),
+            (&json!(1), &json!(true))
+        );
+        assert!(v["say"].as_str().unwrap().contains("負載 5 fF → 20 fF"));
+        assert!(!v["rows"][0]["before"].is_null());
+        let told = seen(None, None).unwrap().text.unwrap();
+        assert!(told.contains("他現在撥到：負載 20 fF"), "{told}");
+
+        // 再點同一列看整段；沒有的列、旋鈕、格不動也不當
+        assert_eq!(act2("sweep-pick", 0., 0.)["sweep"]["near"], false);
+        assert_eq!(act2("sweep-pick", 9., 0.)["sweep"]["near"], false);
+        assert_eq!(act2("sweep-set", 9., 9.)["sweep"]["knobs"][0]["at"], 1);
+
+        // 沒算的組合：說一聲、沒有圖
+        let v = &act2("sweep-set", 0., 2.)["sweep"];
+        assert_eq!(v["say"], "這個組合沒有算，換一格看看");
+        assert!(png(300., 200., 1.).is_none());
+        act2("sweep-set", 0., 1.);
+
+        open("inv.sch");
+        assert_eq!(view()["sweep"], json!({ "on": false }));
+        // 換回來不會自己跳出來；再打開還在剛才那格
+        open("inv.v");
+        assert_eq!(view()["sweep"]["on"], false);
+        assert_eq!(act2("sweep-on", 0., 0.)["sweep"]["knobs"][0]["at"], 1);
+        assert_eq!(act2("sweep-reset", 0., 0.)["sweep"]["moved"], false);
+        assert_eq!(act2("sweep-off", 0., 0.)["sweep"]["on"], false);
+        let src = seen(None, None).unwrap().text.unwrap();
+        assert!(src.contains("module inv"), "{src}");
+        forget();
+        assert!(lock(&STATE).sweep.is_none());
+    }
+
+    fn act2(what: &str, a: f64, b: f64) -> Value {
+        super::super::act(what, a, b)
+    }
+}

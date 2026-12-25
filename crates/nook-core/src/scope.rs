@@ -79,7 +79,7 @@ pub const ROWS: [(&str, &str, &str); 6] = [
 ];
 
 impl Measure {
-    fn get(&self, key: &str) -> Option<f64> {
+    pub(crate) fn get(&self, key: &str) -> Option<f64> {
         match key {
             "rise" => self.rise_ps,
             "fall" => self.fall_ps,
@@ -131,7 +131,7 @@ impl Load {
     }
 
     /// 時間照順序、每條線的點數跟時間一樣多、都是正常的數字
-    fn sound(&self) -> bool {
+    pub(crate) fn sound(&self) -> bool {
         self.range().is_some()
             && self.t.iter().all(|t| t.is_finite())
             && self.t.windows(2).all(|w| w[0] < w[1])

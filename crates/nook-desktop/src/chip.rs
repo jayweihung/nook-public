@@ -17,6 +17,7 @@ mod sch;
 mod scope;
 mod sim;
 mod src;
+mod sweep;
 mod tabs;
 mod trig;
 
@@ -82,6 +83,7 @@ pub(crate) struct Chip {
     trig: trig::Panel,
     dec: decode::Panel,
     board: board::Panel,
+    sweep: sweep::Panel,
     /// 一顆晶片的旅程（#1148）
     jr: journey::Panel,
     /// 模擬結果、範例的檔在快取裡叫 wave.fst 這種名字：記下好認的標題（adder · Icarus · 12/19 21:43）
@@ -530,6 +532,7 @@ impl Root {
                 c.drag = None;
                 c.dirty = true;
                 c.about = false;
+                c.sweep.on = false;
                 c.cur = Some(d);
                 self.jr_look(cx);
             }
@@ -832,6 +835,7 @@ impl Root {
             && ev.keystroke.key == "c"
             && self.section == crate::Section::Chip
             && !self.chip.about
+            && self.sweeping().is_none()
             && matches!(self.chip.cur, Some(Doc::Src(_)))
             && !window.context_stack().iter().any(|c| c.contains("Input"))
         {
@@ -849,11 +853,14 @@ impl Root {
             return;
         }
         // 說明分頁：波形、版圖的鍵都不動，Esc 回主畫面
-        if self.chip.about {
+        if self.chip.about || self.sweeping().is_some() {
             if ev.keystroke.key != "escape" {
                 return;
             }
-            self.chip.about = false;
+            // 說明蓋在「改數值」上面：先收說明
+            if !std::mem::take(&mut self.chip.about) {
+                self.chip.sweep.on = false;
+            }
             cx.notify();
             cx.stop_propagation();
             return;
@@ -1197,7 +1204,9 @@ impl Root {
         let drill = self.drilling().filter(|_| !about);
         // 要他先猜的題：波形、板子、讀數都先蓋著
         let covered = drill.is_some_and(|d| d.covered(&self.chip.jr.study));
-        let bare = about || covered;
+        // 「改數值」拿整塊：主畫面的讀數、鈕、左欄都收起來
+        let sweep = self.sweeping().filter(|_| !about);
+        let bare = about || covered || sweep.is_some();
         let (info, hint, body) = match d {
             Doc::Wave(o) => (
                 {
@@ -1262,6 +1271,11 @@ impl Root {
         // 說明分頁不顯示主畫面的讀數和按鍵（那些鍵在說明分頁不動）
         let (info, hint) = if about {
             (None, "Tab 換分頁 · Esc 回到主畫面")
+        } else if sweep.is_some() {
+            (
+                None,
+                "點旋鈕的格子換數值 · 點一項量測放大到那段 · Tab 換分頁 · Esc 回到主畫面",
+            )
         } else if covered {
             (None, "Tab 換分頁")
         } else {
@@ -1277,7 +1291,7 @@ impl Root {
         let left = match d {
             _ if about && !matches!(d, Doc::Src(_)) => None,
             // 動手題的題目放這一邊
-            _ if drill.is_some() => None,
+            _ if drill.is_some() || sweep.is_some() => None,
             Doc::Wave(o) => Some(self.chip_tree(o, t, cx)),
             Doc::Gds(g) => Some(self.chip_layers(g, t, cx)),
             Doc::Scope(s) => Some(self.chip_measures(s, t, cx)),
@@ -1367,26 +1381,29 @@ impl Root {
                 Doc::Wave(o) if !bare => Some(self.chip_wave_buttons(o, cx)),
                 _ => None,
             })
-            .when(!about && matches!(d, Doc::Src(_)), |bar| {
-                bar.child(
-                    Button::new("chip-ask")
-                        .ghost()
-                        .small()
-                        .icon(Lucide::MessageCircle)
-                        .label("請 Natasha 解釋")
-                        .tooltip("點行號選一行（Shift＋點選一段）就講那附近，沒選講整個檔")
-                        .on_click(cx.listener(|r, _, _, cx| r.natasha_explain_chip(cx))),
-                )
-                .child(
-                    Button::new("chip-copy")
-                        .ghost()
-                        .small()
-                        .icon(Lucide::Copy)
-                        .label("複製")
-                        .tooltip(format!("複製選的行，沒選就整個檔（{}C）", crate::MOD))
-                        .on_click(cx.listener(|r, _, _, cx| r.chip_copy_src(cx))),
-                )
-            })
+            .when(
+                !about && sweep.is_none() && matches!(d, Doc::Src(_)),
+                |bar| {
+                    bar.child(
+                        Button::new("chip-ask")
+                            .ghost()
+                            .small()
+                            .icon(Lucide::MessageCircle)
+                            .label("請 Natasha 解釋")
+                            .tooltip("點行號選一行（Shift＋點選一段）就講那附近，沒選講整個檔")
+                            .on_click(cx.listener(|r, _, _, cx| r.natasha_explain_chip(cx))),
+                    )
+                    .child(
+                        Button::new("chip-copy")
+                            .ghost()
+                            .small()
+                            .icon(Lucide::Copy)
+                            .label("複製")
+                            .tooltip(format!("複製選的行，沒選就整個檔（{}C）", crate::MOD))
+                            .on_click(cx.listener(|r, _, _, cx| r.chip_copy_src(cx))),
+                    )
+                },
+            )
             .when(!bare && !matches!(d, Doc::Src(_)), |bar| {
                 bar.child(
                     Button::new("chip-out")
@@ -1421,6 +1438,8 @@ impl Root {
         };
         let body = if about {
             self.chip_about(d, t, cx)
+        } else if let Some(s) = sweep {
+            self.sweep_view(s, tight, t, cx)
         } else if covered {
             self.jr_cover(t, cx)
         } else {

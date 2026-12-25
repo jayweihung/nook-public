@@ -31,6 +31,7 @@ use qt_chart::render::Prim;
 use serde_json::{json, Value};
 
 mod play;
+mod sweep;
 
 use crate::{api, api_err, call, fail, guard, journey, lock, opt_string, string, text, LATE};
 
@@ -42,6 +43,7 @@ static STATE: Mutex<Chip> = Mutex::new(Chip {
     doc: None,
     note: None,
     play: None,
+    sweep: None,
 });
 /// 開一次檔加 1：下載到一半又點了別的，回來時對不上就丟掉
 static ROUND: AtomicU64 = AtomicU64::new(0);
@@ -61,6 +63,8 @@ struct Chip {
     note: Option<String>,
     /// 自己撥開關的那個範例（#1147）
     play: Option<play::Playing>,
+    /// 改數值馬上看的那個範例（#1147）
+    sweep: Option<sweep::Panel>,
 }
 
 struct Doc {
@@ -153,6 +157,7 @@ pub(crate) fn forget() {
     g.browse = None;
     g.full.clear();
     g.play = None;
+    g.sweep = None;
     g.doc = None;
     g.note = None;
 }
@@ -684,13 +689,18 @@ pub(crate) fn title_of(seen: &str) -> Option<String> {
 /// 電路圖、版圖手機還沒畫，內容照樣讀給她
 pub(crate) fn seen(lines: Option<Range<usize>>, pick: Option<Range<usize>>) -> Option<ChipAt> {
     let mut g = lock(&STATE);
-    let Chip { full, doc, .. } = &mut *g;
+    let Chip {
+        full, doc, sweep, ..
+    } = &mut *g;
     let d = doc.as_mut()?;
+    let sweep = sweep.as_ref().and_then(|p| p.over(d)).cloned();
     let file = d.path.file_name()?.to_string_lossy().into_owned();
     let id = d.ex.as_deref()?;
     let ex = full.iter().find(|e| e.id == id)?;
     let (mut line, mut selection, mut wave_at) = (None, None, None);
     let text = chip_text::with_note(Some(ex), false, None, |max| match &mut d.body {
+        // 蓋在檔上面：他看的是曲線
+        _ if sweep.is_some() => sweep.as_ref().map(|s| s.tell(max)),
         Body::Wave(o) => {
             wave_at = o.cursor.map(|c| cw::fmt_time(o.scale, c));
             let (win, c) = (o.win, o.cursor);
@@ -755,6 +765,7 @@ pub fn view() -> Value {
 }
 
 fn view_of(g: &mut Chip) -> Value {
+    sweep::settle(g);
     let note = g.note.take();
     let Some(d) = g.doc.as_ref() else {
         return json!({ "kind": "none", "note": note });
@@ -777,6 +788,7 @@ fn view_of(g: &mut Chip) -> Value {
         "steps": ex.map(steps_json),
         "labs": ex.is_some_and(|e| Drill::new(e, None).is_some()),
         "drill": ex.map(|e| journey::drill_view(&e.id, &name)),
+        "sweep": sweep::json(g.sweep.as_ref(), d, ex),
         "note": note,
     });
     match &d.body {
@@ -949,6 +961,10 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
         // 還在下載別步的也不要了：回清單後不會又被拉回去
         ROUND.fetch_add(1, Ordering::SeqCst);
         g.doc = None;
+        return view_of(&mut g);
+    }
+    if what.starts_with("sweep-") {
+        sweep::act(&mut g, what, a, b);
         return view_of(&mut g);
     }
     if what.starts_with("play-") {
@@ -1295,6 +1311,27 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipBoard<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipSweep<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    w: jdouble,
+    h: jdouble,
+    dpr: jdouble,
+) -> jbyteArray {
+    guard(
+        &mut env,
+        std::ptr::null_mut(),
+        |env| match std::panic::catch_unwind(|| sweep::png(w, h, dpr))
+            .ok()
+            .flatten()
+        {
+            Some(b) => Ok(env.byte_array_from_slice(&b)?.into_raw()),
+            None => Ok(std::ptr::null_mut()),
+        },
+    )
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipWave<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -1493,8 +1530,23 @@ b11 c
             assert!(x.p.got(&want, Ok(Got::Wave(p.to_owned()))));
             play::arrived(&mut g, was);
         };
+        // 第一次跑的時候去看原始碼了：跑完不拉回來，回波形再按「自己撥」就看得到
+        let wave = {
+            let mut g = lock(&STATE);
+            let d = g.doc.as_mut().unwrap();
+            let src = Body::Src(colored("module lamp;"));
+            let wave = (d.path.clone(), std::mem::replace(&mut d.body, src));
+            d.path = dir.join("lamp.v");
+            wave
+        };
         done(&new);
-        let v = view();
+        assert_eq!(view()["file"], "lamp.v");
+        {
+            let mut g = lock(&STATE);
+            let d = g.doc.as_mut().unwrap();
+            (d.path, d.body) = wave;
+        }
+        let v = act("play-on", 0., 0.);
         assert_eq!(
             (&v["play"]["on"], &v["file"]),
             (&json!(true), &json!("lamp_tb.vcd"))
@@ -1600,6 +1652,7 @@ b11 c
             }),
             note: None,
             play: None,
+            sweep: None,
         };
         let v = view();
         assert_eq!((&v["labs"], &v["drill"]), (&json!(true), &Value::Null));

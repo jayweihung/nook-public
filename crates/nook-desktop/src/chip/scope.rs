@@ -226,6 +226,7 @@ impl Root {
         let view = ds::Scope {
             t: l.t.clone(),
             vdd: s.spice.vdd,
+            ghosts: vec![],
             traces: (l.signals.iter().enumerate())
                 .map(|(i, x)| ds::Trace {
                     name: x.name.clone(),

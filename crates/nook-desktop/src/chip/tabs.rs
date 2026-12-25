@@ -25,6 +25,8 @@ pub(super) enum Tab {
     Fetch(String),
     /// 同一個範例的另一步：範例的 id、第幾個檔
     Step(String, usize),
+    /// 這個範例改數值看曲線（範例的 id）
+    Sweep(String),
     /// 這個範例的動手題（範例的 id）：題目在旁邊，波形、板子照樣看得到
     Labs(String),
 }
@@ -37,8 +39,10 @@ impl Root {
         // 開的是範例的檔：它有的每一步都放上來，不用回清單再點
         let steps = self.ex_step_tabs(d.path());
         let labs = (self.jr_has(d.path())).map(|id| ("動手題".into(), Tab::Labs(id)));
-        if steps.len() > 1 {
+        let sweep = (self.sweep_has(d.path())).map(|id| ("改數值".into(), Tab::Sweep(id)));
+        if steps.len() > 1 || sweep.is_some() {
             v.extend(steps);
+            v.extend(sweep);
             v.extend(labs);
             v.push(("說明".into(), Tab::About));
             return v;
@@ -91,6 +95,9 @@ impl Root {
     fn chip_tab_now(&self) -> Tab {
         match self.drilling() {
             _ if self.chip.about => Tab::About,
+            _ if self.sweeping().is_some() => {
+                Tab::Sweep(self.chip.sweep.ex().unwrap_or_default().into())
+            }
             Some(d) => Tab::Labs(d.ex.clone()),
             None => Tab::Main,
         }
@@ -100,6 +107,7 @@ impl Root {
         // 說明是蓋上去看一下，關掉還在原來那頁
         if tab != Tab::About {
             self.chip.jr.drill_on = false;
+            self.chip.sweep.on = false;
         }
         match tab {
             Tab::Main => self.chip.about = false,
@@ -115,6 +123,10 @@ impl Root {
             Tab::Step(id, file) => {
                 self.chip.about = false;
                 self.ex_open_file(&id, file, cx);
+            }
+            Tab::Sweep(id) => {
+                self.chip.about = false;
+                self.sweep_open(&id, cx);
             }
             Tab::Labs(id) => {
                 self.chip.about = false;

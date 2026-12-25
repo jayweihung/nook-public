@@ -189,6 +189,7 @@ pub(super) fn arrived(g: &mut Chip, was: Option<PathBuf>) {
     if !again && (was.is_some() || d.path != x.from)
         || d.ex.as_ref() != Some(&x.p.ex)
         || drilling(d)
+        || g.sweep.as_ref().is_some_and(|s| s.over(d).is_some())
     {
         return;
     }

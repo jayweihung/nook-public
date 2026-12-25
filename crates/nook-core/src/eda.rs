@@ -545,6 +545,9 @@ pub struct Example {
     /// 板子上的開關可以自己撥、再跑一次（#1147）；後端還沒有、這個範例不行是 None
     #[serde(deserialize_with = "lenient_one")]
     pub play: Option<crate::play::Spec>,
+    /// 負載、電阻這些可以一格一格撥、曲線馬上換（#1147）；沒有是 None
+    #[serde(deserialize_with = "lenient_one")]
+    pub sweep: Option<crate::sweep::Spec>,
     /// 動手題（#1147）；只有完整內容才有
     #[serde(deserialize_with = "lenient")]
     pub labs: Vec<crate::journey::Lab>,
@@ -554,6 +557,11 @@ impl Example {
     /// 可以自己撥開關的才有
     pub fn playable(&self) -> Option<&crate::play::Spec> {
         self.play.as_ref().filter(|p| p.ok())
+    }
+
+    /// 有先算好的曲線可以改數值看
+    pub fn sweepable(&self) -> Option<&crate::sweep::Spec> {
+        self.sweep.as_ref().filter(|s| s.ok())
     }
 
     /// `file` 這個波形的板子怎麼接：範例說好的那個檔，或自己撥的那幾次跑出來的（訊號名一樣）

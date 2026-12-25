@@ -688,6 +688,7 @@ impl Root {
                 .map(std::borrow::Cow::Borrowed)
         });
         at.text = with_note(x.as_deref(), true, sim, |max| match doc {
+            _ if self.sweeping().is_some() => self.sweeping().map(|s| s.tell(max)),
             super::Doc::Src(s) => Some(s.tell(&self.chip.src_scroll, max)),
             super::Doc::Wave(o) => o.tell((&at.design, &at.file), max),
             super::Doc::Gds(g) => Some(g.tell(max)),

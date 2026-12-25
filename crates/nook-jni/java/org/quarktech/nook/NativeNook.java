@@ -310,12 +310,15 @@ public final class NativeNook {
     /** 波形的操作（不連網）：zoom（a=x、b=倍數）、pan（a=往右拖）、full、tap（a=x、b=y）、scroll（a=列）、toggle（a=訊號 id）、
      *  edge（a=1 往後、0 往前）、close；會亮的板子：board-edge（同 edge）、board-play（a=1 是剛按播放；沒有下一步回的多 stop:true）、
      *  board-first、board-tap（a=x、b=y）；動手題：lab-go（a=第幾題）、lab-peek（先看波形）、lab-off、lab-look（停到那一刻）；
-     *  自己撥開關：play-on、play-off（回原來的波形）、play-run、play-more（多跑幾拍）、play-stop（不等了）、play-clear、play-remove（a=第幾次）。座標是 CSS 像素（dp）。回的同 chipView */
+     *  自己撥開關：play-on、play-off（回原來的波形）、play-run、play-more（多跑幾拍）、play-stop（不等了）、play-clear、play-remove（a=第幾次）；
+     *  改數值馬上看：sweep-on、sweep-off、sweep-set（a=第幾個旋鈕、b=第幾格）、sweep-pick（a=量測第幾列，再按一次看整段）、sweep-all、sweep-reset。座標是 CSS 像素（dp）。回的同 chipView */
     public static native String chipDo(String what, double a, double b);
     /** 自己撥開關：送出去、看跑到哪的一步（會連網、會等一下）：chipView 的 play.busy 是 true 就一直叫。回的同 chipView；沒有要做的是 {"stale":true} */
     public static native String chipPlay();
     /** 波形畫進 w×h（dp）、dpr 倍的 PNG；沒開波形是 null（不連網，但要一點時間） */
     public static native byte[] chipWave(double w, double h, double dpr);
+    /** 改數值的曲線畫進 w×h（dp）、dpr 倍的 PNG；沒開著、這個組合沒有算是 null（不連網，但要一點時間） */
+    public static native byte[] chipSweep(double w, double h, double dpr);
     /** 會亮的板子畫成 w 寬（dp）、dpr 倍的 PNG，多高看圖；這個檔接不出板子是 null（不連網，但要一點時間） */
     public static native byte[] chipBoard(double w, double dpr);
     /** 一顆晶片的旅程（#1148，會連網）：回的同 journeyView；{"error","login"} */
