@@ -285,9 +285,11 @@ public final class NativeNook {
      *  回的同 lessonView（hand、handIn 欄位）；{"error","login"} */
     public static native String lessonHand(String question);
     /** 晶片頁（#757、#854）範例清單，重拿（會連網，chipExFind、chipExPage 也是）：
-     *  {rev,old,q,source,total,sources:[{id,label,count}],sections:[{level,count,open,loading,more,items:[{id,title,story,meta,has}]}],note}；{"error","login"}。
+     *  {rev,old,q,source,total,sources:[{id,label,count}],route,path:[同 items，多 {no,goal,labs:{say,done,next,again}}],sections:[{level,count,open,loading,more,items:[{id,title,story,meta,has}]}],note}；{"error","login"}。
      *  old 是還有更新前的；rev 比手上小的是晚到的舊樣子，丟掉 */
     public static native String chipExamples();
+    /** 照順序學每個做到哪（連網），回的同 chipExamples；清單正在換的時候是 {"error"}，下次拿清單就有 */
+    public static native String chipMine();
     /** 搜尋、換來源（source 空的是全部）；回的同 chipExamples */
     public static native String chipExFind(String q, String source);
     /** 按一級的標題：開或收，不連網；多一個 load，true 要接著叫 chipExPage */
@@ -302,9 +304,12 @@ public final class NativeNook {
     /** 同上，照設計名和檔名開；time、sig 是波形要指到的時間和訊號（null 是沒說） */
     public static native String chipOpenAt(String design, String file, String time, String sig);
     /** 開範例 id 的動手題（會連網、讀檔）：lab 是指定哪一題，null 是從上次那題接。回的同 chipView，drill 是
-     *  {ex,place,covered,cover,lab（同 journeyView 的 labs，多 code）,settled,look,ask,wiki:{slug,title},prev:{at,lab,here},next}；
+     *  {ex,place,covered,curve（看的是曲線，畫面在 sweep）,words:{cover,peek,open,look,ask} 那幾個鈕的字,lab（同 journeyView 的 labs，多 code）,
+     *  settled,look,ask,source 參考資料網址,wiki:{slug,title},prev:{at,lab,here},next}；
      *  here 是不用另外打開檔，用 chipDo("lab-go") 換題就好。答題用 journeyAnswer，答完叫 chipDo("lab-look") */
     public static native String chipLabs(String id, String lab);
+    /** 「今天再考」：同 chipLabs，從到期的那題開始、之前答的不算 */
+    public static native String chipAgain(String id);
     /** 晶片頁現在的樣子（不連網）：kind 是 none、wave、src、later，欄位見 nook-jni chip.rs 的 view_of */
     public static native String chipView();
     /** 波形的操作（不連網）：zoom（a=x、b=倍數）、pan（a=往右拖）、full、tap（a=x、b=y）、scroll（a=列）、toggle（a=訊號 id）、

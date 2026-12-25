@@ -853,7 +853,7 @@ impl Root {
             return;
         }
         // 說明分頁：波形、版圖的鍵都不動，Esc 回主畫面
-        if self.chip.about || self.sweeping().is_some() {
+        if self.chip.about || self.chip.sweep.on && self.sweeping().is_some() {
             if ev.keystroke.key != "escape" {
                 return;
             }
@@ -1439,9 +1439,10 @@ impl Root {
         let body = if about {
             self.chip_about(d, t, cx)
         } else if let Some(s) = sweep {
-            self.sweep_view(s, tight, t, cx)
-        } else if covered {
-            self.jr_cover(t, cx)
+            // 題目佔了一邊：曲線在上、旋鈕在下
+            self.sweep_view(s, tight || drill.is_some(), t, cx)
+        } else if let Some(d) = drill.filter(|_| covered) {
+            self.jr_cover(d, t, cx)
         } else {
             body
         };

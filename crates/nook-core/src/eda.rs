@@ -4,6 +4,7 @@
 //! 範例（#687）：後端固定的教學案例，檔案鏡像在本站；一個案例的檔下載到同一個資料夾，核過 sha256 再打開。
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -530,7 +531,7 @@ pub struct Example {
     /// 已登記在 /eda/designs 的設計名：有才能送模擬
     pub design: Option<String>,
     /// 後端分好的四步（#782），鍵是 STEPS 的 key；舊後端沒給就照副檔名自己分
-    pub steps: std::collections::HashMap<String, StepInfo>,
+    pub steps: HashMap<String, StepInfo>,
     /// 來源集（#854）：builtin（內建）、custom（格自己寫的）、或收進來的設計集（tinytapeout…）；舊後端沒有＝內建
     pub source_set: String,
     /// 原作者
@@ -562,6 +563,39 @@ pub struct Example {
 pub struct PathStep {
     pub no: usize,
     pub goal: String,
+    /// 他自己做到哪；只有 [`Client::eda_path_labs`] 拿的有
+    #[serde(deserialize_with = "lenient_one")]
+    pub labs: Option<PathLabs>,
+}
+
+/// 這一站的動手題：共幾題、答對幾題、今天該再考哪幾題
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct PathLabs {
+    pub total: usize,
+    pub right: usize,
+    #[serde(deserialize_with = "lenient")]
+    pub again: Vec<String>,
+}
+
+impl PathLabs {
+    pub fn done(&self) -> bool {
+        self.total > 0 && self.right >= self.total
+    }
+
+    pub fn say(&self) -> String {
+        let (total, right) = (self.total, self.right);
+        match right {
+            _ if self.done() => format!("{total} 題都對了"),
+            0 => format!("動手題 {total} 題"),
+            _ => format!("做對 {right}／{total}"),
+        }
+    }
+
+    /// 答過的隔幾天再考：今天到期的有幾題
+    pub fn say_again(&self) -> Option<String> {
+        (!self.again.is_empty()).then(|| format!("今天再考 {} 題", self.again.len()))
+    }
 }
 
 impl Example {
@@ -875,7 +909,7 @@ impl Credit {
 }
 
 /// 原網址只放 https、有主機名、沒有空白和控制字元的；其他不給點
-fn web_link(u: &str) -> Option<String> {
+pub(crate) fn web_link(u: &str) -> Option<String> {
     let u = u.trim();
     let rest = u.strip_prefix("https://")?;
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -1004,6 +1038,8 @@ pub struct ExBrowse {
     pub sources: Vec<(String, usize)>,
     /// 學習路線，照順序；畫的時候用 [`Self::route`]
     path: Vec<Example>,
+    /// 路線上每個做到哪（照 id）：跟著人走，不存本機；還沒拿到是空的
+    labs: HashMap<String, PathLabs>,
     /// 換搜尋、來源、重新整理加一：晚回來的舊結果對不上就丟
     pub gen: u64,
     /// 按過標題後記住開著哪幾級（沒按過：有學習路線就都收著，沒有才打開第一個有範例的；搜尋時有結果的全打開）
@@ -1053,6 +1089,7 @@ impl ExBrowse {
         }
         *self = ExBrowse {
             gen: self.gen,
+            labs: std::mem::take(&mut self.labs),
             behind: true,
             ..last
         };
@@ -1082,10 +1119,9 @@ impl ExBrowse {
         }
         let search = !self.q.is_empty();
         let routed = !self.route().is_empty();
-        let mut have: std::collections::HashMap<String, Vec<Example>> =
-            (self.sections.take().into_iter().flatten())
-                .map(|s| (s.level, s.items))
-                .collect();
+        let mut have: HashMap<String, Vec<Example>> = (self.sections.take().into_iter().flatten())
+            .map(|s| (s.level, s.items))
+            .collect();
         let mut first = true;
         let sections: Vec<ExSection> = (page.levels.iter())
             .map(|l| {
@@ -1201,6 +1237,45 @@ impl ExBrowse {
         } else {
             &[]
         }
+    }
+
+    pub fn got_labs(&mut self, labs: HashMap<String, PathLabs>) {
+        self.labs = labs;
+    }
+
+    /// 路線上的 `id` 做到哪；沒有動手題、還沒拿到是 None
+    pub fn labs(&self, id: &str) -> Option<&PathLabs> {
+        self.labs.get(id).filter(|l| l.total > 0)
+    }
+
+    /// 路線上每個的進度；有哪個沒有就不算（不然「做完幾個」「接著學哪個」會說錯）
+    fn route_labs(&self) -> Option<Vec<&PathLabs>> {
+        let l: Vec<_> = (self.route().iter())
+            .map(|x| self.labs(&x.id))
+            .collect::<Option<_>>()?;
+        (!l.is_empty()).then_some(l)
+    }
+
+    /// 「照順序學」那塊的標題
+    pub fn route_title(&self) -> String {
+        let done = self.route_labs().map(|l| {
+            let n = l.iter().filter(|l| l.done()).count();
+            format!(" · 做完 {n}／{}", l.len())
+        });
+        format!("照順序學{}", done.unwrap_or_default())
+    }
+
+    /// 接下來學哪一個、旁邊寫什麼：第一個還沒全對的；全做完是 None。後面的照樣可以先點
+    pub fn next_up(&self) -> Option<(&str, &'static str)> {
+        let l = self.route_labs()?;
+        let at = l.iter().position(|l| !l.done())?;
+        let fresh = l.iter().all(|l| l.right == 0);
+        let say = if fresh {
+            "從這裡開始"
+        } else {
+            "接著學"
+        };
+        Some((&self.route()[at].id, say))
     }
 
     /// 已拿到的範例
@@ -2156,6 +2231,16 @@ impl Client {
         Ok(page)
     }
 
+    /// 學習路線上每個範例的動手題做到哪。跟清單分開拿：清單不用等它，也不存本機
+    pub fn eda_path_labs(&self) -> Result<HashMap<String, PathLabs>> {
+        let query = ["path", "mine"].map(|k| (k, "1".to_owned()));
+        let query = [&[("fields", "summary".to_owned())], &query[..]].concat();
+        let got = self.get_json::<Examples>("/api/v1/eda/examples", &query)?;
+        Ok((got.examples.into_iter())
+            .filter_map(|x| Some((x.id, x.path?.labs?)))
+            .collect())
+    }
+
     /// 一次把 `b` 的各級個數、打開的那幾級第一頁拿完，缺一頁就整個不算；給 [`Client::last`] 用
     pub fn eda_examples_fill(&self, b: &mut ExBrowse) -> Result<()> {
         let gen = b.gen;
@@ -2814,6 +2899,7 @@ mod tests {
             path: Some(PathStep {
                 no,
                 goal: "會數數".into(),
+                labs: None,
             }),
             ..Default::default()
         };
@@ -2840,6 +2926,73 @@ mod tests {
         assert!(b.set("", None));
         assert!(b.got_head(b.gen, head(None)).is_empty());
         assert_eq!(b.route().len(), 2);
+    }
+
+    // mutation：缺一個也算「做完幾個」、下一個挑到做完的、搜尋時還寫、換成上次存的就把進度弄丟 → 紅
+    #[test]
+    fn 範例清單_照順序學做到哪() {
+        let step = |no| Example {
+            id: format!("p{no}"),
+            path: Some(PathStep {
+                no,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let labs = |l: &[(usize, usize, usize)]| {
+            (l.iter().enumerate())
+                .map(|(i, &(right, total, again))| {
+                    let l = PathLabs {
+                        total,
+                        right,
+                        again: vec!["q1".into(); again],
+                    };
+                    (format!("p{}", i + 1), l)
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        let head = || ExPage {
+            path: Some(vec![step(1), step(2), step(3)]),
+            ..page(&[("入門", 3)], &[("builtin", 3)], vec![])
+        };
+        let mut b = ExBrowse::default();
+        assert!(b.set("", None));
+        b.got_head(b.gen, head());
+        // 還沒拿到、有一個沒有題：只寫自己的
+        assert_eq!((b.route_title().as_str(), b.next_up()), ("照順序學", None));
+        b.got_labs(labs(&[(3, 3, 0), (1, 3, 0), (0, 0, 0)]));
+        assert_eq!((b.route_title().as_str(), b.next_up()), ("照順序學", None));
+        assert_eq!(b.labs("p2").unwrap().say(), "做對 1／3");
+        assert!(b.labs("p3").is_none());
+
+        b.got_labs(labs(&[(0, 3, 0), (0, 3, 0), (0, 3, 0)]));
+        assert_eq!(b.route_title(), "照順序學 · 做完 0／3");
+        assert_eq!(b.next_up(), Some(("p1", "從這裡開始")));
+        assert_eq!(b.labs("p1").unwrap().say(), "動手題 3 題");
+        // 跳著做：做完的算，下一個還是最前面沒做完的
+        b.got_labs(labs(&[(3, 3, 1), (2, 3, 0), (3, 3, 0)]));
+        assert_eq!(b.route_title(), "照順序學 · 做完 2／3");
+        assert_eq!(b.next_up(), Some(("p2", "接著學")));
+        let l = b.labs("p1").unwrap();
+        assert_eq!(
+            (l.say(), l.say_again().unwrap()),
+            ("3 題都對了".into(), "今天再考 1 題".into())
+        );
+        b.got_labs(labs(&[(3, 3, 0), (3, 3, 0), (3, 3, 0)]));
+        assert_eq!(b.next_up(), None);
+        // 重新整理、換成新清單都留著；搜尋時不寫
+        b.renew();
+        b.got_head(b.gen, head());
+        assert_eq!(b.route_title(), "照順序學 · 做完 3／3");
+        let last = b.clone();
+        b.reset();
+        assert!(b.put_last(ExBrowse {
+            labs: HashMap::new(),
+            ..last
+        }));
+        assert_eq!(b.route_title(), "照順序學 · 做完 3／3");
+        assert!(b.set("alu", None));
+        assert_eq!((b.route_title().as_str(), b.next_up()), ("照順序學", None));
     }
 
     // mutation：舊的 gen 沒丟、offset 對不上照樣接、拿到 0 個還一直說有更多、搜尋時沒全打開 → 紅

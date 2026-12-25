@@ -1937,6 +1937,25 @@ pub(crate) mod tests {
         );
     }
 
+    /// 進度跟著人走：不存本機；舊後端不認 mine、那幾格沒有或壞的，就當還沒有
+    #[test]
+    fn 照順序學的進度() {
+        let one = r#"{"examples":[{"id":"a","path":{"no":1,"goal":"甲","labs":{"total":3,"right":2,"again":["q3",5]}}},{"id":"b","path":{"no":2,"goal":"乙"}},{"id":"c","path":{"no":3,"labs":7}},{"id":"d"}]}"#;
+        let (base, h) = serve_many(vec![reply("200 OK", "", one.as_bytes())]);
+        let c = client(&base);
+        let got = c.eda_path_labs().unwrap();
+        assert_eq!(got.keys().collect::<Vec<_>>(), ["a"]);
+        assert_eq!((got["a"].total, got["a"].right), (3, 2));
+        assert_eq!(got["a"].again, ["q3"]);
+        let heads = h.join().unwrap();
+        assert!(
+            heads[0].starts_with("get /api/v1/eda/examples?fields=summary&path=1&mine=1 "),
+            "{}",
+            heads[0]
+        );
+        assert!(c.last().eda_path_labs().is_err());
+    }
+
     /// #854：新後端照它給的；舊後端（沒有 total）在本機篩。帶的參數照順序，搜尋字截 100 字；詳情 id 先核
     #[test]
     fn 範例清單_分頁和詳情() {

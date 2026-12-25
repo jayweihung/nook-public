@@ -32,22 +32,48 @@ impl Root {
         x.sweepable().map(|_| x.id.clone())
     }
 
-    /// 「改數值」開著、開的檔也是那個範例的
+    /// 畫面上是可以撥的曲線：「改數值」開著，或動手題看的是曲線（沒蓋著）；開的檔也是那個範例的
     pub(super) fn sweeping(&self) -> Option<&Sweep> {
         let p = &self.chip.sweep;
-        let (id, s) = p.now.as_ref().filter(|_| p.on)?;
+        let study = &self.chip.jr.study;
+        let lab = || {
+            let d = self.drilling()?;
+            (d.lab()?.curve() && !d.covered(study)).then_some(())
+        };
+        let (id, s) = p.now.as_ref()?;
+        p.on.then_some(()).or_else(lab)?;
         (self.ex_of(self.chip.cur.as_ref()?.path())?.id == *id).then_some(s)
     }
 
     pub(super) fn sweep_open(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.chip.sweep.on = self.sweep_get(id).is_some();
+        cx.notify();
+    }
+
+    /// 這個範例的曲線：沒拿過就從一開始那組來
+    fn sweep_get(&mut self, id: &str) -> Option<&mut Sweep> {
         if self.chip.sweep.ex() != Some(id) {
-            let new = (self.chip.ex.get(id)).and_then(|x| Sweep::new(x.sweepable()?.clone()));
-            let Some(s) = new else { return };
+            let s = (self.chip.ex.get(id)).and_then(|x| Sweep::new(x.sweepable()?.clone()))?;
             self.chip.sweep.pick = s.first();
             self.chip.sweep.now = Some((id.to_owned(), s));
         }
-        self.chip.sweep.on = true;
-        cx.notify();
+        self.chip.sweep.now.as_mut().map(|n| &mut n.1)
+    }
+
+    /// 動手題的曲線：答完了擺到那一組；還沒答又是剛換過來的（`fresh`）擺在題目說的原本那組，不留別題的答案
+    pub(super) fn sweep_lab(&mut self, fresh: bool) {
+        let j = &self.chip.jr;
+        let Some(d) = j.drill.as_ref().filter(|_| j.drill_on) else {
+            return;
+        };
+        let Some(turn) = d.turn(&j.study).filter(|c| fresh || c.to.is_some()) else {
+            return;
+        };
+        let Some(s) = self.sweep_get(&turn.ex) else {
+            return;
+        };
+        s.show(turn.from.as_deref(), turn.to.as_deref());
+        self.chip.sweep.pick = s.pick(&turn.row);
     }
 
     fn sweep_do(&mut self, f: impl FnOnce(&mut Sweep), cx: &mut Context<Self>) {
@@ -181,6 +207,8 @@ impl Root {
         t: &Tokens,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // 在做題：題目那欄自己有「請 Natasha 講」
+        let lab = self.drilling().is_some();
         let side = (div().id("sweep-side"))
             .flex()
             .flex_col()
@@ -194,7 +222,7 @@ impl Root {
                 )),
             );
         let keys = (div().flex().flex_wrap().gap(px(8.)))
-            .child(
+            .children((!lab).then(|| {
                 Button::new("sweep-ask")
                     .primary()
                     .small()
@@ -204,8 +232,8 @@ impl Root {
                         if let Some(ask) = r.sweeping().map(|s| s.ask(r.chip.sweep.pick)) {
                             r.natasha_ask_chip(ask, cx);
                         }
-                    })),
-            )
+                    }))
+            }))
             .child(
                 Button::new("sweep-reset")
                     .ghost()

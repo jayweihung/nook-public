@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use super::tabs::Tab;
 use crate::theme::{px, tx, Tokens};
+use crate::wiki::today;
 use crate::{late, ui, Root};
 use nook_core::spot::InChip;
 
@@ -45,6 +46,12 @@ pub(crate) struct Examples {
     typed: u64,
     /// 點開的那個（左欄標起來）
     pick: Option<String>,
+    /// 那個是在底下各級點的（不是「照順序學」）：兩邊都有時展開在點的地方
+    low: bool,
+    /// 點了哪個範例的「今天再考」：檔拿到後直接開那一題
+    drill: Option<String>,
+    /// 哪一天拿的「做到第幾個」；答了題就清掉，下次畫再拿。沒拿成當天不再問，按「重新整理」再拿
+    labs_day: Option<i64>,
     /// 從範例打開過的檔 → 是哪個範例：說明、Natasha 的對話串都照現在開的檔找，從「開過的」、「返回」點回來也認得。
     /// 不照 pick：點了別的範例下載失敗時，pick 換了但畫面還是原來的檔
     shown: HashMap<PathBuf, String>,
@@ -135,6 +142,42 @@ impl Root {
         if e.browse.sections.is_none() && !e.loading && e.note.is_none() && self.api.is_some() {
             self.ex_load(cx);
         }
+        let e = &self.chip.ex;
+        if !e.browse.route().is_empty() && e.labs_day != Some(today()) {
+            self.ex_load_labs(cx);
+        }
+    }
+
+    /// 答了一題：「做到第幾個」要重拿
+    pub(super) fn ex_labs_changed(&mut self) {
+        self.chip.ex.labs_day = None;
+    }
+
+    /// 照順序學每個做到哪；拿不到就不寫，不吵
+    fn ex_load_labs(&mut self, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        self.chip.ex.labs_day = Some(today());
+        let n = self.wait("ex-labs", cx);
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = (cx.background_executor())
+                .spawn(async move { a.eda_path_labs() })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if let (true, true, Ok(l)) = (r.same_api(&api), r.newest("ex-labs", n), got) {
+                    r.chip.ex.browse.got_labs(l);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 清單、卡片上點了一個範例：`low` 是在底下各級點的，`drill` 是要接著做到期的動手題
+    fn ex_click(&mut self, x: Example, low: bool, drill: bool, cx: &mut Context<Self>) {
+        self.chip.ex.low = low;
+        self.chip.ex.drill = drill.then(|| x.id.clone());
+        self.ex_open(x, None, cx);
     }
 
     /// 搜尋框改了：停 TYPE_MS 沒再打才搜
@@ -175,6 +218,7 @@ impl Root {
         } else {
             self.chip.ex.browse.reset();
         }
+        self.ex_labs_changed();
         self.ex_load_head(cx);
     }
 
@@ -438,7 +482,13 @@ impl Root {
                         r.ex_pick_design(&ex, cx);
                         r.chip.titles.insert(p.clone(), ex.title.clone().into());
                         r.chip.ex.full.insert(id.clone(), ex);
-                        r.chip.ex.shown.insert(p.clone(), id);
+                        r.chip.ex.shown.insert(p.clone(), id.clone());
+                        if r.chip.ex.drill.take().is_some_and(|d| d == id) {
+                            let again = r.chip.ex.browse.labs(&id).map(|l| l.again.clone());
+                            if r.jr_again(&id, &again.unwrap_or_default(), cx) {
+                                return;
+                            }
+                        }
                         r.chip.goto = at.map(|x| (p.clone(), x));
                         r.chip_open(p, cx);
                     }
@@ -607,7 +657,7 @@ impl Root {
         // 照順序學放最前面，各級收在底下
         let route = e.browse.route();
         if !route.is_empty() {
-            col = col.child(div().pt(px(4.)).child(small("照順序學".into())));
+            col = col.child(div().pt(px(4.)).child(small(e.browse.route_title())));
             for x in route {
                 col = col.child(self.ex_item(x, true, t, cx));
             }
@@ -738,6 +788,7 @@ impl Root {
         let level = |name: String, items: &[Example], cx: &mut Context<Self>| {
             let cards = items.iter().map(|x| {
                 let x0 = x.clone();
+                let low = x.path.is_none();
                 let (title, say) = match &x.path {
                     Some(p) => (format!("{}　{}", p.no, x.title), &p.goal),
                     None => (x.title.clone(), &x.story),
@@ -755,12 +806,13 @@ impl Root {
                     .gap(px(6.))
                     .child(div().font_weight(FontWeight::MEDIUM).child(title))
                     .children((!say.is_empty()).then(|| muted(say.clone()).line_clamp(3)))
+                    .children((!low).then(|| self.ex_labs(x, true, t, cx)).flatten())
                     .when(e.fetching.as_ref() == Some(&x.id), |d| {
                         d.child(self.ex_waiting(t, cx))
                     })
                     .when(!busy, |d| {
                         d.cursor_pointer().hover(|d| d.bg(rgb(t.hover))).on_click(
-                            cx.listener(move |r, _, _, cx| r.ex_open(x0.clone(), None, cx)),
+                            cx.listener(move |r, _, _, cx| r.ex_click(x0.clone(), low, false, cx)),
                         )
                     })
             });
@@ -776,7 +828,7 @@ impl Root {
             .map(|s| level(s.level.clone(), &s.items, cx))
             .collect::<Vec<_>>();
         if list.is_empty() {
-            list.push(level("照順序學，學完會什麼".into(), route, cx));
+            list.push(level(e.browse.route_title(), route, cx));
         }
         Some(
             div()
@@ -819,12 +871,68 @@ impl Root {
         }
     }
 
+    /// 照順序學的一個做到哪：全對打勾、接著學哪個、做對幾題；到期的「今天再考」點了直接開那一題。
+    /// `card` 是右邊的卡片（寫得下整句），不然是左欄那一列的最右邊
+    fn ex_labs(
+        &self,
+        x: &Example,
+        card: bool,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let e = &self.chip.ex;
+        let l = e.browse.labs(&x.id)?;
+        let next = (e.browse.next_up()).and_then(|(id, say)| (id == x.id).then_some(say));
+        let busy = e.fetching.is_some() || self.chip.loading;
+        let again = l.say_again().map(|say| {
+            let x = x.clone();
+            Button::new(SharedString::from(format!("ex-again-{card}-{}", x.id)))
+                .link()
+                .xsmall()
+                .label(say)
+                .disabled(busy)
+                .on_click(cx.listener(move |r, _, _, cx| {
+                    cx.stop_propagation();
+                    r.ex_click(x.clone(), false, true, cx)
+                }))
+        });
+        // 左欄窄：只寫做到一半的
+        let half = next.is_none() && !l.done() && again.is_none() && l.right > 0;
+        let say = (card || half).then(|| l.say());
+        let row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .text_size(tx(12.))
+            .text_color(rgb(t.muted))
+            .children(
+                l.done()
+                    .then(|| Icon::new(Lucide::Check).size(px(14.)).text_color(rgb(t.ok))),
+            )
+            .children(next.map(|s| {
+                div()
+                    .text_color(rgb(t.accent))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(s)
+            }))
+            .children(say)
+            .children(again);
+        Some(row.into_any_element())
+    }
+
     /// 一個範例：標題一列；下載中底下寫一行（說明在「說明」分頁，見 ex_card）
     fn ex_item(&self, x: &Example, route: bool, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let e = &self.chip.ex;
-        // 路線上有的，底下那級又列到時只當一列，不再展開一份
+        // 路線和底下那級都列到時只展開一份，在點的那邊
+        let here = |l: &[Example]| l.iter().any(|p| p.id == x.id);
         let on = e.pick.as_deref() == Some(x.id.as_str())
-            && (route || !e.browse.route().iter().any(|p| p.id == x.id));
+            && if route {
+                let sections = e.browse.sections.iter().flatten();
+                !e.low || !sections.filter(|s| s.open).any(|s| here(&s.items))
+            } else {
+                e.low || !here(e.browse.route())
+            };
         let title = match x.path.as_ref().filter(|_| route) {
             Some(p) => format!("{}　{}", p.no, x.title),
             None => x.title.clone(),
@@ -832,7 +940,7 @@ impl Root {
         // 點開的那個用完整內容（五步要檔名）
         let x = if on { e.get(&x.id).unwrap_or(x) } else { x };
         let busy = e.fetching.is_some() || self.chip.loading;
-        let x0 = x.clone();
+        let (x0, x1) = (x.clone(), x.clone());
         let row = div()
             .id(SharedString::from(format!("chip-example-{route}-{}", x.id)))
             .px(px(8.))
@@ -849,10 +957,15 @@ impl Root {
                 }
             })
             .when(!busy, |d| {
-                d.cursor_pointer()
-                    .on_click(cx.listener(move |r, _, _, cx| r.ex_open(x0.clone(), None, cx)))
+                d.cursor_pointer().on_click(
+                    cx.listener(move |r, _, _, cx| r.ex_click(x0.clone(), !route, false, cx)),
+                )
             })
-            .child(title);
+            .flex()
+            .items_start()
+            .gap(px(6.))
+            .child(div().flex_1().min_w_0().child(title))
+            .children(route.then(|| self.ex_labs(&x1, false, t, cx)).flatten());
         let fetching = on && e.fetching.as_deref() == Some(x.id.as_str());
         if !on && !fetching {
             return row.into_any_element();

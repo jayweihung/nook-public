@@ -17,7 +17,7 @@ use nook_core::flow::{Knobs, Shape, Stages};
 use nook_core::gds::{Layout, Rect};
 use nook_core::journey::{
     maze_line, not_sent, number, place_done, place_how, Answer, Drill, Game, Lab, Look, Study,
-    Verdict, COVER, EXAMPLE, MAZE_HOW, NOT_NUMBER,
+    Turn, Verdict, EXAMPLE, MAZE_HOW, NOT_NUMBER,
 };
 use nook_core::natasha::{ChipAt, NO_FILE};
 use nook_draw::chip_theme;
@@ -180,6 +180,11 @@ pub(crate) fn drill(ex: &Example, lab: Option<&str>) -> Option<String> {
     Some(g.drill.as_ref()?.lab()?.wave.clone())
 }
 
+/// 「今天再考」：這幾題之前答的不算，重新答
+pub(crate) fn redo(labs: &[String]) {
+    lock(&STATE).study.redo(labs);
+}
+
 /// 動手題的操作：lab-go（a＝第幾題）、lab-peek（先看波形）、lab-off（回一般的波形）
 pub(crate) fn drill_do(what: &str, a: f64) {
     let mut g = lock(&STATE);
@@ -194,6 +199,12 @@ pub(crate) fn drill_do(what: &str, a: f64) {
         ("lab-off", _) => g.drill_on = false,
         _ => {}
     }
+}
+
+/// 動手題看的是曲線：要擺成什麼樣
+pub(crate) fn drill_curve() -> Option<Turn> {
+    let g = lock(&STATE);
+    (g.drill.as_ref().filter(|_| g.drill_on))?.turn(&g.study)
 }
 
 /// 答完了要看的那一刻
@@ -217,10 +228,13 @@ pub(crate) fn drill_view(ex: &str, file: &str) -> Value {
         let (i, l) = i.and_then(|i| Some((i, d.labs.get(i)?)))?;
         Some(json!({"at": i, "lab": l.id, "here": l.wave == file}))
     };
+    let (w, settled) = (d.words(), s.settled(&l.id));
     json!({
-        "ex": ex, "place": d.place(), "covered": d.covered(s), "cover": COVER,
+        "ex": ex, "place": d.place(), "covered": d.covered(s), "curve": l.curve(),
+        "words": {"cover": w.cover, "peek": w.peek, "open": w.open, "look": w.look, "ask": w.ask},
         "lab": lab_json(s, l, s.all.own().contains(&l.id.as_str())),
-        "settled": s.settled(&l.id), "look": d.look(s).is_some(), "ask": d.ask(s),
+        "settled": settled, "look": d.look(s).is_some() || (l.curve() && settled), "ask": d.ask(s),
+        "source": l.link().filter(|_| settled),
         "wiki": (!l.wiki.is_empty()).then(|| json!({"slug": l.wiki, "title": l.wiki_title()})),
         "prev": to(d.at.checked_sub(1)), "next": to(Some(d.at + 1)),
     })

@@ -9,7 +9,7 @@ use gpui_kit::{Entity, Subscription};
 use nook_core::api::Client;
 use nook_core::journey::{
     maze_line, not_sent, number, place_done, place_how, Answer, Drill, Game, Lab, Station, Study,
-    COVER, EXAMPLE, MAZE_HOW, NOT_NUMBER,
+    EXAMPLE, MAZE_HOW, NOT_NUMBER,
 };
 use nook_draw::play::{Maze, Placing, PLACE_GOAL};
 
@@ -26,7 +26,7 @@ const TWO_W: f32 = 1040.;
 pub(super) struct Panel {
     pub(super) study: Study,
     /// 範例的動手題（#1147）做到哪；`drill_on` 是分頁開著，切走再回來從原來那題接
-    drill: Option<Drill>,
+    pub(super) drill: Option<Drill>,
     pub(super) drill_on: bool,
     /// 從十二站開範例的動手題：正在拿、拿不到的原因
     own: Option<SharedString>,
@@ -225,6 +225,8 @@ impl Root {
                 match got {
                     Ok(v) => {
                         j.study.got(n, &lab, a, v);
+                        r.ex_labs_changed();
+                        let j = &mut r.chip.jr;
                         j.drill_scroll.scroll_to_bottom();
                         r.jr_look(cx);
                     }
@@ -649,14 +651,12 @@ impl Root {
         Some(Drill::new(self.ex_of(path)?, None)?.ex)
     }
 
-    /// 動手題開著、畫面上就是它要看的那個波形
+    /// 動手題開著、畫面上就是它要看的那個檔（波形，或曲線蓋在上面的那個）
     pub(super) fn drilling(&self) -> Option<&Drill> {
         let j = &self.chip.jr;
         let d = j.drill.as_ref().filter(|_| j.drill_on)?;
-        let Some(Doc::Wave(o)) = &self.chip.cur else {
-            return None;
-        };
-        let here = self.ex_of(&o.path)?.id == d.ex && file_name(&o.path) == d.lab()?.wave;
+        let path = self.chip.cur.as_ref()?.path();
+        let here = self.ex_of(path)?.id == d.ex && file_name(path) == d.lab()?.wave;
         here.then_some(d)
     }
 
@@ -671,12 +671,21 @@ impl Root {
         }
         j.drill_on = j.drill.is_some();
         j.drill_scroll.set_offset(Default::default());
+        self.chip.sweep.on = false;
         self.jr_drill_wave(cx);
     }
 
-    /// 這一題要看的波形：開著就跳到那一刻（答完了的），沒開就打開
+    /// 「今天再考」：`labs` 這幾題重新答，從第一題開始；這個範例沒有動手題回 false
+    pub(super) fn jr_again(&mut self, ex: &str, labs: &[String], cx: &mut Context<Self>) -> bool {
+        self.chip.jr.study.redo(labs);
+        self.jr_drill(ex, labs.first().map(String::as_str), cx);
+        self.chip.jr.drill_on
+    }
+
+    /// 這一題要看的波形、曲線：開著就跳到那一刻、那一組（答完了的），沒開就打開
     fn jr_drill_wave(&mut self, cx: &mut Context<Self>) {
         cx.notify();
+        self.sweep_lab(true);
         if self.drilling().is_some() {
             return self.jr_look(cx);
         }
@@ -692,8 +701,9 @@ impl Root {
         }
     }
 
-    /// 答完了：游標停到那一刻，要看的訊號都勾起來、選最後一條
+    /// 答完了：游標停到那一刻，要看的訊號都勾起來、選最後一條；看曲線的題撥到那一組
     pub(super) fn jr_look(&mut self, cx: &mut Context<Self>) {
+        self.sweep_lab(false);
         let look = (self.drilling()).and_then(|d| d.look(&self.chip.jr.study).cloned());
         let (Some(look), Some(Doc::Wave(o))) = (look, self.chip.cur.as_mut()) else {
             return;
@@ -759,7 +769,7 @@ impl Root {
     }
 
     /// 波形那邊先蓋著：答案就在波形上
-    pub(super) fn jr_cover(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn jr_cover(&self, d: &Drill, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         div()
             .size_full()
             .flex()
@@ -774,13 +784,13 @@ impl Root {
                     .px(px(16.))
                     .text_size(tx(15.))
                     .text_color(rgb(t.muted)))
-                .child(COVER),
+                .child(d.words().cover),
             )
             .child(
                 Button::new("jr-peek")
                     .ghost()
                     .small()
-                    .label("先看波形")
+                    .label(d.words().peek)
                     .on_click(cx.listener(|r, _, _, cx| {
                         let j = &mut r.chip.jr;
                         if let Some(l) = j.drill.as_ref().and_then(Drill::lab) {
@@ -841,19 +851,28 @@ impl Root {
                         r.go(crate::Section::Wiki, cx);
                     }))
             });
+            let source = l.link().map(|url| {
+                Button::new("jr-lab-source")
+                    .ghost()
+                    .small()
+                    .icon(gpui_kit::component::IconName::ExternalLink)
+                    .label("參考資料")
+                    .tooltip(url.clone())
+                    .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
+            });
             (div().flex().flex_wrap().gap(px(8.)))
                 .child(
                     Button::new("jr-lab-ask")
                         .primary()
                         .small()
-                        .label("請 Natasha 講那一刻")
+                        .label(d.words().ask)
                         .on_click(cx.listener(|r, _, _, cx| r.jr_lab_ask(cx))),
                 )
-                .children(l.look.is_some().then(|| {
+                .children((l.look.is_some() || l.curve()).then(|| {
                     Button::new("jr-lab-look")
                         .secondary()
                         .small()
-                        .label("看那一刻")
+                        .label(d.words().look)
                         .on_click(cx.listener(|r, _, _, cx| r.jr_look(cx)))
                 }))
                 .children(next.map(|_| {
@@ -864,6 +883,7 @@ impl Root {
                         .on_click(cx.listener(move |r, _, _, cx| r.jr_drill_go(next, cx)))
                 }))
                 .children(wiki)
+                .children(source)
         });
         let body = (div().id("jr-drill").min_h_0())
             .overflow_y_scroll()

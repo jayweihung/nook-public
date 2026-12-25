@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 
 use crate::api::{check, lenient, lenient_one, ApiError, Client, Result};
-use crate::eda::Example;
+use crate::eda::{web_link, Example};
 use crate::flow::{self, Flow};
 use crate::links::safe_id;
 use crate::wave::{sig_at, Module, SigId};
@@ -106,7 +106,17 @@ pub struct Lab {
     pub code: String,
     #[serde(deserialize_with = "lenient_one")]
     pub look: Option<Look>,
+    /// 答完在「改數值」擺到哪一組（每個旋鈕第幾格）
+    #[serde(deserialize_with = "lenient_one")]
+    pub sweep: Option<Vec<usize>>,
+    /// 題目說的「原本」是哪一組：還沒答先擺在這，答完留成淡線
+    #[serde(deserialize_with = "lenient_one")]
+    pub sweep_from: Option<Vec<usize>>,
+    /// 題目在講哪一項量測：先放大到那項、那句也講那項
+    pub sweep_row: String,
     pub wiki: String,
+    /// 參考資料的網址
+    pub source: String,
 }
 
 /// 答完要看的那一刻和那幾條訊號
@@ -136,6 +146,16 @@ impl Lab {
             "calc" => "算算看",
             _ => "題目",
         }
+    }
+
+    /// 旁邊看的是可以撥的曲線，不是波形
+    pub fn curve(&self) -> bool {
+        self.sweep.is_some() && self.look.is_none()
+    }
+
+    /// 參考資料：能給點的網址
+    pub fn link(&self) -> Option<String> {
+        web_link(&self.source)
     }
 
     /// 複習那頁的名字：路徑最後一段
@@ -401,9 +421,14 @@ impl Study {
     /// 後端說今天該再考的，之前答的就不算：能再答、先猜的波形蓋回去。
     /// 剛答完的不會在裡面（後端排到之後的日子了）
     fn renew(&mut self) {
-        let again = &self.all.again;
-        self.told.retain(|id, _| !again.contains(id));
-        self.peeked.retain(|id| !again.contains(id));
+        let again = self.all.again.clone();
+        self.redo(&again);
+    }
+
+    /// 點了「今天再考」：這幾題之前答的不算，重新答
+    pub fn redo(&mut self, labs: &[String]) {
+        self.told.retain(|id, _| !labs.contains(id));
+        self.peeked.retain(|id| !labs.contains(id));
     }
 
     /// 答完了：答對，或給過提示又答錯、解說已經出來
@@ -453,8 +478,48 @@ impl Study {
     }
 }
 
-/// 先猜的題蓋住波形時說的
-pub const COVER: &str = "先猜猜看。答完就打開波形，停在那一刻";
+/// 動手題旁邊那塊的字：看波形的、看曲線的各一套
+#[derive(Debug, PartialEq, Eq)]
+pub struct Words {
+    /// 先猜的題蓋住時說的
+    pub cover: &'static str,
+    /// 先看、看（還沒答完）
+    pub peek: &'static str,
+    pub open: &'static str,
+    /// 答完了：對給他看、請她講
+    pub look: &'static str,
+    pub ask: &'static str,
+}
+
+const WAVE: Words = Words {
+    cover: "先猜猜看。答完就打開波形，停在那一刻",
+    peek: "先看波形",
+    open: "看波形",
+    look: "看那一刻",
+    ask: "請 Natasha 講那一刻",
+};
+
+const CURVE: Words = Words {
+    cover: "先猜猜看。答完就打開曲線，撥到那一組",
+    peek: "先看曲線",
+    open: "看曲線",
+    look: "看那一組",
+    ask: "請 Natasha 講那一組",
+};
+
+/// 看曲線的動手題要擺成什麼樣
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    pub ex: String,
+    /// 要他先猜，蓋著
+    pub covered: bool,
+    /// 題目說的原本那組
+    pub from: Option<Vec<usize>>,
+    /// 答完了要擺到哪一組
+    pub to: Option<Vec<usize>>,
+    /// 題目在講哪一項量測，沒說是空的
+    pub row: String,
+}
 
 /// 範例的動手題（#1147）：波形旁邊一次一題，答完跳到那一刻對給他看。答了什麼在 [`Study`]
 #[derive(Debug, Clone, Default)]
@@ -466,11 +531,18 @@ pub struct Drill {
 }
 
 impl Drill {
-    /// 這個範例的動手題，從 `lab` 那題開始；沒有題、要看的波形不在檔裡是 None
+    /// 這個範例的動手題，從 `lab` 那題開始；沒有題、要看的波形或曲線都沒有是 None
     pub fn new(ex: &Example, lab: Option<&str>) -> Option<Drill> {
-        let labs: Vec<Lab> = (ex.labs.iter())
-            .filter(|l| ex.files.iter().any(|f| f.name == l.wave))
-            .cloned()
+        let spec = ex.sweepable();
+        let labs: Vec<Lab> = (ex.labs.iter().cloned())
+            .filter_map(|mut l| {
+                l.sweep = l.sweep.filter(|at| spec.is_some_and(|s| s.has(at)));
+                if !ex.files.iter().any(|f| f.name == l.wave) {
+                    // 沒有波形、只看曲線的題：開著範例第一個檔，曲線蓋在上面
+                    l.wave = ex.files.first().filter(|_| l.curve())?.name.clone();
+                }
+                Some(l)
+            })
             .collect();
         let at = lab.and_then(|id| labs.iter().position(|l| l.id == id));
         (!labs.is_empty()).then(|| Drill {
@@ -494,11 +566,19 @@ impl Drill {
         format!("第 {}／{} 題", self.at + 1, self.labs.len())
     }
 
-    /// 波形先蓋著：要他猜的題，答案就在波形上
+    pub fn words(&self) -> &'static Words {
+        if self.lab().is_some_and(Lab::curve) {
+            &CURVE
+        } else {
+            &WAVE
+        }
+    }
+
+    /// 波形、曲線先蓋著：要他猜的題，答案就在上面
     pub fn covered(&self, s: &Study) -> bool {
         self.lab().is_some_and(|l| {
             let seen = s.settled(&l.id) || s.peeked.contains(&l.id);
-            l.kind == "predict" && l.look.is_some() && !seen
+            l.kind == "predict" && (l.look.is_some() || l.curve()) && !seen
         })
     }
 
@@ -509,7 +589,19 @@ impl Drill {
             .and_then(|l| l.look.as_ref())
     }
 
-    /// 「請 Natasha 講那一刻」問的那句；波形、游標停在哪另外跟著送
+    /// 看曲線的題要擺成什麼樣；不是看曲線的是 None
+    pub fn turn(&self, s: &Study) -> Option<Turn> {
+        let l = self.lab().filter(|l| l.curve())?;
+        Some(Turn {
+            ex: self.ex.clone(),
+            covered: self.covered(s),
+            from: l.sweep_from.clone(),
+            row: l.sweep_row.clone(),
+            to: l.sweep.clone().filter(|_| s.settled(&l.id)),
+        })
+    }
+
+    /// 「請 Natasha 講那一刻」問的那句；波形、游標停在哪（曲線是撥到哪）另外跟著送
     pub fn ask(&self, s: &Study) -> Option<String> {
         let l = self.lab()?;
         let (a, v) = s.told.get(&l.id)?;
@@ -518,8 +610,19 @@ impl Drill {
             Answer::Num(n) => format!("{n} {}", l.unit).trim_end().to_owned(),
         };
         let ok = if v.ok { "答對了" } else { "答錯了" };
+        let (what, how) = if l.curve() {
+            (
+                "現在撥到的這一組曲線",
+                "照曲線和量到的時間說為什麼會變快、變慢",
+            )
+        } else {
+            (
+                "波形上游標停的那一刻",
+                "照波形一步一步說每條訊號為什麼是這個值",
+            )
+        };
         Some(format!(
-            "講一下波形上游標停的那一刻。題目是「{}」，我答「{mine}」，{ok}。先打個比方，再照波形一步一步說每條訊號為什麼是這個值，最後問我一題，看我有沒有真的懂",
+            "講一下{what}。題目是「{}」，我答「{mine}」，{ok}。先打個比方，再{how}，最後問我一題，看我有沒有真的懂",
             l.q
         ))
     }
@@ -815,6 +918,58 @@ mod tests {
         d.go(9);
         assert_eq!(d.at, 1);
         assert_eq!(d.lab().unwrap().look, None, "讀不懂的那刻當沒有");
+    }
+
+    // mutation：沒波形的題丟掉 → 清單說 3 題卻做不完；沒答就擺過去 → 答案先看到
+    #[test]
+    fn 動手題_只看曲線的_答完才撥到那一組() {
+        let run = |at: [u32; 1]| serde_json::json!({"at": at, "t": [0, 1], "signals": [{"name": "Y", "v": [0, 1]}]});
+        let mut ex: Example = serde_json::from_value(serde_json::json!({
+            "id": "rc", "files": [{"name": "rc.sch"}, {"name": "rc_tb.vcd"}],
+            "sweep": {"vdd": 1.8, "knobs": [{"key": "r", "name": "電阻", "unit": "Ω", "values": [1, 2], "start": 0}],
+                      "runs": [run([0]), run([1])]},
+            "labs": [
+                {"id": "swap", "kind": "predict", "q": "會怎樣？", "options": ["快", "慢"], "sweep": [1], "sweep_from": [0], "sweep_row": "rise_ps", "source": "https://a.b/c"},
+                {"id": "gone", "kind": "predict", "q": "？", "sweep": [7]},
+                {"id": "both", "kind": "debug", "wave": "rc_tb.vcd", "q": "？", "options": ["1"], "sweep": [1], "source": "http://a.b"},
+                {"id": "old", "kind": "debug", "wave": "rc_tb.vcd", "q": "？", "options": ["1"], "sweep": "壞的"}
+            ]
+        }))
+        .unwrap();
+        let mut d = Drill::new(&ex, None).unwrap();
+        let ids: Vec<&str> = d.labs.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids, ["swap", "both", "old"], "沒算過那組、又沒波形的不出");
+        let l = d.lab().unwrap().clone();
+        assert_eq!(
+            (l.wave.as_str(), l.link().as_deref()),
+            ("rc.sch", Some("https://a.b/c"))
+        );
+        let mut s = Study::default();
+        assert!(d.covered(&s));
+        let turn = d.turn(&s).unwrap();
+        assert_eq!((turn.from, turn.to), (Some(vec![0]), None));
+        assert_eq!(turn.row, "rise_ps");
+        assert_eq!(d.words().look, "看那一組");
+        let n = s.send();
+        s.got(
+            n,
+            &l,
+            Answer::Pick(1),
+            Verdict {
+                ok: true,
+                ..Verdict::default()
+            },
+        );
+        assert!(!d.covered(&s) && d.look(&s).is_none());
+        assert_eq!(d.turn(&s).unwrap().to, Some(vec![1]));
+        assert!(d.ask(&s).unwrap().starts_with("講一下現在撥到的這一組曲線"));
+        d.go(1);
+        let l = d.lab().unwrap();
+        assert!(l.curve() && l.wave == "rc_tb.vcd" && l.link().is_none());
+        d.go(2);
+        assert!(!d.lab().unwrap().curve() && d.words().look == "看那一刻");
+        ex.sweep = None;
+        assert_eq!(Drill::new(&ex, None).unwrap().labs.len(), 2);
     }
 
     #[test]

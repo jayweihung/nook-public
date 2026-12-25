@@ -95,10 +95,10 @@ impl Root {
     fn chip_tab_now(&self) -> Tab {
         match self.drilling() {
             _ if self.chip.about => Tab::About,
-            _ if self.sweeping().is_some() => {
+            Some(d) => Tab::Labs(d.ex.clone()),
+            None if self.sweeping().is_some() => {
                 Tab::Sweep(self.chip.sweep.ex().unwrap_or_default().into())
             }
-            Some(d) => Tab::Labs(d.ex.clone()),
             None => Tab::Main,
         }
     }

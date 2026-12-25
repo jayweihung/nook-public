@@ -11,24 +11,66 @@ pub(super) struct Panel {
     s: Sweep,
     /// 放大到哪一項量測，None 看整段
     pick: Option<&'static str>,
-    /// 從哪個檔打開的；換了檔、去做動手題就收起來，撥到哪留著
+    /// 從哪個檔打開的；換了檔、去做別的動手題就收起來，撥到哪留著
     on: Option<PathBuf>,
 }
 
 impl Panel {
+    pub(super) fn off(&mut self) {
+        self.on = None;
+    }
+
     /// 蓋在這個檔上面開著
     pub(super) fn over(&self, d: &Doc) -> Option<&Sweep> {
         (self.on.as_ref() == Some(&d.path) && d.ex.as_ref() == Some(&self.ex)).then_some(&self.s)
     }
 }
 
-/// 換了檔、關檔、在做動手題：收起來
+/// 沒拿過就從一開始那組來；這個範例沒有曲線是 None
+fn get<'a>(sweep: &'a mut Option<Panel>, full: &[Example], id: &str) -> Option<&'a mut Panel> {
+    if sweep.as_ref().is_none_or(|p| p.ex != id) {
+        let ex = full.iter().find(|e| e.id == id);
+        *sweep = ex
+            .and_then(|x| Sweep::new(x.sweepable()?.clone()))
+            .map(|s| Panel {
+                ex: id.to_owned(),
+                pick: s.first(),
+                s,
+                on: None,
+            });
+    }
+    sweep.as_mut()
+}
+
+/// 動手題看的是曲線：沒蓋著就蓋在檔上面，答完了擺到那一組；還沒答又是剛換過來的（`fresh`）擺在題目說的原本那組，不留別題的答案
+pub(super) fn lab(g: &mut Chip, fresh: bool) {
+    let Chip {
+        doc, sweep, full, ..
+    } = g;
+    let Some(c) = journey::drill_curve() else {
+        return;
+    };
+    let Some(d) = doc.as_ref().filter(|d| d.ex.as_ref() == Some(&c.ex)) else {
+        return;
+    };
+    let Some(p) = get(sweep, full, &c.ex) else {
+        return;
+    };
+    p.on = (!c.covered).then(|| d.path.clone());
+    if fresh || c.to.is_some() {
+        p.s.show(c.from.as_deref(), c.to.as_deref());
+        p.pick = p.s.pick(&c.row);
+    }
+}
+
+/// 換了檔、關檔、在做看波形的動手題：收起來
 pub(super) fn settle(g: &mut Chip) {
     let Chip { doc, sweep, .. } = g;
     let Some(p) = sweep else { return };
     let over = doc.as_ref().is_some_and(|d| {
         let name = d.path.file_name().unwrap_or_default().to_string_lossy();
-        p.over(d).is_some() && journey::drill_view(&p.ex, &name).is_null()
+        let drill = journey::drill_view(&p.ex, &name);
+        p.over(d).is_some() && (drill.is_null() || drill["curve"] == true)
     });
     if !over {
         p.on = None;
@@ -72,18 +114,8 @@ pub(super) fn act(g: &mut Chip, what: &str, a: f64, b: f64) {
     let Some(d) = &g.doc else { return };
     if what == "sweep-on" {
         let Some(id) = d.ex.clone() else { return };
-        if g.sweep.as_ref().is_none_or(|p| p.ex != id) {
-            let ex = g.full.iter().find(|e| e.id == id);
-            let new = ex.and_then(|x| Sweep::new(x.sweepable()?.clone()));
-            g.sweep = new.map(|s| Panel {
-                ex: id,
-                pick: s.first(),
-                s,
-                on: None,
-            });
-        }
         journey::drill_do("lab-off", 0.);
-        if let Some(p) = &mut g.sweep {
+        if let Some(p) = get(&mut g.sweep, &g.full, &id) {
             p.on = Some(d.path.clone());
         }
         return;
@@ -172,6 +204,56 @@ mod tests {
         .unwrap();
         lock(&STATE).full = vec![ex];
         open("inv.v");
+    }
+
+    // mutation：答完不擺過去 → at 還在一開始；蓋著的時候曲線先出來 → 答案先看到；離開動手題不收 → 還蓋在原始碼上
+    #[test]
+    fn 動手題看曲線的_先蓋著_答完撥到那一組() {
+        let _g = crate::test_global();
+        crate::chip::forget();
+        journey::forget();
+        inv();
+        {
+            let labs = json!([
+                {"id": "more", "kind": "predict", "q": "會怎樣？", "options": ["快", "慢"], "sweep": [1], "source": "https://a.b/c"},
+                {"id": "why", "kind": "debug", "q": "？", "options": ["1"], "sweep": [1]}
+            ]);
+            let mut g = lock(&STATE);
+            g.full[0].labs = serde_json::from_value(labs).unwrap();
+        }
+        let v = open_labs("inv", None);
+        assert_eq!(
+            (&v["labs"], &v["drill"]["curve"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(
+            (&v["drill"]["covered"], &v["sweep"]["on"]),
+            (&json!(true), &json!(false))
+        );
+        assert!(v["drill"]["source"].is_null(), "還沒答不給看");
+        let v = crate::chip::act("lab-peek", 0., 0.);
+        assert_eq!(
+            (&v["sweep"]["on"], &v["sweep"]["knobs"][0]["at"]),
+            (&json!(true), &json!(0))
+        );
+        journey::tests::judged("more", 1, true);
+        let v = crate::chip::act("lab-look", 0., 0.);
+        assert_eq!(v["sweep"]["knobs"][0]["at"], 1);
+        assert_eq!(
+            (&v["drill"]["look"], &v["drill"]["source"]),
+            (&json!(true), &json!("https://a.b/c"))
+        );
+        assert!(png(300., 200., 1.).is_some());
+        let v = crate::chip::act("lab-go", 1., 0.);
+        assert_eq!(
+            (&v["sweep"]["on"], &v["sweep"]["knobs"][0]["at"]),
+            (&json!(true), &json!(0)),
+            "下一題回一開始"
+        );
+        let v = crate::chip::act("lab-off", 0., 0.);
+        assert!(v["drill"].is_null() && v["sweep"]["on"] == false);
+        crate::chip::forget();
+        journey::forget();
     }
 
     // mutation：撥了不換 → say、at 不對；換檔不收 → 打開電路圖還蓋著曲線；給 Natasha 的還是原始碼 → 她講錯東西

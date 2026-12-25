@@ -2414,8 +2414,7 @@ impl Root {
                     .pt(px(10.))
                     .text_size(tx(12.))
                     .text_color(rgb(t.muted))
-                    .truncate()
-                    .child(format!("在聊：{label}")),
+                    .child(div().truncate().child(format!("在聊：{label}"))),
             )
             .child(talk)
             .children(outer.0)

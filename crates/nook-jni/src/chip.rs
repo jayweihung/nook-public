@@ -250,6 +250,20 @@ fn listed(login: u64, gen: u64, note: Option<String>) -> Result<Value, Value> {
     browsing(login, |b| (b.gen == gen).then(|| list_json(b, note)))?.ok_or_else(|| fail(LATE))
 }
 
+/// 照順序學每個做到哪（連網），換進手上的清單；清單正在換就先收著，回 [`LATE`]
+pub fn mine() -> Value {
+    let login = LOGIN.load(Ordering::SeqCst);
+    let run = || {
+        let labs = api().and_then(|a| a.eda_path_labs()).map_err(api_err)?;
+        browsing(login, |b| {
+            b.got_labs(labs);
+            (b.sections.is_some()).then(|| list_json(b, None))
+        })?
+        .ok_or_else(|| fail(LATE))
+    };
+    run().unwrap_or_else(|v| v)
+}
+
 /// `f` 說要重拿（true）就拿各級個數、接著拿打開的那幾級的第一頁；某一頁出錯不算整個錯，寫在 note
 fn reload(f: impl FnOnce(&mut ExBrowse) -> bool) -> Value {
     let login = LOGIN.load(Ordering::SeqCst);
@@ -280,7 +294,8 @@ fn fetch(login: u64, a: &Client, gen: u64, level: &str) -> Result<Option<String>
     Ok(note)
 }
 
-/// 清單：`{q,source,total,sources:[{id,label,count}],path:[同 items，多 no、goal],sections:[{level,count,open,loading,more,items:[見 item_json]}],note}`；
+/// 清單：`{q,source,total,sources:[{id,label,count}],route:「照順序學」那塊的標題,path:[同 items，多 no、goal、
+/// labs（見 [`labs_json`]）],sections:[{level,count,open,loading,more,items:[見 item_json]}],note}`；
 /// sections 是 null 是還沒讀到；`old` 是還有更新前的（[`ExBrowse::old`]）；`rev` 一次比一次大，比手上小的是晚到的舊樣子。
 /// 拿著 [`STATE`] 的鎖叫，rev 才照先後
 fn list_json(b: &ExBrowse, note: Option<String>) -> Value {
@@ -292,9 +307,11 @@ fn list_json(b: &ExBrowse, note: Option<String>) -> Value {
         "source": b.source,
         "total": b.total(),
         "sources": b.sources.iter().map(|(s, n)| json!({ "id": s, "label": eda::source_label(s), "count": n })).collect::<Vec<_>>(),
+        "route": b.route_title(),
         "path": b.route().iter().filter_map(|e| {
             let (mut v, p) = (item_json(e), e.path.as_ref()?);
             (v["no"], v["goal"]) = (json!(p.no), json!(p.goal));
+            v["labs"] = labs_json(b, &e.id);
             Some(v)
         }).collect::<Vec<_>>(),
         "sections": b.sections.as_ref().map(|ss| ss.iter().map(|s| json!({
@@ -307,6 +324,15 @@ fn list_json(b: &ExBrowse, note: Option<String>) -> Value {
         })).collect::<Vec<_>>()),
         "note": note,
     })
+}
+
+/// 做到哪：`{say,done,next:「接著學」（只有下一個有）,again:「今天再考 1 題」}`；還沒拿到、沒有動手題是 null
+fn labs_json(b: &ExBrowse, id: &str) -> Value {
+    let next = b.next_up().filter(|(n, _)| *n == id).map(|(_, say)| say);
+    b.labs(id).map_or(
+        Value::Null,
+        |l| json!({ "say": l.say(), "done": l.done(), "next": next, "again": l.say_again() }),
+    )
 }
 
 /// 清單上的一個：`{id,title,story,meta,has}`；meta 是「來源 · 作者 · 授權 · 標籤」，has 是有哪幾步（摘要照後端的狀態）
@@ -470,6 +496,18 @@ pub fn open_labs(id: &str, lab: Option<&str>) -> Value {
     unless_stale(round, labs_in(id, lab, round))
 }
 
+/// 「今天再考」：到期的那幾題重新答，從第一題開始
+pub fn again(id: &str) -> Value {
+    let due = lock(&STATE)
+        .browse
+        .as_ref()
+        .and_then(|b| b.labs(id))
+        .map(|l| l.again.clone())
+        .unwrap_or_default();
+    journey::redo(&due);
+    open_labs(id, due.first().map(String::as_str))
+}
+
 fn labs_in(id: &str, lab: Option<&str>, round: u64) -> Value {
     let ex = match whole(id) {
         Ok(x) => x,
@@ -482,20 +520,24 @@ fn labs_in(id: &str, lab: Option<&str>, round: u64) -> Value {
     let Some(k) = wave.and_then(|w| ex.files.iter().position(|f| f.name == w)) else {
         return fail("這個範例還沒有動手題");
     };
+    let curve = journey::drill_curve().is_some();
     let here = {
         let g = lock(&STATE);
         let name = |d: &Doc| d.path.file_name().is_some_and(|n| *n == *ex.files[k].name);
         (g.doc.as_ref()).is_some_and(|d| {
-            d.ex.as_deref() == Some(id) && name(d) && matches!(d.body, Body::Wave(_))
+            d.ex.as_deref() == Some(id) && name(d) && (curve || matches!(d.body, Body::Wave(_)))
         })
     };
     if !here {
+        let ex_file = ex.files[k].name.clone();
         remember(ex);
         let v = open_in(id, k as i64, round);
-        if v["kind"] != "wave" {
+        let opened = v["kind"] == "wave" || curve && v["file"] == ex_file.as_str();
+        if !opened {
             return v;
         }
     }
+    sweep::lab(&mut lock(&STATE), true);
     act("lab-look", 0., 0.)
 }
 
@@ -577,6 +619,9 @@ fn open_in(id: &str, file: i64, round: u64) -> Value {
                 body,
             });
             g.note = None;
+            if let Some(p) = &mut g.sweep {
+                p.off();
+            }
         }
         Err(e) => g.note = Some(e),
     }
@@ -968,6 +1013,13 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
         g.doc = None;
         return view_of(&mut g);
     }
+    if what == "lab-off" {
+        if let Some(p) = &mut g.sweep {
+            p.off();
+        }
+    } else if what.starts_with("lab-") {
+        sweep::lab(&mut g, what == "lab-go");
+    }
     if what.starts_with("sweep-") {
         sweep::act(&mut g, what, a, b);
         return view_of(&mut g);
@@ -1162,6 +1214,26 @@ fn to_draw(v: cw::WaveView) -> dw::WaveView {
 }
 
 // ---- JNI ----
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipMine<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(mine())))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipAgain<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let id: String = env.get_string(&id)?.into();
+        Ok(text(again(&id)))
+    })
+}
 
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipExamples<'l>(

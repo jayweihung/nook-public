@@ -32,9 +32,9 @@ import java.util.concurrent.Executors
 /**
  * 一顆晶片的旅程（#1148，同電腦版 chip/journey.rs）：晶片清單上面一塊「今天這一站」，點進去一站一頁：這站做什麼、動手玩、
  * 題目、去 Wiki 看，最後找 Natasha 討論。內容、對錯、進度都在 nook-jni journey.rs 和後端，這裡只畫。
- * 範例的動手題（#1147）也用這裡的 lab() 畫、從這裡送：openLabs 開哪個範例的哪一題，answered 是有一題判好了。
+ * 範例的動手題（#1147）也用這裡的 lab() 畫、從這裡送：openLabs 開哪個範例的哪一題，openNote 是那句「打開中、打不開」，answered 是有一題判好了。
  */
-internal class Journey(private val act: NookActivity, private val openLabs: (String, String) -> Unit, private val answered: () -> Unit) {
+internal class Journey(private val act: NookActivity, private val openLabs: (String, String) -> Unit, private val openNote: () -> View?, private val answered: () -> Unit) {
     private val draw = Executors.newSingleThreadExecutor { Thread(it, "nook-journey-draw") }
     /** journeyView 回的；null 是還沒問過，後端沒有這塊是空的 */
     private var j: JSONObject? = null
@@ -186,6 +186,8 @@ internal class Journey(private val act: NookActivity, private val openLabs: (Str
         if (due.isNotEmpty()) {
             put(text("上次答錯，今天再考", 13f, col(R.color.muted)), 4)
             put(act.sideRow(due, 0, 6))
+            // 打開中、打不開寫在按的這排底下
+            openNote()?.let { put(it) }
         }
         put(text(st.optString("title"), 20f, col(R.color.fg), true), 8)
         put(text(st.optString("one"), 15f, col(R.color.fg)), 4)

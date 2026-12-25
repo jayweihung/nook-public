@@ -70,6 +70,13 @@ impl Spec {
     }
 }
 
+impl Spec {
+    /// 這個組合算過、曲線讀得懂
+    pub fn has(&self, at: &[usize]) -> bool {
+        (self.runs.iter()).any(|r| r.at == at && r.curve.sound())
+    }
+}
+
 /// 量測表的一列
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
@@ -158,6 +165,19 @@ impl Sweep {
         true
     }
 
+    /// 動手題：直接擺到 `at` 這一組，`from`（題目說的原本那組）留成淡線；題目沒說原本就不比，免得跟解說打架。沒算過的不動
+    pub fn show(&mut self, from: Option<&[usize]>, at: Option<&[usize]>) {
+        self.reset();
+        let from = from.filter(|a| self.spec.has(a));
+        if let Some(from) = from {
+            self.at = from.to_vec();
+        }
+        if let Some(at) = at.filter(|a| self.spec.has(a) && **a != self.at) {
+            let was = std::mem::replace(&mut self.at, at.to_vec());
+            self.was = from.map(|_| was);
+        }
+    }
+
     /// 回到一開始的樣子
     pub fn reset(&mut self) {
         self.at = self.spec.knobs.iter().map(|k| k.start).collect();
@@ -185,6 +205,15 @@ impl Sweep {
                 .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
         });
         Some(m.map_or(all, |(a, b)| scope::around(a, b, all)))
+    }
+
+    /// 題目在講的那一項（後端的 `sweep_row`，`rise_ps` 這種）；沒寫、沒量到的照剛打開那樣挑
+    pub fn pick(&self, row: &str) -> Option<&'static str> {
+        let row = row.trim_end_matches("_ps");
+        let l = self.now()?;
+        (ROWS.iter().map(|r| r.0))
+            .find(|k| *k == row && l.measure.get(k).is_some())
+            .or_else(|| self.first())
     }
 
     /// 剛打開先放大到最早發生的那一項：整段裡看不出差多少
@@ -355,6 +384,27 @@ mod tests {
         );
         s.reset();
         assert!(!s.moved() && s.before().is_none());
+    }
+
+    // mutation：不留一開始那組 → 答完看不出差在哪；沒算過的照擺 → 整張空的
+    #[test]
+    fn 答完擺到那一組_原本的留成淡線() {
+        let mut s = sweep();
+        s.set(0, 0);
+        s.show(None, Some(&[2, 0]));
+        assert_eq!((s.at(0), s.at(1)), (2, 0));
+        assert!(s.before().is_none(), "題目沒說原本是哪組：不拿一開始的來比");
+        s.show(Some(&[2, 0]), Some(&[1, 0]));
+        assert!(
+            s.say(None).starts_with("負載 20 fF → 5 fF："),
+            "照題目說的原本比"
+        );
+        s.show(Some(&[2, 0]), None);
+        assert!(s.at(0) == 2 && s.before().is_none(), "還沒答：擺在原本那組");
+        s.show(Some(&[9]), Some(&[0, 1]));
+        assert!(!s.moved() && s.before().is_none(), "沒算過的不擺");
+        assert_eq!(s.pick("fall_ps"), Some("fall"), "題目講哪一項就看哪一項");
+        assert_eq!((s.pick(""), s.pick("rise_ps")), (s.first(), s.first()));
     }
 
     #[test]
