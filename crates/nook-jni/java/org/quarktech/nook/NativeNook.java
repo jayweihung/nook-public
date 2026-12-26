@@ -304,7 +304,8 @@ public final class NativeNook {
 
     /** 拿一級的下一頁（連網）：chipExLevel、chipExMore 回 load:true 時接著叫 */
     public static native String chipExPage(String level);
-    /** 下載範例 id（還沒拿過完整內容先拿）、開第 file 個檔（-1 是範例說先開的；會連網、讀檔）。回的同 chipView；下載時又點了別的是 {"stale":true} */
+    /** 下載範例 id（還沒拿過完整內容先拿）、開第 file 個檔（-1 是範例說先開的、-2 是 Yosys 合成出的電路圖，
+     *  沒跑過就送去跑、等跑完，最多兩分鐘；會連網、讀檔）。回的同 chipView；下載時又點了別的是 {"stale":true} */
     public static native String chipOpen(String id, int file);
     /** 同上，照設計名和檔名開；time、sig 是波形要指到的時間和訊號（null 是沒說） */
     public static native String chipOpenAt(String design, String file, String time, String sig);
@@ -315,13 +316,16 @@ public final class NativeNook {
     public static native String chipLabs(String id, String lab);
     /** 「今天再考」：同 chipLabs，從到期的那題開始、之前答的不算 */
     public static native String chipAgain(String id);
-    /** 晶片頁現在的樣子（不連網）：kind 是 none、wave、src、later，欄位見 nook-jni chip.rs 的 view_of */
+    /** 晶片頁現在的樣子（不連網）：kind 是 none、wave、src、sch、later，欄位見 nook-jni chip.rs 的 view_of；
+     *  sch 多 info（下面那一行），點到的元件有原始碼再多 src:{design,file,line}（三個值給 chipOpenAt 開到那一行） */
     public static native String chipView();
     /** 波形的操作（不連網）：zoom（a=x、b=倍數）、pan（a=往右拖）、full、tap（a=x、b=y）、scroll（a=列）、toggle（a=訊號 id）、
      *  edge（a=1 往後、0 往前）、close；會亮的板子：board-edge（同 edge）、board-play（a=1 是剛按播放；沒有下一步回的多 stop:true）、
      *  board-first、board-tap（a=x、b=y）；動手題：lab-go（a=第幾題）、lab-peek（先看波形）、lab-off、lab-look（停到那一刻）；
      *  自己撥開關：play-on、play-off（回原來的波形）、play-run、play-more（多跑幾拍）、play-stop（不等了）、play-clear、play-remove（a=第幾次）；
-     *  改數值馬上看：sweep-on、sweep-off、sweep-set（a=第幾個旋鈕、b=第幾格）、sweep-pick（a=量測第幾列，再按一次看整段）、sweep-all、sweep-reset。座標是 CSS 像素（dp）。回的同 chipView */
+     *  改數值馬上看：sweep-on、sweep-off、sweep-set（a=第幾個旋鈕、b=第幾格）、sweep-pick（a=量測第幾列，再按一次看整段）、sweep-all、sweep-reset。座標是 CSS 像素（dp）。
+     *  電路圖（kind 是 sch）：zoom-at（a=x、b=y，兩指中心）接 zoom（a=倍率，>1 拉近）、pan（a=dx、b=dy）、full、
+     *  tap（a=x、b=y：先看 8dp 內的導線，再看元件，點空白取消）、close。回的同 chipView */
     public static native String chipDo(String what, double a, double b);
     /** 自己撥開關：送出去、看跑到哪的一步（會連網、會等一下）：chipView 的 play.busy 是 true 就一直叫。回的同 chipView；沒有要做的是 {"stale":true} */
     public static native String chipPlay();
@@ -334,6 +338,8 @@ public final class NativeNook {
     public static native String chipWriteWave();
     /** 波形畫進 w×h（dp）、dpr 倍的 PNG；沒開波形是 null（不連網，但要一點時間） */
     public static native byte[] chipWave(double w, double h, double dpr);
+    /** 電路圖畫進 w×h（dp）、dpr 倍的 PNG，第一次整張放進去；沒開電路圖是 null（不連網，但要一點時間） */
+    public static native byte[] chipSch(double w, double h, double dpr);
     /** 改數值的曲線畫進 w×h（dp）、dpr 倍的 PNG；沒開著、這個組合沒有算是 null（不連網，但要一點時間） */
     public static native byte[] chipSweep(double w, double h, double dpr);
     /** 會亮的板子畫成 w 寬（dp）、dpr 倍的 PNG，多高看圖；這個檔接不出板子是 null（不連網，但要一點時間） */
@@ -484,14 +490,24 @@ public final class NativeNook {
     public static native byte[] voiceCut(byte[] pcm);
     /** 聽寫（16kHz 單聲道 s16le）：{"text"} */
     public static native String natashaListen(byte[] pcm);
-    /** 開始一直聊，回這次的號碼；barge：她在念時也聽（有回音消除、戴耳機）。不連網 */
+    /** 按了一直聊；沒登入是 false。之後每 0.1 秒叫一次 chatTick，到 chatOver 為止。不連網 */
+    public static native boolean chatOpen();
+    /** here：看得到「在聽」那一列、在最前面、同一串、沒有別的聲音在播。{"do":"pause"（關麥克風）|"resume"（重開）|"end"|"deaf"（改成她講完才聽）,"say":畫面寫的那句}；沒事是 null */
+    public static native String chatTick(boolean here);
+    /** 他打字或按鈕問了一句：安靜多久從這裡重算 */
+    public static native void chatSaid();
+    /** 還要不要撐著螢幕不暗（安靜 2 分鐘、暫停就不用） */
+    public static native boolean chatBright();
+    /** 整個結束 */
+    public static native void chatOver();
+    /** 開麥克風，回這次的號碼；barge：她在念時也聽（有回音消除、戴耳機）。不連網 */
     public static native long chatStart(boolean barge);
     /** 麥克風一塊一塊給（hers：她 0 沒事、1 在想、2 在念）：最低 4 位是什麼事（1 他開口、2 她先小聲、3 還回去、4 插話、
-     *  5 要聽寫、6 太久沒人、7 滿 30 分鐘），第 5 位他正在講，第 6 位她在念時也聽得到，8 位以上是第幾次聽寫；結束了 -1。不連網 */
+     *  5 要聽寫），第 5 位他正在講，第 6 位她在念時也聽得到，8 位以上是第幾次聽寫；結束了 -1。不連網 */
     public static native long chatHear(long id, byte[] pcm, int len, int hers);
     /** 第 n 次聽寫，等他真的講完才回：{"text"}、{"hold"}（只說了等一下）、{"drop"}、{"again","note"?}、{"error","login","end"}。hers：她正在念的那兩句 */
     public static native String chatSay(long id, int n, String hers);
-    /** 結束：手上的聲音丟掉，還在聽寫的不算 */
+    /** 關麥克風（暫停、結束）：手上的聲音丟掉，還在聽寫的不算 */
     public static native void chatEnd();
     /** 說的、打的這句只是叫她等（「等一下」「wait」「ちょっと待って」「잠깐만」）：她停著安靜等，不送、不回。不連網 */
     public static native boolean holdOnly(String said);

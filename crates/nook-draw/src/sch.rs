@@ -4,6 +4,7 @@
 //! 字高照 xschem.h：FONTHEIGHT（基線上 40）× yscale × 縮放；沒置中的字 (x, y) 是字框上緣，基線在下面一個 FONTHEIGHT。
 //! 直的字（rot 1／3，電腦版的 Prim::Text 不能旋轉）改成橫著寫：同一組（名字、值、m=1）照閱讀順序一行一個疊在原本起寫的地方（[`upright`]）。
 //! 已知限制（shortcut）：字寬照系統字型、不是 xschem 的向量字，跟 xschem 的字寬會有出入。
+use nook_core::sch as cs;
 use qt_chart::render::text::make_font;
 use qt_chart::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
 
@@ -11,6 +12,7 @@ pub const WIRE_LAYER: u8 = 1;
 pub const TEXT_LAYER: u8 = 3;
 pub const SYM_LAYER: u8 = 4;
 pub const PIN_LAYER: u8 = 5;
+pub const NAME_LAYER: u8 = 250;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fill {
@@ -112,6 +114,11 @@ const FONTHEIGHT: f64 = 40.0;
 const CAP: f64 = 0.72;
 const MIN_TEXT_PX: f64 = 5.0;
 const MAX_TEXT_PX: f64 = 48.0;
+/// 埠名的字再小也畫 9px；縮到比這個倍率還小時框擠在一起，照一般的字不畫
+const NAME_PX: f64 = 9.0;
+const NAME_MIN_SCALE: f64 = 0.25;
+/// 網表埠框的半高（圖座標）
+const NAME_BOX_HALF: f64 = 11.0;
 
 impl Camera {
     fn pt(&self, x: f64, y: f64) -> (f64, f64) {
@@ -137,7 +144,7 @@ impl Clip {
 fn layer_color(layer: u8, c: &SchColors) -> u32 {
     match layer {
         WIRE_LAYER => c.wire,
-        TEXT_LAYER => c.text,
+        TEXT_LAYER | NAME_LAYER => c.text,
         SYM_LAYER => c.symbol,
         PIN_LAYER => c.pin,
         _ => c.fg,
@@ -457,7 +464,13 @@ pub fn prims(
                 text,
             } => {
                 let asc = FONTHEIGHT * yscale * s;
-                let px = (asc / CAP).min(MAX_TEXT_PX);
+                let mut px = (asc / CAP).min(MAX_TEXT_PX);
+                // 撐大的名字比框寬，寫在框裡框線會穿過字：改寫在框的上面
+                let mut lift = 0.0;
+                if *layer == NAME_LAYER && s >= NAME_MIN_SCALE && px < NAME_PX {
+                    px = NAME_PX;
+                    lift = NAME_BOX_HALF * s + px * 0.55;
+                }
                 let (sx, sy) = cam.pt(*x, *y);
                 if !px.is_finite() || px < MIN_TEXT_PX || text.is_empty() {
                     continue;
@@ -503,7 +516,7 @@ pub fn prims(
                     ),
                 };
                 for (i, row) in text.lines().enumerate() {
-                    let y = first + i as f64 * step;
+                    let y = first + i as f64 * step - lift;
                     if row.is_empty() || clip.out(x - half, y - px, x + half, y + px) {
                         continue;
                     }
@@ -558,6 +571,119 @@ pub fn prims(
     out
 }
 
+/// 只有模擬時才有值的字（xschem 圖層 15），開檔看的時候是空殼，不畫
+const SIM_LAYER: u8 = 15;
+
+/// core 的圖元換成這裡的（欄位一樣），電腦版和手機共用；模擬才有的字丟掉
+pub fn from_core(s: cs::Shape) -> Option<Shape> {
+    let fill = |f: cs::Fill| match f {
+        cs::Fill::None => Fill::None,
+        cs::Fill::Pattern => Fill::Pattern,
+        cs::Fill::Full => Fill::Full,
+    };
+    Some(match s {
+        cs::Shape::Wire {
+            x1,
+            y1,
+            x2,
+            y2,
+            label,
+        } => Shape::Wire {
+            x1,
+            y1,
+            x2,
+            y2,
+            label,
+        },
+        cs::Shape::Line { layer, .. }
+        | cs::Shape::Rect { layer, .. }
+        | cs::Shape::Arc { layer, .. }
+        | cs::Shape::Poly { layer, .. }
+        | cs::Shape::Text { layer, .. }
+            if layer == SIM_LAYER =>
+        {
+            return None
+        }
+        cs::Shape::Line {
+            layer,
+            x1,
+            y1,
+            x2,
+            y2,
+        } => Shape::Line {
+            layer,
+            x1,
+            y1,
+            x2,
+            y2,
+        },
+        cs::Shape::Rect {
+            layer,
+            x1,
+            y1,
+            x2,
+            y2,
+            fill: f,
+        } => Shape::Rect {
+            layer,
+            x1,
+            y1,
+            x2,
+            y2,
+            fill: fill(f),
+        },
+        cs::Shape::Arc {
+            layer,
+            cx,
+            cy,
+            r,
+            start,
+            sweep,
+            fill: f,
+        } => Shape::Arc {
+            layer,
+            cx,
+            cy,
+            r,
+            start,
+            sweep,
+            fill: fill(f),
+        },
+        cs::Shape::Poly {
+            layer,
+            pts,
+            fill: f,
+        } => Shape::Poly {
+            layer,
+            pts,
+            fill: fill(f),
+        },
+        cs::Shape::Text {
+            layer,
+            x,
+            y,
+            rot,
+            flip,
+            xscale,
+            yscale,
+            hcenter,
+            vcenter,
+            text,
+        } => Shape::Text {
+            layer,
+            x,
+            y,
+            rot,
+            flip,
+            xscale,
+            yscale,
+            hcenter,
+            vcenter,
+            text,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,6 +710,59 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    // mutation：埠名沒有 9px 下限、下限套到別的字、縮到很小還硬畫 → 紅
+    #[test]
+    fn 埠名縮小也畫得出來() {
+        let t = |layer, text: &str| Shape::Text {
+            layer,
+            x: 100.0,
+            y: 100.0,
+            rot: 0,
+            flip: false,
+            xscale: 0.2,
+            yscale: 0.2,
+            hcenter: true,
+            vcenter: true,
+            text: text.into(),
+        };
+        let shapes = [t(NAME_LAYER, "clk"), t(TEXT_LAYER, "8")];
+        let at = |scale| {
+            let cam = Camera {
+                scale,
+                ox: 0.0,
+                oy: 0.0,
+            };
+            (prims(&shapes, &cam, 400.0, 400.0, &C, None).into_iter())
+                .filter_map(|p| match p {
+                    Prim::Text { text, font, .. } => Some((text, font)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            at(0.35),
+            [("clk".to_string(), make_font(NAME_PX, "sans-serif", None))]
+        );
+        assert!(at(0.2).is_empty());
+        // 撐大的名字寫在框上面（下緣不壓到框頂）；夠大時照舊在框中間
+        let y = |scale: f64| {
+            let cam = Camera {
+                scale,
+                ox: 0.0,
+                oy: 0.0,
+            };
+            (prims(&shapes, &cam, 400.0, 400.0, &C, None).iter())
+                .find_map(|p| match p {
+                    Prim::Text { y, .. } => Some(*y),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(y(0.35) + NAME_PX / 2.0 <= (100.0 - NAME_BOX_HALF) * 0.35);
+        assert_eq!(y(2.0), 200.0);
+        assert_eq!(at(2.0).len(), 2);
     }
 
     // mutation：沒套 scale／平移、不同層的線混在一條、畫面外的還畫 → 紅

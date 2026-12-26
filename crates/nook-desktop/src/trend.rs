@@ -84,6 +84,8 @@ pub(crate) struct Hot {
     topics: Option<TrendTopics>,
     /// 點了來源那一格，下面寫出原因（第幾格）
     why: Option<usize>,
+    /// 分類按了「更多」：全部排出來
+    cats_all: bool,
     /// 畫淡的：這次打開熱門頁之前就看過的（打開時才記全部看過，同面板）
     dim: Vec<String>,
     /// 上次拿完的時間；正在拿
@@ -518,6 +520,17 @@ pub(crate) struct OpenReport {
 }
 /// 篩選各排左邊名字的寬（最長的「我的主題」）
 const NAME_W: f32 = 64.;
+/// 分類鈕平均多寬（含間隔）：算一行放幾個
+const CAT_W: f32 = 76.;
+
+/// 來源要不要標：太久沒讀黃、抓不到紅；好的、沒設定的不標
+fn level_color(l: trend::Level, t: &Tokens) -> Option<u32> {
+    match l {
+        trend::Level::Stale => Some(t.warn),
+        trend::Level::Bad => Some(t.series5),
+        trend::Level::Ok | trend::Level::Off => None,
+    }
+}
 /// 報告分頁底下放幾則可以查的
 const IDEAS: usize = 6;
 /// 清單一列最寬：再寬摘要一行太長，不好讀
@@ -2065,25 +2078,30 @@ impl Root {
         (!v.is_empty()).then(|| ui::notes(t).children(v))
     }
 
-    /// 來源那一排：每站一個狀態點和幾分前；出錯紅、太久沒讀黃。滑過看原因，點了在下面寫出來
+    /// 抓不到、太久沒讀，上面又沒有鈕可以標的來源（`shown` 是有鈕的站）：滑過看原因，點了在下面寫出來
     fn hot_sources(
         &self,
+        v: &[trend::Source],
+        shown: &[String],
         h: &Hot,
         t: &Tokens,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
-        let v = trend::sources(h.feeds.as_ref(), h.l30.as_deref(), now_ms());
+        let v: Vec<_> = (v.iter())
+            // 首頁那幾站一則都沒有的也要說，不然那站就這樣不見了
+            .filter(|s| {
+                level_color(s.level, t).is_some()
+                    || s.feed.is_some() && s.level == trend::Level::Off
+            })
+            .filter(|s| s.feed.as_ref().is_none_or(|f| !shown.contains(f)))
+            .cloned()
+            .collect();
         if v.is_empty() {
             return None;
         }
         let why = h.why.and_then(|i| v.get(i)).and_then(|s| s.why.clone());
         let cells = v.into_iter().enumerate().map(|(i, s)| {
-            let c = match s.level {
-                trend::Level::Ok => t.ok,
-                trend::Level::Off => t.muted,
-                trend::Level::Stale => t.warn,
-                trend::Level::Bad => t.series5,
-            };
+            let c = level_color(s.level, t).unwrap_or(t.muted);
             div()
                 .id(("source", i))
                 .h(px(28.))
@@ -2092,7 +2110,6 @@ impl Root {
                 .items_center()
                 .gap(px(6.))
                 .text_color(rgb(t.muted))
-                .when(s.level == trend::Level::Off, |d| d.opacity(0.6))
                 .when_some(s.why, |d, w| {
                     d.cursor_pointer()
                         .hover(|d| d.text_color(rgb(t.fg)))
@@ -2105,8 +2122,7 @@ impl Root {
                         }))
                 })
                 .child(ui::dot(c).size(px(6.)))
-                // 好不好由圓點說，字裡的 ✓ 不用再寫一次
-                .child(s.text.replace(" ✓", ""))
+                .child(s.text)
         });
         Some(
             div()
@@ -2115,7 +2131,7 @@ impl Root {
                 .gap(px(2.))
                 .text_size(tx(12.))
                 .child(
-                    ui::filters("來源狀態", NAME_W, t)
+                    ui::filters("沒讀到的", NAME_W, t)
                         .child(ui::wrap().gap_x(px(16.)).pl(px(12.)).children(cells)),
                 )
                 .children(why.map(|w| {
@@ -2252,7 +2268,7 @@ impl Root {
                 )
                 .into_any_element();
         }
-        let sources = self.hot_sources(h, t, cx);
+        let status = trend::sources(h.feeds.as_ref(), h.l30.as_deref(), now_ms());
         let (now, tz) = (now_ms(), tz_min());
         let since = h.list.since.as_deref();
         let my = h.my_topics();
@@ -2328,14 +2344,50 @@ impl Root {
         if n_new > 0 || h.pick == Pick::New {
             cats.push(pick("new".into(), format!("新進榜 {n_new}"), Pick::New, cx));
         }
+        let mut chosen = None;
         for c in &h.list.cats {
             let p = Pick::Cat(c.clone());
             let n = count(&p.key(), &h.site);
             if n > 0 || h.pick == p {
+                if h.pick == p {
+                    chosen = Some(cats.len());
+                }
                 cats.push(pick(format!("cat-{c}").into(), format!("{c} {n}"), p, cx));
             }
         }
+        // 分類有二十個：先排一行，選到的一定看得到，其他按「更多」
+        let fit = ((h.width.get() - NAME_W - 90. - CAT_W) / CAT_W).max(5.) as usize;
+        let rest = cats.len().saturating_sub(fit);
+        if rest > 1 {
+            let mut hidden = rest;
+            if !h.cats_all {
+                let on = chosen.filter(|&i| i >= fit).map(|i| cats.swap_remove(i));
+                hidden -= usize::from(on.is_some());
+                cats.truncate(fit);
+                cats.extend(on);
+            }
+            let label = if h.cats_all {
+                "收起".to_owned()
+            } else {
+                format!("更多 {hidden}")
+            };
+            cats.push(
+                ui::chip("cats-all", label, false, t)
+                    .tooltip(if h.cats_all {
+                        "只留前面幾個分類"
+                    } else {
+                        "看全部的分類"
+                    })
+                    .on_click(cx.listener(|r, _, _, cx| {
+                        if let Some(h) = r.hot.as_mut() {
+                            h.cats_all = !h.cats_all;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
         // 來源站跟上面的分類一起篩；收藏不照站篩
+        let mut shown = Vec::new();
         let sites = trend::lists(h.feeds.as_ref())
             .feeds
             .iter()
@@ -2345,17 +2397,26 @@ impl Root {
                 let n = count(&h.pick.key(), &f);
                 let on = h.site == f;
                 (n > 0 || on).then(|| {
+                    shown.push(f.clone());
+                    let state = status.iter().find(|s| s.feed.as_ref() == Some(&f));
+                    let tip = if on {
+                        "再按一次看全部的站"
+                    } else {
+                        "只看這一站（跟上面選的分類一起算）"
+                    };
+                    let why = state.map(|s| match &s.why {
+                        Some(w) => format!("{}：{w}\n", s.text),
+                        None => format!("{}讀的\n", s.text),
+                    });
                     ui::chip(
                         SharedString::from(format!("site-{f}")),
                         format!("{} {n}", d.name),
                         on,
                         t,
                     )
-                    .tooltip(if on {
-                        "再按一次看全部的站"
-                    } else {
-                        "只看這一站（跟上面選的分類一起算）"
-                    })
+                    // 抓不到、太久沒讀才標點；好的滑過看幾分前讀的
+                    .children(state.and_then(|s| level_color(s.level, t)).map(ui::dot))
+                    .tooltip(why.unwrap_or_default() + tip)
                     .on_click(cx.listener(move |r, _, _, cx| {
                         if let Some(h) = r.hot.as_mut() {
                             h.site = if on { String::new() } else { f.clone() };
@@ -2367,6 +2428,7 @@ impl Root {
                 })
             })
             .collect::<Vec<_>>();
+        let sources = self.hot_sources(&status, &shown, h, t, cx);
         let sorts = sort_menu(
             "hot-sort",
             trend::Sort::ALL.map(|k| (k, k.label())).to_vec(),

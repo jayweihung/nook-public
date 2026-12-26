@@ -26,6 +26,7 @@ import kotlin.math.sqrt
 
 /** 還沒有麥克風權限時說的 */
 internal const val MIC_ASK = "允許用麥克風後，再按一次說話"
+internal const val CHAT_LOST = "別的地方要用聲音，或耳機拔掉了，先結束聊天了"
 /** 按一下說話，等了 6 秒沒聲音（麥克風開不了也是） */
 private const val MIC_NOBODY = "沒聽到聲音，再按一次說話"
 /** 來電話、別的 App 出聲 */
@@ -140,6 +141,9 @@ private fun AudioManager.earphones() = getDevices(AudioManager.GET_DEVICES_OUTPU
     it.type in setOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLE_HEADSET)
 }
 
+/** 接著的麥克風、耳機、喇叭：一直聊暫停時記著，回來不一樣了就不自己接著聽 */
+fun AudioManager.plugged() = getDevices(AudioManager.GET_DEVICES_ALL).map { it.type to it.productName.toString() }.toSet()
+
 /**
  * 通話的聲音走法：回音消除要知道喇叭在放什麼，她的聲音得走通話那條路，麥克風才分得出誰在講。
  * 有耳機就用耳機，沒有就外放。通話音量不動：每個裝置各記一份，改了還不回去，下一通電話會太大聲。用完還原走法。
@@ -184,11 +188,11 @@ private class CallMode(private val am: AudioManager) {
 
 /**
  * 一直聊：麥克風開到 [close]，切句在 Rust（nook-jni chat.rs），聲音只在記憶體。呼叫前要先拿到 RECORD_AUDIO。
- * [hers] 她在做什麼（0 沒事、1 在想、2 在念）；[on] 在錄音執行緒叫：NativeNook.chatHear 的 1–7（5 帶第幾次），或下面兩種。
- * 來電、別的 App 出聲、耳機拔掉都是 [LOST]，不會自己接回去。
+ * [hers] 她在做什麼（0 沒事、1 在想、2 在念）；[on] 在錄音執行緒叫：NativeNook.chatHear 的 1–5（5 帶第幾次），或下面三種。
+ * 耳機拔掉、系統不給是 [LOST]；開到一半別人要出聲是 [OTHER]（來電、別的 App，或 Nook 自己的影片）。暫停就是丟掉這份，回來再開一份。
  */
 class Talk(private val ctx: Context, private val am: AudioManager, private val hers: () -> Int, private val on: (Talk, Int, Int) -> Unit) {
-    private val focus = Focus(am, AudioAttributes.USAGE_VOICE_COMMUNICATION) { stop(LOST) }
+    private val focus = Focus(am, AudioAttributes.USAGE_VOICE_COMMUNICATION) { stop(OTHER) }
     private val call = CallMode(am)
     /** 正在用的那個耳機不見了（只有通話那種連線的藍牙不會有下面那個通知） */
     private val gone = object : AudioDeviceCallback() {
@@ -202,6 +206,8 @@ class Talk(private val ctx: Context, private val am: AudioManager, private val h
     @Volatile var level = 0f; private set
     /** 他正在講 */
     @Volatile var talking = false; private set
+    /** 她在念的時候也聽得到他；一直聽到她自己就改成她講完才聽（false） */
+    @Volatile var barge = true; private set
     /** 這次聊的號碼，給 chatSay */
     @Volatile var id = 0L; private set
 
@@ -236,9 +242,10 @@ class Talk(private val ctx: Context, private val am: AudioManager, private val h
         val aec = if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId) else null
         try {
             val clean = aec != null && (aec.enabled || (aec.setEnabled(true) == AudioEffect.SUCCESS && aec.enabled))
-            // 她在念時一律聽著：回音沒消乾淨、聽到的是她自己，nook-core 會認出來、把門檻調高
+            // 她在念時也聽：回音沒消乾淨、聽到的是她自己，nook-core 會認出來、把門檻調高。
+            // 喇叭放的，回音消除或通話模式沒開成：她講完才聽，畫面有「換我說」。每次開麥克風都重新看
             Log.i("nook", "一直聊：耳機 $phones 回音消除 $clean 通話模式 $calling")
-            id = NativeNook.chatStart(true)
+            id = NativeNook.chatStart(phones || clean && calling)
             rec.startRecording()
             val chunk = ByteArray(1920) // 0.06 秒
             while (open) {
@@ -249,6 +256,7 @@ class Talk(private val ctx: Context, private val am: AudioManager, private val h
                 val r = NativeNook.chatHear(id, chunk, n, hers())
                 if (r < 0) return stop(BROKEN)
                 talking = r and 16L != 0L
+                barge = r and 32L != 0L
                 val kind = (r and 15L).toInt()
                 if (kind != 0) on(this, kind, (r shr 8).toInt())
             }
@@ -258,6 +266,7 @@ class Talk(private val ctx: Context, private val am: AudioManager, private val h
     companion object {
         const val LOST = 8
         const val BROKEN = 9
+        const val OTHER = 10
     }
 }
 

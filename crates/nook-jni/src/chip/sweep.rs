@@ -118,9 +118,10 @@ pub(super) fn json(p: Option<&Panel>, d: &Doc, ex: Option<&Example>) -> Value {
     })
 }
 
-/// 剛點開範例 `id`，先開的檔手機還不畫：有曲線可以看就先看曲線，不要一打開是空的一頁
+/// 剛點開範例 `id`，先開的是電路圖、或手機還不畫的檔：有曲線可以看就先看曲線
 pub(super) fn instead(g: &mut Chip, id: &str) -> bool {
-    let blank = |d: &Doc| d.ex.as_deref() == Some(id) && matches!(d.body, Body::Later(_));
+    let blank =
+        |d: &Doc| d.ex.as_deref() == Some(id) && matches!(d.body, Body::Later(_) | Body::Sch(_));
     if !g.doc.as_ref().is_some_and(blank) {
         return false;
     }
@@ -328,17 +329,30 @@ mod tests {
 
     // mutation：不看開的是哪種檔 → 看得到原始碼的也被曲線蓋住；別的範例也開 → 蓋錯
     #[test]
-    fn 先開的檔手機還不畫_有曲線就先看曲線() {
+    fn 先開的是電路圖_有曲線就先看曲線() {
         let _g = crate::test_global();
         crate::chip::forget();
         inv();
         assert!(!instead(&mut lock(&STATE), "inv"), "原始碼看得到，不蓋");
         open("inv.sch");
-        lock(&STATE).doc.as_mut().unwrap().body = Body::Later("先在電腦版看");
-        assert_eq!(view()["kind"], "later");
+        // 真的打開一張電路圖：硬塞別種內容的話，認錯種類也照樣綠
+        let dir = std::env::temp_dir().join(format!("nook-sweep-sch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("inv.sch");
+        std::fs::write(&file, "v {xschem version=3.4.5}\nN 0 0 100 0 {lab=A}\n").unwrap();
+        let real = crate::chip::sch::open(&file).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        lock(&STATE).doc.as_mut().unwrap().body = Body::Sch(Box::new(real));
+        assert_eq!(view()["kind"], "sch");
         assert!(!instead(&mut lock(&STATE), "other"));
         assert!(instead(&mut lock(&STATE), "inv"));
         assert_eq!(view()["sweep"]["on"], true);
+        // 關掉曲線看得到電路圖
+        let v = crate::chip::act("sweep-off", 0., 0.);
+        assert_eq!(
+            (&v["kind"], &v["sweep"]["on"]),
+            (&json!("sch"), &json!(false))
+        );
         lock(&STATE).full[0].sweep = None;
         lock(&STATE).sweep = None;
         assert!(!instead(&mut lock(&STATE), "inv"), "沒有曲線的照舊");

@@ -24,6 +24,8 @@ pub const WIRE_LAYER: u8 = 1;
 pub const TEXT_LAYER: u8 = 3;
 pub const SYM_LAYER: u8 = 4;
 pub const PIN_LAYER: u8 = 5;
+/// 網表的埠名：少了它輸入輸出只剩空框，縮小時也要看得到（nook-draw 有同一個數字）
+pub const NAME_LAYER: u8 = 250;
 
 /// 縮放倍率的範圍（螢幕像素／圖上一單位）
 pub const MIN_SCALE: f64 = 1e-4;
@@ -96,11 +98,13 @@ pub enum Shape {
 }
 
 /// 元件的腳位（符號裡圖層 5 的方框中心），整張圖的座標
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Pin {
     pub name: String,
     pub x: f64,
     pub y: f64,
+    /// 網表：寫在腳邊的字。沒有網路時是接死的常數（8'hB8），有網路時是只取它的哪幾位（[7:1]）
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -157,6 +161,9 @@ pub struct Camera {
     pub oy: f64,
 }
 
+/// 網表的元件寫在原始碼哪裡（`params` 的一項，值是「檔名:行」）
+pub const SRC_KEY: &str = "原始碼";
+
 const PARAM_KEYS: [&str; 7] = ["value", "W", "L", "w", "l", "nf", "model"];
 
 impl SchView {
@@ -201,6 +208,7 @@ impl SchView {
                         name: p.name.clone(),
                         x,
                         y,
+                        note: None,
                     }
                 })
                 .collect();
@@ -299,6 +307,65 @@ impl SchView {
             // 標題框不畫，也不能被選到
             .filter(|i| i.bbox.contains(x, y) && !is_title(&i.symbol))
             .min_by(|a, b| a.bbox.area().total_cmp(&b.bbox.area()))
+    }
+
+    /// 圖下面那一行：選了網路先寫網路（導線常貼著元件，點它就是要看它）；
+    /// 再來是指著的元件（`at` 是 instances 的索引）名字、符號、參數；都沒有寫有幾個元件
+    pub fn info(&self, net: Option<usize>, at: Option<usize>) -> String {
+        if let Some(n) = net.and_then(|n| self.nets.get(n)) {
+            return self.net_info(n);
+        }
+        let Some(i) = at.and_then(|i| self.instances.get(i)) else {
+            return format!("{} 個元件", self.instances.len());
+        };
+        let mut s = format!("{}　{}", i.name, i.symbol);
+        for (k, v) in &i.params {
+            s.push_str(&format!("　{k}={v}"));
+        }
+        s
+    }
+
+    /// 「問 Natasha」替他問的那句：點著的網路，沒有就點著的元件（跟 [`SchView::info`] 同一個順序）；都沒點是 None
+    pub fn ask(&self, net: Option<usize>, pick: Option<usize>) -> Option<String> {
+        if let Some(n) = net.and_then(|n| self.nets.get(n)) {
+            let name = n.name.as_ref().map(|s| format!(" {s}")).unwrap_or_default();
+            return Some(format!(
+                "電路圖上我點著的這條線{name}：訊號從哪裡來、送到哪裡、傳的是什麼？"
+            ));
+        }
+        let i = pick.and_then(|i| self.instances.get(i))?;
+        let at = (i.params.iter().find(|(k, _)| k == SRC_KEY))
+            .map(|(_, v)| format!("（{v}）"))
+            .unwrap_or_default();
+        Some(format!(
+            "電路圖上我點著的「{}」{at}在這個電路裡做什麼？",
+            i.name
+        ))
+    }
+
+    /// 「網路 D · 3 條導線 · M1.d、M2.d、R1.P」；標籤元件（lab_pin、ipin…）自己的接腳不列
+    fn net_info(&self, n: &Net) -> String {
+        const MAX: usize = 12;
+        let pins: Vec<String> = (n.pins.iter())
+            .filter_map(|&(i, k)| {
+                let i = self.instances.get(i)?;
+                let p = i.pins.get(k)?;
+                (i.label.is_none() || i.pins.len() != 1).then(|| format!("{}.{}", i.name, p.name))
+            })
+            .collect();
+        let mut s = format!(
+            "網路 {} · {} 條導線",
+            n.name.as_deref().unwrap_or("（沒有名字）"),
+            n.wires.len()
+        );
+        if !pins.is_empty() {
+            s.push_str(" · ");
+            s.push_str(&pins[..pins.len().min(MAX)].join("、"));
+            if pins.len() > MAX {
+                s.push_str(&format!(" 等 {} 個接腳", pins.len()));
+            }
+        }
+        s
     }
 
     /// 圖上 (x, y) 離 `tol` 以內最近的導線屬於哪個網路（nets 的索引）
@@ -705,6 +772,7 @@ fn parse_doc(lx: &mut Lex, depth: usize, bracket: bool, n_inst: &mut usize) -> R
                         name,
                         x: (x1 + x2) / 2.0,
                         y: (y1 + y2) / 2.0,
+                        note: None,
                     });
                     d.pin_attrs.push(p.clone());
                 }
@@ -1376,12 +1444,14 @@ T {Title} 0 -300 0 0 0.4 0.4 {font=Monospace layer=8}
                 Pin {
                     name: "P".into(),
                     x: 100.0,
-                    y: -130.0
+                    y: -130.0,
+                    note: None
                 },
                 Pin {
                     name: "M".into(),
                     x: 100.0,
-                    y: -70.0
+                    y: -70.0,
+                    note: None
                 }
             ]
         );
@@ -1492,7 +1562,8 @@ T {Title} 0 -300 0 0 0.4 0.4 {font=Monospace layer=8}
                 [Pin {
                     name: "X".into(),
                     x: px,
-                    y: py
+                    y: py,
+                    note: None
                 }],
                 "rot {rot} flip {flip}"
             );

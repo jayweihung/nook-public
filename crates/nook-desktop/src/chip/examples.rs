@@ -1168,7 +1168,14 @@ impl Root {
                     .tooltip(go.open.clone())
                     .disabled(busy)
                     .on_click(cx.listener(move |r, _, _, cx| r.ex_open(go.clone(), None, cx))),
-                // 沒檔、送模擬機跑（電路圖：Yosys 合成），結果在底下的紀錄
+                // 沒檔、要 Yosys 合成才有的電路圖：合成過就直接開
+                (None, Some("yosys")) => {
+                    let d = x.design.clone().unwrap_or_default();
+                    b.tooltip("Yosys 合成的電路圖；還沒跑過就先跑，好了自己打開")
+                        .disabled(busy || self.chip.sim.starting || self.chip.sim.pick != x.design)
+                        .on_click(cx.listener(move |r, _, _, cx| r.sim_sch(d.clone(), None, cx)))
+                }
+                // 其他送模擬機跑的，結果在底下的紀錄
                 (None, Some(flow)) => b
                     .tooltip("送模擬機跑，結果在底下的紀錄")
                     .disabled(self.chip.sim.starting || self.chip.sim.pick != x.design)
@@ -1261,7 +1268,23 @@ impl Root {
             return Vec::new();
         };
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        (x.file_steps(&name).into_iter())
+        // 合成的電路圖不是範例的檔：開著它的時候，其他步照範例先開的那個檔列
+        let net = name == eda::NETLIST;
+        let of = if net { x.first_name() } else { &name };
+        // 範例自己有電路圖檔的，合成的那張另外叫「合成」
+        let drawn = x.steps().iter().find(|s| s.key == "circuit").cloned();
+        let circuit = match drawn {
+            Some(s) if net && s.file.is_some() => Some(("合成".into(), Tab::Main)),
+            Some(s) if s.file.is_none() && s.run == Some("yosys") => (x.design.clone()).map(|d| {
+                let tab = if net { Tab::Main } else { Tab::Circuit(d) };
+                ("電路圖".into(), tab)
+            }),
+            _ => net.then(|| ("電路圖".into(), Tab::Main)),
+        };
+        let steps = x.file_steps(of);
+        let at = (steps.iter().position(|s| s.0 == "layout")).unwrap_or(steps.len());
+        let mut v: Vec<_> = (steps.into_iter())
+            .map(|(key, f, on)| (key, f, on && !net))
             .filter_map(|(key, f, on)| {
                 let label = match key {
                     "rtl" => "原始碼",
@@ -1274,7 +1297,11 @@ impl Root {
                 };
                 Some((label.into(), tab))
             })
-            .collect()
+            .collect();
+        if let Some(c) = circuit.filter(|_| !v.is_empty()) {
+            v.insert(at.min(v.len()), c);
+        }
+        v
     }
 
     /// 開這個範例的第 `file` 個檔（分頁列點過來）

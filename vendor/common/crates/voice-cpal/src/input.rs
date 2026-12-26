@@ -15,16 +15,17 @@ pub fn now() -> Option<DeviceId> {
     cpal::default_host().default_input_device()?.id().ok()
 }
 
-/// 收進 `buf`（最多 `max` 個），裝置不見了 `lost` 變 true。回串流、取樣率、聲道數。
+/// 收進 `buf`（最多 `max` 個），裝置不見了 `lost` 變 true。回串流、取樣率、聲道數、麥克風的名字。
 /// 裝置的預設格式只收 f32 和 i16，一律換成 f32
 pub fn open(
     buf: Arc<Mutex<Vec<f32>>>,
     max: Arc<AtomicUsize>,
     lost: Arc<AtomicBool>,
-) -> Result<(Stream, u32, usize), String> {
+) -> Result<(Stream, u32, usize, String), String> {
     let dev = cpal::default_host()
         .default_input_device()
         .ok_or("找不到麥克風")?;
+    let name = (dev.description()).map_or_else(|_| "麥克風".into(), |d| d.name().to_owned());
     let cfg = dev
         .default_input_config()
         .map_err(|e| format!("麥克風開不了：{e}"))?;
@@ -62,5 +63,5 @@ pub fn open(
     }
     .map_err(|e| format!("麥克風開不了：{e}"))?;
     stream.play().map_err(|e| format!("麥克風開不了：{e}"))?;
-    Ok((stream, rate, ch))
+    Ok((stream, rate, ch, name))
 }

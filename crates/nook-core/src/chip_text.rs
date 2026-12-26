@@ -398,8 +398,9 @@ pub fn wave(
     Ok(out)
 }
 
-/// 電路圖：每個元件的符號、參數、每支腳接到哪個網路。`net` 是點著的網路
-pub fn schematic(v: &SchView, net: Option<usize>, max: usize) -> String {
+/// 電路圖：每個元件的符號、參數、每支腳接到哪個網路。`net`、`pick` 是點著的網路、元件。
+/// 網表裡好幾個元件都叫「正反器」，所以點著的那個連接線整行再寫一次
+pub fn schematic(v: &SchView, net: Option<usize>, pick: Option<usize>, max: usize) -> String {
     let name = |k: usize| (v.nets[k].name.clone()).unwrap_or_else(|| format!("網路{}", k + 1));
     let mut on = std::collections::HashMap::new();
     for (k, n) in v.nets.iter().enumerate() {
@@ -415,8 +416,8 @@ pub fn schematic(v: &SchView, net: Option<usize>, max: usize) -> String {
     if let Some(k) = net.filter(|&k| k < v.nets.len()) {
         out.push_str(&format!("他點著的網路：{}\n", name(k)));
     }
-    let mut n = out.chars().count();
-    for (i, x) in v.instances.iter().enumerate() {
+    let line = |i: usize| {
+        let x = &v.instances[i];
         let mut s = format!("{} {}", x.name, x.symbol);
         if let Some(l) = &x.label {
             s.push_str(&format!(" 標籤 {l}"));
@@ -426,14 +427,31 @@ pub fn schematic(v: &SchView, net: Option<usize>, max: usize) -> String {
         }
         let pins: Vec<String> = (x.pins.iter().enumerate())
             .map(|(k, p)| match on.get(&(i, k)) {
-                Some(&net) => format!("{}→{}", p.name, name(net)),
-                None => format!("{} 沒接", p.name),
+                Some(&net) => match &p.note {
+                    Some(b) => format!("{}→{} 的 {b}", p.name, name(net)),
+                    None => format!("{}→{}", p.name, name(net)),
+                },
+                None => match &p.note {
+                    Some(v) => format!("{} 固定接 {v}", p.name),
+                    None => format!("{} 沒接", p.name),
+                },
             })
             .collect();
         if !pins.is_empty() {
             s.push_str(&format!("；腳：{}", pins.join("、")));
         }
         s.push('\n');
+        s
+    };
+    if let Some(i) = pick.filter(|&i| i < v.instances.len()) {
+        // 腳很多的（記憶體）也不能把整份清單擠掉
+        let s = line(i);
+        let few: String = s.trim_end().chars().take(1_000).collect();
+        out.push_str(&format!("他點著的元件：{few}\n"));
+    }
+    let mut n = out.chars().count();
+    for i in 0..v.instances.len() {
+        let s = line(i);
         if !push(&mut out, &mut n, &s, max.saturating_sub(100)) {
             out.push_str(&format!(
                 "（還有 {} 個元件放不下）\n",
@@ -610,14 +628,26 @@ mod tests {
             |n| (n == "res.sym").then(|| RES.to_string()),
         )
         .unwrap();
-        let s = schematic(&v, Some(0), CHIP_TEXT_MAX);
+        let s = schematic(&v, Some(0), None, CHIP_TEXT_MAX);
         assert!(s.contains("他點著的網路：VOUT"), "{s}");
         assert!(
             s.contains("R3 res.sym value=10k；腳：P→VOUT、M 沒接"),
             "{s}"
         );
         // 索引過期不會壞
-        assert!(!schematic(&v, Some(9), CHIP_TEXT_MAX).contains("點著"));
+        assert!(!schematic(&v, Some(9), Some(9), CHIP_TEXT_MAX).contains("點著"));
+        // 點著元件：那個元件連接線寫在最前面
+        assert!(!s.contains("點著的元件"), "{s}");
+        let s = schematic(&v, None, Some(0), CHIP_TEXT_MAX);
+        assert!(
+            s.contains("他點著的元件：R3 res.sym value=10k；腳：P→VOUT、M 沒接\nR3 "),
+            "{s}"
+        );
+        // 替他問的那句：先看線、再看元件，跟下面那行字同一個順序
+        let ask = |net, pick| v.ask(net, pick).unwrap_or_default();
+        assert!(ask(Some(0), Some(0)).contains("這條線 VOUT："));
+        assert!(ask(None, Some(0)).contains("「R3」在這個電路裡"));
+        assert_eq!((v.ask(None, None), v.ask(Some(9), Some(9))), (None, None));
     }
 
     #[test]
@@ -658,12 +688,12 @@ mod tests {
             with_note(Some(&x), true, None, body).unwrap(),
             "這個設計還沒有的步驟，和畫面上寫的原因：\n\
              SystemC 模型：這個範例還沒有\n波形：按跑模擬產生\n\
-             電路圖：還沒有檔，按這一步送模擬機跑 Yosys 合成\n版圖：類比電路不做版圖\n\n內容"
+             電路圖：還沒有檔，按這一步用 Yosys 合成出來\n版圖：類比電路不做版圖\n\n內容"
         );
         let phone = with_note(Some(&x), false, None, body).unwrap();
         assert!(phone.contains("波形：在電腦版按跑模擬產生\n"), "{phone}");
         assert!(
-            phone.contains("電路圖：在電腦版按這一步跑 Yosys 合成\n"),
+            phone.contains("電路圖：還沒有檔，按這一步用 Yosys 合成出來\n"),
             "{phone}"
         );
     }
@@ -691,7 +721,7 @@ mod tests {
             |_| None,
         )
         .unwrap();
-        assert!(schematic(&v, None, 9_000).chars().count() <= 9_000);
+        assert!(schematic(&v, None, None, 9_000).chars().count() <= 9_000);
     }
 
     fn run_of(id: &str, flow: &str, status: &str) -> Run {

@@ -48,7 +48,7 @@ pub(super) fn json(play: Option<&Playing>, d: &Doc, ex: Option<&Example>, o: &Op
     }
     let mine = play.filter(|x| Some(&x.p.ex) == d.ex.as_ref());
     let on = mine.and_then(|x| x.on(&d.path));
-    let t = o.cursor.unwrap_or(o.range.0);
+    let t = o.now();
     let v = mine.map(|x| x.p.view());
     json!({
         "on": on.is_some(),

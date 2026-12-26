@@ -38,7 +38,7 @@ interface Ear {
     fun cut(pcm: ByteArray): ByteArray
 }
 
-/** 一直聊的切句（common-voice 的 Live）：[start] 回這次的號碼，[hear] 回什麼見 [Talk] 的 on */
+/** 一直聊的切句（common-voice 的 Live）：[start] 給這支麥克風在她念時能不能聽（消得掉回音、戴耳機），回這次的號碼；[hear] 回什麼見 [Talk] 的 on */
 interface Line {
     fun start(barge: Boolean): Long
     fun hear(id: Long, pcm: ByteArray, n: Int, hers: Int): Long
@@ -255,9 +255,10 @@ class Talk(ctx: Context, private val am: AudioManager, private val line: Line, p
         val aec = if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId) else null
         try {
             val clean = aec != null && (aec.enabled || (aec.setEnabled(true) == AudioEffect.SUCCESS && aec.enabled))
-            // 她在念時一律聽著：回音沒消乾淨、聽到的是她自己，common-voice 會認出來、把門檻調高
+            // 她在念時也聽：回音沒消乾淨、聽到的是她自己，common-voice 會認出來、把門檻調高。
+            // 喇叭放的，回音消除或通話模式沒開成：她講完才聽。每次開麥克風都重新看
             note("一直聊：耳機 $phones 回音消除 $clean 通話模式 $calling", null)
-            id = line.start(true)
+            id = line.start(phones || clean && calling)
             rec.startRecording()
             val chunk = ByteArray(1920) // 0.06 秒
             while (open) {

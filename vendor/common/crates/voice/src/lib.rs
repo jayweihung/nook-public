@@ -6,6 +6,7 @@ pub mod ear;
 pub mod live;
 pub mod slot;
 pub mod speech;
+pub mod stay;
 pub mod turns;
 
 /// 聽寫沒成；帶的字是給人看的原因

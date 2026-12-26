@@ -9,7 +9,7 @@ fn 連後端只從_natasha_api_拿() {
     let direct: Vec<&str> = (SRC.lines().map(str::trim))
         .filter(|l| l.contains("self.api") && !l.starts_with("//"))
         .collect();
-    // natasha_api 自己那行，和三個只問「登入了沒」的
+    // natasha_api 自己那行、只問「登入了沒」的，和一直聊只比「還是同一次登入」的
     assert_eq!(
         direct
             .iter()
@@ -20,7 +20,9 @@ fn 連後端只從_natasha_api_拿() {
     );
     for l in &direct {
         assert!(
-            *l == "None => self.api.clone()," || l.contains("self.api.is_none()"),
+            *l == "None => self.api.clone(),"
+                || l.contains("self.api.is_none()")
+                || *l == "let same = (self.api.as_ref()).is_some_and(|a| Arc::ptr_eq(a, &c.api));",
             "這行繞過 natasha_api：{l}"
         );
     }
@@ -28,7 +30,7 @@ fn 連後端只從_natasha_api_拿() {
     let gate = &gate[..gate.find("\n    }\n").unwrap()];
     assert!(gate.contains("match self.natasha_kept()") && gate.contains("Some(_) => None"));
     // 念稿、人物也只在 natasha_open 裡拿到 api
-    for made in ["Speaker::new(", "Stage::start("] {
+    for made in ["voice::speaker(", "Stage::start("] {
         assert!(SRC.contains(made));
     }
 }

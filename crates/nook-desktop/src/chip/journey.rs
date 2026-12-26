@@ -340,7 +340,7 @@ impl Root {
             _ if self.writing().is_some() => self.writing().map(Write::tell).unwrap_or_default(),
             (_, Some(super::Doc::Wave(o))) => {
                 let mut v = self.play_on(o).map(Play::tell).unwrap_or_default();
-                let at = o.cursor.unwrap_or(o.range.0);
+                let at = o.now();
                 v.extend((o.machine.as_ref()).map(|m| format!("狀態圖：{}", m.say(at))));
                 v
             }

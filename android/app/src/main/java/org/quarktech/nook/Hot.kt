@@ -169,6 +169,9 @@ internal class Hot(private val act: NookActivity) {
     }
 
     /** 退到背景：影片先停（位置 pause 記了）；回來接著播。聽歌也一樣（站長在 Herdr 手機版說過先不要背景播） */
+    /** 影片正在出聲（頁面回報的） */
+    var loud = false; private set
+
     fun background(on: Boolean) {
         val w = web ?: return
         w.evaluateJavascript("window.nookSet && window.nookSet({hold: $on})", null)
@@ -946,6 +949,7 @@ internal class Hot(private val act: NookActivity) {
         val face = { player?.let { JSONObject(it.toString()).apply { remove("url") }.toString() } }
         val was = face()
         val j = take(JSONObject(NativeNook.trendDo(op("ytmsg", "body" to body)))) ?: return
+        if (j.has("loud")) loud = j.optBoolean("loud")
         j.optJSONObject("next")?.let { show(it) }
         if (face() != was) repaint()
     }
@@ -981,7 +985,7 @@ internal class Hot(private val act: NookActivity) {
     private fun dropWeb() {
         chrome.onHideCustomView()
         val w = web ?: return
-        web = null
+        web = null; loud = false
         act.root.removeView(layer); layer = null; bar = null; hole = null; under = null; side = null; titleLine = null
         (w.parent as? ViewGroup)?.removeView(w)
         w.clearCache(true)

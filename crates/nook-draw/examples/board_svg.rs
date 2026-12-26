@@ -14,6 +14,13 @@ const LIGHT: Colors = Colors {
     accent: 0x1668dc,
 };
 
+const VGA: Kind = Kind::Screen {
+    width: 8,
+    height: 4,
+    cols: 16,
+    rows: 8,
+};
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let (out, w) = (&a[0], a[1].parse::<f64>().expect("寬"));
@@ -45,6 +52,9 @@ fn main() {
             part(Kind::Traffic, "north", "100"),
             part(Kind::Traffic, "south", "001"),
             part(Kind::Traffic, "east", "x10"),
+            part(VGA, "可視區", "101 10 1 1 1"),
+            part(VGA, "換行", "1011 1 0 0 1"),
+            part(VGA, "換張", "11 101 0 1 0"),
         ],
     };
     let wc = WaveColors {

@@ -173,6 +173,8 @@ struct Opened {
     wave: Arc<Mutex<Wave>>,
     tree: Vec<Module>,
     range: (u64, u64),
+    /// 沒放游標時看哪一刻：重設完、板子上都有值的那一刻（`board::start`）
+    start: u64,
     scale: Option<Scale>,
     picked: Vec<SigId>,
     win: (u64, u64),
@@ -205,6 +207,11 @@ struct Opened {
 }
 
 impl Opened {
+    /// 板子、狀態圖看的那一刻
+    fn now(&self) -> u64 {
+        self.cursor.unwrap_or(self.start)
+    }
+
     fn rx(&self, id: SigId) -> Radix {
         self.radix.get(&id).copied().unwrap_or_default()
     }
@@ -413,6 +420,10 @@ impl Root {
         match ext.as_str() {
             "gds" => return self.chip_open_gds(path, cx),
             "sch" => return self.chip_open_sch(path, cx),
+            // Yosys 合成的網表（sim_sch）；其他 .json 不收
+            "json" if file_name(&path) == nook_core::eda::NETLIST => {
+                return self.chip_open_sch(path, cx)
+            }
             // 模擬機跑的示波器存在快取裡的（sim_scope）
             "scope" => return self.chip_open_scope(path, cx),
             e if nook_core::eda::SRC_EXTS.contains(&e)
@@ -446,12 +457,13 @@ impl Root {
                             let first = nook_core::board::first_rows(&w, &slots);
                             let machine = (fsm.as_ref())
                                 .and_then(|f| nook_core::fsm::Machine::load(&mut w, &name, f));
-                            (w, tree, range, scale, slots, first, machine)
+                            let start = nook_core::board::start(&mut w, &slots, range);
+                            (w, tree, range, start, scale, slots, first, machine)
                         })
                 })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                let got = got.map(|(w, tree, range, scale, slots, first, machine)| {
+                let got = got.map(|(w, tree, range, start, scale, slots, first, machine)| {
                     // 這個設計存過視圖：照它勾、設進位、回到那段時間；不然先勾最上層有訊號的模組前幾條
                     let kept = r.play_kept(&path);
                     let saved = (kept.as_ref().or(r.sim_view_for(&path)))
@@ -475,6 +487,7 @@ impl Root {
                         wave: Arc::new(Mutex::new(w)),
                         tree,
                         range,
+                        start,
                         scale,
                         picked,
                         win: time
@@ -909,11 +922,11 @@ impl Root {
                 o.picked.retain(|&p| p != s);
                 self.chip_changed(cx);
             }
-            // 版圖收尺規、電路圖取消選的網路、示波器收游標
+            // 版圖收尺規、電路圖取消選的網路、元件、示波器收游標
             "escape" if !wave => {
                 let had = match self.chip.cur.as_mut() {
                     Some(Doc::Gds(g)) => g.ruler.take().is_some(),
-                    Some(Doc::Sch(s)) => s.net.take().is_some(),
+                    Some(Doc::Sch(s)) => s.clear(),
                     Some(Doc::Scope(s)) => s.clear(),
                     _ => false,
                 };
@@ -978,7 +991,7 @@ impl Root {
         let radix: Vec<Radix> = ids.iter().map(|i| o.rx(*i)).collect();
         let (wave, win, cursor, cursor2) = (o.wave.clone(), o.win, o.cursor, o.cursor2);
         let (mine, slots) = (wave.clone(), o.slots.clone());
-        let lit_at = cursor.unwrap_or(o.range.0);
+        let lit_at = o.now();
         let plot = (f64::from(w) - dw::label_w(f64::from(w))).max(1.) as u32;
         cx.spawn(async move |this, cx| {
             let got = cx
@@ -1152,13 +1165,24 @@ impl Root {
                 cx,
             ))
         });
+        // 左欄沒畫出來（收起、窄視窗、做動手題）：那行失敗、提示改放主畫面上面
+        let note = (c.note.clone().filter(|_| side.is_none())).map(|n| {
+            (div().flex_none().pb(px(8.)))
+                .text_size(tx(13.))
+                .text_color(rgb(t.warn))
+                .child(n)
+        });
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .children(side)
             .children(line)
-            .children(main.map(|m| div().flex_1().min_w_0().flex().flex_col().child(m)))
+            .children(main.map(|m| {
+                (div().flex_1().min_w_0().flex().flex_col())
+                    .children(note)
+                    .child(m)
+            }))
             .into_any_element()
     }
 
@@ -1276,7 +1300,11 @@ impl Root {
             ),
             Doc::Sch(s) => (
                 s.info(),
-                "滾輪縮放、拖曳平移、滑鼠停在元件上看參數、點導線看整個網路（Esc 取消） · F 全部 · ＋− 縮放",
+                if s.has_src() {
+                    "滾輪縮放、拖曳平移 · 點元件或導線選起來，Esc 取消 · 同一個元件再點一次看程式 · F 全部"
+                } else {
+                    "滾輪縮放、拖曳平移、滑鼠停在元件上看參數、點導線看整個網路（Esc 取消） · F 全部 · ＋− 縮放"
+                },
                 self.chip_sch(s, cx),
             ),
             Doc::Scope(s) => (
@@ -1411,6 +1439,10 @@ impl Root {
             .children(match d {
                 Doc::Wave(o) if !bare => Some(self.chip_wave_buttons(o, cx)),
                 _ => None,
+            })
+            .children(match d {
+                Doc::Sch(s) if !bare => self.chip_sch_buttons(s, cx),
+                _ => vec![],
             })
             .when(
                 !about && sweep.is_none() && write.is_none() && matches!(d, Doc::Src(_)),
@@ -1885,6 +1917,11 @@ impl Root {
                     r.chip_radix(cx);
                 }),
             )
+            .on_hover(cx.listener(|r, over: &bool, _, cx| {
+                if !over {
+                    r.chip_unhover(cx);
+                }
+            }))
             .on_mouse_move(cx.listener(|r, ev: &MouseMoveEvent, _, cx| {
                 if ev.pressed_button != Some(MouseButton::Left) {
                     r.chip.drag = None;

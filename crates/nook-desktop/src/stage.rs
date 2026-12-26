@@ -55,17 +55,12 @@ fn canvas(avatar: &Avatar, h: u32) -> Result<Offscreen, RenderError> {
     Offscreen::new(&avatar.model, h * 2 / 3, h)
 }
 
-/// 旁邊留得下大一點的人物：文字這麼寬
+/// 輸入列旁邊留得下人物：文字這麼寬
 pub const BESIDE_W: f32 = 700.;
 
-/// 角落的人物多大（寬、高，點）：文字是主角，看得清楚臉就好（站長 #1050）；手機同一套比例
-pub fn corner_size(big: bool) -> (f32, f32) {
-    if big {
-        (180., 204.)
-    } else {
-        (120., 136.)
-    }
-}
+/// 角落的人物多大（寬、高，點）：文字是主角，看得清楚臉就好（站長 #1050）。
+/// Natasha 在右欄、整頁，老師在上課，都一樣大（站長 #1251）
+const CORNER: (f32, f32) = (120., 136.);
 
 /// 右下角的人物，Natasha 和老師同一塊：像直播主，去背的上半身站在下面那列後面，沒有框（畫法在 common-avatar-gpui，跟 qt-app 同一份）。
 /// 背後一圈主色的光淡到邊緣就沒了，`loud`（0..1）越大越亮。還沒畫好是圓裡一個字
@@ -73,11 +68,10 @@ pub fn corner(
     frame: Option<Arc<RenderImage>>,
     name: &'static str,
     loud: f32,
-    big: bool,
     t: &Tokens,
 ) -> gpui_kit::Div {
     // 畫面縮放照乘（common 那份不知道 Nook 的縮放）；還沒畫好那個字不跟著字大小設定
-    let (w, h) = corner_size(big);
+    let (w, h) = CORNER;
     let z = theme::zoom();
     common_avatar_gpui::corner(frame, name, loud, (w * z, h * z), Hsla::from(rgb(t.accent)))
 }

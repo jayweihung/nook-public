@@ -484,8 +484,9 @@ impl WaveView {
                         col.accent,
                         1.0,
                     ));
-                    // 放得下才寫，不縮、不切半個字
-                    if m.measure(hex, f).width + 2.0 * sl + 4.0 <= sw {
+                    // 放得下才寫，不縮、不切半個字。字在中線上，斜邊在那裡幾乎不佔寬；
+                    // 留白抓寬了，手機直立看整段時一位數的值會整排不見
+                    if m.measure(hex, f).width + 4.0 <= sw {
                         out.push(text(
                             hex.clone(),
                             (x0 + x1) / 2.0,
@@ -619,6 +620,8 @@ mod tests {
                 vec![
                     seg(0, 300, Val::Bus("a5".into())),
                     seg(300, 310, Val::Bus("ff".into())),
+                    // 手機直立看 LFSR 整段的寬度：一位數在 15px 的格子要寫得出來
+                    seg(310, 325, Val::Bus("c".into())),
                 ],
             ),
             row("e", 1, vec![seg(0, 1000, Val::Z)]),
@@ -626,6 +629,7 @@ mod tests {
         let ps = v.prims(LABEL_W + 1000.0, &C, &FixedWidthMeasurer);
         let t = texts(&ps);
         assert!(t.contains(&"a5") && !t.contains(&"ff"));
+        assert!(t.contains(&"c"));
         assert_eq!(strokes(&ps, "#ccaa00").len(), 1);
         assert!(t.contains(&"d[8]"), "多位元名字後面寫位元數");
     }

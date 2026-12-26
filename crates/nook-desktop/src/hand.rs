@@ -361,6 +361,7 @@ impl Root {
         let bar = SayBar {
             id: "hand-say",
             script: &s.answer,
+            slim: false,
             at: s.answer_at,
             speaking: s.answering,
             paused: (self.classroom.speaker.as_ref()).is_some_and(Speaker::paused),

@@ -35,6 +35,17 @@ fn to_draw(slots: &[cb::Slot], lit: &[String]) -> db::Board {
             cb::Kind::Switch => db::Kind::Switch,
             cb::Kind::SevenSeg => db::Kind::SevenSeg,
             cb::Kind::Traffic => db::Kind::Traffic,
+            cb::Kind::Screen {
+                width,
+                height,
+                cols,
+                rows,
+            } => db::Kind::Screen {
+                width,
+                height,
+                cols,
+                rows,
+            },
         },
         name: s.name.clone(),
         bits: lit.get(i).cloned().unwrap_or_default(),
@@ -73,13 +84,13 @@ impl Root {
         if let Some(p) = self.play_on(o) {
             for (s, d) in o.slots.iter().zip(&mut b.parts) {
                 if let Some(i) = p.input(&o.tree, s) {
-                    (d.kind, d.bits) = (db::Kind::Switch, p.bits(i, o.cursor.unwrap_or(o.range.0)));
+                    (d.kind, d.bits) = (db::Kind::Switch, p.bits(i, o.now()));
                 }
             }
         }
         bench::Bench {
             board: b,
-            states: (o.machine.as_ref()).map(|m| states(m, o.cursor.unwrap_or(o.range.0))),
+            states: (o.machine.as_ref()).map(|m| states(m, o.now())),
         }
     }
 
@@ -109,7 +120,7 @@ impl Root {
             return;
         };
         let ids = cb::ids(&o.slots, o.machine.as_ref());
-        let from = o.cursor.unwrap_or(o.range.0);
+        let from = o.now();
         if self.play_step(from, fwd, cx) {
             return;
         }
@@ -124,8 +135,8 @@ impl Root {
     fn board_rewind(&mut self, cx: &mut Context<Self>) {
         self.chip.board.playing = None;
         if let Some(o) = self.chip.wave_mut() {
-            o.cursor = Some(o.range.0);
-            o.win = cw::show(o.win, o.range.0, o.range);
+            o.cursor = Some(o.start);
+            o.win = cw::show(o.win, o.start, o.range);
         }
         self.chip_changed(cx);
     }
@@ -144,7 +155,7 @@ impl Root {
             return;
         };
         let ids = cb::ids(&o.slots, o.machine.as_ref());
-        let (wave, range) = (o.wave.clone(), o.range);
+        let (wave, range, start) = (o.wave.clone(), o.range, o.start);
         cx.spawn(async move |this, cx| {
             let mut first = true;
             loop {
@@ -153,7 +164,7 @@ impl Root {
                     let o = r.chip.wave_mut();
                     (o.filter(|o| Arc::ptr_eq(&o.wave, &wave))).and_then(|o| o.cursor)
                 });
-                let from = now.ok().flatten().unwrap_or(range.0);
+                let from = now.ok().flatten().unwrap_or(start);
                 let (w, i) = (wave.clone(), ids.clone());
                 let got = cx
                     .background_executor()
@@ -163,7 +174,7 @@ impl Root {
                     })
                     .await;
                 let at = match got {
-                    Ok(None) if first => Ok(Some(range.0)),
+                    Ok(None) if first => Ok(Some(start)),
                     x => x,
                 };
                 first = false;
@@ -238,7 +249,7 @@ impl Root {
         };
         let Some(m) = &o.machine else { return };
         let name = m.states[i].name.clone();
-        match m.enter(i, o.cursor.unwrap_or(o.range.0)) {
+        match m.enter(i, o.now()) {
             Some(t) => {
                 o.cursor = Some(t);
                 o.win = cw::show(o.win, t, o.range);
@@ -326,7 +337,7 @@ impl Root {
                     .text_size(tx(12.))
                     .text_color(rgb(t.muted))
                     .child({
-                        let t = o.cursor.unwrap_or(o.range.0);
+                        let t = o.now();
                         let at = cw::fmt_time(o.scale, t);
                         match play {
                             Some(p) => format!("第 {} 拍（{at}）", p.beat(t)),
@@ -380,7 +391,7 @@ impl Root {
                         .when(unpx(w) < 620., |d| d.min_h(px(46.)))
                         .text_size(tx(13.))
                         .text_color(rgb(t.fg))
-                        .child(m.say(o.cursor.unwrap_or(o.range.0)))
+                        .child(m.say(o.now()))
                 }))
                 .into_any_element(),
         )

@@ -593,6 +593,9 @@ internal class Lesson(private val act: NookActivity) {
         if (front && v.optLong("lineMs") > 0) act.ui.postDelayed(talk, POLL_MS)
     }
 
+    /** 老師（或老師的回答）正在出聲 */
+    internal val loud get() = voice?.let { it.speaking && !it.paused } == true
+
     /** 停掉正在念的；回來或換句再從這句念 */
     internal fun hush() { voice?.stop(); spoken = ""; heard = false; answering = false; answerOn = false }
 

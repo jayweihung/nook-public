@@ -31,6 +31,9 @@ pub const FLOWS: [(&str, &str); 6] = [
 ];
 /// 示波器只有這兩顆閘有電晶體的電路圖可以算
 const SPICE: [&str; 2] = ["inv", "nand2"];
+/// Yosys 合成出的網表（電路圖從它排，見 [`crate::netlist`]）
+pub const NETLIST: &str = "netlist.json";
+
 /// 後端只給這幾個檔，下載也只收這幾個；stage-*.gds 是後段流程（見 [`crate::flow`]）每一站的版圖
 pub const ARTIFACTS: [&str; 9] = [
     "wave.fst",
@@ -500,6 +503,13 @@ impl Run {
             .into_iter()
             .find(|n| self.artifacts.iter().any(|a| a.name == *n))
     }
+
+    /// Yosys 合成完、有網表：畫得出電路圖（[`crate::netlist`]）
+    pub fn netlist(&self) -> bool {
+        self.flow == "yosys"
+            && self.status == "done"
+            && self.artifacts.iter().any(|a| a.name == NETLIST)
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -719,6 +729,8 @@ impl Step {
     /// 沒有檔的寫為什麼（有檔的是空的）。`can_run`：這裡有沒有模擬的鈕；手機沒有，要跑的叫人去電腦版
     pub fn missing(&self, can_run: bool) -> String {
         match self.run {
+            // 電腦、手機都按得到：合成好自己打開
+            Some("yosys") => "還沒有檔，按這一步用 Yosys 合成出來".into(),
             Some(flow) => {
                 let name = (FLOWS.iter().find(|(f, _)| *f == flow)).map_or(flow, |(_, n)| n);
                 if can_run {
@@ -2216,6 +2228,52 @@ impl Client {
         check(resp).map(|_| ())
     }
 
+    /// 這個設計合成出來的網表：最近一次 Yosys 跑好的直接下載；沒有就接在跑的那次、或送一次，
+    /// 每看一次進度前叫一次 `wait`（睡一下），回 false 就不等了（回 None，送出去的照跑）
+    pub fn eda_netlist(
+        &self,
+        design: &str,
+        dir: &Path,
+        mut wait: impl FnMut() -> bool,
+    ) -> std::result::Result<Option<PathBuf>, String> {
+        let say = |e: ApiError| error_text(&e);
+        let runs = self.eda_runs(design).map_err(say)?.runs;
+        let yosys = || runs.iter().filter(|r| r.flow == "yosys");
+        let old = (yosys().find(|r| r.netlist())).or_else(|| yosys().find(|r| r.active()));
+        let mut run = match old {
+            Some(r) => r.clone(),
+            None => self.eda_start(design, "yosys").map_err(say)?,
+        };
+        while run.active() {
+            if !wait() {
+                return Ok(None);
+            }
+            run = self.eda_run(&run.id).map_err(say)?;
+        }
+        self.eda_netlist_of(&run, dir).map(Some)
+    }
+
+    /// 下載這一筆合成出來的網表
+    pub fn eda_netlist_of(&self, run: &Run, dir: &Path) -> std::result::Result<PathBuf, String> {
+        safe_id(&run.id).map_err(|e| error_text(&e))?;
+        let Some(art) = run.artifacts.iter().find(|a| a.name == NETLIST) else {
+            let log = run.log_tail.as_deref().unwrap_or_default();
+            let last = log.lines().rev().find(|l| !l.trim().is_empty());
+            let why = last.map(|l| format!("。最後一行：{}", l.trim()));
+            return Err(format!(
+                "沒合成出電路圖（{}）{}",
+                run.status_text(),
+                why.unwrap_or_default()
+            ));
+        };
+        let max = crate::netlist::MAX_JSON as u64;
+        if art.size > max {
+            return Err("網表檔超過 8MB，畫不了".into());
+        }
+        let url = format!("/api/v1/eda/runs/{}/artifacts/{NETLIST}", run.id);
+        self.eda_fetch_max(&url, &dir.join(&run.id), NETLIST, &art.sha256, max)
+    }
+
     /// 下載這筆的一個檔到 `dir/<run id>/<name>`，sha256 跟 artifacts 寫的一樣才交出路徑。
     /// 已經下載過、內容對得上就不再拿。先寫 .part，對上了才換成正式檔名
     pub fn eda_artifact(
@@ -2453,6 +2511,51 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn 網表_跑好的直接拿_沒有就送_yosys() {
+        use crate::api::tests::{client, reply, serve_many};
+        // "abc" 的 sha256
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let run = |status: &str, arts: &str| {
+            format!(
+                r#"{{"id":"r-9","design":"alu","flow":"yosys","status":"{status}","artifacts":[{arts}]}}"#
+            )
+        };
+        let art =
+            |size: u64| format!(r#"{{"name":"netlist.json","size":{size},"sha256":"{sha}"}}"#);
+        let ok = |body: String| reply("200 OK", "", body.as_bytes());
+        let dir = std::env::temp_dir().join(format!("nook-netlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let list = |r: String| ok(format!(r#"{{"runs":[{r}]}}"#));
+        let (base, h) = serve_many(vec![
+            list(String::new()),
+            reply("202 Accepted", "", run("queued", "").as_bytes()),
+            ok(run("done", &art(3))),
+            ok("abc".into()),
+            list(run("done", &art(3))),
+            list(run("running", "")),
+            list(run("done", &art(9 << 20))),
+        ]);
+        let c = client(&base);
+        let mut waits = 0;
+        let path = c.eda_netlist("alu", &dir, || {
+            waits += 1;
+            true
+        });
+        let path = path.unwrap().unwrap();
+        assert_eq!((std::fs::read(&path).unwrap(), waits), (b"abc".to_vec(), 1));
+        // 跑好的那次：不送、下載過的不再拿
+        assert_eq!(c.eda_netlist("alu", &dir, || true), Ok(Some(path)));
+        // 在跑的那次接著等；不等了
+        assert_eq!(c.eda_netlist("alu", &dir, || false), Ok(None));
+        let e = c.eda_netlist("alu", &dir, || true).unwrap_err();
+        assert!(e.contains("8MB"), "{e}");
+        let sent = h.join().unwrap();
+        assert!(sent[1].starts_with("post /api/v1/eda/runs "), "{}", sent[1]);
+        assert!(sent[3].starts_with("get /api/v1/eda/runs/r-9/artifacts/netlist.json "));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

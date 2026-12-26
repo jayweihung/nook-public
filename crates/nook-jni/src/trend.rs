@@ -843,7 +843,7 @@ impl Hot {
         Some(format!("window.nookSet && window.nookSet({d})"))
     }
 
-    /// 影片頁送來的（照白名單）。回 `{"eval","next":要載的下一支,"player"}`
+    /// 影片頁送來的（照白名單）。回 `{"eval","next":要載的下一支,"player","loud":現在有沒有在出聲}`
     fn yt_msg(&mut self, body: &str) -> Value {
         let now = now_ms();
         let mut out = json!({});
@@ -859,6 +859,7 @@ impl Hot {
                 if !v.away {
                     v.paused = paused;
                 }
+                out["loud"] = json!(!paused);
                 if let Some(t) = v.save.feed(t, paused, now) {
                     self.change(trend::progress_change(&id, t, now));
                 }

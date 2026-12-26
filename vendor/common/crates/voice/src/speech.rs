@@ -43,8 +43,271 @@ pub fn dest(s: &str) -> Dest {
     Dest::Open
 }
 
-/// 念的時候不要念出來的：連結的網址（只念連結的字）、markdown 記號
+/// `$…$`、`$$…$$` 從第一個 `$` 起：收在哪（byte，含結尾的 `$`）。照 pandoc 的規矩分辨錢號；
+/// 一行（`$$` 是一段）寫完、或寫到「。」還沒收就不是算式
+fn math(s: &str) -> Dest {
+    if let Some(r) = s.strip_prefix("$$") {
+        return match (r.find("$$"), r.contains("\n\n")) {
+            (Some(n), _) => Dest::End(n + 4),
+            (None, true) => Dest::No,
+            _ => Dest::Open,
+        };
+    }
+    let mut last = ' ';
+    let mut it = s[1..].char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        match c {
+            '\n' | '。' | '`' => return Dest::No,
+            c if i == 0 && c.is_whitespace() => return Dest::No,
+            '$' if !last.is_whitespace() && last != '\\' => match it.peek() {
+                Some((_, n)) if n.is_ascii_digit() => {}
+                _ => return Dest::End(i + 2),
+            },
+            _ => {}
+        }
+        last = c;
+    }
+    Dest::Open
+}
+
+/// 反引號裡的程式（`` `$dumpfile` ``）從第一個反引號起：收在哪。一行寫完、或寫到「。」還沒收就不是
+fn code(s: &str) -> Dest {
+    let n = s.len() - s.trim_start_matches('`').len();
+    let line = s[n..].find(['\n', '。']);
+    match s[n..line.map_or(s.len(), |e| n + e)].find(&s[..n]) {
+        Some(e) => Dest::End(n + e + n),
+        None if line.is_some() => Dest::No,
+        None => Dest::Open,
+    }
+}
+
+/// 這個 `$` 是不是算式的開頭（`\$` 是錢號）
+fn opens(before: &str) -> bool {
+    !before.ends_with('\\')
+}
+
+/// 算式換成念得出來的話（「2 分之 1」「x 平方 小於等於 10」）；認不得的寫法、太長的只說「算式」，看畫面就好
+fn spoken(tex: &str) -> String {
+    const LONG: usize = 60;
+    let mut p = Tex {
+        rest: tex,
+        deep: 0,
+        given: tex.matches('|').count() == 1,
+    };
+    match p.run() {
+        Some(t) if p.rest.is_empty() && t.chars().count() <= LONG => {
+            t.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        _ => "算式".into(),
+    }
+}
+
+struct Tex<'a> {
+    rest: &'a str,
+    deep: usize,
+    /// 只有一條 `|`：P(A|B) 的「給定」；兩條是絕對值，念不清楚
+    given: bool,
+}
+
+impl Tex<'_> {
+    fn next(&mut self) -> Option<char> {
+        let c = self.rest.chars().next()?;
+        self.rest = &self.rest[c.len_utf8()..];
+        Some(c)
+    }
+
+    /// 念到這一層的 `}`（留著不吃）或結尾；認不得就是 `None`
+    fn run(&mut self) -> Option<String> {
+        let mut out = String::new();
+        while !self.rest.is_empty() && !self.rest.starts_with('}') {
+            self.one(&mut out)?;
+        }
+        Some(out)
+    }
+
+    /// 指令、`^`、`_` 後面的那一份：`{…}` 或一個字
+    fn arg(&mut self) -> Option<String> {
+        // 別人寫的字：括號、`^` 一直套下去不能把堆疊用完
+        if self.deep > 20 {
+            return None;
+        }
+        self.deep += 1;
+        self.rest = self.rest.trim_start();
+        let t = if self.rest.starts_with('{') {
+            self.next();
+            let t = self.run()?;
+            (self.next()? == '}').then_some(t)?
+        } else {
+            let mut out = String::new();
+            self.one(&mut out)?;
+            out
+        };
+        self.deep -= 1;
+        Some(t.trim().into())
+    }
+
+    /// 後面接著 `c`（`_`、`^`）就念它的那一份
+    fn after(&mut self, c: char) -> Option<Option<String>> {
+        match self.rest.trim_start().strip_prefix(c) {
+            Some(r) => {
+                self.rest = r;
+                self.arg().map(Some)
+            }
+            None => Some(None),
+        }
+    }
+
+    fn one(&mut self, out: &mut String) -> Option<()> {
+        let c = self.rest.chars().next()?;
+        let say = match c {
+            '{' => self.arg()?,
+            '\\' => {
+                self.next();
+                return self.command(out);
+            }
+            _ => {
+                self.next();
+                match c {
+                    '^' => match self.arg()?.as_str() {
+                        "2" => " 平方 ".into(),
+                        "3" => " 立方 ".into(),
+                        "T" => " 轉置 ".into(),
+                        "度" => " 度 ".into(),
+                        n => format!(" 的 {n} 次方 "),
+                    },
+                    '_' => format!(" {} ", self.arg()?),
+                    '-' if out.trim().is_empty() || out.ends_with(['(', '，']) => "負 ".into(),
+                    '-' => " 減 ".into(),
+                    '+' => " 加 ".into(),
+                    '*' => " 乘 ".into(),
+                    '/' => " 除以 ".into(),
+                    '=' => " 等於 ".into(),
+                    '<' => " 小於 ".into(),
+                    '>' => " 大於 ".into(),
+                    '|' if self.given => " 給定 ".into(),
+                    '~' => " ".into(),
+                    '|' | '&' | '#' | '%' => return None,
+                    c => c.to_string(),
+                }
+            }
+        };
+        out.push_str(&say);
+        Some(())
+    }
+
+    fn command(&mut self, out: &mut String) -> Option<()> {
+        let n = (self.rest)
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(self.rest.len());
+        let (name, rest) = self.rest.split_at(n);
+        self.rest = rest;
+        let say = match name {
+            "" => match self.next()? {
+                ',' | ';' | ':' | '!' | ' ' | '{' | '}' => " ",
+                '%' => "%",
+                _ => return None,
+            },
+            "frac" | "dfrac" | "tfrac" => {
+                let (a, b) = (self.arg()?, self.arg()?);
+                out.push_str(&format!(" {b} 分之 {a} "));
+                return Some(());
+            }
+            "sqrt" => {
+                if self.rest.starts_with('[') {
+                    return None;
+                }
+                let a = self.arg()?;
+                out.push_str(&format!(" 根號 {a} "));
+                return Some(());
+            }
+            "text" | "mathrm" | "mathbf" | "mathbb" | "mathcal" | "mathit" | "operatorname"
+            | "boldsymbol" | "bm" | "hat" | "bar" | "vec" | "tilde" => {
+                let a = self.arg()?;
+                out.push_str(&format!(" {a} "));
+                return Some(());
+            }
+            // 「i 等於 1 到 n 的總和」
+            "sum" | "prod" | "int" => {
+                let (from, to) = (self.after('_')?, self.after('^')?);
+                let what = match name {
+                    "sum" => "總和",
+                    "prod" => "連乘",
+                    _ => "積分",
+                };
+                out.push_str(&match (from, to) {
+                    (Some(a), Some(b)) => format!(" {a} 到 {b} 的{what} "),
+                    (Some(a), None) => format!(" {a} 的{what} "),
+                    (None, None) => format!(" {what} "),
+                    (None, Some(_)) => return None,
+                });
+                return Some(());
+            }
+            "left" | "right" | "big" | "Big" | "bigl" | "bigr" | "quad" | "qquad"
+            | "displaystyle" | "langle" | "rangle" => " ",
+            "mid" => " 給定 ",
+            "times" | "cdot" | "odot" => " 乘 ",
+            "div" => " 除以 ",
+            "pm" => " 正負 ",
+            "le" | "leq" => " 小於等於 ",
+            "ge" | "geq" => " 大於等於 ",
+            "ll" => " 遠小於 ",
+            "gg" => " 遠大於 ",
+            "ne" | "neq" => " 不等於 ",
+            "approx" | "sim" => " 約等於 ",
+            "propto" => " 正比於 ",
+            "in" => " 屬於 ",
+            "to" | "rightarrow" => " 到 ",
+            "infty" => " 無限大 ",
+            "partial" => " 偏 ",
+            "nabla" => " 梯度 ",
+            "top" => " T ",
+            "circ" => " 度 ",
+            "ldots" | "cdots" | "dots" => "…",
+            // 字母和函數照名字念
+            "alpha" | "beta" | "gamma" | "delta" | "epsilon" | "varepsilon" | "zeta" | "eta"
+            | "theta" | "lambda" | "mu" | "nu" | "xi" | "pi" | "rho" | "sigma" | "tau" | "phi"
+            | "varphi" | "chi" | "psi" | "omega" | "Gamma" | "Delta" | "Theta" | "Lambda"
+            | "Pi" | "Sigma" | "Phi" | "Psi" | "Omega" | "log" | "ln" | "exp" | "sin" | "cos"
+            | "tan" | "max" | "min" | "lim" | "arg" => {
+                out.push_str(&format!(" {} ", name.trim_start_matches("var")));
+                return Some(());
+            }
+            _ => return None,
+        };
+        out.push_str(say);
+        Some(())
+    }
+}
+
+/// 念的時候不要念出來的：連結的網址（只念連結的字）、markdown 記號；算式換成念得出來的話
 pub fn speakable(s: &str) -> String {
+    let mut plain = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find(['$', '`']) {
+        plain.push_str(&rest[..i]);
+        if rest[i..].starts_with('`') {
+            // 程式照原樣念，裡面的 `$` 不是算式
+            let n = match code(&rest[i..]) {
+                Dest::End(n) => n,
+                _ => 1,
+            };
+            plain.push_str(&rest[i..i + n]);
+            rest = &rest[i + n..];
+            continue;
+        }
+        match math(&rest[i..]) {
+            Dest::End(n) if opens(&rest[..i]) => {
+                plain.push_str(&spoken(rest[i..i + n].trim_matches('$')));
+                rest = &rest[i + n..];
+            }
+            _ => {
+                plain.push('$');
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    plain.push_str(rest);
+    let s = plain.as_str();
     let mut text = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(i) = rest.find("](") {
@@ -140,7 +403,46 @@ impl Speech {
                 }
                 continue;
             }
+            // 程式碼區塊也不念；一行寫完的 ```x``` 不是區塊
+            if c == '`' && rest[start..i].trim().is_empty() && rest[i..].starts_with("```") {
+                let line = rest[i..].find('\n').map(|n| i + n);
+                if !rest[i + 3..line.unwrap_or(rest.len())].contains('`') {
+                    // 收尾那行可以縮排（清單裡的程式碼）；沒有下一行就還沒收
+                    let mut at = line.map_or(rest.len(), |n| n + 1);
+                    let shut = rest[at..].split_inclusive('\n').find_map(|l| {
+                        at += l.len();
+                        l.trim_start().starts_with("```").then_some(at)
+                    });
+                    match shut {
+                        Some(n) => (start, skip) = (n, n),
+                        None => {
+                            // 還沒收尾：停在開頭等；寫完了還沒收，後面都是程式碼
+                            start = if done { rest.len() } else { i };
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
             let end = i + c.len_utf8();
+            // 反引號裡的 `!`、`;`、`$` 不斷句、不是算式
+            if c == '`' {
+                match code(&rest[i..]) {
+                    Dest::End(n) => skip = i + n,
+                    Dest::Open if !done => break,
+                    _ => {}
+                }
+                continue;
+            }
+            // 算式裡的 `!`、`;` 不斷句
+            if c == '$' && opens(&rest[..i]) {
+                match math(&rest[i..]) {
+                    Dest::End(n) => skip = i + n,
+                    Dest::Open if !done => break,
+                    _ => {}
+                }
+                continue;
+            }
             if c == ']' && rest[end..].starts_with('(') {
                 match dest(&rest[end..]) {
                     Dest::End(n) => skip = end + n,
@@ -408,6 +710,95 @@ mod tests {
             ["a0(第 1 個)。", "好"]
         );
         assert_eq!(Speech::default().feed("看[這](book:1", true).len(), 1);
+    }
+
+    #[test]
+    fn 算式換成念得出來的話() {
+        for (md, want) in [
+            (r"機率是 $\frac{1}{2}$。", "機率是2 分之 1。"),
+            (r"$x^2 \le 10$。", "x 平方 小於等於 10。"),
+            (
+                r"$-a_{i} + b \times 3 \ne \sqrt{d_k}$。",
+                "負 a i 加 b 乘 3 不等於 根號 d k。",
+            ),
+            (r"$W^T$ 和 $\varepsilon$。", "W 轉置 和 epsilon。"),
+            // 認不得的、排版用的、太長的：看畫面
+            (r"$\begin{matrix}1&2\end{matrix}$。", "算式。"),
+            (r"$\foo{1}$。", "算式。"),
+            (r"$\frac{1}{2$。", "算式。"),
+            (r"$\sum_{i=1}^{n} x_i$。", "i 等於 1 到 n 的總和 x i。"),
+            (r"轉 $90^\circ$。", "轉 90 度。"),
+            (r"$P(A|B)$。", "P(A 給定 B)。"),
+            (r"$|x|$。", "算式。"),
+            // 反引號裡的 `$` 是程式，不是算式；裡面的分號不斷句
+            (
+                "先用 `$dumpfile` 指定檔名，再用 `$dumpvars` 選訊號。",
+                "先用 $dumpfile 指定檔名，再用 $dumpvars 選訊號。",
+            ),
+            (
+                r#"用 `$display("%d", a);` 印出來，再用 `$finish` 停。"#,
+                r#"用 $display("%d", a); 印出來，再用 $finish 停。"#,
+            ),
+            ("`$HOME/bin` 和 `$PATH`。", "$HOME/bin 和 $PATH。"),
+            // 錢號照舊
+            ("從 $5 漲到 $10。", "從 $5 漲到 $10。"),
+            (r"\$x$ 好。", r"\$x$ 好。"),
+        ] {
+            let got = Speech::default().feed(md, false).concat();
+            assert_eq!(got.replace("是 2", "是2"), want, "{md}");
+        }
+        // 算式裡的驚嘆號、分號不斷句；`$$` 換行也是同一條
+        assert_eq!(
+            Speech::default().feed("共 $n!; m$ 種。$$\na = b\n$$\n好。", false),
+            ["共 n!; m 種。", "a 等於 b", "好。"]
+        );
+        // 還沒寫完先等，寫完一次念；錢號到「。」就知道不是算式
+        let mut s = Speech::default();
+        assert!(s.feed("看 $a!", false).is_empty());
+        assert_eq!(s.feed("看 $a!$。", false), ["看 a!。"]);
+        assert_eq!(Speech::default().feed("花了 $5，好。", false).len(), 1);
+        // 括號套很深不會當掉
+        for s in ["{", "^", "_", r"\sqrt", r"\frac", r"\sum_"] {
+            let deep = format!("$x{}2$。", s.repeat(20_000));
+            assert_eq!(Speech::default().feed(&deep, false), ["算式。"], "{s}");
+        }
+    }
+
+    #[test]
+    fn 程式碼區塊不念() {
+        let all = "先看：\n```verilog\nassign y = ~a;\n```\n反相。";
+        assert_eq!(Speech::default().feed(all, false), ["先看：", "反相。"]);
+        // 一路寫進來：每個長度都餵一次，念的一樣
+        let mut s = Speech::default();
+        let mut got = Vec::new();
+        for (i, _) in all.char_indices().skip(1) {
+            got.extend(s.feed(&all[..i], false));
+        }
+        got.extend(s.feed(all, true));
+        assert_eq!(got, ["先看：", "反相。"]);
+        // 清單裡的縮排：後面照念
+        let list = "1. 寫：\n   ```verilog\n   assign y = a;\n   ```\n2. 再看波形。\n最後收尾。";
+        assert_eq!(
+            Speech::default().feed(list, true),
+            ["1. 寫：", "2. 再看波形。", "最後收尾。"]
+        );
+        // 一個字一個字寫進來，念的跟一次給的一樣
+        for all in [
+            list,
+            "用 `$display(\"%d\", a);` 印，再用 `$finish` 停！花 $5。看 $a!$ 和 ```a```。",
+            "一個沒收的 ` 反引號。下一句。\n再一句。",
+        ] {
+            let mut s = Speech::default();
+            let mut got = Vec::new();
+            for (i, _) in all.char_indices().skip(1) {
+                got.extend(s.feed(&all[..i], false));
+            }
+            got.extend(s.feed(all, true));
+            assert_eq!(got, Speech::default().feed(all, true));
+        }
+        // 沒收尾就結束：後面都是程式碼；一行寫完的照念
+        assert_eq!(Speech::default().feed("好。\n```\na;\nb;", true), ["好。"]);
+        assert_eq!(Speech::default().feed("```a```。", true), ["a。"]);
     }
 
     #[test]

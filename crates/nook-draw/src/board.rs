@@ -20,6 +20,14 @@ pub enum Kind {
     SevenSeg,
     /// 紅綠燈：3 位，左到右是紅、黃、綠
     Traffic,
+    /// 掃描螢幕：`bits` 是空白隔開的五個值 x、y、亮不亮、hsync、vsync（後兩個 0＝同步中）。
+    /// 左上角 `width`×`height` 格看得到，含空白區一共 `cols`×`rows`
+    Screen {
+        width: u32,
+        height: u32,
+        cols: u32,
+        rows: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +64,8 @@ const LAMP_H: f64 = 30.0;
 const SWITCH_W: f64 = 34.0;
 const SWITCH_H: f64 = 58.0;
 const HEX_H: f64 = 18.0;
+/// 螢幕一格最大多大
+const PIXEL: f64 = 16.0;
 const FONT_PX: f64 = 12.0;
 const RED: u32 = 0xe5484d;
 const YELLOW: u32 = 0xf5b301;
@@ -136,6 +146,12 @@ fn size(kind: Kind, n: usize, room: f64) -> (f64, f64, usize) {
         Kind::Led => (CELL_W, NAME_H + 40.0, 1),
         Kind::SevenSeg => (CELL_W, NAME_H + 62.0, 1),
         Kind::Traffic => (CELL_W, NAME_H + 88.0, 1),
+        Kind::Screen { cols, rows, .. } => {
+            let px = PIXEL.min(room / cols as f64);
+            // 下面那行「換行」要寫得下
+            let w = (px * cols as f64).max(3.0 * CELL_W);
+            (w, NAME_H + px * rows as f64 + HEX_H, 1)
+        }
         Kind::Leds => {
             let (w, per, lines) = row(LAMP_W);
             (w, NAME_H + lines * LAMP_H + HEX_H, per)
@@ -372,6 +388,88 @@ fn traffic(out: &mut Vec<Prim>, cx: f64, top: f64, states: &[Bit], c: &WaveColor
     }
 }
 
+/// 整格亮的＝現在掃到而且亮著；空心圈＝掃到但在熄著（空白區）。這一張掃過的格子留淡色。
+/// 只看 x、y 現在的值就知道掃過哪些：一行一行、由左到右
+fn screen(out: &mut Vec<Prim>, cell: &Cell, kind: Kind, bits: &str, c: &WaveColors) {
+    let Kind::Screen {
+        width,
+        height,
+        cols,
+        rows,
+    } = kind
+    else {
+        return;
+    };
+    let col = &c.c;
+    let v: Vec<&str> = bits.split(' ').collect();
+    let at = |i: usize| v.get(i).copied().unwrap_or("x");
+    let num = |i| u32::from_str_radix(at(i), 2).ok();
+    let (x, y) = (num(0), num(1));
+    let px = (cell.h - NAME_H - HEX_H) / rows as f64;
+    let (left, top) = (cell.x + (cell.w - px * cols as f64) / 2.0, cell.y + NAME_H);
+    // 掃到第幾格了；x、y 還不知道或超出範圍就沒有游標
+    let now = match (x, y) {
+        (Some(x), Some(y)) if x < cols && y < rows => Some(y * cols + x),
+        _ => None,
+    };
+    for j in 0..rows {
+        for i in 0..cols {
+            let seen = now.is_some_and(|n| j * cols + i < n);
+            let fill = match (i < width && j < height, seen) {
+                (true, false) => mix(col.bg, col.muted, 0.22),
+                (true, true) => mix(col.bg, col.accent, 0.45),
+                (false, false) => mix(col.bg, col.muted, 0.11),
+                (false, true) => mix(col.bg, col.accent, 0.22),
+            };
+            let (sx, sy) = (left + i as f64 * px, top + j as f64 * px);
+            out.push(Prim::Fill {
+                path: pill(sx + 0.5, sy + 0.5, px - 1.0, px - 1.0, 2.0),
+                color: css(fill),
+            });
+        }
+    }
+    // 看得到的範圍框起來
+    out.push(outline(
+        pill(left, top, px * width as f64, px * height as f64, 2.0),
+        col.fg,
+        false,
+    ));
+    if let (Some(_), Some(x), Some(y)) = (now, x, y) {
+        let (sx, sy) = (left + x as f64 * px, top + y as f64 * px);
+        let (cx, cy) = (sx + px / 2.0, sy + px / 2.0);
+        match at(2) {
+            "1" => {
+                out.push(Prim::Fill {
+                    path: pill(sx - 2.0, sy - 2.0, px + 4.0, px + 4.0, 4.0),
+                    color: css(mix(col.bg, col.accent, 0.5)),
+                });
+                out.push(Prim::Fill {
+                    path: pill(sx + 0.5, sy + 0.5, px - 1.0, px - 1.0, 2.0),
+                    color: css(col.accent),
+                });
+            }
+            "0" => out.push(outline(circle(cx, cy, px * 0.32), col.fg, false)),
+            _ => out.push(label("x".into(), cx, cy, font(px * 0.7, Some(600)), c.x)),
+        }
+    }
+    let (s, color) = match (now, at(3), at(4), at(2)) {
+        (None, ..) => ("還沒掃到畫面裡", col.muted),
+        (_, "0", "0", _) => ("換行 hsync・換張 vsync", col.fg),
+        (_, _, "0", _) => ("換張 vsync", col.fg),
+        (_, "0", _, _) => ("換行 hsync", col.fg),
+        (_, _, _, "1") => ("亮著", col.accent),
+        (_, _, _, "0") => ("空白，不亮", col.muted),
+        _ => ("亮不亮還不知道", c.x),
+    };
+    out.push(label(
+        s.into(),
+        cell.x + cell.w / 2.0,
+        cell.y + cell.h - HEX_H / 2.0 + 2.0,
+        font(FONT_PX, Some(600)),
+        color,
+    ));
+}
+
 impl Board {
     /// 照畫面寬度由左到右排、放不下換行；回每個零件的位置和總高
     fn layout(&self, w: f64) -> (Vec<Cell>, f64) {
@@ -477,6 +575,7 @@ impl Board {
                 }
                 Kind::SevenSeg => seven(&mut out, cx, top, &states, c),
                 Kind::Traffic => traffic(&mut out, cx, top, &states, c),
+                Kind::Screen { .. } => screen(&mut out, cell, p.kind, &p.bits, c),
             }
         }
         out
@@ -565,6 +664,66 @@ mod tests {
         let (x, y) = slot(&cells[1], 0, 4, SWITCH_W, SWITCH_H);
         assert_eq!(board.hit(360.0, x + 3.0, y + 3.0), Some((1, Some(3))));
         assert_eq!(board.hit(360.0, 359.0, 0.0), None);
+    }
+
+    const VGA: Kind = Kind::Screen {
+        width: 8,
+        height: 4,
+        cols: 16,
+        rows: 8,
+    };
+
+    fn vga(bits: &str, w: f64) -> Vec<Prim> {
+        let parts = vec![part(VGA, bits)];
+        Board { parts }.prims(w, &C, &M)
+    }
+
+    fn texts(p: &[Prim]) -> Vec<&str> {
+        (p.iter())
+            .filter_map(|p| match p {
+                Prim::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn filled(p: &[Prim], color: u32) -> usize {
+        (p.iter())
+            .filter(|p| matches!(p, Prim::Fill { color: k, .. } if *k == css(color)))
+            .count()
+    }
+
+    // mutation：掃過的連現在這格也算 → 18；不看 on → 空白那張也有實心格
+    #[test]
+    fn 螢幕照掃到哪格畫() {
+        let (bg, accent) = (C.c.bg, C.c.accent);
+        // 第 1 行第 1 格：前面 17 格掃過，其中看得到的 8＋1 格
+        let p = vga("1 1 1 1 1", 360.0);
+        assert_eq!(filled(&p, mix(bg, accent, 0.45)), 9);
+        assert_eq!(filled(&p, mix(bg, accent, 0.22)), 8);
+        assert_eq!(filled(&p, accent), 1);
+        assert_eq!(texts(&p), ["q", "亮著"]);
+        let p = vga("1010 1 0 0 1", 360.0);
+        assert_eq!(filled(&p, accent), 0);
+        assert_eq!(texts(&p), ["q", "換行 hsync"]);
+        assert_eq!(texts(&vga("0 101 0 1 0", 360.0)), ["q", "換張 vsync"]);
+        for none in ["x x x x x", "10000 0 0 1 1", ""] {
+            let p = vga(none, 360.0);
+            assert_eq!(texts(&p), ["q", "還沒掃到畫面裡"], "{none:?}");
+            assert_eq!(filled(&p, mix(bg, accent, 0.45)), 0);
+        }
+    }
+
+    #[test]
+    fn 窄畫面螢幕縮格子不超出() {
+        let board = Board {
+            parts: vec![part(VGA, "0 0 1 1 1")],
+        };
+        for w in [260.0, 320.0, 1200.0] {
+            let (cells, _) = board.layout(w);
+            assert!(cells[0].x + cells[0].w <= w, "{w}");
+        }
+        assert_eq!(board.layout(1200.0).0[0].w, 16.0 * PIXEL);
     }
 
     #[test]

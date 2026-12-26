@@ -25,6 +25,8 @@ pub(super) enum Tab {
     Fetch(String),
     /// 同一個範例的另一步：範例的 id、第幾個檔
     Step(String, usize),
+    /// 這個設計合成的電路圖：合成過就開，還沒有就先跑
+    Circuit(String),
     /// 這個範例改數值看曲線（範例的 id）
     Sweep(String),
     /// 這個範例自己寫 Verilog 跟標準答案比（範例的 id）
@@ -86,6 +88,9 @@ impl Root {
                 } else {
                     "電路圖"
                 };
+                // 自己的設計合成的：旁邊就是它的原始碼
+                let src = self.sim_src_tab(d.path());
+                v.extend(src.map(|s| ("原始碼".into(), s)));
                 v.push((main.into(), Tab::Main));
                 if ex {
                     v.push(("說明".into(), Tab::About));
@@ -93,6 +98,12 @@ impl Root {
             }
         }
         v
+    }
+
+    /// 模擬機跑出來的電路圖是哪個設計的：開它的第一個原始碼
+    fn sim_src_tab(&self, path: &std::path::Path) -> Option<Tab> {
+        let design = self.sim_netlist_of(path)?;
+        Some(Tab::Src(design.into(), self.sim_first_src(design)?))
     }
 
     /// 現在看的是哪個分頁
@@ -132,6 +143,10 @@ impl Root {
                 self.chip.about = false;
                 self.ex_open_file(&id, file, cx);
             }
+            Tab::Circuit(design) => {
+                self.chip.about = false;
+                self.sim_sch(design, None, cx);
+            }
             Tab::Sweep(id) => {
                 self.chip.about = false;
                 self.sweep_open(&id, cx);
@@ -164,7 +179,14 @@ impl Root {
         let now = self.chip_tab_now();
         let i = list.iter().position(|(_, t)| *t == now).unwrap_or(0);
         let n = list.len();
-        let j = if back { (i + n - 1) % n } else { (i + 1) % n };
+        // 還沒合成過的電路圖要點了才跑：按 Tab 經過就跳過
+        let next = (1..n).map(|k| if back { i + n - k } else { i + k } % n);
+        let Some(j) = { next }.find(|&j| match &list[j].1 {
+            Tab::Circuit(d) => self.sim_synthed(d),
+            _ => true,
+        }) else {
+            return true;
+        };
         let tab = list[j].1.clone();
         self.chip_tab_go(tab, cx);
         true
@@ -207,14 +229,17 @@ impl Root {
                         .child(label)
                         .on_click(cx.listener(move |r, _, _, cx| r.chip_tab_go(tab.clone(), cx)))
                 }))
-                .child(
+                .child({
+                    let (text, bad) = self.sim_doing().unwrap_or(("Tab 切換".into(), false));
                     div()
                         .flex_1()
+                        .min_w_0()
+                        .truncate()
                         .text_right()
                         .text_size(tx(12.))
-                        .text_color(rgb(t.muted))
-                        .child("Tab 切換"),
-                )
+                        .text_color(rgb(if bad { t.warn } else { t.muted }))
+                        .child(text)
+                })
                 .into_any_element(),
         )
     }

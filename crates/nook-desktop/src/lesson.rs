@@ -31,7 +31,7 @@ use nook_core::seat::{
 use crate::deep::{self, Deep};
 use crate::media::BLEED;
 use crate::spin;
-use crate::stage::{corner, BESIDE_W};
+use crate::stage::corner;
 use crate::theme::{px, tx, Tokens};
 use crate::voice::{Recorder, Speaker};
 use crate::{theme, ui, Root};
@@ -42,6 +42,8 @@ pub(crate) const WRITE: f32 = 0.35;
 pub(crate) const LINE_W: f32 = 820.;
 /// 上課頁這麼寬就分兩欄（黑板、講解和舉手問過的）
 const TWO_W: f32 = 960.;
+/// 黑板和講解中間
+const TWO_GAP: f32 = 24.;
 /// 念稿時多久看一次念完沒
 const LECTURE_POLL_MS: u64 = 200;
 const NOT_ON_SHELF: &str = "這本不在書架上，請先到書庫把它加進書架";
@@ -438,7 +440,7 @@ impl Root {
             return false;
         };
         let tutor = s.tutor.clone();
-        let sp = (self.classroom.speaker).get_or_insert_with(|| Speaker::new(api));
+        let sp = (self.classroom.speaker).get_or_insert_with(|| crate::voice::speaker(api));
         if !theme::look().voice || self.classroom.mute.is_some() {
             return false;
         }
@@ -946,13 +948,15 @@ impl Root {
         };
         // 老師站在右下角（同 Natasha），黑板是主角；老師不會上場就不留位置
         let teacher = (self.classroom.teacher.as_ref()).filter(|x| !x.failed());
-        // width 不含頁面左右各 32 的留白，Natasha 頁的有：加回去，同一個視窗兩人一樣大
-        let big = width + 64. >= BESIDE_W;
         // 夠寬就分兩欄：講解、舉手問過的在黑板右邊；沒有東西放右邊時黑板用滿
         let talk = explain(s, slide, t, cx);
         let hand = self.hand_view(s, t, cx);
         let two = width >= TWO_W && (talk.is_some() || hand.is_some());
-        let text = if two { (width - 24.) * 0.6 } else { width };
+        let text = if two {
+            self.seat_board_w(board_auto(width, slide))
+        } else {
+            width
+        };
         let loud = (self.classroom.speaker.as_ref()).map_or(0., |s| (s.level() * 6.).min(1.));
         if s.follow {
             s.page.scroll_to_bottom();
@@ -993,13 +997,25 @@ impl Root {
             .when(!two, |d| d.ml(px(-BLEED)).pl(px(BLEED)))
             .pt(px(2.))
             .pr(px(4.))
-            .child(talk.min_h_full().pb(px(24.)));
+            // 講解自己有 24 的左右邊（上下排時對齊黑板裡的字），分兩欄時收掉一些，不跟黑板隔太開
+            .child((talk.min_h_full().pb(px(24.))).when(two, |d| d.mx(px(-16.))));
         let page = div()
             .flex_1()
             .min_h_0()
             .flex()
-            .gap(px(24.))
+            .when(!two, |d| d.gap(px(TWO_GAP)))
             .children(board)
+            // 中間可以拖；雙擊回到照內容自動分
+            .when(two, |d| {
+                d.child(
+                    (div().flex_none().h_full().px(px(TWO_GAP / 2.))).child(self.splitter_at(
+                        &crate::split::SEAT_BOARD,
+                        text,
+                        t,
+                        cx,
+                    )),
+                )
+            })
             .child(page);
         div()
             .flex_1()
@@ -1042,7 +1058,7 @@ impl Root {
                             .child(self.hand_bar(s, t, cx))
                             .children(self.lecture_bar(s, slide, t, cx)),
                     )
-                    .children(teacher.map(|x| corner(x.frame(), "師", loud, big, t))),
+                    .children(teacher.map(|x| corner(x.frame(), "師", loud, t))),
             )
             .into_any_element()
     }
@@ -1558,6 +1574,19 @@ fn spoken(s: &Seat, slide: &Slide) -> Option<String> {
 /// 示範沒有要點：步驟全文直接寫在黑板上（同 board_lines），下面就不再講一遍
 fn steps_on_board(slide: &Slide) -> bool {
     slide.kind == Kind::Demo && slide.bullets.is_empty()
+}
+
+/// 沒拖過時黑板多寬：有圖、模型、要作答的給黑板六成；只有幾行要點的少一點，講解那欄字多。
+/// 講解一行最寬 LINE_W，再寬的留給黑板
+fn board_auto(width: f32, slide: &Slide) -> f32 {
+    let room = width - TWO_GAP;
+    let full = slide.figure.is_some()
+        || slide.prop.is_some()
+        || slide.quiz.is_some()
+        || slide.ask.is_some()
+        || steps_on_board(slide);
+    let w = room * if full { 0.6 } else { 0.42 };
+    w.max(room - (LINE_W + 48.)).floor()
 }
 
 /// 黑板下面的講解：每一格全文、出處；選擇題揭曉後放 why 和選錯那格的提示。什麼都沒有（目標、小結）就不畫

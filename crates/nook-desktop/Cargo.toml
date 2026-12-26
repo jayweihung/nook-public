@@ -33,8 +33,8 @@ qt-chart-gpui = { path = "../../vendor/common/crates/chart-gpui", package = "com
 common-avatar-gpui = { path = "../../vendor/common/crates/avatar-gpui" }
 # 畫好的一幀包成 gpui 的 RenderImage、附給 Natasha 的圖縮小重編（gpui 已經帶了這版和這些格式）
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
-# 按住說話錄音、念稿播放（Mac CoreAudio、Windows WASAPI）
-cpal = "=0.18.2"
+# 按住說話錄音、一直聊的麥克風、念稿播放（Mac CoreAudio、Windows WASAPI），跟 qt-app 同一份
+common-voice-cpal = { path = "../../vendor/common/crates/voice-cpal", features = ["mic"] }
 
 # 注音離開欄位的測試（src/ime_blur.rs）：無頭視窗（gpui 的 TestAppContext）；只在測試編，正式版不帶
 [dev-dependencies]

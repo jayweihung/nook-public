@@ -13,6 +13,6 @@ pub fn open(
     _: Arc<Mutex<Vec<f32>>>,
     _: Arc<AtomicUsize>,
     _: Arc<AtomicBool>,
-) -> Result<(Stream, u32, usize), String> {
+) -> Result<(Stream, u32, usize, String), String> {
     Err("找不到麥克風".into())
 }

@@ -16,6 +16,7 @@ gpui_kit::assets::icon_assets!(
         ChartNoAxesColumn,
         CloudOff,
         Download,
+        FileCode,
         Flame,
         FolderPlus,
         GraduationCap,

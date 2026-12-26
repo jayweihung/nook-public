@@ -271,7 +271,7 @@ impl Root {
             return;
         };
         s.speaker
-            .get_or_insert_with(|| crate::voice::Speaker::new(api.clone()))
+            .get_or_insert_with(|| crate::voice::speaker(api.clone()))
             .stop();
         s.play_seq += 1;
         s.quiz_note = None;

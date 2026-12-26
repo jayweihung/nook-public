@@ -12,12 +12,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(feature = "mic")]
+pub mod echo;
+#[cfg(feature = "mic")]
 #[cfg_attr(target_os = "linux", path = "no_input.rs")]
 mod input;
 #[cfg(feature = "mic")]
 pub mod mic;
 #[cfg_attr(target_os = "linux", path = "no_out.rs")]
 mod out;
+#[cfg(feature = "mic")]
+pub mod seat;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -73,13 +77,26 @@ struct Play {
     /// 上次停掉之後放出去幾個樣本、喇叭的取樣率：聲波圖要知道播到哪
     played: usize,
     rate: u32,
+    /// 先小聲（[`Speaker::low`]）、現在小聲了多少（0 沒有、1 到底）：慢慢變，不然有一聲啪
+    low: bool,
+    dim: f32,
+    /// 有人要聽喇叭真的放出去的（[`Tap`]）：變小聲、暫停、沒在播都照放出去的記
+    /// 只記給最後來聽的那份（號碼對得上的）
+    tap: Option<(u64, Vec<f32>)>,
 }
+
+/// 先小聲時剩多少；從大聲到小聲約 0.02 秒（48kHz）
+pub const LOW: f32 = 0.2;
+const FADE: f32 = 1.0 / 960.0;
+/// [`Tap`] 最多積幾個（48kHz 約 2 秒）：沒人來拿就丟
+const TAP_MAX: usize = 96_000;
 
 impl Play {
     /// 排著的都不要（喇叭還是同一個，取樣率留著）
     fn clear(&mut self) {
         *self = Play {
             rate: self.rate,
+            tap: self.tap.take(),
             ..Play::default()
         };
     }
@@ -91,7 +108,21 @@ impl Play {
         }
     }
 
+    /// 喇叭要下一個樣本；沒得放是 `None`（放靜音）
     fn pop(&mut self) -> Option<f32> {
+        let to = if self.low { 1.0 } else { 0.0 };
+        self.dim += (to - self.dim).clamp(-FADE, FADE);
+        let s = self.take().map(|s| s * (1.0 - self.dim * (1.0 - LOW)));
+        if let Some((_, t)) = &mut self.tap {
+            if t.len() >= TAP_MAX {
+                t.clear();
+            }
+            t.push(s.unwrap_or(0.0));
+        }
+        s
+    }
+
+    fn take(&mut self) -> Option<f32> {
         if self.paused {
             return None;
         }
@@ -346,6 +377,11 @@ impl Speaker {
         }
     }
 
+    /// 好像有人插話：先小聲；[`Speaker::stop`] 會還回去
+    pub fn low(&self, on: bool) {
+        lock(&self.queue).low = on;
+    }
+
     pub fn paused(&self) -> bool {
         lock(&self.queue).paused
     }
@@ -399,6 +435,36 @@ impl Speaker {
     }
 }
 
+/// 聽 [`Speaker`] 真的交給喇叭的聲音（給回音消除）；丟掉就不再記
+#[cfg(feature = "mic")]
+struct Tap(Arc<Mutex<Play>>, u64);
+
+#[cfg(feature = "mic")]
+impl Tap {
+    fn new(s: &Speaker) -> Tap {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let id = N.fetch_add(1, Ordering::Relaxed);
+        lock(&s.queue).tap = Some((id, Vec::new()));
+        Tap(s.queue.clone(), id)
+    }
+
+    /// 上次之後放出去的、喇叭的取樣率（還沒開過是 0）
+    fn take(&self) -> (Vec<f32>, u32) {
+        let mut q = lock(&self.0);
+        let mine = q.tap.as_mut().filter(|t| t.0 == self.1);
+        let s = mine.map(|t| std::mem::take(&mut t.1));
+        (s.unwrap_or_default(), q.rate)
+    }
+}
+
+#[cfg(feature = "mic")]
+impl Drop for Tap {
+    fn drop(&mut self) {
+        // 前一份聊天收尾得晚：新的那份已經在聽，不能關掉它的
+        lock(&self.0).tap.take_if(|t| t.0 == self.1);
+    }
+}
+
 /// 喇叭：從 queue 拿單聲道 f32，每個聲道放一樣的；這一段的 RMS 放進 level
 fn output_stream(
     queue: Arc<Mutex<Play>>,
@@ -444,6 +510,27 @@ mod tests {
         assert!((one.len() as i64 - 480).abs() <= 2);
     }
 
+    // mutation：Drop 不看號碼 → 新的那份拿不到她的聲音，整場不能插話
+    #[cfg(feature = "mic")]
+    #[test]
+    fn 前一份晚收尾_不會關掉新的那份() {
+        let s = Speaker::new(Box::new(|_, _| Err(None)), true);
+        let old = Tap::new(&s);
+        let new = Tap::new(&s);
+        let put = |v: f32| {
+            let mut q = lock(&s.queue);
+            q.push(1, &[v]);
+            q.pop();
+        };
+        put(0.5);
+        assert!(old.take().0.is_empty());
+        drop(old);
+        put(0.25);
+        assert_eq!(new.take().0, [0.5, 0.25]);
+        drop(new);
+        assert!(lock(&s.queue).tap.is_none());
+    }
+
     #[test]
     fn 分段記得正在播哪一句_暫停不往下拿() {
         let mut p = Play::default();
@@ -467,6 +554,32 @@ mod tests {
         p.paused = true;
         p.clear();
         assert_eq!((p.played, p.rate, p.paused), (0, 48_000, false));
+    }
+
+    // mutation：tap 記變小聲之前的 → 第二個數不對；沒在播時不記 → 長度少，回音對不上
+    #[test]
+    fn 給回音消除的是喇叭真的放出去的() {
+        let mut p = Play {
+            tap: Some((0, Vec::new())),
+            ..Play::default()
+        };
+        p.push(1, &[0.5; 3000]);
+        p.pop();
+        p.low = true;
+        for _ in 0..2000 {
+            p.pop();
+        }
+        p.paused = true;
+        p.pop();
+        let t = p.tap.clone().unwrap().1;
+        assert_eq!((t.len(), t[0], t[2001]), (2002, 0.5, 0.0));
+        assert!((t[2000] - 0.5 * LOW).abs() < 1e-3, "{}", t[2000]);
+        p.clear();
+        assert!(!p.low && p.tap.is_some(), "停掉還回原來的音量，照樣記");
+        for _ in 0..TAP_MAX * 2 {
+            p.pop();
+        }
+        assert!(p.tap.unwrap().1.len() <= TAP_MAX);
     }
 
     fn until(f: impl Fn() -> bool) {

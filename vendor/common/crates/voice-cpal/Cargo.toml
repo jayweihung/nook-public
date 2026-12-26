@@ -8,10 +8,16 @@ description = "電腦版的念稿播放和麥克風（cpal）；不連網，qt-a
 
 [features]
 # 說話鍵、一直聊；只念稿的 App 不開
-mic = []
+mic = ["dep:sonora-aec3"]
 
 [dependencies]
 common-voice = { path = "../voice" }
+# 回音消除（WebRTC AEC3 的純 Rust 版）：只有 `mic` 用
+sonora-aec3 = { version = "=0.3.0", optional = true }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 cpal = "=0.18.2"
+
+[[example]]
+name = "echo"
+required-features = ["mic"]

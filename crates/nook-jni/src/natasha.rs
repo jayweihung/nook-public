@@ -41,7 +41,7 @@ fn tts_now() -> MutexGuard<'static, Option<Box<dyn Read + Send>>> {
 
 /// 登出、換人：切句和念到一半的都丟掉，一直聊也結束
 pub fn forget() {
-    crate::chat::end();
+    crate::chat::over();
     hush();
 }
 

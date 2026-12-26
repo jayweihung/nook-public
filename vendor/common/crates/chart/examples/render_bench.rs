@@ -113,6 +113,18 @@ fn main() {
             + f.price_axis_top.len()
             + f.time_axis_top.len();
     }
+    // 雙指縮放一格（手機 NativeChart 同一條路）：放大、縮回交替，畫面停在原本的範圍附近
+    let mut tz = Vec::with_capacity(frames);
+    chart.pinch_start();
+    for i in 0..frames {
+        let scale = 1.0 + 0.02 * (i % 20).min(20 - i % 20) as f64;
+        let start = Instant::now();
+        chart.pinch(600.0, scale);
+        let f = chart.render();
+        tz.push(start.elapsed().as_secs_f64() * 1e6);
+        std::hint::black_box(f);
+    }
+    tz.sort_by(f64::total_cmp);
     let mut tc = Vec::with_capacity(frames);
     for i in 0..frames {
         chart.set_crosshair_position((i * 7 % 1100) as f64, (i * 13 % 600) as f64);
@@ -124,14 +136,16 @@ fn main() {
     tc.sort_by(f64::total_cmp);
     t.sort_by(f64::total_cmp);
     println!(
-        "{{\"bench\":\"common-chart render{}\",\"bars\":2000,\"frames\":{frames},\"prims_last\":{prims},\"p50_us\":{:.1},\"p95_us\":{:.1},\"p99_us\":{:.1},\"max_us\":{:.1},\"cursor_p50_us\":{:.1},\"cursor_p95_us\":{:.1}}}",
+        "{{\"bench\":\"common-chart render{}\",\"bars\":2000,\"frames\":{frames},\"prims_last\":{prims},\"p50_us\":{:.1},\"p95_us\":{:.1},\"p99_us\":{:.1},\"max_us\":{:.1},\"cursor_p50_us\":{:.1},\"cursor_p95_us\":{:.1},\"zoom_p50_us\":{:.1},\"zoom_p95_us\":{:.1}}}",
         if fit { " fit" } else { "" },
         pct(&t, 0.5),
         pct(&t, 0.95),
         pct(&t, 0.99),
         t[t.len() - 1],
         pct(&tc, 0.5),
-        pct(&tc, 0.95)
+        pct(&tc, 0.95),
+        pct(&tz, 0.5),
+        pct(&tz, 0.95)
     );
 }
 

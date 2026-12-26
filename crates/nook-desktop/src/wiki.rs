@@ -105,7 +105,7 @@ pub struct Wiki {
     /// 從搜尋結果點進來：頁到了直接找搜的那個字（頁裡沒有就算了）
     find_seed: Option<SharedString>,
     /// 朗讀音檔（nook_core::audio）：第一次點才開；換頁、登出停
-    speaker: Option<crate::voice::Speaker>,
+    pub(crate) speaker: Option<crate::voice::Speaker>,
     /// 每點一次加一，慢回來的舊音檔不播
     play_seq: u64,
     /// 哪個連結播不了、為什麼：影音的聽力教材也用這裡播，寫在按的那個字旁邊
@@ -1088,7 +1088,7 @@ impl Root {
         let Some(api) = self.api.clone() else { return };
         let w = &mut self.wiki;
         w.speaker
-            .get_or_insert_with(|| crate::voice::Speaker::new(api.clone()))
+            .get_or_insert_with(|| crate::voice::speaker(api.clone()))
             .stop();
         w.play_seq += 1;
         w.say_err = None;

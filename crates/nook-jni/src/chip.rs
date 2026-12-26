@@ -9,6 +9,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jbyteArray, jdouble, jint, jstring};
@@ -33,6 +34,7 @@ use qt_chart::render::Prim;
 use serde_json::{json, Value};
 
 mod play;
+mod sch;
 mod sweep;
 mod write;
 
@@ -44,6 +46,7 @@ static STATE: Mutex<Chip> = Mutex::new(Chip {
     browse: None,
     full: Vec::new(),
     doc: None,
+    sch: None,
     note: None,
     play: None,
     sweep: None,
@@ -60,6 +63,8 @@ struct Chip {
     /// 點開過、拿了完整內容（檔、說明）的範例
     full: Vec<Example>,
     doc: Option<Doc>,
+    /// 從電路圖跳去看程式前的那張：返回時放大、點選的都還在
+    sch: Option<(PathBuf, Box<sch::Schem>)>,
     /// 最近一次的錯誤或說明，view 裡帶一次
     note: Option<String>,
     /// 自己撥開關的那個範例（#1147）
@@ -81,7 +86,9 @@ enum Body {
     Wave(Box<Opened>),
     /// 原始碼：每行一串（字, 種類）
     Src(Vec<Vec<(String, &'static str)>>),
-    /// 版圖、電路圖：這版還沒畫
+    /// 電路圖（.sch、Yosys 網表）
+    Sch(Box<sch::Schem>),
+    /// 版圖：這版還沒畫
     Later(&'static str),
 }
 
@@ -89,6 +96,8 @@ struct Opened {
     wave: Wave,
     tree: Vec<Module>,
     range: (u64, u64),
+    /// 沒放游標時看哪一刻：重設完、板子上都有值的那一刻（`board::start`）
+    start: u64,
     scale: Option<Scale>,
     picked: Vec<SigId>,
     win: (u64, u64),
@@ -108,6 +117,11 @@ struct Opened {
 }
 
 impl Opened {
+    /// 板子、狀態圖看的那一刻
+    fn now(&self) -> u64 {
+        self.cursor.unwrap_or(self.start)
+    }
+
     fn plot_w(&self) -> f64 {
         self.shown
             .as_ref()
@@ -165,6 +179,7 @@ pub(crate) fn forget() {
     g.sweep = None;
     g.write = None;
     g.doc = None;
+    g.sch = None;
     g.note = None;
 }
 
@@ -370,15 +385,17 @@ fn item_json(e: &Example) -> Value {
 }
 
 /// 固定五步 SystemC 模型 → RTL → 波形 → 電路圖 → 版圖（nook_core::eda::STEPS）：`[{key,label,file,why}]`，
-/// file 是 files 的索引（給 chipOpen），沒有是 -1、why 寫原因。手機沒有模擬，叫人去電腦版跑
+/// file 是 files 的索引（給 chipOpen），電路圖要 Yosys 合成的是 [`CIRCUIT`]；沒有是 -1、why 寫原因。
+/// 手機沒有模擬，叫人去電腦版跑
 fn steps_json(e: &Example) -> Vec<Value> {
     (e.steps().into_iter())
         .map(|s| {
             let why = s.missing(false); // 手機沒有模擬
+            let synth = s.run == Some("yosys") && e.design.is_some();
             json!({
                 "key": s.key,
                 "label": s.label,
-                "file": s.file.map_or(-1, |i| i as i64),
+                "file": s.file.map_or(if synth { CIRCUIT } else { -1 }, |i| i as i64),
                 "why": why,
             })
         })
@@ -404,7 +421,7 @@ fn kind_of(name: &str) -> &'static str {
         "src"
     } else if e == "gds" {
         "gds"
-    } else if matches!(e.as_str(), "sch" | "sym") {
+    } else if matches!(e.as_str(), "sch" | "sym") || name == eda::NETLIST {
         "sch"
     } else {
         "other"
@@ -453,10 +470,17 @@ fn point(at: &cw::Point) -> Option<Value> {
 }
 
 fn find_at(design: &str, file: &str, round: u64) -> Value {
-    let hit =
-        (lock(&STATE).full.iter()).find_map(|e| e.file_of(design, file).map(|k| (e.id.clone(), k)));
+    // 合成出的網表不在範例的檔裡
+    let of = |e: &Example| {
+        if file == eda::NETLIST {
+            (e.seen_name() == design).then_some(CIRCUIT)
+        } else {
+            e.file_of(design, file).map(|k| k as i64)
+        }
+    };
+    let hit = (lock(&STATE).full.iter()).find_map(|e| of(e).map(|k| (e.id.clone(), k)));
     if let Some((id, k)) = hit {
-        return open_in(&id, k as i64, round);
+        return open_in(&id, k, round);
     }
     let api = match api() {
         Ok(a) => a,
@@ -475,12 +499,12 @@ fn find_at(design: &str, file: &str, round: u64) -> Value {
                 Some(x)
             }
         })
-        .and_then(|x| x.file_of(design, file).map(|k| (x, k)));
+        .and_then(|x| of(&x).map(|k| (x, k)));
     match found {
         Some((x, k)) => {
             let id = x.id.clone();
             remember(x);
-            open_in(&id, k as i64, round)
+            open_in(&id, k, round)
         }
         None => fail(format!("範例裡沒有 {design} 的 {file}，到電腦版看")),
     }
@@ -493,13 +517,19 @@ fn remember(x: Example) {
     g.full.push(x);
 }
 
-/// 開範例 `id` 的第 `file` 個檔（-1 是範例說先開的那個）：還沒拿過完整內容就先拿，再下載那個檔打開（連網、讀檔）
+/// [`open_example`] 的 `file`：這個範例合成出來的電路圖
+const CIRCUIT: i64 = -2;
+/// 合成最多等多久
+const SYNTH_WAIT: Duration = Duration::from_secs(120);
+
+/// 開範例 `id` 的第 `file` 個檔（-1 是範例說先開的那個、-2 是 Yosys 合成出的電路圖，沒跑過就送去跑）：還沒拿過完整內容就先拿，再下載那個檔打開（連網、讀檔）
 pub fn open_example(id: &str, file: i64) -> Value {
     journey::drill_do("lab-off", 0.);
     let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
     let v = unless_stale(round, open_in(id, file, round));
     let mut g = lock(&STATE);
-    if file < 0 && v["kind"] == "later" && sweep::instead(&mut g, id) {
+    let blank = v["kind"] == "later" || v["kind"] == "sch";
+    if file == -1 && blank && sweep::instead(&mut g, id) {
         return view_of(&mut g);
     }
     v
@@ -596,6 +626,15 @@ fn open_in(id: &str, file: i64, round: u64) -> Value {
         Ok(e) => e,
         Err(e) => return e,
     };
+    if file == CIRCUIT {
+        return match synth(&api, &ex, &dir, round) {
+            Ok(path) => {
+                let body = load(&path, Some(&ex));
+                put(ex, path, body, round)
+            }
+            Err(v) => v,
+        };
+    }
     // 沒指定第幾個就開 eda_example 挑的（範例說的，或五步第一個有檔的）
     let pick = usize::try_from(file).ok().and_then(|k| ex.with_open(k));
     let ask = pick.as_ref().unwrap_or(&ex);
@@ -619,6 +658,30 @@ fn open_in(id: &str, file: i64, round: u64) -> Value {
         Err(e) => return fail(e),
     };
     let body = load(&path, Some(&ex));
+    put(ex, path, body, round)
+}
+
+/// 這個範例的網表：跑好的直接下載，沒有就送 Yosys、等它跑完
+fn synth(api: &Client, ex: &Example, dir: &Path, round: u64) -> Result<PathBuf, Value> {
+    let Some(design) = ex.design.as_deref() else {
+        return Err(fail("這個範例沒有可以合成的設計"));
+    };
+    let start = Instant::now();
+    let stale = || ROUND.load(Ordering::SeqCst) != round;
+    let got = api.eda_netlist(design, dir, || {
+        std::thread::sleep(Duration::from_millis(1500));
+        !stale() && start.elapsed() < SYNTH_WAIT
+    });
+    match got {
+        _ if stale() => Err(json!({ "stale": true })),
+        Ok(Some(path)) => Ok(path),
+        Ok(None) => Err(fail("合成還沒跑完，過一下再按一次")),
+        Err(e) => Err(fail(e)),
+    }
+}
+
+/// 讀好的檔放上畫面
+fn put(ex: Example, path: PathBuf, body: Result<Body, String>, round: u64) -> Value {
     let id = ex.id.clone();
     remember(ex);
     let mut g = lock(&STATE);
@@ -627,7 +690,20 @@ fn open_in(id: &str, file: i64, round: u64) -> Value {
         return json!({ "stale": true });
     }
     match body {
-        Ok(body) => {
+        Ok(mut body) => {
+            if let Body::Sch(s) = &mut body {
+                if let Some((_, old)) = g.sch.take_if(|(p, _)| *p == path) {
+                    *s = old;
+                }
+            }
+            if let Some(Doc {
+                path,
+                body: Body::Sch(s),
+                ..
+            }) = g.doc.take()
+            {
+                g.sch = Some((path, s));
+            }
             g.doc = Some(Doc {
                 ex: Some(id),
                 path,
@@ -646,9 +722,8 @@ fn open_in(id: &str, file: i64, round: u64) -> Value {
 /// 手機還不畫的檔：畫面上說什麼
 fn later(path: &Path) -> Option<&'static str> {
     match kind_of(path.file_name()?.to_str()?) {
-        "wave" | "src" => None,
+        "wave" | "src" | "sch" => None,
         "gds" => Some("版圖這版先在電腦版看"),
-        "sch" => Some("電路圖這版先在電腦版看"),
         _ => Some("這種檔這版還不能看"),
     }
 }
@@ -671,10 +746,12 @@ fn load(path: &Path, ex: Option<&Example>) -> Result<Body, String> {
             let machine =
                 (ex.and_then(|x| x.fsm_for(&name))).and_then(|f| Machine::load(&mut w, &name, &f));
             let picked = cb::first_rows(&w, &slots);
+            let start = cb::start(&mut w, &slots, range);
             Ok(Body::Wave(Box::new(Opened {
                 wave: w,
                 tree,
                 range,
+                start,
                 scale,
                 picked,
                 win: cw::full_window(range),
@@ -687,6 +764,7 @@ fn load(path: &Path, ex: Option<&Example>) -> Result<Body, String> {
                 board: None,
             })))
         }
+        "sch" => Ok(Body::Sch(Box::new(sch::open(path)?))),
         _ => {
             let raw = std::fs::read(path).map_err(|e| format!("{name}：讀不了（{e}）"))?;
             Ok(Body::Src(colored(&eda::src_text(
@@ -761,7 +839,7 @@ pub(crate) fn doing() -> Option<(Doing, Vec<String>)> {
     let play = g.play.as_ref().and_then(|p| p.on(&d.path));
     let (doing, mut say) = play.map_or((Doing::Look, vec![]), |p| (Doing::Play, p.tell()));
     if let Body::Wave(o) = &d.body {
-        let at = o.cursor.unwrap_or(o.range.0);
+        let at = o.now();
         say.extend((o.machine.as_ref()).map(|m| format!("狀態圖：{}", m.say(at))));
     }
     Some((doing, say))
@@ -781,7 +859,7 @@ pub(crate) fn hint() -> Option<&'static str> {
 
 /// 給 Natasha：開著哪個範例的哪個檔、檔裡的內容（#838，寫法跟電腦版同一份 chip_text）、波形游標停在哪。
 /// `lines` 是原始碼畫面上看得到的行（從 0 起，Kotlin 量的），`pick` 是選起來的字（見 [`picked`]）。
-/// 電路圖、版圖手機還沒畫，內容照樣讀給她
+/// 版圖手機還沒畫，內容照樣讀給她
 pub(crate) fn seen(lines: Option<Range<usize>>, pick: Option<Range<usize>>) -> Option<ChipAt> {
     let mut g = lock(&STATE);
     // 自己寫：他問的這一次帶上框裡的字；範例的檔不帶，題目和結果在 visible
@@ -817,11 +895,8 @@ pub(crate) fn seen(lines: Option<Range<usize>>, pick: Option<Range<usize>>) -> O
             (line, selection) = pick.and_then(|p| picked(&l, p)).unzip();
             Some(chip_text::source(&l, lines, max))
         }
+        Body::Sch(s) => Some(chip_text::schematic(&s.view, s.net, s.pick, max)),
         Body::Later(_) => match kind_of(&file) {
-            "sch" => {
-                let v = SchView::open(&d.path).ok()?;
-                Some(chip_text::schematic(&v, None, max))
-            }
             "gds" => {
                 let l = Layout::open(&d.path).ok()?;
                 let name = nook_draw::gds::sky130_name;
@@ -917,6 +992,10 @@ fn view_of(g: &mut Chip) -> Value {
                 .map(|l| l.iter().map(|(s, k)| json!([s, k])).collect::<Vec<_>>())
                 .collect();
         }
+        Body::Sch(s) => {
+            v["kind"] = "sch".into();
+            s.json(&mut v, ex);
+        }
         Body::Later(why) => {
             v["kind"] = "later".into();
             v["later"] = (*why).into();
@@ -938,7 +1017,7 @@ fn wave_json(o: &Opened) -> Value {
             .chain(o.machine.iter().map(|_| "狀態圖"))
             .collect::<Vec<_>>(),
         // 狀態圖下面那一行：現在在哪、怎麼來的、接下來等什麼
-        "state": o.machine.as_ref().map(|m| m.say(o.cursor.unwrap_or(o.range.0))),
+        "state": o.machine.as_ref().map(|m| m.say(o.now())),
         // 現在的狀態在上次畫的那張板子上從多高到多高：板子要捲的時候捲到看得見
         "stateAt": o.board.as_ref().and_then(|(b, w, k)| b.now_span(*w).map(|s| [s.0 * k, s.1 * k])),
         "modules": o.tree.iter().filter(|m| !m.signals.is_empty()).map(|m| json!({
@@ -1058,7 +1137,7 @@ pub fn board_png(w: f64, dpr: f64, max_h: f64) -> Option<Vec<u8>> {
     if o.slots.is_empty() && o.machine.is_none() {
         return None;
     }
-    let t = o.cursor.unwrap_or(o.range.0);
+    let t = o.now();
     let lit = match cb::values(&mut o.wave, &o.slots, t) {
         Ok(l) => l,
         Err(e) => {
@@ -1072,6 +1151,17 @@ pub fn board_png(w: f64, dpr: f64, max_h: f64) -> Option<Vec<u8>> {
         cb::Kind::Switch => db::Kind::Switch,
         cb::Kind::SevenSeg => db::Kind::SevenSeg,
         cb::Kind::Traffic => db::Kind::Traffic,
+        cb::Kind::Screen {
+            width,
+            height,
+            cols,
+            rows,
+        } => db::Kind::Screen {
+            width,
+            height,
+            cols,
+            rows,
+        },
     };
     let mut parts: Vec<_> = (o.slots.iter().zip(lit))
         .map(|(s, bits)| db::Part {
@@ -1130,6 +1220,7 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
         // 還在下載別步的也不要了：回清單後不會又被拉回去
         ROUND.fetch_add(1, Ordering::SeqCst);
         g.doc = None;
+        g.sch = None;
         return view_of(&mut g);
     }
     if what == "lab-off" {
@@ -1155,6 +1246,10 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
     let on =
         (doc.as_ref()).is_some_and(|d| (play.as_ref()).is_some_and(|x| x.on(&d.path).is_some()));
     let play = play.as_mut().filter(|_| on).map(|x| &mut x.p);
+    if let Some(Body::Sch(s)) = doc.as_mut().map(|d| &mut d.body) {
+        s.act(what, a, b);
+        return view_of(&mut g);
+    }
     let Some(Body::Wave(o)) = doc.as_mut().map(|d| &mut d.body) else {
         return view_of(&mut g);
     };
@@ -1199,7 +1294,7 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
             }
         }
         "board-edge" if on => {
-            let from = o.cursor.unwrap_or(o.range.0);
+            let from = o.now();
             let to = play.and_then(|p| p.turn_beat(from, a > 0.5, o.range.1));
             if let Some(t) = to {
                 o.cursor = Some(t);
@@ -1209,7 +1304,7 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
             }
         }
         "board-edge" | "board-play" => {
-            let from = o.cursor.unwrap_or(o.range.0);
+            let from = o.now();
             let ids = cb::ids(&o.slots, o.machine.as_ref());
             let got = if what == "board-play" {
                 cb::play(&mut o.wave, &ids, from, o.range)
@@ -1217,7 +1312,7 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
                 o.wave.edge(&ids, from, a > 0.5)
             };
             let to = match got {
-                Ok(None) if what == "board-play" && a > 0.5 => Some(o.range.0),
+                Ok(None) if what == "board-play" && a > 0.5 => Some(o.start),
                 Ok(None) if what == "board-play" => None,
                 Ok(None) => {
                     note = Some("那個方向沒有變化了".to_string());
@@ -1244,14 +1339,14 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
             }
         }
         "board-first" => {
-            o.cursor = Some(o.range.0);
-            o.win = cw::show(o.win, o.range.0, o.range);
+            o.cursor = Some(o.start);
+            o.win = cw::show(o.win, o.start, o.range);
         }
         "board-tap" => {
             let hit = (o.board.as_ref()).and_then(|(d, w, k)| d.hit(*w, a / k, b / k));
             // 點狀態：跳到下一次走進去的那一刻
             if let (Some(bench::Hit::State(i)), Some(m)) = (hit, &o.machine) {
-                match m.enter(i, o.cursor.unwrap_or(o.range.0)) {
+                match m.enter(i, o.now()) {
                     Some(t) => {
                         o.cursor = Some(t);
                         o.win = cw::show(o.win, t, o.range);
@@ -1266,7 +1361,7 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
             let input = hit.and_then(|(i, bit)| Some((o.slots.get(i)?, bit?)));
             if let (Some(p), Some((s, bit))) = (play, input) {
                 if let Some(i) = p.input(&o.tree, s) {
-                    p.flip(i, bit as u32, o.cursor.unwrap_or(o.range.0));
+                    p.flip(i, bit as u32, o.now());
                 }
             }
             let sigs = hit
@@ -1566,6 +1661,27 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipSweep<'l>(
         &mut env,
         std::ptr::null_mut(),
         |env| match std::panic::catch_unwind(|| sweep::png(w, h, dpr))
+            .ok()
+            .flatten()
+        {
+            Some(b) => Ok(env.byte_array_from_slice(&b)?.into_raw()),
+            None => Ok(std::ptr::null_mut()),
+        },
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipSch<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    w: jdouble,
+    h: jdouble,
+    dpr: jdouble,
+) -> jbyteArray {
+    guard(
+        &mut env,
+        std::ptr::null_mut(),
+        |env| match std::panic::catch_unwind(|| sch::sch_png(w, h, dpr))
             .ok()
             .flatten()
         {
@@ -1956,6 +2072,7 @@ b11 c
                 body,
             }),
             note: None,
+            sch: None,
             play: None,
             sweep: None,
             write: None,
@@ -2062,8 +2179,7 @@ b11 c
         );
         let v = steps_json(&e);
         assert_eq!(v[2]["why"], "不用模擬");
-        assert_eq!(v[3]["file"], -1);
-        assert_eq!(v[3]["why"], "在電腦版按這一步跑 Yosys 合成");
+        assert_eq!(v[3]["file"], CIRCUIT); // 按了就去合成
     }
 
     // mutation：清單沒帶只看有波形的、個數、每個有沒有波形 → 紅

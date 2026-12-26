@@ -41,8 +41,12 @@ pub(crate) struct Sim {
     pub(super) waves: HashMap<String, PathBuf>,
     /// 每開一次主控台加一：收起又打開同一筆時，舊的那次讀回來不接上去
     gen: u64,
-    /// 正在下載波形的那筆
+    /// 正在下載的那筆（run id）；在等合成電路圖的是設計名
     fetching: Option<String>,
+    /// `fetching` 是在等 Yosys 合成（可能好幾十秒），不是下載
+    synthing: bool,
+    /// `note` 是開著哪個檔時寫的：換了檔，分頁列就不再寫它
+    note_at: Option<PathBuf>,
     /// 送出模擬、還沒回：連按不再送一筆（worker 只排得下 5 個）
     pub(super) starting: bool,
     /// 這次在這裡送的那筆：跑完自動打開波形、失敗自動展開 log
@@ -58,6 +62,13 @@ pub(crate) struct Sim {
     rtl: HashMap<String, Rtl>,
     /// 上次「跳到驅動」跳的是哪條訊號的第幾個：同一條再按換下一行
     trace: Option<(String, usize)>,
+}
+
+impl Sim {
+    /// 正在下載一筆：先不開別筆。在等合成的不算：別的紀錄照樣打得開，開了就不等它
+    fn busy(&self) -> bool {
+        self.fetching.is_some() && !self.synthing
+    }
 }
 
 /// 歷史先列幾筆
@@ -123,6 +134,7 @@ impl Root {
 
     fn sim_note(&mut self, e: String, cx: &mut Context<Self>) {
         self.chip.sim.note = Some(e.into());
+        self.chip.sim.note_at = self.chip.cur.as_ref().map(|d| d.path().to_owned());
         cx.notify();
     }
 
@@ -298,6 +310,8 @@ impl Root {
             self.sim_wave(run, cx);
         } else if run.scope() && self.chip.sim.fetching.is_none() && !self.chip.loading {
             self.sim_scope(run, cx);
+        } else if run.netlist() && self.chip.sim.fetching.is_none() && !self.chip.loading {
+            self.sim_sch(run.design.clone(), Some(run), cx);
         } else if (run.broken() || run.flow == "yosys") && self.chip.sim.log.is_none() {
             self.sim_log(run.id, cx);
         }
@@ -458,6 +472,7 @@ impl Root {
                         r.chip
                             .titles
                             .insert(p.clone(), format!("{design} · {file}").into());
+                        r.sim_of_ex(&p, &design);
                         r.chip.sim.src_of.insert(p.clone(), (design, file));
                         r.chip.goto = line.map(|l| (p.clone(), InChip::Line(l)));
                         r.chip_open(p, cx);
@@ -755,6 +770,22 @@ impl Root {
         self.chip.sim.src_of.insert(p, (design.to_owned(), what));
     }
 
+    /// `p` 是從範例點過來的（選著的範例就是這個設計）：分頁列、說明照那個範例，點得回去
+    fn sim_of_ex(&mut self, p: &Path, design: &str) {
+        let ex = (self.ex_picked())
+            .filter(|x| x.design.as_deref() == Some(design))
+            .map(|x| x.id.clone());
+        if let Some(id) = ex {
+            self.ex_shown(p, &id);
+        }
+    }
+
+    /// 這張合成的電路圖是哪個設計的
+    pub(super) fn sim_netlist_of(&self, p: &Path) -> Option<&str> {
+        let (design, what) = self.chip.sim.src_of.get(p)?;
+        (what == eda::NETLIST).then_some(design)
+    }
+
     /// 這個原始碼檔所屬設計開過的波形（沒有就不能點訊號名）
     pub(super) fn sim_wave_of(&self, src: &Path) -> Option<PathBuf> {
         let (design, _) = self.chip.sim.src_of.get(src)?;
@@ -767,10 +798,15 @@ impl Root {
         (self.chip.sim.runs.iter()).find(|r| r.design == *design && r.wave().is_some())
     }
 
+    /// 模擬紀錄裡看得到這個設計合成好的電路圖
+    pub(super) fn sim_synthed(&self, design: &str) -> bool {
+        (self.chip.sim.runs.iter()).any(|r| r.design == design && r.netlist())
+    }
+
     /// 分頁列點「波形」：照 id 找回那筆下載打開（正在下載、正在開別的就不重送）
     pub(super) fn sim_wave_by_id(&mut self, id: &str, cx: &mut Context<Self>) {
         let s = &self.chip.sim;
-        if s.fetching.is_some() || self.chip.loading {
+        if s.busy() || self.chip.loading {
             return;
         }
         if let Some(run) = s.runs.iter().find(|r| r.id == id).cloned() {
@@ -917,6 +953,7 @@ impl Root {
             return self.sim_note("找不到快取資料夾，存不了波形".into(), cx);
         };
         self.chip.sim.fetching = Some(run.id.clone());
+        self.chip.sim.synthing = false;
         self.chip.sim.note = None;
         let n = self.wait("sim-open", cx);
         let title = SharedString::from(run.title());
@@ -967,6 +1004,7 @@ impl Root {
             return self.sim_note("找不到快取資料夾，存不了曲線".into(), cx);
         };
         self.chip.sim.fetching = Some(run.id.clone());
+        self.chip.sim.synthing = false;
         self.chip.sim.note = None;
         let n = self.wait("sim-open", cx);
         cx.notify();
@@ -998,6 +1036,112 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// 開著檔的時候左欄看不到：分頁列右邊寫模擬機正在做什麼、哪裡沒成（true）
+    pub(super) fn sim_doing(&self) -> Option<(SharedString, bool)> {
+        let s = &self.chip.sim;
+        // 換到別的檔就不寫了：那是上一個檔的事
+        if let Some(e) = (s.note.as_ref())
+            .filter(|_| s.note_at.as_deref() == self.chip.cur.as_ref().map(|d| d.path()))
+        {
+            return Some((e.clone(), true));
+        }
+        s.fetching.as_ref()?;
+        let doing = if s.synthing {
+            "準備電路圖，沒合成過的要等幾秒…"
+        } else {
+            "下載中…"
+        };
+        Some((doing.into(), false))
+    }
+
+    /// 打開合成的電路圖。`run` 有給就是那一筆；沒給就拿這個設計最近合成好的，
+    /// 還沒有就送 Yosys、等它跑完（最多 3 分鐘）
+    pub(super) fn sim_sch(&mut self, design: String, run: Option<Run>, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let Some(dir) = eda::dir() else {
+            return self.sim_note("找不到快取資料夾，存不了電路圖".into(), cx);
+        };
+        // 沒指定哪一筆的可能要送合成：連按不重送
+        if self.chip.loading || run.is_none() && self.chip.sim.fetching.is_some() {
+            return;
+        }
+        if self.chip.sim.pick.as_deref() != Some(design.as_str()) {
+            self.sim_pick(design.clone(), cx);
+        }
+        let s = &mut self.chip.sim;
+        s.fetching = Some(run.as_ref().map_or(&design, |r| &r.id).clone());
+        s.synthing = run.is_none();
+        s.note = None;
+        let n = self.wait("sim-open", cx);
+        let from = self.chip.cur.as_ref().map(|d| d.path().to_owned());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (a, d, x) = (api.clone(), design.clone(), run.clone());
+            let got = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(x) = x {
+                        return a.eda_netlist_of(&x, &dir).map(Some);
+                    }
+                    let end = std::time::Instant::now() + Duration::from_secs(180);
+                    a.eda_netlist(&d, &dir, || {
+                        std::thread::sleep(Duration::from_secs(1));
+                        std::time::Instant::now() < end
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                // 再試一次之後，晚回來的那次丟掉
+                if !r.newest("sim-open", n) {
+                    return;
+                }
+                r.chip.sim.fetching = None;
+                if !r.same_api(&api) {
+                    return cx.notify();
+                }
+                // 等的時候去看別的檔了：不把人拉走
+                let here = r.chip.cur.as_ref().map(|d| d.path()) == from.as_deref();
+                let mut note = None;
+                match got {
+                    Ok(Some(p)) if here => {
+                        let title = match &run {
+                            Some(x) => x.title(),
+                            None => format!("{design} · 電路圖"),
+                        };
+                        r.chip.titles.insert(p.clone(), title.into());
+                        r.sim_of_ex(&p, &design);
+                        r.sim_from(p.clone(), &design, eda::NETLIST.into());
+                        r.chip_open(p, cx);
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        note = Some("還在合成，等一下再按一次「電路圖」".into());
+                    }
+                    Err(e) => note = Some(e),
+                }
+                if let Some(e) = note {
+                    // 寫在按的那個檔，不是現在開著的
+                    r.sim_note(e, cx);
+                    r.chip.sim.note_at = from;
+                }
+                // 剛送的那筆也列進紀錄
+                if run.is_none() && r.chip.sim.pick.as_ref() == Some(&design) {
+                    r.sim_runs(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 電路圖點了元件：開同一個設計的 `file`，亮第 `line` 行
+    pub(super) fn sim_src_from(&mut self, file: String, line: usize, cx: &mut Context<Self>) {
+        let here = (self.chip.cur.as_ref()).and_then(|d| self.chip.sim.src_of.get(d.path()));
+        if let Some((design, _)) = here.cloned() {
+            self.sim_src(design, file, Some(line), cx);
+        }
     }
 
     /// 範例標題的「重新整理」：範例、設計和選的設計的紀錄一起重讀
@@ -1292,7 +1436,7 @@ impl Root {
         }
         let late = self.waits.late("sim-open");
         if run.wave().is_some() {
-            let busy = s.fetching.is_some();
+            let busy = s.busy();
             let mine = s.fetching.as_deref() == Some(id.as_str());
             let r0 = run.clone();
             btns = btns.child(
@@ -1320,8 +1464,26 @@ impl Root {
                         (true, false) => "下載中…",
                         _ => "打開示波器",
                     })
-                    .disabled(s.fetching.is_some() && !(mine && late) || self.chip.loading)
+                    .disabled(s.busy() && !(mine && late) || self.chip.loading)
                     .on_click(cx.listener(move |r, _, _, cx| r.sim_scope(r0.clone(), cx))),
+            );
+        }
+        if run.netlist() {
+            let mine = s.fetching.as_deref() == Some(id.as_str());
+            let r0 = run.clone();
+            btns = btns.child(
+                Button::new(tag("sch"))
+                    .ghost()
+                    .xsmall()
+                    .label(match (mine, late) {
+                        (true, true) => AGAIN,
+                        (true, false) => "下載中…",
+                        _ => "打開電路圖",
+                    })
+                    .disabled(s.busy() && !(mine && late) || self.chip.loading)
+                    .on_click(cx.listener(move |r, _, _, cx| {
+                        r.sim_sch(r0.design.clone(), Some(r0.clone()), cx)
+                    })),
             );
         }
         let open = s.log.as_ref().filter(|c| c.id == id);
@@ -1474,7 +1636,9 @@ fn flow_tip(flow: &str) -> &'static str {
         "systemc" => "SystemC：把 C++ 寫的行為模型編起來跑，看它的波形，再跟 RTL 的比",
         "icarus" => "Icarus：幾乎不用等就開跑，小設計、先試用這個",
         "verilator" => "Verilator：先編成程式再跑，第一次要等編譯，大設計、長時間模擬比較快",
-        "yosys" => "Yosys：不跑模擬，把設計合成成電路，看用了幾個加法器、多工器、正反器",
+        "yosys" => {
+            "Yosys：不跑模擬，把設計合成成電路，畫出電路圖，看用了幾個加法器、多工器、正反器"
+        }
         "spice" => "ngspice：算電晶體真正的電壓怎麼爬上去、掉下來，量上升、下降和延遲",
         _ => "送這個設計去跑",
     }

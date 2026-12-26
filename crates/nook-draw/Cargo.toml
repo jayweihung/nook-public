@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 # 人物（讀模型、動作、離屏畫、教室的道具）放 common，跟 qt-app 共用
 common-avatar = { path = "../../vendor/common/crates/avatar" }
+# 電路圖的圖元、網表排版（core 不依賴這裡）
+nook-core = { path = "../nook-core" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # 統計圖、K 線圖輸出 qt-chart 的 Prim（vendor/common 子模組，跟 qt-app 共用）
 qt-chart = { path = "../../vendor/common/crates/chart", package = "common-chart" }

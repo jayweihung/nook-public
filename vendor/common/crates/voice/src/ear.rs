@@ -8,7 +8,7 @@ use std::ops::Range;
 use crate::speech::{rms, LISTEN_RATE};
 
 /// 20 毫秒一格
-pub(crate) const FRAME: usize = LISTEN_RATE as usize / 50;
+pub const FRAME: usize = LISTEN_RATE as usize / 50;
 /// 最近 2 秒（講話中間一定有空隙）
 const FLOOR: usize = 100;
 /// 安靜多久算講完：0.9 秒，句子中間換氣不會被切掉

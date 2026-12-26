@@ -75,6 +75,18 @@ pub(crate) const CHIP_DRILL: Pane = Pane {
     right: true,
 };
 
+/// 上課：黑板在講解左邊。記的是千分之幾（視窗、Natasha 欄變寬變窄都照比例跟著分）；
+/// 沒拖過照這張的內容分（lesson.rs 的 board_auto），`def` 用不到
+pub(crate) const SEAT_BOARD: Pane = Pane {
+    key: "seat-board",
+    def: 0.,
+    min: 300.,
+    max: f32::MAX,
+    share: 0.66,
+    inner: true,
+    right: true,
+};
+
 /// Wiki 的分類欄（寬度照視窗，不能拖）；家裡的和這台電腦的一起收
 pub(crate) const WIKI: &str = "wiki";
 /// Wiki 右邊「這頁的目錄」；家裡的和這台電腦的一起收
@@ -132,6 +144,16 @@ impl Root {
         w.clamp(p.min, self.pane_max(p))
     }
 
+    /// 上課的黑板現在多寬；`auto` 是沒拖過時照內容分的寬
+    pub(crate) fn seat_board_w(&self, auto: f32) -> f32 {
+        let p = &SEAT_BOARD;
+        if let Some(d) = self.split.as_ref().filter(|d| d.key == p.key) {
+            return d.now;
+        }
+        let w = (theme::look().widths.get(p.key)).map_or(auto, |&k| k as f32 / 1000. * self.main_w);
+        w.clamp(p.min, self.pane_max(p))
+    }
+
     /// 這欄在現在的視窗最寬多少（不小於 min；還沒畫過、不知道視窗多寬時照 max）
     fn pane_max(&self, p: &Pane) -> f32 {
         cap(p, if p.inner { self.main_w } else { self.view_w })
@@ -141,6 +163,17 @@ impl Root {
     pub(crate) fn splitter(
         &self,
         p: &'static Pane,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.splitter_at(p, self.pane_w(p), t, cx)
+    }
+
+    /// 同 [`Root::splitter`]，`w0` 是這欄現在畫多寬
+    pub(crate) fn splitter_at(
+        &self,
+        p: &'static Pane,
+        w0: f32,
         t: &Tokens,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -166,7 +199,6 @@ impl Root {
                             r.set_look(|l| _ = l.widths.remove(p.key), window, cx);
                             return;
                         }
-                        let w0 = r.pane_w(p);
                         r.split = Some(Drag {
                             key: p.key,
                             x0: ev.position.x,
@@ -230,8 +262,13 @@ impl Root {
     fn split_end(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.split.take() else { return };
         if d.now != d.w0 {
+            let w = if d.key == SEAT_BOARD.key {
+                d.now / self.main_w.max(1.) * 1000.
+            } else {
+                d.now
+            };
             self.set_look(
-                |l| _ = l.widths.insert(d.key.into(), d.now as u32),
+                |l| _ = l.widths.insert(d.key.into(), w.round() as u32),
                 window,
                 cx,
             );
@@ -256,5 +293,13 @@ mod tests {
         assert_eq!(cap(&SIDEBAR, 1200.), 264.);
         // 很窄：不小於 min
         assert_eq!(cap(&NATASHA, 500.), 260.);
+    }
+
+    #[test]
+    fn 上課黑板拖到底_講解也留得下() {
+        // 剛好分兩欄的寬：黑板 300 到 633，另一邊至少剩三分之一
+        assert_eq!(cap(&SEAT_BOARD, 960.), 633.);
+        // 視窗縮小再拉回來都照比例，不超過這時的上限
+        assert_eq!(cap(&SEAT_BOARD, 1600.), 1056.);
     }
 }

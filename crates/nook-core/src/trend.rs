@@ -530,6 +530,8 @@ pub enum Level {
 /// 來源那一排的一格：「HN 3 分前」「Reddit 抓不到」；why 是滑過、點了看的原因
 #[derive(Debug, Clone, PartialEq)]
 pub struct Source {
+    /// 篩選鈕的站（[`FeedDef::id`]）；last30days 的其他來源沒有
+    pub feed: Option<String>,
     pub text: String,
     pub why: Option<String>,
     pub level: Level,
@@ -723,7 +725,12 @@ pub fn sources(
                 })
             })
             .or_else(|| (level == Level::Stale).then(|| "超過 12 小時沒讀到這個首頁".to_owned()));
-        Source { text, why, level }
+        Source {
+            feed: None,
+            text,
+            why,
+            level,
+        }
     };
     let li = &fe.lists;
     // last30days 也有讀的站（hackernews → HN）：狀態併進那一格，不另外排一格
@@ -739,7 +746,10 @@ pub fn sources(
         .map(|f| {
             // Reddit 照自己首頁讀到的算（被擋、403），不看 last30days 的（同面板）
             let l30 = l30_of(f).filter(|_| f.id != "Reddit");
-            site(&f.name, l30, Some(&f.id.to_lowercase()))
+            Source {
+                feed: Some(f.id.clone()),
+                ..site(&f.name, l30, Some(&f.id.to_lowercase()))
+            }
         })
         .collect();
     v.extend(

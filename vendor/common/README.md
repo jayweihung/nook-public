@@ -8,8 +8,8 @@ qt-app 和 Nook 共用的程式（#764）。新的共用程式也放這裡；只
 | `crates/chart`（common-chart） | K 線、統計圖的算圖層，輸出 `Prim`；`tests/fixtures` 是答案檔 | qt-chart |
 | `crates/chart-gpui`（common-chart-gpui） | `Prim` 畫到 GPUI | qt-chart |
 | `crates/chat`（common-chat） | 跟 Natasha 的對話：一輪怎麼跑、邊寫邊出字；不連網、沒有金鑰 | qt-app |
-| `crates/voice`（common-voice） | 跟 Natasha 用聲音聊：切句念稿、聽他講完了沒、開口就停；不連網、沒有金鑰 | qt-app |
-| `crates/voice-cpal`（common-voice-cpal） | 電腦版的念稿播放；麥克風（說話鍵、一直聊）要開 `mic`；連後端由 App 給函式 | qt-app |
+| `crates/voice`（common-voice） | 跟 Natasha 用聲音聊：切句念稿、聽他講完了沒、開口就停、多久沒講話要暫停或結束（`stay`）；不連網、沒有金鑰 | qt-app |
+| `crates/voice-cpal`（common-voice-cpal） | 電腦版的念稿播放；麥克風（說話鍵、一直聊、她在念時減掉她的聲音 `echo`）要開 `mic`；連後端由 App 給函式 | qt-app |
 | `android/voice` | Android 的念稿播放、說話鍵、一直聊；連後端、切句由 App 給函式 | qt-app |
 | `crates/avatar`（common-avatar） | 人物（Natasha、老師）：讀 VRM、動作和表情、離屏畫、模型檔的快取；不連網、沒有金鑰 | nook-chart |
 | `crates/avatar-gpui`（common-avatar-gpui） | 人物貼到 GPUI 右下角 | nook-chart |

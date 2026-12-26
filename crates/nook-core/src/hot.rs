@@ -73,23 +73,53 @@ pub fn pick<'a>(
     out
 }
 
-/// 來源站和它的數字：line 多半已經以站名開頭（「HN 1.2k 分」），那就不再寫一次站名
+/// 來源站和它的數字，後面接誰發的、哪個板（line 沒寫到的）。
+/// line 多半已經以站名開頭（「HN 1.2k 分」），那就不再寫一次站名
 pub fn site_line(r: &TrendRow) -> String {
-    match (r.feed.as_deref(), r.line.as_deref()) {
+    let mut s = match (r.feed.as_deref(), r.line.as_deref()) {
         (Some(f), Some(l)) if l.starts_with(f) => l.to_owned(),
         (f, Some(l)) => format!("{} {l}", f.unwrap_or("跨站")),
         (f, None) => f.unwrap_or("跨站").to_owned(),
+    };
+    for p in place(r).unwrap_or_default() {
+        s.push_str(" · ");
+        s.push_str(p);
     }
+    s
 }
 
-/// 為什麼在紅；只是把標題再講一次的不寫
-pub fn why_line(r: &TrendRow) -> Option<&str> {
+fn why(r: &TrendRow) -> Option<&str> {
     [&r.why, &r.why_spiking]
         .into_iter()
         .flatten()
         .map(String::as_str)
         .find(|w| !w.trim().is_empty())
+}
+
+/// 單一站的卡，why 常常只是在哪發的（「C_Chat · b9002052」「@帳號」「r/lego · i.redd.it」「freenet.org」），
+/// 不是為什麼在紅：回 line 裡還沒寫的那幾個。是一句話的回 `None`
+fn place(r: &TrendRow) -> Option<Vec<&str>> {
+    r.feed.as_ref()?;
+    let w = why(r)?;
+    let had = |p: &str| {
+        (r.line.as_deref().unwrap_or_default())
+            .split(" · ")
+            .any(|x| x == p)
+    };
+    let parts: Vec<&str> = w.split(" · ").map(str::trim).collect();
+    if !(parts.iter()).all(|p| had(p) || p.bytes().all(|c| c.is_ascii_graphic())) {
+        return None;
+    }
+    // Reddit 的圖床網址不用寫
+    let n = if w.starts_with("r/") { 1 } else { parts.len() };
+    Some(parts.into_iter().take(n).filter(|p| !had(p)).collect())
+}
+
+/// 為什麼在紅；只是把標題再講一次的、只寫在哪發的（在 [`site_line`]）不寫
+pub fn why_line(r: &TrendRow) -> Option<&str> {
+    why(r)
         .filter(|w| !trend::same(w, &r.topic))
+        .filter(|_| place(r).is_none())
 }
 
 /// 首頁沒有卡時寫為什麼；trends 是 snapshots/trends（last30days 說這一輪沒有夠強的，附最接近的）
@@ -293,6 +323,54 @@ mod tests {
         assert_eq!(why_line(&x), None, "只是標題再講一次");
         let x = r(json!({"topic": "GPT-6", "why": "今天開放下載"}));
         assert_eq!(why_line(&x), Some("今天開放下載"));
+        // 只寫在哪發的：併進來源那行，line 有的不重複；一句話的照舊自己一行
+        for (feed, line, why, site, own) in [
+            (
+                "Dcard",
+                "Dcard 2.5k 心情 · 女孩",
+                "女孩",
+                "Dcard 2.5k 心情 · 女孩",
+                None,
+            ),
+            (
+                "PTT",
+                "PTT 爆 · NBA",
+                "NBA · jason",
+                "PTT 爆 · NBA · jason",
+                None,
+            ),
+            (
+                "Threads",
+                "Threads 3 讚",
+                "@a.b",
+                "Threads 3 讚 · @a.b",
+                None,
+            ),
+            (
+                "Reddit",
+                "Reddit 1 分",
+                "r/lego · i.redd.it",
+                "Reddit 1 分 · r/lego",
+                None,
+            ),
+            (
+                "Digg",
+                "Digg 3 分",
+                "Denver lists both",
+                "Digg 3 分",
+                Some("Denver lists both"),
+            ),
+            (
+                "HN",
+                "HN 3 分",
+                "今天開放下載",
+                "HN 3 分",
+                Some("今天開放下載"),
+            ),
+        ] {
+            let x = r(json!({"topic": "T", "feed": feed, "line": line, "why": why}));
+            assert_eq!((site_line(&x).as_str(), why_line(&x)), (site, own));
+        }
         assert!(empty_why(&json!({"outcome": "nothing-solid", "weak_signal": "X"})).contains("X"));
     }
 

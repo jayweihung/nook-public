@@ -22,7 +22,18 @@ pub enum Kind {
     Switch,
     SevenSeg,
     Traffic,
+    /// 掃描螢幕（VGA 那種一行一行畫的）：`sigs` 依序是 x、y、亮不亮、hsync、vsync（後兩條 0＝同步中）。
+    /// 左上角 `width`×`height` 格是看得到的，含外圍空白區一共 `cols`×`rows`
+    Screen {
+        width: u32,
+        height: u32,
+        cols: u32,
+        rows: u32,
+    },
 }
+
+/// 螢幕連空白區最多幾格寬、高（真的 640×480 畫不成一格一格）
+const SCREEN_MAX: (u32, u32) = (48, 32);
 
 /// 一個零件接到哪裡：`sigs` 高位在前，每條取 `take` 位（從最低位算起；None 是整條）
 #[derive(Clone, Debug, PartialEq)]
@@ -49,12 +60,18 @@ pub struct Spec {
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct Part {
-    /// switch、button、led、leds、traffic、seg7
+    /// switch、button、led、leds、traffic、seg7、screen
     pub kind: String,
     pub name: String,
     pub sig: String,
-    /// 紅綠燈：red、yellow、green 各接哪條
+    /// 紅綠燈：red、yellow、green 各接哪條；螢幕：x、y、on、hsync、vsync
     pub sigs: HashMap<String, String>,
+    /// 螢幕看得到的寬、高
+    pub width: u32,
+    pub height: u32,
+    /// 螢幕含空白區一行幾拍、一個畫面幾行
+    pub cols: u32,
+    pub rows: u32,
 }
 
 /// 播放最多走幾步：變化更多的（時脈接在開關上）一次跳一段，不然播幾分鐘燈都還沒動
@@ -158,6 +175,28 @@ fn said(w: &Wave, p: &Part) -> Option<Slot> {
             let lamp = |k| find(p.sigs.get(k)?).filter(|&s| w.width(s) == 1);
             let sigs = vec![lamp("red")?, lamp("yellow")?, lamp("green")?];
             (Kind::Traffic, sigs)
+        }
+        "screen" => {
+            let fits = |v: u32, all: u32, max| (1..=all).contains(&v) && all <= max;
+            if !fits(p.width, p.cols, SCREEN_MAX.0) || !fits(p.height, p.rows, SCREEN_MAX.1) {
+                return None;
+            }
+            let sig = |k| find(p.sigs.get(k)?);
+            let bit = |k| sig(k).filter(|&s| w.width(s) == 1);
+            let sigs = vec![
+                sig("x")?,
+                sig("y")?,
+                bit("on")?,
+                bit("hsync")?,
+                bit("vsync")?,
+            ];
+            let kind = Kind::Screen {
+                width: p.width,
+                height: p.height,
+                cols: p.cols,
+                rows: p.rows,
+            };
+            (kind, sigs)
         }
         k => {
             let s = find(&p.sig)?;
@@ -305,8 +344,13 @@ fn by_pins(w: &Wave, m: &Module, file: &str) -> Option<Vec<Slot>> {
 }
 
 impl Slot {
-    /// 把各條訊號的位元接起來（都是高位在前）；那一刻還沒有值的補 x
+    /// 把各條訊號的位元接起來（都是高位在前）；那一刻還沒有值的補 x。
+    /// 螢幕的五條各是各的值，中間隔一個空白
     fn bits(&self, w: &Wave, t: u64) -> String {
+        let sep = match self.kind {
+            Kind::Screen { .. } => " ",
+            _ => "",
+        };
         (self.sigs.iter())
             .map(|&s| {
                 let (v, n) = (w.bits_at(s, t), w.width(s) as usize);
@@ -314,7 +358,8 @@ impl Slot {
                 let from = self.take.map_or(0, |k| v.len().saturating_sub(k as usize));
                 v[from..].to_string()
             })
-            .collect()
+            .collect::<Vec<_>>()
+            .join(sep)
     }
 }
 
@@ -322,6 +367,25 @@ impl Slot {
 pub fn values(w: &mut Wave, slots: &[Slot], t: u64) -> Result<Vec<String>, String> {
     w.load(&ids(slots, None))?;
     Ok(slots.iter().map(|s| s.bits(w, t)).collect())
+}
+
+/// 一打開停在哪一刻：開頭常常還沒重設、整塊都是 x，看起來像壞了；往後找板子上每條都有值的第一刻
+/// （前 [`PLAY_STEPS`] 個變化內），找不到就從頭。沒人在推的 z 是真的狀態，不用等它
+pub fn start(w: &mut Wave, slots: &[Slot], (t0, _): (u64, u64)) -> u64 {
+    let ids = ids(slots, None);
+    let mut t = t0;
+    for _ in 0..=PLAY_STEPS {
+        match values(w, slots, t) {
+            Ok(v) if v.iter().all(|v| !v.contains('x')) => return t,
+            Ok(_) => {}
+            Err(_) => return t0,
+        }
+        match w.edge(&ids, t, true) {
+            Ok(Some(next)) => t = next,
+            _ => return t0,
+        }
+    }
+    t0
 }
 
 /// 板子和狀態圖用到的訊號，不重複（「下一步」跳到其中一條變的地方）
@@ -467,6 +531,30 @@ bz1 *
         assert_eq!(ids(&s, None).len(), 5);
     }
 
+    // mutation：一律從頭 → 0；碰到第一個變化就停 → 5；z 也當沒有值 → 0
+    #[test]
+    fn 一打開停在板子都有值的第一刻_一直沒有值就從頭() {
+        let body = |tail: &str| {
+            format!(
+                "$timescale 1ns $end\n$scope module tb $end\n$var reg 1 a rst $end\n$var reg 1 b q $end\n$upscope $end\n$enddefinitions $end\n#0\n1a\nxb\n#5\n0a\n{tail}"
+            )
+        };
+        let slot = |id| Slot {
+            kind: Kind::Led,
+            name: String::new(),
+            sigs: vec![id],
+            take: None,
+        };
+        let at = |tail: &str| {
+            let mut w = wave(&body(tail));
+            let r = w.range();
+            start(&mut w, &[slot(0), slot(1)], r)
+        };
+        assert_eq!(at("#10\n1b\n#20\n0b\n"), 10);
+        assert_eq!(at("#10\nzb\n#20\n0b\n"), 10);
+        assert_eq!(at("#10\n1a\n"), 0);
+    }
+
     // mutation：不排 → 檔裡的順序 yellow、red 在前；不看板子 → go 排到最後
     #[test]
     fn 剛開檔先勾的照時脈_重設_輸入_輸出排() {
@@ -531,6 +619,38 @@ bz1 *
         assert_eq!(slots(&w, "b.vcd", Some(&said)), own, "說的是別的檔");
         let none = spec("a.vcd", serde_json::json!([{"kind": "led", "sig": "x"}]));
         assert_eq!(slots(&w, "a.vcd", Some(&none)), own);
+    }
+
+    // mutation：五條的值直接黏起來 → 畫的那邊分不出哪段是哪個；不擋大小 → 640×480 也收
+    #[test]
+    fn 螢幕的五條值分開給_缺一條或太大就不放() {
+        let screen = |cols: u32, vsync: &str| -> Spec {
+            serde_json::from_value(serde_json::json!({"wave": "a.vcd", "parts": [
+                {"kind": "screen", "name": "螢幕", "width": 8, "height": 4, "cols": cols, "rows": 8,
+                 "sigs": {"x": "Top.count", "y": "Top.t.state", "on": "Top.red",
+                          "hsync": "Top.yellow", "vsync": vsync}},
+                {"kind": "leds", "sig": "Top.count", "name": "x"}
+            ]}))
+            .unwrap()
+        };
+        let mut w = wave(LIGHT);
+        let s = slots(&w, "a.vcd", Some(&screen(16, "Top.green")));
+        let vga = Kind::Screen {
+            width: 8,
+            height: 4,
+            cols: 16,
+            rows: 8,
+        };
+        assert_eq!(kinds(&s), [(vga, "螢幕"), (Kind::Leds, "x")]);
+        assert_eq!(values(&mut w, &s, 10).unwrap()[0], "0101 xx 0 0 1");
+        for bad in [
+            screen(800, "Top.green"),
+            screen(7, "Top.green"),
+            screen(16, "Top.沒有"),
+            screen(16, "Top.count"),
+        ] {
+            assert_eq!(kinds(&slots(&w, "a.vcd", Some(&bad))), [(Kind::Leds, "x")]);
+        }
     }
 
     // mutation：七段顯示拿整條 8 位 → 多一位、整個錯位

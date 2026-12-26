@@ -100,7 +100,7 @@ impl Root {
         let Some(i) = (self.play_on(o)).and_then(|p| p.input(&o.tree, &o.slots[slot])) else {
             return;
         };
-        let t = o.cursor.unwrap_or(o.range.0);
+        let t = o.now();
         if let (Some(p), Some(k)) = (&mut self.chip.board.play.now, bit) {
             p.flip(i, k as u32, t);
         }

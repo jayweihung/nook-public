@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 # 只是叫她等一下的那句（hold_only），跟 qt-app 同一份（vendor/common 子模組）
 common-chat = { path = "../../vendor/common/crates/chat" }
+# 一直聊、聽他講完了沒（ear、live、stay），跟 qt-app 同一份
+common-voice = { path = "../../vendor/common/crates/voice" }
 # 跟 qt-app 同一個 HTTP 用戶端（qt-app 的 Cargo.lock 鎖 3.5.2）
 ureq = { version = "=3.5.2", default-features = false, features = ["gzip", "json", "rustls"] }
 # merman 要 1.0.230 起

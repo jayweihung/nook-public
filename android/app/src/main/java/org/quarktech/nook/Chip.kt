@@ -26,6 +26,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.EditorInfo
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -78,6 +79,8 @@ internal class Chip(private val act: NookActivity) {
     private var retry: (() -> Unit)? = null
     /** 原始碼要亮、捲到的那行（從 1 起），0 是沒有 */
     private var goto = 0
+    /** 從電路圖點元件跳到程式的：那個範例，返回時回電路圖（null 是照常回清單） */
+    private var fromSch: String? = null
     /** 登出一次加一：上一個帳號的晚回來就丟掉 */
     private var epoch = 0
     /** 拿一次加一：按了「再試一次」，卡住的那次晚回來不蓋掉 */
@@ -152,6 +155,7 @@ internal class Chip(private val act: NookActivity) {
         if (drill != null && labWave && !two) { labWave = false; act.render(); return }
         if (sweep != null && drill == null) return got(NativeNook.chipDo("sweep-off", 0.0, 0.0))
         if (writing != null && drill == null) return got(NativeNook.chipDo("write-off", 0.0, 0.0))
+        fromSch?.let { return open(it, CIRCUIT) }
         val s = NativeNook.chipDo("close", 0.0, 0.0)
         journey.sync()
         got(s)
@@ -378,13 +382,13 @@ internal class Chip(private val act: NookActivity) {
         val s = st.getJSONObject(k)
         val f = s.optInt("file", -1)
         val label = "${k + 1} ${s.optString("label")}"
-        if (f >= 0) act.chip(label, f == cur && drill == null && sweep == null && writing == null) { if (f != cur) open(id, f) else if (drill != null) labDo("lab-off") else if (sweep != null) labDo("sweep-off") else if (writing != null) labDo("write-off") }
+        if (f != -1) act.chip(label, f == cur && drill == null && sweep == null && writing == null) { if (f != cur) open(id, f) else if (drill != null) labDo("lab-off") else if (sweep != null) labDo("sweep-off") else if (writing != null) labDo("write-off") }
         else act.chip(label, false) { act.toast(s.optString("label") + "：" + s.optString("why")) }.apply {
             alpha = 0.45f; contentDescription = label + "，" + s.optString("why")
         }
     } + more, x0)
 
-    private fun open(id: String, file: Int) = open(0) { NativeNook.chipOpen(id, file) }
+    private fun open(id: String, file: Int) = open(0, note = if (file == CIRCUIT) SCH_NOTE else OPEN_NOTE) { NativeNook.chipOpen(id, file) }
 
     /** 從 Natasha 的連結來：哪個設計的哪個檔、亮第幾行（0 是沒說）、波形的哪一刻和哪條訊號（null 是沒說） */
     fun openAt(design: String, file: String, line: Int, time: String?, sig: String?) = open(line) { NativeNook.chipOpenAt(design, file, time, sig) }
@@ -393,11 +397,11 @@ internal class Chip(private val act: NookActivity) {
     private fun opening(s: String) = act.say("chipOpen", s) { retry?.invoke() }
 
     /** 每次自己一條：上一次卡著也送得出去，晚回來的那次 Rust 回 stale。at 是從清單的哪張卡點的（null 是別的地方） */
-    private fun open(line: Int, at: String? = null, what: () -> String) {
+    private fun open(line: Int, at: String? = null, note: String = OPEN_NOTE, what: () -> String) {
         val e = epoch
-        tapped = at
-        retry = { open(line, at, what) }
-        busy = OPEN_NOTE; act.wait("chipOpen"); act.render()
+        tapped = at; fromSch = null
+        retry = { open(line, at, note, what) }
+        busy = note; act.wait("chipOpen"); act.render()
         act.load.execute {
             val j = JSONObject(what())
             act.ui.post {
@@ -429,6 +433,7 @@ internal class Chip(private val act: NookActivity) {
         str(j, "note")?.let(act::toast)
         // 勾選框自己已經變了，清單不用重排
         if (j.optString("kind") == "wave" && was == "wave" && wave != null) { fillInfo(); fillPlay(); redraw() }
+        else if (j.optString("kind") == "sch" && was == "sch" && sch != null) { fillSch(); sch?.redraw() }
         else { act.render(); act.syncBack() }
     }
 
@@ -445,7 +450,8 @@ internal class Chip(private val act: NookActivity) {
         val ex = str(d, "example")
         val fs = d.optJSONArray("files")
         if (ex != null) d.optJSONArray("steps")?.let { st ->
-            val cur = (0 until (fs?.length() ?: 0)).firstOrNull { fs!!.getJSONObject(it).optString("name") == d.optString("file") } ?: -1
+            val cur = if (d.optString("file") == NETLIST) CIRCUIT
+                else (0 until (fs?.length() ?: 0)).firstOrNull { fs!!.getJSONObject(it).optString("name") == d.optString("file") } ?: -1
             root.addView(steps(ex, st, cur, 8, listOfNotNull(
                 if (d.isNull("sweep")) null else act.chip("改數值", sweep != null && drill == null) { if (sweep == null || drill != null) labDo("sweep-on") },
                 if (d.isNull("write")) null else act.chip("自己寫", writing != null && drill == null) { if (writing == null || drill != null) labDo("write-on") },
@@ -478,6 +484,7 @@ internal class Chip(private val act: NookActivity) {
         val body: View = if (dr != null) drillView(dr) else if (sw != null) sweepView(sw) else if (wr != null) writeView(wr) else when (d.optString("kind")) {
             "wave" -> waveView()
             "src" -> srcView(d.optJSONArray("lines") ?: JSONArray())
+            "sch" -> schView()
             else -> act.blank(R.drawable.ic_cpu, str(d, "later") ?: "這個檔這版還不能看")
         }
         root.addView(body, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
@@ -1287,6 +1294,116 @@ internal class Chip(private val act: NookActivity) {
         }
     }
 
+    // ---- 電路圖 ----
+
+    private var sch: SchImg? = null
+    /** 圖下面那行：選到的元件、導線 */
+    private var schInfo: TextView? = null
+    /** 選到的元件寫在哪一行：點了打開那個檔 */
+    private var schSrc: TextView? = null
+    /** 點了東西：圖下面的說明換成「看第 N 行」「問 Natasha」（同一塊、一樣高，圖不會跳） */
+    private var schAct: View? = null
+    private var schHint: View? = null
+
+    private fun schView(): View {
+        val bar = LinearLayout(act).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), 0, dp(8), 0); minimumHeight = dp(48) }
+        schInfo = text("", 13f, col(R.color.fg)).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
+        bar.addView(schInfo, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        schSrc = act.soft("") {
+            val ex = doc?.let { str(it, "example") }
+            doc?.optJSONObject("src")?.let { s -> openAt(s.optString("design"), s.optString("file"), s.optInt("line"), null, null) }
+            fromSch = ex
+        }
+        bar.addView(act.soft("全部") { got(NativeNook.chipDo("full", 0.0, 0.0)) }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(4) })
+        val img = SchImg().also { sch = it }
+        val go = LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END; setPadding(dp(16), 0, dp(8), 0)
+            addView(schSrc)
+            addView(act.soft("問 Natasha") { doc?.let { str(it, "ask") }?.let { act.natGo(); act.natSay(it) } }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
+        }
+        val hint = text("兩指放大、拖曳移動・點元件看它是什麼、寫在哪一行（圖太小先放大）・點導線看整條接到哪", 12f, col(R.color.muted)).apply {
+            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(4), dp(16), dp(4)); maxLines = 2
+        }
+        schAct = go; schHint = hint
+        val foot = FrameLayout(act).apply {
+            addView(hint, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)); addView(go, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
+        fillSch()
+        return LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(bar)
+            addView(img, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(foot, LinearLayout.LayoutParams(MATCH_PARENT, dp(56)))
+        }
+    }
+
+    private fun fillSch() {
+        val d = doc ?: return
+        schInfo?.text = d.optString("info")
+        val on = str(d, "ask") != null
+        schAct?.visibility = if (on) View.VISIBLE else View.GONE
+        schHint?.visibility = if (on) View.INVISIBLE else View.VISIBLE
+        val s = d.optJSONObject("src")
+        schSrc?.apply {
+            visibility = if (s == null) View.GONE else View.VISIBLE
+            if (s != null) text = "看第 ${s.optInt("line")} 行"
+            contentDescription = s?.let { "看 ${it.optString("file")} 第 ${it.optInt("line")} 行" }
+        }
+    }
+
+    @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
+    private inner class SchImg : ImageView(act) {
+        private val d get() = act.resources.displayMetrics.density.toDouble()
+        private var busy = false
+        private var more = false
+        private val scale = ScaleGestureDetector(act, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(g: ScaleGestureDetector): Boolean {
+                NativeNook.chipDo("zoom-at", g.focusX / d, g.focusY / d)
+                got(NativeNook.chipDo("zoom", g.scaleFactor.toDouble(), 0.0))
+                return true
+            }
+        })
+        private val gest = GestureDetector(act, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+            override fun onSingleTapUp(e: MotionEvent): Boolean { got(NativeNook.chipDo("tap", e.x / d, e.y / d)); return true }
+            override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+                if (!scale.isInProgress) got(NativeNook.chipDo("pan", -dx / d, -dy / d))
+                return true
+            }
+        })
+
+        init {
+            scaleType = ScaleType.FIT_XY
+            setBackgroundColor(BG)
+            contentDescription = "電路圖"
+            setOnTouchListener { v, e ->
+                v.parent?.requestDisallowInterceptTouchEvent(true)
+                scale.onTouchEvent(e); gest.onTouchEvent(e); true
+            }
+        }
+
+        fun redraw() {
+            if (width <= 0 || height <= 0) return
+            if (busy) { more = true; return }
+            busy = true; more = false
+            val (w, h, e) = Triple(width / d, height / d, epoch)
+            draw.execute {
+                val bmp = NativeNook.chipSch(w, h, d)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                act.ui.post {
+                    busy = false
+                    if (e != epoch || act.isDestroyed) return@post
+                    if (bmp != null && sch === this) setImageBitmap(bmp)
+                    if (more) redraw()
+                }
+            }
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+            super.onSizeChanged(w, h, ow, oh)
+            if (w > 0 && h > 0) post { redraw() }
+        }
+    }
+
     // ---- 波形圖 ----
 
     private fun redraw() {
@@ -1446,6 +1563,11 @@ internal class Chip(private val act: NookActivity) {
         /** 從十二站開動手題（tapped） */
         private const val LABS = "labs"
         const val OPEN_NOTE = "下載、打開中…"
+        /** 不用「…中…」結尾：合成要幾秒到幾十秒，8 秒就說「比平常久」是騙人；真的太久由 Rust 回錯誤 */
+        const val SCH_NOTE = "正在準備電路圖，沒合成過的要等幾秒，好了自己打開"
+        /** 合成出來的網表、chipOpen 的第幾個檔（chip.rs 的 CIRCUIT） */
+        const val NETLIST = "netlist.json"
+        const val CIRCUIT = -2
         /** nook-draw wave.rs 的 ROW_H（一列多高，dp） */
         const val ROW_DP = 28.0
         /** nook-draw chip_theme 的底色（還沒畫好時先塗這個，不閃白） */
