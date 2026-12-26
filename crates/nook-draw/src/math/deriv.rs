@@ -354,7 +354,15 @@ impl Deriv {
             return;
         };
         let now = a.at(self.h, E_LO).0;
-        segment(out, (now, a.top), (now, a.top + a.h), c.c.fg, 1.0, true);
+        // 上緣留給「直：誤差　橫：h」，虛線不穿過字
+        segment(
+            out,
+            (now, a.top + 8.0),
+            (now, a.top + a.h),
+            c.c.fg,
+            1.0,
+            true,
+        );
         let log = |err: f64| {
             if err > 0.0 {
                 err.log10().clamp(E_LO, E_HI)

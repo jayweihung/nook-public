@@ -168,7 +168,8 @@ fn probabilities(
 pub(super) fn percent(p: f64) -> String {
     let v = p * 100.0;
     if v > 0.0 && v < 0.1 {
-        "<0.1%".into()
+        // 寫「<0.1%」的話，手機上相鄰兩欄的字會黏在一起
+        "≈0%".into()
     } else {
         format!("{}%", num(v, if v < 10.0 { 1 } else { 0 }))
     }
