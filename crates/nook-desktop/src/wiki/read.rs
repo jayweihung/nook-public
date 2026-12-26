@@ -19,7 +19,7 @@ use nook_core::wiki_read::{
     Source, Status, TocEntry,
 };
 
-use super::{leaf, Again, Shown, PAGE_MAX_W};
+use super::{leaf, Again, Shown};
 use crate::theme::{px, tx, unpx, Tokens};
 use crate::ui::{card, chip, empty, tab, tint, well};
 use crate::{late, now_ms, Root, Section, Seek};
@@ -553,7 +553,13 @@ impl Root {
             .items_center()
             .px(px(8.))
             .pb(px(48.))
-            .child(div().w_full().max_w(px(PAGE_MAX_W)).child(body))
+            // 複習卡一次看一張，拉滿整欄會太散；清單用滿
+            .child(
+                div()
+                    .w_full()
+                    .when(matches!(p, Panel::Review), |d| d.max_w(px(656.)))
+                    .child(body),
+            )
             .into_any_element()
     }
 
@@ -1231,7 +1237,6 @@ impl Root {
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(PAGE_MAX_W))
                         .flex()
                         .items_center()
                         .gap(px(8.))

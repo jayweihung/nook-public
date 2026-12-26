@@ -13,7 +13,6 @@ use gpui_kit::{
 };
 use nook_core::audio;
 
-use super::column;
 use crate::theme::{px, tx, unpx, Tokens};
 use crate::Root;
 
@@ -225,7 +224,8 @@ impl Root {
                 .px(px(8.))
                 .py(px(8.))
                 .child(
-                    column(1.)
+                    div()
+                        .w_full()
                         .flex()
                         .items_center()
                         .gap(px(12.))

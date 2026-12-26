@@ -27,6 +27,7 @@ gpui_kit::assets::icon_assets!(
         LibraryBig,
         ListChecks,
         ListFilter,
+        ListTree,
         LogOut,
         MessageCircle,
         Mic,

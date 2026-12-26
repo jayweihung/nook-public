@@ -77,6 +77,8 @@ pub(crate) const CHIP_DRILL: Pane = Pane {
 
 /// Wiki 的分類欄（寬度照視窗，不能拖）；家裡的和這台電腦的一起收
 pub(crate) const WIKI: &str = "wiki";
+/// Wiki 右邊「這頁的目錄」；家裡的和這台電腦的一起收
+pub(crate) const WIKI_TOC: &str = "wiki-toc";
 
 /// 這欄收起來了
 pub(crate) fn folded(key: &str) -> bool {

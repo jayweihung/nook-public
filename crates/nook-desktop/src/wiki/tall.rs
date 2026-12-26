@@ -21,7 +21,7 @@ use nook_core::math::MATH_URL;
 use nook_core::wiki;
 
 use super::peek::Peeks;
-use super::{column, page_style, Maths, PAGE_MAX_W, PARAGRAPH_GAP};
+use super::{page_style, Maths, PARAGRAPH_GAP};
 use crate::bigfig::BigFig;
 use crate::theme::{px, tx, Tokens};
 
@@ -365,7 +365,7 @@ impl Text {
 
     /// 一段的外框
     fn part(&self, gap: f32) -> gpui_kit::Div {
-        self.styled(column(self.zoom)).pt(px(gap)).pb(px(8.))
+        self.styled(div().w_full()).pt(px(gap)).pb(px(8.))
     }
 
     /// 內文的字級、行高、顏色
@@ -397,10 +397,12 @@ impl RenderOnce for Page {
         } else {
             window.viewport_size().height
         };
-        let mut width = px(PAGE_MAX_W * zoom.max(1.));
-        if view.size.width > Pixels::ZERO {
-            width = width.min(view.size.width - px(16.));
-        }
+        // 還沒排過、不知道欄多寬：先猜一個，排好那次會重量
+        let width = if view.size.width > Pixels::ZERO {
+            view.size.width - px(16.)
+        } else {
+            px(720.)
+        };
         self.text.room = f32::from(width);
         let mut states: HashMap<usize, Entity<TextViewState>> = HashMap::new();
         let tall = self.tall.clone();

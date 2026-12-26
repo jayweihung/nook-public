@@ -33,8 +33,8 @@ use crate::theme::{self, px, tx, Tokens};
 use crate::wiki::peek::Peeks;
 use crate::wiki::tall::Tall;
 use crate::wiki::{
-    cols_min, column, image_format, load_scale, save_scale, svg_images, toc, tree_list, Body,
-    Maths, Tree, TreeAt, PAGE_MAX_W, SCALE_MAX, SCALE_MIN, SCALE_STEP,
+    cols_min, has_toc, image_format, load_scale, save_scale, svg_images, toc, toc_button,
+    tree_list, Body, Maths, Tree, TreeAt, SCALE_MAX, SCALE_MIN, SCALE_STEP,
 };
 use crate::{split, ui, Root, Section};
 
@@ -936,6 +936,9 @@ impl LocalWiki {
         };
         let scale = self.scale;
         let fold = split::fold_button(split::WIKI, "分類", cx);
+        let has = self.src.is_none()
+            && self.hits.is_none()
+            && self.page.as_ref().is_some_and(|p| has_toc(&p.sections));
         let zoom = |id: &'static str, icon, tip: &'static str, up: bool, can: bool| {
             Button::new(id)
                 .ghost()
@@ -1007,6 +1010,7 @@ impl LocalWiki {
                         scale < SCALE_MAX,
                     )),
             )
+            .children(toc_button(has, self.main_w, cx))
             .into_any_element()
     }
 
@@ -1019,12 +1023,14 @@ impl LocalWiki {
         }
         meta.extend(p.tags.iter().map(|x| format!("#{x}")));
         let list = |title: String| {
-            column(zoom)
+            div()
+                .w_full()
                 .mt(px(32.))
                 .child(Self::muted(t).pb(px(8.)).child(title))
         };
         // 頁首算一個，目錄的 +1 才對得上
-        let head = column(zoom)
+        let head = div()
+            .w_full()
             .pb(px(24.))
             .child(
                 div()
@@ -1141,7 +1147,6 @@ impl LocalWiki {
             .children(hits.iter().enumerate().map(|(i, h)| {
                 let slug = h.slug.clone();
                 ui::row(("local-hit", i), t)
-                    .max_w(px(PAGE_MAX_W + 24.))
                     .cursor_pointer()
                     .child(
                         div()
@@ -1149,12 +1154,7 @@ impl LocalWiki {
                             .font_weight(FontWeight::MEDIUM)
                             .child(h.title.clone()),
                     )
-                    .child(ui::hit_snippet(
-                        &h.snippet,
-                        self.hits_w.get(),
-                        PAGE_MAX_W + 24.,
-                        t,
-                    ))
+                    .child(ui::hit_snippet(&h.snippet, self.hits_w.get(), f32::MAX, t))
                     .on_click(cx.listener(move |me, _, _, cx| me.show(slug.clone(), true, cx)))
             }))
             .into_any_element()
@@ -1208,7 +1208,12 @@ impl Render for LocalWiki {
                 None,
             ),
             (Some((q, hits)), _) => (self.hits_view(q, hits, t, cx), None),
-            (None, Some(p)) => (self.page_view(p, t, cx), toc(&p.sections, t, cx)),
+            (None, Some(p)) => (
+                self.page_view(p, t, cx),
+                (!split::folded(split::WIKI_TOC))
+                    .then(|| toc(&p.sections, t, cx))
+                    .flatten(),
+            ),
             (None, None) => (div().into_any_element(), None),
         };
         let cur = self.page.as_ref().map(|p| p.slug.as_str());

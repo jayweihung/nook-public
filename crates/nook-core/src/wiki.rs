@@ -1312,6 +1312,36 @@ pub fn white_back(svg: &str) -> String {
     format!("{root}<rect x=\"{x}\" y=\"{y}\" width=\"100%\" height=\"100%\" fill=\"#fff\"/>{rest}")
 }
 
+/// 圖放大幾倍：編纂畫的圖字是 12、13，放大後跟內文的 16 差不多大
+const FIG_GROW: f32 = 1.4;
+
+/// 電腦版內文用滿整欄，照圖原本的大小畫會縮在左邊一小塊：頁裡的圖寫上放大後的寬高（比欄寬的照舊縮進欄裡）。
+/// 單字圖和 mermaid（字本來就是 16）不動；沒有 viewBox 的不知道多大，也不動
+pub fn roomy(svg: &str) -> String {
+    let Some((root, rest)) = svg.split_once('>') else {
+        return svg.into();
+    };
+    let size: Vec<f32> = (attr(root, "viewBox").unwrap_or_default())
+        .split([' ', ','])
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let [_, _, w, h] = size[..] else {
+        return svg.into();
+    };
+    if root.contains("data-illustration") || root.contains("nook-mermaid") || w <= 0. || h <= 0. {
+        return svg.into();
+    }
+    let mut root = root.to_owned();
+    for name in ["width", "height"] {
+        if let Some(old) = attr(&root, name).map(|v| format!(" {name}=\"{v}\"")) {
+            root = root.replacen(&old, "", 1);
+        }
+    }
+    let (w, h) = (w * FIG_GROW, h * FIG_GROW);
+    let root = root.replacen("<svg", &format!("<svg width=\"{w}\" height=\"{h}\""), 1);
+    format!("{root}>{rest}")
+}
+
 /// 解開常見的 HTML entity（&amp; &lt; &gt; &quot; &apos; &#N; &#xH;），SVG 檢查和 K 線圖的 data-payload 都用（同後端 html.unescape）
 pub(crate) fn unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -2332,6 +2362,34 @@ mod tests {
         );
         assert!(third.contains("fill=\"rgba(43,43,43,0.3333"), "{third}");
         assert!(!two.contains("var(--"), "{two}");
+    }
+
+    #[test]
+    fn 圖放大到字跟內文一樣大_單字圖和mermaid不動() {
+        assert_eq!(
+            roomy("<svg viewBox=\"0 0 400 500\" role=\"img\"><g/></svg>"),
+            "<svg width=\"560\" height=\"700\" viewBox=\"0 0 400 500\" role=\"img\"><g/></svg>"
+        );
+        // 原本寫的寬高換掉，不留兩份
+        let got = roomy(
+            "<svg width=\"100%\" height=\"50\" viewBox=\"0,0,100,50\"><rect width=\"9\"/></svg>",
+        );
+        assert!(
+            got.starts_with("<svg width=\"140\" height=\"70\" viewBox="),
+            "{got}"
+        );
+        assert!(
+            got.ends_with("><rect width=\"9\"/></svg>") && !got.contains('%'),
+            "{got}"
+        );
+        for same in [
+            "<svg><g/></svg>",
+            "<svg viewBox=\"0 0 0 0\"></svg>",
+            "<svg data-illustration=\"x\" viewBox=\"0 0 9 9\"></svg>",
+            "<svg id=\"nook-mermaid-0\" viewBox=\"0 0 9 9\"></svg>",
+        ] {
+            assert_eq!(roomy(same), same);
+        }
     }
 
     #[test]

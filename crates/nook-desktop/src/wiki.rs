@@ -240,7 +240,7 @@ pub(crate) fn svg_images(figs: Vec<String>) -> Arc<Vec<Arc<gpui_kit::Image>>> {
     let img = |f: String| {
         Arc::new(gpui_kit::Image::from_bytes(
             gpui_kit::ImageFormat::Svg,
-            wiki::white_back(&f).into_bytes(),
+            wiki::white_back(&wiki::roomy(&f)).into_bytes(),
         ))
     };
     Arc::new(figs.into_iter().map(img).collect())
@@ -262,8 +262,6 @@ pub(crate) fn image_format(b: &[u8]) -> Option<gpui_kit::ImageFormat> {
     }
 }
 
-/// 內文最寬多少（太寬一行太長不好讀，同網頁 Quartz）
-pub(crate) const PAGE_MAX_W: f32 = 656.;
 /// 內容區至少這麼寬才排三欄（左右欄以外，正文還有約 520）
 pub(crate) const THREE_COLS_W: f32 = 1040.;
 
@@ -418,18 +416,41 @@ fn tree_items<V: Tree>(
     rows.into_iter().enumerate().map(row).collect()
 }
 
-/// 右欄的目錄：二、三級標題（一級多半跟頁名一樣）；兩個以上才畫
+/// 目錄列的：二、三級標題（一級多半跟頁名一樣）
+fn toc_items(sections: &[wiki::Section]) -> Vec<(usize, &wiki::Section)> {
+    (sections.iter().enumerate())
+        .filter(|(_, s)| matches!(s.level, 2 | 3) && !s.title.is_empty())
+        .collect()
+}
+
+/// 兩個標題以上才有目錄
+pub(crate) fn has_toc(sections: &[wiki::Section]) -> bool {
+    toc_items(sections).len() >= 2
+}
+
+/// 工具列最右邊那顆：收起、打開這頁的目錄。這頁沒有目錄（`has`）按不下去；窄到沒地方放目錄就不畫
+pub(crate) fn toc_button<V: 'static>(
+    has: bool,
+    main_w: f32,
+    cx: &mut Context<V>,
+) -> Option<AnyElement> {
+    let shut = split::folded(split::WIKI);
+    (!shut || main_w >= cols_min(shut)).then(|| {
+        split::fold_button(split::WIKI_TOC, "這頁的目錄", cx)
+            .icon(Lucide::ListTree)
+            .disabled(!has)
+            .into_any_element()
+    })
+}
+
+/// 右欄的目錄；兩個標題以上才畫
 pub(crate) fn toc<V: Tree>(
     sections: &[wiki::Section],
     t: &Tokens,
     cx: &mut Context<V>,
 ) -> Option<AnyElement> {
-    let items: Vec<_> = sections
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| matches!(s.level, 2 | 3) && !s.title.is_empty())
-        .collect();
-    if items.len() < 2 {
+    let items = toc_items(sections);
+    if !has_toc(sections) {
         return None;
     }
     Some(
@@ -438,7 +459,7 @@ pub(crate) fn toc<V: Tree>(
             // 寬度跟著欄：不然捲動區照最長那行撐開，超出欄的部分被直接切掉、看不到「…」
             .w_full()
             .min_w_0()
-            .max_h(px(360.))
+            .min_h_0()
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -458,13 +479,12 @@ pub(crate) fn toc<V: Tree>(
                     // 不縮：標題多的時候捲，不是每一列壓扁（字被切掉）
                     .flex_none()
                     .pl(px(if s.level == 3 { 20. } else { 8. }))
-                    // 右邊留一點：外層欄的右緣會切掉幾個像素，剛好放得下的標題最後一個字被切一半
+                    // 長標題折行，不切掉
                     .pr(px(8.))
                     .py(px(4.))
                     .rounded(px(crate::ui::R))
                     .text_size(tx(13.))
                     .text_color(rgb(t.muted))
-                    .truncate()
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(t.hover)).text_color(rgb(t.fg)))
                     .child(s.title.clone())
@@ -476,11 +496,6 @@ pub(crate) fn toc<V: Tree>(
             }))
             .into_any_element(),
     )
-}
-
-/// 正文那一欄：放大字時行寬跟著加
-pub(crate) fn column(zoom: f32) -> gpui_kit::Div {
-    div().w_full().max_w(px(PAGE_MAX_W * zoom.max(1.)))
 }
 
 /// 頁名最後一段（後端沒給標題時顯示這個）；首頁是空字串
@@ -1127,8 +1142,8 @@ impl Root {
                 .disabled(!can)
                 .on_click(cx.listener(move |r, _, _, cx| r.wiki_zoom(up, cx)))
         };
-        // 很窄時不放字級：不然複習、閱讀紀錄兩顆被擠出右邊
-        let sizes = (self.view_w >= 560.).then(|| {
+        // 很窄時不放字級：不然右邊那幾顆被擠出去
+        let sizes = (self.view_w >= 640.).then(|| {
             // 三個是一組，放同一個凹槽
             ui::well(t)
                 .child(zoom(
@@ -1188,6 +1203,8 @@ impl Root {
         ];
         bar.extend(sizes);
         bar.extend([review, reading]);
+        let has = self.wiki_page_shown().is_some_and(|p| has_toc(&p.sections));
+        bar.extend(toc_button(has, self.main_w, cx));
         bar
     }
 
@@ -1236,7 +1253,9 @@ impl Root {
         } else if let Some(p) = w.panel {
             self.wiki_panel_view(p, t, cx)
         } else if let Some(p) = &w.page {
-            toc = self::toc(&p.sections, t, cx);
+            toc = (!split::folded(split::WIKI_TOC))
+                .then(|| self::toc(&p.sections, t, cx))
+                .flatten();
             strip = self.wiki_strip(p, t, cx);
             self.wiki_page_view(p, t, cx)
         } else if w.note.as_ref().is_some_and(|n| n == LOADING) {
@@ -1346,16 +1365,16 @@ impl Root {
     fn wiki_page_view(&self, p: &Shown, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         self.wiki_hold(cx);
         let me = cx.entity().downgrade();
-        // 字級只放大內文（頁首、目錄、反向連結不變）；放大時行寬跟著加，一行還是四十個字上下
+        // 字級只放大內文（頁首、目錄、反向連結不變）；行寬一直用滿中間那欄（站長 12/26）
         let zoom = self.wiki.scale.unwrap_or(100) as f32 / 100.;
-        let col = || column(zoom);
         let peeks = self.api.clone().map(|api| {
             Peeks::new(self.wiki.peeked.clone(), move |slug| {
                 api.wiki_page(slug).ok().map(|p| wiki::Peek::new(&p))
             })
         });
         let backlinks = (!p.backlinks.is_empty()).then(|| {
-            col()
+            div()
+                .w_full()
                 .mt(px(48.))
                 .child(
                     div()
@@ -1392,7 +1411,8 @@ impl Root {
                 ))
         });
         // 頁首（麵包屑、頁名）算一個，目錄的 +1 才對得上
-        let head = col()
+        let head = div()
+            .w_full()
             .pb(px(24.))
             .children(self.wiki_crumbs(p, t, cx))
             .child(
@@ -1672,7 +1692,6 @@ impl Root {
             .children(hits.iter().enumerate().map(|(i, h)| {
                 let slug = h.target().to_owned();
                 ui::row(("wiki-hit", i), t)
-                    .max_w(px(PAGE_MAX_W + 24.))
                     .cursor_pointer()
                     .child(
                         div()
@@ -1689,9 +1708,8 @@ impl Root {
                             .child(p)
                     }))
                     .children(
-                        h.excerpt().map(|s| {
-                            ui::hit_snippet(&s, self.wiki.hits_w.get(), PAGE_MAX_W + 24., t)
-                        }),
+                        h.excerpt()
+                            .map(|s| ui::hit_snippet(&s, self.wiki.hits_w.get(), f32::MAX, t)),
                     )
                     .on_click(cx.listener(move |r, _, _, cx| r.open_wiki(slug.clone(), true, cx)))
             }))
