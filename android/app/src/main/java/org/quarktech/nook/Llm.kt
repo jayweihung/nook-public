@@ -66,6 +66,7 @@ internal class Llm(private val act: NookActivity) {
 
     /** 開著學習路的一站、全圖的一課，或從全圖切到設計台 */
     val shown get() = journey.shown || map.shown
+    val deskOn get() = map.deskOn
 
     /** 關掉再開要回哪一課、哪一題 */
     fun at() = map.at()

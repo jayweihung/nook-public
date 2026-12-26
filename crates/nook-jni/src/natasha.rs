@@ -89,7 +89,7 @@ pub fn seeing(here: &Value) -> Seeing {
 }
 
 /// `full` false：只算是哪一串用（晶片不讀檔案內容、不列畫面上的清單）
-fn seeing_of(here: &Value, full: bool) -> Seeing {
+pub(crate) fn seeing_of(here: &Value, full: bool) -> Seeing {
     let s = |k: &str| here.get(k).and_then(Value::as_str).map(str::to_string);
     let screen = match here.get("screen").and_then(Value::as_str) {
         Some("library") => "library",
@@ -205,12 +205,14 @@ fn seeing_of(here: &Value, full: bool) -> Seeing {
         // LLM 頁：後端的 screen 沒有這一頁，照一般聊天，設計用文字帶。
         // 開著 LLM 學習路的一站：算晶片頁那條的 llm-from-scratch，後端照它帶題目和進度（#1195，同電腦版）
         _ if here.get("screen").and_then(Value::as_str) == Some("llm") => {
-            // 開著程式練習的一題、全圖開著一課：也算那條（同電腦版 map_seen）
+            // 開著程式練習的一題、全圖、全圖開著一課：也算那條（同電腦版 map_seen）
+            // 從全圖切到設計台那頁（畫面帶 desk）：看的是設計台，全圖不算
+            let desk = here.get("desk") == Some(&Value::Bool(true));
             let code = crate::llm_code::seen(full);
-            let coding = code.is_some();
-            let seen = code
-                .or_else(|| crate::journey::seen(nook_core::journey::LLM))
-                .or_else(crate::llm_map::seen);
+            let station = crate::journey::seen(nook_core::journey::LLM).filter(|_| code.is_none());
+            let on_desk =
+                station.is_some() || (code.is_none() && (desk || crate::llm_map::on_desk()));
+            let seen = (code.or(station)).or_else(|| crate::llm_map::seen().filter(|_| !desk));
             if let Some((at, say)) = seen {
                 out.screen = "chip";
                 out.chip = Some(at);
@@ -218,8 +220,8 @@ fn seeing_of(here: &Value, full: bool) -> Seeing {
                     out.visible = say;
                 }
             }
-            // 寫程式時畫面上沒有設計台：那一大串數字不帶（同電腦版）
-            if full && !coding {
+            // 畫面上沒有設計台（全圖、寫程式）：那一大串數字不帶（同電腦版）
+            if full && on_desk {
                 out.visible.extend(crate::llm::seen());
             }
         }

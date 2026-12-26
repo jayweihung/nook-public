@@ -972,8 +972,8 @@ impl Root {
             Section::Llm => {
                 let j = &self.llm.jr;
                 let station = (j.study.ask(nook_core::journey::LLM)).filter(|_| j.open);
-                // 全圖開著一課（#1195）也算 llm-from-scratch
-                let code = self.map_mine().filter(|_| station.is_none());
+                // 全圖、全圖開著一課（#1195）也算 llm-from-scratch
+                let code = self.map_mine();
                 let station = station.map(|(_, say)| say).or_else(|| self.map_seen());
                 if let Some(say) = &station {
                     let design = nook_core::journey::LLM.to_owned();
@@ -992,8 +992,8 @@ impl Root {
                         s.visible = say.clone();
                     }
                 }
-                // 寫程式時畫面上沒有設計台：那一大串數字不帶
-                if full && code.is_none() {
+                // 畫面上沒有設計台（全圖、寫程式）：那一大串數字不帶
+                if full && self.desk_seen() {
                     s.visible.extend(self.llm.desk.seen());
                     // 送去訓練的那筆練到哪（同手機）
                     s.visible.extend(self.llm.train.t.tell(&self.llm.desk));
@@ -1014,7 +1014,7 @@ impl Root {
     fn natasha_hint(&self) -> Option<&'static str> {
         let code = match self.page() {
             Section::Chip => self.chip_mine(),
-            Section::Llm if !self.llm.jr.open => self.map_mine().map(|c| c.code()),
+            Section::Llm => self.map_mine().map(|c| c.code()),
             _ => None,
         };
         nook_core::natasha::writing_hint(code?)

@@ -193,15 +193,26 @@ impl Root {
         if let Some(c) = self.map_mine() {
             return Some(c.tell());
         }
-        p.tour.open.as_ref().filter(|_| !p.desk)?;
+        if p.desk || self.llm.jr.open {
+            return None;
+        }
         let mut say = p.tour.seen()?;
-        say.extend(p.toy.iter().flat_map(|t| t.seen()));
+        if p.tour.open.is_some() {
+            say.extend(p.toy.iter().flat_map(|t| t.seen()));
+        }
         Some(say)
     }
 
-    /// 開著的那一題程式練習
+    /// 畫面上看得到設計台的數字（全圖、別種課看不到，問 Natasha 時就不帶）
+    pub(crate) fn desk_seen(&self) -> bool {
+        let p = &self.llm.map;
+        self.llm.jr.open || p.desk || (self.map_mine().is_none() && p.tour.on_desk())
+    }
+
+    /// 開著的那一題程式練習；學習路、設計台蓋著就不是在寫
     pub(crate) fn map_mine(&self) -> Option<&Code> {
-        self.coding().filter(|_| !self.llm.map.desk)
+        self.coding()
+            .filter(|_| !self.llm.map.desk && !self.llm.jr.open)
     }
 
     /// 全圖或課頁；後端沒有全圖、切到設計台那頁是 None（照舊畫設計台）
@@ -487,7 +498,7 @@ impl Root {
             .flex_none()
             .items_center()
             .gap(px(8.))
-            .pb(px(8.)))
+            .pb(px(16.)))
         .child(
             Button::new("llm-lesson-back")
                 .ghost()
@@ -621,16 +632,7 @@ impl Root {
             nav("llm-next", next, "下一課", true),
         );
         (div().flex().flex_col().gap(px(24.)))
-            .child(
-                (div().flex().flex_col().gap(px(4.)))
-                    .child(
-                        div()
-                            .text_size(tx(20.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(l.title.clone()),
-                    )
-                    .children(needs),
-            )
+            .children(needs)
             .child(step(
                 1,
                 "問題",

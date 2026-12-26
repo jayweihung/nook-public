@@ -295,10 +295,14 @@ mod tests {
         let at = super::super::seen(None, None).unwrap();
         assert_eq!((at.text.as_deref(), at.mine), (Some(MINE), true));
         assert_eq!((&at.line, &at.selection), (&None, &None));
-        let here = json!({"screen": "chip"}).to_string();
-        let t = crate::natasha::topic(&here);
+        let t = crate::natasha::topic(&json!({"screen": "chip"}).to_string());
         assert!(t["hint"].as_str().unwrap().contains("會帶上"), "{t}");
         assert!(!format!("{at:?}").contains("祕密"));
+        // 只算是哪一串：不帶
+        let here = json!({"screen": "chip"});
+        let c = crate::natasha::seeing_of(&here, false).chip.unwrap();
+        assert_eq!((c.text, c.mine), (None, false));
+        let here = here.to_string();
         // 太長的先擋：不送出去
         code(&"wire a;\n".repeat(301));
         let long = super::super::seen(None, None).unwrap();

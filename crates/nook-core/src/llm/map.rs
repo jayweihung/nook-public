@@ -582,6 +582,34 @@ impl Map {
         Some(format!("下一課：{}", self.now_title()?))
     }
 
+    /// 給 Natasha 看的：做到哪、下一課、今天再考幾題，每條軌做完幾課、哪幾步（課）還沒準備好
+    pub fn seen(&self) -> Vec<String> {
+        let mut out = vec![format!("LLM 全圖：{}", self.progress()), self.head()];
+        out.extend(self.next_line());
+        out.extend(self.again_line());
+        for r in self.rails() {
+            // 主題沒有分步，整條是一步
+            if r.steps.iter().all(|s| !s.ready) {
+                out.push(format!("{}：{}；整條還沒準備好", r.title, r.progress));
+                continue;
+            }
+            let wait: Vec<&str> = (r.steps.iter())
+                .flat_map(|s| match s.title.is_empty() || s.ready {
+                    true => (s.lessons.iter().filter(|l| !l.ready))
+                        .map(|l| l.title.as_str())
+                        .collect(),
+                    false => vec![s.title.as_str()],
+                })
+                .collect();
+            let mut line = format!("{}：{}", r.title, r.progress);
+            if !wait.is_empty() {
+                line += &format!("；還沒準備好 {} 個：{}", wait.len(), wait.join("、"));
+            }
+            out.push(line);
+        }
+        crate::natasha::fold(out)
+    }
+
     /// 再考的題：在全圖上的課才算
     pub fn due(&self) -> Vec<&Again> {
         (self.again.iter())
@@ -952,10 +980,21 @@ impl Tour {
         )
     }
 
-    /// 給 Natasha 看的：開著哪課、這課在講什麼
+    /// 這一頁看得到設計台的數字：課頁只有自己做是設計台、注意力的；全圖沒有；都沒有就是設計台那頁
+    pub fn on_desk(&self) -> bool {
+        match (&self.open, &self.lesson) {
+            (Some(_), Some(l)) => matches!(l.build.kind, Make::Desk | Make::Attn),
+            (Some(_), None) => false,
+            (None, _) => self.map.is_none() && self.map_at != Fetch::Wait,
+        }
+    }
+
+    /// 給 Natasha 看的：開著哪課、這課在講什麼；沒開課、課還沒拿到是全圖做到哪
     pub fn seen(&self) -> Option<Vec<String>> {
-        let l = self.lesson.as_ref()?;
-        let mut say = vec![format!("LLM 全圖{}", l.name())];
+        let Some(l) = self.lesson.as_ref().filter(|_| self.open.is_some()) else {
+            return self.map.as_ref().map(Map::seen);
+        };
+        let mut say = vec![format!("LLM 全圖的一課：{}", l.name())];
         let mut put = |k: &str, v: &str| {
             if !v.is_empty() {
                 say.push(format!("{k}：{}", v.chars().take(90).collect::<String>()));
@@ -1132,6 +1171,59 @@ mod tests {
         assert_eq!(rails[2].progress, "做完 0／133 課");
         assert_eq!(rails[0].steps[0].title, "", "主題沒有分步");
         assert_eq!(m.progress(), "做完 4／547 課");
+    }
+
+    /// 在全圖上問 Natasha：她知道做到哪、下一課、哪裡還沒準備好；設計台的數字只有看得到的時候帶
+    #[test]
+    fn natasha_sees_the_map() {
+        let mut t = Tour::default();
+        assert!(t.seen().is_none() && t.on_desk(), "沒有全圖畫的是設計台");
+        t.ask_map();
+        assert!(!t.on_desk(), "還在讀");
+        t.map = Some(sample());
+        t.map_at = Fetch::Done;
+        assert!(!t.on_desk());
+        let say = t.seen().unwrap();
+        assert_eq!(
+            say[..5],
+            [
+                "LLM 全圖：做完 4／547 課",
+                "我的模型：v0 數次數的二字模型（loss 2.48）",
+                "下一課：BPE：常一起出現的就合成一塊",
+                "今天再考 1 題",
+                "數學：做完 2／5 課；還沒準備好 1 個：導數",
+            ]
+        );
+        assert!(say.contains(&"兩個網站的課：做完 0／133 課；整條還沒準備好".to_owned()));
+        // 開著一課：說那課；自己做是設計台、注意力的才看得到設計台
+        for (kind, desk) in [
+            ("desk", true),
+            ("attn", true),
+            ("vector", false),
+            ("", false),
+        ] {
+            t.open = Some("a".into());
+            t.lesson = Some(lesson(
+                json!({"key": "a", "title": "向量", "build": {"kind": kind}}),
+            ));
+            assert_eq!(t.on_desk(), desk, "{kind}");
+            assert!(t.seen().unwrap()[0].contains("向量"));
+        }
+        t.lesson = None;
+        assert_eq!(t.seen().unwrap(), say, "課還沒拿到：全圖");
+        assert!(!t.on_desk());
+        // 上一課還留著、已經回全圖：講全圖
+        t.lesson = Some(lesson(json!({"key": "a", "title": "向量"})));
+        t.open = None;
+        assert_eq!(t.seen().unwrap(), say);
+        // 還沒準備好的名字太多：拆成幾行，不截掉
+        let m = t.map.as_mut().unwrap();
+        for l in &mut m.pre[0].lessons {
+            (l.title, l.ready) = ("很長的課名".repeat(6), false);
+        }
+        let say = t.seen().unwrap();
+        assert!(say.iter().all(|l| l.chars().count() <= 100));
+        assert_eq!(say.concat().matches(&"很長的課名".repeat(6)).count(), 5);
     }
 
     #[test]

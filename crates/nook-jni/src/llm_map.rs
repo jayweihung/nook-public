@@ -46,12 +46,16 @@ pub(crate) fn hold() {
     crate::llm::with_desk(|d| g.tour.hold(d));
 }
 
-/// 給 Natasha：開著一課時她看得到的（同電腦版 map_seen），算晶片頁那條的 llm-from-scratch
+/// 畫面上看得到設計台的數字（同電腦版 desk_seen）；切到設計台那頁由畫面說
+pub(crate) fn on_desk() -> bool {
+    lock(&MAP).tour.on_desk()
+}
+
+/// 給 Natasha：全圖、開著一課時她看得到的（同電腦版 map_seen），算晶片頁那條的 llm-from-scratch
 pub(crate) fn seen() -> Option<(ChipAt, Vec<String>)> {
     let g = lock(&MAP);
-    let key = g.tour.open.as_ref()?;
     let mut say = g.tour.seen()?;
-    say.extend(crate::llm_math::seen(key));
+    say.extend((g.tour.open.iter()).flat_map(|k| crate::llm_math::seen(k)));
     let at = ChipAt {
         design: LLM.into(),
         file: NO_FILE.into(),
@@ -376,6 +380,16 @@ mod tests {
                 .is_some_and(|s| s.starts_with("我的模型")),
             "{v}"
         );
+        // 在全圖上問 Natasha：帶全圖，不帶設計台的數字；切到設計台那頁才帶設計台（同電腦版）
+        crate::journey::forget();
+        let see = |here: Value| crate::natasha::seeing(&here);
+        let s = see(json!({"screen": "llm", "desk": false}));
+        assert_eq!(s.screen, "chip");
+        assert!(s.visible[0].starts_with("LLM 全圖：做完"), "{s:?}");
+        assert!(!s.visible.iter().any(|l| l.contains("設計台")), "{s:?}");
+        let s = see(json!({"screen": "llm", "desk": true}));
+        assert_eq!(s.screen, "natasha");
+        assert!(s.visible[0].starts_with("模型設計台"), "{s:?}");
         let v = act("open", "tokens", 0);
         assert_eq!(v["lesson_at"], "wait");
         assert_eq!(v["open"], "tokens");

@@ -251,6 +251,31 @@ mod tests {
         open("inv.v");
     }
 
+    /// 上面蓋著曲線：看的不是「自己寫」，問 Natasha 不帶框裡的字
+    #[test]
+    fn 蓋著改數值_不帶他寫的字() {
+        let _g = crate::test_global();
+        crate::chip::forget();
+        journey::forget();
+        inv();
+        lock(&STATE).full[0].write = serde_json::from_value(json!({
+            "design": "inv", "module": "inv", "title": "寫一個反相器", "task": "反過來",
+            "stub": "module inv;\nendmodule\n", "tests": "0 和 1"}))
+        .unwrap();
+        crate::chip::act("write-on", 0., 0.);
+        let mine = || write::mine(&lock(&STATE));
+        assert!(mine().is_some());
+        {
+            let mut g = lock(&STATE);
+            let Chip {
+                sweep, full, doc, ..
+            } = &mut *g;
+            get(sweep, full, "inv").unwrap().on = doc.as_ref().map(|d| d.path.clone());
+        }
+        assert!(mine().is_none());
+        crate::chip::forget();
+    }
+
     // mutation：答完不擺過去 → at 還在一開始；蓋著的時候曲線先出來 → 答案先看到；離開動手題不收 → 還蓋在原始碼上
     #[test]
     fn 動手題看曲線的_先蓋著_答完撥到那一組() {
