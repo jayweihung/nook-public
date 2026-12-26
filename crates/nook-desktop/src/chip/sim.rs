@@ -685,7 +685,8 @@ impl Root {
         };
         let Some(doc) = self.chip.cur.as_ref() else {
             if self.chip.jr.open {
-                return Some(at); // 看到哪一站寫在 visible
+                at.lesson = self.chip.jr.study.key(); // 看到哪一站寫在 visible
+                return Some(at);
             }
             let x = self.ex_picked();
             let files: Vec<String> = match x {

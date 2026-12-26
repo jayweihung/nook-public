@@ -59,6 +59,7 @@ pub(crate) fn seen() -> Option<(ChipAt, Vec<String>)> {
     let at = ChipAt {
         design: LLM.into(),
         file: NO_FILE.into(),
+        lesson: g.tour.open.clone(),
         ..Default::default()
     };
     Some((at, say))

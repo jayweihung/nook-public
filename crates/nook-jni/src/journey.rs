@@ -122,6 +122,7 @@ pub(crate) fn seen(ex: &str) -> Option<(ChipAt, Vec<String>)> {
     let at = ChipAt {
         design: ex.into(),
         file: NO_FILE.into(),
+        lesson: s.key(),
         ..Default::default()
     };
     Some((at, say))

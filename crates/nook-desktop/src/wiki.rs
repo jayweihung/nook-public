@@ -191,7 +191,7 @@ struct Shown {
     /// 每段標題在網頁上的錨點，記位置用（跟網頁存同一份）
     anchors: Vec<Option<String>>,
     /// 頁裡老師畫的圖（過了白名單的 SVG），markdown 用 `nook-fig:N` 指到第幾張
-    figs: Arc<Vec<Arc<gpui_kit::Image>>>,
+    figs: Figs,
     /// 頁裡的數學式（`nook-math:N`）
     maths: Arc<Maths>,
     backlinks: Vec<String>,
@@ -241,15 +241,40 @@ impl Maths {
     }
 }
 
-/// 頁裡的 SVG（過了白名單的）→ 畫面用的圖，墊白底
-pub(crate) fn svg_images(figs: Vec<String>) -> Arc<Vec<Arc<gpui_kit::Image>>> {
-    let img = |f: String| {
-        Arc::new(gpui_kit::Image::from_bytes(
-            gpui_kit::ImageFormat::Svg,
-            wiki::white_back(&wiki::roomy(&f)).into_bytes(),
-        ))
-    };
-    Arc::new(figs.into_iter().map(img).collect())
+/// 頁裡的 SVG（過了白名單的）；畫面用的圖照現在的主題做，換主題才重做
+pub(crate) struct Figs {
+    raw: Vec<String>,
+    made: Mutex<Option<(Tokens, Imgs)>>,
+}
+
+pub(crate) type Imgs = Arc<Vec<Arc<gpui_kit::Image>>>;
+
+impl Figs {
+    pub(crate) fn new(raw: Vec<String>) -> Self {
+        let raw = raw.iter().map(|f| wiki::roomy(f)).collect();
+        Figs {
+            raw,
+            made: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn at(&self, t: &Tokens) -> Imgs {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((k, imgs)) = &*made {
+            if k == t {
+                return imgs.clone();
+            }
+        }
+        let img = |f: &String| {
+            Arc::new(gpui_kit::Image::from_bytes(
+                gpui_kit::ImageFormat::Svg,
+                wiki::fig_svg(f, t).into_bytes(),
+            ))
+        };
+        let imgs: Imgs = Arc::new(self.raw.iter().map(img).collect());
+        *made = Some((*t, imgs.clone()));
+        imgs
+    }
 }
 
 /// 看檔頭認圖的格式（不信副檔名）；不是 png／jpeg／gif／webp 的不畫
@@ -1007,7 +1032,7 @@ impl Root {
                             anchors: wiki_read::anchors(&sections, &p.headings),
                             sections,
                             maths: Maths::new(maths),
-                            figs: svg_images(figs),
+                            figs: Figs::new(figs),
                             title: if p.title.is_empty() {
                                 "Wiki".into()
                             } else {

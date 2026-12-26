@@ -1016,6 +1016,11 @@ impl Root {
                         None => ChipAt {
                             design,
                             file,
+                            lesson: j
+                                .study
+                                .key()
+                                .filter(|_| j.open)
+                                .or_else(|| self.map_open_key()),
                             ..Default::default()
                         },
                     });

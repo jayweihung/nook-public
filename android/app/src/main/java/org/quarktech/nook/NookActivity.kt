@@ -1965,7 +1965,7 @@ blockquote{margin:0;padding-left:12px;border-left:3px solid ${hex(R.color.line)}
 .crumbs{margin:8px 0 0;font-size:14px;color:${hex(R.color.muted)}}.meta,.tags{margin:0 0 8px;font-size:14px;color:${hex(R.color.muted)}}.missed{margin:0 0 8px;font-size:14px;color:${hex(R.color.muted)}}.missed summary{padding:8px 0}.crumbs+h1{margin-bottom:8px}
 .tags span{display:inline-block;margin:0 6px 6px 0;padding:2px 10px;border-radius:12px;background:${hex(R.color.panel)};color:${hex(R.color.muted)}}
 img{display:none}img.site{display:block;max-width:100%;height:auto;margin:12px 0;border-radius:8px}.fig{display:block;margin:12px 0;padding:8px;border-radius:8px;background:#fff;color:#222;overflow-x:auto}.fig svg{max-width:100%;min-width:var(--w,0);height:auto}.math{line-height:1}.math.block{display:block;margin:12px 0;overflow-x:auto}h2.back{font-size:14px;color:${hex(R.color.muted)};border-top:1px solid ${hex(R.color.line)};padding-top:12px}
-ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
+${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 </style>${wikiTop.also { wikiTopIn = it }}</head><body>$body</body></html>"""
 
     private fun wikiRow(title: String, sub: String?, indent: Int, place: String? = null, onClick: () -> Unit) = LinearLayout(this).apply {

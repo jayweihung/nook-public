@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufReader, Read};
 
 use crate::api::{check, copy_limited, lenient, lenient_one, ApiError, Client, Result};
+use crate::look::{mix, readable, Tokens};
 use crate::math::{Math, Maths};
 use crate::wiki_read::{or_none, Prereq, Source};
 
@@ -928,7 +929,7 @@ const MERMAID_PAGE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// ```` ```mermaid ```` 區塊用 merman（純 Rust，不用瀏覽器、不連網）畫成 SVG，回 (SVG, 圖的名字)。
 /// 只畫後端收的那幾種圖；不是 mermaid、沒收尾、太大、畫不出來、超過 `limit` 都回 None（呼叫的照原樣留原始碼）。
-/// 畫出來的還要過 [`safe_svg`] 才放。白底（字和線是深色，深色主題才看得到），
+/// 畫出來的還要過 [`safe_svg`] 才放。顏色是主題變數（[`fig_svg`]、[`fig_html`] 再換），
 /// id 用第 n 張圖分開（Android 一頁的圖嵌在同一份 HTML，marker 的 id 不能撞）
 fn mermaid(fence: &str, n: usize, limit: std::time::Duration) -> Option<(String, &'static str)> {
     let (first, body) = fence.split_once('\n')?;
@@ -993,7 +994,34 @@ fn mermaid(fence: &str, n: usize, limit: std::time::Duration) -> Option<(String,
         "&quot;trebuchet ms&quot;, &quot;verdana&quot;, &quot;arial&quot;, sans-serif",
         FIG_FONTS,
     );
+    // 預設的顏色換成主題變數，跟頁裡別的圖一起照主題畫；作者自己指定的顏色留著（那張就照舊墊白）
+    let svg = (MERMAID_INK.iter()).fold(svg, |s, (from, i)| {
+        s.replace(from, &from.replace(hex(from), THEME[*i].0))
+    });
     Some((svg, alt))
+}
+
+/// merman 預設的顏色 → [`THEME`] 第幾個
+const MERMAID_INK: [(&str, usize); 14] = [
+    ("fill=\"#FFFFFF\"", 2),
+    ("fill=\"#ECECFF\"", 0),
+    ("fill=\"#FFFFDE\"", 2),
+    ("fill=\"#FFF5AD\"", 0),
+    ("fill=\"#E8E8E8\"", 2),
+    ("fill=\"rgb(241.09999999989,241.09999999989,255)\"", 0),
+    ("fill=\"#333333\"", 4),
+    ("fill=\"#000000\"", 4),
+    ("fill=\"#131300\"", 4),
+    ("fill=\"#9370DB\"", 1),
+    ("stroke=\"#333333\"", 3),
+    ("stroke=\"#000000\"", 4),
+    ("stroke=\"#9370DB\"", 1),
+    ("stroke=\"#AAAA33\"", 1),
+];
+
+/// `名字="值"` 的值
+fn hex(attr: &str) -> &str {
+    attr.split('"').nth(1).unwrap_or(attr)
 }
 
 /// 圖超過這麼寬（像素），縮進內文一欄字就不到六成大
@@ -1278,9 +1306,13 @@ const SVG_TAGS: &[&str] = &[
     "feturbulence",
 ];
 
-/// 圖底下墊一塊白：頁裡的圖是照淺底畫的（深灰線、黑字），深色主題直接畫看不到。手機是 CSS 的白底卡片（.fig），
+/// 圖底下墊一塊白：顏色寫死的圖是照淺底畫的（深灰線、黑字），深色主題直接畫看不到。手機是 CSS 的白底卡片（.fig），
 /// mermaid 自己畫白底；單字圖（data-illustration）有自己的背景，不墊
 pub fn white_back(svg: &str) -> String {
+    back(svg, "#fff")
+}
+
+fn back(svg: &str, color: &str) -> String {
     let mut quote = None;
     let end = svg.char_indices().find_map(|(i, c)| {
         match (quote, c) {
@@ -1309,7 +1341,9 @@ pub fn white_back(svg: &str) -> String {
     } else {
         (0., 0.)
     };
-    format!("{root}<rect x=\"{x}\" y=\"{y}\" width=\"100%\" height=\"100%\" fill=\"#fff\"/>{rest}")
+    format!(
+        "{root}<rect x=\"{x}\" y=\"{y}\" width=\"100%\" height=\"100%\" fill=\"{color}\"/>{rest}"
+    )
 }
 
 /// 圖放大幾倍：編纂畫的圖字是 12、13，放大後跟內文的 16 差不多大
@@ -1922,36 +1956,160 @@ fn bare_svg(svg: &str, figs: &mut Vec<String>) -> String {
     place(Some(svg), cap, figs)
 }
 
+/// 圖用的九個顏色，照 [`THEME`] 的順序
+type Ink = [u32; THEME.len()];
+
 /// 網站存頁前（wiki runner 的 wiki_svg_theme.py）把圖的顏色換成 Quartz 的主題變數，網頁有定義所以看得到；
 /// App 沒有這些變數（手機 WebView 算成沒顏色、電腦版 resvg 不認 var()），線和字就不見了。
-/// App 的圖一律墊白（[`white_back`]、手機 .fig），換回淺色那欄的顏色（同 wiki_svg_theme.py 的 HEX_TO_VAR）
-const THEME: &[(&str, &str, (u8, u8, u8))] = &[
+/// 右邊是淺色那欄的顏色（同 wiki_svg_theme.py 的 HEX_TO_VAR）；深色主題用 [`dark_ink`]
+const THEME: [(&str, u32); 9] = [
     (
         "color-mix(in srgb, var(--light) 94%, var(--dark))",
-        "#f1eded",
-        (241, 237, 237),
+        0xf1eded,
     ),
-    (
-        "color-mix(in srgb, var(--gray) 55%, var(--dark))",
-        "#8f8f8f",
-        (143, 143, 143),
-    ),
-    ("var(--light)", "#faf8f8", (250, 248, 248)),
-    ("var(--darkgray)", "#4e4e4e", (78, 78, 78)),
-    ("var(--dark)", "#2b2b2b", (43, 43, 43)),
-    ("var(--lightgray)", "#e5e5e5", (229, 229, 229)),
-    ("var(--gray)", "#b8b8b8", (184, 184, 184)),
-    ("var(--secondary)", "#284b63", (40, 75, 99)),
-    ("var(--tertiary)", "#84a59d", (132, 165, 157)),
+    ("color-mix(in srgb, var(--gray) 55%, var(--dark))", 0x8f8f8f),
+    ("var(--light)", 0xfaf8f8),
+    ("var(--darkgray)", 0x4e4e4e),
+    ("var(--dark)", 0x2b2b2b),
+    ("var(--lightgray)", 0xe5e5e5),
+    ("var(--gray)", 0xb8b8b8),
+    ("var(--secondary)", 0x284b63),
+    ("var(--tertiary)", 0x84a59d),
 ];
 
-/// 把主題變數換回顏色：半透明的 `color-mix(in srgb, <變數> N%, transparent)` 換成 rgba，其他照 [`THEME`]
-fn unvar(svg: &str) -> String {
+/// 深色主題的那九個顏色：底、字、線照 App 的主題，藍和綠同網站的深色（看不清楚就往字色靠）
+fn dark_ink(t: &Tokens) -> Ink {
+    let gray = mix(t.line, t.muted, 0.5);
+    let on = |c| readable(c, t.fg, &[t.bg]);
+    [
+        mix(t.fg, t.bg, 0.94),
+        mix(t.fg, gray, 0.55),
+        t.bg,
+        on(mix(t.fg, t.muted, 0.4)),
+        t.fg,
+        t.line,
+        gray,
+        on(0x7b97aa),
+        on(0x84a59d),
+    ]
+}
+
+/// 一個顏色寫成 CSS：第幾個、半透明的帶透明度
+fn css(ink: &Ink, i: usize, alpha: Option<f32>) -> String {
+    match alpha {
+        None => format!("#{:06x}", ink[i]),
+        Some(a) => format!("rgba({},{a})", rgb3(ink[i])),
+    }
+}
+
+fn rgb3(c: u32) -> String {
+    format!("{},{},{}", c >> 16 & 0xff, c >> 8 & 0xff, c & 0xff)
+}
+
+/// 頁裡的圖在電腦版怎麼畫：深色主題、顏色都是主題變數的照 App 的顏色，其他換回淺色墊白
+pub fn fig_svg(svg: &str, t: &Tokens) -> String {
+    if !(t.dark && themed(svg)) {
+        return white_back(&unvar(svg));
+    }
+    let ink = dark_ink(t);
+    let svg = paint(svg, |i, a| css(&ink, i, a));
+    let Some((root, rest)) = svg.split_once('>') else {
+        return svg;
+    };
+    // 沒寫顏色的字和線、currentColor 預設是黑的
+    let mut own = String::new();
+    for name in ["fill", "color"] {
+        if attr(root, name).is_none() && !root.contains(&format!("{name}:")) {
+            own.push_str(&format!(" {name}=\"#{:06x}\"", t.fg));
+        }
+    }
+    let root = root.replacen("<svg", &format!("<svg{own}"), 1);
+    back(&format!("{root}>{rest}"), &format!("#{:06x}", t.bg))
+}
+
+/// 頁裡的圖在手機的頁面裡怎麼寫：(圖, 跟著主題換色嗎)。跟著換的顏色寫成 [`fig_css`] 定的變數
+pub fn fig_html(svg: &str) -> (String, bool) {
+    if !themed(svg) {
+        return (unvar(svg), false);
+    }
+    let var = |i, a| match a {
+        None => format!("rgb(var(--f{i}))"),
+        Some(a) => format!("rgba(var(--f{i}),{a})"),
+    };
+    (paint(svg, var), true)
+}
+
+/// 手機頁面裡 `.fig.own` 的樣式：九個顏色；深色主題連底和沒寫顏色的字一起換
+pub fn fig_css(t: &Tokens) -> String {
+    let (ink, own) = if t.dark {
+        let own = format!(
+            "background:#{:06x};color:#{1:06x};fill:#{1:06x};",
+            t.bg, t.fg
+        );
+        (dark_ink(t), own)
+    } else {
+        (THEME.map(|(_, c)| c), String::new())
+    };
+    let vars: String = (ink.iter().enumerate())
+        .map(|(i, c)| format!("--f{i}:{};", rgb3(*c)))
+        .collect();
+    format!(".fig.own{{{own}{vars}}}")
+}
+
+/// 顏色全是主題變數或 currentColor 的圖：有一個寫死的就不算，那種是照淺底配的
+fn themed(svg: &str) -> bool {
+    if svg.contains("data-illustration")
+        || !(svg.contains("var(--") || svg.contains("currentColor"))
+    {
+        return false;
+    }
+    let plain = unvar(svg);
+    if plain.contains("var(--") || plain.contains("color-mix(") {
+        return false;
+    }
+    let names = [
+        "fill",
+        "stroke",
+        "stop-color",
+        "flood-color",
+        "lighting-color",
+        "color",
+    ];
+    names.iter().all(|name| {
+        svg.match_indices(name).all(|(i, _)| {
+            let word = |c: char| c.is_alphanumeric() || c == '-';
+            let tail = svg[i + name.len()..].trim_start();
+            if svg[..i].ends_with(word) || !tail.starts_with(['=', ':']) {
+                return true;
+            }
+            let v = tail[1..].trim_start_matches([' ', '"', '\'']);
+            let ok = [
+                "none",
+                "var(--",
+                "color-mix(",
+                "url(",
+                "currentColor",
+                "inherit",
+                "transparent",
+            ];
+            ok.iter().any(|k| v.starts_with(k))
+        })
+    })
+}
+
+/// 換回淺色
+pub(crate) fn unvar(svg: &str) -> String {
+    let light = THEME.map(|(_, c)| c);
+    paint(svg, |i, a| css(&light, i, a))
+}
+
+/// 把主題變數換成 `ink` 給的顏色：半透明的 `color-mix(in srgb, <變數> N%, transparent)` 帶透明度，其他照 [`THEME`]
+fn paint(svg: &str, ink: impl Fn(usize, Option<f32>) -> String) -> String {
     if !svg.contains("var(--") {
         return svg.into();
     }
     let mut s = svg.to_string();
-    for (var, _, (r, g, b)) in THEME {
+    for (i, (var, _)) in THEME.iter().enumerate() {
         let head = format!("color-mix(in srgb, {var} ");
         // 一個一個看，接到新字串（不在原字串裡換：每換一次後面整段要搬）
         // 混別的顏色（不是 transparent）的照抄，留給下面整串換
@@ -1968,7 +2126,7 @@ fn unvar(svg: &str) -> String {
             match pct {
                 Some((n, p)) => {
                     let a = (p / 100.).clamp(0., 1.);
-                    out.push_str(&format!("rgba({r},{g},{b},{a})"));
+                    out.push_str(&ink(i, Some(a)));
                     rest = &tail[n + "%, transparent)".len()..];
                 }
                 None => {
@@ -1980,8 +2138,8 @@ fn unvar(svg: &str) -> String {
         out.push_str(rest);
         s = out;
     }
-    for (var, hex, _) in THEME {
-        s = s.replace(var, hex);
+    for (i, (var, _)) in THEME.iter().enumerate() {
+        s = s.replace(var, &ink(i, None));
     }
     s
 }
@@ -1989,7 +2147,7 @@ fn unvar(svg: &str) -> String {
 fn place(svg: Option<&str>, cap: String, figs: &mut Vec<String>) -> String {
     match svg {
         Some(svg) if figs.len() < MAX_FIGS && safe_svg(svg) => {
-            figs.push(unvar(&xml_mark(svg)));
+            figs.push(xml_mark(svg));
             let alt = escape_text(cap.trim_start_matches('（').trim_end_matches('）'));
             format!("\n\n![{alt}]({FIG_URL}{})\n\n{cap}", figs.len() - 1)
         }
@@ -2332,6 +2490,56 @@ mod tests {
     }
 
     #[test]
+    fn 深色主題照_app_的顏色畫圖_寫死顏色的照舊墊白() {
+        let t = |k: &str| &crate::look::themes().iter().find(|t| t.key == k).unwrap().t;
+        let (dark, light) = (t("nook-dark"), t("nook-light"));
+        let (bg, fg) = (format!("#{:06x}", dark.bg), format!("#{:06x}", dark.fg));
+        let own = concat!(
+            "<svg viewBox=\"0 0 9 9\"><g fill=\"none\" stroke=\"var(--dark)\"/>",
+            "<rect style=\"fill:color-mix(in srgb, var(--secondary) 10%, transparent)\"/>",
+            "<path marker-end=\"url(#a)\" fill-opacity=\"0.5\"/></svg>"
+        );
+        let s = fig_svg(own, dark);
+        assert!(
+            s.contains(&format!("height=\"100%\" fill=\"{bg}\"/>")),
+            "{s}"
+        );
+        assert!(
+            s.contains(&format!("<svg fill=\"{fg}\" color=\"{fg}\" viewBox")),
+            "{s}"
+        );
+        assert!(s.contains(&format!("stroke=\"{fg}\"")), "{s}");
+        assert!(!s.contains("var(") && !s.contains("#fff\""), "{s}");
+        assert_eq!(fig_svg(own, light), white_back(&unvar(own)));
+        // 手機：同一份 HTML，換主題只換 CSS
+        let (h, yes) = fig_html(own);
+        assert!(yes && h.contains("stroke=\"rgb(var(--f4))\""), "{h}");
+        assert!(h.contains("fill:rgba(var(--f7),0.1)"), "{h}");
+        assert!(fig_css(dark).contains(&format!("background:{bg};color:{fg};fill:{fg};--f0:")));
+        assert!(fig_css(light).starts_with(".fig.own{--f0:241,237,237;"));
+        // currentColor 的也跟著換；有寫死的、認不得的變數、單字圖、沒寫顏色的不換
+        assert!(themed("<svg><g stroke=\"currentColor\"/></svg>"));
+        for no in [
+            "<svg><g fill=\"var(--dark)\"/><g fill=\"#fff\"/></svg>",
+            "<svg><g style=\"stroke:var(--dark);fill: white\"/></svg>",
+            "<svg><g fill=\"var(--dark)\" stroke=\"var(--other)\"/></svg>",
+            "<svg data-illustration=\"1\"><g fill=\"var(--dark)\"/></svg>",
+            "<svg><text>1</text></svg>",
+        ] {
+            assert!(!themed(no), "{no}");
+            assert_eq!(fig_svg(no, dark), white_back(&unvar(no)));
+            assert_eq!(fig_html(no), (unvar(no), false));
+        }
+        // 每一組深色主題：字、藍、綠在底色上都看得清楚
+        for p in crate::look::themes().iter().filter(|p| p.t.dark) {
+            for i in [3, 7, 8] {
+                let c = dark_ink(&p.t)[i];
+                assert_eq!(readable(c, p.t.fg, &[p.t.bg]), c, "{} {i}", p.key);
+            }
+        }
+    }
+
+    #[test]
     fn 網站換成主題變數的圖_換回淺色() {
         // 正式站〈互斥或與同位〉的邏輯閘圖就是這樣存的（wiki_svg_theme.py 換過）
         let md = concat!(
@@ -2342,7 +2550,8 @@ mod tests {
             "<figcaption>閘</figcaption></figure>"
         );
         let (_, figs, _) = prepare(md, &HashMap::new(), &HashMap::new());
-        let f = &figs[0];
+        assert!(safe_svg(&figs[0]));
+        let f = &unvar(&figs[0]);
         assert!(f.contains("stroke:#2b2b2b;fill:none"), "{f}");
         assert!(f.contains("fill:#f1eded"), "{f}");
         assert!(f.contains("fill:rgba(40,75,99,0.1)"), "{f}");
@@ -2402,6 +2611,12 @@ mod tests {
             "stateDiagram-v2\n  [*] --> 待辦\n  待辦 --> 完成\n  完成 --> [*]",
             "classDiagram\n  class 書 {\n    +String 名字\n    +讀()\n  }\n  書 <|-- 電子書",
             "erDiagram\n  讀者 ||--o{ 劃線 : 寫",
+            // 會用到別種顏色的：外框、便條、啟動條、迴圈、標色的箭頭、表的欄位
+            "flowchart LR\n A[甲] -->|標| B{乙}\n subgraph 組\n C((丙)) -.-> D[(丁)]\n end\n B ==> C",
+            "sequenceDiagram\n participant A as 甲\n A->>B: 問\n activate B\n Note over A,B: 註\n B-->>A: 答\n loop 每天\n A->>A: 想\n end\n alt 好\n A->>B: x\n else 壞\n A->>B: y\n end",
+            "stateDiagram-v2\n [*] --> S1\n S1 --> S2: 走\n state S3 {\n a --> b\n }\n S2 --> S3\n note right of S1: 註\n S3 --> [*]",
+            "classDiagram\n A <|-- B\n A : +int x\n A : f()\n note for A \"註\"",
+            "erDiagram\n A ||--o{ B : has\n A { int id\n string n }",
         ];
         for (n, src) in srcs.iter().enumerate() {
             let (md, figs, _) =
@@ -2412,17 +2627,30 @@ mod tests {
                 "{md}"
             );
             assert!(!md.contains("```"), "{md}");
-            // 白底、每張圖自己的 id（同頁多張不撞）
+            // 顏色全跟主題走（一個寫死的都不剩）、每張圖自己的 id（同頁多張不撞）
             assert!(
-                figs[0].contains("fill=\"#FFFFFF\"") && figs[0].contains("id=\"nook-mermaid-0\""),
-                "{n}"
+                themed(&figs[0]) && !figs[0].contains("\"#"),
+                "{n} {}",
+                figs[0]
             );
+            assert!(figs[0].contains("id=\"nook-mermaid-0\""), "{n}");
             // 每段字的字型第一個都要有中文（Windows 缺字會抓到手寫體）
             assert!(
                 figs[0].contains(FIG_FONTS) && !figs[0].contains("trebuchet"),
                 "{src}"
             );
         }
+        // 作者自己指定顏色的：照淺色畫、墊白
+        let (_, figs, _) = prepare(
+            "```mermaid\nflowchart LR\n A --> B\n style A fill:#fdd\n```\n",
+            &none,
+            &none,
+        );
+        assert!(
+            figs[0].contains("#FFDDDD") && !themed(&figs[0]),
+            "{}",
+            figs[0]
+        );
         // 後端不收的種類、壞掉的語法、沒收尾：照原樣留原始碼
         for md in [
             "```mermaid\npie\n  \"a\": 1\n```\n",

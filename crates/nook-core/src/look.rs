@@ -120,7 +120,7 @@ fn contrast(a: u32, b: u32) -> f32 {
 }
 
 /// 當小字用看得清楚（4.5）：不夠就往 `to` 靠；連 `to` 都不夠就用 `to`
-fn readable(c: u32, to: u32, on: &[u32]) -> u32 {
+pub(crate) fn readable(c: u32, to: u32, on: &[u32]) -> u32 {
     (0..=20)
         .map(|i| mix(c, to, i as f32 / 20.))
         .find(|c| on.iter().all(|b| contrast(*c, *b) >= 4.5))

@@ -151,6 +151,9 @@ pub struct ChipAt {
     /// `text` 是他自己正在寫的（程式練習、自己寫 Verilog），不是範例的檔：只有 [`ChipAt::writing`] 會設
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mine: bool,
+    /// LLM 全圖開著哪一課（課的 key）：「這課」照畫面，不照進度記到哪（#778）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lesson: Option<String>,
 }
 
 /// 內容和選的字只印幾個字：裡面有他自己寫的，不能進 log
@@ -166,6 +169,7 @@ impl std::fmt::Debug for ChipAt {
             .field("layers", &self.layers)
             .field("text", &n(&self.text))
             .field("mine", &self.mine)
+            .field("lesson", &self.lesson)
             .finish()
     }
 }
@@ -1501,6 +1505,18 @@ mod tests {
         // 一般的檔沒有這個欄位
         let plain = serde_json::to_value(ChipAt::default()).unwrap();
         assert!(plain.get("mine").is_none());
+        assert!(plain.get("lesson").is_none());
+        let map = Seeing {
+            chip: Some(ChipAt {
+                design: "llm-from-scratch".into(),
+                file: NO_FILE.into(),
+                lesson: Some("softmax".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let j = serde_json::to_value(map.fit()).unwrap();
+        assert_eq!(j["chip"]["lesson"], "softmax");
         for code in ["", " \n", &"a\n".repeat(301), &"字".repeat(3000)] {
             assert_eq!((at(code).text, at(code).mine), (None, true));
         }

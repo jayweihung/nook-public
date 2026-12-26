@@ -737,7 +737,9 @@ fn inline_svg(html: &str, figs: &[String], maths: &[Math]) -> String {
             let w = svg_width(svg).map_or(String::new(), |w| {
                 format!(" style=\"--w:{}px\"", (w * 0.75).round())
             });
-            out.push_str(&format!("<span class=\"fig\"{w}>{svg}</span>"));
+            let (svg, own) = wiki::fig_html(svg);
+            let own = if own { " own" } else { "" };
+            out.push_str(&format!("<span class=\"fig{own}\"{w}>{svg}</span>"));
         } else if let Some(m) = nth(MATH_URL).and_then(|n| maths.get(n)) {
             let class = if m.block { "math block" } else { "math" };
             out.push_str(&format!(

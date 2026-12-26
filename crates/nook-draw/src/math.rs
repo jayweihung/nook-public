@@ -1,18 +1,26 @@
 //! 數學課的互動圖（#1210）：算式、圖、旋鈕清單、旁邊的數字和字都在這裡，電腦和手機同一份。
 //! App 只把旋鈕畫成滑桿／選單，把手指和滑鼠接進 `down`／`drag`／`up`／`set`。
-//! 座標是圖自己的左上角起、CSS 像素；輸出 qt-chart 的 Prim。現在有 vector、matmul、transform、shape、deriv、softmax、xent、bigram、grad、descent、graph 十一種。
+//! 座標是圖自己的左上角起、CSS 像素；輸出 qt-chart 的 Prim。現在有 vector、matmul、transform、shape、deriv、softmax、xent、bigram、grad、descent、graph、sample、adam、sched、entropy、batch、losses、load、gelu 十九種。
 use qt_chart::render::text::{make_font, TextMeasurer};
 use qt_chart::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
 use serde_json::{json, Value};
 
 use crate::wave::{css, mix, WaveColors};
 
+mod adam;
+mod batch;
 mod bigram;
 mod deriv;
 mod descent;
+mod entropy;
+mod gelu;
 mod grad;
 mod graph;
+mod load;
+mod losses;
 mod matmul;
+mod sample;
+mod sched;
 mod shape;
 mod softmax;
 mod transform;
@@ -82,6 +90,14 @@ enum Kind {
     Grad(grad::Grad),
     Descent(descent::Descent),
     Graph(graph::Graph),
+    Sample(sample::Sample),
+    Gelu(gelu::Gelu),
+    Load(load::Load),
+    Losses(losses::Losses),
+    Batch(batch::Batch),
+    Entropy(entropy::Entropy),
+    Sched(sched::Sched),
+    Adam(adam::Adam),
 }
 
 /// 每一種互動都要會的事；說明見 `Math` 的同名函式
@@ -116,6 +132,14 @@ impl Math {
             "grad" => Kind::Grad(grad::Grad::new()),
             "descent" => Kind::Descent(descent::Descent::new()),
             "graph" => Kind::Graph(graph::Graph::new()),
+            "sample" => Kind::Sample(sample::Sample::new()),
+            "gelu" => Kind::Gelu(gelu::Gelu::new(params)),
+            "load" => Kind::Load(load::Load::new()),
+            "losses" => Kind::Losses(losses::Losses::new(params)?),
+            "batch" => Kind::Batch(batch::Batch::new()),
+            "entropy" => Kind::Entropy(entropy::Entropy::new()),
+            "sched" => Kind::Sched(sched::Sched::new()),
+            "adam" => Kind::Adam(adam::Adam::new()),
             _ => return None,
         };
         Some(Math { kind })
@@ -134,6 +158,14 @@ impl Math {
             Kind::Grad(p) => p,
             Kind::Descent(p) => p,
             Kind::Graph(p) => p,
+            Kind::Sample(p) => p,
+            Kind::Gelu(p) => p,
+            Kind::Load(p) => p,
+            Kind::Losses(p) => p,
+            Kind::Batch(p) => p,
+            Kind::Entropy(p) => p,
+            Kind::Sched(p) => p,
+            Kind::Adam(p) => p,
         }
     }
 
@@ -150,6 +182,14 @@ impl Math {
             Kind::Grad(p) => p,
             Kind::Descent(p) => p,
             Kind::Graph(p) => p,
+            Kind::Sample(p) => p,
+            Kind::Gelu(p) => p,
+            Kind::Load(p) => p,
+            Kind::Losses(p) => p,
+            Kind::Batch(p) => p,
+            Kind::Entropy(p) => p,
+            Kind::Sched(p) => p,
+            Kind::Adam(p) => p,
         }
     }
 
@@ -961,9 +1001,25 @@ impl Panel for Vector {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use qt_chart::render::text::FixedWidthMeasurer;
+
+    /// 手機到寬螢幕每一段都畫得出來、字裡沒有 inf／NaN
+    pub(super) fn clean(m: &Math, parts: usize) {
+        assert_eq!(m.parts().len(), parts);
+        for w in [330.0, 800.0] {
+            for part in 0..parts {
+                let c = &crate::chip_theme::WAVE;
+                let p = m.prims(part, w, c, &FixedWidthMeasurer);
+                let all = format!("{p:?}");
+                assert!(
+                    !p.is_empty() && !all.contains("NaN") && !all.contains("inf"),
+                    "{all}"
+                );
+            }
+        }
+    }
 
     /// 跟課裡 math-01 的 words 同一組示意數字
     fn lesson() -> Math {

@@ -24,7 +24,7 @@ use crate::local_say::{self, Now, Voice};
 use crate::local_wiki::LocalWiki;
 use crate::natasha::Pane;
 use crate::theme::{self, px, tx, Tokens};
-use crate::wiki::{svg_images, Body, Maths};
+use crate::wiki::{Body, Figs, Maths};
 use crate::Root;
 
 /// 多久看一次寫到哪
@@ -51,7 +51,7 @@ struct Turn {
 /// 排好的回答
 struct Shown {
     sections: Vec<wiki::Section>,
-    figs: Arc<Vec<Arc<gpui_kit::Image>>>,
+    figs: Figs,
     maths: Arc<Maths>,
     /// 要念的字
     script: String,
@@ -71,7 +71,7 @@ fn lay_out(text: &str, idx: &Index, from: &Origins, slug: &str) -> Shown {
     Shown {
         script: nook_core::say::script(&md),
         sections: wiki::sections(&md),
-        figs: svg_images(figs),
+        figs: Figs::new(figs),
         maths: Maths::new(maths),
     }
 }

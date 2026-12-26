@@ -199,6 +199,12 @@ impl Root {
         Some(say)
     }
 
+    /// 開著的那一課；設計台、學習路蓋著，或在寫程式就沒有
+    pub(crate) fn map_open_key(&self) -> Option<String> {
+        let p = &self.llm.map;
+        (p.tour.open.clone()).filter(|_| !p.desk && !self.llm.jr.open && self.map_mine().is_none())
+    }
+
     /// 畫面上看得到設計台的數字（全圖、別種課看不到，問 Natasha 時就不帶）
     pub(crate) fn desk_seen(&self) -> bool {
         let p = &self.llm.map;

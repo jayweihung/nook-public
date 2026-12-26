@@ -65,7 +65,8 @@ pub(crate) fn drawn<'de, D: serde::Deserializer<'de>>(
     if let Some(src) = src.flatten().filter(|_| f.svg.is_none()) {
         let none = Default::default();
         let (_, figs, _) = crate::wiki::prepare(&format!("```mermaid\n{src}\n```\n"), &none, &none);
-        f.svg = figs.into_iter().next();
+        // 黑板和回答的圖不跟主題換色：用淺色那套，自己有底
+        f.svg = figs.first().map(|s| crate::wiki::unvar(s));
     }
     f.svg = f.svg.filter(|s| crate::wiki::safe_svg(s));
     Ok(Some(f))
@@ -983,6 +984,8 @@ mod tests {
             serde_json::json!({"tool": "diagram", "src": "flowchart TD\n  A[\"取指令\"] --> B[\"解碼\"]"}),
         );
         assert!(has(&a), "{a:?}");
+        // 黑板不換主題變數：留著就整張黑
+        assert!(!format!("{a:?}").contains("var(--"), "{a:?}");
         // 只有來源的、沒過白名單的：不畫，寫一行
         for fig in [
             serde_json::json!({"tool": "wave", "src": {"signal": []}}),

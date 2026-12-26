@@ -774,7 +774,7 @@ pub fn look(path: &str, set: Option<&str>, night: bool) -> Value {
     json!({
         "reopen": l.reopen, "last": l.last, "voice": l.voice, "figure": l.figure,
         "mode": l.mode, "text": l.text, "scale": l.text.scale(), "dark": x.t.dark, "key": x.key,
-        "keys": [&l.dark, &l.light], "c": x.t, "board": x.t.board(), "js": look::reader_js(&x.t), "themes": look::themes(), "error": err,
+        "keys": [&l.dark, &l.light], "c": x.t, "board": x.t.board(), "js": look::reader_js(&x.t), "fig": nook_core::wiki::fig_css(&x.t), "themes": look::themes(), "error": err,
     })
 }
 

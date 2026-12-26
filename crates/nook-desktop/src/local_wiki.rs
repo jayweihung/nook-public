@@ -34,8 +34,8 @@ use crate::wiki::find;
 use crate::wiki::peek::Peeks;
 use crate::wiki::tall::Tall;
 use crate::wiki::{
-    cols_min, has_toc, image_format, load_scale, save_scale, svg_images, toc, toc_button,
-    tree_list, Body, Cols, Maths, Tree, TreeAt, SCALE_MAX, SCALE_MIN, SCALE_STEP,
+    cols_min, has_toc, image_format, load_scale, save_scale, toc, toc_button, tree_list, Body,
+    Cols, Figs, Maths, Tree, TreeAt, SCALE_MAX, SCALE_MIN, SCALE_STEP,
 };
 use crate::{split, ui, Root, Section};
 
@@ -66,7 +66,7 @@ struct Shown {
     slug: String,
     title: SharedString,
     sections: Vec<wiki::Section>,
-    figs: Arc<Vec<Arc<gpui_kit::Image>>>,
+    figs: Figs,
     maths: Arc<Maths>,
     imgs: Arc<HashMap<String, Arc<gpui_kit::Image>>>,
     backlinks: Vec<(String, String)>,
@@ -334,7 +334,7 @@ impl LocalWiki {
                     Ok::<_, String>(Shown {
                         sections: wiki::sections(&md),
                         maths: Maths::new(maths),
-                        figs: svg_images(figs),
+                        figs: Figs::new(figs),
                         imgs: Arc::new(imgs),
                         title: p.title.into(),
                         slug: p.slug,

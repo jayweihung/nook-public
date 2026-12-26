@@ -470,6 +470,11 @@ impl Study {
         self.all.stations.get(self.at)
     }
 
+    /// 開著的那一站的 key：跟著問題送，後端照它帶那一站的內容和下一站
+    pub fn key(&self) -> Option<String> {
+        self.station().map(|s| s.key.clone())
+    }
+
     /// 「給我提示」要給的字；答過的下面就是提示或解說，不用再有
     pub fn hint<'a>(&self, l: &'a Lab) -> Option<&'a str> {
         (!l.hint.is_empty() && !self.told.contains_key(&l.id)).then_some(l.hint.as_str())

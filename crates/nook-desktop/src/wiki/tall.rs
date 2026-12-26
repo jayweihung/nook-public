@@ -24,7 +24,7 @@ use nook_core::math::MATH_URL;
 use nook_core::wiki;
 
 use super::peek::Peeks;
-use super::{page_style, Maths, PARAGRAPH_GAP};
+use super::{page_style, Figs, Imgs, Maths, PARAGRAPH_GAP};
 use crate::bigfig::BigFig;
 use crate::theme::{px, tx, Tokens};
 use crate::ui::tint;
@@ -378,7 +378,7 @@ pub(crate) type Link = Arc<dyn Fn(String, &mut App) + Send + Sync>;
 
 /// 內文；家裡的 Wiki、這台電腦的 Wiki（local_wiki.rs）、本機 Natasha 的回答共用同一種排法
 pub(crate) struct Body<'a> {
-    pub(crate) figs: &'a Arc<Vec<Arc<gpui_kit::Image>>>,
+    pub(crate) figs: &'a Figs,
     pub(crate) maths: &'a Arc<Maths>,
     pub(crate) imgs: &'a Arc<HashMap<String, Arc<gpui_kit::Image>>>,
     pub(crate) charts: &'a crate::chart::Charts,
@@ -443,7 +443,7 @@ impl Body<'_> {
 
     fn text(&self, t: &Tokens) -> Text {
         Text {
-            figs: self.figs.clone(),
+            figs: self.figs.at(t),
             maths: self.maths.clone(),
             imgs: self.imgs.clone(),
             link: self.link.clone(),
@@ -469,7 +469,7 @@ fn gap_above(sec: &wiki::Section) -> f32 {
 
 /// 一塊字怎麼畫
 struct Text {
-    figs: Arc<Vec<Arc<gpui_kit::Image>>>,
+    figs: Imgs,
     maths: Arc<Maths>,
     imgs: Arc<HashMap<String, Arc<gpui_kit::Image>>>,
     link: Link,
