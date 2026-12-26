@@ -830,7 +830,7 @@ impl Root {
             || m.platform
             || m.alt
             || self.palette.is_some()
-            || window.context_stack().iter().any(|c| c.contains("Input"))
+            || ui::typing(window)
         {
             return false;
         }
@@ -868,7 +868,7 @@ impl Root {
             && self.sweeping().is_none()
             && self.writing().is_none()
             && matches!(self.chip.cur, Some(Doc::Src(_)))
-            && !window.context_stack().iter().any(|c| c.contains("Input"))
+            && !ui::typing(window)
         {
             self.chip_copy_src(cx);
             cx.stop_propagation();
@@ -879,7 +879,7 @@ impl Root {
             || m.control
             || m.platform
             || m.alt
-            || window.context_stack().iter().any(|c| c.contains("Input"))
+            || ui::typing(window)
         {
             return;
         }

@@ -506,6 +506,10 @@ public final class NativeNook {
     public static native String chatTick(boolean here);
     /** 他打字或按鈕問了一句：安靜多久從這裡重算 */
     public static native void chatSaid();
+
+    /** 這一下要不要開始一直聊（nook-core 的 open_mic，電腦版同一個）。by："talk"、"button"、"type"、"open"、"own"。
+     *  "yes" 開；空的不開；其他是不開、要寫給他看的那句 */
+    public static native String talkStart(String by, boolean never, boolean ended, boolean voice, boolean busy, boolean playing, boolean other);
     /** 還要不要撐著螢幕不暗（安靜 2 分鐘、暫停就不用） */
     public static native boolean chatBright();
     /** 整個結束 */

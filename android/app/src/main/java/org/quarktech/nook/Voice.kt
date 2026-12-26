@@ -13,8 +13,8 @@ import org.quarktech.voice.Speaker
 internal const val CHAT_LOST = "別的地方要用聲音，或耳機拔掉了，先結束聊天了"
 /** 問的時候和要念的時候接的耳機不一樣：不突然從喇叭念出來 */
 internal const val EARS = "耳機、喇叭或麥克風換了，先不念，看字就好"
-/** 第一次按、還沒給麥克風權限 */
-internal const val MIC_FIRST = "允許用麥克風後，再按一次「一直聊」"
+/** 還沒給麥克風權限 */
+internal const val MIC_FIRST = "允許用麥克風後，再問一句或按「一直聊」就開始聊"
 /** 這則寫好了、一句都沒念 */
 internal const val UNREAD = "剛剛先停了，這則沒有念；要聽按「再念一次」"
 /** 問老師的是上一張，聽寫回來前翻走了 */

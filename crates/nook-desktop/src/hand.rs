@@ -19,12 +19,13 @@ use nook_core::api::ApiError;
 use nook_core::chat::{go_on_only, hold_only};
 use nook_core::hand::{self, Ask, Say};
 use nook_core::lesson::lecture_lines;
+use nook_core::open_mic::{self, By};
 use nook_core::spot::opens;
 
 use crate::lesson::Seat;
 use crate::natasha::{
-    composer, composer_go, hear, keep_up, prep_secs, reveal, said_view, talk_pill, SayBar, With,
-    MOVED, UNREAD,
+    composer, composer_go, composer_row, hear, keep_up, prep_secs, reveal, said_view, talk_pill,
+    SayBar, With, MOVED, UNREAD,
 };
 use crate::theme::{self, px, tx, Tokens};
 use crate::voice::{Recorder, Speaker};
@@ -131,8 +132,14 @@ impl Root {
 
     /// 點延伸問題：問出去，也開始一直聊（同 Natasha 那些按鈕，見 `natasha_talk`）
     pub(crate) fn hand_ask(&mut self, q: String, cx: &mut Context<Self>) {
-        self.chat_start(With::Teacher, cx);
-        self.hand_send(q, false, true, cx);
+        self.hand_send(q, false, true, Some(By::Button), cx);
+    }
+
+    /// 他自己走進教室、點了老師的輸入框：開始聽（同 Natasha 那欄）
+    pub(crate) fn hand_came(&mut self, cx: &mut Context<Self>) {
+        if (self.classroom.seat.as_ref()).is_some_and(|s| s.hand_rec.is_none()) {
+            self.chat_auto(With::Teacher, By::Open, cx);
+        }
     }
 
     fn hand_send_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -140,7 +147,7 @@ impl Root {
             return;
         };
         let raw = q.read(cx).value().to_string();
-        if self.hand_tell(raw, false, true, cx) {
+        if self.hand_tell(raw, false, true, By::Type, cx) {
             q.update(cx, |q, cx| q.set_value("", window, cx));
         }
     }
@@ -152,6 +159,7 @@ impl Root {
         raw: String,
         spoken: bool,
         over: bool,
+        by: By,
         cx: &mut Context<Self>,
     ) -> bool {
         if hold_only(&raw) {
@@ -161,7 +169,7 @@ impl Root {
         if go_on_only(&raw) && self.teacher_go_on(cx) {
             return true;
         }
-        self.hand_send(raw, spoken, over, cx)
+        self.hand_send(raw, spoken, over, Some(by), cx)
     }
 
     /// 他說了「等一下」：課停在這句，念到一半的回答停在那裡，還在寫的照樣寫完但先不念
@@ -272,6 +280,7 @@ impl Root {
         raw: String,
         spoken: bool,
         over: bool,
+        by: Option<By>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(s) = self.classroom.seat.as_ref().filter(|_| self.api.is_some()) else {
@@ -280,6 +289,10 @@ impl Root {
         let Some(q) = s.hand.can_send(&raw) else {
             return false;
         };
+        // 問出去就一起開始一直聊
+        if let Some(by) = by {
+            self.chat_auto(With::Teacher, by, cx);
+        }
         // 一直聊時課先停；沒在聊的等答案寫好、要念了才停
         if self.classroom.chat.is_some() {
             self.lecture_yield(cx);
@@ -303,7 +316,10 @@ impl Root {
             s.answer_on = false;
         }
         let quiet = fresh && s.answering;
+        // 沒開始聽的原因（剛在 chat_auto 寫的）要留著給他看
+        let why = (s.hand.note.take()).filter(|n| n == open_mic::BUSY);
         s.hand.line_up(&q, spoken, now_ms());
+        s.hand.note = why;
         (s.wait, s.hush, s.away) = (false, false, false);
         // 馬上捲到剛問的那題
         s.follow = true;
@@ -691,7 +707,7 @@ impl Root {
                     Ok(_) if s.hand.key != key => s.hand.note = Some(MOVED.into()),
                     // 按下說話時該打斷的已經打斷了：老師還在想上一題就排在後面
                     Ok(q) => {
-                        if !r.hand_tell(q.clone(), theme::look().voice, false, cx) {
+                        if !r.hand_tell(q.clone(), theme::look().voice, false, By::Button, cx) {
                             r.classroom.unsaid = Some(q);
                         }
                     }
@@ -741,6 +757,7 @@ impl Root {
             let follow = (!s.away).then(|| s.page.clone());
             d = d.child(ask_card(
                 i,
+                i + 1 == h.asks.len(),
                 a,
                 s.hand_figs.get(&a.id),
                 said,
@@ -797,7 +814,7 @@ impl Root {
                             .ghost()
                             .label("再送一次")
                             .on_click(cx.listener(move |r, _, _, cx| {
-                                r.hand_send(q.clone(), false, true, cx);
+                                r.hand_send(q.clone(), false, true, None, cx);
                             }))
                     })),
             );
@@ -824,28 +841,34 @@ impl Root {
             let focused = q.focus_handle(cx).is_focused(window);
             (!q.value().trim().is_empty(), focused)
         });
-        // 跟 Natasha 同一條：打字、說話、一直聊；聊著的時候換成「在聽」那一列
-        let bar = match self.chat_bar(With::Teacher, t, cx) {
-            Some(bar) => composer(focused, t).child(bar),
-            None => composer(focused, t)
-                .children(
-                    (s.hand_q.as_ref())
-                        .map(|q| (div().flex_1().min_w_0()).child(Input::new(q).appearance(false))),
-                )
-                .child(talk)
-                .child(
+        // 跟 Natasha 同一條：打字、說話、一直聊；聊著的時候上面多一排「在聽」
+        let bar = self.chat_bar(With::Teacher, t, cx);
+        let chatting = bar.is_some();
+        let row = composer_row()
+            .pl(px(12.))
+            .children((s.hand_q.as_ref()).map(|q| {
+                (div().flex_1().min_w_0())
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|r, _, _, cx| r.hand_came(cx)),
+                    )
+                    .child(Input::new(q).appearance(false))
+            }))
+            .when(!chatting, |d| d.child(talk))
+            .when(!chatting || typed, |d| {
+                d.child(
                     composer_go("hand-send", typed, With::Teacher)
                         .disabled(s.hand_hearing)
                         .on_click(cx.listener(move |r, _, window, cx| {
                             if typed {
                                 r.hand_send_input(window, cx)
                             } else {
-                                r.chat_start(With::Teacher, cx)
+                                r.chat_press(With::Teacher, cx)
                             }
                         })),
-                ),
-        };
-        d.child(bar).into_any_element()
+                )
+            });
+        d.child(composer(focused, bar, row, t)).into_any_element()
     }
 }
 
@@ -855,10 +878,11 @@ fn small(s: impl Into<gpui_kit::SharedString>, c: u32) -> gpui_kit::Div {
 
 /// 一題：問的、老師答的（還在跑就寫進度，字淡一點）。回答是 markdown，跟 Natasha 的一樣畫；
 /// 連結只認 App 裡的（Wiki 頁、書、影音、晶片）和出處裡有的網址，同網頁。
-/// `said`：正在念的那句在原文哪裡；`page`：念到看不到的地方就捲這塊（自己捲走了是 None）
+/// `last`：最新那題；`said`：正在念的那句在原文哪裡；`page`：念到看不到的地方就捲這塊（自己捲走了是 None）
 #[allow(clippy::too_many_arguments)]
 fn ask_card(
     i: usize,
+    last: bool,
     a: &Ask,
     fig: Option<&Arc<Image>>,
     said: Option<Range<usize>>,
@@ -893,11 +917,11 @@ fn ask_card(
         .child(if a.waiting() {
             ui::waiting(("hand-wait", i), words, t)
         } else {
-            let from = said.as_ref().map(|at| at.start).filter(|_| running);
+            let from = said.as_ref().map(|at| at.start).filter(|_| running || last);
             let id = ("hand-answer", i);
             let md = said_view(id, &words, said, t.accent, page.is_some(), window, cx);
             if let (Some(from), Some(page)) = (from, &page) {
-                keep_up(md.clone(), from, page.clone(), window);
+                keep_up(Some((md.clone(), from)), page.clone(), window);
             }
             div()
                 .text_size(tx(14.))

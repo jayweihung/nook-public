@@ -122,7 +122,7 @@ internal class Find(private val act: NookActivity) {
         val r = rows.optJSONObject(i) ?: return
         close()
         when (r.optString("kind")) {
-            "page" -> act.goTab(r.optInt("key"))
+            "page" -> act.tapTab(r.optInt("key"))
             "book" -> act.openBookTab(r.getJSONObject("book"))
             "wiki" -> act.openWikiTab(r.optString("key"))
             "media" -> act.openVideo(r.optString("key"), r.optString("title"))

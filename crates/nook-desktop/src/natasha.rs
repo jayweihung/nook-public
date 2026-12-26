@@ -32,6 +32,7 @@ use nook_core::look::{mix, Figure};
 use nook_core::natasha::{
     self, BookAt, ChipAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
 };
+use nook_core::open_mic::{self, By};
 use nook_core::picture::{Picture, FITTING, MAX, NEED_WORDS, TOO_MANY};
 use nook_core::reader::{self, At};
 use nook_core::spot::{opens, Source};
@@ -52,7 +53,7 @@ use crate::{askpick, late, ui, Root, Section};
 mod chat;
 #[cfg(debug_assertions)]
 mod trace;
-pub(crate) use chat::{composer, composer_go, last_two, Chatting, With, MOVED};
+pub(crate) use chat::{composer, composer_go, composer_row, last_two, Chatting, With, MOVED};
 
 /// 我這邊的 `from`（只在畫面上分左右用）
 const ME: &str = "me";
@@ -68,6 +69,8 @@ pub struct Natasha {
     loaded: bool,
     /// outbox 最前面那句送出去、還沒拿到 job：這時不換段（不然她的回答沒人接）
     sending: bool,
+    /// 最後一次請她講解的是哪支的哪句（[`Root::natasha_explain_line`]）
+    explaining: Option<(String, Option<String>)>,
     /// 說了、還沒送到的：一次送一句，照說的順序（她第一句還沒開口時又說一句，不算打斷）
     outbox: VecDeque<Out>,
     /// 送到了、還沒輪到的那幾輪：前一輪收完尾、念完才跟下一輪
@@ -234,6 +237,11 @@ impl Natasha {
             || self.jobs.iter().any(|q| is(&q.notes))
     }
 
+    /// 說明過時了。沒開始聽的原因留著給他看（[`Root::chat_auto`] 剛寫的），下次問或開始聊才拿掉
+    fn unnote(&mut self) {
+        self.note = (self.note.take()).filter(|s| s.as_ref() == open_mic::BUSY);
+    }
+
     /// 排一輪。說完那句拿到的、拿對話串看到後端還在寫的可能是同一輪（說的回應比對話串晚到）：
     /// 正在跟、排著、跟完、打斷過的不再排；同一輪後來才知道是整理重點的，補記上
     fn queue(&mut self, job: i64, topic: Option<String>, notes: Option<String>) {
@@ -376,21 +384,28 @@ pub(crate) fn said_view(
     md
 }
 
-/// 邊寫邊念：新長出來的字也要看得到，往下捲到底，念的那句（從原文第 `from` 個 byte 起）不捲出去。
+/// 跟著最新的：每次畫都往下捲到底。`said`：正在念最後這則的哪裡（原文第幾個 byte 起），那句不捲出去。
+/// 不只在寫字的時候：寫完了、念稿列或提示出來、欄變矮，最後幾行一樣要看得到（#1260）。
 /// 等這格排完、知道多高了才捲；一直在換字時 on_reveal 常常等不到，不靠它
 pub(crate) fn keep_up(
-    md: Entity<TextViewState>,
-    from: usize,
+    said: Option<(Entity<TextViewState>, usize)>,
     scroll: ScrollHandle,
     window: &mut Window,
 ) {
     window.on_next_frame(move |window, cx| {
-        let line = (md.read(cx))
-            .bounds_for_source_offset(from, gpui_kit::component::text::CaretAffinity::Downstream);
-        let Some(line) = line else { return };
         let to = scroll.offset();
-        let top = to.y - (line.top() - scroll.bounds().top() - px(24.));
-        let y = to.y.min(top.max(-scroll.max_offset().y));
+        let end = -scroll.max_offset().y;
+        let y = match said {
+            None => end,
+            Some((md, from)) => {
+                let line = (md.read(cx)).bounds_for_source_offset(
+                    from,
+                    gpui_kit::component::text::CaretAffinity::Downstream,
+                );
+                let Some(line) = line else { return };
+                end.max(to.y - (line.top() - scroll.bounds().top() - px(24.)))
+            }
+        };
         if y < to.y {
             scroll.set_offset(gpui_kit::point(to.x, y));
             window.refresh();
@@ -571,7 +586,36 @@ impl Root {
         } else {
             self.natasha_open = !self.natasha_open;
         }
+        self.natasha_came(cx);
         cx.notify();
+    }
+
+    /// 她那欄（那頁）看得到嗎
+    fn natasha_there(&self) -> bool {
+        self.section == Section::Natasha
+            || if self.in_lesson() {
+                self.classroom.ask_natasha
+            } else {
+                self.natasha_open
+            }
+    }
+
+    /// 他自己按開她那欄、點了她的輸入框：開始聽，不用再按一直聊。
+    /// 還原上次的畫面、下課她自己回來、跳去看舊對話都不走這裡
+    fn natasha_came(&mut self, cx: &mut Context<Self>) {
+        if self.natasha_there() && self.natasha.rec.is_none() {
+            self.natasha_open(cx);
+            self.chat_auto(With::Natasha, By::Open, cx);
+        }
+    }
+
+    /// 他按了放大、從 ⌘K 去她那頁：本來沒開著的才算打開她
+    pub(crate) fn natasha_go(&mut self, cx: &mut Context<Self>) {
+        let there = self.natasha_there();
+        self.natasha_zoom(cx);
+        if !there {
+            self.natasha_came(cx);
+        }
     }
 
     /// 開著這台電腦上的東西：她整欄不連後端（放大鈕不出）
@@ -822,7 +866,7 @@ impl Root {
                 None
             }
             Ok(v) => {
-                self.natasha.note = None;
+                self.natasha.unnote();
                 Some(v)
             }
         }
@@ -1101,6 +1145,12 @@ impl Root {
     /// 影音的「講解這句」：先暫停，不跟她的聲音疊在一起
     pub(crate) fn natasha_explain_line(&mut self, cx: &mut Context<Self>) {
         self.media_pause();
+        // 同一句還在等她開口：連按兩下（或 E 按著）不多問一次
+        let line = self.media_at().map(|(id, _, line)| (id, line));
+        if self.natasha.waiting() && line.is_some() && self.natasha.explaining == line {
+            return;
+        }
+        self.natasha.explaining = line;
         self.natasha_talk(cx);
         self.natasha_say(media::EXPLAIN_ASK.into(), cx);
     }
@@ -1120,37 +1170,25 @@ impl Root {
 
     /// 影片頁的「問這支影片」：打開右欄、游標放進輸入框；播到哪、那一段字幕由 [`Root::seeing`] 帶
     pub(crate) fn natasha_ask_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.natasha_focus(window, cx);
+        self.natasha_show();
+        let q = self.natasha_input(window, cx);
+        q.update(cx, |q, cx| q.focus(window, cx));
+        self.natasha_came(cx);
+        cx.notify();
     }
 
     /// 按鈕替他問一句之前（「講解這句」「請 Natasha 講」…）：打開右欄，也開始一直聊，她講完直接開口就好，不用再按一次。
-    /// 打字送出、整理重點不走這裡，不會開麥克風
+    /// 整理重點不走這裡，不會開麥克風
     fn natasha_talk(&mut self, cx: &mut Context<Self>) {
         self.natasha_show();
         self.natasha_open(cx);
-        self.chat_start(With::Natasha, cx);
-        // 暫停在另一段的：這一句就換到這一段接著聽
-        if let Some(c) = &mut self.natasha.chat {
-            c.ask = true;
-        }
+        self.chat_auto(With::Natasha, By::Button, cx);
     }
 
     /// 選了字按「講解」：直接問這一句
     pub(crate) fn natasha_ask(&mut self, text: String, cx: &mut Context<Self>) {
         self.natasha_talk(cx);
         self.natasha_say(text, cx);
-    }
-
-    /// 接在輸入框原本的字後面，下次畫的時候放進去
-    pub(crate) fn natasha_type(&mut self, text: String) {
-        self.natasha.unsaid.get_or_insert_default().push_str(&text);
-    }
-
-    pub(crate) fn natasha_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.natasha_show();
-        let q = self.natasha_input(window, cx);
-        q.update(cx, |q, cx| q.focus(window, cx));
-        cx.notify();
     }
 
     /// 影片頁的「整理重點」：整份字幕給她，寫好存成這支的重點（不念出來）
@@ -1184,8 +1222,9 @@ impl Root {
     }
 
     /// 自己打的、說的一句：附著的圖跟著送（講解、整理重點那些鈕走 [`Self::natasha_say`]，不帶圖）。
-    /// 沒送的回 false，打的字留在輸入框。`spoken`：用講的、等著聽，她先回一句短的
-    fn natasha_tell(&mut self, text: String, spoken: bool, cx: &mut Context<Self>) -> bool {
+    /// 沒送的回 false，打的字留在輸入框。`spoken`：用講的、等著聽，她先回一句短的。
+    /// 送得出去就一起開始一直聊（`by`：打字、講的還是點現成的那句）
+    fn natasha_tell(&mut self, text: String, spoken: bool, by: By, cx: &mut Context<Self>) -> bool {
         if self.natasha_api().is_none() {
             return false;
         }
@@ -1214,6 +1253,7 @@ impl Root {
             }
             return false;
         }
+        self.chat_auto(With::Natasha, by, cx);
         let shots = std::mem::take(&mut self.natasha.shots);
         let seeing = self.seeing(cx);
         self.natasha_say_with(text, seeing, shots, spoken, None, cx);
@@ -1390,7 +1430,7 @@ impl Root {
         if let Some(s) = n.speaker.as_ref().filter(|_| n.elsewhere()) {
             s.pause(false);
         }
-        n.note = None;
+        n.unnote();
         n.unsent.clear();
         n.temp += 1;
         // 先看得到自己說的；送到了換成後端給的 id，沒送到留著給「再送一次」
@@ -2122,7 +2162,7 @@ impl Root {
 
     /// 聽寫到的一句：送出；圖還在縮、沒送就留到輸入框，不用再說一次
     pub(crate) fn natasha_heard(&mut self, text: String, cx: &mut Context<Self>) {
-        if !self.natasha_tell(text.clone(), theme::look().voice, cx) {
+        if !self.natasha_tell(text.clone(), theme::look().voice, By::Button, cx) {
             self.natasha.unsaid = Some(text);
         }
     }
@@ -2381,7 +2421,7 @@ impl Root {
             } = ev
             {
                 let text = q.read(cx).value().to_string();
-                if root.natasha_tell(text, false, cx) {
+                if root.natasha_tell(text, false, By::Type, cx) {
                     q.update(cx, |s, cx| s.set_value("", window, cx));
                 }
             }
@@ -2410,7 +2450,7 @@ impl Root {
     fn natasha_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(q) = self.natasha.input.clone() {
             let text = q.read(cx).value().to_string();
-            if self.natasha_tell(text, false, cx) {
+            if self.natasha_tell(text, false, By::Type, cx) {
                 q.update(cx, |s, cx| s.set_value("", window, cx));
             }
         }
@@ -2511,6 +2551,16 @@ impl Root {
         });
         let said = self.natasha_reading();
         let (follow, scroll) = (!self.natasha.away, &self.natasha.scroll);
+        let written = self.natasha.lines.lines().len();
+        // 在念的是最後這則（或還在寫的）就連那句一起顧；在重念以前那則，畫面留在那則
+        let newest = if self.natasha.partial.is_empty() {
+            written.saturating_sub(1)
+        } else {
+            written
+        };
+        if follow && said.is_none() {
+            keep_up(None, scroll.clone(), window);
+        }
         // src 是 None：你自己打的，網址照樣點得開；其他誰寫的都只開出處裡有的
         // 還沒說過話：列幾句可以直接點。還在讀、讀不到時不列：點了會接在還沒拿到的那串後面
         let mut starts = (self.natasha.lines.lines().is_empty() && self.natasha.note.is_none())
@@ -2522,13 +2572,12 @@ impl Root {
                         .border_1()
                         .border_color(rgb(t.line))
                         .on_click(cx.listener(move |r, _, _, cx| {
-                            r.natasha_tell(q.into(), false, cx);
+                            r.natasha_tell(q.into(), false, By::Button, cx);
                         }))
                 };
                 (div().flex().flex_col().items_center().gap(px(6.)))
                     .children(starts.iter().copied().enumerate().map(one))
             });
-        let written = self.natasha.lines.lines().len();
         // 換頁接著聊：每段開頭那條先畫好（下面的 bubble 一直借著 cx）
         let mut heads: Vec<(usize, AnyElement)> = (self.natasha.lines.parts().iter().enumerate())
             .filter_map(|(p, part)| Some((part.from, self.natasha_part(p, part, t, cx)?)))
@@ -2557,12 +2606,12 @@ impl Root {
                 let me = me.clone();
                 let said = said.as_ref().filter(|(line, _)| *line == i);
                 let said = said.map(|(_, at)| at.clone());
-                let from = said.as_ref().filter(|_| writing && follow);
+                let from = said.as_ref().filter(|_| i == newest && follow);
                 let from = from.map(|at| at.start);
                 let md = said_view(("natasha-md", i), body, said, t.accent, follow, window, cx);
                 let scroll = scroll.clone();
                 if let Some(from) = from {
-                    keep_up(md.clone(), from, scroll.clone(), window);
+                    keep_up(Some((md.clone(), from)), scroll.clone(), window);
                 }
                 let text = TextView::new(&md)
                     .selectable(true)
@@ -2703,7 +2752,7 @@ impl Root {
             );
         }
         let below = n.scroll.max_offset().y + n.scroll.offset().y;
-        let newest = (n.away && below > px(120.)).then(|| {
+        let newest = (n.away && below > px(24.)).then(|| {
             div()
                 .absolute()
                 .bottom(px(8.))
@@ -2898,6 +2947,17 @@ impl Root {
         }
     }
 
+    /// 自己捲回最下面了：接著照常跟著新的字捲。在重念以前那則時不算（見 [`Self::natasha_newest`]）
+    fn natasha_back(&mut self) {
+        let last = self.natasha.lines.lines().len().saturating_sub(1);
+        let n = &self.natasha;
+        let below = n.scroll.max_offset().y + n.scroll.offset().y;
+        let lit = n.goto.is_some_and(|(_, at)| at.elapsed() < GOTO_LIT);
+        if n.away && below < px(2.) && !lit {
+            self.natasha.away = self.natasha_reading().is_some_and(|(line, _)| line < last);
+        }
+    }
+
     /// 往上翻舊話時按「到最新」：回到最下面，接著照常跟著新的字捲。
     /// 正在重念以前那則時只到最下面，不跟：跟了會馬上被拉回那則
     fn natasha_newest(&mut self, cx: &mut Context<Self>) {
@@ -2964,6 +3024,7 @@ impl Root {
         if let Some(s) = &self.natasha.stage {
             s.visible(true);
         }
+        self.natasha_back();
         let big = w >= stage::BESIDE_W;
         let figure = self.natasha_figure(t, window);
         let input = self.natasha_input(window, cx);
@@ -2996,18 +3057,16 @@ impl Root {
         // 有字、有圖是送出，空的是一直聊
         let send =
             !input.read(cx).value().trim().is_empty() || !n.shots.is_empty() || n.fitting > 0;
-        let chat_bar = self.chat_bar(With::Natasha, t, cx);
-        let chatting = chat_bar.is_some();
-        let composer = composer(focused, t)
-            .mx(px(12.))
-            .mb(px(14.))
+        let bar = self.chat_bar(With::Natasha, t, cx);
+        let chatting = bar.is_some();
+        let row = composer_row()
             // 點輸入框、按住說話不清掉 Wiki 頁上選的字：下一句要帶
             .when(self.section == Section::Wiki, |d| {
                 d.keep_text_selection("natasha-composer")
             })
             // 公司版不能附圖：按錯一次，公司的截圖就送出去了
             .when(!cfg!(nook_public), |d| {
-                d.children((!chatting).then(|| {
+                d.child(
                     Button::new("natasha-attach")
                         .ghost()
                         .small()
@@ -3015,37 +3074,48 @@ impl Root {
                         .size(px(32.))
                         .icon(IconName::Plus)
                         .tooltip("附圖（也可以直接貼上截圖）")
-                        .on_click(cx.listener(|r, _, _, cx| r.natasha_pick(cx)))
-                }))
+                        .on_click(cx.listener(|r, _, _, cx| r.natasha_pick(cx))),
+                )
             })
-            .children(chat_bar)
-            .when(!chatting, |d| {
-                d.child(div().flex_1().min_w_0().child({
-                    let me = cx.entity().downgrade();
-                    Input::new(&input)
-                        .appearance(false)
-                        .on_paste(move |item, _, cx| {
-                            let raw = picture::pasted(item);
-                            if cfg!(nook_public) || raw.is_empty() {
-                                return false;
-                            }
-                            let _ = me.update(cx, |r, cx| r.natasha_attach(raw, cx));
-                            true
-                        })
-                }))
-                .child(talk)
-                .child(
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    // 點輸入框就算打開她：開始聽
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|r, _, _, cx| r.natasha_came(cx)),
+                    )
+                    .child({
+                        let me = cx.entity().downgrade();
+                        Input::new(&input)
+                            .appearance(false)
+                            .on_paste(move |item, _, cx| {
+                                let raw = picture::pasted(item);
+                                if cfg!(nook_public) || raw.is_empty() {
+                                    return false;
+                                }
+                                let _ = me.update(cx, |r, cx| r.natasha_attach(raw, cx));
+                                true
+                            })
+                    }),
+            )
+            // 在聊的時候本來就在聽，不用說話鍵和一直聊；有字才出送出
+            .when(!chatting, |d| d.child(talk))
+            .when(!chatting || send, |d| {
+                d.child(
                     composer_go("natasha-send", send, With::Natasha)
                         .disabled(n.hearing)
                         .on_click(cx.listener(move |r, _, window, cx| {
                             if send {
                                 r.natasha_send(window, cx)
                             } else {
-                                r.chat_start(With::Natasha, cx)
+                                r.chat_press(With::Natasha, cx)
                             }
                         })),
                 )
             });
+        let composer = composer(focused, bar, row, t).mx(px(12.)).mb(px(14.));
         let shots = (!n.shots.is_empty()).then(|| {
             div()
                 .flex_none()

@@ -12,6 +12,7 @@ use nook_core::api::Client;
 use nook_core::chat::stay::{self, Move, Place, Stay};
 use nook_core::chat::turns::{self, Act, Turns};
 use nook_core::chat::{go_on_only, hold_only, Hers, Live, Said, Slips};
+use nook_core::open_mic::{self, By, Now, Start, BUSY};
 use serde_json::{json, Value};
 
 use crate::natasha::samples;
@@ -378,6 +379,46 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_holdOnly<'l>(
         } else {
             JNI_FALSE
         })
+    })
+}
+
+/// 一直聊要不要自己開始（[`nook_core::open_mic`]）：`by` 是 talk、button、type、open，其他當作不是他按的。
+/// 回 "yes" 開；空的不開；其他是不開、要說給他看的那句
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_talkStart<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    by: JString<'l>,
+    never: jboolean,
+    ended: jboolean,
+    voice: jboolean,
+    busy: jboolean,
+    playing: jboolean,
+    other: jboolean,
+) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let by = match string(env, &by)?.as_str() {
+            "talk" => By::Talk,
+            "button" | "say" => By::Button,
+            "type" => By::Type,
+            "open" => By::Open,
+            _ => By::Own,
+        };
+        let now = Now {
+            never: never != 0,
+            ended: ended != 0,
+            voice: voice != 0,
+            busy: busy != 0,
+            playing: playing != 0,
+            other: other != 0,
+        };
+        let say = match open_mic::start(by, now) {
+            Start::Yes => "yes",
+            Start::No => "",
+            Start::Busy => BUSY,
+        };
+        Ok(env.new_string(say)?.into_raw())
     })
 }
 

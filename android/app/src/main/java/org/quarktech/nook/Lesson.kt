@@ -14,6 +14,7 @@ import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
@@ -114,6 +115,13 @@ internal class Lesson(private val act: NookActivity) {
     private var handDrawn = ""
     /** 上次畫了幾題、最後一題寫到哪（要不要跟著捲） */
     private var handAsks = 0
+    /** 舉手的回答跟到最下面：他問了一題起，自己捲走就不跟，捲回最下面又跟 */
+    private var handFollow = false
+    private var handTouch = false
+    /** 正在念的那句在哪個字框的第幾個字 */
+    private var markedAt: Pair<android.widget.TextView, Int>? = null
+    /** 他自己按「上課」進來的：課拿到了就開始聽 */
+    private var hearNext = false
     private var handWords: String? = null
     /** 老師正在寫的那題：等的那一行，或寫到哪的字；只換它，不整塊重畫 */
     private var handLive: ((JSONObject) -> Unit)? = null
@@ -187,7 +195,7 @@ internal class Lesson(private val act: NookActivity) {
     }
     private fun quiet(vararg rs: Runnable) = rs.forEach(act.ui::removeCallbacks)
 
-    fun open(id: String) { begin(id); act.render(); load() }
+    fun open(id: String) { begin(id); hearNext = true; act.render(); load() }
 
     /** Activity 重建（摺疊換螢幕）：Rust 那邊還在就接著上，不在就重拿（進度在後端）。cold：關掉再開，老師先停著，按「繼續講」才念 */
     fun restore(id: String, cold: Boolean) {
@@ -204,7 +212,7 @@ internal class Lesson(private val act: NookActivity) {
         return if (v.optBoolean("paused")) v else NativeNook.lessonDo("pause", 0)?.let(::JSONObject) ?: v
     }
 
-    private fun begin(id: String?) { act.teacherOff(null); epoch++; hears++; film?.dismiss(); quiet(save, again, poll, talk, handTick, handLoop); hush(); handStepped = 0; rec?.stop(true); rec = null; hearing = false; mute = null; wait = false; resume = false; spots.clear(); askRich.clear(); marked = null; still = false; tutor = id; j = null; note = null; pic = null; deep = null; spin = null; askPics.clear(); drawnAt = -1; answer.clear(); hushed = false; handNote = null; handPlugged = null; handQ?.setText("") }
+    private fun begin(id: String?) { act.teacherOff(null); epoch++; hears++; film?.dismiss(); quiet(save, again, poll, talk, handTick, handLoop); hush(); handStepped = 0; rec?.stop(true); rec = null; hearing = false; mute = null; wait = false; resume = false; spots.clear(); askRich.clear(); marked = null; handFollow = false; hearNext = false; still = false; tutor = id; j = null; note = null; pic = null; deep = null; spin = null; askPics.clear(); drawnAt = -1; answer.clear(); hushed = false; handNote = null; handPlugged = null; handQ?.setText("") }
 
     fun close() {
         begin(null)
@@ -254,6 +262,8 @@ internal class Lesson(private val act: NookActivity) {
             pic = null; deep = null; spin = null; drawnAt = -1
             // 接回來的這堂已經沒了：回課表
             if (still && it.optBoolean("gone")) { close(); act.toast("上次那堂課打不開了：${it.optString("error")}") } else take(stay(it))
+            // 課自己換節、還原畫面的不算他按的；人已經不在這頁就不開
+            if (hearNext) { hearNext = false; if (front && act.tab == 6) act.opening(true) }
         }
     }
 
@@ -402,7 +412,9 @@ internal class Lesson(private val act: NookActivity) {
         if (now == marked) return
         marked?.let { (id, _, _) -> askRich[id]?.let { (s, r) -> r.mark(s, 0, 0) } }
         marked = now
-        val (v, at) = now?.let { (id, from, to) -> askRich[id]?.let { (s, r) -> r.mark(s, from, to) } } ?: return
+        markedAt = now?.let { (id, from, to) -> askRich[id]?.let { (s, r) -> r.mark(s, from, to) } }
+        if (handFollow) return handAim()
+        val (v, at) = markedAt ?: return
         val m = main ?: return
         // 看得到舉手那塊才跟著捲；自己往上看黑板了不拉回來
         val b = handBox ?: return
@@ -413,6 +425,27 @@ internal class Lesson(private val act: NookActivity) {
             val q = Rect(0, l.getLineTop(row), 1, l.getLineBottom(row)).also { it.offset(0, v.totalPaddingTop) }
             runCatching { m.offsetDescendantRectToMyCoords(b, box); m.offsetDescendantRectToMyCoords(v, q) }.onFailure { return@post }
             if (box.top < m.scrollY + m.height && q.bottom > m.scrollY + m.height) m.smoothScrollTo(0, q.top - m.height / 3)
+        }
+    }
+
+    /** 問了之後該停在哪（同 Natasha 的 natAim）：盡量看到舉手那塊的最下面，正在念的那句不捲出去；自己捲走了不拉 */
+    private fun handAim() {
+        val m = main ?: return
+        if (!handFollow) return
+        m.post {
+            val area = handBox?.parent as? View
+            if (!handFollow || main !== m || area?.isAttachedToWindow != true) return@post
+            val box = Rect(0, 0, 1, area.height)
+            val said = markedAt?.takeIf { marked != null }?.let { (v, at) ->
+                v.layout?.takeIf { v.isAttachedToWindow && at <= v.length() }?.let { l ->
+                    val row = l.getLineForOffset(at)
+                    v to Rect(0, l.getLineTop(row), 1, l.getLineBottom(row)).also { it.offset(0, v.totalPaddingTop) }
+                }
+            }
+            runCatching { m.offsetDescendantRectToMyCoords(area, box); said?.let { (v, r) -> m.offsetDescendantRectToMyCoords(v, r) } }.onFailure { return@post }
+            val end = (box.bottom + dp(12) - m.height).coerceIn(0, maxOf(0, m.getChildAt(0).height - m.height))
+            val top = maxOf(0, said?.second?.let { minOf(end, it.top - dp(12)) } ?: end)
+            if (top > m.scrollY || said?.second?.let { it.top < m.scrollY } == true) { handTouch = false; m.scrollTo(0, top) }
         }
     }
 
@@ -457,6 +490,10 @@ internal class Lesson(private val act: NookActivity) {
 
     // ---- 一直聊（同 Natasha，NookActivity 的 chat*） ----
 
+    /** 這張有舉手那一列 */
+    internal val canAsk get() = shown && j?.has("hand") == true
+    /** 按著說話、在聽寫 */
+    internal val taping get() = rec != null || hearing
     /** 2 在念（講課、回答）、1 在想；麥克風那條執行緒也問 */
     internal fun hers() = if (loud || lecturing && !wait) 2 else if (asking) 1 else 0
     /** 老師已經寫出字了 */
@@ -488,11 +525,15 @@ internal class Lesson(private val act: NookActivity) {
         return waited || paused
     }
 
-    /** 他打的、說的一句，回有沒有收下。「等一下」「繼續」只管停和接著講 */
-    internal fun say(q: String, spoken: Boolean, over: Boolean): Boolean {
+    /** 他打的、說的一句，回有沒有收下。「等一下」「繼續」只管停和接著講；其他的問出去就開始一直聊（by 同 Natasha 的 natTell） */
+    internal fun say(q: String, spoken: Boolean, over: Boolean, by: String = "type"): Boolean {
         if (NativeNook.holdOnly(q)) { holdOn(); return true }
         if (NativeNook.goOnOnly(q) && goOn()) return true
-        return ask(q, spoken, over)
+        if (act.teacherChatting && spoken) return ask(q, spoken, over) // 聊天裡講的一句
+        if (q.isBlank() || j?.has("hand") != true) return false
+        var ok = false
+        act.chatAsk(true, by) { ok = ask(q, spoken || by == "say" && act.teacherChatting, over) }
+        return ok
     }
 
     /** 換他說：課和回答都停下來，寫到一半的叫後端停 */
@@ -552,6 +593,8 @@ internal class Lesson(private val act: NookActivity) {
         if (rec?.free == true) return micUp(false) // 再按一下：現在就送
         if (rec != null || j?.has("hand") != true) return
         if (!act.micReady()) return act.toast(MIC_ASK)
+        act.micBusy() // 同 Natasha：自己的麥克風開之前先看
+        act.chatAgainOk()
         act.talkTo(true) // 這句是問老師的，不要 Natasha 也聽到
         cutIn() // 老師先停，才不會錄進去
         tell(null)
@@ -577,7 +620,7 @@ internal class Lesson(private val act: NookActivity) {
         val (n, at) = epoch to drawnAt
         val h = ++hears
         act.load.execute { // 不排在 net：存進度、翻頁卡住時照樣聽得到
-            val v = r.stop(cancel)?.let { JSONObject(NativeNook.natashaListen(it)) }
+            val v = r.stop(cancel).also { act.micShut = SystemClock.uptimeMillis() }?.let { JSONObject(NativeNook.natashaListen(it)) }
             act.ui.post {
                 if (act.isDestroyed || n != epoch || h != hears) return@post
                 hearing = false
@@ -589,7 +632,7 @@ internal class Lesson(private val act: NookActivity) {
                     v.has("error") -> tell(v.optString("error"))
                     at != drawnAt -> tell(MOVED)
                     // 按下說話時該打斷的已經打斷了：老師還在想上一題就排在後面
-                    else -> v.optString("text").let { if (!say(it, act.look.getBoolean("voice"), false)) unsaid(it) }
+                    else -> v.optString("text").let { if (!say(it, act.look.getBoolean("voice"), false, "say")) unsaid(it) }
                 }
             }
         }
@@ -672,7 +715,6 @@ internal class Lesson(private val act: NookActivity) {
     /** 問老師的那一列，跟 Natasha 同一條（act.composer）：打字、說話、送出或一直聊。輸入框只建一次，重畫時打到一半的字還在 */
     private fun askRow(): View {
         val q = handQ ?: EditText(act).apply {
-            hint = "看不懂哪裡？直接問老師"
             imeOptions = EditorInfo.IME_ACTION_SEND or EditorInfo.IME_FLAG_NO_EXTRACT_UI
             isSingleLine = true
             background = null
@@ -683,6 +725,7 @@ internal class Lesson(private val act: NookActivity) {
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) = Unit
                 override fun afterTextChanged(s: android.text.Editable?) = goIcon()
             })
+            act.tapOpens(this, true)
         }.also { handQ = it }
         (q.parent as? ViewGroup)?.removeView(q)
         val mic = act.micKey("").apply {
@@ -690,10 +733,10 @@ internal class Lesson(private val act: NookActivity) {
             act.onHold(this, ::micDown, { c -> if (rec != null && c != recCancel) { recCancel = c; drawMic() } }, ::micTap) { micUp(it || recCancel) }
         }
         handMic = mic
-        val go = act.goKey { send -> if (send) askTyped() else act.chatStart(true) }.also { handGo = it }
+        val go = act.goKey { send -> if (send) askTyped() else act.chatKey(true) }.also { handGo = it }
         return box(4).apply {
             handTip = LinearLayout(act).apply { gravity = Gravity.CENTER_VERTICAL }.also(::addView)
-            addView(act.composer(true, q, mic, go))
+            addView(act.composer(true, q, "看不懂哪裡？直接問老師", mic, go))
             goIcon(); tipFill(); drawMic()
         }
     }
@@ -726,13 +769,11 @@ internal class Lesson(private val act: NookActivity) {
         val grew = wrote != null && wrote != handWords
         if (seen == handDrawn && !grew) return
         // 剛送出就捲到那題；答案越寫越長，正看著底下就跟著捲，自己往上看黑板了就不拉回來
-        val m = main
-        val end = m?.let { it.getChildAt(0).height - it.height } ?: 0
-        val follow = handDrawn.isNotEmpty() && (asks.size > handAsks && asking || end > 0 && m!!.scrollY >= end - dp(40) && asks.lastOrNull()?.optString("words") != handWords)
+        val end = main?.let { it.getChildAt(0).height - it.height } ?: 0
+        if (handDrawn.isNotEmpty() && (asks.size > handAsks && asking || end > 0 && main!!.scrollY >= end - dp(40) && asks.lastOrNull()?.optString("words") != handWords)) handFollow = true
         val same = seen == handDrawn
         handDrawn = seen; handAsks = asks.size; handWords = asks.lastOrNull()?.optString("words")
-        if (follow) b.post { m?.let { it.scrollTo(0, it.getChildAt(0).height) } }
-        handLive?.takeIf { same && live != null }?.let { it(live!!); return answerMark() }
+        handLive?.takeIf { same && live != null }?.let { it(live!!); answerMark(); return handAim() }
         b.removeAllViews(); handLive = null; askRich.clear(); marked = null
         b.addView(LinearLayout(act).apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -764,9 +805,9 @@ internal class Lesson(private val act: NookActivity) {
         // 內螢幕就排在輸入框上面（老師旁邊）
         val at = handMore?.also { it.removeAllViews() } ?: b
         if (more.isNotEmpty()) at.addView(act.sideRow(more.map { q ->
-            act.soft(q) { act.chatStart(true); ask(q) } // 同 Natasha 那些按鈕：問出去就開始一直聊
+            act.soft(q) { act.chatAsk(true, "button") { ask(q) } } // 同 Natasha 那些按鈕：問出去就開始一直聊
         }, 0, 8))
-        answerMark()
+        answerMark(); handAim()
     }
 
     /** 字幕：換到新的一句就用老師的聲音念（設定「念出來」關了、這堂念不出來就不念），念完（沒念就照字數）換下一句，只換那一行 */
@@ -866,7 +907,7 @@ internal class Lesson(private val act: NookActivity) {
         if (fresh && spin?.second == null) spin = null
         if (fresh) askPics.clear()
         drawnAt = at; main = null; words = null; ctl = null; handBox = null; answerBox = null; handGo = null; handMic = null; handTip = null; askRich.clear(); marked = null
-        if (fresh) { if (answering) hush(); wait = false; resume = false; handNote = null }
+        if (fresh) { if (answering) hush(); handFollow = false; wait = false; resume = false; handNote = null }
         if (rec != null) act.ui.post { micSeen() } // 這張沒有舉手區就關
         h.removeAllViews()
         val head = top(v)
@@ -907,11 +948,21 @@ internal class Lesson(private val act: NookActivity) {
         val turn = bar(v)
         // 打字時地方小：人先讓開，外螢幕連講解的鈕、分段列也讓開
         act.kbHide = listOfNotNull(f, low.takeIf { !act.wide }, turn.takeIf { !act.wide })
-        h.addView(act.besideFigure(act.scrollPage(head, body).also { main = it }, low, f, act.wide, ask.takeIf { act.wide }), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        h.addView(act.besideFigure(act.scrollPage(head, body).also(::handWatch), low, f, act.wide, ask.takeIf { act.wide }), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         if (!act.wide) ask?.let { h.addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), dp(8), dp(12), dp(4)) }) }
         h.addView(turn)
         h.post { main?.scrollTo(0, keep) }
         tick()
+    }
+
+    /** 變高變矮（念稿列、提示、鍵盤、答案變長）就重算該停在哪；手指捲過才算他自己捲走 */
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private fun handWatch(m: ScrollView) {
+        main = m
+        val fit = View.OnLayoutChangeListener { _, _, t, _, b, _, ot, _, ob -> if (b - t != ob - ot) handAim() }
+        m.addOnLayoutChangeListener(fit); m.getChildAt(0).addOnLayoutChangeListener(fit)
+        m.setOnTouchListener { _, e -> if (e.actionMasked == MotionEvent.ACTION_MOVE) handTouch = true; false }
+        m.setOnScrollChangeListener { _, _, y, _, _ -> if (handTouch) handFollow = marked == null && handAsks > 0 && y + m.height >= m.getChildAt(0).height - dp(24) }
     }
 
     /** 右下角的老師；Natasha 出來時讓給她（同電腦版，一次只畫一個） */
@@ -961,7 +1012,7 @@ internal class Lesson(private val act: NookActivity) {
     ).apply {
         setPadding(dp(4), 0, dp(16), 0)
         // 上課問 Natasha：哪一張、講到第幾句由 Rust 帶（同電腦版打開 Natasha 欄）；老師先停
-        if (v != null) addView(act.iconButton(R.drawable.ic_message_circle, "問 Natasha") { hold(); act.natGo() })
+        if (v != null) addView(act.iconButton(R.drawable.ic_message_circle, "問 Natasha") { act.opening(false) { hold(); act.natGo() } })
         val s = v?.optJSONObject("study") ?: return@apply
         addView(text(s.optString("head"), 13f, col(R.color.accent)))
         if (act.roomW < 800) return@apply

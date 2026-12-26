@@ -666,7 +666,7 @@ impl Root {
             || m.control
             || m.platform
             || m.alt
-            || window.context_stack().iter().any(|c| c.contains("Input"))
+            || crate::ui::typing(window)
         {
             return;
         }

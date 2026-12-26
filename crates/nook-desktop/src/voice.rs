@@ -38,6 +38,13 @@ pub fn away(cx: &gpui_kit::App) -> bool {
         && common_voice_cpal::mic::fake_mic().is_none()
 }
 
+/// 測試不開真的麥克風：debug build 帶 `NOOK_SILENT` 又沒給聲音檔，就不自己開始聽
+pub fn no_mic() -> bool {
+    cfg!(debug_assertions)
+        && std::env::var_os("NOOK_SILENT").is_some()
+        && common_voice_cpal::mic::fake_mic().is_none()
+}
+
 /// 念稿。測試用：debug build 帶 `NOOK_SILENT` 不開喇叭，照時間把聲音丟掉
 pub fn speaker(api: Arc<Client>) -> Speaker {
     let silent = cfg!(debug_assertions) && std::env::var_os("NOOK_SILENT").is_some();

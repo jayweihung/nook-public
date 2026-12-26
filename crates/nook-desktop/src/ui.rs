@@ -142,6 +142,24 @@ pub fn chip(
     }
 }
 
+/// 輸入框有焦點：單一個字母的快捷鍵不算，字照打
+pub fn typing(window: &Window) -> bool {
+    window.context_stack().iter().any(|c| c.contains("Input"))
+}
+
+/// 鈕上寫的快捷鍵
+pub fn key(k: &'static str, t: &Tokens) -> Div {
+    div()
+        .flex_none()
+        .px(px(4.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(t.line))
+        .text_size(tx(11.))
+        .text_color(rgb(t.muted))
+        .child(k)
+}
+
 /// 一段的小標題
 pub fn heading(s: impl Into<SharedString>) -> Div {
     div()

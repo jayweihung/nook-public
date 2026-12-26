@@ -1647,13 +1647,13 @@ impl Root {
         };
     }
 
-    /// 影音頁有開一集時的鍵：空白播放／暫停、←→ 上一句／下一句（沒逐字稿跳 5 秒）、R 重聽這句、1／2／3 倍速、L 單句循環、A／B 循環起訖、Esc 不循環、P 跟讀（每句停）、N／D／C 一般／聽寫／填空、T 中譯全開／全關、M 聽力教材。
+    /// 影音頁有開一集時的鍵：空白播放／暫停、←→ 上一句／下一句（沒逐字稿跳 5 秒）、R 重聽這句、1／2／3 倍速、L 單句循環、A／B 循環起訖、Esc 不循環、P 跟讀（每句停）、N／D／C 一般／聽寫／填空、T 中譯全開／全關、M 聽力教材、E 請 Natasha 講解這句。
     /// 輸入框有焦點（聽寫、填空、Natasha）時都不算，字照打（同網頁）
     pub(crate) fn media_key(&mut self, ev: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
         if self.section != Section::Media
             || self.media.player.is_none()
             || ev.keystroke.modifiers.modified()
-            || window.context_stack().iter().any(|c| c.contains("Input"))
+            || crate::ui::typing(window)
         {
             return;
         }
@@ -1686,6 +1686,8 @@ impl Root {
             "t" => self.toggle_zh_all(),
             "m" => self.toggle_study(),
             "p" => self.toggle_shadow(),
+            // 沒逐字稿的她也不知道在講什麼，同那顆鈕
+            "e" if !p.cues.is_empty() => self.natasha_explain_line(cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -2641,7 +2643,8 @@ impl Root {
                         .small()
                         .icon(Lucide::MessageCircle)
                         .label("講解這句")
-                        .tooltip("先暫停，請 Natasha 講正在播的這句")
+                        .child(ui::key("E", t))
+                        .tooltip("先暫停，請 Natasha 講正在播的這句（E）")
                         .on_click(cx.listener(|r, _, _, cx| r.natasha_explain_line(cx))),
                 )
             })
@@ -2770,7 +2773,7 @@ impl Root {
                     .flex_none()
                     .text_size(tx(12.))
                     .text_color(rgb(t.muted))
-                    .child("空白 播放／暫停 · ←→ 上一句／下一句 · R 重聽這句 · L 單句循環 · A／B 區段循環 · P 跟讀（每句停） · 1 2 3 倍速 · N／D／C 一般／聽寫／填空 · T 中譯 · M 聽力教材 · 拖過去選字，⌘C／Ctrl+C 複製"),
+                    .child("空白 播放／暫停 · ←→ 上一句／下一句 · R 重聽這句 · L 單句循環 · A／B 區段循環 · P 跟讀（每句停） · 1 2 3 倍速 · N／D／C 一般／聽寫／填空 · T 中譯 · M 聽力教材 · E 講解這句 · 拖過去選字，⌘C／Ctrl+C 複製"),
             )
             .into_any_element()
     }

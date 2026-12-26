@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use gpui_kit::Context;
 use nook_core::natasha::{Line, Live};
+use nook_core::open_mic::By;
 
 use super::{chat::With, prep_secs};
 use crate::{Root, Section};
@@ -15,7 +16,7 @@ impl Root {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let mut last = [const { String::new() }; 4];
+            let mut last = [const { String::new() }; 5];
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(40))
@@ -26,6 +27,7 @@ impl Root {
                         r.trace_hand(),
                         r.trace_barge(With::Natasha),
                         r.trace_barge(With::Teacher),
+                        r.trace_below(),
                     ]
                 }) else {
                     return;
@@ -49,14 +51,19 @@ impl Root {
             "ask" => {
                 self.natasha_show();
                 self.natasha_open(cx);
-                self.natasha_say(arg.to_owned(), cx);
+                self.natasha_tell(arg.to_owned(), false, By::Type, cx);
+            }
+            // 他自己按開她那欄（上課、放大也是同一支）
+            "open" => {
+                self.natasha_open = false;
+                self.natasha_toggle(cx);
             }
             // 選了對話裡的字按「講解」
             "pick" => self.natasha_ask(arg.to_owned(), cx),
             "talk" => self.natasha_talk_down(cx),
             "talk-go" => self.natasha_talk_go(cx),
-            "chat" => self.chat_start(With::Natasha, cx),
-            "chat-end" => self.chat_end(With::Natasha, None, cx),
+            "chat" => self.chat_press(With::Natasha, cx),
+            "chat-end" => self.chat_stop(With::Natasha, cx),
             "book" => self.natasha_explain_book("測試的一段".into(), cx),
             "line" => self.natasha_explain_line(cx),
             "three" => {
@@ -77,12 +84,16 @@ impl Root {
                 }
             }
             "wiki-page" => self.go(Section::Wiki, cx),
-            "seat" => drop(self.hand_tell(arg.to_owned(), false, true, cx)),
+            // 教室首頁按「上課」
+            "enter" => self.enter_seat(arg.to_owned(), cx),
+            "seat" => drop(self.hand_tell(arg.to_owned(), false, true, By::Type, cx)),
             "seat-more" => self.hand_ask(arg.to_owned(), cx),
             "seat-talk" => self.hand_talk_down(cx),
             "seat-talk-go" => self.hand_talk_go(cx),
-            "seat-chat" => self.chat_start(With::Teacher, cx),
-            "seat-chat-end" => self.chat_end(With::Teacher, None, cx),
+            "seat-chat" => self.chat_press(With::Teacher, cx),
+            "seat-chat-end" => self.chat_stop(With::Teacher, cx),
+            // 暫停時換了耳機：麥克風本來就關著，聊天還留著
+            "swap" => crate::voice::unplug(),
             // 耳機拔了：真的麥克風會停，聊天跟著結束
             "unplug" => {
                 crate::voice::unplug();
@@ -92,6 +103,13 @@ impl Root {
             }
             _ => eprintln!("TRACE 不認得 do:{what}"),
         }
+    }
+
+    /// 她那欄最下面還有多少沒看到（#1260：念完了卻停在半路，結尾看不到）
+    fn trace_below(&self) -> String {
+        let s = &self.natasha.scroll;
+        let below = f32::from(s.max_offset().y + s.offset().y).round();
+        format!("捲 她 下面={below} 自己捲走={}", self.natasha.away)
     }
 
     fn trace_hers(&self) -> String {

@@ -31,6 +31,7 @@ pub mod math;
 pub mod media;
 pub mod natasha;
 pub mod netlist;
+pub mod open_mic;
 pub mod picture;
 pub mod place;
 pub mod play;

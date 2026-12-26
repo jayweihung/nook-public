@@ -273,7 +273,7 @@ impl Root {
         self.palette_close(window, cx);
         match pick.go {
             Go::Page(s) => self.go(s, cx),
-            Go::Natasha => self.natasha_zoom(cx),
+            Go::Natasha => self.natasha_go(cx),
             Go::NatashaSide => self.natasha_toggle(cx),
             Go::Zoom(n) => self.set_look(
                 |l| {

@@ -1,12 +1,11 @@
-//! 選好一段字放開後，旁邊跳出的小鈕：請 Natasha 講解、拿這段去問她。
+//! 選好一段字放開後，旁邊跳出的小鈕：請 Natasha 講解（也可以按 E）。講完直接開口問就好。
 //! Wiki 內文、她的回答、聽力教材的文法說明用（按下時叫 [`Root::ask_pick_down`]）；閱讀器裡的書自己有一排。
 
-use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::{ElementExt as _, TextSelection};
 use gpui_kit::component::{button::*, Sizable as _};
 use gpui_kit::{
-    anchored, canvas, deferred, div, point, prelude::*, rgb, Context, DispatchPhase, MouseButton,
-    MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Window,
+    anchored, canvas, deferred, div, point, prelude::*, rgb, Context, DispatchPhase, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Window,
 };
 
 use crate::theme::{px, Tokens};
@@ -77,7 +76,22 @@ impl Root {
         }
     }
 
-    fn ask_pick_go(&mut self, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// 小鈕出來時按 E：講解。正在打字時 E 照打
+    pub(crate) fn ask_pick_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let e = ev.keystroke.key == "e" && !ev.keystroke.modifiers.modified();
+        if !e || self.ask_pick.is_none() || crate::ui::typing(window) {
+            return false;
+        }
+        self.ask_pick_go(window, cx);
+        true
+    }
+
+    fn ask_pick_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(AskPick { from, .. }) = self.ask_pick.take() else {
             return;
         };
@@ -86,15 +100,9 @@ impl Root {
         if text.trim().is_empty() {
             return;
         }
-        match (from, explain) {
-            (From::Wiki, true) => self.natasha_explain_wiki(text, cx),
-            // 選的字還留在頁上，下一句會帶
-            (From::Wiki, false) => self.natasha_focus(window, cx),
-            (From::Talk, true) => self.natasha_ask(format!("講解這段：{}", quote(&text)), cx),
-            (From::Talk, false) => {
-                self.natasha_type(quote(&text));
-                self.natasha_focus(window, cx);
-            }
+        match from {
+            From::Wiki => self.natasha_explain_wiki(text, cx),
+            From::Talk => self.natasha_ask(format!("講解這段：{}", quote(&text)), cx),
         }
     }
 
@@ -105,12 +113,6 @@ impl Root {
     ) -> Option<impl IntoElement> {
         let at = self.ask_pick?.at;
         let me = cx.entity().downgrade();
-        let btn =
-            |id, label: &'static str, explain| {
-                Button::new(id).ghost().small().label(label).on_click(
-                    cx.listener(move |r, _, window, cx| r.ask_pick_go(explain, window, cx)),
-                )
-            };
         let bar = div()
             .occlude()
             .flex()
@@ -122,8 +124,14 @@ impl Root {
             .bg(rgb(t.card))
             .shadow_md()
             .on_mouse_down_out(cx.listener(|r, _, _, cx| r.ask_pick_close(cx)))
-            .child(btn("ask-pick-explain", "講解", true))
-            .child(btn("ask-pick-ask", "問 Natasha", false).icon(Lucide::MessageCircle))
+            .child(
+                Button::new("ask-pick-explain")
+                    .ghost()
+                    .small()
+                    .label("講解")
+                    .child(crate::ui::key("E", t))
+                    .on_click(cx.listener(|r, _, window, cx| r.ask_pick_go(window, cx))),
+            )
             // 捲動了字就不在這裡了
             .child(
                 canvas(

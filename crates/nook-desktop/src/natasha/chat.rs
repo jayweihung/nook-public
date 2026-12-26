@@ -4,6 +4,7 @@
 
 use super::*;
 use nook_core::chat::Slips;
+use nook_core::open_mic::{self, By, Now, Start};
 
 /// 別的聲音停多久才接著聽
 const QUIET: Duration = Duration::from_secs(2);
@@ -255,9 +256,70 @@ impl Root {
                 .any(|s| s.speaking() && !s.paused())
     }
 
+    /// 他做了一件事（問了一句、按開她那欄…），要不要自己開始一直聊（#1260，規則都在 [`open_mic`]）。
+    /// 暫停在另一段的，也換到這一段接著聽
+    pub(crate) fn chat_auto(&mut self, w: With, by: By, cx: &mut Context<Self>) {
+        // 真的在聽才算；暫停著的可能是去開會了，要再查一次
+        let on = self.chat_with(w).is_some_and(|c| !c.paused());
+        let now = Now {
+            never: self.chat_api(w).is_none() || voice::no_mic(),
+            ended: self.chat_ended,
+            voice: theme::look().voice,
+            // 自己已經在聽就不用問
+            busy: !on && crate::mic_busy::others_listening(),
+            playing: self.others_loud(w) || w == With::Natasha && self.lecture_voiced(),
+            other: self.chat_with(w.other()).is_some_and(|c| !c.paused()),
+        };
+        // 上次沒開始聽的原因過時了
+        if self.chat_noted(w) == Some(open_mic::BUSY) {
+            self.chat_note(w, None);
+        }
+        match open_mic::start(by, now) {
+            Start::No => {}
+            Start::Busy => {
+                // 暫停著的也結束，不然換過耳機時會當場重開麥克風
+                self.chat_end(w, None, cx);
+                self.chat_note(w, Some(open_mic::BUSY.to_owned()));
+                cx.notify();
+            }
+            Start::Yes => {
+                // 他自己按了聊：之前按的「結束」不算了
+                self.chat_ended = false;
+                // 她在念的不用停：接著要問的那句自己會停，只是打開來看的照念
+                self.chat_begin(w, cx);
+                let topic = self.natasha.lines.topic().map(str::to_owned);
+                if let Some(c) = self.chat_slot(w) {
+                    c.ask = true;
+                    if by == By::Open {
+                        c.asked(topic.as_deref());
+                    }
+                }
+            }
+        }
+    }
+
+    /// 按「一直聊」：馬上聽他說，她在念的停下來
+    pub(crate) fn chat_press(&mut self, w: With, cx: &mut Context<Self>) {
+        self.chat_ended = false;
+        self.chat_start(w, cx);
+    }
+
+    /// 他按了「結束」：這次開著 App 不再自己開始聽
+    pub(super) fn chat_stop(&mut self, w: With, cx: &mut Context<Self>) {
+        self.chat_ended = true;
+        self.chat_end(w, None, cx);
+    }
+
     /// 開始一直聊：麥克風開到按「結束」，安靜也一直聽。看不到這一列、切到別的視窗、有別的聲音在播就暫停
     /// （麥克風關掉），回來自己接著聽；換了耳機、登出、太久沒講話或離開太久才結束（[`stay`]）
     pub(crate) fn chat_start(&mut self, w: With, cx: &mut Context<Self>) {
+        if w == With::Natasha && self.natasha.chat.is_none() && self.natasha_api().is_some() {
+            self.natasha_hush();
+        }
+        self.chat_begin(w, cx);
+    }
+
+    fn chat_begin(&mut self, w: With, cx: &mut Context<Self>) {
         // 暫停時換了麥克風或耳機：這次又按了，就用現在這副重新開始
         if (self.chat_with(w)).is_some_and(|c| c.paused() && c.ears != voice::ears()) {
             self.chat_end(w, None, cx);
@@ -269,7 +331,6 @@ impl Root {
             With::Natasha => {
                 self.natasha_open(cx);
                 self.natasha_wake();
-                self.natasha_hush();
             }
             // 在講的課照樣講，他開口才停
             With::Teacher => self.hand_chat(),
@@ -461,7 +522,12 @@ impl Root {
         {
             match said {
                 Mic::Event(e) => self.chat_on(w, e, cx),
-                Mic::Stopped(why) => self.chat_end(w, Some(&why), cx),
+                Mic::Stopped(why) => {
+                    // 一開就停的是這台沒麥克風、沒給權限：不要每問一句就再試一次、再說一次
+                    self.chat_ended |=
+                        (self.chat_with(w)).is_some_and(|c| c.since.elapsed() < QUIET);
+                    self.chat_end(w, Some(&why), cx)
+                }
             }
         }
         self.chat_mic_note(w);
@@ -537,6 +603,10 @@ impl Root {
         if voice::ears() != c.ears {
             let why = "麥克風、耳機或喇叭換了，先結束了，要接著聊再按一次";
             return self.chat_end(w, Some(why), cx);
+        }
+        // 暫停時他去開會了：不自己把麥克風打開
+        if crate::mic_busy::others_listening() {
+            return self.chat_end(w, Some(open_mic::BUSY_BACK), cx);
         }
         let mic = self.chat_mic(w, &c.slips);
         if let Some(c) = self.chat_slot(w) {
@@ -670,11 +740,11 @@ impl Root {
         let told = match w {
             With::Natasha => {
                 self.natasha.pressed = !over;
-                let told = self.natasha_tell(said.clone(), true, cx);
+                let told = self.natasha_tell(said.clone(), true, By::Button, cx);
                 self.natasha.pressed = false;
                 told
             }
-            With::Teacher => self.hand_tell(said.clone(), true, over, cx),
+            With::Teacher => self.hand_tell(said.clone(), true, over, By::Button, cx),
         };
         if told {
             return;
@@ -689,7 +759,7 @@ impl Root {
         }
     }
 
-    /// 一直聊的那一列（代替輸入列）：現在輪到誰、換我說、結束
+    /// 一直聊的那一列（在輸入框上面，打字時也看得到）：現在輪到誰、換我說、結束
     pub(crate) fn chat_bar(
         &self,
         w: With,
@@ -806,7 +876,7 @@ impl Root {
                         .primary()
                         .rounded(ButtonRounded::Size(px(16.)))
                         .label("結束")
-                        .on_click(cx.listener(move |r, _, _, cx| r.chat_end(w, None, cx))),
+                        .on_click(cx.listener(move |r, _, _, cx| r.chat_stop(w, cx))),
                 )
                 .into_any_element(),
         )
@@ -826,15 +896,35 @@ pub(crate) fn last_two(script: &[String], at: usize) -> String {
         .collect()
 }
 
-/// 輸入列那條膠囊（Natasha、上課共用）；裡面放什麼、外面留多少邊由呼叫端給
-pub(crate) fn composer(focused: bool, t: &Tokens) -> Div {
+/// 輸入列那條膠囊裡打字的一排；放什麼由呼叫端給
+pub(crate) fn composer_row() -> Div {
     div()
         .flex_none()
         .px(px(6.))
-        .h(px(44.))
+        .h(px(42.))
         .flex()
         .items_center()
         .gap(px(4.))
+}
+
+/// 輸入列那條膠囊（Natasha、上課共用）：在聊的時候上面多一排 `bar`（[`Root::chat_bar`]）；外面留多少邊由呼叫端給
+pub(crate) fn composer(focused: bool, bar: Option<AnyElement>, row: Div, t: &Tokens) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .children(bar.map(|b| {
+            (div()
+                .flex_none()
+                .h(px(36.))
+                .pl(px(14.))
+                .pr(px(6.))
+                .pt(px(4.)))
+            .flex()
+            .items_center()
+            .child(b)
+        }))
+        .child(row)
         .rounded(px(22.))
         .bg(ui::tint(t.card, 0xf2))
         .border_1()

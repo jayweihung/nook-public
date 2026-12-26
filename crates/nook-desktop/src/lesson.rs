@@ -65,6 +65,8 @@ pub(crate) struct Seat {
     note: Option<SharedString>,
     /// 開 App 接回來的，還沒拿到
     back: bool,
+    /// 他剛按了「上課」進來的，課拿回來就開始聽
+    came: bool,
     /// 換張就加一：字幕計時對得上才往下
     turn: u64,
     /// 狀態變了就加一：存進度只送最後一次
@@ -200,6 +202,14 @@ fn figures(slides: &[Slide]) -> HashMap<usize, Arc<Image>> {
 }
 
 impl Root {
+    /// 他按了「上課」：課拿回來就開始聽，不用先按一直聊。開 App 接回來的不算
+    pub(crate) fn enter_seat(&mut self, tutor: String, cx: &mut Context<Self>) {
+        self.open_seat(tutor, cx);
+        if let Some(s) = self.classroom.seat.as_mut() {
+            s.came = true;
+        }
+    }
+
     pub(crate) fn open_seat(&mut self, tutor: String, cx: &mut Context<Self>) {
         self.chat_end(With::Teacher, None, cx);
         self.classroom.seat = Some(Seat {
@@ -338,6 +348,8 @@ impl Root {
                     s.hand_rec = None;
                 }
                 s.loading = false;
+                // 還在備課的不等：等好了他可能已經走開
+                let came = std::mem::take(&mut s.came);
                 s.back &= got.is_err();
                 match got {
                     Ok((resp, saved, study)) => {
@@ -349,6 +361,9 @@ impl Root {
                             let at = s.at;
                             r.seat_go(at, cx);
                             r.hand_open(cx);
+                            if came {
+                                r.hand_came(cx);
+                            }
                         }
                     }
                     Err(ApiError::Unauthorized) => r.expired(),
@@ -648,7 +663,7 @@ impl Root {
             return;
         }
         // 在打字：Esc 離開輸入框，空白、←→ 才回到管念稿
-        if window.context_stack().iter().any(|c| c.contains("Input")) {
+        if crate::ui::typing(window) {
             if ev.keystroke.key == "escape" {
                 window.focus(&self.focus, cx);
             }
@@ -1091,7 +1106,8 @@ impl Root {
             width
         };
         let loud = self.chat_glow(With::Teacher);
-        if s.follow {
+        // 在念的時候跟著念到的那句（hand.rs 的 keep_up）
+        if s.follow && !s.answering {
             s.page.scroll_to_bottom();
         }
         let col = || div().flex().flex_col().gap(px(16.));
@@ -1188,6 +1204,7 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(12.))
+                            .pb(px(14.))
                             .child(self.hand_bar(s, t, window, cx))
                             // 在念回答時換成念回答的那一排，不排兩列
                             .children(if s.answering {

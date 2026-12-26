@@ -1792,7 +1792,7 @@ impl Root {
                 .label("上課")
                 .on_click(cx.listener(move |r, _, _, cx| {
                     cx.stop_propagation();
-                    r.open_seat(seat.clone(), cx)
+                    r.enter_seat(seat.clone(), cx)
                 }));
             ui::card(t)
                 .id(("class-mine", i))
@@ -2477,7 +2477,7 @@ impl Root {
                 Button::new("class-seat")
                     .small()
                     .label("上課")
-                    .on_click(cx.listener(move |r, _, _, cx| r.open_seat(tu.clone(), cx)))
+                    .on_click(cx.listener(move |r, _, _, cx| r.enter_seat(tu.clone(), cx)))
             })))
             .children(
                 (course.and_then(|x| x.teacher_wait.clone()))

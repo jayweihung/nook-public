@@ -27,6 +27,7 @@ mod local_src;
 mod local_wiki;
 mod login;
 mod media;
+mod mic_busy;
 mod natasha;
 mod palette;
 mod picture;
@@ -310,6 +311,8 @@ struct Root {
     signing_in: bool,
     _inbox: Task<()>,
     natasha_open: bool,
+    /// 這次開著 App 按過「結束」：打字、打開她那欄不再自己開始聽，要他按了才聽（Natasha 和老師同一個；登出就清掉）
+    chat_ended: bool,
     /// 放大 Natasha（section 是 Natasha）之前在看哪一頁：她看的、側欄亮的、縮回去的都是這頁
     natasha_from: Section,
     drawer_open: bool,
@@ -586,6 +589,7 @@ impl Root {
             section: Section::Library,
             book_from: None,
             natasha_open: true,
+            chat_ended: false,
             natasha_from: Section::Library,
             drawer_open: false,
             main_w: 0.,
@@ -1558,6 +1562,7 @@ impl Root {
     /// 收掉這個帳號的畫面和資料（登出、換金鑰、金鑰過期都走這裡，換帳號才不會看到上一個的）
     fn drop_account(&mut self) {
         self.old.clear();
+        self.chat_ended = false;
         self.last_forget();
         self.media_reset();
         if self.reading.take().is_some() {
@@ -2116,7 +2121,7 @@ impl Root {
                                 .small()
                                 .icon(IconName::Maximize)
                                 .tooltip(format!("放大（{MOD}⇧\\）"))
-                                .on_click(cx.listener(|r, _, _, cx| r.natasha_zoom(cx))),
+                                .on_click(cx.listener(|r, _, _, cx| r.natasha_go(cx))),
                         )
                     })
                     .child(
@@ -2737,7 +2742,7 @@ impl Render for Root {
             }))
             .capture_any_mouse_up(cx.listener(Self::ask_pick_up))
             .on_key_down(cx.listener(|r, ev: &gpui_kit::KeyDownEvent, window, cx| {
-                if r.natasha_zoom_key(ev, cx) {
+                if r.natasha_zoom_key(ev, cx) || r.ask_pick_key(ev, window, cx) {
                     return cx.stop_propagation();
                 }
                 r.media_key(ev, window, cx);
@@ -2757,7 +2762,7 @@ impl Render for Root {
             .on_action(cx.listener(|r, _: &ZoomOut, w, cx| r.set_look(|l| l.zoom_by(-1), w, cx)))
             .on_action(cx.listener(|r, _: &ZoomReset, w, cx| r.set_look(|l| l.zoom = 100, w, cx)))
             .on_action(cx.listener(|r, _: &ToggleNatasha, _, cx| r.natasha_toggle(cx)))
-            .on_action(cx.listener(|r, _: &ZoomNatasha, _, cx| r.natasha_zoom(cx)))
+            .on_action(cx.listener(|r, _: &ZoomNatasha, _, cx| r.natasha_go(cx)))
             .on_action(cx.listener(|r, _: &OpenPalette, w, cx| r.palette_toggle(w, cx)))
             .size_full()
             .flex()
