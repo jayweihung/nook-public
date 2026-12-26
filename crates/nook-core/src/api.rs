@@ -16,6 +16,8 @@ use ureq::Body;
 
 use crate::kept::Kept;
 
+/// 正式站：書庫 API 和登入都在這裡（書庫路由在根目錄：`/knowledge/…`）
+pub const SITE: &str = "https://www.quarktech.org";
 /// 書檔下載上限
 pub const MAX_BOOK_BYTES: u64 = 300 * 1024 * 1024;
 /// 大檔整段收完的上限：300MB 在 2 小時內＝每秒約 42KB，慢的手機網路也下得完；斷在半路也不會永遠等
@@ -58,7 +60,7 @@ impl std::fmt::Display for ApiError {
             ApiError::Network(e) => write!(f, "連線失敗：{e}"),
             ApiError::Parse(e) => write!(f, "回應格式不對：{e}"),
             ApiError::TooLarge(n) => write!(f, "超過下載上限 {n} bytes"),
-            ApiError::Insecure => write!(f, "站台網址要是 https"),
+            ApiError::Insecure => write!(f, "站台網址只能是正式站或本機"),
         }
     }
 }
@@ -816,7 +818,8 @@ pub struct Client {
 }
 
 impl Client {
-    /// `base` 例如 `https://站台`（結尾斜線會拿掉）。要是 https；http 只准本機（127.0.0.1、localhost、[::1]），金鑰不走明文。
+    /// `base` 例如 `https://站台`（結尾斜線會拿掉）。只收正式站（[`SITE`]）和本機的 http
+    /// （127.0.0.1、localhost、[::1]）：網址打錯，金鑰不會送到別人的網域。
     pub fn new(base: &str, token: Option<Token>) -> Result<Client> {
         let base = base.trim_end_matches('/');
         // authority 有 @（userinfo）一律不收，免得 `http://localhost:1@evil.com` 被當成本機
@@ -828,7 +831,9 @@ impl Client {
                 .to_string()
         };
         let ok = match base.split_once("://") {
-            Some((s, r)) if s.eq_ignore_ascii_case("https") => !host(r).is_empty(),
+            Some((s, r)) if s.eq_ignore_ascii_case("https") => {
+                SITE.strip_prefix("https://") == Some(host(r).as_str())
+            }
             Some((s, r)) if s.eq_ignore_ascii_case("http") => {
                 let h = host(r);
                 // 去掉埠號；IPv6 帶中括號
@@ -2345,9 +2350,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn base_只收_https_或本機() {
+    fn base_只收正式站_或本機() {
         for b in [
-            "https://x.example",
+            SITE,
+            "https://www.quarktech.org/",
             "http://127.0.0.1:8000",
             "http://localhost",
             "http://[::1]:9/",
@@ -2355,6 +2361,11 @@ pub(crate) mod tests {
             assert!(Client::new(b, None).is_ok(), "{b}");
         }
         for b in [
+            "https://x.example", // 網址打錯，金鑰會送到別人的網域
+            "https://quarktech.org",
+            "https://www.quarktech.org.evil.com",
+            "https://www.quarktech.org:8443",
+            "https://localhost",
             "http://x.example",
             "http://127.0.0.1.evil.com",
             "http://localhost@evil.com",

@@ -508,7 +508,7 @@ mod tests {
         let n = speak(id, 1.0, 1.0).unwrap();
         assert_eq!(listen(id, n, ""), Said::Again);
         end();
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
     }
 
     #[test]
@@ -542,7 +542,7 @@ mod tests {
         assert_eq!(hear(id, &[0; 640], 0), -1);
         assert_eq!(hear(new, &[0; 640], 0), 0);
         end();
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
     }
 
     /// 每 5 秒看一次、看 `secs` 秒，回第一件事
@@ -553,10 +553,10 @@ mod tests {
     #[test]
     fn 安靜不停_離開只暫停_登出換人才整個結束() {
         let _g = test_global();
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
         assert!(!open(), "沒登入不開");
         assert_eq!(tick(true, SystemTime::now()).unwrap()["do"], "end");
-        set_token("https://x.org", Some("k".into())).unwrap();
+        set_token("http://127.0.0.1:9", Some("k".into())).unwrap();
         assert!(open() && bright());
         let id = start(true);
         let t0 = SystemTime::now();
@@ -575,20 +575,20 @@ mod tests {
         let v = tick(true, t0 + Duration::from_secs(60)).unwrap();
         assert_eq!(v, json!({ "do": "resume", "say": stay::RESUMED }));
         // 畫面重建又設同一把金鑰不算換；換一把、登出就結束
-        set_token("https://x.org", Some("k".into())).unwrap();
+        set_token("http://127.0.0.1:9", Some("k".into())).unwrap();
         let t = t0 + Duration::from_secs(61);
         assert_eq!(tick(true, t), None);
-        set_token("https://x.org", Some("別人".into())).unwrap();
+        set_token("http://127.0.0.1:9", Some("別人".into())).unwrap();
         assert_eq!(tick(true, t).unwrap()["do"], "end");
         assert!(open());
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
         assert_eq!(tick(true, SystemTime::now()).unwrap()["do"], "end");
     }
 
     #[test]
     fn 一直聽到她自己就改成講完才聽_暫停回來也照舊() {
         let _g = test_global();
-        set_token("https://x.org", Some("k".into())).unwrap();
+        set_token("http://127.0.0.1:9", Some("k".into())).unwrap();
         assert!(open());
         let id = start(true);
         assert_eq!(hear(id, &[0; 1920], 2) & 32, 32);
@@ -624,7 +624,7 @@ mod tests {
         let id = start(true);
         assert_eq!(hear(id, &[0; 1920], 2) & 32, 32, "重新按一次就照原本的");
         over();
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
     }
 
     /// 聽寫好了，換畫面來拿
@@ -635,7 +635,7 @@ mod tests {
     #[test]
     fn 他開口她就停_咳嗽接著念_一句話才算打斷() {
         let _g = test_global();
-        set_token("https://x.org", Some("k".into())).unwrap();
+        set_token("http://127.0.0.1:9", Some("k".into())).unwrap();
         assert!(open());
         let id = start(true);
         assert_eq!(on(4, 0, false), Some(json!({ "k": "cut" })));
@@ -675,6 +675,6 @@ mod tests {
         assert_eq!(turn(), 0);
         assert!(got(id, 6, false, false, false).is_empty());
         over();
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
     }
 }

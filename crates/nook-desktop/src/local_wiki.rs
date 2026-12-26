@@ -94,6 +94,10 @@ pub(crate) struct LocalWiki {
     tree_at: TreeAt,
     page: Option<Shown>,
     trail: Vec<String>,
+    /// 返回清單裡每頁離開時停在哪（第幾塊、往下多少）
+    spots: HashMap<String, (usize, gpui_kit::Pixels)>,
+    /// 正在返回：頁好了停在這裡
+    spot: Option<(usize, gpui_kit::Pixels)>,
     query: Option<(Entity<InputState>, Subscription)>,
     hits: Option<(SharedString, Vec<Found>)>,
     note: Option<SharedString>,
@@ -163,6 +167,8 @@ impl LocalWiki {
             tree_at: TreeAt::default(),
             page: None,
             trail: Vec::new(),
+            spots: HashMap::new(),
+            spot: None,
             query: None,
             hits: None,
             note: None,
@@ -279,7 +285,12 @@ impl LocalWiki {
     pub(crate) fn show(&mut self, slug: String, push: bool, cx: &mut Context<Self>) {
         if push {
             if let Some(cur) = self.page.as_ref().filter(|p| p.slug != slug) {
-                self.trail.push(cur.slug.clone());
+                let s = cur.slug.clone();
+                match self.tall.spot(&self.scroll) {
+                    Some(at) => self.spots.insert(s.clone(), at),
+                    None => self.spots.remove(&s),
+                };
+                self.trail.push(s);
             }
         }
         self.hits = None;
@@ -287,6 +298,7 @@ impl LocalWiki {
         self.nav += 1;
         self.note = None;
         self.outside = None;
+        self.spot = None;
         self.load(slug, false, cx);
     }
 
@@ -349,6 +361,7 @@ impl LocalWiki {
                 if me.seq != seq {
                     return;
                 }
+                let spot = me.spot.take();
                 match got {
                     Ok(p) => {
                         me.charts.clear();
@@ -361,6 +374,9 @@ impl LocalWiki {
                             me.tall.find_close();
                         }
                         me.tall.set(&p.sections);
+                        if let Some((i, down)) = spot {
+                            me.tall.go_spot(i, down);
+                        }
                         me.page = Some(p);
                     }
                     Err(e) => me.note = Some(e.into()),
@@ -373,7 +389,9 @@ impl LocalWiki {
 
     fn back(&mut self, cx: &mut Context<Self>) {
         if let Some(s) = self.trail.pop() {
+            let at = self.spots.get(&s).copied();
             self.show(s, false, cx);
+            self.spot = at;
         }
     }
 
@@ -581,6 +599,7 @@ impl LocalWiki {
         self.nav += 1;
         self.open.clear();
         self.trail.clear();
+        self.spots.clear();
         self.page = None;
         self.hits = None;
         self.seq += 1;

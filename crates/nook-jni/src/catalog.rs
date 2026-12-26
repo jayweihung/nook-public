@@ -370,7 +370,7 @@ mod tests {
         assert_eq!(reqs[6], reqs[0]);
         assert!(reqs[3].starts_with("POST /") && reqs[3].contains("/library/books/1/add-to-shelf"));
 
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
         assert_eq!(view()["groups"], json!([]));
         assert_eq!(view()["domains"], Value::Null);
     }

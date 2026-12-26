@@ -6,13 +6,11 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use nook_core::api::Token;
+use nook_core::api::{Token, SITE};
 use nook_core::hot::Saved;
 use qt_auth::store::KeyStore;
 use qt_auth::Pkce;
 
-/// 書庫 API 和登入都在這個站（書庫路由在根目錄：`/knowledge/…`）
-const SITE: &str = "https://www.quarktech.org";
 const CLIENT: &str = "nook";
 const PORT: u16 = 47914;
 /// 在瀏覽器按同意最多等多久
@@ -40,7 +38,7 @@ fn device() -> String {
     })
 }
 
-/// 後端網址。debug build 可以用 `NOOK_API` 換成本機的假後端（nook-core 只准 https 或本機 http）
+/// 後端網址。debug build 可以用 `NOOK_API` 換成本機的假後端（nook-core 只准正式站或本機 http）
 pub fn site() -> String {
     #[cfg(debug_assertions)]
     if let Ok(s) = std::env::var("NOOK_API") {

@@ -218,6 +218,7 @@ class NookActivity : Activity() {
     /** 提示那行的「再試一次」做什麼（開頁、搜尋、書目） */
     private var wikiAgain: () -> Unit = {}
     private val wikiTrail = ArrayList<String>()
+    private val wikiSpots = HashMap<String, Float>() // 返回清單裡每頁離開時捲到幾成
     private var wikiFrom = -1 // 從哪個分頁跳來的（-1 不是跳來的），返回退完跳來之後看的頁就回那裡
     private var wikiFromAt = 0 // 剛跳來時 wikiTrail 有幾頁
     private var bookTab = -1 // 從別的分頁開的書：關書回那一頁（-1 是回館藏）
@@ -1791,9 +1792,9 @@ class NookActivity : Activity() {
     /** 開一頁（空的是首頁）；push：現在這頁放進返回的清單 */
     /** find：從搜尋結果來的，頁面好了就停在這個字；start：第一次進 Wiki，接回上次讀到的頁和段落（slug 不用）；back：從返回的清單拿出來的，開不了就放回去 */
     internal fun openWiki(slug: String, push: Boolean, start: Boolean = false, back: Boolean = false, find: String? = null) {
-        hushWiki(); wikiBackTo = null; wikiFind.turn(find)
+        hushWiki(); wikiBackTo = if (back) wikiSpots[slug] else null; wikiFind.turn(find)
         // 還沒開好又點別的：現在這頁已經在清單最後，不放兩次
-        if (push) wiki?.optString("slug")?.takeIf { it != slug && it != wikiTrail.lastOrNull() }?.let { wikiTrail.add(it) }
+        if (push) wiki?.optString("slug")?.takeIf { it != slug && it != wikiTrail.lastOrNull() }?.let { cur -> wikiTrail.add(cur); wikiSpots[cur] = wikiWeb?.let { it.scrollY / wikiFull(it) } ?: 0f }
         wikiListSeq++
         wikiReview = false; wikiHits = null; wikiShowBooks = false; wikiNote = "載入中…"; wikiSel = null
         val seq = ++wikiSeq
@@ -1869,8 +1870,8 @@ class NookActivity : Activity() {
         }
     }
 
-    /** 現在這頁的網址：接回上次讀到的那段，自己動過就不跳了 */
-    private fun wikiAt() = if (wikiHold) "$WIKI_URL#${wiki?.optString("jump") ?: ""}" else WIKI_URL
+    /** 現在這頁的網址：接回上次讀到的那段，自己動過就不跳了。沒有要跳的段不能留空的 #：每頁同一個網址，只差 # 會被當成頁內跳段，內文不換 */
+    private fun wikiAt() = wiki?.optString("jump")?.takeIf { wikiHold && it.isNotEmpty() }?.let { "$WIKI_URL#$it" } ?: WIKI_URL
 
     /** shown：App 在前面（切走時最後叫一次 false，累計的先送） */
     private fun wikiTick(shown: Boolean) {
@@ -4198,7 +4199,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         media = null; ep = null; epNote = null; mediaNote = null; mediaSrc = null; mediaCat = null; sugAll = false; thumbs.evictAll(); thumbBad.clear(); epShown = JSONArray(); epAdapter.notifyDataSetChanged()
         podDlg?.dismiss(); podDlg = null; peekDlg?.dismiss(); anna.close(); wikiQueue.close(); find.close(); wikiFind.reset()
         setMode(0); study = 0; stats.reset(); quiz = null; quizNote = null; voc = null; vocNote = null; vocSrc = null; vocBox.setText("")
-        wiki = null; wikiSel = null; wikiNote = null; wikiTrail.clear(); wikiFrom = -1; wikiHits = null; wikiBooks = null; wikiShowBooks = false; wikiByBook = false; wikiTree.reset(); wikiReview = false; review.reset(); wikiSeq++; wikiListSeq++; wikiQ = ""; wikiBox?.setText("")
+        wiki = null; wikiSel = null; wikiNote = null; wikiTrail.clear(); wikiSpots.clear(); wikiFrom = -1; wikiHits = null; wikiBooks = null; wikiShowBooks = false; wikiByBook = false; wikiTree.reset(); wikiReview = false; review.reset(); wikiSeq++; wikiListSeq++; wikiQ = ""; wikiBox?.setText("")
         wikiWeb?.loadUrl("about:blank")
         hushWiki()
         natReset()

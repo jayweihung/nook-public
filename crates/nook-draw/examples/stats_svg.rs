@@ -58,6 +58,7 @@ fn main() {
             .map(|k| (date(k), if k % 3 == 1 { 0.0 } else { minutes(k) }))
             .collect(),
         today: "2026-12-15".into(),
+        since: None,
     };
     let sel = date(3);
     let share = ShareMap {

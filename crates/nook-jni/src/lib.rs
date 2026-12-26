@@ -1486,16 +1486,16 @@ mod tests {
             ids(&shelf_pick("BETA", &Filter::default(), "recent"), "books"),
             [2]
         );
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
         assert_eq!(shelf_pick("", &Filter::default(), "recent")["total"], 0);
         // 登出了下載原檔不動手，回錯誤（存檔本身 nook-core save_book 有測）
         assert!(save_book(1, "/不存在/x.epub")["error"].is_string());
         *lock(&SHELF) = vec![b(1, "Alpha", 1, "2026-01-01", None)];
         let r = SHELF_ROUND.load(Ordering::SeqCst);
-        set_token("https://x.org", Some("k".into())).unwrap(); // 換金鑰也清、輪數加 1
+        set_token("http://127.0.0.1:9", Some("k".into())).unwrap(); // 換金鑰也清、輪數加 1
         assert_eq!(shelf_pick("", &Filter::default(), "recent")["total"], 0);
         assert_eq!(SHELF_ROUND.load(Ordering::SeqCst), r + 1);
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
     }
 
     /// 假後端：每個請求各自回，`f(第幾個, 第一行)` 給「等幾毫秒、內容」
@@ -1552,7 +1552,7 @@ mod tests {
         assert!(from.elapsed() < std::time::Duration::from_secs(1));
         assert!(old.join().unwrap()["error"].is_string());
         assert_eq!(wiki::title_of("fast").as_deref(), Some("快"));
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
     }
 
     /// 影音四支同時拿；熱門卡住的那次晚回來，不蓋掉再試一次拿到的
@@ -1584,7 +1584,7 @@ mod tests {
         wait_for(|| LISTS.load(Ordering::SeqCst) == 1);
         assert_eq!(first(&load()), "新的");
         assert_eq!(first(&old.join().unwrap()), "新的", "晚回來的丟掉");
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
     }
 
     /// 開頁先放上次的內容：重開 App（書架清空）也拿得到，已經有新的就不蓋；登出後沒有
@@ -1725,7 +1725,7 @@ mod tests {
         init("/不會再開").unwrap();
 
         // 沒登入：要重新登入
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
         assert_eq!(books(true)["login"], true);
         assert_eq!(open_book(3, "pdf", None)["login"], true);
         assert!(set_token("http://x.org", Some("k".into())).is_err());
@@ -2059,7 +2059,7 @@ mod tests {
         let c = CACHE.get().unwrap();
         c.commit(c.begin(9, BookKind::Pdf).unwrap()).unwrap();
         assert!(c.get(9).is_some());
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
         assert!(c.get(9).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }

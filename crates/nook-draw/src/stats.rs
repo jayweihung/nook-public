@@ -187,6 +187,8 @@ pub struct CalendarHeat {
     pub days: Vec<(String, f64)>,
     /// 今天（YYYY-MM-DD）；最右一欄到這天為止
     pub today: String,
+    /// 開始記錄的那天：更早又沒數字的格子畫淡，跟「那天沒有」分得出來
+    pub since: Option<String>,
 }
 
 struct Grid {
@@ -225,6 +227,8 @@ impl CalendarHeat {
         }
         let max = sum.values().copied().fold(0.0, f64::max);
         let selected = selected.and_then(day_number);
+        let since = self.since.as_deref().and_then(day_number);
+        let unrecorded = mix(c.bg, c.line, 0.4);
         let cell = g.pitch * 0.8;
         let mut out = vec![];
         for col in 0..g.cols {
@@ -249,6 +253,8 @@ impl CalendarHeat {
                 let color = if v > 0.0 && max > 0.0 {
                     let level = ((v / max) * 4.0).ceil().clamp(1.0, 4.0) as usize;
                     mix(c.bg, c.accent, [0.3, 0.55, 0.8, 1.0][level - 1])
+                } else if since.is_some_and(|s| z < s) {
+                    unrecorded
                 } else {
                     c.line
                 };
@@ -475,6 +481,7 @@ mod tests {
                 ("2026-12-01".into(), 300.0),
             ],
             today: "2026-12-15".into(),
+            since: None,
         };
         let (w, h) = (720.0, 120.0);
         let ps = cal.prims(w, h, &C, Some("2026-12-01"));
@@ -513,9 +520,23 @@ mod tests {
         assert_eq!(at(0.0).as_deref(), Some("2026-12-13"));
         assert_eq!(at(3.0), None, "明天");
         assert_eq!(cal.hit(w, h, f64::NAN, 30.0), None);
+        // 開始記錄前、沒數字的畫淡；之後沒數字的、之前有數字的照舊
+        let cal = CalendarHeat {
+            since: Some("2026-12-14".into()),
+            ..cal
+        };
+        let ps = cal.prims(w, h, &C, None);
+        let r = rects(&ps);
+        let line = format!("#{:06x}", C.line);
+        let faint = format!("#{:06x}", mix(C.bg, C.line, 0.4));
+        assert_ne!(faint, line);
+        let n = |color: &str| r.iter().filter(|x| x.4 == color).count();
+        assert_eq!(n(&line), 1, "只有 12/14");
+        assert_eq!(n(&faint), r.len() - 3, "12/14、12/15、12/1 以外");
         assert!(CalendarHeat {
             days: vec![],
-            today: "壞".into()
+            today: "壞".into(),
+            since: None,
         }
         .prims(w, h, &C, None)
         .is_empty());

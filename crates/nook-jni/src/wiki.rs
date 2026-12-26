@@ -1321,7 +1321,7 @@ mod tests {
         assert_eq!(clip_seek(0.5)["rate"], 8000);
         let mut b = [0u8; 8];
         assert_eq!((clip_read(&mut b), &b[..2]), (2, &[3u8, 4][..]));
-        crate::set_token("https://x.org", None).unwrap(); // 過期走這條（按登出也會叫 forget）
+        crate::set_token("http://127.0.0.1:9", None).unwrap(); // 過期走這條（按登出也會叫 forget）
         assert_eq!(clip_read(&mut [0u8; 8]), 0);
         assert!(clip_seek(0.)["error"].is_string());
         assert_eq!(line_wave(4, &[0; 16]).1, 2.);
@@ -1428,7 +1428,7 @@ mod tests {
             reqs[4].contains("/history/tick") && reqs[4].contains(r#""seconds":30"#),
             "{reqs:?}"
         );
-        crate::set_token("https://x.org", None).unwrap();
+        crate::set_token("http://127.0.0.1:9", None).unwrap();
         assert_eq!(tick(0., 1000., true, false, false), json!({})); // 登出：沒有頁，不連網
     }
 
@@ -1695,7 +1695,7 @@ mod tests {
             reqs[4].starts_with("GET /knowledge/wiki/book-toc/7 "),
             "{reqs:?}"
         );
-        crate::set_token("https://x.org", None).unwrap();
+        crate::set_token("http://127.0.0.1:9", None).unwrap();
         assert!(source(0., 1000.)["error"].is_string());
     }
 
@@ -1740,7 +1740,7 @@ mod tests {
         );
         over.send(()).unwrap();
         assert!(h.join().unwrap());
-        crate::set_token("https://x.org", None).unwrap();
+        crate::set_token("http://127.0.0.1:9", None).unwrap();
     }
 
     /// 假後端：照路徑回，記下每個請求的路徑和有沒有帶金鑰

@@ -688,7 +688,11 @@ impl Chart {
             bars: DailyBars {
                 days: all[all.len().saturating_sub(30)..].to_vec(),
             },
-            heat: CalendarHeat { days: all, today },
+            heat: CalendarHeat {
+                days: all,
+                today,
+                since: Some(nook_core::media::LISTENED_SINCE_DAY.into()),
+            },
             year,
         })
     }

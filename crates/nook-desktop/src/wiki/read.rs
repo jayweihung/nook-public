@@ -64,6 +64,10 @@ pub(super) struct Read {
     pub(super) resume: Option<Position>,
     /// 接回到第幾段，還沒自己動過：停在那裡，也不存位置
     hold: Option<usize>,
+    /// 返回的那頁離開時停在哪（第幾塊、往下多少）：頁好了放進 spot
+    pub(super) back: Option<(usize, gpui_kit::Pixels)>,
+    /// 返回之後還沒自己動過：每次畫都停在這裡
+    spot: Option<(usize, gpui_kit::Pixels)>,
     history: Option<History>,
     /// 拿不到紀錄的原因
     history_note: Option<SharedString>,
@@ -145,6 +149,7 @@ impl Root {
     /// 要開別頁：不接了
     pub(super) fn wiki_leave_resume(&mut self) {
         self.wiki.read.resume = None;
+        self.wiki.read.back = None;
     }
 
     /// 上次那頁改名、刪掉、沒權限了：退回首頁，只退一次
@@ -168,6 +173,7 @@ impl Root {
         let w = &mut self.wiki;
         w.read.act = Some(Instant::now());
         w.read.hold = None;
+        w.read.spot = w.read.back.take();
         if let (Some(pos), Some(p)) = (w.read.resume.take(), w.page.as_ref()) {
             let i = p
                 .anchors
@@ -181,6 +187,9 @@ impl Root {
 
     /// 接回之後還沒自己動過：每次畫都停在那段（先修、圖晚到會把版面撐開）
     pub(super) fn wiki_hold(&self, cx: &mut Context<Self>) {
+        if let Some((i, down)) = self.wiki.read.spot {
+            return self.wiki.tall.go_spot(i, down);
+        }
         let Some(i) = self.wiki.read.hold.filter(|i| *i > 0) else {
             return;
         };
@@ -202,6 +211,7 @@ impl Root {
     pub(super) fn wiki_touched(&mut self) {
         self.wiki.read.act = Some(Instant::now());
         self.wiki.read.hold = None;
+        self.wiki.read.spot = None;
     }
 
     /// 要 window 才看得到視窗在不在前面，所以第一次畫 Wiki 時才開始

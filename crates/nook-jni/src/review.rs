@@ -392,7 +392,7 @@ mod tests {
                 && reqs[3].contains(r#""prev_due":"2026-12-25""#)
         );
 
-        set_token("https://x.org", None).unwrap();
+        set_token("http://127.0.0.1:9", None).unwrap();
         assert_eq!(with(|s| view(s, None))["card"], Value::Null);
     }
 

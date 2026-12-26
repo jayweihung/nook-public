@@ -1441,7 +1441,7 @@ mod tests {
     #[test]
     fn 聽寫太大不送() {
         // 沒有伺服器：超過上限要在連線前就擋下
-        let c = crate::api::Client::new("https://127.0.0.1:9", Some(crate::api::Token("t".into())))
+        let c = crate::api::Client::new("http://127.0.0.1:9", Some(crate::api::Token("t".into())))
             .unwrap();
         assert!(matches!(
             c.listen(&vec![0; LISTEN_MAX + 1]),

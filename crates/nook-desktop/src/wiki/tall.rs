@@ -131,12 +131,16 @@ enum Goto {
     Part(usize),
     /// 第幾塊（找字）：看得到就不動
     Chunk(usize),
+    /// 第幾塊往下多少（返回上一頁）：畫面上緣停在那裡
+    Spot(usize, Pixels),
     End,
 }
 
 #[derive(Default)]
 struct Inner {
     chunks: Vec<Chunk>,
+    /// 返回上一頁（Goto::Spot）上次算出來要捲到哪
+    aimed: Option<Pixels>,
     /// 每段的大標題上面空多少
     gaps: Vec<f32>,
     /// 寬、字級、行高、站內圖幾張：變了就重量
@@ -234,7 +238,7 @@ impl Tall {
                 What::Chart(..) => None,
             })
             .collect();
-        s.key = None;
+        (s.key, s.aimed) = (None, None);
         s.goto = None;
         s.end = None;
         s.all = None;
@@ -297,6 +301,20 @@ impl Tall {
     pub(crate) fn go(&self, part: usize) {
         let s = &mut *self.0.borrow_mut();
         (s.goto, s.end) = (Some(Goto::Part(part)), None);
+    }
+
+    /// 畫面上緣停在第幾塊、那塊往下多少；還在頁首是 None
+    pub(crate) fn spot(&self, scroll: &ScrollHandle) -> Option<(usize, Pixels)> {
+        let s = &*self.0.borrow();
+        let head = (scroll.bounds_for_item(0)).map_or(Pixels::ZERO, |b| b.size.height);
+        let (tops, ..) = tops(&s.chunks, &s.gaps, head);
+        spot(&tops, -scroll.offset().y)
+    }
+
+    /// 回到 [`Self::spot`] 那裡
+    pub(crate) fn go_spot(&self, chunk: usize, down: Pixels) {
+        let s = &mut *self.0.borrow_mut();
+        (s.goto, s.end) = (Some(Goto::Spot(chunk, down)), None);
     }
 
     /// 頁裡找 `q`（換一次字叫一次）；`top` 是畫面最上面那段（捲動區的第幾個），從那裡往下找
@@ -646,6 +664,7 @@ impl RenderOnce for Page {
                         y = (tops[i] - view_h * 0.3).max(Pixels::ZERO);
                     }
                 }
+                Some(Goto::Spot(i, down)) => y = tops.get(i).map_or(y, |t| *t + down),
                 Some(Goto::End) => y = end - view_h,
                 None => {}
             }
@@ -736,6 +755,14 @@ impl RenderOnce for Page {
             Some(Goto::End) => {
                 let far = y + view_h * 100.;
                 self.scroll.set_offset(point(self.scroll.offset().x, -far));
+            }
+            // 頁首的高度是上一次排的：算出來跟上次不同就再畫一次對準
+            Some(Goto::Spot(..)) => {
+                self.scroll.set_offset(point(self.scroll.offset().x, -y));
+                if s.aimed.replace(y) != Some(y) {
+                    s.goto = goto;
+                    window.request_animation_frame();
+                }
             }
             _ if y != was => self.scroll.set_offset(point(self.scroll.offset().x, -y)),
             _ => {}
@@ -845,9 +872,22 @@ fn tops(chunks: &[Chunk], gaps: &[f32], head: Pixels) -> (Vec<Pixels>, Vec<Pixel
     (tops, parts, y)
 }
 
+fn spot(tops: &[Pixels], y: Pixels) -> Option<(usize, Pixels)> {
+    let i = tops.iter().rposition(|t| *t <= y)?;
+    Some((i, y - tops[i]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 記得畫面上緣在哪一塊() {
+        let tops = [px(100.), px(300.), px(700.)];
+        assert_eq!(spot(&tops, px(0.)), None, "還在頁首：回到最上面");
+        assert_eq!(spot(&tops, px(300.)), Some((1, px(0.))));
+        assert_eq!(spot(&tops, px(650.)), Some((1, px(350.))));
+    }
 
     #[test]
     fn 同一頁重讀_第幾處不動也不捲() {

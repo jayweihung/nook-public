@@ -129,7 +129,11 @@ impl Root {
         let bars = DailyBars {
             days: all[all.len().saturating_sub(30)..].to_vec(),
         };
-        let heat = CalendarHeat { days: all, today };
+        let heat = CalendarHeat {
+            days: all,
+            today,
+            since: Some(media::LISTENED_SINCE_DAY.into()),
+        };
         let me = cx.entity();
         let chart = canvas(
             |b, window, _| window.insert_hitbox(b, HitboxBehavior::Normal),

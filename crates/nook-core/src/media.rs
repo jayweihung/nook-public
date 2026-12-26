@@ -673,6 +673,8 @@ pub struct Listened {
 
 /// 統計頁最下面那句：後端從這天才開始記收聽秒數
 pub const LISTENED_SINCE: &str = "從 2026/12/15 開始記錄，更早的沒有資料";
+/// 上面那天（年曆把更早的格子畫淡）
+pub const LISTENED_SINCE_DAY: &str = "2026-12-15";
 
 /// 統計頁上面那行：（哪一天, 多久）。day 是 None 或不在裡面就看今天（最後一筆）；一筆都沒有是 None
 pub fn listened_line(days: &[Listened], day: Option<&str>) -> Option<(String, String)> {
@@ -693,6 +695,7 @@ pub fn listened_line(days: &[Listened], day: Option<&str>) -> Option<(String, St
         ""
     };
     let time = match d.seconds {
+        0 if d.day.as_str() < LISTENED_SINCE_DAY => "沒有紀錄".into(),
         0 => "沒有聽".into(),
         s => crate::wiki_read::duration(s),
     };
@@ -1573,6 +1576,7 @@ mod tests {
         };
         let days = [
             d("2026-12-05", 0),
+            d("2026-12-22", 0),
             d("2026-12-23", 30),
             d("2026-12-24", 1260),
         ];
@@ -1582,7 +1586,9 @@ mod tests {
         assert_eq!(line(Some("2026-12-24")), line(None));
         assert_eq!(line(Some("2020-01-01")), line(None));
         assert_eq!(line(Some("2026-12-23")), s("12 月 23 日", "不到 1 分"));
-        assert_eq!(line(Some("2026-12-05")), s("12 月 5 日", "沒有聽"));
+        // 開始記錄（12/15）以前沒數字是沒紀錄，之後才是沒聽
+        assert_eq!(line(Some("2026-12-05")), s("12 月 5 日", "沒有紀錄"));
+        assert_eq!(line(Some("2026-12-22")), s("12 月 22 日", "沒有聽"));
         assert_eq!(listened_line(&[], None), None);
         assert_eq!(listened_line(&[d("壞的", 1)], None), None);
     }
@@ -1652,11 +1658,11 @@ mod tests {
         for bad in ["", ".", ".."] {
             assert!(seg(bad).is_err());
         }
-        let c = Client::new("https://q.example/", None).unwrap();
+        let c = Client::new("https://www.quarktech.org/", None).unwrap();
         assert_eq!(
             c.media_url("/static/video_assets/a.mp3?exp=1&sig=2")
                 .as_deref(),
-            Some("https://q.example/static/video_assets/a.mp3?exp=1&sig=2")
+            Some("https://www.quarktech.org/static/video_assets/a.mp3?exp=1&sig=2")
         );
         assert_eq!(
             c.media_url("HTTPS://cdn.example/a.mp3").as_deref(),

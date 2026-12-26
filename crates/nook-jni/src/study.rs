@@ -251,7 +251,7 @@ mod tests {
             serde_json::from_value(json!([{"word": "Cat", "source": "oxford"}])).unwrap();
         assert_eq!(vocab_pick("cat", None), [0]);
         assert!(vocab_pick("", Some("x")).is_empty());
-        crate::set_token("https://x.org", None).unwrap();
+        crate::set_token("http://127.0.0.1:9", None).unwrap();
         assert!(vocab_pick("", None).is_empty());
         assert_eq!(quiz_do("next", 0)["error"], "還沒有題目");
     }
@@ -275,6 +275,6 @@ mod tests {
         assert_eq!(v["sources"], json!([["oxford-5000", "牛津 5000"]]));
         assert_eq!(v["words"], json!([["apple", "名詞", "A1", "牛津 5000"]]));
         assert_eq!(vocab_pick("", Some("oxford-5000")), [0]);
-        crate::set_token("https://x.org", None).unwrap();
+        crate::set_token("http://127.0.0.1:9", None).unwrap();
     }
 }

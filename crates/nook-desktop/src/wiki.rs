@@ -82,6 +82,8 @@ pub struct Wiki {
     note: Option<SharedString>,
     /// 上一頁（返回鈕）
     trail: Vec<String>,
+    /// 返回清單裡每頁離開時停在哪（第幾塊、往下多少）：返回就停在那裡
+    spots: HashMap<String, (usize, gpui_kit::Pixels)>,
     /// 按返回、還在開的那頁：開不了就放回 trail
     back: Option<String>,
     /// 搜尋結果（搜的字、結果）；有就顯示結果
@@ -819,6 +821,7 @@ impl Root {
         w.tall.find_close();
         w.note = None;
         w.trail.clear();
+        w.spots.clear();
         w.back = None;
         w.hits = None;
         w.panel = None;
@@ -994,6 +997,10 @@ impl Root {
                 let s = cur.slug.clone();
                 // 還沒開好又點別的：現在這頁已經在最後，不放兩次
                 if self.wiki.trail.last() != Some(&s) {
+                    match self.wiki.tall.spot(&self.wiki.scroll) {
+                        Some(at) => self.wiki.spots.insert(s.clone(), at),
+                        None => self.wiki.spots.remove(&s),
+                    };
                     self.wiki.trail.push(s);
                 }
             }
@@ -1155,6 +1162,7 @@ impl Root {
     fn wiki_back(&mut self, cx: &mut Context<Self>) {
         if let Some(s) = self.wiki.trail.pop() {
             self.open_wiki(s.clone(), false, cx);
+            self.wiki.read.back = self.wiki.spots.get(&s).copied();
             self.wiki.back = Some(s);
         }
     }

@@ -1114,7 +1114,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nook-model-{}", std::process::id()));
         let path = dir.join("manager.chief.vrm");
         let p = dir.to_str().unwrap();
-        crate::set_token("https://127.0.0.1:9", None).unwrap();
+        crate::set_token("http://127.0.0.1:9", None).unwrap();
         // 沒登入又沒有檔：要登入，不留半個檔
         let v = model(p, None);
         assert_eq!(v["login"], true, "{v}");

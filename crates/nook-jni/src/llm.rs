@@ -823,7 +823,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         let _g = crate::test_global();
         crate::test_cache();
-        crate::set_token("https://x.org", None).unwrap();
+        crate::set_token("http://127.0.0.1:9", None).unwrap();
         act(&mut desk(), "new", 0, 0);
         act(&mut desk(), "begin", 0, 0); // 小字母：詞表跟訓練資料一樣才送得出去
         own_do(&LAB, "close", 0, 0, 0);
@@ -889,7 +889,7 @@ mod tests {
         let own = train_use();
         assert!(!own["info"].is_null(), "{own}");
         // 登出：那筆不再看
-        crate::set_token("https://x.org", None).unwrap();
+        crate::set_token("http://127.0.0.1:9", None).unwrap();
         assert_eq!(train_view()["usable"], false);
         own_do(&LAB, "close", 0, 0, 0);
     }
@@ -899,7 +899,7 @@ mod tests {
     fn 等送出回覆時按登出_晚回來的丟掉_下一個帳號從頭() {
         let _g = crate::test_global();
         crate::test_cache();
-        crate::set_token("https://x.org", None).unwrap();
+        crate::set_token("http://127.0.0.1:9", None).unwrap();
         act(&mut desk(), "new", 0, 0);
         act(&mut desk(), "begin", 0, 0); // 小字母：詞表跟訓練資料一樣才送得出去
         let (site, _asked) = serve_train(|line| {
