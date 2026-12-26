@@ -254,7 +254,7 @@ impl Root {
         let w = &self.wiki;
         let seen = self.section == Section::Wiki
             && !self.wiki_local()
-            && w.hits.is_none()
+            && w.hits.now.is_none()
             && w.panel.is_none();
         let active = seen
             && window.is_window_active()
@@ -533,7 +533,7 @@ impl Root {
     fn wiki_toggle_panel(&mut self, p: Panel, cx: &mut Context<Self>) {
         let w = &mut self.wiki;
         let review = p == Panel::Review;
-        w.hits = None;
+        w.hits.now = None;
         // 上一步的提示別留到下一塊；頁還在載入的那句不動
         if w.page.is_some() {
             w.note = None;
@@ -832,6 +832,7 @@ impl Root {
                         .gap(px(8.))
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(tx(18.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(c.heading.clone()),

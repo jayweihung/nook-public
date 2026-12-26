@@ -6,10 +6,13 @@
 //! wry 的 delegate 只多做下載、頁面載入事件、evaluate_script 排隊；排隊要它的 delegate 才放行，
 //! 換掉之後 `evaluate_script` 永遠送不出去，所以 JS 用 [`eval`] 直接叫 WKWebView。
 
+use std::ptr::NonNull;
+
 use gpui_kit::Window;
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
 use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{NSEvent, NSEventMask, NSEventModifierFlags, NSView, NSWindow};
 use objc2_foundation::NSObjectProtocol;
 use objc2_web_kit::{
     WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType, WKWebView,
@@ -32,11 +35,66 @@ pub fn build(window: &Window, kind: super::Kind) -> Result<super::Page, String> 
     if kind == super::Kind::Video {
         load_video(&web)?;
     }
+    let keys = (kind == super::Kind::Reader)
+        .then(|| Keys::new(web.webview().into_super(), mtm))
+        .flatten();
     Ok(super::Page {
         web,
         zoom: std::cell::Cell::new(1.),
         _nav: nav,
+        _keys: keys,
     })
+}
+
+/// 鍵盤上 E 那一顆（看位置不看字：開著注音時字是「ㄍ」）
+const KEY_E: u16 = 14;
+
+/// EPUB 選字後鍵盤在書頁的 iframe 裡，WKWebView 不跑那裡的 listener，reader.js 收不到 E。
+/// 這裡看到 E、鍵盤又在書上，就叫 reader.js 的 `explain`：工具列沒開、正在打字時它什麼都不做。
+/// PDF 頁 reader.js 自己先收到、工具列已經收了，不會送兩次。按鍵照樣往下傳
+pub struct Keys(Retained<AnyObject>);
+
+impl Keys {
+    fn new(web: Retained<WKWebView>, mtm: MainThreadMarker) -> Option<Self> {
+        let seen = block2::RcBlock::new(move |e: NonNull<NSEvent>| {
+            // SAFETY: AppKit 給的事件，這次呼叫裡都有效
+            let key = unsafe { e.as_ref() };
+            let mods = NSEventModifierFlags::Command
+                | NSEventModifierFlags::Control
+                | NSEventModifierFlags::Option;
+            if key.keyCode() == KEY_E
+                && !key.isARepeat()
+                && !key.modifierFlags().intersects(mods)
+                && key.window(mtm).is_some_and(|w| typing_in(&w, &web))
+            {
+                run(
+                    &web,
+                    "window.nook && window.nook.explain && window.nook.explain()",
+                );
+            }
+            e.as_ptr()
+        });
+        // SAFETY: 回的就是收到的那個事件
+        unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(NSEventMask::KeyDown, &seen)
+        }
+        .map(Self)
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        // SAFETY: 就是 addLocalMonitor 給的那個
+        unsafe { NSEvent::removeMonitor(&self.0) };
+    }
+}
+
+/// 鍵盤現在在不在這個 webview 裡
+fn typing_in(window: &NSWindow, web: &WKWebView) -> bool {
+    window
+        .firstResponder()
+        .and_then(|r| r.downcast::<NSView>().ok())
+        .is_some_and(|v| v.isDescendantOf(web))
 }
 
 /// 影片頁：HTML 由 App 組好，掛在 https 的 base URL（YouTube 才認得出 App，見 mod.rs 的 VIDEO_PAGE）
@@ -54,9 +112,12 @@ fn load_video(web: &wry::WebView) -> Result<(), String> {
 
 /// 直接叫 WKWebView 跑 JS（不走 wry 的排隊，見檔頭）。只在頁面送 ready 之後叫，頁面已經載好
 pub fn eval(web: &wry::WebView, js: &str) {
+    run(&web.webview(), js);
+}
+
+fn run(web: &WKWebView, js: &str) {
     unsafe {
-        web.webview()
-            .evaluateJavaScript_completionHandler(&objc2_foundation::NSString::from_str(js), None)
+        web.evaluateJavaScript_completionHandler(&objc2_foundation::NSString::from_str(js), None)
     };
 }
 

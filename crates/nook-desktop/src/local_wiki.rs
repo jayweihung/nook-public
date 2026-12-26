@@ -31,6 +31,7 @@ use crate::local_src::Src;
 use crate::settings::{card, row};
 use crate::theme::{self, px, tx, Tokens};
 use crate::wiki::find;
+use crate::wiki::hits::Hits;
 use crate::wiki::peek::Peeks;
 use crate::wiki::tall::Tall;
 use crate::wiki::{
@@ -99,7 +100,7 @@ pub(crate) struct LocalWiki {
     /// 正在返回：頁好了停在這裡
     spot: Option<(usize, gpui_kit::Pixels)>,
     query: Option<(Entity<InputState>, Subscription)>,
-    hits: Option<(SharedString, Vec<Found>)>,
+    hits: Hits<Found>,
     note: Option<SharedString>,
     /// 頁裡的外部連結：問過才用瀏覽器開
     outside: Option<String>,
@@ -170,7 +171,7 @@ impl LocalWiki {
             spots: HashMap::new(),
             spot: None,
             query: None,
-            hits: None,
+            hits: Default::default(),
             note: None,
             outside: None,
             removing: None,
@@ -283,7 +284,7 @@ impl LocalWiki {
 
     /// 開一頁；push：現在這頁放進返回的清單
     pub(crate) fn show(&mut self, slug: String, push: bool, cx: &mut Context<Self>) {
-        if push {
+        if push && !self.hits.left() {
             if let Some(cur) = self.page.as_ref().filter(|p| p.slug != slug) {
                 let s = cur.slug.clone();
                 match self.tall.spot(&self.scroll) {
@@ -293,7 +294,7 @@ impl LocalWiki {
                 self.trail.push(s);
             }
         }
-        self.hits = None;
+        self.hits.open(push, self.trail.len());
         self.src = None;
         self.nav += 1;
         self.note = None;
@@ -387,7 +388,15 @@ impl LocalWiki {
         .detach();
     }
 
+    /// 返回一層：蓋著的原檔、搜尋結果 → 頁面，從結果點開的頁 → 那份結果，其他 → 上一頁
     fn back(&mut self, cx: &mut Context<Self>) {
+        if self.src.take().is_some() || self.hits.back(self.trail.len()) {
+            // 還在路上的那頁不等了
+            self.seq += 1;
+            self.nav += 1;
+            self.find_seed = None;
+            return cx.notify();
+        }
         if let Some(s) = self.trail.pop() {
             let at = self.spots.get(&s).copied();
             self.show(s, false, cx);
@@ -483,7 +492,7 @@ impl LocalWiki {
             return;
         };
         if q.trim().is_empty() {
-            self.hits = None;
+            self.hits.now = None;
             return cx.notify();
         }
         let idx = self.index.clone();
@@ -499,7 +508,7 @@ impl LocalWiki {
                 if me.seq == seq {
                     me.src = None;
                     me.nav += 1;
-                    me.hits = Some((q.into(), hits));
+                    me.hits.put(q.into(), hits);
                     cx.notify();
                 }
             });
@@ -528,7 +537,7 @@ impl LocalWiki {
 
     /// 開著哪個檔、捲到哪一小節；在看搜尋結果時沒有
     pub(crate) fn place_now(&self) -> (Option<String>, Option<String>) {
-        let Some(p) = self.page.as_ref().filter(|_| self.hits.is_none()) else {
+        let Some(p) = self.page.as_ref().filter(|_| self.hits.now.is_none()) else {
             return (None, None);
         };
         let part = self.scroll.top_item().saturating_sub(1);
@@ -542,7 +551,7 @@ impl LocalWiki {
     fn leave(&mut self) {
         self.live = false;
         self.query = None;
-        self.hits = None;
+        self.hits = Default::default();
         self.src = None;
         self.nav += 1;
         self.outside = None;
@@ -565,7 +574,7 @@ impl LocalWiki {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.page.is_none() || self.hits.is_some() || self.src.is_some() {
+        if self.page.is_none() || self.hits.now.is_some() || self.src.is_some() {
             return false;
         }
         find::on_key(
@@ -601,7 +610,7 @@ impl LocalWiki {
         self.trail.clear();
         self.spots.clear();
         self.page = None;
-        self.hits = None;
+        self.hits = Default::default();
         self.seq += 1;
         self.rescan(cx);
         Ok(v)
@@ -988,10 +997,12 @@ impl LocalWiki {
                 q
             }
         };
+        let can_back =
+            !self.trail.is_empty() || self.src.is_some() || self.hits.can_back(self.trail.len());
         let scale = self.scale;
         let fold = split::fold_button(split::WIKI.key, "分類", cx);
         let has = self.src.is_none()
-            && self.hits.is_none()
+            && self.hits.now.is_none()
             && self.page.as_ref().is_some_and(|p| has_toc(&p.sections));
         let zoom = |id: &'static str, icon, tip: &'static str, up: bool, can: bool| {
             Button::new(id)
@@ -1014,7 +1025,7 @@ impl LocalWiki {
                     .small()
                     .icon(IconName::ArrowLeft)
                     .tooltip("上一頁")
-                    .disabled(self.trail.is_empty())
+                    .disabled(!can_back)
                     .on_click(cx.listener(|me, _, _, cx| me.back(cx))),
             )
             .child(
@@ -1190,6 +1201,7 @@ impl LocalWiki {
             .id("local-hits")
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.hits.scroll)
             .pb(px(32.))
             .child(crate::media::width_probe(self.hits_w.clone()))
             .child(
@@ -1257,12 +1269,17 @@ impl Render for LocalWiki {
                 .child(self.blank(t, cx));
         }
         let bar = self.bar(t, window, cx);
-        let here = self.hits.is_none().then_some(self.page.as_ref()).flatten();
+        let here = self
+            .hits
+            .now
+            .is_none()
+            .then_some(self.page.as_ref())
+            .flatten();
         let here = here.map(|p| p.slug.clone());
         if let Some((_, q)) = self.find_seed.take_if(|(s, _)| Some(&*s) == here.as_ref()) {
             find::seed(&mut self.find, &self.tall, &q, &self.focus, window, cx);
         }
-        let (body, contents) = match (&self.hits, &self.page) {
+        let (body, contents) = match (&self.hits.now, &self.page) {
             _ if self.src.is_some() => (
                 self.src
                     .as_ref()

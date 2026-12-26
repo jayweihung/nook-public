@@ -126,7 +126,7 @@ fn 離開本機就清掉選的字和搜尋() {
     let l = body(LOCAL, "leave");
     assert!(
         l.contains("self.query = None")
-            && l.contains("self.hits = None")
+            && l.contains("self.hits = Default::default()")
             && l.contains("self.src = None")
     );
     // 開家裡的頁一定切回家裡，不會把家裡的頁疊在本機上

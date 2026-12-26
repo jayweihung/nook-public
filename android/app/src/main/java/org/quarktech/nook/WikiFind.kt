@@ -54,6 +54,9 @@ internal class WikiFind(private val act: NookActivity) {
     /** 換頁：先收起來。q 是從搜尋結果來的那個字，頁面載好再找 */
     fun turn(q: String? = null) { seed = q; if (shown) quit() }
 
+    /** 開著的是搜尋帶過來的那個字，他沒改過 */
+    fun auto(q: String) = box.text.toString() == q
+
     fun close() { quit(); act.render() }
 
     fun reset() { turn(); box.setText("") }

@@ -65,6 +65,7 @@ function onKey(e) {
   if (mod && (e.key === "g" || e.key === "G")) return e.preventDefault(), goHit(hitAt + (e.shiftKey ? -1 : 1));
   if (mod && (e.key === "=" || e.key === "+")) return e.preventDefault(), setZoom(zoom + ZOOM.step);
   if (mod && e.key === "-") return e.preventDefault(), setZoom(zoom - ZOOM.step);
+  if (isE(e) && !e.repeat && !on("input, textarea") && explainPick()) return e.preventDefault();
   if (on("#hlbar, input, textarea")) return; // 在打字，不當快捷鍵
   if ((mod && e.key === "[") || (e.altKey && e.key === "ArrowLeft")) return e.preventDefault(), goBack();
   if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -78,6 +79,14 @@ function onKey(e) {
   if (!on("aside") && !(e.key === " " && on("button"))) scrollKey(e);
 }
 document.addEventListener("keydown", onKey);
+// 注音輸入法開著時 key 是「ㄍ」，看按的是哪一顆
+const isE = (e) => !e.metaKey && !e.ctrlKey && !e.altKey && (e.code === "KeyE" || e.key === "e" || e.key === "E");
+// 選了字、工具列開著：按 E 就是按「講解」。Mac 的 EPUB 頁收不到按鍵（WKWebView 不跑書頁裡的 listener），由 Rust 叫 window.nook.explain()
+function explainPick() {
+  if ($("hlbar").hidden || !pick || document.activeElement?.matches("input, textarea")) return false;
+  $("hlask").click();
+  return true;
+}
 
 // ---- 劃線 ----
 
@@ -117,7 +126,7 @@ function paint(list) {
   }
   repaint();
 }
-window.nook = Object.freeze({ paint, links, bookmarks, look });
+window.nook = Object.freeze({ paint, links, bookmarks, look, explain: explainPick });
 
 // ---- 書籤和這本的筆記側欄（#523 第 2 步；位置、標籤跟網頁版 bookmarkSpot 一樣，存在後端由 Rust 送） ----
 // here：現在這一頁（PDF {page}、EPUB 頁首 {cfi, pct}）；bms：Rust 給的整份書籤。按了書籤鈕先鎖住，等 Rust 交回清單才放開

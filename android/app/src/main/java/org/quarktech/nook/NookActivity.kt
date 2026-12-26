@@ -223,6 +223,9 @@ class NookActivity : Activity() {
     private var wikiFromAt = 0 // 剛跳來時 wikiTrail 有幾頁
     private var bookTab = -1 // 從別的分頁開的書：關書回那一頁（-1 是回館藏）
     private var wikiHits: JSONArray? = null
+    /** 從搜尋結果點開的那頁：開它時 wikiTrail 有幾頁、那份結果。跟 wikiHits 同時有＝已經返回到結果，底下那頁退掉了（同電腦版 wiki/hits.rs） */
+    private class WikiCame(val depth: Int, val hits: JSONArray, val q: String)
+    private var wikiCame: WikiCame? = null
     private var wikiQ = ""
     private var wikiBooks: JSONArray? = null
     /** 看清單：分類樹，或 wikiByBook 是書目 */
@@ -1723,16 +1726,27 @@ class NookActivity : Activity() {
     /** 找字那條看得到（清單、複習蓋著的時候不算） */
     private fun wikiFinding() = wikiFind.shown && !wikiReview && wikiHits == null && !wikiShowBooks
 
-    private fun wikiCanBack() = wikiFinding() || wikiReview || wikiHits != null || wikiShowBooks || wikiTrail.isNotEmpty() || wikiFrom >= 0 || reading != null
+    /** 這頁是從搜尋結果點開的：返回先回到那份結果 */
+    private fun wikiFromHits() = wikiCame?.takeIf { wikiHits == null && it.depth == wikiTrail.size }
+
+    private fun wikiCanBack() = wikiFinding() || wikiFromHits() != null || wikiReview || wikiHits != null || wikiShowBooks || wikiTrail.isNotEmpty() || wikiFrom >= 0 || reading != null
 
     /** 現在這頁就是從別的分頁跳來的那頁：再返回就離開 Wiki */
     private fun wikiAtFrom() = wikiFrom >= 0 && wikiTrail.size <= wikiFromAt
 
-    /** 返回一層：清單 → 頁面、頁面 → 上一頁、從別的分頁（書、來源清單、教室…）跳來的 → 回那裡 */
+    /** 返回一層：清單 → 頁面、從搜尋結果點開的頁 → 那份結果、頁面 → 上一頁、從別的分頁（書、來源清單、教室…）跳來的 → 回那裡 */
     private fun wikiBack() {
+        // 返回過的那份結果底下那頁已經退掉：再返回就是搜尋前那頁
+        if (wikiHits != null && wikiCame != null) { wikiCame = null; if (wikiTrail.isNotEmpty()) { wikiHits = null; wikiFind.turn() } }
+        val came = wikiFromHits()
         when {
-            wikiFinding() -> wikiFind.close()
+            // 找字那條是搜尋自動帶的字：不用多按一次返回
+            wikiFinding() && (came == null || !wikiFind.auto(came.q)) -> wikiFind.close()
             wikiReview || wikiHits != null || wikiShowBooks -> { wikiListSeq++; wikiReview = false; wikiHits = null; wikiShowBooks = false; wikiNote = null; render() }
+            came != null -> {
+                wikiSeq++; hushWiki(); wikiFind.turn() // 那頁還在載入的話不等了
+                wikiHits = came.hits; wikiQ = came.q; wikiNote = null; render()
+            }
             wikiAtFrom() -> { tab = wikiFrom; wikiFrom = -1; render() }
             wikiTrail.isNotEmpty() -> openWiki(wikiTrail.removeAt(wikiTrail.size - 1), false, back = true)
             reading != null -> { tab = 0; render() }
@@ -1793,8 +1807,10 @@ class NookActivity : Activity() {
     /** find：從搜尋結果來的，頁面好了就停在這個字；start：第一次進 Wiki，接回上次讀到的頁和段落（slug 不用）；back：從返回的清單拿出來的，開不了就放回去 */
     internal fun openWiki(slug: String, push: Boolean, start: Boolean = false, back: Boolean = false, find: String? = null) {
         hushWiki(); wikiBackTo = if (back) wikiSpots[slug] else null; wikiFind.turn(find)
+        val over = wikiHits; val left = over != null && wikiCame != null
         // 還沒開好又點別的：現在這頁已經在清單最後，不放兩次
-        if (push) wiki?.optString("slug")?.takeIf { it != slug && it != wikiTrail.lastOrNull() }?.let { cur -> wikiTrail.add(cur); wikiSpots[cur] = wikiWeb?.let { it.scrollY / wikiFull(it) } ?: 0f }
+        if (push && !left) wiki?.optString("slug")?.takeIf { it != slug && it != wikiTrail.lastOrNull() }?.let { cur -> wikiTrail.add(cur); wikiSpots[cur] = wikiWeb?.let { it.scrollY / wikiFull(it) } ?: 0f }
+        if (over != null) wikiCame = if (push) WikiCame(wikiTrail.size, over, wikiQ) else null
         wikiListSeq++
         wikiReview = false; wikiHits = null; wikiShowBooks = false; wikiNote = "載入中…"; wikiSel = null
         val seq = ++wikiSeq
@@ -1813,13 +1829,14 @@ class NookActivity : Activity() {
                     // 還在原來那頁：返回的清單也回到點之前（不然按返回又開同一頁、或少一頁）
                     if (back) wikiTrail.add(slug)
                     if (wikiTrail.isNotEmpty() && wikiTrail.last() == wiki?.optString("slug")) wikiTrail.removeAt(wikiTrail.size - 1)
+                    if (over != null) { wikiHits = over; if (!left) wikiCame = null } // 從結果點的開不了：結果還在
                 }
                 wikiHold = j.optString("jump").isNotEmpty() || wikiBackTo != null; wikiTouched = SystemClock.uptimeMillis(); wikiReadY = 0
                 val w = wikiWeb
                 if (tab == 2) refresh()
                 if (j.has("html")) w?.loadUrl(wikiAt())
                 // 接回來的那頁開不了（改名、刪掉了）：照平常第一次進 Wiki。從別的分頁點連結來的不換：留著說明，返回就回那裡
-                else if (wiki == null && !start && wikiFrom < 0) { wikiTrail.clear(); return@post openWiki("", false, start = true) }
+                else if (wiki == null && !start && over == null && wikiFrom < 0) { wikiTrail.clear(); return@post openWiki("", false, start = true) }
             }
         }
     }
@@ -1892,7 +1909,7 @@ class NookActivity : Activity() {
         val from = tab
         tab = 2
         if (from == 2) return openWiki(slug, wiki != null)
-        wikiFrom = from; wikiFromAt = Int.MAX_VALUE
+        wikiFrom = from; wikiFromAt = Int.MAX_VALUE; wikiHits = null; wikiCame = null // 返回要回到那個分頁，不是之前的搜尋結果
         openWiki(slug, wiki != null)
         wikiFromAt = wikiTrail.size // openWiki 可能把原本開著的頁放進清單，放完才算
     }
@@ -1939,7 +1956,7 @@ class NookActivity : Activity() {
                 if (isDestroyed || !signedIn || seq != wikiListSeq) return@post
                 if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
                 val hits = j.optJSONArray("hits")
-                if (hits != null) { wikiHits = hits; wikiShowBooks = false; wikiReview = false; wikiNote = if (hits.length() == 0) "找不到「$wikiQ」" else null }
+                if (hits != null) { wikiHits = hits; wikiCame = null; wikiShowBooks = false; wikiReview = false; wikiNote = if (hits.length() == 0) "找不到「$wikiQ」" else null }
                 else wikiNote = "搜尋不到：" + j.optString("error")
                 render()
             }
@@ -4199,7 +4216,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         media = null; ep = null; epNote = null; mediaNote = null; mediaSrc = null; mediaCat = null; sugAll = false; thumbs.evictAll(); thumbBad.clear(); epShown = JSONArray(); epAdapter.notifyDataSetChanged()
         podDlg?.dismiss(); podDlg = null; peekDlg?.dismiss(); anna.close(); wikiQueue.close(); find.close(); wikiFind.reset()
         setMode(0); study = 0; stats.reset(); quiz = null; quizNote = null; voc = null; vocNote = null; vocSrc = null; vocBox.setText("")
-        wiki = null; wikiSel = null; wikiNote = null; wikiTrail.clear(); wikiSpots.clear(); wikiFrom = -1; wikiHits = null; wikiBooks = null; wikiShowBooks = false; wikiByBook = false; wikiTree.reset(); wikiReview = false; review.reset(); wikiSeq++; wikiListSeq++; wikiQ = ""; wikiBox?.setText("")
+        wiki = null; wikiSel = null; wikiNote = null; wikiTrail.clear(); wikiSpots.clear(); wikiFrom = -1; wikiHits = null; wikiCame = null; wikiBooks = null; wikiShowBooks = false; wikiByBook = false; wikiTree.reset(); wikiReview = false; review.reset(); wikiSeq++; wikiListSeq++; wikiQ = ""; wikiBox?.setText("")
         wikiWeb?.loadUrl("about:blank")
         hushWiki()
         natReset()

@@ -503,6 +503,9 @@ pub struct Page {
     /// 導覽 delegate（WKWebView 只留 weak），跟著頁面留著
     #[cfg(target_os = "macos")]
     _nav: objc2::rc::Retained<macos::NavDelegate>,
+    /// 書頁裡的 E 鍵；頁面收掉就拿掉
+    #[cfg(target_os = "macos")]
+    _keys: Option<macos::Keys>,
     /// WebView2 的資料夾；建立時讀，跟著頁面留著
     #[cfg(windows)]
     _context: wry::WebContext,

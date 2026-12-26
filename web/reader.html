@@ -82,6 +82,8 @@
   #hlbar button { height: 30px; padding: 0 8px; }
   #hlbar .sw { width: 22px; height: 22px; padding: 0; border-radius: 50%; }
   #hlbar .sw[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--fg); }
+  #hlbar kbd { margin-left: 5px; font: inherit; color: var(--muted); }
+  @media (hover: none) { #hlbar kbd { display: none; } } /* 手機沒有鍵盤 */
   #hlbar #hldel { color: var(--bad); }
   #hlform { display: flex; gap: 6px; width: 100%; align-items: flex-end; }
   /* 頁邊標記：已整理進 wiki 的句子，點了看小卡 */
@@ -257,7 +259,7 @@
     <button class="sw" data-color="red" title="紅色" aria-label="紅色劃線"></button>
     <button class="sw" data-color="blue" title="藍色" aria-label="藍色劃線"></button>
     <button id="hlnote">筆記</button>
-    <button id="hlask" title="請 Natasha 講解這段">講解</button>
+    <button id="hlask" title="請 Natasha 講解這段（E）">講解<kbd>E</kbd></button>
     <button id="hlcopy" title="複製這段字">複製</button>
     <button id="hlquote" title="複製成引用：帶書名和頁碼（EPUB 是章名）">引用</button>
     <button id="hldel">刪</button>

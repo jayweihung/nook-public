@@ -3,6 +3,7 @@
 //! 這裡用 gpui 的 markdown（原生畫，不跑 HTML、不跑腳本）。站內的圖（`/wiki/…`）用 Nook 金鑰拿（#5901），外站的圖不拿。
 
 pub(crate) mod find;
+pub(crate) mod hits;
 pub(crate) mod peek;
 mod read;
 pub(crate) mod tall;
@@ -86,8 +87,8 @@ pub struct Wiki {
     spots: HashMap<String, (usize, gpui_kit::Pixels)>,
     /// 按返回、還在開的那頁：開不了就放回 trail
     back: Option<String>,
-    /// 搜尋結果（搜的字、結果）；有就顯示結果
-    hits: Option<(SharedString, Vec<Hit>)>,
+    /// 搜尋結果，和從結果點開後怎麼返回
+    hits: hits::Hits<Hit>,
     /// 蓋在內容區的複習、閱讀紀錄
     panel: Option<read::Panel>,
     /// 讀到哪、讀多久、閱讀紀錄、複習卡
@@ -733,7 +734,7 @@ impl Root {
     /// 開著的頁就在畫面上（沒被搜尋結果、複習、閱讀紀錄蓋住）
     fn wiki_page_shown(&self) -> Option<&Shown> {
         let w = &self.wiki;
-        (w.page.as_ref()).filter(|_| w.hits.is_none() && w.panel.is_none())
+        (w.page.as_ref()).filter(|_| w.hits.now.is_none() && w.panel.is_none())
     }
 
     /// 畫面上緣是第幾段（頁首算第一段）；捲動區第 0 個是頁首，第 i+1 個是第 i 段
@@ -775,7 +776,7 @@ impl Root {
     /// 給 Natasha 的 visible：搜尋結果的標題、蓋在上面的複習和閱讀紀錄，首頁是左欄探索樹看得到的列
     pub(crate) fn wiki_visible(&self) -> Vec<String> {
         let w = &self.wiki;
-        if let Some((q, hits)) = &w.hits {
+        if let Some((q, hits)) = &w.hits.now {
             let hits = hits.iter().take(VISIBLE_MAX - 1);
             return std::iter::once(format!("Wiki 搜尋「{q}」"))
                 .chain(hits.map(|h| h.label().to_owned()))
@@ -823,7 +824,7 @@ impl Root {
         w.trail.clear();
         w.spots.clear();
         w.back = None;
-        w.hits = None;
+        w.hits = Default::default();
         w.panel = None;
         w.read = Default::default();
         w.seq += 1;
@@ -972,6 +973,7 @@ impl Root {
     ) {
         self.open_wiki(path.clone(), false, cx);
         self.wiki.trail = trail;
+        self.wiki.hits = Default::default();
         self.wiki_resume(nook_core::wiki_read::Position { path, anchor });
     }
 
@@ -992,7 +994,8 @@ impl Root {
         // 開的是家裡的頁：正看著「這台電腦」就切回來
         self.local_off();
         self.wiki_hush();
-        if push {
+        let (over, left) = (self.wiki.hits.now.is_some(), self.wiki.hits.left());
+        if push && !left {
             if let Some(cur) = self.wiki.page.as_ref().filter(|p| p.slug != slug) {
                 let s = cur.slug.clone();
                 // 還沒開好又點別的：現在這頁已經在最後，不放兩次
@@ -1014,7 +1017,7 @@ impl Root {
             let p = crate::palette::Pick::wiki(&slug, title.as_deref().unwrap_or(""));
             self.palette_seen(p);
         }
-        self.wiki.hits = None;
+        self.wiki.hits.open(push, self.wiki.trail.len());
         self.wiki.panel = None;
         self.wiki.find_seed = None;
         self.wiki_leave_resume();
@@ -1092,6 +1095,10 @@ impl Root {
                     {
                         w.trail.pop();
                     }
+                    if over {
+                        w.hits.failed(left);
+                        w.find_seed = None;
+                    }
                 }
                 cx.notify();
             });
@@ -1159,7 +1166,17 @@ impl Root {
         .detach();
     }
 
+    /// 返回一層（同手機）：蓋著的複習、搜尋結果 → 頁面，從結果點開的頁 → 那份結果，其他 → 上一頁
     fn wiki_back(&mut self, cx: &mut Context<Self>) {
+        let w = &mut self.wiki;
+        if w.panel.take().is_some() || w.hits.back(w.trail.len()) {
+            w.find_seed = None;
+            self.wiki_drop();
+            if self.wiki.page.is_none() && self.wiki.hits.now.is_none() {
+                self.wiki_start(cx);
+            }
+            return cx.notify();
+        }
         if let Some(s) = self.wiki.trail.pop() {
             self.open_wiki(s.clone(), false, cx);
             self.wiki.read.back = self.wiki.spots.get(&s).copied();
@@ -1173,7 +1190,7 @@ impl Root {
             return;
         };
         if q.trim().is_empty() {
-            self.wiki.hits = None;
+            self.wiki.hits.now = None;
             cx.notify();
             return;
         }
@@ -1186,7 +1203,7 @@ impl Root {
                 .await;
             let _ = this.update(cx, |root, cx| {
                 if let Some(hits) = root.wiki_done(seq, res, "搜尋不到") {
-                    root.wiki.hits = Some((q, hits));
+                    root.wiki.hits.put(q, hits);
                     root.wiki.panel = None;
                 }
                 cx.notify();
@@ -1342,7 +1359,8 @@ impl Root {
         }
         let q = self.wiki_query(window, cx);
         let [review, reading] = self.wiki_read_bar(cx);
-        let can_back = !self.wiki.trail.is_empty();
+        let w = &self.wiki;
+        let can_back = !w.trail.is_empty() || w.panel.is_some() || w.hits.can_back(w.trail.len());
         let scale = *self.wiki.scale.get_or_insert_with(load_scale);
         let zoom = |id: &'static str, icon, tip: &'static str, up: bool, can: bool| {
             Button::new(id)
@@ -1430,7 +1448,7 @@ impl Root {
         if n == LOADING {
             let late = self.late("wiki", t, cx, Self::wiki_again);
             // 底下已經放著灰塊，不用再寫一行
-            if late.is_none() && w.page.is_none() && w.hits.is_none() && w.panel.is_none() {
+            if late.is_none() && w.page.is_none() && w.hits.now.is_none() && w.panel.is_none() {
                 return None;
             }
             return Some(late.map_or_else(|| line(n), |d| d.text_size(tx(13.))));
@@ -1460,7 +1478,7 @@ impl Root {
         let shut = split::folded(split::WIKI.key);
         let tree = (!shut).then(|| self.wiki_tree(t, cx));
         let (mut toc, mut strip, mut finding) = (None, None, None);
-        let body = if let Some((q, hits)) = &w.hits {
+        let body = if let Some((q, hits)) = &w.hits.now {
             self.wiki_hits(q, hits, t, cx)
         } else if let Some(p) = w.panel {
             self.wiki_panel_view(p, t, cx)
@@ -1864,6 +1882,7 @@ impl Root {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.wiki.hits.scroll)
             .pb(px(32.))
             .child(crate::media::width_probe(self.wiki.hits_w.clone()))
             .child(
