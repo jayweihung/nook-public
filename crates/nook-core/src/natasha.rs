@@ -626,6 +626,11 @@ impl Client {
         Ok(c)
     }
 
+    /// 他打開她、開始要說話了：先叫醒她，隔很久沒聊的第一句少等幾秒。不等結果，後端自己擋重複
+    pub fn wake(&self) {
+        let _ = self.get_json::<Chat>("/knowledge/agents/chief", &[("fields", "live".to_owned())]);
+    }
+
     /// `topic` 那一串裡 `id` 那則前後的一段（舊的在前）：字幕框要找的那則比最近拿回來的還早（#1211）。
     /// 那則不在這一串就是空的
     pub fn chat_around(&self, topic: Option<&str>, id: i64) -> Result<Vec<Line>> {

@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{Context, RenderImage, Task, Window};
-use nook_core::lesson::{lecture_marks, line_ms};
+use nook_core::lesson::{lecture_lines, lecture_marks, line_ms};
 use nook_core::look::Figure;
 use nook_core::seat::board_lines;
 use nook_draw::avatar::{motion::silent_level, AvatarState, Mood, Side};
 
+use crate::natasha::{last_two, With};
 use crate::stage::{Stage, Status};
 use crate::voice::Speaker;
 use crate::{lesson, theme, Root, Section};
@@ -55,6 +56,17 @@ impl Root {
             && theme::look().figure != Figure::Off
             && !s.slides.is_empty()
             && !failed
+    }
+
+    /// 老師剛念的兩句（一直聊：聽到的是老師自己就不要）
+    pub(crate) fn teacher_words(&self) -> String {
+        let Some(s) = self.classroom.seat.as_ref() else {
+            return String::new();
+        };
+        if s.answering {
+            return last_two(&s.answer, s.answer_at);
+        }
+        last_two(&s.slide().map(lecture_lines).unwrap_or_default(), s.line)
     }
 
     /// 每次畫之前：老師該上場就上場、該退下就退下
@@ -108,12 +120,17 @@ impl Root {
 
     fn teacher_tick(&mut self, cx: &mut Context<Self>) {
         let still = cx.reduce_motion();
+        // 他在講、剛打斷：看著他，嘴不動（同 Natasha）
+        let heard = Some(self.chat_state(With::Teacher))
+            .filter(|s| matches!(s, AvatarState::Listening | AvatarState::Interrupted));
         let c = &mut self.classroom;
         let (Some(s), Some(x)) = (c.seat.as_ref(), c.teacher.as_mut()) else {
             return;
         };
         let Some(slide) = s.slide() else { return };
         let now = Instant::now();
+        // 停著（暫停、「等一下」）：沒在念就不估嘴型
+        let held = c.speaker.as_ref().is_some_and(Speaker::paused) || s.wait;
         // 模型還在載：等老師出現再起算，第一張才看得到指黑板
         if x.page.0 != s.at || x.shown.is_none() {
             x.page = (s.at, now);
@@ -144,13 +161,16 @@ impl Root {
         let voice = c
             .speaker
             .as_ref()
-            .filter(|sp| sp.speaking())
+            .filter(|sp| sp.speaking() && !sp.paused())
             .map(Speaker::level);
         // 最後一句不會再換：講完就停
-        let words =
-            words.filter(|w| voice.is_some() || (!asked && t < Duration::from_millis(line_ms(w))));
+        let words = words.filter(|w| {
+            voice.is_some() || (!asked && !held && t < Duration::from_millis(line_ms(w)))
+        });
         x.stage.set(|i| {
+            let words = words.filter(|_| heard.is_none());
             i.state = match words {
+                _ if heard.is_some() => heard.unwrap_or(AvatarState::Listening),
                 Some(_) => AvatarState::Speaking,
                 None if asked => AvatarState::Thinking,
                 None => AvatarState::Idle,

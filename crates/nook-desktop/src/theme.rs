@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::{Theme, ThemeConfig};
 use gpui_kit::{App, Pixels, Window, WindowAppearance};
 use nook_core::look::{Look, Mode};
@@ -187,7 +188,7 @@ fn config(p: &Palette) -> ThemeConfig {
         ("success.background", c(t.ok)),
     ]
     .into();
-    serde_json::from_value(serde_json::json!({
+    let mut config: ThemeConfig = serde_json::from_value(serde_json::json!({
         "name": p.name,
         "mode": if t.dark { "dark" } else { "light" },
         "font.size": 16. * zoom() * text(),
@@ -196,7 +197,23 @@ fn config(p: &Palette) -> ThemeConfig {
         "radius.lg": (12. * zoom()).round() as usize,
         "colors": colors,
     }))
-    .expect("主題的欄位是寫死的")
+    .expect("主題的欄位是寫死的");
+    // 程式框的底色在另一組，沒給就一直是淺色那份：深色時白底淺字看不到
+    let mut code = if t.dark {
+        HighlightTheme::default_dark()
+    } else {
+        HighlightTheme::default_light()
+    }
+    .style
+    .clone();
+    let ink = |v: u32| Some(gpui_kit::rgb(v).into());
+    code.editor_background = ink(t.card);
+    code.editor_foreground = ink(t.fg);
+    code.editor_active_line = ink(t.hover);
+    code.editor_line_number = ink(t.muted);
+    code.editor_active_line_number = ink(t.fg);
+    config.highlight = Some(code);
+    config
 }
 
 #[cfg(test)]
@@ -208,6 +225,13 @@ mod tests {
         for p in nook_core::look::themes() {
             let c = config(p);
             assert_eq!(c.mode.is_dark(), p.t.dark, "{}", p.key);
+            let code = c.highlight.unwrap();
+            assert_eq!(
+                code.editor_background,
+                Some(gpui_kit::rgb(p.t.card).into()),
+                "{}：程式框跟著深淺色",
+                p.key
+            );
         }
     }
 }

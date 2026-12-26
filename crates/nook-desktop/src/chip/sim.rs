@@ -17,7 +17,8 @@ use nook_core::eda::{
 };
 use nook_core::spot::InChip;
 
-use crate::theme::{px, tx, Tokens};
+use crate::split::SIM_LOG;
+use crate::theme::{px, tx, unpx, Tokens};
 use crate::{Root, Section};
 
 #[derive(Default)]
@@ -1372,10 +1373,13 @@ impl Root {
                 })
                 .collect()
         };
-        div()
+        let high = self.pane_auto(&SIM_LOG, SIM_LOG.def);
+        // 行數少的時候比 high 矮：拖從現在畫的高算
+        let now = unpx(c.scroll.bounds().size.height);
+        let text = div()
             .id(SharedString::from(format!("sim-log-text-{}", c.id)))
             .track_scroll(&c.scroll)
-            .max_h(px(260.))
+            .max_h(px(high))
             .overflow_y_scroll()
             .p(px(6.))
             .rounded(px(6.))
@@ -1394,7 +1398,10 @@ impl Root {
                 c.err
                     .clone()
                     .map(|e| div().text_color(rgb(t.warn)).child(e)),
-            )
+            );
+        div()
+            .child(text)
+            .child(self.splitter_at(&SIM_LOG, now, t, cx))
             .into_any_element()
     }
 

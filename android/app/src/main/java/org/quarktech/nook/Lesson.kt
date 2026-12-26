@@ -116,6 +116,11 @@ internal class Lesson(private val act: NookActivity) {
     /** 舉手的答案念的每一句、是哪一張的、念到第幾句、正在念（含暫停）；控制列同 Natasha（act.sayBar） */
     private val answer = ArrayList<String>()
     private var answerFor = -1
+    /** 正在答的那題寫完就好、不念（改去跟 Natasha 說話、耳機拔了）；問下一題再念。[handNote] 是為什麼 */
+    private var hushed = false
+    private var handNote: String? = null
+    /** 問的時候接著的耳機、喇叭 */
+    private var handPlugged: Set<Pair<Int, String>>? = null
     private var answerAt = 0
     /** 答案還在寫、念到哪接到哪；按了停、去聽別的就不接 */
     private var answerOn = false
@@ -179,7 +184,7 @@ internal class Lesson(private val act: NookActivity) {
         return if (v.optBoolean("paused")) v else NativeNook.lessonDo("pause", 0)?.let(::JSONObject) ?: v
     }
 
-    private fun begin(id: String?) { epoch++; film?.dismiss(); quiet(save, again, poll, talk, handTick, handLoop); hush(); handStepped = 0; rec?.stop(true); rec = null; hearing = false; mute = null; still = false; tutor = id; j = null; note = null; pic = null; deep = null; spin = null; askPics.clear(); drawnAt = -1; answer.clear(); handQ?.setText("") }
+    private fun begin(id: String?) { epoch++; film?.dismiss(); quiet(save, again, poll, talk, handTick, handLoop); hush(); handStepped = 0; rec?.stop(true); rec = null; hearing = false; mute = null; still = false; tutor = id; j = null; note = null; pic = null; deep = null; spin = null; askPics.clear(); drawnAt = -1; answer.clear(); hushed = false; handNote = null; handPlugged = null; handQ?.setText("") }
 
     fun close() {
         begin(null)
@@ -309,7 +314,11 @@ internal class Lesson(private val act: NookActivity) {
         val say = v.optJSONArray("handSay") ?: return
         if (say.length() == 0) return
         val here = front && act.tab == 6
-        if (v.optBoolean("handFirst")) { answer.clear(); feels = listOf(); answerAt = 0; answerFor = v.optInt("at"); answerOn = here && rec == null }
+        if (v.optBoolean("handFirst")) { answer.clear(); feels = listOf(); answerAt = 0; answerFor = v.optInt("at")
+            if (!hushed && handPlugged?.let { it != act.audio.plugged() } == true) unread(EARS)
+            if (hushed && handNote == null && voiced) unread(UNREAD)
+            answerOn = here && rec == null && !hushed
+        }
         val from = answer.size
         (0 until say.length()).mapTo(answer, say::getString)
         feels = feels + v.optJSONArray("handFeels")?.let { f -> (0 until f.length()).map { i -> if (f.isNull(i)) null else f.getString(i) } }.orEmpty()
@@ -351,16 +360,25 @@ internal class Lesson(private val act: NookActivity) {
     }
     private val answerLoop = Runnable { answerTick() }
 
+    /** 測試版印的那行（[NookActivity.askTrace]）：老師這邊最後一題 */
+    internal fun askTrace(): String {
+        val h = j?.optJSONObject("hand")?.takeIf { shown } ?: return ""
+        val a = h.optJSONArray("asks")?.let { it.optJSONObject(it.length() - 1) } ?: return ""
+        val words = a.optString("words"); val waiting = a.optBoolean("waiting"); val n = if (waiting) 0 else words.toByteArray().size
+        return "老師 字=$n/$n 念=${if (answering) voice?.now ?: 0 else 0}/${answer.size} 聲音等=${voice?.takeIf { answering }?.prep ?: 0} 等=${if (waiting) words else ""} 註=${str(h, "note") ?: handNote ?: mute ?: ""}"
+    }
+
     private fun answerFill() {
         val c = answerBox ?: return
         val paused = answering && voice?.paused == true
         val on = act.look.getBoolean("voice")
-        val state = listOf(answer.firstOrNull(), answer.size, answerAt, answering, paused, on, mute)
+        val prep = voice?.takeIf { answering }?.prep ?: 0
+        val state = listOf(answer.firstOrNull(), answer.size, answerAt, answering, paused, on, mute, prep)
         if (state == answerDrawn) return
         answerDrawn = state
         c.visibility = if (answer.isEmpty() || !on) View.GONE else View.VISIBLE
         val m = mute
-        if (m == null) return act.sayBar(c, answer, answerAt, answering, paused, ::answerSeek, ::answerPause) { hush(); answerFill() }
+        if (m == null) return act.sayBar(c, answer, answerAt, answering, paused, ::answerSeek, ::answerPause, prep = prep) { hush(); answerFill() }
         // 念不出來就寫原因（有字幕的張寫在字幕下面）
         c.removeAllViews()
         if (j?.isNull("line") != false) c.addView(text(m, 12f, col(R.color.muted))) else c.visibility = View.GONE
@@ -370,6 +388,27 @@ internal class Lesson(private val act: NookActivity) {
     internal fun hold() {
         val v = j ?: return
         if (!v.optBoolean("paused") && v.optInt("lines") > 0) lineDo("pause") else { hush(); tick() }
+    }
+
+    private val voiced get() = mute == null && act.look.getBoolean("voice")
+
+    /** 正在答的那題照樣寫完、不念 */
+    private fun unread(why: String?) {
+        hushed = true
+        if (why != null && voiced) { handNote = why; handDrawn = ""; j?.let(::drawHand) }
+    }
+
+    /** 改去跟 Natasha 說話：老師先停，還沒開口的也不念，不蓋過去、不錄進去 */
+    internal fun giveWay() {
+        hold()
+        if (asking) unread(null)
+    }
+
+    /** 耳機拔了：在念的停在這句，還沒開口的也不念 */
+    internal fun unplugged() {
+        val on = voice?.speaking == true
+        if (on) hold()
+        if (on || asking) unread(EARS)
     }
 
     private fun micDown() {
@@ -457,6 +496,7 @@ internal class Lesson(private val act: NookActivity) {
         // 問新的：上一題的答案不念了
         if (answering) hush()
         answer.clear(); answerFill()
+        hushed = false; handNote = null; handPlugged = act.audio.plugged()
         // 送出鈕先鎖起來（Rust 那邊也會擋重複送）
         j?.let { v -> v.optJSONObject("hand")?.put("asking", true)?.put("note", JSONObject.NULL)?.put("retry", JSONObject.NULL); drawHand(v) }
         hand(q.trim())
@@ -568,7 +608,7 @@ internal class Lesson(private val act: NookActivity) {
         if (more.isNotEmpty()) at.addView(act.sideRow(more.map { q ->
             act.soft(q) { ask(q) }.apply { isEnabled = !asking; if (asking) alpha = .5f }
         }, 0, 8))
-        str(h, "note")?.let { n ->
+        (str(h, "note") ?: handNote)?.let { n ->
             b.addView(LinearLayout(act).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(text(n, 12f, col(R.color.warn)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))

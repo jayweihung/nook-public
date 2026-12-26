@@ -95,7 +95,9 @@
   #lkcard p { margin: 2px 0 10px; color: var(--fg); }
   #lkcard p:last-child { margin-bottom: 0; }
   /* 這本的筆記側欄（劃線、筆記、書籤三分頁，跟網頁版 NotesSidebar 一樣）；窄的時候蓋滿 */
-  #side { position: absolute; z-index: 12; top: 0; right: 0; bottom: 0; width: min(320px, 100%); display: flex; flex-direction: column;
+  /* 左右欄多寬：拖過的由 reader.js 寫進這兩個變數 */
+  :root { --leftw: 300px; --sidew: 320px; }
+  #side { position: absolute; z-index: 12; top: 0; right: 0; bottom: 0; width: min(var(--sidew), 100%); display: flex; flex-direction: column;
     background: var(--panel); box-shadow: -8px 0 24px rgb(0 0 0 / .1); }
   /* 三分頁：一條槽，選到的那塊深一點 */
   #side nav { display: flex; gap: 2px; margin: 12px 12px 8px; padding: 3px; border-radius: 10px; background: var(--tint); }
@@ -126,7 +128,7 @@
   #sidelist li.edit .btns button { height: 30px; padding: 0 12px; }
   #sidelist li.edit .btns button:last-child { color: var(--accent); font-weight: 600; }
   /* 左邊的目錄、書內搜尋（同時只開一個）；窄的時候蓋滿 */
-  .left { position: absolute; z-index: 12; top: 0; left: 0; bottom: 0; width: min(300px, 100%); display: flex; flex-direction: column;
+  .left { position: absolute; z-index: 12; top: 0; left: 0; bottom: 0; width: min(var(--leftw), 100%); display: flex; flex-direction: column;
     background: var(--panel); box-shadow: 8px 0 24px rgb(0 0 0 / .1); }
   main.pushed .left { box-shadow: none; }
   .left ol { flex: 1; overflow: auto; margin: 0; padding: 8px; list-style: none; }
@@ -139,8 +141,15 @@
   .left li .seen.done { color: var(--accent); }
   .left li mark { background: rgb(250 204 21 / .45); color: inherit; }
   /* 夠寬時目錄／搜尋不蓋書，書往右推 */
-  main.pushed #pdf { left: 300px; }
-  main.pushed #epub { left: 324px; }
+  main.pushed #pdf { left: var(--leftw); }
+  main.pushed #epub { left: calc(var(--leftw) + 24px); }
+  /* 欄邊可以拖的線：中間一小段淡色，跟 App 其他頁一樣。只給滑鼠用，手機和很窄的時候欄蓋住書，沒得拖 */
+  .grip { position: absolute; z-index: 1; top: 0; bottom: 0; right: -3px; width: 6px; display: none; align-items: center; justify-content: center; cursor: col-resize; touch-action: none; }
+  #side .grip { right: auto; left: -3px; }
+  .grip::before { content: ""; width: 2px; height: 28px; border-radius: 1px; background: var(--muted); opacity: .45; }
+  .grip:hover, .grip.on { background: color-mix(in srgb, var(--accent) 35%, transparent); }
+  .grip:hover::before, .grip.on::before { background: var(--accent); opacity: 1; }
+  @media (hover: hover) and (min-width: 640px) { .grip { display: flex; } }
   #findform { display: flex; gap: 4px; padding: 12px 12px 4px; }
   #findq { flex: 1; min-width: 0; font: inherit; color: var(--fg); background: var(--bg); border: 0; border-radius: 8px; padding: 6px 10px; }
   #findq:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

@@ -20,6 +20,7 @@ use gpui_kit::{
 use nook_core::eda;
 use nook_core::llm::code::{self as cd, Board, Code, Mark, Mode, Tone};
 
+use crate::split::{CODE_EDIT, CODE_TASK};
 use crate::theme::{px, tx, Tokens};
 use crate::wiki::today;
 use crate::{ui, Root};
@@ -512,7 +513,10 @@ impl Root {
             .map(|b| {
                 let lines = c.code().lines().count() as f32 + 2.;
                 let h = (lines * EDIT_LINE + 16.).clamp(EDIT_H.0, EDIT_H.1);
-                Editor::new(&b.state).h(px(h))
+                let h = self.pane_auto(&CODE_EDIT, h);
+                (div().flex().flex_col())
+                    .child(Editor::new(&b.state).h(px(h)))
+                    .child(self.splitter_at(&CODE_EDIT, h, t, cx))
             });
         let work = (div().flex().flex_col().gap(px(12.)))
             .children(editor)
@@ -527,13 +531,21 @@ impl Root {
                 )
                 .into_any_element()
         } else {
-            (div().flex_1().min_h_0().flex().gap(px(20.)))
+            (div().flex_1().min_h_0().flex())
                 .child(
-                    (div().id("code-task").flex_none().w(px(320.)).h_full())
-                        .overflow_y_scroll()
-                        .track_scroll(&self.llm.code.scroll)
-                        .pb(px(24.))
-                        .child(task),
+                    (div()
+                        .id("code-task")
+                        .flex_none()
+                        .w(px(self.pane_w(&CODE_TASK)))
+                        .h_full())
+                    .overflow_y_scroll()
+                    .track_scroll(&self.llm.code.scroll)
+                    .pb(px(24.))
+                    .child(task),
+                )
+                .child(
+                    (div().flex_none().h_full().px(px(10.)))
+                        .child(self.splitter(&CODE_TASK, t, cx)),
                 )
                 .child(
                     (div().id("code-work").flex_1().min_w_0().h_full())

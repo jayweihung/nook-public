@@ -3,8 +3,9 @@
 
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use jni::objects::{JByteArray, JClass, JLongArray, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
@@ -24,8 +25,13 @@ use crate::{api, api_err, call, fail, guard, open, opt_string, string, text};
 
 /// 切到哪了（新的一輪、插話、登出時重來）
 static SPEECH: Mutex<Option<Speech>> = Mutex::new(None);
-/// 正在念的那句（Kotlin 的念稿執行緒一次只讀一句）
-static TTS: Mutex<Option<Box<dyn Read + Send>>> = Mutex::new(None);
+/// 正在念的那句（Kotlin 的念稿執行緒一次只讀一句）：收聲音的在自己的執行緒，停掉時不用等它（#1253）
+static TTS: Mutex<Option<Sound>> = Mutex::new(None);
+/// 停掉一次加一：等聲音的那條看到就不等了
+static TTS_CUT: AtomicU64 = AtomicU64::new(0);
+/// 隔多久看一次停了沒、斷了多久沒有新的聲音就放掉這句
+const TTS_LOOK: Duration = Duration::from_millis(50);
+const TTS_STALL: Duration = Duration::from_secs(15);
 /// 對話串在哪一串（[`Seeing::topic`]，#870）：chat、say 記，finish 照它拿回存好的那串
 static TOPIC: Mutex<Option<String>> = Mutex::new(None);
 /// forget 一次加一：讀網路時不拿著鎖（forget 不用等），讀完看這個決定放不放回去（審查 a25f480）
@@ -35,7 +41,13 @@ fn speech() -> MutexGuard<'static, Option<Speech>> {
     SPEECH.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn tts_now() -> MutexGuard<'static, Option<Box<dyn Read + Send>>> {
+/// 一句的聲音：一段一段到的，和拿了還沒讀完的
+struct Sound {
+    more: Receiver<Vec<u8>>,
+    left: Vec<u8>,
+}
+
+fn tts_now() -> MutexGuard<'static, Option<Sound>> {
     TTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -54,6 +66,12 @@ fn hush() {
     // 先清再加：讀到一半的那條讀完看到新的一輪就不放回去（資安審查 bd78532）
     *tts_now() = None;
     TTS_ROUND.fetch_add(1, Ordering::SeqCst);
+    tts_stop();
+}
+
+/// 這句不念了：在等聲音的馬上放開，後端卡住也不擋下一句
+pub fn tts_stop() {
+    TTS_CUT.fetch_add(1, Ordering::SeqCst);
 }
 
 fn lines(chat: &[Line]) -> Value {
@@ -363,7 +381,7 @@ pub fn live(job: i64, rev: Option<&str>) -> Value {
     }
 }
 
-/// 收尾：拿存好的對話串，她最後那則沒念完的也交出來：`{"lines","say","note"?}`；note：她這輪沒寫出字
+/// 收尾：拿存好的對話串，她最後那則沒念完的也交出來：`{"lines","say","reply","note"?}`；reply：這輪回的那段（字接著長要用）；note：她這輪沒寫出字
 pub fn finish(job: i64) -> Value {
     let api = match api() {
         Ok(a) => a,
@@ -380,7 +398,8 @@ pub fn finish(job: i64) -> Value {
                 last.map_or_else(|| feed(&tail, &[], true), |l| feed(&l.body, &l.moods, true));
             *speech() = None;
             let note = natasha::no_reply(&c.chat, &tail).then_some(natasha::NO_REPLY);
-            json!({ "lines": lines(&c.chat), "say": say, "note": note })
+            let reply = last.map_or("", |l| l.body.as_str());
+            json!({ "lines": lines(&c.chat), "say": say, "note": note, "reply": reply })
         }
         Err(e) => api_err(e),
     }
@@ -437,10 +456,50 @@ pub fn listen(pcm: &[u8]) -> Value {
 /// 念一句：`{"rate"}`，接著 ttsRead 一路讀 s16le 單聲道；錯誤 `{"error","busy"}`（busy：念稿沒空，後面的也別念）。
 /// `tutor` 有給用那位老師的聲音（#603）
 pub fn tts(tutor: Option<&str>, text: &str) -> Value {
+    let (tutor, text) = (tutor.map(str::to_owned), text.to_owned());
+    tts_open(move || api().and_then(|a| a.tts_as(tutor.as_deref(), &text)))
+}
+
+type Opened = Result<(u32, Box<dyn Read + Send>), ApiError>;
+
+fn tts_open(open: impl FnOnce() -> Opened + Send + 'static) -> Value {
+    let cut = TTS_CUT.load(Ordering::SeqCst);
     *tts_now() = None;
-    match api().and_then(|a| a.tts_as(tutor, text)) {
-        Ok((rate, r)) => {
-            *tts_now() = Some(r);
+    let (head, opened) = mpsc::channel();
+    let (tx, more) = mpsc::channel();
+    // 一句 ≤200 字，全收下來也只有一兩 MB：先收著，暫停很久也不會斷
+    std::thread::spawn(move || {
+        let mut r = match open() {
+            Ok((rate, r)) => {
+                let _ = head.send(Ok(rate));
+                r
+            }
+            Err(e) => {
+                let _ = head.send(Err(e));
+                return;
+            }
+        };
+        let mut b = vec![0; 8192];
+        // 停掉的那句沒人收了，這條也就結束
+        while let Ok(n @ 1..) = r.read(&mut b) {
+            if tx.send(b[..n].to_vec()).is_err() {
+                return;
+            }
+        }
+    });
+    let got = loop {
+        match opened.recv_timeout(TTS_LOOK) {
+            Ok(x) => break x,
+            Err(RecvTimeoutError::Timeout) if TTS_CUT.load(Ordering::SeqCst) == cut => {}
+            Err(_) => return json!({ "error": "停了", "cut": true }),
+        }
+    };
+    match got {
+        Ok(rate) => {
+            *tts_now() = Some(Sound {
+                more,
+                left: Vec::new(),
+            });
             json!({ "rate": rate })
         }
         Err(ApiError::Http(503)) => json!({ "error": "現在念不出來，看字就好", "busy": true }),
@@ -455,21 +514,29 @@ pub fn tts(tutor: Option<&str>, text: &str) -> Value {
     }
 }
 
-/// 讀進 buf：讀到幾個 byte，0 是念完（或被停了）
+/// 讀進 buf：讀到幾個 byte，0 是念完（或被停了、斷了）
 pub fn tts_read(buf: &mut [u8]) -> usize {
-    let round = TTS_ROUND.load(Ordering::SeqCst);
-    let Some(mut r) = tts_now().take() else {
+    let cut = TTS_CUT.load(Ordering::SeqCst);
+    let Some(mut s) = tts_now().take() else {
         return 0;
     };
-    match r.read(buf) {
-        Ok(n) if n > 0 => {
-            if TTS_ROUND.load(Ordering::SeqCst) == round {
-                *tts_now() = Some(r);
-            }
-            n
+    let asked = Instant::now();
+    while s.left.is_empty() {
+        match s.more.recv_timeout(TTS_LOOK) {
+            Ok(b) => s.left = b,
+            Err(RecvTimeoutError::Timeout)
+                if TTS_CUT.load(Ordering::SeqCst) == cut && asked.elapsed() < TTS_STALL => {}
+            Err(_) => return 0,
         }
-        _ => 0,
     }
+    let n = s.left.len().min(buf.len());
+    buf[..n].copy_from_slice(&s.left[..n]);
+    s.left.drain(..n);
+    // 讀的時候停掉的就不放回去（資安審查 bd78532）
+    if TTS_CUT.load(Ordering::SeqCst) == cut {
+        *tts_now() = Some(s);
+    }
+    n
 }
 
 /// 登入的人在用的模型下載；登出就停、換一個新的
@@ -761,6 +828,44 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_tutorTts<'l>(
     })
 }
 
+/// 停念稿：畫面執行緒叫，不等網路
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaTtsStop<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+) {
+    tts_stop();
+}
+
+/// 先叫醒她：打開她、要說話、開始打字時叫，不等結果
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaWake<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+) {
+    if let Ok(a) = api() {
+        std::thread::spawn(move || a.wake());
+    }
+}
+
+/// 寫完換成存好的那則，從第幾個 byte 接著長（[`typing::resume`]）
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_typingResume<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    body: JString<'l>,
+    reply: JString<'l>,
+    partial: JString<'l>,
+    shown: jint,
+) -> jint {
+    guard(&mut env, 0, |env| {
+        let (body, reply) = (string(env, &body)?, string(env, &reply)?);
+        let partial = string(env, &partial)?;
+        let at = typing::resume(&body, &reply, &partial, shown.max(0) as usize);
+        Ok(at as jint)
+    })
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaTtsRead<'l>(
     mut env: JNIEnv<'l>,
@@ -823,6 +928,58 @@ mod tests {
     }
 
     use super::*;
+
+    /// 給幾段聲音，之後就卡住不動（後端卡住、網路斷在半路）
+    struct Stuck(Vec<Vec<u8>>);
+    impl Read for Stuck {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let Some(b) = self.0.pop() else {
+                std::thread::sleep(Duration::from_secs(30));
+                return Ok(0);
+            };
+            buf[..b.len()].copy_from_slice(&b);
+            Ok(b.len())
+        }
+    }
+
+    /// #1253：停掉的那句卡在後端，下一句照念，不用等它
+    #[test]
+    fn 停掉的那句卡住_不擋下一句() {
+        let _g = crate::test_global();
+        let quick = |t: Instant| assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        let halt = || {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                tts_stop();
+            })
+        };
+        // 卡在還沒回
+        let (t, h) = (Instant::now(), halt());
+        let v = tts_open(|| {
+            std::thread::sleep(Duration::from_secs(30));
+            Err(ApiError::Http(500))
+        });
+        assert_eq!(v["cut"], true);
+        quick(t);
+        h.join().unwrap();
+        // 卡在聲音到一半
+        let mut b = [0; 8];
+        assert_eq!(
+            tts_open(|| Ok((24000, Box::new(Stuck(vec![vec![1; 4]])))))["rate"],
+            24000
+        );
+        assert_eq!(tts_read(&mut b), 4);
+        let (t, h) = (Instant::now(), halt());
+        assert_eq!(tts_read(&mut b), 0);
+        quick(t);
+        h.join().unwrap();
+        // 下一句照念到完，一段比 buf 長的分幾次給
+        let v = tts_open(|| Ok((24000, Box::new(std::io::Cursor::new(vec![7; 11])))));
+        assert_eq!(v["rate"], 24000);
+        let got: Vec<_> =
+            std::iter::from_fn(|| Some(tts_read(&mut b)).filter(|n| *n > 0)).collect();
+        assert_eq!(got, [8, 3]);
+    }
 
     /// 字幕框那則不在拿回來的對話裡（#1211）：拿前後那段，照 id 排；不在這串是空的；登入過期照說
     #[test]

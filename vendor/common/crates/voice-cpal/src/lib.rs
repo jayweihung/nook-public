@@ -609,11 +609,16 @@ mod tests {
     fn 念一句標得出是哪句_停了後面的不去拿_念不出來說原因() {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let log = asked.clone();
+        // 「後面」排進去了才讓「壞」失敗：不然機器快的時候，「後面」算在新的一輪
+        let (queued, wait) = std::sync::mpsc::channel();
         let s = Speaker::new(
             Box::new(move |_, t| {
                 lock(&log).push(t.to_string());
                 match t {
-                    "壞" => Err(Some("現在念不出來".into())),
+                    "壞" => {
+                        let _ = wait.recv_timeout(Duration::from_secs(5));
+                        Err(Some("現在念不出來".into()))
+                    }
                     // 半秒
                     _ => Ok((48_000, Box::new(std::io::Cursor::new(vec![9; 48_000])))),
                 }
@@ -626,6 +631,7 @@ mod tests {
         s.stop();
         s.say_tag(8, "壞".into());
         s.say_tag(9, "後面".into());
+        queued.send(()).unwrap();
         until(|| !s.speaking());
         assert_eq!(s.take_error(), Some(Some("現在念不出來".into())));
         assert_eq!(*lock(&asked), ["第一句", "壞"]);

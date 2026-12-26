@@ -11,8 +11,8 @@ pub const POLL_MS: u64 = 1000;
 const SOON_MS: u64 = 60;
 /// 每秒至少幾個字
 const PACE: u64 = 40;
-/// 落後的字大約在這段時間內追上
-const CATCH_MS: u64 = 350;
+/// 落後的字大約用這段時間追上：她常常不到一秒就寫完，整段一起到也要看得出一個字一個字出來
+const CATCH_MS: u64 = 1200;
 
 /// 問完一次，多久再問。`asked`：帶去問的 rev；`got`：回的（後端不會等的沒有）；`took_ms`：這次等了多久
 pub fn ask_again(asked: Option<&str>, got: Option<&str>, took_ms: u64) -> u64 {
@@ -42,6 +42,16 @@ pub fn step(text: &str, shown: usize, ms: u64) -> usize {
         .char_indices()
         .nth(n as usize)
         .map_or(text.len(), |(i, _)| at + i)
+}
+
+/// 寫完換成存好的那則，畫面從哪個 byte 接著長：`body` 是畫面上那則（她連著回的會接成一則），`reply` 是她最後那則，
+/// `partial` 寫到一半時已經顯示到 `shown`。一整段一起到的從 `reply` 開頭長；`reply` 不在 `body` 裡就整則顯示
+pub fn resume(body: &str, reply: &str, partial: &str, shown: usize) -> usize {
+    let Some(from) = body.rfind(reply).filter(|_| !reply.is_empty()) else {
+        return body.len();
+    };
+    let done = partial[..floor(partial, shown)].trim();
+    from + reply.find(done).map_or(0, |i| i + done.len())
 }
 
 fn floor(text: &str, mut i: usize) -> usize {
@@ -147,6 +157,35 @@ mod tests {
         assert!((8..80).contains(&n), "一大段也在幾秒內出完：{n} 步");
         assert_eq!(step("好", 3, TICK_MS), 3);
         assert_eq!(step("換短了", 100, TICK_MS), 9);
+    }
+
+    #[test]
+    fn 不到一秒寫完的_也看得出一個字一個字長() {
+        let text = "台積電今天外資賣超，".repeat(10);
+        let (mut at, mut ms) = (0, 0);
+        while at < text.len() {
+            (at, ms) = (step(&text, at, TICK_MS), ms + TICK_MS);
+        }
+        assert!((1000..6000).contains(&ms), "{ms}");
+    }
+
+    #[test]
+    fn 換成存好的那則_從顯示到的地方接著長() {
+        let reply = "先看**重點**，再看數字。";
+        let at = "先看**重點**".len();
+        assert_eq!(resume(reply, reply, reply, at), at);
+        assert_eq!(resume(reply, reply, "", 0), 0, "一整段一起到的從頭長");
+        let body = format!("上一則。\n\n{reply}");
+        assert_eq!(resume(&body, reply, reply, at), "上一則。\n\n".len() + at);
+        assert_eq!(
+            resume(reply, reply, "改掉的舊字", 6),
+            0,
+            "存好的跟寫到一半的不同"
+        );
+        assert_eq!(resume("別人的", reply, reply, at), "別人的".len());
+        assert_eq!(resume(reply, "", "", 0), reply.len());
+        let mid = resume(reply, reply, reply, 4);
+        assert!(reply.is_char_boundary(mid));
     }
 
     #[test]

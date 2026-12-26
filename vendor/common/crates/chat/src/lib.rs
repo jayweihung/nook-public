@@ -11,7 +11,7 @@ pub mod hold;
 pub mod trail;
 pub mod typing;
 
-pub use hold::hold_only;
+pub use hold::{go_on_only, hold_only};
 use serde::Deserialize;
 use serde_json::{json, Value};
 

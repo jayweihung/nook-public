@@ -12,9 +12,6 @@ use super::*;
 
 /// 播放時每一步停多久，看得清楚哪顆燈變了
 const STEP_MS: u64 = 450;
-/// 板子最高佔這麼多，再多在裡面捲；有狀態圖的多給一點，窄的時候疊在下面也看得到整張
-const MAX_H: f32 = 260.;
-const FSM_MAX_H: f32 = 400.;
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -276,11 +273,14 @@ impl Root {
         // 第一次跑還沒回來、沒跑成：開著的還是原來的波形，在這裡說
         let first = self.play_first(o);
         let h = board.height(f64::from(unpx(w)), &EstMeasurer) as f32;
-        let most = if o.machine.is_some() {
-            FSM_MAX_H
+        let pane = if o.machine.is_some() {
+            &split::CHIP_FSM
         } else {
-            MAX_H
+            &split::CHIP_BOARD
         };
+        // 拖不過圖自己的高，再高也是空的
+        let most = self.pane_max(pane).min(h);
+        let area_h = self.pane_to(pane, h.min(pane.def), most);
         let playing = self.chip.board.playing.is_some();
         let step = |id: &'static str, icon, tip: &'static str| {
             (Button::new(id).ghost().small()).icon(icon).tooltip(tip)
@@ -374,7 +374,7 @@ impl Root {
                 .child(
                     div()
                         .id("chip-board-area")
-                        .max_h(px(most))
+                        .max_h(px(area_h))
                         .overflow_y_scroll()
                         .rounded(px(6.))
                         .bg(rgb(chip_theme::COLORS.bg))
@@ -384,6 +384,8 @@ impl Root {
                         }))
                         .child(div().h(px(h)).w_full().flex().child(paint)),
                 )
+                // 圖本來就矮的沒得拖
+                .children((h > pane.min).then(|| self.splitter_to(pane, area_h, most, t, cx)))
                 .children(o.machine.as_ref().map(|m| {
                     div()
                         .pt(px(6.))

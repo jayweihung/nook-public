@@ -971,7 +971,9 @@ impl Root {
     fn chip_prepare_wave(&mut self, cx: &mut Context<Self>) {
         let size = self.chip.area.get().size;
         let (w, h) = (unpx(size.width), unpx(size.height));
+        let names = dw::set_label_w(self.pane_set(&split::WAVE_NAMES));
         let c = &mut self.chip;
+        c.dirty |= names;
         let Some(Doc::Wave(o)) = c.cur.as_mut() else {
             return;
         };
@@ -1290,7 +1292,7 @@ impl Root {
                     ui::empty(Lucide::AudioLines, "勾左邊的訊號，這裡就畫出波形", None, t)
                         .into_any_element()
                 } else {
-                    self.chip_wave(o, cx)
+                    self.chip_wave(o, t, cx)
                 },
             ),
             Doc::Gds(g) => (
@@ -1827,7 +1829,7 @@ impl Root {
     }
 
     /// 波形：nook-draw 的 wave 畫的 Prim 畫到 gpui；滾輪、拖曳、點一下接在這塊上
-    fn chip_wave(&self, o: &Opened, cx: &mut Context<Self>) -> AnyElement {
+    fn chip_wave(&self, o: &Opened, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         // 還沒算好的第一次：先用一個空的佔高度，量到寬度就會算
         let mut view = o.view.clone().unwrap_or_else(|| dw::WaveView {
             t0: o.win.0,
@@ -1845,7 +1847,20 @@ impl Root {
             .map(|(i, &m)| (m, format!("M{}", i + 1)))
             .collect();
         let colors = chip_theme::WAVE;
-        self.chip_surface(
+        // 訊號名和波形中間那條：疊在圖上，還沒量到寬就先不放
+        let w = f64::from(o.view_w);
+        let names = (w > 0.).then(|| {
+            (div().absolute().top_0().bottom_0())
+                .left(px(dw::label_w(w) as f32))
+                .child(self.splitter_to(
+                    &split::WAVE_NAMES,
+                    dw::label_w(w) as f32,
+                    dw::label_max(w) as f32,
+                    t,
+                    cx,
+                ))
+        });
+        let wave = self.chip_surface(
             cx,
             surface(self.chip.area.clone(), move |b, window, cx| {
                 let m = qt_chart_gpui::GpuiMeasurer::new(window, cx, zoom);
@@ -1854,7 +1869,11 @@ impl Root {
                     qt_chart_gpui::paint_prim(&font, 1., zoom(), &p, b.origin, window, cx);
                 }
             }),
-        )
+        );
+        (div().relative().flex_1().min_h_0().flex().flex_col())
+            .child(wave)
+            .children(names)
+            .into_any_element()
     }
 
     /// 畫圖那塊的外框：滾輪、拖曳、點一下、滑鼠停留都接在這裡，照開的檔分過去

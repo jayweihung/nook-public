@@ -1,6 +1,8 @@
 //! 波形檢視器（#680 7a）：每列一個訊號，1 位元畫高低線（x 紅、z 黃），多位元畫匯流排格子寫十六進位，
 //! 太密的地方畫一塊陰影；上方時間軸、一條游標。輸出 qt-chart 的 Prim（CSS 像素、pr=1）。
 //! 段怎麼切、游標值怎麼算由 core 做（照時間窗和像素寬，每個像素最多一個轉換）；這裡只畫，不讀檔、不算值。
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use qt_chart::render::text::{make_font, TextMeasurer};
 use qt_chart::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
 
@@ -14,7 +16,27 @@ const NARROW_W: f64 = 560.0;
 /// 這個畫面寬度下的名字欄寬：寬螢幕固定 `LABEL_W`；窄螢幕（手機直立）縮成約三成、不小於 84，
 /// 圖區才有地方。桌面（寬度都大於 `NARROW_W`）結果不變。
 pub fn label_w(w: f64) -> f64 {
-    if w >= NARROW_W {
+    fit_label(LABEL_SET.load(Ordering::Relaxed), w)
+}
+
+/// 名字欄自己定的寬（電腦版拖出來的）；0 是沒定，照畫面寬自動
+static LABEL_SET: AtomicU32 = AtomicU32::new(0);
+
+/// 定名字欄的寬，`None` 回到自動；跟原本不一樣才回 true（圖要重算）
+pub fn set_label_w(w: Option<f32>) -> bool {
+    let w = w.map_or(0, |w| w.round().max(1.0) as u32);
+    LABEL_SET.swap(w, Ordering::Relaxed) != w
+}
+
+/// 名字欄最多佔畫面一半，圖區不會被擠掉
+pub fn label_max(w: f64) -> f64 {
+    (w * 0.5).max(84.0)
+}
+
+fn fit_label(set: u32, w: f64) -> f64 {
+    if set > 0 {
+        f64::from(set).clamp(84.0, label_max(w))
+    } else if w >= NARROW_W {
         LABEL_W
     } else {
         (w * 0.3).clamp(84.0, LABEL_W)
@@ -783,6 +805,12 @@ mod tests {
         assert_eq!(label_w(NARROW_W), LABEL_W);
         assert!((label_w(328.0) - 98.4).abs() < 1e-9);
         assert_eq!(label_w(200.0), 84.0);
+        // 拖出來的寬：照拖的，最多一半、不小於 84；沒拖過同上
+        assert_eq!(fit_label(300, 1200.0), 300.0);
+        assert_eq!(fit_label(900, 1200.0), 600.0);
+        assert_eq!(fit_label(10, 1200.0), 84.0);
+        assert_eq!(fit_label(300, 100.0), 84.0);
+        assert_eq!(fit_label(0, 1200.0), LABEL_W);
         // 點選、畫面座標都跟著窄欄走：328 寬時圖區從 98.4 開始
         let v = WaveView {
             t0: 0,

@@ -18,6 +18,7 @@ use nook_draw::play::{Maze, Placing, PLACE_GOAL};
 
 use super::*;
 use crate::media::WRONG;
+use crate::split::{measure, DRILL_TOP, JR_WORDS};
 use crate::wiki::today;
 
 /// 一行字最寬到這裡，再寬眼睛要找下一行
@@ -492,9 +493,18 @@ impl Root {
         let two = flow.is_some() && self.main_w >= TWO_W;
         let column = || div().flex().flex_col().gap(px(20.));
         let (flow, side) = if two { (None, flow) } else { (flow, None) };
+        // 沒拖過兩欄平分；拖到底右邊也留得下 JR_WORDS.min
+        let room = self.main_w - self.pane_w(&crate::split::CHIP_LIST) - 28. - 32.;
+        let words_most = room - JR_WORDS.min;
+        let words_w = self.pane_to(&JR_WORDS, (room / 2.).min(PAGE_W), words_most);
         let words = column()
-            .max_w(px(PAGE_W))
-            .when(two, |d| d.flex_1().min_w_0())
+            .map(|d| {
+                if two {
+                    d.flex_none().w(px(words_w))
+                } else {
+                    d.max_w(px(PAGE_W))
+                }
+            })
             .children(due_line)
             .child(
                 div()
@@ -558,9 +568,15 @@ impl Root {
                     .children(steps),
             )
             .child(
-                (div().flex().items_start().gap(px(32.)))
+                (div().flex().items_start())
                     .when(!two, |d| d.flex_col())
                     .child(words)
+                    .when(two, |d| {
+                        d.child(
+                            (div().flex_none().self_stretch().px(px(16.)))
+                                .child(self.splitter_to(&JR_WORDS, words_w, words_most, t, cx)),
+                        )
+                    })
                     .children(side.map(|f| div().flex_1().min_w_0().max_w(px(PAGE_W)).child(f))),
             );
         Some(
@@ -1026,7 +1042,11 @@ impl Root {
             .flex_none()
             .map(|e| {
                 if tight {
-                    e.w_full().max_h(gpui_kit::relative(0.6)).pb(px(12.))
+                    let e = e.relative().w_full().pb(px(12.));
+                    match self.pane_set(&DRILL_TOP) {
+                        Some(_) => e.max_h(px(self.pane_auto(&DRILL_TOP, 0.))),
+                        None => e.max_h(gpui_kit::relative(0.6)),
+                    }
                 } else {
                     e.h_full().w(px(self.pane_w(&crate::split::CHIP_DRILL)))
                 }
@@ -1036,6 +1056,13 @@ impl Root {
             .gap(px(10.))
             .child(top)
             .child(body)
+            // 線放在底下留的那 12 裡
+            .when(tight, |d| {
+                d.child(measure(&DRILL_TOP)).child(
+                    (div().absolute().left_0().right_0().bottom(px(10.)))
+                        .child(self.splitter_at(&DRILL_TOP, 0., t, cx)),
+                )
+            })
             .into_any_element()
     }
 

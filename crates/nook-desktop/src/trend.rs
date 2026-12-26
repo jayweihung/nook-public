@@ -25,6 +25,7 @@ use nook_core::hot::{self, Saved};
 use nook_core::natasha::{MediaAt, TRANSCRIPT_MAX};
 use nook_core::{trend, yt};
 
+use crate::split::{measure, VIDEO_NOTES};
 use crate::theme::{px, tx, unpx, Tokens};
 use crate::{late, library, login, media, now_ms, tz_min, ui, web, Root, Section, OPENING};
 
@@ -1580,7 +1581,7 @@ impl Root {
         }
     }
 
-    /// 影片下面的「重點」：有人整理過（同步上來的）才有，按一下展開，最高 240
+    /// 影片下面的「重點」：有人整理過（同步上來的）才有，按一下展開，最高 240，拖上面那條可以改
     pub(crate) fn video_notes(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
         let h = self.hot.as_ref()?;
         let text = trend::note(&h.favs, &h.video.as_ref()?.item.id)?.to_owned();
@@ -1630,16 +1631,32 @@ impl Root {
         let body = open.then(|| {
             div()
                 .id("video-notes-text")
-                .max_h(px(240.))
+                .relative()
+                .max_h(px(self.pane_auto(&VIDEO_NOTES, VIDEO_NOTES.def)))
                 .overflow_y_scroll()
                 .px(px(16.))
                 .pb(px(12.))
                 .text_size(tx(13.))
                 .line_height(relative(1.7))
                 .child(text)
+                .child(measure(&VIDEO_NOTES))
         });
-        let card = ui::card(t).flex_none().child(head).children(body);
-        Some(card.into_any_element())
+        // 線放在影片（原生頁面，收不到滑鼠）和卡片中間那 14 的空
+        let line = open.then(|| {
+            (div().absolute().top(px(-7.)).left_0().right_0()).child(self.splitter_at(
+                &VIDEO_NOTES,
+                VIDEO_NOTES.def,
+                t,
+                cx,
+            ))
+        });
+        let card = ui::card(t).child(head).children(body);
+        Some(
+            (div().relative().flex_none())
+                .child(card)
+                .children(line)
+                .into_any_element(),
+        )
     }
 
     /// 影片頁的背光、字卡現在開著沒（跟面板同一筆設定）

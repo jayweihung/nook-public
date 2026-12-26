@@ -2,19 +2,23 @@
 //! 版面照 #553 的「上課設計」：寬的時候黑板在左、講解在右；窄的時候講解收到黑板下面。
 //! 進度和作答照「第幾張」存在後端（跟網頁同一份），寫入的端點還沒開給金鑰時照樣能上，只是不記。
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::ops::{Deref, DerefMut};
+use std::ops::{Deref, DerefMut, Range};
+use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, IconName, Sizable};
 use gpui_kit::{
-    div, img, prelude::*, rgb, rgba, Animation, AnimationExt, AnyElement, Context, Entity,
-    FontWeight, HighlightStyle, Image, ImageFormat, ImageSource, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, ScrollHandle, SharedString, StyledText, Subscription,
+    canvas, div, img, prelude::*, rgb, rgba, Animation, AnimationExt, AnyElement, App, Bounds,
+    Context, Entity, FontWeight, HighlightStyle, Image, ImageFormat, ImageSource, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, ScrollHandle, SharedString, StyledText,
+    Subscription, Window,
 };
 use nook_core::api::{ApiError, Client, Result as ApiResult};
 use nook_core::cache::BookKind;
@@ -28,8 +32,10 @@ use nook_core::seat::{
     self, board_lines, write_failure, FINISH_RETRY_MS, FINISH_TRIES, PREP_POLL_MS, SAVE_MS,
 };
 
+use crate::bigfig::BigFig;
 use crate::deep::{self, Deep};
 use crate::media::BLEED;
+use crate::natasha::{reveal, Chatting, With};
 use crate::spin;
 use crate::stage::corner;
 use crate::theme::{px, tx, Tokens};
@@ -72,7 +78,7 @@ pub(crate) struct Seat {
     pub(crate) hand: Hand,
     /// 老師回答裡畫的圖（哪一題 → 圖）
     pub(crate) hand_figs: HashMap<i64, Arc<Image>>,
-    /// 按了「舉手」才有的輸入框（換張也留著）
+    /// 舉手的輸入框（換張也留著）
     pub(crate) hand_q: Option<Entity<InputState>>,
     pub(crate) _hand_sub: Option<Subscription>,
     pub(crate) hand_ticking: bool,
@@ -92,10 +98,26 @@ pub(crate) struct Seat {
     /// 答案寫到哪念到哪：後面寫好的接著念；按停、換去聽別的就不接
     pub(crate) answer_on: bool,
     pub(crate) answer_no: u64,
+    /// 交給念稿了、還沒有聲音：從什麼時候開始等的
+    pub(crate) answer_prep: Option<Instant>,
+    /// answer 每句是哪一題、在那題回答的原文哪一段：念到哪句就標哪句
+    pub(crate) answer_spots: Vec<(i64, Range<usize>)>,
+    /// 他錄音、聽寫時老師寫好的先排著不念：錄完（[`Root::hand_prepare`]）接著念
+    pub(crate) talk_held: bool,
+    /// 他說了「等一下」：老師停著安靜等，他說「繼續」或問別的才接
+    pub(crate) wait: bool,
+    /// 聊到一半按了結束：這題還在寫的照樣寫完，不念；下一題再念
+    pub(crate) hush: bool,
+    /// 講到一半先去回答他：答完接著講（自己按暫停的不算）
+    pub(crate) resume: bool,
     /// 這張捲到哪
     pub(crate) page: ScrollHandle,
     /// 剛舉手：老師邊寫邊跟到底，自己一捲就不跟
     pub(crate) follow: bool,
+    /// 換了一句在講的：下次畫時捲到看得到那一段
+    seek: Rc<Cell<bool>>,
+    /// 自己捲走了：不跟著念到的那句捲，問下一題、按上下句再跟
+    pub(crate) away: bool,
 }
 
 impl Deref for Seat {
@@ -112,6 +134,16 @@ impl DerefMut for Seat {
 }
 
 impl Seat {
+    /// 按著說話在錄、在聽寫
+    fn talking(&self) -> bool {
+        self.hand_rec.is_some() || self.hand_hearing
+    }
+
+    /// 正在講課（沒暫停、還有對白）
+    fn lecturing(&self) -> bool {
+        !self.paused && self.slide().is_some_and(|x| !lecture_lines(x).is_empty())
+    }
+
     /// 舉手讀回來、答完：老師畫的圖先備好（已經有的不重做）
     pub(crate) fn draw_hand_figs(&mut self) {
         for a in &self.hand.asks {
@@ -169,6 +201,7 @@ fn figures(slides: &[Slide]) -> HashMap<usize, Arc<Image>> {
 
 impl Root {
     pub(crate) fn open_seat(&mut self, tutor: String, cx: &mut Context<Self>) {
+        self.chat_end(With::Teacher, None, cx);
         self.classroom.seat = Some(Seat {
             core: seat::Seat {
                 tutor,
@@ -177,6 +210,8 @@ impl Root {
             ..Default::default()
         });
         self.classroom.ask_natasha = false;
+        // 上一堂沒送出去的那句不帶到這一堂
+        self.classroom.unsaid = None;
         self.load_seat(cx);
     }
 
@@ -251,6 +286,7 @@ impl Root {
     }
 
     fn close_seat(&mut self, cx: &mut Context<Self>) {
+        self.chat_end(With::Teacher, None, cx);
         if let Some(sp) = &self.classroom.speaker {
             sp.stop();
         }
@@ -284,9 +320,23 @@ impl Root {
                 if !r.newest("seat", n) {
                     return;
                 }
+                // 去下一堂：那是另一堂課，要聊再按一次。錄到一半、還在聽寫、沒送出的都不帶過去
+                let now = got
+                    .as_ref()
+                    .ok()
+                    .map(|(x, ..)| x.lesson.as_ref().map(|l| l.id));
+                let was = r.classroom.seat.as_ref().and_then(|s| s.lesson_id());
+                let next = was.is_some() && now.is_some_and(|id| id != was);
+                if next {
+                    r.chat_end(With::Teacher, None, cx);
+                    r.classroom.unsaid = None;
+                }
                 let Some(s) = r.classroom.seat.as_mut().filter(|s| s.tutor == tutor) else {
                     return;
                 };
+                if next {
+                    s.hand_rec = None;
+                }
                 s.loading = false;
                 s.back &= got.is_err();
                 match got {
@@ -340,6 +390,7 @@ impl Root {
     }
 
     fn seat_go(&mut self, n: usize, cx: &mut Context<Self>) {
+        let chat = self.classroom.chat.is_some();
         let Some(s) = self.classroom.seat.as_mut() else {
             return;
         };
@@ -347,6 +398,11 @@ impl Root {
             return;
         }
         s.turn += 1;
+        // 聊到一半翻頁：這張從頭講起，不用再按繼續
+        s.wait = false;
+        if chat && std::mem::take(&mut s.resume) {
+            s.paused = false;
+        }
         self.classroom.anim = None;
         let finish = s.wants_finish();
         cx.notify();
@@ -374,6 +430,7 @@ impl Root {
         let lines = s.slide().map(lecture_lines).unwrap_or_default();
         let Some(cur) = lines.get(s.line) else { return };
         let (turn, line, wait, last) = (s.turn, s.line, line_ms(cur), s.line + 1 >= lines.len());
+        s.seek.set(!s.away);
         let voiced = self.lecture_say(cur.clone(), 0);
         if last {
             return;
@@ -390,6 +447,12 @@ impl Root {
                     if s.turn != turn || s.line != line {
                         return None;
                     }
+                    // 他在說話、聊天暫停著：停在這句
+                    if r.teacher_held() {
+                        waited -= LECTURE_POLL_MS;
+                        return Some(false);
+                    }
+                    let s = r.classroom.seat.as_mut()?;
                     let sp = r.classroom.speaker.as_ref().filter(|_| voiced);
                     match sp.and_then(Speaker::take_error) {
                         Some(None) => {
@@ -440,23 +503,79 @@ impl Root {
             return false;
         };
         let tutor = s.tutor.clone();
+        // 一直聊時問的一定念（同 Natasha）；講課照念稿的開關
+        let on = theme::look().voice || tag > 0 && self.classroom.chat.is_some();
+        let held = self.teacher_held();
         let sp = (self.classroom.speaker).get_or_insert_with(|| crate::voice::speaker(api));
-        if !theme::look().voice || self.classroom.mute.is_some() {
+        if !on || self.classroom.mute.is_some() {
             return false;
         }
         sp.say_as(tutor, text, tag);
+        if held {
+            sp.pause(true);
+            if let Some(s) = self.classroom.seat.as_mut() {
+                s.talk_held |= s.talking();
+            }
+        }
         true
+    }
+
+    /// 老師先不出聲、不往下講：他在錄、在聽寫，一直聊時他開口了還沒講完、暫停著，或他說了「等一下」
+    pub(crate) fn teacher_held(&self) -> bool {
+        let c = &self.classroom;
+        c.chat.as_ref().is_some_and(Chatting::holds)
+            || c.seat.as_ref().is_some_and(|s| s.wait || s.talking())
+    }
+
+    /// 老師等一下會念、正在念（含暫停、講課兩句中間的空檔）：這時候拔耳機要停
+    pub(crate) fn teacher_sounds(&self) -> bool {
+        let c = &self.classroom;
+        let voice = theme::look().voice || c.chat.is_some();
+        let soon = (c.seat.as_ref()).is_some_and(|s| s.hand.asking && !s.hush);
+        voice && c.mute.is_none() && soon
+            || self.lecture_voiced()
+            || c.speaker.as_ref().is_some_and(Speaker::speaking)
+    }
+
+    /// 正在念講課（兩句中間的空檔也算）：一直聊時不把這個空檔當成輪到他
+    pub(crate) fn lecture_voiced(&self) -> bool {
+        self.section == crate::Section::Classroom
+            && theme::look().voice
+            && self.classroom.mute.is_none()
+            && !self.teacher_held()
+            && self.classroom.seat.as_ref().is_some_and(|s| {
+                let lines = s.slide().map_or(0, |x| lecture_lines(x).len());
+                !s.paused && s.line + 1 < lines
+            })
     }
 
     /// 老師講到一半先停下來（按住說話舉手、要念舉手的答案）；已經暫停的只停掉正在念的。要繼續按「繼續」
     pub(crate) fn lecture_hold(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = self.classroom.seat.as_ref() else {
+        let Some(s) = self.classroom.seat.as_mut() else {
             return;
         };
-        if !s.paused && s.slide().is_some_and(|x| !lecture_lines(x).is_empty()) {
-            return self.lecture_pause(cx);
+        if !s.lecturing() {
+            return self.seat_quiet();
         }
-        self.seat_quiet();
+        (s.paused, s.resume) = (true, true);
+        s.turn += 1;
+        cx.notify();
+        self.lecture_tick(cx);
+    }
+
+    /// 一直聊時問了、說了話：正在講的課先停，在念的回答不動
+    pub(crate) fn lecture_yield(&mut self, cx: &mut Context<Self>) {
+        if self.classroom.seat.as_ref().is_some_and(Seat::lecturing) {
+            self.lecture_hold(cx);
+        }
+    }
+
+    /// 接著講：從停的那句
+    pub(crate) fn lecture_on(&mut self, cx: &mut Context<Self>) {
+        if let Some(s) = self.classroom.seat.as_mut().filter(|s| s.paused) {
+            s.away = false;
+            self.lecture_pause(cx);
+        }
     }
 
     /// 換進、換出教室：離開就停在這句，回來從這句念（自己暫停的照樣停著）
@@ -499,13 +618,14 @@ impl Root {
             return;
         };
         s.paused = !s.paused;
+        (s.wait, s.resume) = (false, false);
         s.turn += 1;
         cx.notify();
         self.lecture_tick(cx);
     }
 
     /// 靜音（跟設定的「把回覆念出來」同一個開關）：關了照字數換句；開回來再試一次念得出來沒
-    fn lecture_mute(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
+    fn lecture_mute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.set_look(|l| l.voice = !l.voice, window, cx);
         self.classroom.mute = None;
         if let Some(s) = self.classroom.seat.as_mut() {
@@ -518,7 +638,7 @@ impl Root {
     pub(crate) fn lesson_key(
         &mut self,
         ev: &gpui_kit::KeyDownEvent,
-        window: &mut gpui_kit::Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(s) = self.classroom.seat.as_ref() else {
@@ -857,7 +977,13 @@ impl Root {
 
     // ── 畫 ──
 
-    pub(crate) fn seat_view(&self, width: f32, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn seat_view(
+        &self,
+        width: f32,
+        t: &Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(s) = self.classroom.seat.as_ref() else {
             return div().into_any_element();
         };
@@ -901,7 +1027,7 @@ impl Root {
         } else if s.slides.is_empty() {
             self.seat_message(seat::empty_words(s).into(), false, t, cx)
         } else {
-            self.seat_board(s, width, t, cx)
+            self.seat_board(s, width, t, window, cx)
         };
         div()
             .flex_1()
@@ -942,7 +1068,14 @@ impl Root {
             .into_any_element()
     }
 
-    fn seat_board(&self, s: &Seat, width: f32, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn seat_board(
+        &self,
+        s: &Seat,
+        width: f32,
+        t: &Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(slide) = s.slide() else {
             return div().into_any_element();
         };
@@ -950,14 +1083,14 @@ impl Root {
         let teacher = (self.classroom.teacher.as_ref()).filter(|x| !x.failed());
         // 夠寬就分兩欄：講解、舉手問過的在黑板右邊；沒有東西放右邊時黑板用滿
         let talk = explain(s, slide, t, cx);
-        let hand = self.hand_view(s, t, cx);
+        let hand = self.hand_view(s, t, window, cx);
         let two = width >= TWO_W && (talk.is_some() || hand.is_some());
         let text = if two {
             self.seat_board_w(board_auto(width, slide))
         } else {
             width
         };
-        let loud = (self.classroom.speaker.as_ref()).map_or(0., |s| (s.level() * 6.).min(1.));
+        let loud = self.chat_glow(With::Teacher);
         if s.follow {
             s.page.scroll_to_bottom();
         }
@@ -990,7 +1123,7 @@ impl Root {
             .track_scroll(&s.page)
             .on_scroll(cx.listener(|r, _, _, _| {
                 if let Some(s) = r.classroom.seat.as_mut() {
-                    s.follow = false;
+                    (s.follow, s.away) = (false, true);
                 }
             }))
             .min_w_0()
@@ -1055,8 +1188,13 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(12.))
-                            .child(self.hand_bar(s, t, cx))
-                            .children(self.lecture_bar(s, slide, t, cx)),
+                            .child(self.hand_bar(s, t, window, cx))
+                            // 在念回答時換成念回答的那一排，不排兩列
+                            .children(if s.answering {
+                                self.answer_bar(s, t, cx)
+                            } else {
+                                self.lecture_bar(s, slide, t, cx)
+                            }),
                     )
                     .children(teacher.map(|x| corner(x.frame(), "師", loud, t))),
             )
@@ -1180,13 +1318,20 @@ impl Root {
             Some(d) => div().child(fit(d.clone(), tall)),
             None => fig_view(f, tall, t),
         };
+        // 黑板拖窄了圖裡的字會小到看不清：點一下放大
+        let board_pic = |f: &Arc<Image>, tall: f32| {
+            let big = f.clone();
+            (board_pic(f, tall).id("board-fig").cursor_pointer())
+                .tooltip(|w, cx| Tooltip::new("點一下放大").build(w, cx))
+                .on_click(move |_, _, cx| cx.set_global(BigFig(Some(big.clone()))))
+        };
         if let Some(p) = paint.filter(|_| width >= PAINT_BESIDE) {
             // 夠寬：畫好的圖放在字的右邊，跟標題、要點同一眼看完；還沒到先留位子
             // 黑板寬了字也不會變長：圖多分一點，下面才不會空一大塊
             let w = width * if width >= PAINT_WIDE { 0.52 } else { 0.42 };
             let h = w * 0.75;
             let pic = match s.figs.get(&s.at) {
-                Some(f) => board_pic(f, h),
+                Some(f) => board_pic(f, h).into_any_element(),
                 None => {
                     let asking = p.url.as_ref().is_some_and(|u| s.painting.contains(u));
                     (div().h(px(h)).flex().items_center().justify_center())
@@ -1200,6 +1345,7 @@ impl Root {
                         } else {
                             "圖拿不到，翻到別張再翻回來會再試一次"
                         })
+                        .into_any_element()
                 }
             };
             b = b.relative().pr(px(w + 44.)).min_h(px(h + 80.)).child(
@@ -1653,8 +1799,18 @@ fn explain(s: &Seat, slide: &Slide, t: &Tokens, cx: &mut Context<Root>) -> Optio
                 .as_ref()
                 .filter(|m| m.block == bi)
                 .map(|m| (m.line, m.range.clone(), t.accent));
+            let seek = mark.is_some().then(|| (s.seek.clone(), s.page.clone()));
             d = d.child(
                 div()
+                    .relative()
+                    .children(seek.map(|(seek, page)| {
+                        let look = move |at: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+                            if seek.take() {
+                                window.on_next_frame(move |window, _| reveal(at, &page, window));
+                            }
+                        };
+                        canvas(look, |_, _, _, _| {}).absolute().inset_0()
+                    }))
                     .flex()
                     .flex_col()
                     .gap(px(4.))

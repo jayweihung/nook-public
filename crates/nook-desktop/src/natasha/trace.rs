@@ -1,0 +1,122 @@
+//! 測試用（debug build、`NOOK_TRACE=1`）：問了之後畫面上看得到什麼，變了就印一行。
+//! 出版前的檢查照它判斷：字是不是一點一點長、等的時候有沒有說明、有沒有聲音（#1253）。
+
+use std::time::Duration;
+
+use gpui_kit::Context;
+use nook_core::natasha::{Line, Live};
+
+use super::{chat::With, prep_secs};
+use crate::Root;
+
+impl Root {
+    pub(crate) fn trace_start(&mut self, cx: &mut Context<Self>) {
+        if std::env::var_os("NOOK_TRACE").is_none() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let mut last = [String::new(), String::new()];
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                let Ok(now) = this.update(cx, |r, _| [r.trace_hers(), r.trace_hand()]) else {
+                    return;
+                };
+                for (was, now) in last.iter_mut().zip(now) {
+                    if !now.is_empty() && *was != now {
+                        eprintln!("TRACE {now}");
+                    }
+                    *was = now;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 測試的一步 `do:<哪個鈕>`：叫那顆鈕按下去叫的那支，版面改了位置檢查照樣能跑
+    pub(crate) fn trace_do(&mut self, what: &str, cx: &mut Context<Self>) {
+        let (what, arg) = what.split_once(':').unwrap_or((what, ""));
+        match what {
+            // 右欄收著的頁先打開，跟真的要打字一樣
+            "ask" => self.natasha_ask(arg.to_owned(), cx),
+            "talk" => self.natasha_talk_down(cx),
+            "talk-go" => self.natasha_talk_go(cx),
+            "chat" => self.chat_start(With::Natasha, cx),
+            "chat-end" => self.chat_end(With::Natasha, None, cx),
+            "book" => self.natasha_explain_book("測試的一段".into(), cx),
+            "line" => self.natasha_explain_line(cx),
+            "three" => {
+                let row = serde_json::json!({ "topic": "測試的一則" });
+                if let Ok(row) = serde_json::from_value(row) {
+                    self.natasha_three(&row, cx);
+                }
+            }
+            "wiki" => self.natasha_explain_wiki(String::new(), cx),
+            "chip" => self.natasha_explain_chip(cx),
+            "llm" => self.natasha_ask_chip(self.llm.desk.ask().into(), cx),
+            "notes" => self.natasha_notes(cx),
+            "seat" => drop(self.hand_tell(arg.to_owned(), false, true, cx)),
+            "seat-talk" => self.hand_talk_down(cx),
+            "seat-talk-go" => self.hand_talk_go(cx),
+            "seat-chat" => self.chat_start(With::Teacher, cx),
+            "seat-chat-end" => self.chat_end(With::Teacher, None, cx),
+            // 耳機拔了：真的麥克風會停，聊天跟著結束
+            "unplug" => {
+                crate::voice::unplug();
+                let why = Some("麥克風換了，先結束聊天了");
+                self.chat_end(With::Natasha, why, cx);
+                self.chat_end(With::Teacher, why, cx);
+            }
+            _ => eprintln!("TRACE 不認得 do:{what}"),
+        }
+    }
+
+    fn trace_hers(&self) -> String {
+        let n = &self.natasha;
+        let (mut at, mut all) = (n.typed, n.partial.len());
+        let mut wait = String::new();
+        if n.partial.is_empty() {
+            if n.waiting() {
+                let secs = n.asked.map_or(0, |t| t.elapsed().as_secs());
+                wait = Live::waiting(n.live.as_ref(), secs);
+                (at, all) = (0, 0);
+            } else {
+                let body = (n.lines.lines().last().filter(|l| l.hers()))
+                    .map_or(0, |l: &Line| l.body.len());
+                (at, all) = (n.tail.as_ref().map_or(body, |t| t.1), body);
+            }
+        }
+        let (note, say) = (n.note.as_deref().unwrap_or(""), n.at.map_or(0, |i| i + 1));
+        let prep = prep_secs(n.prep).unwrap_or(0);
+        format!(
+            "她 字={at}/{all} 念={say}/{} 聲音等={prep} 等={wait} 註={note}",
+            n.script.len()
+        )
+    }
+
+    fn trace_hand(&self) -> String {
+        let Some(s) = &self.classroom.seat else {
+            return String::new();
+        };
+        let Some(a) = s.hand.asks.last() else {
+            return String::new();
+        };
+        let now = crate::hand::now_ms() as i64;
+        let (words, all) = (a.words(now), a.answer.as_ref().map_or(0, String::len));
+        let (at, wait) = if a.waiting() {
+            (0, words.as_str())
+        } else {
+            (words.len(), "")
+        };
+        let note = (s.hand.note.as_deref())
+            .or(self.classroom.mute.as_deref())
+            .unwrap_or("");
+        let say = if s.answering { s.answer_at + 1 } else { 0 };
+        let prep = prep_secs(s.answer_prep).unwrap_or(0);
+        format!(
+            "老師 字={at}/{all} 念={say}/{} 聲音等={prep} 等={wait} 註={note}",
+            s.answer.len()
+        )
+    }
+}

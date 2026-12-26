@@ -13,9 +13,7 @@ use nook_core::eda;
 use nook_core::write::{self as wr, Tone, Write};
 
 use super::*;
-
-/// 編輯框至少這麼高（窄視窗上下排的時候）
-const EDIT_H: f32 = 320.;
+use crate::split::{WRITE_EDIT, WRITE_TASK};
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -433,7 +431,12 @@ impl Root {
         let task = self.write_task(w, t);
         let editor = (self.chip.write.box_.as_ref())
             .filter(|b| b.ex == w.ex)
-            .map(|b| Editor::new(&b.state).h(px(EDIT_H)));
+            .map(|b| {
+                let h = self.pane_auto(&WRITE_EDIT, WRITE_EDIT.def);
+                (div().flex().flex_col())
+                    .child(Editor::new(&b.state).h(px(h)))
+                    .child(self.splitter_at(&WRITE_EDIT, h, t, cx))
+            });
         let work = (div().flex().flex_col().gap(px(12.)))
             .children(editor)
             .child(self.write_result(w, t, cx));
@@ -446,11 +449,18 @@ impl Root {
                 .child(work.flex_none())
                 .into_any_element();
         }
-        (div().size_full().flex().gap(px(20.)))
+        (div().size_full().flex())
             .child(
-                (div().id("write-task").flex_none().w(px(300.)).h_full())
-                    .overflow_y_scroll()
-                    .child(task),
+                (div()
+                    .id("write-task")
+                    .flex_none()
+                    .w(px(self.pane_w(&WRITE_TASK)))
+                    .h_full())
+                .overflow_y_scroll()
+                .child(task),
+            )
+            .child(
+                (div().flex_none().h_full().px(px(10.))).child(self.splitter(&WRITE_TASK, t, cx)),
             )
             .child(
                 (div().id("write-work").flex_1().min_w_0().h_full())

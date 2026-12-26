@@ -24,7 +24,7 @@ use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
     div, prelude::*, relative, rems, rgb, AnyElement, Context, Div, Entity, FontWeight,
     MouseDownEvent, Overflow, Rems, ScrollHandle, SharedString, StyleRefinement, Subscription,
-    Window,
+    WeakEntity, Window,
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::audio;
@@ -271,14 +271,108 @@ pub(crate) fn image_format(b: &[u8]) -> Option<gpui_kit::ImageFormat> {
 /// 內容區至少這麼寬才排三欄（左右欄以外，正文還有約 520）
 pub(crate) const THREE_COLS_W: f32 = 1040.;
 
-/// 左邊分類那欄多寬
-pub(crate) fn tree_w(main_w: f32) -> f32 {
+/// 左邊分類那欄多寬（沒拖過的時候）
+fn tree_w(main_w: f32) -> f32 {
     (main_w * 0.3).clamp(132., 208.)
 }
 
 /// 要這麼寬目錄才放右邊；分類欄收起來（`shut`）就少算那一欄
 pub(crate) fn cols_min(shut: bool) -> f32 {
     THREE_COLS_W - if shut { 236. } else { 0. }
+}
+
+/// 左右欄現在多大、那幾條線怎麼拖；家裡的和這台電腦的 Wiki 都用這個排
+pub(crate) struct Cols {
+    /// 分類欄多寬
+    pub(crate) tree: f32,
+    toc: f32,
+    /// 接在分類下面的目錄拖成多高；沒拖過是 None
+    low: Option<f32>,
+    /// 三條線各能拖到多大、是不是正在拖：分類、目錄、分類下面的目錄
+    max: [f32; 3],
+    on: [bool; 3],
+    root: WeakEntity<Root>,
+}
+
+impl Root {
+    pub(crate) fn wiki_cols(&self, cx: &Context<Self>) -> Cols {
+        let all = [&split::WIKI, &split::WIKI_TOC, &split::WIKI_TOC_LOW];
+        Cols {
+            tree: self.pane_auto(&split::WIKI, tree_w(self.main_w)),
+            toc: self.pane_auto(&split::WIKI_TOC, split::WIKI_TOC.def),
+            low: self.pane_set(&split::WIKI_TOC_LOW),
+            max: all.map(|p| self.pane_max(p)),
+            on: all.map(|p| self.splitting(p)),
+            root: cx.weak_entity(),
+        }
+    }
+}
+
+impl Cols {
+    /// 分類（`low` 是窄視窗接在它下面的目錄）｜內文｜這頁的目錄
+    pub(crate) fn lay(
+        &self,
+        tree: Option<AnyElement>,
+        low: Option<AnyElement>,
+        body: Div,
+        right: Option<AnyElement>,
+        t: &Tokens,
+    ) -> Div {
+        let line =
+            |i: usize, p, w0| split::line(p, w0, self.max[i], self.on[i], self.root.clone(), t);
+        // 兩欄中間的空，線在正中
+        let gap = || div().flex_none().h_full().px(px(14.));
+        (div().flex_1().min_h_0().flex())
+            .when_some(tree, |d, tree| {
+                d.child(
+                    (div().flex_none().w(px(self.tree)))
+                        .pb(px(20.))
+                        .flex()
+                        .flex_col()
+                        // 拖過下面那條：樹照線的位置佔滿，跟著滑鼠走；視窗矮時兩塊都至少留 80
+                        .child(match self.low.filter(|_| low.is_some()) {
+                            Some(_) => (div().flex_1().min_h(px(split::WIKI_TOC_LOW.min)))
+                                .flex()
+                                .flex_col()
+                                .child(tree)
+                                .into_any_element(),
+                            None => tree,
+                        })
+                        .when_some(low, |d, c| {
+                            d.child((div().flex_none().w_full().py(px(12.))).child(line(
+                                2,
+                                &split::WIKI_TOC_LOW,
+                                0.,
+                            )))
+                            .child(
+                                (div().relative().w_full().min_w_0())
+                                    .map(|d| match self.low {
+                                        Some(h) => d.h(px(h)).min_h(px(split::WIKI_TOC_LOW.min)),
+                                        None => d.flex_none().max_h(relative(0.45)),
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .child(c)
+                                    .child(split::measure(&split::WIKI_TOC_LOW)),
+                            )
+                            // 還沒拖過、目錄短：底下空的那段也算，開始拖線才不會跳
+                            .when(self.low.is_none(), |d| {
+                                d.child(
+                                    (div().relative().flex_1())
+                                        .child(split::measure_more(&split::WIKI_TOC_LOW)),
+                                )
+                            })
+                        }),
+                )
+                .child(gap().child(line(0, &split::WIKI, self.tree)))
+            })
+            // min_w_0：不然長的內容把右欄擠出畫面
+            .child(body.flex_1().min_w_0())
+            .when_some(right, |d, c| {
+                d.child(gap().child(line(1, &split::WIKI_TOC, self.toc)))
+                    .child((div().flex_none().w(px(self.toc)).flex().flex_col()).child(c))
+            })
+    }
 }
 
 /// 有探索樹的畫面：收合一個資料夾、開一頁
@@ -457,9 +551,9 @@ pub(crate) fn toc_button<V: 'static>(
     main_w: f32,
     cx: &mut Context<V>,
 ) -> Option<AnyElement> {
-    let shut = split::folded(split::WIKI);
+    let shut = split::folded(split::WIKI.key);
     (!shut || main_w >= cols_min(shut)).then(|| {
-        split::fold_button(split::WIKI_TOC, "這頁的目錄", cx)
+        split::fold_button(split::WIKI_TOC.key, "這頁的目錄", cx)
             .icon(Lucide::ListTree)
             .disabled(!has)
             .into_any_element()
@@ -663,7 +757,8 @@ impl Root {
         if let Some(p) = w.panel {
             return self.wiki_panel_seen(p);
         }
-        if split::folded(split::WIKI) || !self.wiki_page_shown().is_some_and(|p| p.slug.is_empty())
+        if split::folded(split::WIKI.key)
+            || !self.wiki_page_shown().is_some_and(|p| p.slug.is_empty())
         {
             return Vec::new();
         }
@@ -1255,7 +1350,7 @@ impl Root {
                 .into_any_element()
         });
         let mut bar = vec![
-            split::fold_button(split::WIKI, "分類", cx).into_any_element(),
+            split::fold_button(split::WIKI.key, "分類", cx).into_any_element(),
             Button::new("wiki-back")
                 .ghost()
                 .small()
@@ -1329,7 +1424,7 @@ impl Root {
             return self.shelf_view(t, cx);
         }
         let w = &self.wiki;
-        let shut = split::folded(split::WIKI);
+        let shut = split::folded(split::WIKI.key);
         let tree = (!shut).then(|| self.wiki_tree(t, cx));
         let (mut toc, mut strip, mut finding) = (None, None, None);
         let body = if let Some((q, hits)) = &w.hits {
@@ -1337,7 +1432,7 @@ impl Root {
         } else if let Some(p) = w.panel {
             self.wiki_panel_view(p, t, cx)
         } else if let Some(p) = &w.page {
-            toc = (!split::folded(split::WIKI_TOC))
+            toc = (!split::folded(split::WIKI_TOC.key))
                 .then(|| self::toc(&p.sections, t, cx))
                 .flatten();
             strip = self.wiki_strip(p, t, cx);
@@ -1367,47 +1462,17 @@ impl Root {
             .capture_key_down(cx.listener(|r, _, _, _| r.wiki_touched()))
             .children(self.wiki_note(t, cx))
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .gap(px(28.))
-                    .children(tree.map(|tree| {
-                        div()
-                            .flex_none()
-                            // 窄視窗左欄跟著縮，讓正文有地方
-                            .w(px(tree_w(self.main_w)))
-                            .pb(px(20.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(24.))
-                            .child(tree)
-                            .children(left_toc.map(|c| {
-                                div()
-                                    .flex_none()
-                                    .w_full()
-                                    .min_w_0()
-                                    .max_h(relative(0.45))
-                                    .flex()
-                                    .flex_col()
-                                    .child(c)
-                            }))
-                    }))
-                    // min_w_0：不然長的內容把右欄擠出畫面
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .children(strip)
-                            .children(finding)
-                            .child(body)
-                            .children(self.wiki_wave_view(t, cx)),
-                    )
-                    .children(
-                        right_toc.map(|c| div().flex_none().w(px(200.)).flex().flex_col().child(c)),
-                    ),
+                self.wiki_cols(cx).lay(
+                    tree,
+                    left_toc,
+                    (div().flex().flex_col())
+                        .children(strip)
+                        .children(finding)
+                        .child(body)
+                        .children(self.wiki_wave_view(t, cx)),
+                    right_toc,
+                    t,
+                ),
             )
             .into_any_element()
     }
@@ -1427,7 +1492,7 @@ impl Root {
         // 頁那邊已經有「再試一次」就不放第二顆，按那顆分類也重拿
         let again = (again && w.note.is_none())
             .then(|| late::retry("wiki-tree", cx, Self::wiki_load_index));
-        w.tree_at.w.set(tree_w(self.main_w));
+        w.tree_at.w.set(self.wiki_cols(cx).tree);
         let list = tree_list(&w.tree, cur, &w.open, note, &w.tree_at, t, cx);
         match again {
             Some(b) => div()

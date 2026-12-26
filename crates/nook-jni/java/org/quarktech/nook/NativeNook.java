@@ -517,6 +517,15 @@ public final class NativeNook {
     public static native String tutorTts(String tutor, String text);
     /** 讀進 buf，回幾個 byte；0 是念完 */
     public static native int natashaTtsRead(byte[] buf);
+
+    /** 停念稿：不等網路，在等聲音的 natashaTts、natashaTtsRead 馬上回 */
+    public static native void natashaTtsStop();
+
+    /** 先叫醒她（打開她、要說話、開始打字時），不等結果 */
+    public static native void natashaWake();
+
+    /** 寫完換成存好的那則，從第幾個 byte 接著長：body 是畫面上那則、reply 是 natashaFinish 給的 reply */
+    public static native int typingResume(String body, String reply, String partial, int shown);
     /** 人物模型（tutor 是老師 id，null 是 Natasha）放在 dir（App 私人資料夾），沒有才下載：{"path"} 或 {"error","login"}。會連網，在畫圖執行緒叫 */
     public static native String avatarModel(String dir, String tutor);
     /** 登出、沒登入：停掉還在下載的模型，再刪掉 dir */

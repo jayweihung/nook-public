@@ -259,17 +259,17 @@ pub fn hand(question: Option<String>) -> Value {
             Err(_) => s.hand.load_failed(&key),
         }
     }
-    let ask = question.and_then(|raw| {
-        let mut g = sitting(no)?;
-        let s = g.as_mut()?;
-        let q = s.hand.can_send(&raw).filter(|_| s.hand.key == key)?;
+    let ask = sitting(no).and_then(|mut g| {
+        let s = g.as_mut().filter(|s| s.hand.key == key)?;
+        if let Some(q) = question.and_then(|raw| s.hand.can_send(&raw)) {
+            s.hand.line_up(&q, false, now_ms() as u64);
+            s.hand_retry = None;
+        }
         let now = s.seat.now()?;
-        s.hand.sending(&q, now_ms() as u64);
-        s.hand_retry = None;
-        Some((q, now))
+        Some((s.hand.send_next()?, now))
     });
-    if let Some((q, now)) = ask {
-        let got = api.ask_tutor(&tutor, &key, &now, &q);
+    if let Some(((q, spoken), now)) = ask {
+        let got = api.ask_tutor(&tutor, &key, &now, &q, spoken);
         let Some(mut g) = sitting(no) else {
             return json!({});
         };
@@ -306,7 +306,8 @@ pub fn hand(question: Option<String>) -> Value {
     // handFeels：每句的語氣，跟 handSay 一一對應
     let say = s.hand.take_say();
     v["handFirst"] = json!(say.first);
-    let (say, feels): (Vec<String>, Vec<Option<String>>) = say.lines.into_iter().unzip();
+    let (say, feels): (Vec<String>, Vec<Option<String>>) =
+        (say.lines.into_iter().map(|l| (l.text, l.feel))).unzip();
     (v["handSay"], v["handFeels"]) = (say.into(), feels.into());
     v
 }
@@ -1029,7 +1030,10 @@ mod tests {
         // 帶著 rev 再問：答完
         std::thread::sleep(std::time::Duration::from_millis(100));
         let v = hand(None);
-        assert_eq!(v["hand"]["asks"][1]["words"], "因為熱");
+        // 寫完了字還是接著長（最久 1.2 秒），不一次跳出來
+        assert_eq!(v["hand"]["asks"][1]["words"], "因為");
+        let grown = hand_step(1200).unwrap();
+        assert_eq!(grown["hand"]["asks"][1]["words"], "因為熱");
         assert_eq!(v["hand"]["asks"][1]["forward"], "轉給韓文老師：問的是助詞");
         assert_eq!(v["hand"]["asks"][1]["fig"], true);
         assert!(hand_figure(5, 40, 40).unwrap().starts_with(b"\x89PNG"));

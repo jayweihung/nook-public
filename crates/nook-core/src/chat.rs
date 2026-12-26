@@ -1,7 +1,7 @@
 //! 一直聊：切句、等他講完、插話、安靜多久結束都在 common-voice（電腦、手機、QuarkTech 同一份），
 //! 這裡只把聽寫的錯誤換成它認得的。
 
-pub use common_chat::hold_only;
+pub use common_chat::{go_on_only, hold_only};
 pub use common_voice::live::*;
 pub use common_voice::stay;
 use common_voice::Fail;

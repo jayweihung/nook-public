@@ -283,6 +283,8 @@ struct Root {
     natasha: natasha::Natasha,
     /// 等回答、邊寫邊出字的計時在跑（[`Root::typing_tick`]）
     typing: bool,
+    /// 要念、正在念的時候接著哪副耳機
+    ears: Option<voice::Ears>,
     api: Option<Arc<Client>>,
     shelf: Shelf,
     shelf_ui: shelf::ShelfUi,
@@ -315,6 +317,8 @@ struct Root {
     main_w: f32,
     /// 視窗多寬（每次畫時記；分隔線照它夾欄寬）
     view_w: f32,
+    /// 視窗多高（上下排的分隔線照它夾）
+    view_h: f32,
     /// 選好一段字，旁邊那顆小鈕
     ask_pick: Option<askpick::AskPick>,
     /// 在能問的字上按下滑鼠的地方
@@ -560,6 +564,7 @@ impl Root {
             old: Default::default(),
             natasha: natasha::Natasha::default(),
             typing: false,
+            ears: None,
             signing_in: false,
             _inbox,
             web,
@@ -585,6 +590,7 @@ impl Root {
             drawer_open: false,
             main_w: 0.,
             view_w: 0.,
+            view_h: 0.,
             ask_pick: None,
             ask_down: None,
             split: None,
@@ -611,6 +617,9 @@ impl Root {
         root.debug_open_media(window, cx);
         #[cfg(debug_assertions)]
         root.debug_input(window, cx);
+        #[cfg(debug_assertions)]
+        root.trace_start(cx);
+        root.ears_start(cx);
         root.snap(window, cx);
         // NOOK_OPEN 開 App 就切到那一頁：library、media、wiki、hot、classroom、chip、llm、natasha、settings 正式版也認（配 NOOK_SHOT），
         // 指到某一項的（chip:<範例 id>、chip:sim:<設計>[:wave]、lesson:…、wiki:…，下面那些）只有 debug 版
@@ -2136,6 +2145,7 @@ impl Render for Root {
             self.natasha_open = false;
         }
         self.view_w = view_w;
+        self.view_h = theme::unpx(window.viewport_size().height);
         // 右欄並排（擠窄內容）還是浮在上面：寬的、或中寬但還有 1000 寬時並排，不蓋住 Wiki 的搜尋框和右欄
         let dock = lay == Layout::Wide || view_w >= DOCK_MIN_W;
         // 主選單收起來：跟中寬一樣只剩圖示
@@ -2225,6 +2235,7 @@ impl Render for Root {
                 Layout::Narrow => 0.,
             };
         self.teacher_prepare(window, cx);
+        self.hand_prepare(window, cx);
         self.deep_prepare(window);
         if self.section == Section::Chip {
             self.chip_prepare(window, cx);
@@ -2666,7 +2677,7 @@ impl Render for Root {
             })
             .when(in_wiki, |d| d.child(self.wiki_view(t, cx)))
             .when(self.section == Section::Classroom, |d| {
-                d.child(ui::enter("in-class", self.classroom_view(t, cx)))
+                d.child(ui::enter("in-class", self.classroom_view(t, window, cx)))
             })
             .when(self.section == Section::Chip, |d| {
                 d.child(ui::enter("in-chip", self.chip_view(t, cx)))
@@ -3178,6 +3189,9 @@ impl Root {
                             let _ = this.update(cx, |r, cx| {
                                 r.natasha_heard(arg.to_owned(), cx);
                             });
+                        }
+                        ("do", _) => {
+                            let _ = this.update(cx, |r, cx| r.trace_do(arg, cx));
                         }
                         ("pic", _) => {
                             let raw = vec![picture::Raw::File(arg.into())];

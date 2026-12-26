@@ -246,7 +246,8 @@ class Talk(ctx: Context, private val am: AudioManager, private val line: Line, p
 
     @SuppressLint("MissingPermission") // 呼叫端先拿權限
     private fun run() {
-        val calling = call.start()
+        // 連開兩次時，前一支晚開又關會把後一支的通話模式關掉：已經結束的就不開
+        val calling = open && call.start()
         if (!open) return call.end() // 還沒開好就按了結束
         val min = AudioRecord.getMinBufferSize(Recorder.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         // 通話用的音源才有回音消除：她外放念稿時不會聽成有人插話

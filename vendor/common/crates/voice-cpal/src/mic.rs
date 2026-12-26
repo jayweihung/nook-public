@@ -23,7 +23,7 @@ fn input_stream(
 ) -> Result<(Option<input::Stream>, u32, usize, String), String> {
     if let Some(f) = fake_mic() {
         max.store(usize::MAX, Ordering::Relaxed);
-        std::thread::spawn(move || play_file(f.as_ref(), Arc::downgrade(&buf)));
+        play_file(f.into(), &buf);
         return Ok((None, speech::LISTEN_RATE, 1, "測試的音檔".into()));
     }
     let (stream, rate, ch, name) = input::open(buf, max, lost)?;
@@ -74,21 +74,25 @@ pub fn fake_mic() -> Option<std::ffi::OsString> {
     cfg!(debug_assertions).then(|| std::env::var_os("VOICE_MIC"))?
 }
 
-fn play_file(path: &std::path::Path, buf: std::sync::Weak<Mutex<Vec<f32>>>) {
-    let (since, mut fed) = (Instant::now(), 0);
-    let mut said = VecDeque::new();
-    while let Some(b) = buf.upgrade() {
-        if let (true, Ok(raw)) = (said.is_empty(), std::fs::read(path)) {
-            let _ = std::fs::remove_file(path);
-            said.extend((raw.as_chunks::<2>().0.iter()).map(|&b| i16::from_le_bytes(b)));
+fn play_file(path: std::path::PathBuf, buf: &Arc<Mutex<Vec<f32>>>) {
+    // 執行緒不能自己留著 `buf`：關掉的那支會一直活著，把之後放的檔搶走
+    let buf = Arc::downgrade(buf);
+    std::thread::spawn(move || {
+        let (since, mut fed) = (Instant::now(), 0);
+        let mut said = VecDeque::new();
+        while let Some(b) = buf.upgrade() {
+            if let (true, Ok(raw)) = (said.is_empty(), std::fs::read(&path)) {
+                let _ = std::fs::remove_file(&path);
+                said.extend((raw.as_chunks::<2>().0.iter()).map(|&b| i16::from_le_bytes(b)));
+            }
+            let to = (since.elapsed().as_secs_f64() * speech::LISTEN_RATE as f64) as usize;
+            let new = (fed..to).map(|_| said.pop_front().unwrap_or(0) as f32 / 32768.0);
+            lock(&b).extend(new);
+            fed = to;
+            drop(b);
+            std::thread::sleep(Duration::from_millis(20));
         }
-        let to = (since.elapsed().as_secs_f64() * speech::LISTEN_RATE as f64) as usize;
-        let new = (fed..to).map(|_| said.pop_front().unwrap_or(0) as f32 / 32768.0);
-        lock(&b).extend(new);
-        fed = to;
-        drop(b);
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    });
 }
 
 /// 畫面畫到第幾次：[`Recorder::seen`] 用來知道說話鍵還在不在畫面上
@@ -530,6 +534,21 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // mutation：執行緒留著 buf → 關掉的那支把後來放的檔讀走
+    #[test]
+    fn a_closed_one_leaves_the_file_alone() {
+        let f = std::env::temp_dir().join(format!("voice-mic-{}.pcm", std::process::id()));
+        let _ = std::fs::remove_file(&f);
+        let buf = Arc::default();
+        play_file(f.clone(), &buf);
+        drop(buf);
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::write(&f, [1, 0]).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(f.exists(), "關掉的那支把檔讀走了");
+        std::fs::remove_file(&f).unwrap();
+    }
 
     // mutation：不記 heard → 耳機講完安靜下來也算壞掉；門檻拿掉 → 剛開 0.1 秒就說沒聲音
     #[test]

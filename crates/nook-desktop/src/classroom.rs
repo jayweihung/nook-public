@@ -16,7 +16,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, Selectable, Sizable};
 use gpui_kit::{
     canvas, div, point, prelude::*, rgb, Anchor, AnyElement, Context, ElementId, Entity,
-    FontWeight, PathBuilder, ScrollAnchor, ScrollHandle, SharedString,
+    FontWeight, PathBuilder, ScrollAnchor, ScrollHandle, SharedString, Window,
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::classroom::{
@@ -111,6 +111,10 @@ pub(crate) struct Classroom {
     pub(crate) speaker: Option<crate::voice::Speaker>,
     /// 這堂念不出來的原因（還沒有聲音、GPU 忙）：記下來就不再每句試，改看字
     pub(crate) mute: Option<String>,
+    /// 跟老師一直聊著
+    pub(crate) chat: Option<crate::natasha::Chatting>,
+    /// 聽到了、沒送成的那句：下次畫輸入框時放進去
+    pub(crate) unsaid: Option<String>,
     /// 上課中打開了 Natasha 欄
     pub(crate) ask_natasha: bool,
     /// 想學的（Natasha 記的學習需求）、討論結論；拿不到就不畫
@@ -1682,7 +1686,12 @@ impl Root {
         out
     }
 
-    pub(crate) fn classroom_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn classroom_view(
+        &self,
+        t: &Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if self.api.is_none() {
             return self.shelf_view(t, cx);
         }
@@ -1695,7 +1704,7 @@ impl Root {
                 .flex()
                 .flex_col()
                 .child(crate::media::width_probe(c.width.clone()))
-                .child(self.seat_view(c.width.get(), t, cx))
+                .child(self.seat_view(c.width.get(), t, window, cx))
                 .into_any_element();
         }
         let body = div()

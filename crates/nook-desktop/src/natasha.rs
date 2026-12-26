@@ -18,14 +18,14 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
-    div, img, linear_color_stop, linear_gradient, prelude::*, rgb, rgba, AnyElement, App, Context,
-    Div, Entity, Focusable, Hsla, ImageSource, KeyDownEvent, KeyUpEvent, MouseButton,
-    MouseDownEvent, PathPromptOptions, PlatformInput, RenderImage, ScrollHandle, SharedString,
-    Stateful, Subscription, Task, Window,
+    div, img, linear_color_stop, linear_gradient, prelude::*, rgb, rgba, AnyElement, App, Bounds,
+    Context, Div, Entity, Focusable, Hsla, ImageSource, KeyDownEvent, KeyUpEvent, MouseButton,
+    MouseDownEvent, PathPromptOptions, Pixels, PlatformInput, RenderImage, ScrollHandle,
+    SharedString, Stateful, Subscription, Task, Window,
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::chat::stay::{self, Move, Place, Stay};
-use nook_core::chat::{hold_only, Event, Hers, Said};
+use nook_core::chat::{go_on_only, hold_only, Event, Hers, Said};
 use nook_core::look::{mix, Figure};
 use nook_core::natasha::{
     self, BookAt, ChipAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
@@ -43,8 +43,13 @@ use crate::lesson::SAID_BG;
 use crate::picture::{self, Raw, Seen, Shot, Thumb};
 use crate::stage::{self, Stage};
 use crate::theme::{self, px, tx, Tokens};
-use crate::voice::{self, Devices, Mic, Recorder, Speaker, Talk};
+use crate::voice::{self, Ears, Mic, Recorder, Speaker, Talk};
 use crate::{askpick, late, ui, Root, Section};
+
+mod chat;
+#[cfg(debug_assertions)]
+mod trace;
+pub(crate) use chat::{composer, composer_go, last_two, Chatting, With, MOVED};
 
 /// 我這邊的 `from`（只在畫面上分左右用）
 const ME: &str = "me";
@@ -118,8 +123,15 @@ pub struct Natasha {
     hears: u64,
     /// 一直聊著
     chat: Option<Chatting>,
-    /// 按了結束：她還在寫的照樣寫完，不再念；下一句再念
+    /// 她念到一半按了結束、改跟老師說話：她還在寫的照樣寫完，不再念；下一句再念
     mute: bool,
+    /// 寫完換成存好的那則了，字還沒長完：那則的字、顯示到第幾個 byte
+    tail: Option<(String, usize)>,
+    /// 交給念稿了、還沒有聲音：從什麼時候開始等的
+    prep: Option<Instant>,
+    /// 上次叫醒她、上次畫這一欄
+    woke: Option<Instant>,
+    drawn: Option<Instant>,
     speaker: Option<Speaker>,
     stage: Option<Stage>,
     /// 閱讀器最後選的字（書 id、字）
@@ -165,6 +177,9 @@ pub struct Natasha {
     older_busy: u32,
 }
 
+/// 這則寫好了、一句都沒念
+pub(crate) const UNREAD: &str = "剛剛先停了，這則沒有念；要聽按「再念一次」";
+
 /// 跳到的那則框起來亮多久
 const GOTO_LIT: Duration = Duration::from_secs(4);
 
@@ -196,6 +211,11 @@ impl Natasha {
             || !self.outbox.is_empty()
             || !self.jobs.is_empty()
             || self.closing
+    }
+
+    /// 字還沒長完
+    fn growing(&self) -> bool {
+        self.typed < self.partial.len() || self.tail.is_some()
     }
 
     /// 先不換段：她在回、在送、在錄、在聽寫、在整理重點（那一輪屬於原本那段）
@@ -248,12 +268,6 @@ impl Natasha {
         true
     }
 
-    /// 開一直聊的麥克風。`deaf`：這次聊天已經改成她講完才聽
-    fn listen(&self, deaf: bool) -> Talk {
-        let her = self.speaker.as_ref();
-        Talk::lasting(her.filter(|_| voice::barge() && !deaf))
-    }
-
     /// 他說了「等一下」：念到一半的停著，還在寫的收著先不念，咳嗽、聽不出字的也不接著念
     fn wait_for_him(&mut self) {
         self.wait = true;
@@ -270,13 +284,12 @@ impl Natasha {
         self.rec.is_some()
             || self.hearing
             || self.wait
-            || (self.chat.as_ref()).is_some_and(|c| c.held || c.mic.is_none() && !self.elsewhere())
+            || (self.chat.as_ref()).is_some_and(|c| c.holds() && !self.elsewhere())
     }
 
     /// 一直聊暫停著，現在是另一串
     fn elsewhere(&self) -> bool {
-        (self.chat.as_ref())
-            .is_some_and(|c| c.mic.is_none() && c.topic.as_deref() != self.lines.topic())
+        (self.chat.as_ref()).is_some_and(|c| c.paused() && !c.on_topic(self.lines.topic()))
     }
 
     /// 打斷正在跟的那一輪：記成跟完了，打斷沒送到後端、拿對話串時還列著也不接回來念
@@ -310,57 +323,6 @@ fn now_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// 一直聊時偵測到他在講：這句算不算蓋過她。只看他剛開口那一刻她出聲（`cut`）或出字（`said`）了沒，
-/// 這句還沒講完前又偵測到的不改；講到一半她才開口念、被插話停下來（`cut`）的照樣算
-fn talk_over(held: bool, over: bool, cut: bool, said: bool) -> bool {
-    if held {
-        over || cut
-    } else {
-        cut || said
-    }
-}
-
-/// 一直聊：別的聲音停多久才接著聽
-const QUIET: Duration = Duration::from_secs(2);
-
-/// 一直聊：麥克風、還有幾句在聽寫、他開口了所以她先停著
-struct Chatting {
-    /// 暫停時是 None：麥克風真的關掉，不是開著不送
-    mic: Option<Talk>,
-    /// 多久沒講話、離開多久要結束
-    stay: Stay,
-    /// 「在聽」那一列還在不在畫面上；暫停時也要知道它回來了沒
-    seen: voice::Seen,
-    /// 開始時的金鑰、開麥克風時的耳機和喇叭：換了就不自己接著聽
-    api: Arc<Client>,
-    devices: Devices,
-    /// 暫停時是哪一串：回來要同一串才接著聽
-    topic: Option<String>,
-    /// 剛接著聽的時候：那一列寫一下「接著聽了」
-    back: Option<Instant>,
-    /// 插話壞了或一直停錯，改成她講完才聽：暫停回來也照這樣
-    deaf: bool,
-    since: Instant,
-    /// 影音、老師最後一次在出聲：停滿 2 秒才接著聽，換段、緩衝時不會一開一關
-    loud: Option<Instant>,
-    wait: usize,
-    held: bool,
-    /// 他開口那一刻她已經出聲或出字了：這句送出時才算打斷她；還沒開口就照順序各自回
-    over: bool,
-    /// 她念到一半按了「換我說」的時刻：先停下來看著他，再聽
-    cut: Option<Instant>,
-    /// 聊天列左邊的聲波、上次走到哪
-    wave: Wave,
-    bars: [f32; BARS],
-    at: Instant,
-}
-
-impl Chatting {
-    fn talking(&self) -> bool {
-        self.mic.as_ref().is_some_and(Talk::talking)
-    }
-}
-
 /// 放開之後：停錄、聽寫（連網，背景執行緒叫）。錯誤是給人看的一句，None 是登入過期
 pub(crate) fn hear(api: &Client, rec: Recorder) -> Result<String, Option<String>> {
     let pcm = rec.finish().map_err(Some)?;
@@ -375,10 +337,10 @@ pub(crate) fn hear(api: &Client, rec: Recorder) -> Result<String, Option<String>
     }
 }
 
-/// 對話串第 `i` 則的字；`said`（原文 byte 範圍）是正在念的那句，標淡底（同老師講課的那句），`follow` 時換句就捲到看得到。
+/// 對話串裡一則的字（`id` 是第幾則）；`said`（原文 byte 範圍）是正在念的那句，標淡底（同老師講課的那句），`follow` 時換句就捲到看得到。
 /// 標記只在變了的時候換：每換一次元件就重畫一次
-fn said_view(
-    i: usize,
+pub(crate) fn said_view(
+    id: (&'static str, usize),
     body: &str,
     said: Option<Range<usize>>,
     accent: u32,
@@ -386,10 +348,10 @@ fn said_view(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<TextViewState> {
-    let md = window.use_keyed_state(("natasha-md", i), cx, |_, cx| {
+    let md = window.use_keyed_state(id, cx, |_, cx| {
         TextViewState::markdown(body, cx).hit_testable(true)
     });
-    let mark = window.use_keyed_state(("natasha-said", i), cx, |_, _| None);
+    let mark = window.use_keyed_state(id, cx, |_, _| None);
     // 字還在背景解析時找不到位置，下一次畫再試；body 變了（寫完換成存好的那則）也要重標
     let now = said
         .and_then(|at| md.read(cx).rendered_text().range_for_source(at))
@@ -413,7 +375,12 @@ fn said_view(
 
 /// 邊寫邊念：新長出來的字也要看得到，往下捲到底，念的那句（從原文第 `from` 個 byte 起）不捲出去。
 /// 等這格排完、知道多高了才捲；一直在換字時 on_reveal 常常等不到，不靠它
-fn keep_up(md: Entity<TextViewState>, from: usize, scroll: ScrollHandle, window: &mut Window) {
+pub(crate) fn keep_up(
+    md: Entity<TextViewState>,
+    from: usize,
+    scroll: ScrollHandle,
+    window: &mut Window,
+) {
     window.on_next_frame(move |window, cx| {
         let line = (md.read(cx))
             .bounds_for_source_offset(from, gpui_kit::component::text::CaretAffinity::Downstream);
@@ -426,6 +393,19 @@ fn keep_up(md: Entity<TextViewState>, from: usize, scroll: ScrollHandle, window:
             window.refresh();
         }
     });
+}
+
+/// 念到的那句不在畫面上：捲到看得到，上下留一點
+pub(crate) fn reveal(line: Bounds<Pixels>, scroll: &ScrollHandle, window: &mut Window) {
+    let (view, gap) = (scroll.bounds(), px(24.));
+    let mut to = scroll.offset();
+    if line.top() < view.top() + gap {
+        to.y += view.top() + gap - line.top();
+    } else if line.bottom() > view.bottom() - gap {
+        to.y -= line.bottom() - (view.bottom() - gap);
+    }
+    scroll.set_offset(to);
+    window.refresh();
 }
 
 /// 說話鍵的樣子（Natasha、上課舉手共用）；按下、放開由呼叫端接
@@ -701,6 +681,18 @@ impl Root {
         match self.natasha_kept() {
             Some(_) => None,
             None => self.api.clone(),
+        }
+    }
+
+    /// 要跟她說話了（打開這欄、按說話、開始打字）：先叫醒她，不等結果
+    pub(crate) fn natasha_wake(&mut self) {
+        const AGAIN: Duration = Duration::from_secs(20);
+        let Some(api) = self.natasha_api() else {
+            return;
+        };
+        if (self.natasha.woke).is_none_or(|t| t.elapsed() > AGAIN) {
+            self.natasha.woke = Some(Instant::now());
+            std::thread::spawn(move || api.wake());
         }
     }
 
@@ -1187,6 +1179,11 @@ impl Root {
             self.natasha_wait(cx);
             return true;
         }
+        // 等著的時候說「繼續」：從停的地方接著念，也不用問她
+        if self.natasha.wait && go_on_only(&text) {
+            self.natasha_pause(cx);
+            return true;
+        }
         let n = &mut self.natasha;
         let why = if n.fitting > 0 {
             Some(FITTING)
@@ -1361,7 +1358,7 @@ impl Root {
         } else {
             self.natasha_hush();
         }
-        self.others_hold(cx);
+        self.others_hold(With::Natasha, cx);
         // 選的字只跟著下一句送一次（審查 1d2dd8c）
         self.natasha.selection = None;
         self.wiki_unpick();
@@ -1372,7 +1369,7 @@ impl Root {
         }
         let n = &mut self.natasha;
         // 一直聊暫停時打字問的（在另一串、有別的聲音在播）：念不念照念稿開關，不因為在聊就出聲
-        n.mute = n.chat.as_ref().is_some_and(|c| c.mic.is_none()) && !theme::look().voice;
+        n.mute = n.chat.as_ref().is_some_and(Chatting::paused) && !theme::look().voice;
         if let Some(s) = n.speaker.as_ref().filter(|_| n.elsewhere()) {
             s.pause(false);
         }
@@ -1523,24 +1520,6 @@ impl Root {
         }
     }
 
-    /// 跟她說話時老師和影片先停，不跟她的聲音疊在一起、也不會錄進去
-    fn others_hold(&mut self, cx: &mut Context<Self>) {
-        self.lecture_hold(cx);
-        self.media_pause();
-        if let Some(s) = &self.wiki.speaker {
-            s.stop();
-        }
-    }
-
-    /// 影音或老師正在出聲
-    fn others_loud(&self) -> bool {
-        self.media_loud()
-            || [&self.classroom.speaker, &self.wiki.speaker]
-                .into_iter()
-                .flatten()
-                .any(|s| s.speaking() && !s.paused())
-    }
-
     /// 插話：停念稿；她已經寫出字就打斷正在跟的那一輪（寫到的存成一則），排著的留著。
     /// 第一句還沒開口（還在送、排著、在想）時又說一句不算打斷：她照順序一句一句回
     fn natasha_hush(&mut self) {
@@ -1689,7 +1668,7 @@ impl Root {
                         r.natasha_next(cx);
                         return false;
                     };
-                    r.natasha_live(l, done);
+                    r.natasha_live(l, done, cx);
                     if done {
                         r.natasha_reload(true, cx);
                     }
@@ -1704,13 +1683,15 @@ impl Root {
         .detach();
     }
 
-    fn natasha_live(&mut self, l: Live, done: bool) {
+    fn natasha_live(&mut self, l: Live, done: bool, cx: &mut Context<Self>) {
         let n = &mut self.natasha;
         if !l.partial.is_empty() {
             n.partial.clone_from(&l.partial);
         }
         n.live = Some(l.clone());
         n.mood = l.moods.last().and_then(|m| m.mood.clone());
+        self.ears_check(cx);
+        let n = &mut self.natasha;
         // 最後幾個字等收尾存好的那則再念（live 的片段可能慢一步）
         let text = n.partial.clone();
         self.natasha_speak(&text, &l.moods, false);
@@ -1747,8 +1728,12 @@ impl Root {
                     let n = &mut r.natasha;
                     let hers = n.waiting();
                     let to = typing::step(&n.partial, n.typed, ms);
-                    let mut grew = to != n.typed;
+                    let mut grew = to != n.typed || n.tail.is_some();
                     n.typed = to;
+                    if let Some((body, at)) = &mut n.tail {
+                        *at = typing::step(body, *at, ms);
+                    }
+                    n.tail.take_if(|(body, at)| *at >= body.len());
                     if grew {
                         r.natasha_bottom();
                     }
@@ -1758,7 +1743,7 @@ impl Root {
                     if grew || hand {
                         cx.notify();
                     }
-                    r.typing = hers || hand || r.natasha.typed < r.natasha.partial.len();
+                    r.typing = hers || hand || r.natasha.growing();
                     r.typing
                 });
                 if !matches!(go, Ok(true)) {
@@ -1793,6 +1778,23 @@ impl Root {
                 sp.say_tag(n.script.len() as u64, s);
             }
         }
+    }
+
+    /// 等一下會念、正在念（含暫停）：這時候拔耳機要停
+    pub(crate) fn natasha_sounds(&self) -> bool {
+        let n = &self.natasha;
+        let voice = theme::look().voice || n.chat.is_some();
+        n.waiting() && voice && !n.mute || n.speaker.as_ref().is_some_and(Speaker::speaking)
+    }
+
+    /// 正在念的停掉，還在寫的照樣寫完、不念；下一句再念
+    pub(crate) fn natasha_unread(&mut self, why: &'static str) {
+        let n = &mut self.natasha;
+        n.mute = true;
+        if let Some(s) = &n.speaker {
+            s.stop();
+        }
+        n.note.get_or_insert_with(|| why.into());
     }
 
     /// 從第 i 句重新念到最後（上一句、下一句、重聽、點一句）；念過的幾句有存，不用再等念稿
@@ -1891,6 +1893,7 @@ impl Root {
             at: n.at.unwrap_or(0),
             speaking: sp.speaking(),
             paused: sp.paused(),
+            prep: prep_secs(n.prep),
             seek: Self::natasha_seek,
             pause: Self::natasha_pause,
             stop: |r, cx| {
@@ -1973,8 +1976,23 @@ impl Root {
             if none && n.jobs.is_empty() && n.outbox.is_empty() {
                 self.natasha.note = Some(natasha::NO_REPLY.into());
             }
+            let reply = last.as_ref().map_or("", |l| &l.body);
+            let n = &mut self.natasha;
+            // 存好的整則換上了，字從剛剛顯示到的地方接著長
+            n.tail = (n.lines.lines().iter().rfind(|l| l.hers()))
+                .map(|l| (typing::resume(&l.body, reply, &tail, n.typed), &l.body))
+                .filter(|(at, body)| !none && *at < body.len())
+                .map(|(at, body)| (body.clone(), at));
             let (body, moods) = last.map_or((tail, Vec::new()), |l| (l.body, l.moods));
+            self.ears_check(cx);
             self.natasha_speak(&body, &moods, true);
+            let n = &mut self.natasha;
+            // 開著念稿卻一句都沒念：說為什麼，不讓他猜是不是壞了（#1253）
+            let quiet = n.script.is_empty() && n.held.is_none() && theme::look().voice;
+            if n.mute && quiet && !body.trim().is_empty() && n.note.is_none() {
+                n.note = Some(UNREAD.into());
+            }
+            self.typing_tick(cx);
         }
         let n = &mut self.natasha;
         n.partial.clear();
@@ -1992,462 +2010,11 @@ impl Root {
         }
     }
 
-    /// 開始一直聊：麥克風開到按「結束」，安靜也一直聽。看不到這一列、切到別的視窗、有別的聲音在播就暫停
-    /// （麥克風關掉），回來自己接著聽；換了耳機、登出、太久沒講話或離開太久才結束（[`stay`]）
-    fn chat_start(&mut self, cx: &mut Context<Self>) {
-        let Some(api) = self.natasha_api().filter(|_| self.natasha.chat.is_none()) else {
-            return;
-        };
-        self.natasha_open(cx);
-        self.natasha_hush();
-        self.others_hold(cx);
-        let n = &mut self.natasha;
-        (n.rec, n.hearing, n.note) = (None, false, None);
-        // 剛按結束又開：她還在想的那一輪照樣念
-        n.mute = false;
-        n.hears += 1;
-        n.chat = Some(Chatting {
-            mic: Some(n.listen(false)),
-            stay: Stay::new(Place::Desktop, SystemTime::now()),
-            seen: voice::Seen::default(),
-            api,
-            devices: voice::devices(),
-            topic: None,
-            back: None,
-            deaf: false,
-            since: Instant::now(),
-            loud: None,
-            wait: 0,
-            held: false,
-            over: false,
-            cut: None,
-            wave: Wave::default(),
-            bars: [FLOOR; BARS],
-            at: Instant::now(),
-        });
-        cx.notify();
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(50))
-                .await;
-            if !this.update(cx, Self::chat_tick).unwrap_or(false) {
-                return;
-            }
-        })
-        .detach();
-    }
-
-    /// 結束；`why` 是為什麼（按「結束」的不用說）。念到一半的停下來，還在寫的字照樣寫完
-    pub(crate) fn chat_end(&mut self, why: Option<&str>, cx: &mut Context<Self>) {
-        let n = &mut self.natasha;
-        // 丟掉就關麥克風
-        if n.chat.take().is_none() {
-            return;
-        }
-        n.mute = true;
-        n.wait = false;
-        if let Some(s) = &n.speaker {
-            s.stop();
-            s.pause(false);
-            s.low(false);
-        }
-        if let Some(why) = why {
-            n.note = Some(why.to_owned().into());
-        }
-        cx.notify();
-    }
-
-    /// 她在念、已經寫出字的時候按「換我說」：停下來、馬上聽
-    fn chat_cut(&mut self, cx: &mut Context<Self>) {
-        let on = self.chat_hers() == Hers::Speaking;
-        self.natasha_hush();
-        if let Some(c) = &mut self.natasha.chat {
-            c.held = false;
-            c.cut = on.then(Instant::now);
-            c.stay.said(SystemTime::now());
-        }
-        cx.notify();
-    }
-
-    /// 她現在在做什麼（一直聊用）
-    fn chat_hers(&self) -> Hers {
-        let n = &self.natasha;
-        let on = |s: &Speaker| s.speaking() && !s.paused();
-        if n.speaker.as_ref().is_some_and(on) {
-            Hers::Speaking
-        } else if n.waiting() {
-            Hers::Thinking
-        } else {
-            Hers::Quiet
-        }
-    }
-
-    /// 她在聽、想、講還是被插話：人物和聲波照同一個
-    fn natasha_state(&self) -> AvatarState {
-        let n = &self.natasha;
-        let chat = n.chat.as_ref();
-        let cut = |c: &Chatting| {
-            c.cut
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
-        };
-        if chat.is_some_and(cut) {
-            return AvatarState::Interrupted;
-        }
-        if n.rec.is_some() || chat.is_some_and(Chatting::talking) {
-            return AvatarState::Listening;
-        }
-        match self.chat_hers() {
-            Hers::Speaking => AvatarState::Speaking,
-            Hers::Thinking => AvatarState::Thinking,
-            Hers::Quiet if n.hearing || chat.is_some_and(|c| c.wait > 0) => AvatarState::Thinking,
-            Hers::Quiet if chat.is_some_and(|c| c.mic.is_some()) => AvatarState::Listening,
-            Hers::Quiet => AvatarState::Idle,
-        }
-    }
-
-    /// 正在出聲的多大聲：她在念是她的，其他是麥克風
-    fn natasha_loud(&self) -> f32 {
-        let n = &self.natasha;
-        if self.chat_hers() == Hers::Speaking {
-            return n.speaker.as_ref().map_or(0., Speaker::level);
-        }
-        let chat = (n.chat.as_ref()).and_then(|c| Some(c.mic.as_ref()?.level()));
-        (n.rec.as_ref().map(Recorder::level)).or(chat).unwrap_or(0.)
-    }
-
-    /// 每 0.05 秒看一次麥克風那邊說什麼、該不該暫停；回 false 是結束了
-    fn chat_tick(&mut self, cx: &mut Context<Self>) -> bool {
-        let loud = self.others_loud();
-        if let Some(c) = (self.natasha.chat.as_mut()).filter(|c| loud && c.since.elapsed() > QUIET)
-        {
-            c.loud = Some(Instant::now());
-        }
-        let loud = self.chat_loud();
-        let other = self.natasha.elsewhere();
-        // 切到自己電腦上的東西（natasha_api 是 None）、登出也不聽
-        let there = !loud && !other && self.natasha_api().is_some() && !voice::away(cx);
-        let Some(c) = &mut self.natasha.chat else {
-            return false;
-        };
-        let same = (self.api.as_ref()).is_some_and(|a| Arc::ptr_eq(a, &c.api));
-        match (c.stay).tick(SystemTime::now(), there && !c.seen.hidden(), same) {
-            Some(Move::End(why)) => self.chat_end(Some(why), cx),
-            Some(Move::Pause) => self.chat_pause(cx),
-            Some(Move::Resume) => self.chat_resume(cx),
-            None => {}
-        }
-        let hers = self.chat_hers();
-        let Some(c) = &self.natasha.chat else {
-            return false;
-        };
-        let Some(mic) = &c.mic else { return true };
-        mic.hers(hers);
-        while let Some(said) = (self.natasha.chat.as_ref())
-            .and_then(|c| c.mic.as_ref())
-            .and_then(Talk::next)
-        {
-            match said {
-                Mic::Event(e) => self.chat_on(e, cx),
-                Mic::Stopped(why) => self.chat_end(Some(&why), cx),
-            }
-        }
-        let (now, loud) = (self.natasha_state(), self.natasha_loud());
-        let n = &mut self.natasha;
-        let Some(c) = &mut n.chat else { return false };
-        if let Some(mic) = &c.mic {
-            let why = voice::dead_note(mic.name());
-            let on = n.note.as_ref().is_some_and(|n| **n == *why);
-            if mic.dead() != on {
-                n.note = (!on).then(|| why.into());
-            }
-            if mic.live.deafened() && !std::mem::replace(&mut c.deaf, true) {
-                n.note = Some(stay::DEAFENED.into());
-            }
-        }
-        let dt = c.at.elapsed().as_secs_f64();
-        c.at = Instant::now();
-        c.bars = *c.wave.step(now, loud, dt);
-        cx.notify();
-        true
-    }
-
-    /// 有別的聲音在播（影音、老師），或停了還沒滿 2 秒：不聽。開始時才叫它們停的，要一下子才真的停下來
-    fn chat_loud(&self) -> bool {
-        let c = self.natasha.chat.as_ref().and_then(|c| c.loud);
-        c.is_some_and(|t| t.elapsed() < QUIET)
-    }
-
-    /// 暫停：麥克風關掉，錄到一半的、還在聽寫的都不要，她停在念到的地方
-    fn chat_pause(&mut self, cx: &mut Context<Self>) {
-        let n = &mut self.natasha;
-        let Some(c) = &mut n.chat else { return };
-        c.mic = None;
-        c.topic = n.lines.topic().map(str::to_owned);
-        (c.wait, c.held, c.over, c.back) = (0, false, false, None);
-        c.bars = [FLOOR; BARS];
-        if let Some(s) = &n.speaker {
-            s.pause(true);
-            s.low(false);
-        }
-        cx.notify();
-    }
-
-    /// 回來了：接著聽，她從停的地方接著念（他說過「等一下」的照樣停著）
-    fn chat_resume(&mut self, cx: &mut Context<Self>) {
-        let n = &mut self.natasha;
-        let Some(c) = &mut n.chat else { return };
-        if voice::devices() != c.devices {
-            return self.chat_end(
-                Some("麥克風、耳機或喇叭換了，先結束了，要接著聊再按一次"),
-                cx,
-            );
-        }
-        let deaf = c.deaf;
-        c.back = Some(Instant::now());
-        c.at = Instant::now();
-        let mic = n.listen(deaf);
-        if let Some(c) = &mut n.chat {
-            c.mic = Some(mic);
-        }
-        if let Some(s) = n.speaker.as_ref().filter(|_| !n.wait) {
-            s.pause(false);
-        }
-        cx.notify();
-    }
-
-    fn chat_on(&mut self, e: Event, cx: &mut Context<Self>) {
-        let hold = |n: &mut Natasha, cut: bool| {
-            let said = !n.partial.is_empty();
-            if let Some(c) = &mut n.chat {
-                c.over = talk_over(c.held, c.over, cut, said);
-                c.held = true;
-                if cut {
-                    c.cut = Some(Instant::now());
-                }
-            }
-            if let Some(s) = &n.speaker {
-                s.pause(true);
-                s.low(false);
-            }
-        };
-        match e {
-            // 她在想的時候他先講了：還沒念的先不念
-            Event::Talk => hold(&mut self.natasha, false),
-            Event::Cut => hold(&mut self.natasha, true),
-            // 好像有人插話：她先小聲，不是就還回去
-            Event::Duck | Event::Back => {
-                if let Some(s) = &self.natasha.speaker {
-                    s.low(e == Event::Duck);
-                }
-            }
-            Event::Send(i) => self.chat_say(i, cx),
-            // 安靜多久、聊多久結束由 stay 看
-            Event::Idle | Event::Full => {}
-        }
-    }
-
-    /// 第 `i` 次的聲音拿去聽寫，等他真的講完了才跟她說
-    fn chat_say(&mut self, i: u32, cx: &mut Context<Self>) {
-        let Some(api) = self.natasha_api() else {
-            return;
-        };
-        let n = &mut self.natasha;
-        let Some(c) = &mut n.chat else { return };
-        let Some(live) = c.mic.as_ref().map(|m| m.live.clone()) else {
-            return;
-        };
-        c.wait += 1;
-        let at = n.at.unwrap_or(0).min(n.script.len());
-        let hers: String = (n.script[at.saturating_sub(1)..].iter().take(2))
-            .map(String::as_str)
-            .collect();
-        cx.spawn(async move |this, cx| {
-            let (a, l) = (api.clone(), live.clone());
-            let got = (cx.background_executor())
-                .spawn(async move { l.say(i, &hers, |w| Ok(a.listen_live(w)?)) })
-                .await;
-            let _ = this.update(cx, |r, cx| {
-                // 暫停過、又開了一次的不是同一支：晚回來的不要
-                let mine = |c: &&mut Chatting| {
-                    (c.mic.as_ref()).is_some_and(|m| Arc::ptr_eq(&m.live, &live))
-                };
-                let Some(c) = r.natasha.chat.as_mut().filter(mine) else {
-                    return;
-                };
-                c.wait -= 1;
-                r.chat_got(got, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn chat_got(&mut self, got: Said, cx: &mut Context<Self>) {
-        if let (Said::Text(_) | Said::Hold, Some(c)) = (&got, &mut self.natasha.chat) {
-            c.stay.said(SystemTime::now());
-        }
-        match got {
-            Said::Error { login: true, .. } => return self.expired(),
-            Said::Error { end: true, .. } => {
-                return self.chat_end(Some("連續聽不到，先結束了，可以打字"), cx)
-            }
-            Said::Error { why, .. } => self.natasha.note = Some(why.into()),
-            Said::Again | Said::Drop => {}
-            // 只是叫她等：一直停著（不從停的地方接著念），他下一句再接
-            Said::Hold => {
-                if let Some(c) = &mut self.natasha.chat {
-                    c.held = false;
-                }
-                return self.natasha_wait(cx);
-            }
-            Said::Text(said) => {
-                let n = &mut self.natasha;
-                let over = n.chat.as_ref().is_some_and(|c| c.over);
-                if let Some(c) = &mut n.chat {
-                    c.held = false;
-                    c.over = false;
-                }
-                // 他開口時她還沒出聲出字：不算打斷，她接著把第一句講完（收著的下一幀念），這句排在後面
-                if !over {
-                    if let Some(s) = &n.speaker {
-                        s.pause(false);
-                    }
-                }
-                n.pressed = !over;
-                // 用講的就是一句話，跟打字一樣；會改資料的照舊要在畫面上按
-                let told = self.natasha_tell(said.clone(), true, cx);
-                self.natasha.pressed = false;
-                if told {
-                    return;
-                }
-                self.natasha.unsaid = Some(said);
-            }
-        }
-        // 不是在問她（一聲咳嗽、聽不出字）：從停的地方接著念；他說過「等一下」的照樣停著（審查 4453194）
-        let n = &mut self.natasha;
-        if let Some(c) = (n.chat.as_mut()).filter(|c| !c.talking() && c.wait == 0) {
-            c.held = false;
-            if let Some(s) = n.speaker.as_ref().filter(|_| !n.wait) {
-                s.pause(false);
-            }
-        }
-    }
-
-    /// 一直聊的那一列（代替輸入列）：現在輪到誰、換我說、結束
-    fn chat_bar(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let n = &self.natasha;
-        let c = n.chat.as_ref()?;
-        c.seen.mark();
-        let hers = self.chat_hers();
-        let dead = c.mic.as_ref().is_some_and(Talk::dead);
-        let name = c.mic.as_ref().map_or("", Talk::name).to_owned();
-        let other = self.natasha.elsewhere();
-        let (word, busy) = match (&c.mic, hers) {
-            (None, _) if other => ("暫停中", false),
-            (None, _) if self.chat_loud() => ("有別的聲音在播，停了再聽", false),
-            (None, _) => (stay::PAUSED, false),
-            _ if dead => ("沒有聲音", false),
-            (Some(m), _) if m.talking() => ("在聽你說", false),
-            _ if c.wait > 0 => ("在聽寫", false),
-            (Some(m), Hers::Speaking) if m.barge() => ("開口就能插話", true),
-            (_, Hers::Speaking) => ("她講完再聽你說", true),
-            // 還沒寫出字時他直接講就好（不算打斷，她照順序回），沒有可以停的，不出「換我說」
-            (_, Hers::Thinking) => ("她在想", !n.partial.is_empty()),
-            _ if (c.back).is_some_and(|t| t.elapsed() < Duration::from_secs(3)) => {
-                (stay::RESUMED, false)
-            }
-            _ => ("換你說", false),
-        };
-        let live = matches!(
-            self.natasha_state(),
-            AvatarState::Listening | AvatarState::Speaking
-        );
-        let (bars, ink) = (c.bars, rgb(if live { t.accent } else { t.muted }));
-        Some(
-            (div().flex_1().min_w_0().flex().items_center().gap(px(6.)))
-                .child(
-                    (div().flex_none().w(px(63.)).h(px(24.)).flex())
-                        .items_center()
-                        .justify_between()
-                        .children(bars.map(|b| {
-                            (div().w(px(2.)).h(px((b * 24.).max(2.))))
-                                .rounded(px(1.))
-                                .bg(ink)
-                        })),
-                )
-                .child(if c.mic.is_none() {
-                    // 為什麼暫停要整句看得到：窄欄放不下就折成兩行
-                    (div().min_w_0().line_clamp(2).text_size(tx(12.))).child(word)
-                } else {
-                    div().min_w_0().truncate().text_size(tx(14.)).child(word)
-                })
-                .child(
-                    // 換你說的時候看得到是哪支麥克風在聽
-                    (div().id("natasha-chat-mic").flex_1().min_w_0().truncate())
-                        .text_size(tx(12.))
-                        .text_color(rgb(t.muted))
-                        .when(hers == Hers::Quiet && !dead, |d| {
-                            let tip = format!("在用的麥克風：{name}");
-                            d.child(name)
-                                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                        }),
-                )
-                .when(dead, |d| {
-                    d.children(voice::SOUND_SETTINGS.map(|u| {
-                        (Button::new("natasha-chat-sound").small().ghost())
-                            .label("聲音設定")
-                            .tooltip("打開系統的聲音設定，換一支麥克風")
-                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(u)))
-                    }))
-                })
-                .when(other, |d| {
-                    d.child(
-                        Button::new("natasha-chat-here")
-                            .small()
-                            .ghost()
-                            .label("在這段接著聽")
-                            .on_click(cx.listener(|r, _, _, _| {
-                                let n = &mut r.natasha;
-                                // 停著的是原本那串念到一半的：換了一段就不接著念
-                                if let Some(s) = n.speaker.as_ref().filter(|s| s.paused()) {
-                                    s.stop();
-                                    s.pause(false);
-                                    n.mute = true;
-                                }
-                                if let Some(c) = &mut n.chat {
-                                    c.topic = n.lines.topic().map(str::to_owned);
-                                    c.stay.said(SystemTime::now());
-                                }
-                            })),
-                    )
-                })
-                .when(busy, |d| {
-                    d.child(
-                        Button::new("natasha-chat-cut")
-                            .small()
-                            .ghost()
-                            .label("換我說")
-                            .tooltip("她先停下來，馬上聽你說")
-                            .on_click(cx.listener(|r, _, _, cx| r.chat_cut(cx))),
-                    )
-                })
-                .child(
-                    Button::new("natasha-chat-end")
-                        .small()
-                        .primary()
-                        .rounded(ButtonRounded::Size(px(16.)))
-                        .label("結束")
-                        .on_click(cx.listener(|r, _, _, cx| r.chat_end(None, cx))),
-                )
-                .into_any_element(),
-        )
-    }
-
     /// 按下說話：她在念、在寫就插話
     pub(crate) fn natasha_talk_down(&mut self, cx: &mut Context<Self>) {
         // 一直聊的時候本來就在聽：快捷鍵是「換我說」
-        if self.natasha.chat.is_some() {
-            return self.chat_cut(cx);
+        if self.chat_talk_key(With::Natasha, cx) {
+            return;
         }
         if std::mem::take(&mut self.natasha.hearing) {
             self.natasha.hears += 1;
@@ -2460,9 +2027,11 @@ impl Root {
         if self.natasha_api().is_none() || self.natasha.rec.is_some() {
             return;
         }
+        // 這句是跟她說的，不要老師也聽到
         self.natasha_open(cx);
+        self.natasha_wake();
         self.natasha_hush();
-        self.others_hold(cx);
+        self.talk_to(With::Natasha, cx);
         self.natasha.note = None;
         self.natasha.rec = Some(Recorder::start());
         cx.notify();
@@ -2611,6 +2180,7 @@ impl Root {
         let n = &mut self.natasha;
         if !kept && !n.holding() {
             if let Some((text, moods, done)) = n.held.take() {
+                self.ears_check(cx);
                 self.natasha_speak(&text, &moods, done);
             }
         }
@@ -2619,7 +2189,10 @@ impl Root {
             self.natasha_next(cx);
             self.natasha_post(cx);
         }
-        let (state, loud) = (self.natasha_state(), self.natasha_loud());
+        let (state, loud) = (
+            self.chat_state(With::Natasha),
+            self.chat_level(With::Natasha),
+        );
         let n = &mut self.natasha;
         let paused = n.speaker.as_ref().is_some_and(Speaker::paused);
         let talking = n.speaker.as_ref().is_some_and(Speaker::speaking);
@@ -2634,6 +2207,11 @@ impl Root {
                 changed = true;
             }
         }
+        // 等聲音等久了寫幾秒
+        let none = n.at.is_none() || now.is_none();
+        let was = prep_secs(n.prep);
+        n.prep = (speaking && none).then(|| n.prep.unwrap_or_else(Instant::now));
+        changed |= prep_secs(n.prep) != was;
         if let Some(e) = n.speaker.as_ref().and_then(Speaker::take_error) {
             if e.is_none() {
                 return self.expired();
@@ -2692,6 +2270,7 @@ impl Root {
             }
             // 空的那顆是一直聊，有字是送出
             if matches!(ev, InputEvent::Change) {
+                root.natasha_wake();
                 cx.notify();
             }
         });
@@ -2722,19 +2301,9 @@ impl Root {
 
     /// 右下角的人物：說話時背後的光跟著音量亮。不畫、設定關了就沒有
     fn natasha_figure(&mut self, t: &Tokens, window: &mut Window) -> Option<gpui_kit::Div> {
+        let loud = self.chat_glow(With::Natasha);
         let n = &mut self.natasha;
         let stage = n.stage.as_ref()?;
-        let level = n.speaker.as_ref().map_or(0.0, Speaker::level);
-        let loud = if n.rec.is_some() {
-            1.
-        } else if let Some(c) = (n.chat.as_ref())
-            .and_then(|c| c.mic.as_ref())
-            .filter(|m| m.talking())
-        {
-            (c.level() * 6.).min(1.)
-        } else {
-            (level * 6.).min(1.)
-        };
         let frame = stage.frame();
         if let Some(f) = &frame {
             if let Some(old) = n.shown.replace(f.clone()).filter(|s| !Arc::ptr_eq(s, f)) {
@@ -2873,7 +2442,7 @@ impl Root {
                 let said = said.map(|(_, at)| at.clone());
                 let from = said.as_ref().filter(|_| writing && follow);
                 let from = from.map(|at| at.start);
-                let md = said_view(i, body, said, t.accent, follow, window, cx);
+                let md = said_view(("natasha-md", i), body, said, t.accent, follow, window, cx);
                 let scroll = scroll.clone();
                 if let Some(from) = from {
                     keep_up(md.clone(), from, scroll.clone(), window);
@@ -2881,18 +2450,7 @@ impl Root {
                 let text = TextView::new(&md)
                     .selectable(true)
                     .stream_fade(writing)
-                    .on_reveal(move |line, window, _| {
-                        // 念到的那句不在畫面上：捲到看得到，上下留一點
-                        let (view, gap) = (scroll.bounds(), px(24.));
-                        let mut to = scroll.offset();
-                        if line.top() < view.top() + gap {
-                            to.y += view.top() + gap - line.top();
-                        } else if line.bottom() > view.bottom() - gap {
-                            to.y -= line.bottom() - (view.bottom() - gap);
-                        }
-                        scroll.set_offset(to);
-                        window.refresh();
-                    })
+                    .on_reveal(move |line, window, _| reveal(line, &scroll, window))
                     .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
                     // 模型寫的網址，不在出處裡的畫成一般字
                     .link(move |l, _| {
@@ -2973,6 +2531,7 @@ impl Root {
             );
             list = list.children(starts.take());
         }
+        let end = n.lines.lines().len();
         for (i, l) in n.lines.lines().iter().enumerate() {
             // 換頁接著聊：這一段從這則起（#1196）
             let head: Vec<_> = heads.extract_if(.., |(from, _)| *from == i).collect();
@@ -2994,16 +2553,18 @@ impl Root {
                     .scroll_to_top_of_item(kids.saturating_sub(1).max(1));
             }
             kids += 1;
+            let last = i + 1 == end || !n.lines.lines()[i + 1..].iter().any(Line::hers);
+            let tail = (n.tail.as_ref()).filter(|(body, _)| last && l.hers() && *body == l.body);
+            let body = tail.map(|(body, at)| typing::tidy(body, *at));
             list = list.child(bubble(
                 i,
-                &l.body,
+                body.as_deref().unwrap_or(&l.body),
                 l.hers(),
                 (l.from != ME).then_some(&l.sources[..]),
                 can_replay && l.hers(),
                 lit,
             ));
         }
-        let end = n.lines.lines().len();
         list = list.children(heads.into_iter().map(|(_, h)| h));
         // 寫完到存好的那則拿回來之間，片段先留著，不閃
         if !n.partial.is_empty() {
@@ -3277,6 +2838,11 @@ impl Root {
                 .into_any_element();
         }
         self.natasha_open(cx);
+        // 收著一陣子又打開
+        let last = self.natasha.drawn.replace(Instant::now());
+        if last.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+            self.natasha_wake();
+        }
         self.natasha_pictures(cx);
         if let Some(s) = &self.natasha.stage {
             s.visible(true);
@@ -3313,26 +2879,11 @@ impl Root {
         // 有字、有圖是送出，空的是一直聊
         let send =
             !input.read(cx).value().trim().is_empty() || !n.shots.is_empty() || n.fitting > 0;
-        let chat_bar = self.chat_bar(t, cx);
+        let chat_bar = self.chat_bar(With::Natasha, t, cx);
         let chatting = chat_bar.is_some();
-        let composer = div()
-            .flex_none()
+        let composer = composer(focused, t)
             .mx(px(12.))
             .mb(px(14.))
-            .px(px(6.))
-            .h(px(44.))
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .rounded(px(22.))
-            .bg(ui::tint(t.card, 0xf2))
-            .border_1()
-            .border_color(if focused {
-                ui::tint(t.accent, 0x99)
-            } else {
-                ui::tint(t.fg, 0x14)
-            })
-            .shadow_md()
             // 點輸入框、按住說話不清掉 Wiki 頁上選的字：下一句要帶
             .when(self.section == Section::Wiki, |d| {
                 d.keep_text_selection("natasha-composer")
@@ -3366,22 +2917,17 @@ impl Root {
                         })
                 }))
                 .child(talk)
-                .child({
-                    let b = Button::new("natasha-send")
-                        .primary()
-                        .small()
-                        .rounded(ButtonRounded::Size(px(16.)))
-                        .size(px(32.))
-                        .disabled(n.hearing);
-                    if send {
-                        (b.icon(IconName::ArrowUp).tooltip("送出（Enter）"))
-                            .on_click(cx.listener(|r, _, window, cx| r.natasha_send(window, cx)))
-                    } else {
-                        (b.icon(Lucide::AudioLines)
-                            .tooltip("一直聊：不用按，講完她就回"))
-                        .on_click(cx.listener(|r, _, _, cx| r.chat_start(cx)))
-                    }
-                })
+                .child(
+                    composer_go("natasha-send", send, With::Natasha)
+                        .disabled(n.hearing)
+                        .on_click(cx.listener(move |r, _, window, cx| {
+                            if send {
+                                r.natasha_send(window, cx)
+                            } else {
+                                r.chat_start(With::Natasha, cx)
+                            }
+                        })),
+                )
             });
         let shots = (!n.shots.is_empty()).then(|| {
             div()
@@ -3526,7 +3072,7 @@ impl Root {
 
     /// 收起時右緣的窄邊：小頭像，點了打開右欄；她在想、在講時頭像旁亮一點
     pub(crate) fn natasha_strip(&self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = self.natasha.waiting() || self.chat_hers() == Hers::Speaking;
+        let busy = self.natasha.waiting() || self.chat_hers(With::Natasha) == Hers::Speaking;
         let face = div()
             .relative()
             .size(px(32.))
@@ -3577,6 +3123,11 @@ impl Root {
     }
 }
 
+/// 平常 0.2 秒就有聲音；等了 2 秒以上才寫
+pub(crate) fn prep_secs(since: Option<Instant>) -> Option<u64> {
+    since.map(|t| t.elapsed().as_secs()).filter(|s| *s >= 2)
+}
+
 /// 念稿控制列（像影音、上課；Natasha 和舉手的回答共用）：上一句、暫停、下一句、x/n、重聽；
 /// 上面是上一句、這句、下一句，點了跳過去（`slim` 不放：旁邊已經標著念到哪句，站長 12/26）
 pub(crate) struct SayBar<'a> {
@@ -3587,6 +3138,8 @@ pub(crate) struct SayBar<'a> {
     pub at: usize,
     pub speaking: bool,
     pub paused: bool,
+    /// 聲音還沒來，等了幾秒（[`prep_secs`]）
+    pub prep: Option<u64>,
     pub seek: fn(&mut Root, usize, &mut Context<Root>),
     pub pause: fn(&mut Root, &mut Context<Root>),
     pub stop: fn(&mut Root, &mut Context<Root>),
@@ -3675,12 +3228,12 @@ impl SayBar<'_> {
                             .flex()
                             .items_center()
                             .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(tx(12.))
-                                    .text_color(rgb(t.muted))
-                                    .child(format!("{}/{total}", at + 1)),
-                            )
+                            .child(div().text_size(tx(12.)).text_color(rgb(t.muted)).child(
+                                match self.prep {
+                                    Some(s) => format!("聲音準備中…（{s} 秒）"),
+                                    None => format!("{}/{total}", at + 1),
+                                },
+                            ))
                             .child(
                                 Button::new("again")
                                     .small()
@@ -3778,18 +3331,5 @@ mod tests {
         assert_eq!(n.held, None);
         // 沒在等時按繼續照舊是暫停／繼續
         assert!(!n.go_on());
-    }
-
-    #[test]
-    fn 一直聊_他開口時她還沒出字_不算打斷() {
-        // 剛開口：她還沒出字不算，已經出字或在念算
-        assert!(!talk_over(false, false, false, false));
-        assert!(talk_over(false, false, false, true));
-        assert!(talk_over(false, false, true, false));
-        // 他還在講時她才寫出字：不改
-        assert!(!talk_over(true, false, false, true));
-        // 已經算了的不會變回不算；講到一半被判插話的算
-        assert!(talk_over(true, true, false, false));
-        assert!(talk_over(true, false, true, false));
     }
 }

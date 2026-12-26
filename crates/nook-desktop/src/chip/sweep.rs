@@ -7,9 +7,7 @@ use nook_core::sweep::Sweep;
 use nook_draw::scope as ds;
 
 use super::*;
-
-/// 圖至少這麼高（窄視窗上下排的時候）
-const PLOT_H: f32 = 240.;
+use crate::split::{SWEEP_PLOT, SWEEP_SIDE};
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -376,6 +374,7 @@ impl Root {
                         cx.notify();
                     }))
             }));
+        let plot_h = self.pane_auto(&SWEEP_PLOT, SWEEP_PLOT.def);
         let plot = (div().flex().flex_col().gap(px(10.)))
             .child(
                 (div().text_size(tx(15.)).line_height(tx(23.)))
@@ -386,7 +385,7 @@ impl Root {
                 (div().flex().flex_col().w_full().overflow_hidden())
                     .map(|d| {
                         if tight {
-                            d.h(px(PLOT_H))
+                            d.h(px(plot_h))
                         } else {
                             d.flex_1().min_h_0().max_h(px(520.))
                         }
@@ -409,6 +408,10 @@ impl Root {
                     })
                     .child(self.sweep_plot(s)),
             )
+            // 線要貼著曲線，不多佔一格的間距
+            .children(tight.then(|| {
+                (div().flex_none().mt(px(-10.))).child(self.splitter_at(&SWEEP_PLOT, plot_h, t, cx))
+            }))
             .child(keys);
         if tight {
             return (div().id("sweep").size_full().overflow_y_scroll())
@@ -419,8 +422,12 @@ impl Root {
                 .child(side.flex_none())
                 .into_any_element();
         }
-        (div().size_full().flex().gap(px(20.)))
-            .child(side.flex_none().w(px(300.)).h_full().overflow_y_scroll())
+        let side_w = self.pane_w(&SWEEP_SIDE);
+        (div().size_full().flex())
+            .child(side.flex_none().w(px(side_w)).h_full().overflow_y_scroll())
+            .child(
+                (div().flex_none().h_full().px(px(10.))).child(self.splitter(&SWEEP_SIDE, t, cx)),
+            )
             .child(plot.flex_1().min_w_0().h_full())
             .into_any_element()
     }

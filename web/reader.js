@@ -644,6 +644,45 @@ function openLeft(name, on = true) {
 }
 $("toc").onclick = () => openLeft("toc", $("tocside").hidden);
 $("find").onclick = () => openLeft("find", $("findside").hidden);
+// 左邊那欄現在多寬；沒開是 0
+const leftW = () => $("tocside").offsetWidth || $("findside").offsetWidth;
+// 欄邊的線：拖著改寬、記在這台，點兩下回預設。dir 是往右拖變寬（1）還是變窄（-1）；
+// 最多佔四成，兩邊都開、都拖到底，中間還看得到書
+function grip(side, name, dir) {
+  const set = (w) => html.style.setProperty("--" + name, `clamp(200px, ${w}px, 40vw)`);
+  const saved = Number(store.get(name));
+  if (saved > 0) set(saved);
+  const g = document.createElement("div");
+  g.className = "grip";
+  g.title = "拖著調整，點兩下回自動";
+  let from = null;
+  g.onpointerdown = (e) => {
+    if (e.button) return;
+    e.preventDefault();
+    from = { x: e.clientX, w: side.offsetWidth, now: 0 };
+    g.setPointerCapture(e.pointerId);
+    g.classList.add("on");
+  };
+  g.onpointermove = (e) => {
+    if (!from || e.clientX === from.x) return;
+    from.now = Math.round(from.w + dir * (e.clientX - from.x));
+    set(from.now);
+  };
+  g.onpointerup = g.onpointercancel = () => {
+    if (from?.now) store.set(name, String(side.offsetWidth)), onLayout();
+    from = null;
+    g.classList.remove("on");
+  };
+  g.ondblclick = () => {
+    store.set(name, "");
+    html.style.removeProperty("--" + name);
+    onLayout();
+  };
+  side.append(g);
+}
+grip($("tocside"), "leftw", 1);
+grip($("findside"), "leftw", 1);
+grip($("side"), "sidew", -1);
 // 窄的時候面板蓋住書，點了一項就收起來
 const closeIfNarrow = (name) => innerWidth < WIDE && openLeft(name, false);
 
@@ -1078,7 +1117,7 @@ function tap(x, y, target) {
   if (scrolled || !p.free) return;
   const m = document.querySelector("main");
   const box = m.getBoundingClientRect();
-  const left = box.left + (m.classList.contains("pushed") ? 300 : 0);
+  const left = box.left + (m.classList.contains("pushed") ? leftW() : 0);
   const at = (x - left) / (($("side").hidden ? box.right : $("side").getBoundingClientRect().left) - left);
   const d = at < 0.25 ? -1 : at > 0.75 ? 1 : 0;
   if (!d) return;

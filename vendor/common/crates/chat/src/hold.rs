@@ -5,6 +5,16 @@
 
 /// 只說了「等一下」這類：畫面停下她（不念了、不寫了），這句不送、她不回
 pub fn hold_only(said: &str) -> bool {
+    only(said, HOLD)
+}
+
+/// 「等一下」停著的時候，這句是不是只叫她接著講（「繼續」「go on」）；沒停著的不要問這個，那句可能是在問她
+pub fn go_on_only(said: &str) -> bool {
+    only(said, GO_ON)
+}
+
+/// 去掉前後的語助詞，整句都是 `words` 裡的
+fn only(said: &str, words: &[&str]) -> bool {
     let mut s: String = said
         .chars()
         .filter(|c| c.is_alphanumeric())
@@ -35,7 +45,7 @@ pub fn hold_only(said: &str) -> bool {
     }
     // 一句裡可以重複好幾次：「等一下，等一下」「wait wait」
     while !s.is_empty() {
-        let Some(w) = HOLD
+        let Some(w) = words
             .iter()
             .filter(|w| s.starts_with(*w))
             .max_by_key(|w| w.len())
@@ -117,10 +127,50 @@ const HOLD: &[&str] = &[
     "멈춰",
 ];
 
+/// 接著講
+const GO_ON: &[&str] = &[
+    // 中文
+    "繼續",
+    "繼續講",
+    "繼續說",
+    "繼續念",
+    "繼續上課",
+    "可以繼續",
+    "可以繼續了",
+    "接著講",
+    "接著說",
+    "接著念",
+    "往下講",
+    "往下說",
+    // 英文
+    "goon",
+    "goahead",
+    "continue",
+    "keepgoing",
+    "carryon",
+    "resume",
+    // 日文
+    "続けて",
+    "続けてください",
+    "続きを",
+    "つづけて",
+    // 韓文
+    "계속",
+    "계속해",
+    "계속해요",
+    "계속해줘",
+    "계속하세요",
+];
+
 /// 前面可以有的
 const LEAD: &[&str] = &[
     "natasha",
     "娜塔莎",
+    "老師",
+    "請",
+    "你",
+    "妳",
+    "please",
     "那個",
     "欸",
     "誒",
@@ -149,6 +199,7 @@ const LEAD: &[&str] = &[
 const TAIL: &[&str] = &[
     "natasha",
     "娜塔莎",
+    "老師",
     "喔",
     "哦",
     "啦",
@@ -170,7 +221,34 @@ const TAIL: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::hold_only;
+    use super::{go_on_only, hold_only};
+
+    #[test]
+    fn 只叫她接著講的都算_有別的話就不算() {
+        for s in [
+            "繼續",
+            "好，繼續吧",
+            "你繼續講。",
+            "老師請繼續",
+            "可以繼續了",
+            "Okay, go on.",
+            "please continue",
+            "続けてください",
+            "계속해줘",
+        ] {
+            assert!(go_on_only(s), "{s}");
+        }
+        for s in [
+            "",
+            "好",
+            "等一下",
+            "繼續講上次那個例子",
+            "為什麼要繼續",
+            "go on with the second example",
+        ] {
+            assert!(!go_on_only(s), "{s}");
+        }
+    }
 
     #[test]
     fn 只叫她等的都算() {

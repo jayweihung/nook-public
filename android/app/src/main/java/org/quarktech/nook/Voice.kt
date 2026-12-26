@@ -1,5 +1,6 @@
 package org.quarktech.nook
 
+import android.os.SystemClock
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -27,6 +28,10 @@ import kotlin.math.sqrt
 /** 還沒有麥克風權限時說的 */
 internal const val MIC_ASK = "允許用麥克風後，再按一次說話"
 internal const val CHAT_LOST = "別的地方要用聲音，或耳機拔掉了，先結束聊天了"
+/** 問的時候和要念的時候接的耳機不一樣：不突然從喇叭念出來 */
+internal const val EARS = "耳機、喇叭或麥克風換了，先不念，看字就好"
+/** 這則寫好了、一句都沒念 */
+internal const val UNREAD = "剛剛先停了，這則沒有念；要聽按「再念一次」"
 /** 按一下說話，等了 6 秒沒聲音（麥克風開不了也是） */
 private const val MIC_NOBODY = "沒聽到聲音，再按一次說話"
 /** 來電話、別的 App 出聲 */
@@ -305,6 +310,10 @@ class Speaker(
 
     /** 還有句子在排或在念 */
     val speaking get() = pending.get() > 0
+    /** 這句跟後端要了、聲音還沒來：從什麼時候等起，沒在等是 0 */
+    @Volatile private var asked = 0L
+    /** 聲音還在準備：等了幾秒，不到 2 秒不說（#1253） */
+    val prep get() = asked.takeIf { it > 0 && speaking && !paused }?.let { ((SystemClock.uptimeMillis() - it) / 1000).toInt() }?.takeIf { it >= 2 } ?: 0
 
     fun say(text: String, tag: Int = 0) {
         val r = round.get()
@@ -325,7 +334,7 @@ class Speaker(
             }
             // AudioTrack 建不起來（原生的用完了）、寫的時候壞掉：這句不念，不能讓例外在執行緒裡把整個 App 帶走
             catch (e: Exception) { Log.w("nook", "念不出來", e); onFail(JSONObject().put("error", e.message ?: "播放器壞了")) }
-            finally { if (pending.decrementAndGet() == 0) { focus.drop(); now = 0 }; level = 0f; words = "" }
+            finally { if (pending.decrementAndGet() == 0) { focus.drop(); now = 0 }; level = 0f; words = ""; asked = 0 }
         }
     }
 
@@ -339,6 +348,8 @@ class Speaker(
     fun stop() {
         round.incrementAndGet()
         paused = false
+        // 正在等後端的那句馬上放開，不擋下一句
+        if (shared && sayHolder === this) NativeNook.natashaTtsStop()
         track?.let { runCatching { it.pause(); it.flush() } }
         level = 0f
     }
@@ -351,8 +362,11 @@ class Speaker(
     }
 
     private fun play(text: String, r: Int) {
+        asked = SystemClock.uptimeMillis()
         val j = JSONObject(open(text))
         if (!j.has("rate")) {
+            asked = 0
+            if (j.optBoolean("cut")) return
             // 已經停掉的那句出錯不算（登入過期除外）：不然 round+1 會把接著排的句子（暫停後繼續）一起取消
             if (r != round.get() && !j.optBoolean("login")) return
             Log.w("nook", "念不出來：" + j.optString("error"))
@@ -381,6 +395,7 @@ class Speaker(
         while (r == round.get()) {
             hold(r)
             val n = read(tmp)
+            asked = 0
             if (n <= 0) break
             System.arraycopy(tmp, 0, b, have, n)
             val total = have + n

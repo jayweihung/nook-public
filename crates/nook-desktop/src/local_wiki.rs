@@ -35,7 +35,7 @@ use crate::wiki::peek::Peeks;
 use crate::wiki::tall::Tall;
 use crate::wiki::{
     cols_min, has_toc, image_format, load_scale, save_scale, svg_images, toc, toc_button,
-    tree_list, tree_w, Body, Maths, Tree, TreeAt, SCALE_MAX, SCALE_MIN, SCALE_STEP,
+    tree_list, Body, Cols, Maths, Tree, TreeAt, SCALE_MAX, SCALE_MIN, SCALE_STEP,
 };
 use crate::{split, ui, Root, Section};
 
@@ -117,6 +117,8 @@ pub(crate) struct LocalWiki {
     /// 看得到才看檔案有沒有變；中間內容區多寬。Root 每次畫的時候寫
     pub(crate) live: bool,
     pub(crate) main_w: f32,
+    /// 左右欄多大（跟家裡的 Wiki 同一套）。也是 Root 寫
+    cols: Option<Cols>,
     _tick: Task<()>,
 }
 
@@ -177,6 +179,7 @@ impl LocalWiki {
             nav: 0,
             live: false,
             main_w: 0.,
+            cols: None,
             _tick: tick,
         };
         v.guard();
@@ -967,7 +970,7 @@ impl LocalWiki {
             }
         };
         let scale = self.scale;
-        let fold = split::fold_button(split::WIKI, "分類", cx);
+        let fold = split::fold_button(split::WIKI.key, "分類", cx);
         let has = self.src.is_none()
             && self.hits.is_none()
             && self.page.as_ref().is_some_and(|p| has_toc(&p.sections));
@@ -1256,15 +1259,15 @@ impl Render for LocalWiki {
                     .children(find::row(&self.find, &self.tall))
                     .child(div().flex_1().min_h_0().child(self.page_view(p, t, cx)))
                     .into_any_element(),
-                (!split::folded(split::WIKI_TOC))
+                (!split::folded(split::WIKI_TOC.key))
                     .then(|| toc(&p.sections, t, cx))
                     .flatten(),
             ),
             (None, None) => (div().into_any_element(), None),
         };
         let cur = self.page.as_ref().map(|p| p.slug.as_str());
-        let shut = split::folded(split::WIKI);
-        self.tree_at.w.set(tree_w(self.main_w));
+        let shut = split::folded(split::WIKI.key);
+        (self.cols.iter()).for_each(|c| self.tree_at.w.set(c.tree));
         let tree =
             (!shut).then(|| tree_list(&self.tree, cur, &self.open, None, &self.tree_at, t, cx));
         let (left, right) = if self.main_w < cols_min(shut) {
@@ -1319,35 +1322,7 @@ impl Render for LocalWiki {
                     .then(|| note("頁太多，後面的沒有列出來".into())),
             )
             .children(ask)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .gap(px(28.))
-                    .children(tree.map(|tree| {
-                        div()
-                            .flex_none()
-                            .w(px(tree_w(self.main_w)))
-                            .pb(px(20.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(24.))
-                            .child(tree)
-                            .children(left.map(|c| {
-                                div()
-                                    .flex_none()
-                                    .max_h(gpui_kit::relative(0.45))
-                                    .flex()
-                                    .flex_col()
-                                    .child(c)
-                            }))
-                    }))
-                    .child(div().flex_1().min_w_0().child(body))
-                    .children(
-                        right.map(|c| div().flex_none().w(px(200.)).flex().flex_col().child(c)),
-                    ),
-            )
+            .children((self.cols.as_ref()).map(|c| c.lay(tree, left, div().child(body), right, t)))
     }
 }
 
@@ -1467,10 +1442,12 @@ impl Root {
             self.local_view(cx);
         }
         let w = self.main_w;
+        let cols = self.wiki_cols(cx);
         if let Some((v, _)) = &self.local.view {
             v.update(cx, |v, _| {
                 v.live = live;
                 v.main_w = w;
+                v.cols = Some(cols);
             });
         }
     }

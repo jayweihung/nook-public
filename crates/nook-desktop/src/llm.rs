@@ -26,11 +26,10 @@ mod code;
 mod map;
 mod math;
 mod train;
+use crate::split::LLM_SIDE;
 use crate::theme::{px, tx, Tokens};
 use crate::{ui, Root};
 
-/// 左邊旋鈕那欄
-const SIDE_W: f32 = 288.;
 /// 兩欄至少要這麼寬，再窄就上下排
 const SPLIT_W: f32 = 680.;
 /// 結果這麼寬，「用的時候」「訓練的時候」才並排
@@ -128,7 +127,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let v = self.llm.desk.view();
-        let pair = self.main_w - SIDE_W - GAP >= PAIR_W;
+        let pair = self.main_w - self.pane_w(&LLM_SIDE) - GAP >= PAIR_W;
         let part = match look {
             "params" => self.llm_total(&v, pair, t, cx),
             "flops" => self.llm_flops(&v.flops, pair, t, cx),
@@ -254,8 +253,9 @@ impl Root {
         }
         let v = self.llm.desk.view();
         let wide = self.main_w >= SPLIT_W;
+        let side_w = self.pane_w(&LLM_SIDE);
         let result_w = if wide {
-            self.main_w - SIDE_W - GAP
+            self.main_w - side_w - GAP
         } else {
             self.main_w
         };
@@ -286,8 +286,12 @@ impl Root {
             return (div().flex_1().min_h_0().flex().flex_col().gap(px(20.)))
                 .child(top)
                 .child(
-                    (div().flex_1().min_h_0().flex().gap(px(GAP)))
-                        .child(page("llm-side").w(px(SIDE_W)).flex_none().child(knobs))
+                    (div().flex_1().min_h_0().flex())
+                        .child(page("llm-side").w(px(side_w)).flex_none().child(knobs))
+                        .child(
+                            (div().flex_none().h_full().px(px(GAP / 2.)))
+                                .child(self.splitter(&LLM_SIDE, t, cx)),
+                        )
                         .child(if studying {
                             // 那站自己會捲：外面不再包一層捲的
                             div()

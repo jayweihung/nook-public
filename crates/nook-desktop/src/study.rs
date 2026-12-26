@@ -64,7 +64,7 @@ pub(crate) struct Study {
     /// 拿不到題目、開始不了、音檔播不了
     quiz_note: Option<SharedString>,
     /// 測驗音檔：第一次播才開
-    speaker: Option<crate::voice::Speaker>,
+    pub(crate) speaker: Option<crate::voice::Speaker>,
     /// 每播一次、換一題加一，慢回來的舊音檔不播
     play_seq: u64,
 }
