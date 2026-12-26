@@ -633,6 +633,32 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaStarters<'l>(
     })
 }
 
+/// 口音和語調的選單（#1259）；`pick` 是「口音/語調」就先換，「keep」是不出聲、先記到帳號（會連線，不能在主執行緒叫），`new` 是真的換了。沒得選（後端沒給清單）是 {}
+fn voice(pick: &str) -> Value {
+    let Ok(a) = api() else { return json!({}) };
+    if pick == "keep" {
+        a.keep_voice();
+    }
+    let new = (pick.split_once('/')).is_some_and(|(accent, tone)| a.pick_voice(accent, tone));
+    let Some(v) = a.voices() else {
+        return json!({});
+    };
+    json!({
+        "label": v.label(), "accents": v.accents, "tones": v.tones,
+        "accent": v.picked.accent, "tone": v.picked.tone,
+        "new": new, "fell": a.voice_fell(), "sample": nook_core::voices::SAMPLE,
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaVoice<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    pick: JString<'l>,
+) -> jstring {
+    call(env, |env| Ok(text(voice(&string(env, &pick)?))))
+}
+
 /// 以前的一則重念：自己切一份，不動正在跟的那輪（`SPEECH`）；`moods` 是 [`lines`] 給的那則的原樣 JSON
 fn sentences(body: &str, moods: &str) -> Value {
     let moods: Vec<MoodAt> = serde_json::from_str(moods).unwrap_or_default();

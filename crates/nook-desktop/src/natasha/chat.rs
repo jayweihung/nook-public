@@ -101,6 +101,11 @@ impl Chatting {
         self.mic.as_ref().is_some_and(Talk::talking)
     }
 
+    /// 他這句還沒完：在講，或講完在聽寫
+    pub(super) fn mid(&self) -> bool {
+        self.talking() || self.turns.hearing()
+    }
+
     /// 他開口了還沒講完，或暫停著：她先不出聲
     pub(crate) fn holds(&self) -> bool {
         self.turns.holds() || self.mic.is_none()
@@ -139,7 +144,7 @@ impl Chatting {
 }
 
 impl Root {
-    fn chat_with(&self, w: With) -> Option<&Chatting> {
+    pub(super) fn chat_with(&self, w: With) -> Option<&Chatting> {
         match w {
             With::Natasha => self.natasha.chat.as_ref(),
             With::Teacher => self.classroom.chat.as_ref(),

@@ -13,6 +13,8 @@ const SOON_MS: u64 = 60;
 const PACE: u64 = 40;
 /// 落後的字大約用這段時間追上：她常常不到一秒就寫完，整段一起到也要看得出一個字一個字出來
 const CATCH_MS: u64 = 1200;
+/// 畫面卡住一下（電腦忙、換頁）之後最多補這麼久的字：照過了多久算，卡 1 秒會整段一次跳出來
+const STALL_MS: u64 = 3 * TICK_MS;
 
 /// 問完一次，多久再問。`asked`：帶去問的 rev；`got`：回的（後端不會等的沒有）；`took_ms`：這次等了多久
 pub fn ask_again(asked: Option<&str>, got: Option<&str>, took_ms: u64) -> u64 {
@@ -34,6 +36,7 @@ pub fn hold(rev: Option<&str>) -> Vec<(&'static str, String)> {
 /// 過了 `ms`：已經顯示到第 `shown` 個 byte，接下來顯示到哪。落後越多長得越快
 pub fn step(text: &str, shown: usize, ms: u64) -> usize {
     let at = floor(text, shown);
+    let ms = ms.min(STALL_MS);
     let left = text[at..].chars().count() as u64;
     let n = (ms * PACE / 1000)
         .max((left * ms).div_ceil(CATCH_MS))
@@ -167,6 +170,13 @@ mod tests {
             (at, ms) = (step(&text, at, TICK_MS), ms + TICK_MS);
         }
         assert!((1000..6000).contains(&ms), "{ms}");
+    }
+
+    #[test]
+    fn 畫面卡住一秒_不會整段一次跳出來() {
+        let text = "台積電今天外資賣超，".repeat(10);
+        let to = step(&text, 18, 1000);
+        assert!(to > 18 && to < text.len() * 35 / 100, "{to}");
     }
 
     #[test]

@@ -39,12 +39,14 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.Editable
+import android.text.SpannableString
 import android.text.Spanned
 import android.text.SpannableStringBuilder
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
 import android.text.style.StyleSpan
 import android.text.style.UnderlineSpan
 import android.util.Log
@@ -2665,6 +2667,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 if (at in 0 until cueAdapter.count) { cueFollow = true; playFrom(cueAdapter.getItem(at).getLong(0)) }
             }.apply { contentDescription = "收起講解，從這句接著聽" })
             addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; natBar = this; natBarDrawn = null }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(8) })
+            addView(voicePick())
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
         dock.addView(natComposer("再問一句…").apply { elevation = 0f; background = round(26, col(R.color.bg)) })
     }
@@ -3088,6 +3091,58 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         natSeek(0)
     }
 
+    /** 選她的口音、語調（#1259，同電腦版）：她那頁最上面、影音講解的播放列都有。清單後端給，沒給就不出 */
+    private fun voicePick() = dropdown("原本的聲音", listOf("" to ""), "") {}.apply {
+        natPick = this
+        setOnClickListener { voiceMenu(this) }
+        voiceFill()
+    }
+    private var natPick: TextView? = null
+    private var natFell: String? = null
+    /** 試聽那句：念它時不把上一個回答標成正在念 */
+    private var natSample: String? = null
+
+    private fun voiceFill(j: JSONObject = JSONObject(NativeNook.natashaVoice(""))) {
+        val fell = str(j, "fell")
+        if (fell != natFell) { natFell = fell; if (fell != null) { natNote = fell; natFill() } }
+        val v = natPick ?: return
+        v.visibility = if (j.has("label")) View.VISIBLE else View.GONE
+        v.text = j.optString("label"); v.contentDescription = "Natasha 的聲音：${j.optString("label")}"
+    }
+
+    private fun voiceMenu(at: View) = android.widget.PopupMenu(this, at).run {
+        val j = JSONObject(NativeNook.natashaVoice("")); val on = j.optString("accent") to j.optString("tone")
+        val picks = ArrayList<String>()
+        fun part(name: String, key: String, now: String, to: (String) -> String) {
+            val a = j.optJSONArray(key)?.takeIf { it.length() > 1 } ?: return
+            val g = menu.size() + 1
+            val head = SpannableString(name).apply { setSpan(ForegroundColorSpan(col(R.color.muted)), 0, length, 0); setSpan(RelativeSizeSpan(.86f), 0, length, 0) }
+            menu.add(g, -1 - g, 0, head).isEnabled = false
+            for (i in 0 until a.length()) a.getJSONObject(i).let { menu.add(g, picks.size, 0, it.optString("label")).isChecked = it.optString("id") == now; picks += to(it.optString("id")) }
+            menu.setGroupCheckable(g, true, true)
+            menu.findItem(-1 - g).isCheckable = false
+        }
+        menu.setGroupDividerEnabled(true)
+        part("口音（說英文時）", "accents", on.first) { "$it/${on.second}" }
+        part("語調", "tones", on.second) { "${on.first}/$it" }
+        setOnMenuItemClickListener { m -> picks.getOrNull(m.itemId)?.let(::voiceTo); true }
+        show()
+    }
+
+    /** 正在念就用新的從這句重念，沒在念就念一句試聽；他正在講、在聽寫、在等她回時不出聲（會丟掉他講的），先記到帳號，下一句就聽得到 */
+    private fun voiceTo(pick: String) {
+        val j = JSONObject(NativeNook.natashaVoice(pick))
+        voiceFill(j)
+        if (!j.optBoolean("new")) return
+        val sample = j.getString("sample")
+        natSample = sample
+        val his = rec != null || natHearing || chatting && (chatWait || talk?.talking == true)
+        if (!his && speaker.speaking && speaker.words != sample) return natSeek(natAt)
+        if (his || natJob >= 0 || natAsking || natNotes != null) return Thread { NativeNook.natashaVoice("keep") }.start()
+        speaker.stop(); speaker.say(sample)
+        natBarTick()
+    }
+
     /** 從第 i 句重新念到最後（上一句、下一句、重聽、點一句） */
     private fun natSeek(i: Int) {
         if (i !in natScript.indices) return
@@ -3116,6 +3171,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
 
     private fun natBarFill() {
         val c = natBar ?: return
+        voiceFill()
         val speaking = speaker.speaking
         if (natStray && !speaking) natUnscript()
         if (speaker.now > 0) natAt = speaker.now - 1
@@ -3600,7 +3656,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
 
     /** 正在念的是第幾則的哪一段（原文 byte）；沒在念、念的是別串的、整理重點時沒有 */
     private fun natReading(): Pair<Int, Pair<Int, Int>>? {
-        if (natStray || natNotes != null || !speaker.speaking) return null
+        if (natStray || natNotes != null || !speaker.speaking || speaker.words == natSample) return null
         val spot = natSpots.getOrNull(natAt) ?: return null
         val line = natReread ?: if (natPartial.isNotEmpty()) -1 else natLines?.let { a -> (a.length() - 1 downTo 0).firstOrNull { !a.getJSONObject(it).optBoolean("mine") } }
         return line?.let { it to spot }
@@ -3640,7 +3696,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
 
     /** 只重排對話串和說話鍵的字（不整頁 render：按著說話鍵時重建會把手勢弄斷） */
     private fun natFill() {
-        natTalk?.text = talkLabel(); natGoIcon(); chatShow()
+        natTalk?.text = talkLabel(); natGoIcon(); chatShow(); voiceFill()
         val c = natChat ?: return
         c.removeAllViews(); natRich.clear(); natMarked = null; natLive = null; natWait = null
         val here = c === cueChat
@@ -3855,7 +3911,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         }
         val dock = if ((!side || natSheet) && canDock) iconButton(R.drawable.ic_panel_right, "放到旁邊，邊看邊問", col(R.color.fg)) { natDock = true; if (side) render() else goTab(natFrom) } else null
         val all = if (natSheet && reading == null) button("整段對話", false) { goTab(4) } else null
-        addView(topBar(*listOfNotNull(back, title("Natasha", back != null), all, dock).toTypedArray()))
+        addView(topBar(*listOfNotNull(back, title("Natasha", back != null), voicePick(), all, dock).toTypedArray()))
         val chat = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.BOTTOM; setPadding(dp(16), 0, dp(16), dp(8)) }
         val scroll = ScrollView(context).apply { isFillViewport = true; isVerticalScrollBarEnabled = false; addView(chat) }
         natChat = chat; natScroll = scroll

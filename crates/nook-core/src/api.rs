@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ureq::http::Response;
 use ureq::Body;
@@ -811,6 +811,8 @@ pub struct Client {
     kept: Option<(Arc<Kept>, u64)>,
     /// [`Client::last`] 給的那個：只讀存著的，不連網路
     only_kept: bool,
+    /// Natasha 的口音和語調（#1259）：換金鑰、登出是新的 Client，跟著重來
+    pub(crate) voice: Arc<Mutex<crate::voices::Voice>>,
 }
 
 impl Client {
@@ -863,6 +865,7 @@ impl Client {
             token,
             kept: None,
             only_kept: false,
+            voice: Arc::default(),
         })
     }
 
@@ -880,6 +883,7 @@ impl Client {
             token: self.token.clone(),
             kept: self.kept.clone(),
             only_kept: true,
+            voice: self.voice.clone(),
         }
     }
 
@@ -2607,6 +2611,8 @@ pub(crate) mod tests {
         };
         let (base, h) = serve_many(vec![
             pcm.clone(),
+            // 她第一次念之前先問上次選的口音（#1259）
+            reply("200 OK", "", b"{}"),
             pcm,
             busy(br#"{"detail":{"reason":"no_voice","message":"x"}}"#),
             busy(br#"{"detail":{"reason":"gpu_down","message":"x"}}"#),
@@ -2634,7 +2640,7 @@ pub(crate) mod tests {
         );
         assert_eq!(body(0)["voice"], "tutor.ko");
         assert_eq!(body(0)["text"], "안녕");
-        assert!(body(1).get("voice").is_none(), "Natasha 照舊不帶 voice");
+        assert!(body(2).get("voice").is_none(), "Natasha 照舊不帶 voice");
     }
 
     #[test]

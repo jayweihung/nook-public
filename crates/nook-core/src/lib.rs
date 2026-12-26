@@ -50,6 +50,7 @@ pub mod thread;
 pub mod trend;
 pub mod tutor_books;
 pub mod typing;
+pub mod voices;
 pub mod wave;
 pub mod wiki;
 pub mod wiki_home;

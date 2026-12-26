@@ -1124,7 +1124,7 @@ mod tests {
         assert!(h.step(50));
         assert_eq!(h.asks[2].words(0), "因為", "一點一點長出來，記號不露");
         assert!(!h.asks[2].waiting());
-        assert!(h.step(1000));
+        assert!((0..20).all(|_| h.step(50)), "還在寫：一直叫");
         assert_eq!(h.asks[2].words(0), "因為**熱**");
         assert_eq!(h.take_say(), Say::default(), "一句還沒寫完：不念");
         assert_eq!(h.due(500), None);
@@ -1153,7 +1153,7 @@ mod tests {
             "因為**熱**",
             "寫完了也接著長，不一次跳出來"
         );
-        assert!(h.step(5000));
+        assert!((0..100).any(|_| !h.step(50)), "長完就停");
         assert_eq!(h.asks[2].words(0), "因為**熱**。所以好了");
         let say = h.take_say();
         assert!(!say.first, "接在念過的後面");

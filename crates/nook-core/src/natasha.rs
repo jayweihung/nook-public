@@ -21,6 +21,7 @@ pub(crate) use common_voice::speech::{dest, speakable, Dest};
 use crate::api::{check, check_detail, ApiError, Client, Result};
 use crate::picture::Picture;
 use crate::typing::{hold, waited};
+use crate::voices::{Voiced, Voices};
 
 /// 對話串裡 Natasha 那一方的 `from`（後端 runs.MANAGER_KEY）
 pub const NATASHA: &str = "manager.chief";
@@ -517,6 +518,9 @@ pub struct Chat {
     pub chat: Vec<Line>,
     #[serde(default)]
     pub live: Option<LiveJob>,
+    /// 可以選的口音、語調和上次選的（#1259）；沒有這欄的後端是 None
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    voice: Option<Voices>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -622,9 +626,10 @@ impl Live {
 impl Client {
     /// 對話串和還在寫的那一輪（`fields`：不必等後端把案件、報告整套算完）。`topic` 是 [`Seeing::topic`]：只拿那一串，None 是一般那串
     pub fn chat(&self, topic: Option<&str>) -> Result<Chat> {
-        let mut q = vec![("fields", "chat,live".to_owned())];
+        let mut q = vec![("fields", "chat,live,voice".to_owned())];
         q.extend(topic.map(|t| ("topic", t.to_owned())));
         let mut c: Chat = self.get_json("/knowledge/agents/chief", &q)?;
+        self.voice().load(c.voice.take());
         // 後端給的是她正在寫的那一輪，不分哪一串：別串的不接進來
         c.live = (c.live).filter(|l| l.topic.as_ref().is_none_or(|t| t.as_deref() == topic));
         Ok(c)
@@ -751,13 +756,16 @@ impl Client {
         self.tts_as(None, text)
     }
 
-    /// 同 [`Client::tts`]，`tutor` 有給就用那位老師的聲音（#603：同一支 /say 帶 voice=tutor.<id>；
+    /// 同 [`Client::tts`]，`tutor` 有給就用那位老師的聲音；給 [`Client::her_voice`] 那個字是她、照那時選的口音念（#603：同一支 /say 帶 voice=tutor.<id>；
     /// 還沒有聲音、GPU 用不了都回 503，名冊外 422，每分鐘超過 30 句 429）
     pub fn tts_as(&self, tutor: Option<&str>, text: &str) -> Result<(u32, Box<dyn Read + Send>)> {
         let mut body = serde_json::json!({ "text": text, "wake": true, "stream": true });
-        if let Some(t) = tutor {
+        // 她的聲音照選的口音、語調；老師的照舊
+        let hers = tutor.map_or_else(|| Some(self.her_pick()), Voiced::parse);
+        if let (Some(t), None) = (tutor, &hers) {
             body["voice"] = format!("tutor.{t}").into();
         }
+        let keep = (hers.as_ref()).is_some_and(|p| self.voice().ask(p, &mut body));
         let resp = self
             .agent()
             .post(self.url("/knowledge/agents/say"))
@@ -773,6 +781,9 @@ impl Client {
         let resp = no_voice(resp)?;
         let resp = check(resp)?;
         let h = |k| resp.headers().get(k).and_then(|v| v.to_str().ok());
+        if let Some(p) = &hers {
+            (self.voice()).answered(p, keep, h("x-voice-fallback").is_some_and(|v| v == "1"));
+        }
         if !h("content-type").is_some_and(|t| t.starts_with("audio/L16")) {
             return Err(ApiError::Parse("念稿回的不是 audio/L16".into()));
         }
@@ -942,9 +953,13 @@ mod tests {
                 .replace("%2c", ",")
                 .replace("%3a", ":")
         };
-        assert!(one(0).contains("/chief?fields=chat,live "), "{}", one(0));
         assert!(
-            one(1).contains("/chief?fields=chat,live&topic=wiki:a "),
+            one(0).contains("/chief?fields=chat,live,voice "),
+            "{}",
+            one(0)
+        );
+        assert!(
+            one(1).contains("/chief?fields=chat,live,voice&topic=wiki:a "),
             "{}",
             one(1)
         );

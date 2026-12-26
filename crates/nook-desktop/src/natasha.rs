@@ -14,14 +14,15 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::{ElementExt as _, RangeHighlight, TextSelectionScopeId, TextViewState};
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
-    div, img, linear_color_stop, linear_gradient, prelude::*, rgb, rgba, AnyElement, App, Bounds,
-    Context, Div, Entity, Focusable, Hsla, ImageSource, KeyDownEvent, KeyUpEvent, MouseButton,
-    MouseDownEvent, PathPromptOptions, Pixels, PlatformInput, RenderImage, ScrollHandle,
-    SharedString, Stateful, Subscription, Task, Window,
+    div, img, linear_color_stop, linear_gradient, prelude::*, rgb, rgba, Anchor, AnyElement, App,
+    Bounds, Context, Div, Entity, Focusable, Hsla, ImageSource, KeyDownEvent, KeyUpEvent,
+    MouseButton, MouseDownEvent, PathPromptOptions, Pixels, PlatformInput, RenderImage,
+    ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::chat::stay::{self, Move, Place, Stay};
@@ -36,6 +37,7 @@ use nook_core::reader::{self, At};
 use nook_core::spot::{opens, Source};
 use nook_core::thread::{Row as _, Spot, Thread, Turned};
 use nook_core::typing;
+use nook_core::voices::{Pick, SAMPLE};
 use nook_core::{api::TrendRow, media, trend};
 use nook_draw::avatar::wave::{Wave, BARS, FLOOR};
 use nook_draw::avatar::{AvatarState, Mood};
@@ -1775,6 +1777,9 @@ impl Root {
         if self.natasha_kept().is_some() {
             return;
         }
+        let Some(hers) = self.natasha_api().map(|a| a.her_voice()) else {
+            return;
+        };
         let n = &mut self.natasha;
         if n.notes_for.is_some() {
             return;
@@ -1790,7 +1795,7 @@ impl Root {
                 n.script.push(s.clone());
                 n.feels.push(natasha::mood_at(moods, text, at.start));
                 n.spots.push(at);
-                sp.say_tag(n.script.len() as u64, s);
+                sp.say_as(hers.clone(), s, n.script.len() as u64);
             }
         }
     }
@@ -1814,6 +1819,9 @@ impl Root {
 
     /// 從第 i 句重新念到最後（上一句、下一句、重聽、點一句）；念過的幾句有存，不用再等念稿
     fn natasha_seek(&mut self, i: usize, cx: &mut Context<Self>) {
+        let Some(voice) = self.natasha_api().map(|a| a.her_voice()) else {
+            return;
+        };
         let n = &mut self.natasha;
         if n.speaker.is_none() || i >= n.script.len() {
             return;
@@ -1826,7 +1834,7 @@ impl Root {
         }
         sp.stop();
         for (j, s) in n.script.iter().enumerate().skip(i) {
-            sp.say_tag(j as u64 + 1, s.clone());
+            sp.say_as(voice.clone(), s.clone(), j as u64 + 1);
         }
         n.at = Some(i);
         n.away = false;
@@ -1857,7 +1865,9 @@ impl Root {
     /// 沒在念、換串前那一串的、整理重點都是 None
     fn natasha_reading(&self) -> Option<(usize, Range<usize>)> {
         let n = &self.natasha;
-        if n.stray || n.notes_for.is_some() || !n.speaker.as_ref()?.speaking() {
+        let sp = n.speaker.as_ref()?;
+        // 念試聽那句（#1259）時不把上一個回答標成正在念
+        if n.stray || n.notes_for.is_some() || !sp.speaking() || n.words == SAMPLE {
             return None;
         }
         let at = n.spots.get(n.at?)?.clone();
@@ -1888,6 +1898,98 @@ impl Root {
         } else {
             self.natasha_seek(0, cx);
         }
+    }
+
+    /// 換她的口音、語調（#1259）：正在念就用新的從這句重念，沒在念就念一句試聽；在等她回的時候下一句就聽得到
+    fn natasha_voice(&mut self, accent: &str, tone: &str, cx: &mut Context<Self>) {
+        let Some(api) = self.natasha_api() else {
+            return;
+        };
+        if !api.pick_voice(accent, tone) {
+            return;
+        }
+        cx.notify();
+        // 他正在講、在聽寫：不出聲（會蓋掉他講的）
+        let his = [With::Natasha, With::Teacher]
+            .into_iter()
+            .filter_map(|w| self.chat_with(w))
+            .any(Chatting::mid);
+        let n = &mut self.natasha;
+        let his = his || n.rec.is_some() || n.hearing;
+        if let Some(sp) = n.speaker.as_ref().filter(|_| !his) {
+            if sp.speaking() && n.words != SAMPLE {
+                let at = n.at.unwrap_or(0);
+                return self.natasha_seek(at, cx);
+            }
+            if n.busy() {
+                return Self::keep_voice(api, cx);
+            }
+            sp.stop();
+            sp.say_as(api.her_voice(), SAMPLE.into(), 0);
+            n.words = SAMPLE.into();
+            return self.media_pause();
+        }
+        Self::keep_voice(api, cx);
+    }
+
+    /// 這時不出聲：選的先記到帳號
+    fn keep_voice(api: Arc<Client>, cx: &mut Context<Self>) {
+        cx.background_executor()
+            .spawn(async move { api.keep_voice() })
+            .detach();
+    }
+
+    /// 她那欄最上面選口音、語調的鈕：哪一頁打開她都在（站長 #1259）。後端沒給清單就不出
+    fn natasha_voice_menu(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let api = self.natasha_api()?;
+        let v = api.voices()?;
+        let me = cx.entity().downgrade();
+        let button = Button::new("natasha-voice")
+            .ghost()
+            .xsmall()
+            .icon(Lucide::Volume2)
+            .label(v.label())
+            .dropdown_caret(true)
+            .tooltip("Natasha 的口音和語調")
+            .text_color(rgb(t.muted))
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                let on = &v.picked;
+                let accents = v.accents.iter().map(|i| Pick {
+                    accent: i.id.clone(),
+                    ..on.clone()
+                });
+                let tones = v.tones.iter().map(|i| Pick {
+                    tone: i.id.clone(),
+                    ..on.clone()
+                });
+                let groups: [(_, Vec<Pick>, _); 2] = [
+                    ("口音（說英文時）", accents.collect(), &v.accents),
+                    ("語調", tones.collect(), &v.tones),
+                ];
+                for (name, picks, items) in groups {
+                    if items.len() < 2 {
+                        continue;
+                    }
+                    if !menu.is_empty() {
+                        menu = menu.separator();
+                    }
+                    menu = menu.label(name);
+                    for (p, i) in picks.into_iter().zip(items) {
+                        let me = me.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(i.label.clone())
+                                .checked(p == *on)
+                                .on_click(move |_, _, cx| {
+                                    let _ = me.update(cx, |r, cx| {
+                                        r.natasha_voice(&p.accent, &p.tone, cx)
+                                    });
+                                }),
+                        );
+                    }
+                }
+                menu
+            });
+        Some(button.into_any_element())
     }
 
     /// 她的念稿控制列
@@ -3079,7 +3181,14 @@ impl Root {
                             .text_ellipsis()
                             .child(format!("在聊：{label}")),
                     )
-                    .children(self.natasha_hint().map(|h| div().child(h))),
+                    .children(self.natasha_hint().map(|h| div().child(h)))
+                    .children(
+                        (self.natasha_voice_menu(t, cx))
+                            .map(|b| div().flex().ml(px(-6.)).pt(px(2.)).child(b)),
+                    )
+                    .children(
+                        (self.natasha_api().and_then(|a| a.voice_fell())).map(|w| div().child(w)),
+                    ),
             )
             .child(
                 (div().relative().flex_1().min_h_0().flex().flex_col())
