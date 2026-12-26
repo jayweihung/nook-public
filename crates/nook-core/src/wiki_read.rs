@@ -513,6 +513,18 @@ impl History {
         }
     }
 
+    /// 照建議順序從 from 翻到下一頁 to：from 算讀過（還沒滿 [`POLL_S`] 就翻頁的，不然新的一頁會叫人回頭補它）。
+    /// 回 true 是這次才算的，呼叫端再送後端一秒
+    pub fn follow(&mut self, from: &str, to: &str) -> bool {
+        let new = !self.read().contains(norm_slug(from))
+            && (self.next_step(from))
+                .is_some_and(|s| s.skipped.is_empty() && s.next == norm_slug(to));
+        if new {
+            self.mark_read(from);
+        }
+        new
+    }
+
     /// 書首頁的先修檢查：（程度, 每一項）；不是書首頁、沒有先修是 None
     pub fn prereqs(&self, path: &str) -> Option<(Option<&str>, Vec<PrereqRow>)> {
         let cur = norm_slug(path);
@@ -1201,6 +1213,15 @@ mod tests {
         assert!(hist(&[], "{}").next_step("交易室/2330").is_none());
         let most = ["財經/x", "財經/x/書摘", "財經/x/a"];
         assert!(hist(&most, "{}").next_step("財經/x/b").is_none());
+        // 照順序翻的那頁馬上算讀過；跳著點、已經讀過、往回翻的不算
+        let mut h = hist(&[], "{}");
+        assert!(!h.follow("財經/x", "財經/x/a"));
+        assert!(h.follow("財經/x", "/財經/x/書摘"));
+        assert!(h.next_step("財經/x/書摘").unwrap().skipped.is_empty());
+        assert!(!h.follow("財經/x", "財經/x/書摘"));
+        assert!(!h.follow("財經/x/書摘", "財經/x"));
+        assert!(!h.follow("財經/x/b", "財經/x/書摘"));
+        assert_eq!(h.read_paths, ["財經/x"]);
     }
 
     #[test]

@@ -34,7 +34,7 @@ use crate::wiki::peek::Peeks;
 use crate::wiki::tall::Tall;
 use crate::wiki::{
     cols_min, has_toc, image_format, load_scale, save_scale, svg_images, toc, toc_button,
-    tree_list, Body, Maths, Tree, TreeAt, SCALE_MAX, SCALE_MIN, SCALE_STEP,
+    tree_list, tree_w, Body, Maths, Tree, TreeAt, SCALE_MAX, SCALE_MIN, SCALE_STEP,
 };
 use crate::{split, ui, Root, Section};
 
@@ -1218,6 +1218,7 @@ impl Render for LocalWiki {
         };
         let cur = self.page.as_ref().map(|p| p.slug.as_str());
         let shut = split::folded(split::WIKI);
+        self.tree_at.w.set(tree_w(self.main_w));
         let tree =
             (!shut).then(|| tree_list(&self.tree, cur, &self.open, None, &self.tree_at, t, cx));
         let (left, right) = if self.main_w < cols_min(shut) {
@@ -1281,7 +1282,7 @@ impl Render for LocalWiki {
                     .children(tree.map(|tree| {
                         div()
                             .flex_none()
-                            .w(px((self.main_w * 0.3).clamp(132., 208.)))
+                            .w(px(tree_w(self.main_w)))
                             .pb(px(20.))
                             .flex()
                             .flex_col()

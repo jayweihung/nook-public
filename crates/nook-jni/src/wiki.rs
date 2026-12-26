@@ -845,6 +845,13 @@ fn get_page(
         }
         s.open.extend(wiki::ancestors(&p.slug));
         s.open.insert(p.slug.clone());
+        if let (Some(old), Some(h)) = (&s.page, s.history.as_mut()) {
+            if h.follow(&old.slug, &p.slug) {
+                let (a, from) = (a.clone(), old.slug.clone());
+                // 沒存到只是下次又提醒一次，不打擾
+                std::thread::spawn(move || a.wiki_tick(&from, 1).is_ok());
+            }
+        }
         s.page = Some(p);
         Ok(draw(s))
     })

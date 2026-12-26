@@ -154,6 +154,15 @@ impl Root {
             && self.wiki.read.resume.take().is_some()
     }
 
+    /// 從 from 照建議順序翻到 to：from 算讀過，不叫他回頭補剛翻過的那頁
+    pub(super) fn wiki_follow(&mut self, from: String, to: &str, cx: &mut Context<Self>) {
+        let h = self.wiki.read.history.as_mut();
+        if h.is_some_and(|h| h.follow(&from, to)) {
+            // 沒存到只是下次又提醒一次，不打擾
+            self.wiki_ask(move |a| a.wiki_tick(&from, 1), |_, _, _| {}, cx);
+        }
+    }
+
     /// 頁拿到、放上去了：捲到上次那段
     pub(super) fn wiki_opened(&mut self, cx: &mut Context<Self>) {
         let w = &mut self.wiki;

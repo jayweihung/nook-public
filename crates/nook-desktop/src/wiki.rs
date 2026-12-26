@@ -18,6 +18,7 @@ use gpui_kit::base::{ElementExt as _, TextSelection};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::text::TextViewStyle;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
     div, prelude::*, relative, rems, rgb, AnyElement, Context, Div, Entity, FontWeight,
@@ -265,6 +266,11 @@ pub(crate) fn image_format(b: &[u8]) -> Option<gpui_kit::ImageFormat> {
 /// 內容區至少這麼寬才排三欄（左右欄以外，正文還有約 520）
 pub(crate) const THREE_COLS_W: f32 = 1040.;
 
+/// 左邊分類那欄多寬
+pub(crate) fn tree_w(main_w: f32) -> f32 {
+    (main_w * 0.3).clamp(132., 208.)
+}
+
 /// 要這麼寬目錄才放右邊；分類欄收起來（`shut`）就少算那一欄
 pub(crate) fn cols_min(shut: bool) -> f32 {
     THREE_COLS_W - if shut { 236. } else { 0. }
@@ -295,6 +301,8 @@ impl Tree for Root {
 pub(crate) struct TreeAt {
     scroll: ScrollHandle,
     seen: std::cell::RefCell<String>,
+    /// 這欄多寬（照它把放不下的名字截短）
+    pub(crate) w: std::cell::Cell<f32>,
 }
 
 impl TreeAt {
@@ -344,7 +352,7 @@ pub(crate) fn tree_list<V: Tree>(
                 .child("探索"),
         )
         .children(note.map(|n| div().text_size(tx(12.)).text_color(rgb(t.muted)).child(n)))
-        .children(tree_items(rows, cur, open, t, cx))
+        .children(tree_items(rows, cur, open, at.w.get(), t, cx))
         .into_any_element()
 }
 
@@ -353,6 +361,7 @@ fn tree_items<V: Tree>(
     rows: Vec<(usize, &Node)>,
     cur: Option<&str>,
     open: &HashSet<String>,
+    width: f32,
     t: &Tokens,
     cx: &mut Context<V>,
 ) -> Vec<gpui_kit::Stateful<gpui_kit::Div>> {
@@ -360,6 +369,12 @@ fn tree_items<V: Tree>(
         let here = cur == Some(n.slug.as_str());
         let expanded = open.contains(&n.slug);
         let (slug, folder, page) = (n.slug.clone(), n.folder(), n.page);
+        // gpui 的 truncate 遇到中文常常切掉卻沒有「…」：自己先截短，滑過去看完整的名字
+        let left = 8. + depth as f32 * 12.;
+        let room = (width - left - 26.) / crate::theme::unpx(tx(13.));
+        // 只有一行，不用留折行時空掉的那 1.5 個字
+        let name = crate::ui::clip(&n.title, room + 1.5, 1);
+        let full = (name != n.title).then(|| SharedString::from(n.title.clone()));
         // 資料夾的箭頭：點了收合、展開
         let toggle = slug.clone();
         let arrow = div()
@@ -391,7 +406,7 @@ fn tree_items<V: Tree>(
             .flex_none()
             .h(px(28.))
             .gap(px(4.))
-            .pl(px(8. + depth as f32 * 12.))
+            .pl(px(left))
             .pr(px(8.))
             .rounded(px(crate::ui::R))
             .text_size(tx(13.))
@@ -402,7 +417,10 @@ fn tree_items<V: Tree>(
             })
             .cursor_pointer()
             .child(arrow)
-            .child(div().min_w_0().truncate().child(n.title.clone()))
+            .child(div().min_w_0().truncate().child(name))
+            .when_some(full, |d, full| {
+                d.tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
+            })
             // 有頁就開（資料夾也展開）；開著的那頁或沒有 index 的資料夾只收合、展開
             .on_click(cx.listener(move |r: &mut V, _, _, cx| {
                 if folder && (here || !page) {
@@ -877,6 +895,9 @@ impl Root {
                     root.open_wiki(String::new(), false, cx);
                 } else if let Some(page) = root.wiki_done(seq, res, "打不開這頁") {
                     root.wiki.charts.clear();
+                    if let Some(old) = root.wiki.page.as_ref().map(|p| p.slug.clone()) {
+                        root.wiki_follow(old, &page.slug, cx);
+                    }
                     // 探索樹展開到這頁（資料夾頁自己也展開）
                     let w = &mut root.wiki;
                     w.open.extend(wiki::ancestors(&page.slug));
@@ -1302,7 +1323,7 @@ impl Root {
                         div()
                             .flex_none()
                             // 窄視窗左欄跟著縮，讓正文有地方
-                            .w(px((self.main_w * 0.3).clamp(132., 208.)))
+                            .w(px(tree_w(self.main_w)))
                             .pb(px(20.))
                             .flex()
                             .flex_col()
@@ -1352,6 +1373,7 @@ impl Root {
         // 頁那邊已經有「再試一次」就不放第二顆，按那顆分類也重拿
         let again = (again && w.note.is_none())
             .then(|| late::retry("wiki-tree", cx, Self::wiki_load_index));
+        w.tree_at.w.set(tree_w(self.main_w));
         let list = tree_list(&w.tree, cur, &w.open, note, &w.tree_at, t, cx);
         match again {
             Some(b) => div()
