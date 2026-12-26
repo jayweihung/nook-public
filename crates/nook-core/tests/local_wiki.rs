@@ -130,7 +130,8 @@ fn 離開本機就清掉選的字和搜尋() {
             && l.contains("self.src = None")
     );
     // 開家裡的頁一定切回家裡，不會把家裡的頁疊在本機上
-    assert!(body(WIKI, "open_wiki").contains("self.local_off()"));
+    assert!(body(WIKI, "open_wiki").contains("self.open_wiki_with("));
+    assert!(body(WIKI, "open_wiki_with").contains("self.local_off()"));
 }
 
 /// 放行只有一條路：使用者在選資料夾的視窗選了它。清單（sources.md）編纂寫得到，不能照清單的路徑放行

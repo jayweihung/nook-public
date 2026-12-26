@@ -114,7 +114,7 @@ fn why(e: &ureq::Error) -> String {
             | K::NetworkDown
             | K::AddrNotAvailable => "連不上伺服器，檢查網路".into(),
             K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe => {
-                "中途斷線，再試一次".into()
+                "中途斷線".into()
             }
             _ if low.contains("lookup address") => "找不到伺服器，檢查網路".into(),
             _ => raw,
@@ -2030,7 +2030,7 @@ pub(crate) mod tests {
         use std::io::ErrorKind as K;
         assert_eq!(
             say(K::UnexpectedEof, "Peer disconnected"),
-            "連線失敗：中途斷線，再試一次"
+            "連線失敗：中途斷線"
         );
         assert_eq!(
             say(K::ConnectionRefused, "Connection refused"),

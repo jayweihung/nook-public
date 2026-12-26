@@ -794,6 +794,17 @@ impl Root {
 
     /// 開一頁（空的是首頁）；push：現在這頁放進返回的清單
     pub(crate) fn open_wiki(&mut self, slug: String, push: bool, cx: &mut Context<Self>) {
+        self.open_wiki_with(slug, push, None, cx);
+    }
+
+    /// `got` 是已經拿到的這頁（剛進 Wiki 時跟「上次讀到哪」一起拿的），沒有就現在拿
+    fn open_wiki_with(
+        &mut self,
+        slug: String,
+        push: bool,
+        got: Option<Result<wiki::Page, ApiError>>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(api) = self.api.clone() else { return };
         // 開的是家裡的頁：正看著「這台電腦」就切回來
         self.local_off();
@@ -826,7 +837,7 @@ impl Root {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    api.wiki_page(&slug).map(|p| {
+                    got.unwrap_or_else(|| api.wiki_page(&slug)).map(|p| {
                         let (tags, date, checked) = (p.tags(), p.date(), p.checked());
                         let origin = nook_core::wiki_sources::origin(&p.frontmatter);
                         let minutes = p

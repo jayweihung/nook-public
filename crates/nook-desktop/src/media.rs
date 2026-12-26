@@ -592,7 +592,8 @@ impl Root {
                 let m = &mut r.media;
                 match played {
                     Ok(p) => m.played = p,
-                    Err(_) if old => {} // 上面那行已經說沒更新成
+                    // 上面那行已經說沒更新成、拿不到清單
+                    Err(_) if old || !bad.is_empty() => {}
                     Err(e) => bad.push(format!("拿不到播放紀錄：{e}")),
                 }
                 m.note = (!bad.is_empty()).then(|| bad.join("；").into());

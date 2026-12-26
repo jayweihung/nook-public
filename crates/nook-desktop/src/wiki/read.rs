@@ -2,6 +2,7 @@
 //! 下一頁提醒、先修檢查、回原書。判斷都在 nook_core::wiki_read，這裡只排時間、畫。
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Lucide;
@@ -90,7 +91,7 @@ impl Root {
     /// 背景問後端，還是同一把金鑰才交給 done；401 走登入過期
     fn wiki_ask<T: Send + 'static>(
         &mut self,
-        get: impl FnOnce(&Client) -> Result<T, ApiError> + Send + 'static,
+        get: impl FnOnce(&Arc<Client>) -> Result<T, ApiError> + Send + 'static,
         done: impl FnOnce(&mut Root, Result<T, ApiError>, &mut Context<Root>) + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -118,16 +119,18 @@ impl Root {
     /// 第一次進 Wiki：接回上次讀到的頁和段落（別台讀的也接）；問不到就開首頁
     pub(crate) fn wiki_start(&mut self, cx: &mut Context<Self>) {
         let seq = self.wiki_begin(Again::Start, cx);
+        self.wiki_load_index(cx);
         self.wiki_ask(
-            |a| a.wiki_progress(),
+            |a| a.wiki_start(),
             move |r, res, cx| {
                 // 等的時候已經點了別頁
                 if r.wiki.seq != seq {
                     return;
                 }
-                let pos = res.ok().flatten();
+                // 登入過期 wiki_ask 已經處理，不會到這裡
+                let Ok((pos, page)) = res else { return };
                 let path = pos.as_ref().map(|p| p.path.clone()).unwrap_or_default();
-                r.open_wiki(path, false, cx);
+                r.open_wiki_with(path, false, Some(page), cx);
                 r.wiki.read.resume = pos;
             },
             cx,

@@ -801,7 +801,7 @@ pub fn peek(slug: &str) -> Value {
 
 /// 一頁（空的是首頁）：`{"slug","title","html","csp","toc"}`；樹上展開到這頁
 pub fn page(slug: &str) -> Value {
-    get_page(slug, ask()).unwrap_or_else(api_err)
+    get_page(ask(), |a| a.wiki_page(slug)).unwrap_or_else(api_err)
 }
 
 fn ask() -> u64 {
@@ -811,7 +811,11 @@ fn ask() -> u64 {
     })
 }
 
-fn get_page(slug: &str, ask: u64) -> Result<Value, ApiError> {
+/// `get` 拿到的那頁畫出來；ask 之後又開了別頁就不放
+fn get_page(
+    ask: u64,
+    get: impl FnOnce(&Arc<Client>) -> Result<wiki::Page, ApiError>,
+) -> Result<Value, ApiError> {
     let round = with(|s| s.round);
     let a = api()?;
     // 閱讀紀錄只拿一次，跟頁一起拿；拿不到就不顯示下一頁提醒、先修
@@ -828,7 +832,7 @@ fn get_page(slug: &str, ask: u64) -> Result<Value, ApiError> {
         });
         rx
     });
-    let p = a.wiki_page(slug)?;
+    let p = get(&a)?;
     if let Some(rx) = history {
         let _ = rx.recv_timeout(HISTORY_WAIT);
     }
@@ -984,15 +988,15 @@ fn anchor_at(marks: &[Sec], scroll: f32, height: f32) -> Option<String> {
 /// 同 wikiPage，多一個 `"jump":"sN"` 是上次讀到的那段（Kotlin 載入時帶在 # 後面）
 pub fn start() -> Value {
     let ask = ask();
-    let pos = match api().and_then(|a| a.wiki_progress()) {
-        Err(ApiError::Unauthorized) => return api_err(ApiError::Unauthorized),
-        // 問不到就開首頁
-        r => r.ok().flatten(),
-    };
-    let path = pos.as_ref().map_or("", |p| p.path.as_str());
-    let got = match get_page(path, ask) {
-        Err(ApiError::Http(404)) if !path.is_empty() => {
-            return get_page("", ask).unwrap_or_else(api_err)
+    let mut pos = None;
+    let got = get_page(ask, |a| {
+        let (at, page) = a.wiki_start()?;
+        pos = at;
+        page
+    });
+    let got = match got {
+        Err(ApiError::Http(404)) if pos.as_ref().is_some_and(|p| !p.path.is_empty()) => {
+            return get_page(ask, |a| a.wiki_page("")).unwrap_or_else(api_err)
         }
         r => r,
     };
@@ -1557,14 +1561,15 @@ mod tests {
     }
 
     /// 假後端：照順序回 replies，第 i 個是第 i 則回給誰（第一行和內文，去掉空白、換行）；
-    /// 閱讀紀錄跟頁一起拿、先後不一定：前面加一個空白的那則只給它
+    /// 閱讀紀錄、讀到哪（`{"path"` 開頭的那則）跟頁一起拿、先後不一定：那兩則只給它們；
+    /// 一起先拿的首頁沒有準備回的（分類、多問一次的閱讀紀錄）回 404
     fn serve_seq(replies: Vec<&'static str>) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::Write;
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let site = format!("http://{}", l.local_addr().unwrap());
         let h = std::thread::spawn(move || {
             let mut got = vec![String::new(); replies.len()];
-            for _ in 0..replies.len() {
+            while got.iter().any(String::is_empty) {
                 let (mut s, _) = l.accept().unwrap();
                 let (mut req, mut b) = (String::new(), [0u8; 4096]);
                 let whole = |r: &str| {
@@ -1579,10 +1584,25 @@ mod tests {
                     let k = s.read(&mut b).unwrap();
                     req.push_str(&String::from_utf8_lossy(&b[..k]));
                 }
-                let history = req.starts_with("GET /knowledge/wiki/history ");
-                let i = (0..replies.len())
-                    .find(|&i| got[i].is_empty() && replies[i].starts_with(' ') == history)
+                let kind = |r: &str| match r {
+                    r if r.starts_with(' ') => "history ",
+                    r if r.starts_with(r#"{"path""#) => "progress ",
+                    _ => "",
+                };
+                let ask = req.strip_prefix("GET /knowledge/wiki/").unwrap_or("");
+                let want = (["history ", "progress ", "tree "].into_iter())
+                    .find(|k| ask.starts_with(k))
+                    .unwrap_or("");
+                let Some(i) =
+                    (0..replies.len()).find(|&i| got[i].is_empty() && kind(replies[i]) == want)
+                else {
+                    write!(
+                        s,
+                        "HTTP/1.1 404 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
                     .unwrap();
+                    continue;
+                };
                 let body = replies[i];
                 write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                 let (head, body) = req.split_once("\r\n\r\n").unwrap();

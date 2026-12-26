@@ -3,13 +3,14 @@
 //! 資料是後端 /knowledge/wiki 的 progress、history、shelf、review、book-toc（Nook 金鑰都能用）。
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::api::{check, lenient, ApiError, Client, Result};
 use crate::audio;
 use crate::wiki::{
-    attr, norm_slug, pct, replace_tag, split_fences, unescape, Book, Heading, Section,
+    attr, norm_slug, pct, replace_tag, split_fences, unescape, Book, Heading, Page, Section,
 };
 
 const DAY_MS: i64 = 24 * 3600 * 1000;
@@ -27,6 +28,8 @@ pub struct Position {
     pub path: String,
     pub anchor: Option<String>,
 }
+
+const PROGRESS: &str = "/knowledge/wiki/progress";
 
 /// 後端不收空的頁名，首頁是 index
 fn wire(path: &str) -> &str {
@@ -1020,7 +1023,7 @@ impl Client {
             #[serde(default)]
             anchor: Option<String>,
         }
-        let r: Raw = self.get_json("/knowledge/wiki/progress", &[])?;
+        let r: Raw = self.get_kept(PROGRESS, &[])?;
         Ok(r.path.filter(|p| !p.is_empty()).map(|p| Position {
             path: norm_slug(&p).to_owned(),
             anchor: r.anchor.filter(|a| !a.is_empty()),
@@ -1028,12 +1031,39 @@ impl Client {
     }
 
     pub fn save_wiki_progress(&self, p: &Position) -> Result<()> {
-        self.wiki_put(
-            "/knowledge/wiki/progress",
-            // 後端的錨點最多 200 字，超過整筆退回：不帶錨點，至少記得住頁
-            &serde_json::json!({ "path": wire(&p.path),
-                "anchor": p.anchor.as_deref().filter(|a| a.chars().count() <= 200) }),
-        )
+        // 後端的錨點最多 200 字，超過整筆退回：不帶錨點，至少記得住頁
+        let body = serde_json::json!({ "path": wire(&p.path),
+            "anchor": p.anchor.as_deref().filter(|a| a.chars().count() <= 200) });
+        self.wiki_put(PROGRESS, &body)?;
+        // 下次開 Wiki 先拿這頁（[`Client::wiki_start`]）
+        if let Some((name, kept, round)) = self.slot(PROGRESS, &[])? {
+            kept.put(&name, round, body.to_string().as_bytes());
+        }
+        Ok(())
+    }
+
+    /// 第一次進 Wiki：上次讀到哪，和那一頁（沒讀過是首頁）。問的同時先拿這台記得的那頁，
+    /// 猜對就只等一輪；問不到（不是登入過期）就用這台記得的
+    pub fn wiki_start(self: &Arc<Client>) -> Result<(Option<Position>, Result<Page>)> {
+        let path = |p: &Option<Position>| p.as_ref().map_or(String::new(), |p| p.path.clone());
+        let last = self.last().wiki_progress().ok().flatten();
+        let guess = path(&last);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (api, slug) = (self.clone(), guess.clone());
+        // 猜錯就不等它，所以不用 scope
+        std::thread::spawn(move || {
+            let _ = tx.send(api.wiki_page(&slug));
+        });
+        let pos = match self.wiki_progress() {
+            Err(ApiError::Unauthorized) => return Err(ApiError::Unauthorized),
+            r => r.unwrap_or(last),
+        };
+        let slug = path(&pos);
+        let page = match (slug == guess).then(|| rx.recv()) {
+            Some(Ok(p)) => p,
+            _ => self.wiki_page(&slug),
+        };
+        Ok((pos, page))
     }
 
     /// 記這頁讀了幾秒
@@ -1441,5 +1471,112 @@ mod tests {
         // 開頭就是四級標題：後端也算開頭
         let secs = crate::wiki::sections("#### 小\n字\n");
         assert_eq!(place(&secs, 0).as_deref(), Some("（開頭）"));
+    }
+
+    /// 開 Wiki：問「上次讀到哪」的同時就先拿這台記得的那頁，猜對只等一輪；別台讀到別頁照後端的；
+    /// 問不到用這台記得的；登入過期照樣往外報
+    #[test]
+    fn 開_wiki_先拿記得的那頁() {
+        use crate::api::Token;
+        use std::io::{Read as _, Write as _};
+        use std::sync::mpsc::{channel, Receiver};
+        use std::time::Duration;
+        // 每輪換一種回法：讀到哪回什麼；`hold`：等到有人來拿頁才回讀到哪（一起拿的才過得了）
+        fn site(progress: &'static str, hold: bool) -> (String, Receiver<String>) {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", l.local_addr().unwrap());
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let (go, wait) = channel::<()>();
+                let wait = Arc::new(std::sync::Mutex::new(wait));
+                for s in l.incoming() {
+                    let (mut s, tx, go, wait) = (s.unwrap(), tx.clone(), go.clone(), wait.clone());
+                    std::thread::spawn(move || {
+                        let (mut head, mut b) = (String::new(), [0u8; 4096]);
+                        // 存的那次讀到內文（一個 JSON）收完，沒讀完就關對方會當成斷線
+                        while !head.contains("\r\n\r\n")
+                            || head.starts_with("PUT") && !head.contains('}')
+                        {
+                            let n = s.read(&mut b).unwrap();
+                            head.push_str(&String::from_utf8_lossy(&b[..n]));
+                        }
+                        let path = head.split(' ').nth(1).unwrap_or("").to_owned();
+                        let body = match path.strip_prefix("/knowledge/wiki/").unwrap_or("") {
+                            "progress" if head.starts_with("PUT") => "{}".into(),
+                            "progress" => {
+                                if hold {
+                                    let w = wait.lock().unwrap();
+                                    w.recv_timeout(Duration::from_secs(10))
+                                        .expect("頁沒有一起拿");
+                                }
+                                progress.to_owned()
+                            }
+                            p => {
+                                let _ = go.send(());
+                                let p = p.strip_prefix("page/").unwrap_or(p);
+                                format!(r#"{{"slug":"{p}","title":"{p}","markdown":"字"}}"#)
+                            }
+                        };
+                        let _ = tx.send(path);
+                        let head = match body.as_str() {
+                            "401" => "401 X",
+                            "500" => "500 X",
+                            _ => "200 OK",
+                        };
+                        let n = body.len();
+                        let _ = write!(s, "HTTP/1.1 {head}\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n{body}");
+                    });
+                }
+            });
+            (base, rx)
+        }
+        let d = std::env::temp_dir().join(format!("nook-wiki-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let books = crate::cache::BookCache::open(&d).unwrap();
+        let client = |base: &str| {
+            let c = Client::new(base, Some(Token("k".into()))).unwrap();
+            Arc::new(c.keep_in(books.kept()))
+        };
+        let at = |p: &str| Position {
+            path: p.into(),
+            anchor: Some("s".into()),
+        };
+        // 記得的跟後端一樣：頁和「讀到哪」同時在拿，頁只拿一次
+        let (base, seen) = site(r#"{"path":"fin/a","anchor":"s"}"#, true);
+        let a = client(&base);
+        a.save_wiki_progress(&at("fin/a")).unwrap();
+        let (pos, page) = a.wiki_start().unwrap();
+        assert_eq!(
+            (pos, page.unwrap().slug),
+            (Some(at("fin/a")), "fin/a".into())
+        );
+        let seen: Vec<_> = seen.try_iter().collect();
+        assert_eq!(
+            seen.iter().filter(|p| p.ends_with("fin/a")).count(),
+            1,
+            "{seen:?}"
+        );
+        // 別台讀到 fin/b：照後端的
+        let (base, _seen) = site(r#"{"path":"fin/b","anchor":"s"}"#, false);
+        let a = client(&base);
+        a.save_wiki_progress(&at("fin/a")).unwrap();
+        let (pos, page) = a.wiki_start().unwrap();
+        assert_eq!(
+            (pos, page.unwrap().slug),
+            (Some(at("fin/b")), "fin/b".into())
+        );
+        // 後端壞掉：用這台記得的
+        let (base, _seen) = site("500", false);
+        let a = client(&base);
+        a.save_wiki_progress(&at("fin/a")).unwrap();
+        let (pos, page) = a.wiki_start().unwrap();
+        assert_eq!(
+            (pos, page.unwrap().slug),
+            (Some(at("fin/a")), "fin/a".into())
+        );
+        let (base, _seen) = site("401", false);
+        let got = client(&base).wiki_start();
+        assert!(matches!(got, Err(ApiError::Unauthorized)));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

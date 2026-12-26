@@ -696,8 +696,10 @@ impl Root {
             all.any(|x| x.id == id)
         };
         let bad = e.bad.as_ref().filter(|b| !listed(&b.0)).map(|b| &b.1);
+        // 設計和範例斷在同一個原因：上面已經寫了，不寫兩次
+        let note = (e.note.as_ref()).filter(|n| s.note.as_ref() != Some(n));
         col = col.children(
-            (e.note.as_ref().or(bad).cloned())
+            (note.or(bad).cloned())
                 .map(|n| div().text_size(tx(13.)).text_color(rgb(t.warn)).child(n)),
         );
         let Some(sections) = &e.browse.sections else {
@@ -969,8 +971,6 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::Div> {
         let (_, why) = self.chip.ex.bad.as_ref().filter(|b| b.0 == id)?;
-        // 旁邊就是「再試一次」的鈕
-        let why = why.trim_end_matches("，再試一次").to_owned();
         Some(
             div()
                 .flex()
@@ -978,7 +978,7 @@ impl Root {
                 .items_center()
                 .gap(px(6.))
                 .text_size(tx(12.))
-                .child(div().text_color(rgb(t.warn)).child(why))
+                .child(div().text_color(rgb(t.warn)).child(why.clone()))
                 .child(
                     Button::new(SharedString::from(format!("ex-bad-{card}-{id}")))
                         .xsmall()
