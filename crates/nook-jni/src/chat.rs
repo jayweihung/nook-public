@@ -9,7 +9,7 @@ use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use nook_core::api::Client;
 use nook_core::chat::stay::{self, Move, Place, Stay};
-use nook_core::chat::{hold_only, Event, Hers, Live, Said};
+use nook_core::chat::{go_on_only, hold_only, Event, Hers, Live, Said};
 use serde_json::{json, Value};
 
 use crate::natasha::samples;
@@ -238,6 +238,18 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatSay<'l>(
     call(env, |env| {
         let hers = string(env, &hers)?;
         Ok(text(say(id, n.max(0) as u32, &hers)))
+    })
+}
+
+/// 她停著等的時候，這句只是叫她接著說（「繼續」「go on」）
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_goOnOnly<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    said: JString<'l>,
+) -> jboolean {
+    guard(&mut env, JNI_FALSE, |env| {
+        Ok(go_on_only(&string(env, &said)?).into())
     })
 }
 

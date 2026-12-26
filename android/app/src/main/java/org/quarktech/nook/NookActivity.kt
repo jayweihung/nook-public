@@ -342,6 +342,13 @@ class NookActivity : Activity() {
     @Volatile private var talk: Talk? = null
     /** 按了一直聊，到結束為止（暫停也算）。多久暫停、結束由 Rust 看（chatTick） */
     @Volatile private var chatting = false
+    /** 在跟誰聊：true 是正在上的那堂課的老師，false 是 Natasha */
+    @Volatile private var withTeacher = false
+    private val natChatting get() = chatting && !withTeacher
+    internal val teacherChatting get() = chatting && withTeacher
+    private val teacher get() = classroom.lesson
+    /** 在聊的那位的喇叭 */
+    private val chatSpeaker get() = if (withTeacher) teacher.speaker() else speaker
     /** 在最前面：分割畫面點到另一邊的 App 時還看得到，但不是 */
     private var top = false
     /** 暫停時是哪一串、接著哪些麥克風和耳機：回來一樣才接著聽 */
@@ -362,6 +369,10 @@ class NookActivity : Activity() {
     private var chatHeld = false
     /** 他說了「等一下」：咳嗽、聽不出字也不接著念，他下一句（說、打字、按鈕問）或按繼續才出聲 */
     private var natStay = false
+    /** 跟老師聊：他開口時老師出聲、出字了沒，沒有就不算打斷，這句排在後面（同電腦版 talk_over） */
+    private var chatOver = false
+    /** 跟老師聊：答完、沒人說話，從什麼時候起（0 是沒有）；滿 4 秒接著講課 */
+    private var chatRest = 0L
     /** 聽寫中的有幾句 */
     private var chatWait = 0
     /** 結束聊天時她還在寫的那一輪：字照樣寫完，不念 */
@@ -376,17 +387,15 @@ class NookActivity : Activity() {
             hushWiki()
         }
     }
-    private var chatRow: LinearLayout? = null
-    private var chatWord: TextView? = null
-    private var chatHead: TextView? = null
-    private var chatMore: TextView? = null
+    /** 「在聽」那一列：Natasha 的、老師的 */
+    private var natChatBar: ChatBar? = null
+    private var teacherBar: ChatBar? = null
     /** 她念到一半被插話的時刻：先停下來看著他，再聽 */
     @Volatile private var chatCut = -1000L
-    private var natRow: View? = null
     private var natGoing: android.widget.ImageView? = null
     private val listens = Executors.newFixedThreadPool(2)
     /** 她的回答要念出來：設定開著，或正在一直聊 */
-    private val aloud get() = chatting && natSeq != chatMute || look.getBoolean("voice")
+    private val aloud get() = natChatting && natSeq != chatMute || look.getBoolean("voice")
     /** 她最近寫到的那句的語氣：還沒開始念、關了念稿時的臉 */
     @Volatile private var natMood: String? = null
     /** 人物（nook-draw 在畫面外畫，wgpu）：一條畫圖執行緒下載模型、開 GPU、約 30fps 畫進 Bitmap；畫不起來照舊用立繪 */
@@ -901,7 +910,7 @@ class NookActivity : Activity() {
         if (rec != null) talkUp(true) // 按著說話時切走：不送
         chatTick() // 鎖屏、切到別的 App：馬上關麥克風，不在背景聽；5 分鐘內回來自己接著聽
         hushWiki()
-        if (natSpeaker.isInitialized() && !chatting) speaker.stop() // 切走就不念了（回來不補念）；沒用過就不建
+        if (natSpeaker.isInitialized() && !natChatting) speaker.stop() // 切走就不念了（回來不補念）；沒用過就不建
     }
 
     /** 分割畫面點到另一邊的 App（不會有 onPause） */
@@ -1115,7 +1124,7 @@ class NookActivity : Activity() {
         if (tab == i) { if (i != 4) toTop(page); return }
         if (i == 5) keepPlace()
         if (i == 4) natFrom = tab else wikiSel = null // 換到 Natasha 那頁問的還算，去別頁就不帶了
-        if (tab == 6) classroom.lesson.hush() // 換到別頁：老師先不念
+        if (tab == 6) teacher.leave() // 換到別頁：老師先不念
         tab = i; wikiFrom = -1; bookTab = -1
         if (i != 5) look = lookDo(this, "last:$i")
         when {
@@ -2551,7 +2560,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     }
 
     /** 浮窗收起來就沒有念稿的鈕了：她停下來（一直聊的只暫停，再打開接著聊）。在整理重點的照樣整理完 */
-    private fun natQuiet() { talkDrop(); if (chatting) return; if (natNotes == null) natHush() else speaker.stop() }
+    private fun natQuiet() { talkDrop(); if (natChatting) return; if (natNotes == null) natHush() else speaker.stop() }
 
     private fun natHide() {
         talkDrop()
@@ -2794,6 +2803,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     /** 自己打的、說的一句：附著的圖跟著送（講解、整理重點那些鈕走 [natSay]，不帶圖）。沒送的回 false，打的字留著。
      *  spoken：用講的、等著聽，她先回一句短的 */
     private fun natTell(s: String, spoken: Boolean = false): Boolean {
+        if (natStay && NativeNook.goOnOnly(s)) { natStay = false; speaker.pause(false); natFill(); natBarTick(); return true } // 停著時說「繼續」：從停的地方接著念
         if (NativeNook.holdOnly(s)) { natWait(); return true } // 只是叫她等：人對談時對方停下來安靜等，不會回一段話
         val why = if (pictures.fitting > 0) Pictures.FITTING else if (s.isEmpty() && pictures.any) Pictures.NEED_WORDS else null
         if (why != null) { natNote = why; natFill() }
@@ -2810,10 +2820,10 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     }
 
     private fun natPut(t: String, here: String, notes: String? = null, shots: List<Pictures.Shot> = emptyList(), spoken: Boolean = false) {
-        if (chatting) NativeNook.chatSaid()
+        if (natChatting) NativeNook.chatSaid()
         natStay = false // 新的一句就不等了（審查 4453194）
         natHush()
-        if (tab == 6) classroom.lesson.giveWay() // 上課時在旁邊問她：老師先停
+        talkTo(false) // 上課時在旁邊問她：老師先停
         if (notes == null) hot.still() // 整理重點不念出來，影片照播
         natNotes = notes
         val seq = natSeq
@@ -2825,7 +2835,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         }
         natPlugged = audio.plugged()
         // 一直聊暫停時打字問的（在另一串、有別的聲音在播）：念不念照念稿開關，不因為在聊就出聲
-        if (chatting && talk == null && !look.getBoolean("voice")) chatMute = natSeq
+        if (natChatting && talk == null && !look.getBoolean("voice")) chatMute = natSeq
         val mine = JSONObject().put("mine", true).put("body", t).put("pictures", pictures.hold(shots))
         (natLines ?: JSONArray().also { natLines = it }).put(mine)
         if (natCue >= 0) natCueAsks++
@@ -2874,7 +2884,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 if (natTyped.isNotEmpty() && natLooking != looked) natFill()
                 natTick()
                 if (natNotes == null) natSpeak(j.optJSONArray("say"))
-                if (j.optBoolean("writing")) ui.postDelayed({ if (natSeq == seq) natFollow(job, seq, rev = str(j, "rev")) }, if (chatting && j.isNull("rev")) 150 else j.optLong("next", 1000)) // 後端不會等的：聊天時早點開口
+                if (j.optBoolean("writing")) ui.postDelayed({ if (natSeq == seq) natFollow(job, seq, rev = str(j, "rev")) }, if (natChatting && j.isNull("rev")) 150 else j.optLong("next", 1000)) // 後端不會等的：聊天時早點開口
                 else natFinish(job, seq)
             }
         }
@@ -3206,14 +3216,14 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
 
     /** 按下說話鍵：她在念、在寫就插話；第一次按才要麥克風權限（設計稿 §6） */
     private fun talkDown() {
-        if (chatting) return
+        if (natChatting) return
         if (natHearing) { natHears++; natHearing = false; return natFill() }
         if (rec?.free == true) return talkUp(false) // 再按一下：不等安靜，現在就送
         if (!signedIn || rec != null) return
         if (!micReady()) { natNote = MIC_ASK; natFill(); return }
         natOpen()
         natHush()
-        if (tab == 6) classroom.lesson.giveWay()
+        talkTo(false)
         natNote = null; recCancel = false
         rec = Recorder(audio) { r, why -> ui.post {
             if (rec === r) { talkUp(why != null); if (why != null) { natNote = why; natFill() } }
@@ -3230,44 +3240,61 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     // ---- 一直聊：安靜也一直聽。看不到這一列（切走、鎖屏、收起她）、影片或老師在出聲就暫停，麥克風真的關掉，回來自己接著聽；
     // 按結束、登出、來電、別的 App 出聲、耳機拔掉、半小時沒講話、滿 2 小時、暫停滿 5 分鐘才結束 ----
 
-    private fun chatStart() {
-        if (!signedIn || chatting) return
-        if (!micReady()) { natNote = "允許用麥克風後，再按一次「一直聊」"; natFill(); return }
-        talkDrop()
-        natOpen()
-        natHush() // 她在念的先停
-        if (tab == 6) classroom.lesson.giveWay()
+    /** 要跟誰說話了（true 是老師）：跟另一位聊的結束、錄到一半和在聽寫的不要、在念的停、還沒開口的不念。
+     *  一次只有一支麥克風，對這位講的話不會送到那位 */
+    internal fun talkTo(who: Boolean) {
+        if (chatting && withTeacher != who) chatEnd(null)
+        if (!who) { teacher.micDrop(); teacher.hearDrop(); if (tab == 6) teacher.giveWay(); return }
+        if (rec != null) talkUp(true)
+        if (natHearing) { natHears++; natHearing = false }
+        if (natSpeaker.isInitialized() && speaker.speaking || natAsking || natJob >= 0) { chatMute = natSeq; speaker.stop(); natBarTick() }
+        hushWiki()
+    }
+
+    /** 換課、下課、登出：跟老師聊的結束 */
+    internal fun teacherOff(why: String?) { if (teacherChatting) chatEnd(why) }
+
+    /** who：true 是跟老師聊（同一套，在講的課照樣講，他開口才停） */
+    internal fun chatStart(who: Boolean = false) {
+        if (!signedIn || chatting && withTeacher == who) return
+        if (!micReady()) { "允許用麥克風後，再按一次「一直聊」".let { if (who) teacher.tell(it) else { natNote = it; natFill() } }; return }
+        if (who) teacher.micDrop() else { talkDrop(); natOpen(); natHush() } // 她在念的先停
+        talkTo(who)
         hushWiki()
         natBlur()
         if (!NativeNook.chatOpen()) return
-        chatting = true
-        chatSince = SystemClock.uptimeMillis(); chatPausedAt = 0; chatBackAt = 0; chatLoudAt = 0; chatLostAt = 0; chatCalled = false
+        chatting = true; withTeacher = who
+        chatSince = SystemClock.uptimeMillis(); chatPausedAt = 0; chatBackAt = 0; chatLoudAt = 0; chatLostAt = 0; chatCalled = false; chatRest = 0
         chatPlugged = audio.plugged()
         if (Build.VERSION.SDK_INT >= 31) chatCalls?.let { audio.addOnModeChangedListener(mainExecutor, it) }
-        natNote = null
+        if (who) teacher.tell(null) else natNote = null
         chatOpen()
+        if (who) teacher.chatOn()
         natFill(); chatTick()
     }
 
+    /** 那位在做什麼（麥克風那條執行緒問）：2 在念、1 在想、0 都沒有 */
+    private fun chatHers() = if (withTeacher) teacher.hers() else if (speaker.speaking && !speaker.paused) 2 else if (natAsking || natJob >= 0) 1 else 0
+
     /** 開麥克風（按下去、暫停回來） */
     private fun chatOpen() {
-        chatHeld = false; chatWait = 0
-        speaker.kept = true
-        talk = Talk(this, audio, { if (speaker.speaking && !speaker.paused) 2 else if (natAsking || natJob >= 0) 1 else 0 }) { c, what, n ->
+        chatHeld = false; chatOver = false; chatWait = 0
+        chatSpeaker.kept = true
+        talk = Talk(this, audio, ::chatHers) { c, what, n ->
             ui.post { if (talk === c) chatOn(c, what, n) }
         }
     }
 
     /** 關麥克風：錄到一半的、還在聽寫的都不要。她先停，關了通話模式聲音才不會換到別的地方出來 */
     private fun chatClose() {
-        speaker.low = false; speaker.kept = false
+        chatSpeaker.let { it.low = false; it.kept = false }
         val c = talk; talk = null
         c?.close()
-        chatHeld = false; chatWait = 0
+        chatHeld = false; chatOver = false; chatWait = 0
     }
 
     private fun chatPause() {
-        speaker.pause(true)
+        chatSpeaker.pause(true)
         chatClose()
         chatPausedAt = SystemClock.uptimeMillis(); chatTopic = natTopic
         natFill(); natBarTick()
@@ -3280,17 +3307,19 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         if (chatLoudAt < chatPausedAt - 1000 && audio.isMusicActive) return chatEnd("別的 App 在播聲音，先結束聊天了")
         chatBackAt = SystemClock.uptimeMillis()
         chatOpen()
-        if (!natStay) speaker.pause(false)
+        chatUnhold()
         root.performHapticFeedback(android.view.HapticFeedbackConstants.CONFIRM)
         natFill(); natBarTick()
     }
 
-    /** 影音、老師、Wiki 朗讀在出聲 */
-    private fun othersLoud() = ctl?.isPlaying == true || hot.loud || classroom.lesson.loud || wikiSpeaker?.let { it.speaking && !it.paused } == true
+    /** 影音、另一位、Wiki 朗讀在出聲 */
+    private fun othersLoud() = ctl?.isPlaying == true || hot.loud || (if (withTeacher) natSpeaker.isInitialized() && speaker.speaking && !speaker.paused else teacher.loud) || wikiSpeaker?.let { it.speaking && !it.paused } == true
 
     /** 「在聽」那一列看得到、Nook 在最前面、沒有別的聲音（停滿 2 秒才算，換段、緩衝時不會一開一關）、還是同一串 */
-    private fun chatHere() = shown && top && chatRow?.let { it.isAttachedToWindow && it.isShown } == true && chatLostAt == 0L &&
-        (chatLoudAt == 0L || SystemClock.uptimeMillis() - chatLoudAt >= 2000) && (talk != null || natTopic == chatTopic)
+    private fun chatHere() = shown && top && (if (withTeacher) teacherBar.takeIf { !natSheet } else natChatBar)?.let { it.isAttachedToWindow && it.isShown } == true && chatLostAt == 0L &&
+        (chatLoudAt == 0L || SystemClock.uptimeMillis() - chatLoudAt >= 2000) && (talk != null || withTeacher || natTopic == chatTopic)
+    /** 他在說、在聽寫、麥克風暫停：老師先不出聲、不往下講 */
+    internal val teacherHeld get() = teacherChatting && (talk?.talking != false || chatHeld || chatWait > 0)
 
     /** 結束；why 是為什麼（按「結束」的不用說）。她念到一半的停下來，還在寫的字照樣寫完 */
     private fun chatEnd(why: String?) {
@@ -3298,28 +3327,33 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         chatting = false
         NativeNook.chatOver()
         // 念到一半才算叫她別念了；他自己按的，還沒開口的照樣念（#1253）。拔耳機、別的 App 出聲這些不念
-        if (speaker.speaking || why != null) chatMute = natSeq
-        speaker.stop() // 先停她：關了通話模式，剩下的會換到別的地方出聲
+        // 都先停：關了通話模式，剩下的會換到別的地方出聲
+        val still = talk == null
+        if (withTeacher) teacher.chatStop(why != null) else { if (speaker.speaking || why != null) chatMute = natSeq; speaker.stop() }
         chatClose()
+        if (withTeacher) teacher.chatOver(why != null || still)
         if (Build.VERSION.SDK_INT >= 31) chatCalls?.let(audio::removeOnModeChangedListener)
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        natStay = false
-        if (why != null) natNote = why
-        natFill(); natBarTick()
+        if (!withTeacher) natStay = false
+        if (why != null) chatNote(why)
+        chatShow(); natFill(); natBarTick()
     }
+
+    private fun chatNote(s: String) { if (withTeacher) teacher.tell(s) else { natNote = s; natFill() } }
 
     private fun chatOn(c: Talk, what: Int, n: Int) {
         when (what) {
-            1 -> chatHold() // 她在想的時候他先講了：還沒念的先不念
-            2 -> speaker.low = true
-            3 -> speaker.low = false
-            4 -> { chatHold(); speaker.low = false; chatCut = SystemClock.uptimeMillis() }
+            1 -> chatHold(false) // 她在想的時候他先講了：還沒念的先不念
+            2 -> chatSpeaker.low = true
+            3 -> chatSpeaker.low = false
+            4 -> { chatHold(true); chatSpeaker.low = false; chatCut = SystemClock.uptimeMillis() }
             5 -> {
-                val hers = natScript.subList(maxOf(0, natAt - 1).coerceAtMost(natScript.size), minOf(natScript.size, natAt + 1)).joinToString("")
+                val page = teacher.page
+                val hers = if (withTeacher) teacher.justSaid() else natScript.subList(maxOf(0, natAt - 1).coerceAtMost(natScript.size), minOf(natScript.size, natAt + 1)).joinToString("")
                 chatWait++
                 listens.execute {
                     val j = JSONObject(NativeNook.chatSay(c.id, n, hers))
-                    ui.post { if (talk === c) { chatWait--; chatGot(c, j) } }
+                    ui.post { if (talk === c) { chatWait--; chatGot(c, j, withTeacher && teacher.page != page) } }
                 }
             }
             // 是 Nook 自己的影片要播就只是暫停：等一下看是不是（chatTick）
@@ -3330,19 +3364,34 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         chatShow()
     }
 
-    private fun chatHold() { chatHeld = true; speaker.pause(true) }
+    private fun chatHold(cut: Boolean) {
+        chatOver = if (chatHeld) chatOver || cut else cut || withTeacher && teacher.writing
+        chatHeld = true; chatSpeaker.pause(true)
+    }
+    /** 停著的從那裡接著念；他說過「等一下」的照樣停著 */
+    private fun chatUnhold() { if (!(if (withTeacher) teacher.wait else natStay)) chatSpeaker.pause(false) }
     /** 他只說了「等一下」（說的、打的都算）：念到一半的停在那裡，還在寫的寫完先不念；這句不送、不留、她不回。
      *  他下一句（說或打字）走 [natSay]，先停她再接 */
     private fun natWait() { chatHeld = false; natStay = true; if (natSpeaker.isInitialized()) speaker.pause(true); natFill() }
     /** 不是在問她（一聲咳嗽、聽不出字、聽到的是她自己）：從停的地方接著念；他說過「等一下」的照樣停著 */
-    private fun chatResume(c: Talk) { if (chatHeld && !c.talking && chatWait == 0) { chatHeld = false; if (!natStay) speaker.pause(false) } }
+    private fun chatResume(c: Talk) { if (chatHeld && !c.talking && chatWait == 0) { chatHeld = false; chatOver = false; chatUnhold() } }
 
-    private fun chatGot(c: Talk, j: JSONObject) {
+    /** moved：問老師的是上一張，聽寫回來前翻走了，不送 */
+    private fun chatGot(c: Talk, j: JSONObject, moved: Boolean) {
         if (j.optBoolean("login")) return signOut("登入過期了，請重新登入")
         if (j.optBoolean("end")) return chatEnd("連續聽不到，先結束了，可以打字")
-        str(j, "error")?.let { natNote = it; natFill() }
-        if (j.optBoolean("hold")) return natWait()
+        str(j, "error")?.let(::chatNote)
+        if (j.optBoolean("hold")) return if (withTeacher) { chatHeld = false; teacher.holdOn() } else natWait()
         val said = str(j, "text") ?: return chatResume(c)
+        if (moved) { chatNote(MOVED); return chatResume(c) }
+        if (withTeacher) {
+            val over = chatOver
+            chatHeld = false; chatOver = false
+            // 他開口時老師還沒出聲出字：不算打斷，老師接著把第一句講完，這句排在後面
+            if (!over) chatUnhold()
+            if (!teacher.say(said, true, over)) teacher.unsaid(said)
+            return
+        }
         chatHeld = false
         // 用講的就是一句話，跟打字一樣；會改資料的照舊要在畫面上按
         if (!natTell(said, true)) { natBox?.append(said); chatResume(c) }
@@ -3364,48 +3413,92 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             when (j.optString("do")) {
                 "pause" -> chatPause()
                 "resume" -> chatAgain()
-                "deaf" -> { natNote = chatSaid; natFill() }
+                "deaf" -> chatNote(chatSaid)
                 else -> chatEnd(chatSaid)
             }
             if (!chatting) return
         }
         // 用講的不會碰螢幕，暗掉就斷了；安靜一陣子就照手機自己的設定
         if (NativeNook.chatBright()) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // 老師答完了、他沒再說話：接著講課
+        val idle = withTeacher && !teacherHeld && teacher.told
+        if (!idle) chatRest = 0 else if (chatRest == 0L) chatRest = now else if (now - chatRest > GO_ON_MS) { chatRest = 0; teacher.lectureOn() }
         chatShow()
         if (shown) ui.postDelayed(chatLoop, 100) // 在背景不用看：回來時 onResume 再看，過了多久照牆上的鐘
     }
-    private fun chatShow() {
-        val c = talk
-        chatRow?.visibility = if (chatting) View.VISIBLE else View.GONE
-        natRow?.visibility = if (chatting) View.GONE else View.VISIBLE
-        if (!chatting) return
-        val now = SystemClock.uptimeMillis()
-        val hers = speaker.speaking && !speaker.paused
-        val other = c == null && natTopic != chatTopic
-        val s = when {
-            other -> "暫停了，這是另一段對話"
-            c == null || chatLostAt != 0L -> if (chatLoudAt != 0L && now - chatLoudAt < 2000) "有別的聲音在播，停了再聽" else chatSaid
-            c.talking -> "在聽你說"
-            chatWait > 0 -> "在聽寫"
-            hers -> if (c.barge) "開口就能插話" else "她講完再聽你說"
-            natAsking || natJob >= 0 -> "她在想"
-            chatBackAt != 0L && now - chatBackAt < 3000 -> "接著聽了"
-            else -> "換你說"
+    private fun chatShow() { natChatBar?.show(); teacherBar?.show() }
+
+    /** 聊天列：麥克風開著，看得到在跟誰聊、現在輪到誰、按得到結束。input 是平常那一列，聊的時候換成這列 */
+    internal inner class ChatBar(private val who: Boolean, private val input: View) : LinearLayout(this) {
+        private val head = text("聊天中", 12f, col(R.color.muted))
+        private val word = text("換你說", 15f, col(R.color.fg), true).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        private val more = button("", false) { chatMine() }.apply { visibility = View.GONE }
+        init {
+            if (who) teacherBar = this else natChatBar = this
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(52)
+            setPadding(dp(18), dp(4), dp(6), dp(4))
+            addView(Waves(who), LayoutParams(dp(84), dp(28)))
+            addView(LinearLayout(context).apply { orientation = VERTICAL; addView(head); addView(word) }, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(14) })
+            addView(more)
+            addView(button("結束", true) { chatEnd(null) })
+            show()
         }
-        val more = if (other) "在這段接著聽" else if (hers && c?.barge == false) "換我說" else ""
-        chatWord?.set(s); chatHead?.set(if (c == null) "暫停中" else "聊天中")
-        chatMore?.apply { set(more); visibility = if (more.isEmpty()) View.GONE else View.VISIBLE }
+
+        fun show() {
+            val on = chatting && withTeacher == who
+            visibility = if (on) View.VISIBLE else View.GONE
+            input.visibility = if (on) View.GONE else View.VISIBLE
+            if (!on) return
+            val c = talk
+            val now = SystemClock.uptimeMillis()
+            val she = if (who) "老師" else "她"
+            val hers = chatHers()
+            val other = !who && c == null && natTopic != chatTopic
+            val s = when {
+                other -> "暫停了，這是另一段對話"
+                c == null || chatLostAt != 0L -> if (chatLoudAt != 0L && now - chatLoudAt < 2000) "有別的聲音在播，停了再聽" else chatSaid
+                c.talking -> "在聽你說"
+                chatWait > 0 -> "在聽寫"
+                hers == 2 -> if (c.barge) "開口就能插話" else "${she}講完再聽你說"
+                hers == 1 -> "${she}在想"
+                chatBackAt != 0L && now - chatBackAt < 3000 -> "接著聽了"
+                chatRest != 0L -> "換你說，沒有要問就接著講課"
+                else -> "換你說"
+            }
+            word.set(s); head.set((if (who) "跟老師" else "") + if (c == null) "暫停中" else "聊天中")
+            val told = if (other) "在這段接著聽" else if (hers == 2 && c?.barge == false) "換我說" else ""
+            more.set(told); more.visibility = if (told.isEmpty()) View.GONE else View.VISIBLE
+        }
+    }
+
+    /** 「換我說」：那位停下來、馬上聽；換了一段對話的是「在這段接著聽」 */
+    private fun chatMine() {
+        NativeNook.chatSaid()
+        when {
+            withTeacher -> { chatCut = SystemClock.uptimeMillis(); chatHeld = false; chatOver = false; teacher.cutIn() }
+            talk != null -> { chatCut = SystemClock.uptimeMillis(); natHush() }
+            else -> {
+                // 停著的是原本那串念到一半的：換了一段就不接著念
+                if (speaker.paused) { speaker.stop(); chatMute = natSeq }
+                chatTopic = natTopic
+            }
+        }
     }
     private fun TextView.set(s: String) { if (text.toString() != s) text = s }
 
     /** 她在聽、想、講還是被插話：人物和聲波照同一個 */
-    private fun natState(): String {
-        val c = talk
+    private fun natState() = chatState(false, rec != null, chatHers0(), false)
+    private fun chatHers0() = if (speaker.speaking && !speaker.paused) 2 else if (natAsking || natJob >= 0) 1 else 0
+    /** who 那位（true 是老師）的樣子；rec：按著說話，hers：在念、在想，hearing：在聽寫 */
+    internal fun chatState(who: Boolean, rec: Boolean, hers: Int, hearing: Boolean): String {
+        val on = chatting && withTeacher == who
+        val c = talk.takeIf { on }
         return when {
             c != null && SystemClock.uptimeMillis() - chatCut < 500 -> "interrupted"
-            rec != null || c?.talking == true -> "listening"
-            speaker.speaking && !speaker.paused -> "speaking"
-            natAsking || natJob >= 0 || chatWait > 0 -> "thinking"
+            rec || c?.talking == true -> "listening"
+            hers == 2 -> "speaking"
+            hers == 1 || hearing || on && chatWait > 0 -> "thinking"
             c != null -> "listening"
             else -> "idle"
         }
@@ -3414,13 +3507,14 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun natLoud() = if (speaker.speaking && !speaker.paused) speaker.level else rec?.level ?: talk?.level ?: 0f
 
     /** 聊天列左邊的聲波：每條多高由核心算（同電腦版） */
-    private inner class Waves : View(this) {
+    private inner class Waves(private val who: Boolean) : View(this) {
         private val bars = FloatArray(21)
         private val ink = Paint(Paint.ANTI_ALIAS_FLAG)
         override fun onDraw(c: Canvas) {
-            if (!chatting) return
-            val now = natState()
-            NativeNook.voiceBars(now, natLoud(), bars)
+            if (!chatting || withTeacher != who) return
+            val hers = chatHers()
+            val now = chatState(who, false, hers, false)
+            NativeNook.voiceBars(now, if (hers == 2) chatSpeaker.level else talk?.level ?: 0f, bars)
             ink.color = col(if (now == "listening" || now == "speaking") R.color.accent else R.color.muted)
             val step = width / bars.size.toFloat()
             val w = step * .6f
@@ -3432,10 +3526,8 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         }
     }
     /** 右邊那顆：有字、有圖是送出，空的是一直聊 */
-    private fun natGoIcon() {
-        val send = natBox?.text?.isNotBlank() == true || pictures.any || pictures.fitting > 0
-        natGoing?.apply { setImageResource(if (send) R.drawable.ic_arrow_up else R.drawable.ic_audio_lines); contentDescription = if (send) "送出" else "一直聊" }
-    }
+    private fun natGoIcon() { natGoing?.let { goIcon(it, natBox?.text?.isNotBlank() == true || pictures.any || pictures.fitting > 0) } }
+    internal fun goIcon(v: android.widget.ImageView, send: Boolean) { v.setImageResource(if (send) R.drawable.ic_arrow_up else R.drawable.ic_audio_lines); v.contentDescription = if (send) "送出" else "一直聊" }
 
     /** 放開：送去聽寫，聽到的字直接說給她（cancel：往上滑或被系統打斷，丟掉） */
     private fun talkUp(cancel: Boolean) {
@@ -3654,55 +3746,49 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         }.also { natBox = it }
         box.hint = hint
         (box.parent as? ViewGroup)?.removeView(box)
-        val talk = text(talkLabel(), 14f, col(R.color.muted), true).apply {
-            gravity = Gravity.CENTER
-            setCompoundDrawablesRelative(getDrawable(R.drawable.ic_mic)!!.mutate().apply { setBounds(0, 0, dp(18), dp(18)) }, null, null, null)
-            compoundDrawablePadding = dp(6); compoundDrawableTintList = ColorStateList.valueOf(col(R.color.muted))
-            minHeight = dp(48); minWidth = dp(48)
-            setPadding(dp(10), 0, dp(10), 0)
-            contentDescription = "按一下說話，講完自動送出；也可以按住說、放開送出，往上滑取消"
+        val talk = micKey(talkLabel()).apply {
             onHold(this, ::talkDown, { c -> if (rec != null && c != recCancel) { recCancel = c; natFill() } }, ::talkTap) { talkUp(it || recCancel) }
         }
         natTalk = talk
+        lateinit var plus: View
+        plus = iconButton(R.drawable.ic_plus, "附圖") { if (signedIn) pictures.menu(plus) }
+        val go = goKey { send -> if (send) natSend() else chatStart() }.also { natGoing = it }
+        return composer(false, box, talk, go, plus, pictures.tray()).also { natGoIcon() }
+    }
+
+    /** 說話鍵；手勢由用的人接（[onHold]） */
+    internal fun micKey(s: String) = text(s, 14f, col(R.color.muted), true).apply {
+        gravity = Gravity.CENTER
+        setCompoundDrawablesRelative(getDrawable(R.drawable.ic_mic)!!.mutate().apply { setBounds(0, 0, dp(18), dp(18)) }, null, null, null)
+        compoundDrawablePadding = dp(6); compoundDrawableTintList = ColorStateList.valueOf(col(R.color.muted))
+        minHeight = dp(48); minWidth = dp(48)
+        setPadding(dp(10), 0, dp(10), 0)
+        contentDescription = "按一下說話，講完自動送出；也可以按住說、放開送出，往上滑取消"
+    }
+
+    /** 右邊那顆圓的：送出／一直聊（[goIcon] 換） */
+    internal fun goKey(go: (Boolean) -> Unit): android.widget.ImageView {
+        var v: android.widget.ImageView? = null
+        return iconButton(R.drawable.ic_audio_lines, "一直聊", tone("on_accent"), 20) { go(v?.contentDescription == "送出") }.apply { v = this; background = ripple(22, round(22, col(R.color.accent))); val q = dp(12); setPadding(q, q, q, q) }
+    }
+
+    /** 打字、按住說話、送出或一直聊的那一列；聊的時候換成 [ChatBar]。Natasha、老師（who）同一列 */
+    internal fun composer(who: Boolean, box: EditText, talk: View, go: View, plus: View? = null, tray: View? = null): LinearLayout {
         val row = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), 0, dp(4), 0)
-            addView(iconButton(R.drawable.ic_plus, "附圖") { if (signedIn) pictures.menu(this) }, LinearLayout.LayoutParams(dp(44), dp(48)))
+            setPadding(dp(if (plus == null) 16 else 4), 0, dp(4), 0)
+            plus?.let { addView(it, LinearLayout.LayoutParams(dp(44), dp(48))) }
             addView(box, LinearLayout.LayoutParams(0, dp(52), 1f))
             addView(talk)
-            addView(iconButton(R.drawable.ic_audio_lines, "一直聊", tone("on_accent"), 20) { if (natGoing?.contentDescription == "送出") natSend() else chatStart() }.apply { natGoing = this; background = ripple(22, round(22, col(R.color.accent))); val q = dp(12); setPadding(q, q, q, q) }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            addView(go, LinearLayout.LayoutParams(dp(44), dp(44)))
         }
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply { cornerRadius = dp(26).toFloat(); setColor(tone("card")) }
             elevation = dp(3).toFloat()
-            natRow = row; chatRow = chatBar()
-            addView(pictures.tray(), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { marginStart = dp(16); marginEnd = dp(16) })
-            addView(row); addView(chatRow)
-            natGoIcon(); chatShow()
+            tray?.let { addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { marginStart = dp(16); marginEnd = dp(16) }) }
+            addView(row); addView(ChatBar(who, row))
         }
-    }
-
-    /** 聊天中：麥克風開著，看得到現在輪到誰、按得到結束 */
-    private fun chatBar() = LinearLayout(this).apply {
-        gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = dp(52)
-        setPadding(dp(18), dp(4), dp(6), dp(4))
-        addView(Waves(), LinearLayout.LayoutParams(dp(84), dp(28)))
-        addView(LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(text("聊天中", 12f, col(R.color.muted)).apply { chatHead = this })
-            addView(text("換你說", 15f, col(R.color.fg), true).apply { chatWord = this; accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE })
-        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(14) })
-        addView(button("", false) {
-            NativeNook.chatSaid()
-            if (talk == null) {
-                // 停著的是原本那串念到一半的：換了一段就不接著念
-                if (speaker.paused) { speaker.stop(); chatMute = natSeq }
-                chatTopic = natTopic
-            } else { chatCut = SystemClock.uptimeMillis(); natHush() }
-        }.apply { chatMore = this; visibility = View.GONE })
-        addView(button("結束", true) { chatEnd(null) })
     }
 
     /** 人物這時的樣子（畫圖執行緒問）。silent：沒出聲、只有字幕時這句講了幾秒，有聲音是 -1；left：看向左邊的字 */

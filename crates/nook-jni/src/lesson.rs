@@ -23,7 +23,7 @@ use resvg::{tiny_skia, usvg};
 use serde_json::{json, Value};
 
 use crate::rich::{script, script_said};
-use crate::{api, api_err, call, fail, guard, lock, now_ms, opt_string, string, text};
+use crate::{api, api_err, call, fail, guard, lock, now_ms, string, text};
 
 static SEAT: Mutex<Option<Sitting>> = Mutex::new(None);
 /// 開課、登出、換金鑰都加一：連網回來對不上就不寫回
@@ -47,6 +47,12 @@ struct Sitting {
     hand: Hand,
     /// 送不出去的那一題（「再送一次」）
     hand_retry: Option<String>,
+    /// 還沒讀這張問過的就先問了：[`hand`] 要補讀
+    hand_unread: bool,
+    /// 打斷、問新的加一：之前寫好、晚到的句子就不念
+    hand_no: u32,
+    /// 上次給要念的句子時是哪一輪：換了一輪，下一批就從頭念
+    hand_said: u32,
     /// 這堂拿過的點陣圖、立體模型（網址 → 內容）：翻回來不用再等
     paints: HashMap<String, Vec<u8>>,
 }
@@ -125,6 +131,8 @@ impl Sitting {
                 Some(json!({ "url": crate::api().ok()?.media_url(&a.src)?, "caption": a.caption }))
             }),
             "line": lines.get(s.line),
+            // 剛念的兩句（一直聊：聽到的是老師自己就不要）
+            "lineSaid": lines.iter().skip(s.line.saturating_sub(1)).take(2.min(s.line + 1)).map(String::as_str).collect::<String>(),
             // 講解控制列（#618）：第幾句、共幾句、暫停中（暫停時不念、不換句）
             "lineAt": s.line, "lines": lines.len(), "paused": s.paused,
             // 念稿一次最多 TTS_MAX 字：切好給手機一段一段念（#603）
@@ -199,6 +207,13 @@ impl Sitting {
             .unwrap_or_default()
     }
 
+    /// 翻到新的一張：舉手換成這張的，問過的等 [`hand`] 讀
+    fn hand_open(&mut self) {
+        if self.hand.open(self.hand_key()) {
+            (self.hand_unread, self.hand_retry) = (true, None);
+        }
+    }
+
     /// 黑板下面的「舉手問老師」：`hand` 是畫的樣子，`handIn` 是幾毫秒後叫 [`hand`]（換了張是 0、沒在盯是 null）
     fn hand_view(&self, slide: &Slide, v: &mut Value) {
         let h = &self.hand;
@@ -219,12 +234,14 @@ impl Sitting {
         let follow = h.asks.last().map(|a| a.follow()).unwrap_or_default();
         let key = hand::slide_key(self.seat.lesson_id(), slide);
         v["hand"] = json!({
-            "asks": asks, "follow": follow, "asking": h.asking,
+            "asks": asks, "follow": follow, // 排著的下一題還沒送出去也算在答
+            "asking": h.asking || h.queued(), "writing": h.writing(),
             // 標題旁那行小字：還沒問過、讀取失敗（lost）
             "past": h.past_line().filter(|_| h.key == key), "lost": h.load_failed,
             "note": h.note, "retry": self.hand_retry,
         });
-        v["handIn"] = if h.key != key {
+        v["handNo"] = json!(self.hand_no);
+        v["handIn"] = if h.key != key || self.hand_unread || h.queued() {
             json!(0)
         } else {
             json!(h.wait_ms(now as u64))
@@ -232,20 +249,62 @@ impl Sitting {
     }
 }
 
-/// 舉手（會連網，Kotlin 的上課執行緒叫）：翻到新的一張就讀這張問過的；question 有字就送出；
+/// 問老師一句（不連網，馬上看得到自己問的；接著叫 [`hand`] 送）：回 [`view`]，沒字、沒板書是 None。
+/// `over`：老師在念（`reading`）、已經寫出字的就打斷，`cut` 是要跟後端說打斷的那題（[`interrupt`]）；
+/// 還沒開口的不算打斷，這句排在後面照順序答（同桌面 hand_send）
+pub fn ask(raw: &str, spoken: bool, over: bool, reading: bool) -> Option<Value> {
+    let mut g = lock(&SEAT);
+    let s = g.as_mut()?;
+    s.hand_open();
+    let q = s.hand.can_send(raw)?;
+    let cut = (over && (reading || s.hand.writing())).then(|| s.hand.cut());
+    if over || !(s.hand.asking || s.hand.queued()) {
+        s.hand_no += 1;
+    }
+    s.hand.line_up(&q, spoken, now_ms() as u64);
+    s.hand_retry = None;
+    let mut v = s.view();
+    v["cut"] = json!(cut.flatten());
+    Some(v)
+}
+
+/// 換他說（不連網）：寫到一半的停在那裡，回的同 [`ask`]
+pub fn cut() -> Option<Value> {
+    let mut g = lock(&SEAT);
+    let s = g.as_mut()?;
+    let id = s.hand.cut();
+    s.hand_no += 1;
+    let mut v = s.view();
+    v["cut"] = json!(id);
+    Some(v)
+}
+
+/// 跟後端說打斷了 [`ask`]、[`cut`] 回的那一題（會連網）；沒送到就算了，不重送
+pub fn interrupt(id: i64) {
+    let Some((api, tutor)) = (lock(&SEAT).as_ref()).map(|s| (s.api.clone(), s.seat.tutor.clone()))
+    else {
+        return;
+    };
+    let _ = api.ask_interrupt(&tutor, id);
+}
+
+/// 舉手（會連網，Kotlin 的上課執行緒叫）：翻到新的一張就讀這張問過的；[`ask`] 排著的輪到了就送出；
 /// 正在盯的那題到時間就問進度。回 [`view`]（多一個 handSay：這次新寫完、要用老師聲音念的句子；handFirst：這題的頭幾句，不是就接在後面念），金鑰失效是 `{"error","login"}`，其他送不出去寫在 hand.note
-pub fn hand(question: Option<String>) -> Value {
+pub fn hand() -> Value {
     let (no, api, tutor, key, fresh) = {
         let mut g = lock(&SEAT);
         let Some(s) = g.as_mut() else {
             return json!({});
         };
-        let key = s.hand_key();
-        let fresh = s.hand.open(key.clone());
-        if fresh {
-            s.hand_retry = None;
-        }
-        (s.no, s.api.clone(), s.seat.tutor.clone(), key, fresh)
+        s.hand_open();
+        let fresh = std::mem::take(&mut s.hand_unread);
+        (
+            s.no,
+            s.api.clone(),
+            s.seat.tutor.clone(),
+            s.hand.key.clone(),
+            fresh,
+        )
     };
     if fresh {
         let got = api.slide_asks(&tutor, &key);
@@ -261,10 +320,6 @@ pub fn hand(question: Option<String>) -> Value {
     }
     let ask = sitting(no).and_then(|mut g| {
         let s = g.as_mut().filter(|s| s.hand.key == key)?;
-        if let Some(q) = question.and_then(|raw| s.hand.can_send(&raw)) {
-            s.hand.line_up(&q, false, now_ms() as u64);
-            s.hand_retry = None;
-        }
         let now = s.seat.now()?;
         Some((s.hand.send_next()?, now))
     });
@@ -280,7 +335,11 @@ pub fn hand(question: Option<String>) -> Value {
             Err(e) => {
                 s.hand.send_failed(&key, hand::send_failure(&e));
                 if s.hand.key == key {
-                    s.hand_retry = Some(q);
+                    // 排著的兩題都沒送成：兩句都留著
+                    s.hand_retry = Some(match s.hand_retry.take() {
+                        Some(old) => format!("{old}\n{q}"),
+                        None => q,
+                    });
                 }
             }
         }
@@ -303,9 +362,18 @@ pub fn hand(question: Option<String>) -> Value {
     };
     let s = g.as_mut().expect("sitting");
     let mut v = s.view();
-    // handFeels：每句的語氣，跟 handSay 一一對應
+    // handFeels、handSpots：每句的語氣、在第 handAsk 題回答的哪裡（byte），跟 handSay 一一對應
     let say = s.hand.take_say();
-    v["handFirst"] = json!(say.first);
+    // 又問了一句（Kotlin 清掉念過的）、排著的那題才寫好：那題也是頭幾句，不然後面都不念
+    let first = !say.lines.is_empty() && (say.first || s.hand_said != s.hand_no);
+    if first {
+        s.hand_said = s.hand_no;
+    }
+    v["handFirst"] = json!(first);
+    v["handAsk"] = json!(say.ask);
+    v["handSpots"] = (say.lines.iter())
+        .map(|l| json!([l.at.start, l.at.end]))
+        .collect();
     let (say, feels): (Vec<String>, Vec<Option<String>>) =
         (say.lines.into_iter().map(|l| (l.text, l.feel))).unzip();
     (v["handSay"], v["handFeels"]) = (say.into(), feels.into());
@@ -402,6 +470,9 @@ pub fn load(tutor: &str) -> Value {
         tries: 0,
         hand: Hand::default(),
         hand_retry: None,
+        hand_unread: false,
+        hand_no: 0,
+        hand_said: 0,
         paints: HashMap::new(),
     };
     NO.store(s.no, Ordering::SeqCst); // 輪數只在 SEAT 的鎖裡改
@@ -717,11 +788,42 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonClose<'l>(
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonHand<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(hand())))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonAsk<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
     question: JString<'l>,
+    spoken: jboolean,
+    over: jboolean,
+    reading: jboolean,
 ) -> jstring {
     call(env, |env| {
-        let q = opt_string(env, &question)?;
-        Ok(text(hand(q)))
+        let q = string(env, &question)?;
+        Ok(ask(&q, spoken != 0, over != 0, reading != 0).and_then(text))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonCut<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(cut().and_then(text)))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonInterrupt<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+) {
+    guard(&mut env, (), |_| {
+        interrupt(id);
+        Ok(())
     })
 }
 
@@ -808,6 +910,7 @@ mod tests {
         let log = Arc::new(Mutex::new(Vec::new()));
         let seen = log.clone();
         std::thread::spawn(move || {
+            let mut asked = 4; // 每問一題給下一個編號，第一題是 5
             for s in l.incoming() {
                 let mut s = s.unwrap();
                 let (mut req, mut buf) = (Vec::new(), [0; 4096]);
@@ -832,34 +935,35 @@ mod tests {
                     req.extend_from_slice(&buf[..n]);
                 }
                 let line = head.lines().next().unwrap().to_owned();
-                let (status, out) = if !line.starts_with("GET") {
+                let (status, out): (_, String) = if !line.starts_with("GET") {
                     let key = head.split("Bearer ").nth(1).unwrap_or("");
                     let key = key.lines().next().unwrap_or("");
                     lock(&seen).push(format!("{key} {line}"));
                     let out = if line.contains("/ask ") {
-                        r#"{"id":5,"error":null}"#
+                        asked += 1;
+                        format!(r#"{{"id":{asked},"error":null}}"#)
                     } else if line.contains("/asks/5/settle") {
-                        DONE
+                        DONE.into()
                     } else {
-                        r#"{"pending":true}"#
+                        r#"{"pending":true}"#.into()
                     };
                     (write, out)
-                } else if line.contains("/asks/5 ") {
+                } else if line.contains(&format!("/asks/{asked} ")) {
                     (
                         "200 OK",
-                        r#"{"phase":"writing","partial":"因為","rev":"r1"}"#,
+                        r#"{"phase":"writing","partial":"因為","rev":"r1"}"#.into(),
                     )
-                } else if line.contains("/asks/5?rev=r1&wait=") {
-                    ("200 OK", DONE)
+                } else if line.contains(&format!("/asks/{asked}?rev=r1&wait=")) {
+                    ("200 OK", DONE.into())
                 } else if line.contains("/asks?") {
                     (
                         "200 OK",
-                        r#"{"asks":[{"id":3,"question":"舊的","answer":"舊答"}]}"#,
+                        r#"{"asks":[{"id":3,"question":"舊的","answer":"舊答"}]}"#.into(),
                     )
                 } else if line.contains("/lesson") {
-                    ("200 OK", LESSON)
+                    ("200 OK", LESSON.into())
                 } else {
-                    ("200 OK", "{}")
+                    ("200 OK", "{}".into())
                 };
                 write!(s, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{out}", out.len()).unwrap();
             }
@@ -948,6 +1052,10 @@ mod tests {
         );
         assert!(v["lineMs"].as_u64().unwrap() > 0);
         assert_eq!(v["lineSay"][0], v["line"], "短句不切，整句一段");
+        assert!(v["lineSaid"]
+            .as_str()
+            .unwrap()
+            .ends_with(v["line"].as_str().unwrap()));
         assert_eq!(v["lineMood"], "curious");
         // 暫停：不念、不換句；跳句、再按一次繼續
         let v = act("pause", 0).unwrap();
@@ -997,7 +1105,7 @@ mod tests {
             (&v["handIn"], &v["hand"]["past"]),
             (&json!(0), &Value::Null)
         );
-        let v = hand(None);
+        let v = hand();
         assert_eq!(v["handSay"], json!([]), "以前答過的不念");
         assert_eq!(
             v["hand"]["asks"],
@@ -1009,15 +1117,18 @@ mod tests {
             (&json!(false), &Value::Null)
         );
         assert_eq!(
-            hand(Some("  ".into()))["hand"]["asks"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1,
+            (ask("  ", false, true, false), ask("", true, false, false)),
+            (None, None),
             "空白不送"
         );
         // 送出：排進去就盯，先拿到寫到一半的，字一點一點長出來
-        let v = hand(Some(" 為什麼要大火 ".into()));
+        let v = ask(" 為什麼要大火 ", false, true, false).unwrap();
+        assert_eq!(
+            (&v["hand"]["asks"][1]["q"], &v["handIn"], &v["cut"]),
+            (&json!("為什麼要大火"), &json!(0), &Value::Null),
+            "還沒連網就看得到"
+        );
+        let v = hand();
         assert_eq!(v["hand"]["asks"][1]["q"], "為什麼要大火");
         assert_eq!(
             (&v["handSay"], &v["hand"]["asking"]),
@@ -1029,7 +1140,7 @@ mod tests {
         assert_eq!(v["hand"]["asks"][1]["waiting"], false);
         // 帶著 rev 再問：答完
         std::thread::sleep(std::time::Duration::from_millis(100));
-        let v = hand(None);
+        let v = hand();
         // 寫完了字還是接著長（最久 1.2 秒），不一次跳出來
         assert_eq!(v["hand"]["asks"][1]["words"], "因為");
         let grown = hand_step(1200).unwrap();
@@ -1047,10 +1158,10 @@ mod tests {
             (&v["hand"]["asking"], &v["handIn"]),
             (&json!(false), &Value::Null)
         );
-        assert_eq!(hand(None)["handSay"], json!([]), "只念一次");
+        assert_eq!(hand()["handSay"], json!([]), "只念一次");
         // 翻到下一張：馬上要讀那張的
         assert_eq!(act("go", 1).unwrap()["handIn"], 0);
-        assert_eq!(hand(None)["hand"]["asks"][0]["q"], "舊的");
+        assert_eq!(hand()["hand"]["asks"][0]["q"], "舊的");
         let log = lock(&log).clone();
         let asks: Vec<_> = log
             .iter()
@@ -1062,6 +1173,117 @@ mod tests {
                 .any(|l| l.starts_with("a POST /knowledge/agents/tutor/fin/ask ")),
             "{log:?}"
         );
+        set_token(&site, None).unwrap();
+    }
+
+    /// 跟老師一直聊（#1251）：還沒讀過這張就問，舊的照樣讀回來；老師還在想又問一句就排在後面、不打斷；
+    /// 已經寫出字才算打斷，停在寫到的地方、跟後端說一聲，晚到的不算這次的
+    #[test]
+    fn 舉手_還在想又問排在後面_寫出字才打斷() {
+        let _g = test_global();
+        let (site, log) = server("200 OK");
+        set_token(&site, Some("a".into())).unwrap();
+        load("fin");
+        let q = |v: &Value| -> Vec<String> {
+            (v["hand"]["asks"].as_array().unwrap().iter())
+                .map(|a| a["q"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let v = ask("一", true, true, false).unwrap();
+        assert_eq!((q(&v), &v["cut"]), (vec!["一".to_owned()], &Value::Null));
+        let no = v["handNo"].clone();
+        // 還沒送出去（在想）：排在後面，前一題寫好的照樣算數
+        let v = ask("二", true, false, false).unwrap();
+        assert_eq!((&v["cut"], &v["handIn"]), (&Value::Null, &json!(0)));
+        let v = hand();
+        assert_eq!(q(&v), ["舊的", "一", "二"]);
+        assert_eq!(v["hand"]["writing"], true);
+        let later = ask("三", true, false, false).unwrap();
+        assert_eq!(
+            (&later["cut"], &later["handNo"]),
+            (&Value::Null, &v["handNo"]),
+            "沒說要打斷就不打斷"
+        );
+        assert_eq!(v["handNo"], no, "排在後面，沒有換一輪");
+        // 老師寫出字了，他插話：停在那裡
+        let v = ask("四", true, true, false).unwrap();
+        assert_eq!(v["cut"], 5);
+        assert_ne!(v["handNo"], later["handNo"]);
+        assert_eq!(v["hand"]["asks"][1]["words"], "因為（被你打斷）");
+        interrupt(5);
+        assert!(lock(&log).iter().any(|l| l.contains("interrupt")));
+        assert_eq!(q(&v), ["舊的", "一", "二", "三", "四"]);
+        // 換他說，老師還在想（排著的）：沒有要打斷的，但是在念的不念了
+        let c = cut().unwrap();
+        assert!(c["cut"].is_null() && c["handNo"] != v["handNo"]);
+        close();
+        assert!(ask("沒在上課", true, true, false).is_none() && cut().is_none());
+        set_token(&site, None).unwrap();
+    }
+
+    /// 連問三題：第二題還在想就問第三題，Kotlin 把念過的清掉了，第二題要從頭念、第三題接在後面；
+    /// 排著還沒送出去的那一下也算在答（不然課會自己接著講、改跟別人說話後又念出來）
+    #[test]
+    fn 舉手_連問三題每題都念() {
+        let _g = test_global();
+        let (site, _) = server("200 OK");
+        set_token(&site, Some("a".into())).unwrap();
+        load("fin");
+        let said = || {
+            for _ in 0..40 {
+                let v = hand();
+                if v["handSay"].as_array().is_some_and(|a| !a.is_empty()) {
+                    return v;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("一直沒有要念的");
+        };
+        ask("一", true, true, false).unwrap();
+        ask("二", true, false, false).unwrap();
+        let v = said();
+        assert_eq!(v["handFirst"], true);
+        assert_eq!(v["hand"]["asking"], true, "第二題排著");
+        // 第一題念完了，第二題還沒寫字，問第三題
+        let v = ask("三", false, true, false).unwrap();
+        assert!(v["cut"].is_null());
+        assert_eq!(said()["handFirst"], true, "第二題從頭念");
+        let v = said();
+        assert_eq!(v["handFirst"], false, "第三題接在第二題後面");
+        assert_eq!(v["hand"]["asking"], false);
+        close();
+        set_token(&site, None).unwrap();
+    }
+
+    /// 排著的兩題都沒送成：兩句都留著給「再送一次」；念的每一句對得到回答的哪裡
+    #[test]
+    fn 舉手_沒送成兩句都留著_念的對得到回答() {
+        let _g = test_global();
+        let (site, _) = server("500 Oops");
+        set_token(&site, Some("a".into())).unwrap();
+        load("fin");
+        ask("一", false, true, false).unwrap();
+        ask("二", false, false, false).unwrap();
+        hand();
+        let v = hand();
+        assert_eq!(v["hand"]["retry"], "一\n二");
+        assert_eq!(v["hand"]["asking"], false);
+        assert!(v["handIn"].is_null(), "沒有一直重送");
+        close();
+        set_token(&site, None).unwrap();
+
+        let (site, _) = server("200 OK");
+        set_token(&site, Some("a".into())).unwrap();
+        load("fin");
+        ask("一", false, true, false).unwrap();
+        hand();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let v = hand();
+        assert_eq!(
+            (&v["handAsk"], &v["handSpots"]),
+            (&json!(5), &json!([[0, 9]]))
+        );
+        close();
         set_token(&site, None).unwrap();
     }
 

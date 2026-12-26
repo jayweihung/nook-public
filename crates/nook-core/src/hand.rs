@@ -543,6 +543,11 @@ impl Hand {
         Some((a.question.clone(), a.spoken))
     }
 
+    /// 有排著的一題，現在就輪到它（[`Hand::send_next`] 拿得到）
+    pub fn queued(&self) -> bool {
+        !self.asking && self.asks.iter().any(|a| a.id == LATER)
+    }
+
     /// 老師正在寫、已經看得到字了（這時再問就是打斷）
     pub fn writing(&self) -> bool {
         (self.watching)

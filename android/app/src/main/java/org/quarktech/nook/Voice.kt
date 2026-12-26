@@ -32,6 +32,10 @@ internal const val CHAT_LOST = "別的地方要用聲音，或耳機拔掉了，
 internal const val EARS = "耳機、喇叭或麥克風換了，先不念，看字就好"
 /** 這則寫好了、一句都沒念 */
 internal const val UNREAD = "剛剛先停了，這則沒有念；要聽按「再念一次」"
+/** 問老師的是上一張，聽寫回來前翻走了 */
+internal const val MOVED = "翻到別張了，剛剛那句沒送"
+/** 一直聊：老師答完多久沒人說話就接著講課（同電腦版 GO_ON） */
+internal const val GO_ON_MS = 4000L
 /** 按一下說話，等了 6 秒沒聲音（麥克風開不了也是） */
 private const val MIC_NOBODY = "沒聽到聲音，再按一次說話"
 /** 來電話、別的 App 出聲 */

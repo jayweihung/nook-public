@@ -172,3 +172,20 @@ impl Root {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// 只給手機的寫成「手機上課：」這種，changes 認不得，電腦版會照樣列出來
+    #[test]
+    fn 只給手機的電腦版不列() {
+        for v in nook_core::changes::parse_for(nook_core::changes::ALL, false) {
+            for s in &v.items {
+                assert!(
+                    !s.starts_with("手機"),
+                    "{}：開頭改成「手機：」：{s}",
+                    v.name()
+                );
+            }
+        }
+    }
+}

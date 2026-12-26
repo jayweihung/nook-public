@@ -283,9 +283,16 @@ public final class NativeNook {
     public static native String lessonFinish();
     /** 離開教室：還沒送的送完就收掉 */
     public static native String lessonClose();
-    /** 舉手問老師（#643，會連網）：換了張就讀這張問過的、question 不是 null 就送出、正在盯的到時間就問進度。
-     *  回的同 lessonView（hand、handIn 欄位）；{"error","login"} */
-    public static native String lessonHand(String question);
+    /** 舉手問老師（#643，會連網）：換了張就讀這張問過的、lessonAsk 排著的輪到了就送出、正在盯的到時間就問進度。
+     *  回的同 lessonView（hand、handIn 欄位），多了這次要念的 handSay、handFirst、handFeels、handSpots、handAsk；{"error","login"} */
+    public static native String lessonHand();
+    /** 問老師一句（不連網，接著叫 lessonHand 送）：回的同 lessonView，多了 cut（打斷了哪一題，拿去叫 lessonInterrupt；沒有是 null）；
+     *  沒字、沒板書是 null。over：老師在念（reading）、已經寫出字的就打斷，不是就排在後面照順序答 */
+    public static native String lessonAsk(String question, boolean spoken, boolean over, boolean reading);
+    /** 換他說（不連網）：老師寫到一半的停在那裡，回的同 lessonAsk */
+    public static native String lessonCut();
+    /** 跟後端說打斷了哪一題（會連網） */
+    public static native void lessonInterrupt(long id);
     /** 過了 ms：老師寫到一半的字再長出來一點：{"hand":同 lessonView,"go":還要再叫}；換了張、下課了是 null。不連網 */
     public static native String lessonHandStep(long ms);
     /** 晶片頁（#757、#854）範例清單，重拿（會連網，chipExFind、chipExPage 也是）：
@@ -509,6 +516,8 @@ public final class NativeNook {
     public static native String chatSay(long id, int n, String hers);
     /** 關麥克風（暫停、結束）：手上的聲音丟掉，還在聽寫的不算 */
     public static native void chatEnd();
+    /** 她停著等的時候，這句只是叫她接著說（「繼續」「go on」）。不連網 */
+    public static native boolean goOnOnly(String said);
     /** 說的、打的這句只是叫她等（「等一下」「wait」「ちょっと待って」「잠깐만」）：她停著安靜等，不送、不回。不連網 */
     public static native boolean holdOnly(String said);
     /** 念一句：{"rate"}，接著 natashaTtsRead 讀 s16le 單聲道；{"error","busy"} */
