@@ -74,7 +74,7 @@ impl Examples {
     }
 
     /// 知道的範例（點開過的和清單上拿到的；同一個可能出現兩次）
-    fn known(&self) -> impl Iterator<Item = &Example> {
+    pub(super) fn known(&self) -> impl Iterator<Item = &Example> {
         self.full.values().chain(self.browse.all())
     }
 }

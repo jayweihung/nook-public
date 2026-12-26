@@ -286,6 +286,15 @@ impl Hot {
         h
     }
 
+    /// 上次關 App 時開著的報告。報告清單還沒拿到（這台第一次開）先留著，拿到再接；不在清單上了就算了
+    fn take_reopen(&mut self) -> Option<TrendReport> {
+        if self.reports.is_empty() {
+            return None;
+        }
+        let name = self.reopen.take()?;
+        self.reports.iter().find(|r| r.name == name).cloned()
+    }
+
     /// 換上拿到的（None 的留著原本的）；選的分類、主題這次沒有了就回全部
     fn take(&mut self, s: Snap) {
         // 還沒送上去的蓋在上面
@@ -800,6 +809,9 @@ impl Root {
                     h.prefs.mark_all(&h.list.rows);
                 }
                 h.save();
+                if here {
+                    r.report_back(cx);
+                }
                 r.want_video_thumbs(cx);
                 r.sync_flush(cx);
                 cx.notify();
@@ -1329,13 +1341,17 @@ impl Root {
         if let Some(v) = &h.video {
             v.give(&serde_json::json!({ "hold": false }));
         }
-        let last = h.reopen.take();
-        let last = last.and_then(|n| h.reports.iter().find(|r| r.name == n).cloned());
-        if let Some(rep) = last {
-            let title = trend::report_title(&rep).to_owned();
-            self.open_report(rep.name, title.into(), cx);
-        }
+        self.report_back(cx);
         self.want_video_thumbs(cx);
+    }
+
+    /// 接回上次開著的報告，只接一次
+    fn report_back(&mut self, cx: &mut Context<Self>) {
+        let Some(rep) = self.hot.as_mut().and_then(Hot::take_reopen) else {
+            return;
+        };
+        let title = trend::report_title(&rep).to_owned();
+        self.open_report(rep.name, title.into(), cx);
     }
 
     /// 離開熱門頁：影片先暫停（頁面藏起來聲音還會在），回來接著播；捲到哪記下來
@@ -1363,6 +1379,7 @@ impl Root {
             self.close_book(cx);
         }
         let Some(h) = self.hot.as_mut() else { return };
+        h.reopen = None;
         h.report = Some(OpenReport {
             name: name.clone(),
             title,
@@ -1465,6 +1482,7 @@ impl Root {
         self.close_report();
         let Some(h) = self.hot.as_mut() else { return };
         h.fail_note = None;
+        h.reopen = None;
         let mut queue: Vec<TrendVideo> = Self::star_video_groups(h)
             .into_iter()
             .flat_map(|(_, xs)| xs)
@@ -1894,6 +1912,7 @@ impl Root {
                         h.top();
                     }
                     h.tab = on;
+                    h.reopen = None;
                     if on == Tab::Reports {
                         h.prefs.saw_reports(&h.reports);
                     }
@@ -3351,5 +3370,23 @@ mod tests {
         assert!(!h.busy(now + 90_000));
         h.status = serde_json::from_value(serde_json::json!({ "finished": now, "ok": true })).ok();
         assert!(h.status.is_some() && !h.busy(now));
+    }
+
+    /// 這台還沒存過清單時，進熱門頁那一刻報告清單是空的：以前記著的報告就丟了
+    #[test]
+    fn last_report_waits_for_the_list() {
+        let mut h = Hot {
+            reopen: Some("a.html".into()),
+            ..Default::default()
+        };
+        assert!(h.take_reopen().is_none());
+        let rep = |n: &str| -> TrendReport {
+            serde_json::from_value(serde_json::json!({ "name": n })).unwrap()
+        };
+        h.reports = vec![rep("b.html"), rep("a.html")];
+        assert_eq!(h.take_reopen().unwrap().name, "a.html");
+        assert!(h.take_reopen().is_none(), "只接一次");
+        h.reopen = Some("沒了.html".into());
+        assert!(h.take_reopen().is_none() && h.reopen.is_none());
     }
 }

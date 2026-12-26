@@ -46,6 +46,8 @@ pub(crate) struct Sim {
     fetching: Option<String>,
     /// `fetching` 是在等 Yosys 合成（可能好幾十秒），不是下載
     synthing: bool,
+    /// `fetching` 是開著哪個檔時按的：換到別的檔，分頁列就不寫「準備中」
+    fetch_at: Option<PathBuf>,
     /// `note` 是開著哪個檔時寫的：換了檔，分頁列就不再寫它
     note_at: Option<PathBuf>,
     /// 送出模擬、還沒回：連按不再送一筆（worker 只排得下 5 個）
@@ -955,6 +957,7 @@ impl Root {
         };
         self.chip.sim.fetching = Some(run.id.clone());
         self.chip.sim.synthing = false;
+        self.chip.sim.fetch_at = self.chip.cur.as_ref().map(|d| d.path().to_owned());
         self.chip.sim.note = None;
         let n = self.wait("sim-open", cx);
         let title = SharedString::from(run.title());
@@ -1006,6 +1009,7 @@ impl Root {
         };
         self.chip.sim.fetching = Some(run.id.clone());
         self.chip.sim.synthing = false;
+        self.chip.sim.fetch_at = self.chip.cur.as_ref().map(|d| d.path().to_owned());
         self.chip.sim.note = None;
         let n = self.wait("sim-open", cx);
         cx.notify();
@@ -1042,13 +1046,12 @@ impl Root {
     /// 開著檔的時候左欄看不到：分頁列右邊寫模擬機正在做什麼、哪裡沒成（true）
     pub(super) fn sim_doing(&self) -> Option<(SharedString, bool)> {
         let s = &self.chip.sim;
+        let cur = self.chip.cur.as_ref().map(|d| d.path());
         // 換到別的檔就不寫了：那是上一個檔的事
-        if let Some(e) = (s.note.as_ref())
-            .filter(|_| s.note_at.as_deref() == self.chip.cur.as_ref().map(|d| d.path()))
-        {
+        if let Some(e) = s.note.as_ref().filter(|_| s.note_at.as_deref() == cur) {
             return Some((e.clone(), true));
         }
-        s.fetching.as_ref()?;
+        (s.fetching.as_ref()).filter(|_| s.fetch_at.as_deref() == cur)?;
         let doing = if s.synthing {
             "準備電路圖，沒合成過的要等幾秒…"
         } else {
@@ -1064,8 +1067,9 @@ impl Root {
         let Some(dir) = eda::dir() else {
             return self.sim_note("找不到快取資料夾，存不了電路圖".into(), cx);
         };
-        // 沒指定哪一筆的可能要送合成：連按不重送
-        if self.chip.loading || run.is_none() && self.chip.sim.fetching.is_some() {
+        // 沒指定哪一筆的可能要送合成：同一個設計連按不重送。換了設計就準備新的，
+        // 上一個照樣在後端合成，好了不跳出來
+        if self.chip.loading || run.is_none() && self.chip.sim.fetching.as_ref() == Some(&design) {
             return;
         }
         if self.chip.sim.pick.as_deref() != Some(design.as_str()) {
@@ -1075,8 +1079,9 @@ impl Root {
         s.fetching = Some(run.as_ref().map_or(&design, |r| &r.id).clone());
         s.synthing = run.is_none();
         s.note = None;
-        let n = self.wait("sim-open", cx);
         let from = self.chip.cur.as_ref().map(|d| d.path().to_owned());
+        s.fetch_at = from.clone();
+        let n = self.wait("sim-open", cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (a, d, x) = (api.clone(), design.clone(), run.clone());
@@ -1123,8 +1128,15 @@ impl Root {
                     Err(e) => note = Some(e),
                 }
                 if let Some(e) = note {
-                    // 寫在按的那個檔，不是現在開著的
-                    r.sim_note(e, cx);
+                    // 寫在按的那個檔，不是現在開著的。一律說是哪個設計：左欄哪個檔都看得到，
+                    // 按的時候也可能開著自己的檔
+                    let ex = r
+                        .chip
+                        .ex
+                        .known()
+                        .find(|x| x.design.as_ref() == Some(&design));
+                    let of = ex.map_or(&design, |x| &x.title);
+                    r.sim_note(format!("「{of}」{e}"), cx);
                     r.chip.sim.note_at = from;
                 }
                 // 剛送的那筆也列進紀錄
