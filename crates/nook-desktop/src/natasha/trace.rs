@@ -7,7 +7,7 @@ use gpui_kit::Context;
 use nook_core::natasha::{Line, Live};
 
 use super::{chat::With, prep_secs};
-use crate::Root;
+use crate::{Root, Section};
 
 impl Root {
     pub(crate) fn trace_start(&mut self, cx: &mut Context<Self>) {
@@ -15,12 +15,19 @@ impl Root {
             return;
         }
         cx.spawn(async move |this, cx| {
-            let mut last = [String::new(), String::new()];
+            let mut last = [const { String::new() }; 4];
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(40))
                     .await;
-                let Ok(now) = this.update(cx, |r, _| [r.trace_hers(), r.trace_hand()]) else {
+                let Ok(now) = this.update(cx, |r, _| {
+                    [
+                        r.trace_hers(),
+                        r.trace_hand(),
+                        r.trace_barge(With::Natasha),
+                        r.trace_barge(With::Teacher),
+                    ]
+                }) else {
                     return;
                 };
                 for (was, now) in last.iter_mut().zip(now) {
@@ -56,6 +63,7 @@ impl Root {
             "chip" => self.natasha_explain_chip(cx),
             "llm" => self.natasha_ask_chip(self.llm.desk.ask().into(), cx),
             "notes" => self.natasha_notes(cx),
+            "wiki-page" => self.go(Section::Wiki, cx),
             "seat" => drop(self.hand_tell(arg.to_owned(), false, true, cx)),
             "seat-talk" => self.hand_talk_down(cx),
             "seat-talk-go" => self.hand_talk_go(cx),

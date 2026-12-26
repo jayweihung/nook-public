@@ -31,6 +31,7 @@ import java.time.ZoneId
  * 題目在上（內螢幕在左）、寫 Python 的框和試跑、送出、結果在下（內螢幕在右）。
  * 題目、寫到哪、判題結果怎麼說都在 Rust（nook-jni llm_code.rs），這裡只畫；他打的字存在這台，問 Natasha 的那一次才帶。
  * 手機打 Python：換行照上一行縮排（冒號結尾多縮四格），框下面一排 Tab 和常用符號。
+ * 題目有挖好的洞（填空、選行、排順序）就先出那種，上面切得到整段寫；兩份各自留著。
  */
 internal class LlmCode(private val act: NookActivity) {
     /** codeView 回的 */
@@ -45,6 +46,12 @@ internal class LlmCode(private val act: NookActivity) {
     private var rowId: String? = null
     private var gutter: TextView? = null
     private var lines = 0
+    /** 作答那塊：整段寫的框，或是填空、選行、排順序 */
+    private var desk: LinearLayout? = null
+    /** 用洞作答時組好的程式；排順序時連排好的行一起 */
+    private var sheet: LinearLayout? = null
+    /** 正在打的那一格：符號排打進這裡 */
+    private var cell: EditText? = null
     /** 鈕和結果那塊：跑完、打字時只換這塊 */
     private var out: LinearLayout? = null
     private var was = ""
@@ -74,7 +81,7 @@ internal class LlmCode(private val act: NookActivity) {
     /** 開著的那題；還在等題目的也算 */
     fun at(): String? = str(JSONObject(NativeNook.codeView()).optJSONObject("open"), "id") ?: want
 
-    fun reset() { want = null; epoch++; v = JSONObject(); asked = null; row = null; edit = null; rowId = null; pumping = 0 }
+    fun reset() { want = null; epoch++; v = JSONObject(); asked = null; row = null; edit = null; rowId = null; desk = null; sheet = null; cell = null; pumping = 0 }
 
     /** LLM 頁每次畫之前：今天還沒問過就問（打勾、今天該再寫的跟著換） */
     fun tick() { if (act.signedIn && asked != day()) load() }
@@ -165,8 +172,7 @@ internal class LlmCode(private val act: NookActivity) {
         val box = stack().apply { setPadding(dp(16), dp(8), dp(16), dp(24)) }.also { out = it }
         was = ""
         val work = stack().apply {
-            addView(box(o), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), dp(4), dp(12), 0) })
-            addView(keys(), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+            addView(stack().also { desk = it; answer(o) })
             addView(box)
         }
         fill(o)
@@ -182,6 +188,132 @@ internal class LlmCode(private val act: NookActivity) {
             addView(body, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         }
     }
+
+    /** 用洞作答的那份；整段寫、題目沒有洞是 null */
+    private fun holes(o: JSONObject) = o.optJSONObject("holes")?.takeIf { !it.optBoolean("whole") }
+
+    /** 換題、換作答方式：整塊重放 */
+    private fun answer(o: JSONObject) {
+        val d = desk ?: return
+        d.removeAllViews(); sheet = null; cell = null
+        val h = holes(o)
+        fun LinearLayout.pad(x: View, top: Int) = addView(x, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), dp(top), dp(12), 0) })
+        if (o.optJSONObject("holes") != null) {
+            fun way(name: String, on: Boolean, to: String) = (if (on) act.button(name, true) {} else act.soft(name) { hideKeys(); v = JSONObject(NativeNook.codeDo(to, "")); open()?.let { answer(it); fill(it) } })
+                .apply { isSelected = on; contentDescription = name + if (on) "，現在用這種作答" else "" }
+            d.addView(act.sideRow(listOf(way(o.getJSONObject("holes").optString("way"), h != null, "holes"), way("整段寫", h == null, "whole")), 12, 8), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(6) })
+        }
+        if (h == null) {
+            d.pad(box(o), 4)
+            d.addView(keys(), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+            return
+        }
+        d.pad(stack().also { sheet = it; paint(o) }, 4)
+        val blanks = objs(h.getJSONArray("blanks"))
+        if (h.getJSONArray("lines").length() > 0) return
+        blanks.forEachIndexed { i, b ->
+            val opts = strs(b.optJSONArray("options"))
+            d.pad(text(num(i) + " " + b.optString("hint"), 14f, col(R.color.fg)), 12)
+            if (opts.isEmpty()) {
+                d.pad(typing(i, b.optString("value")), 4)
+                // 符號排在最後一個要打字的那格下面：鍵盤開著也看得到
+                if (i == blanks.indexOfLast { it.getJSONArray("options").length() == 0 }) d.addView(keys(), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+            }
+            else opts.forEach { opt ->
+                val on = opt == b.optString("value")
+                d.pad(choice(opt, on) { put("put:$i", if (on) "" else opt) }, 6)
+            }
+        }
+    }
+
+    private fun num(i: Int) = ('①' + i).toString()
+
+    /** 一格：打的字直接進上面的程式 */
+    private fun typing(i: Int, now: String) = EditText(act).apply {
+        typeface = Typeface.MONOSPACE; textSize = 14f; setTextColor(col(R.color.fg)); isSingleLine = true; minHeight = dp(44)
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        background = act.round(8, act.tone("panel")).apply { setStroke(dp(1), col(R.color.line)) }
+        setPadding(dp(10), dp(8), dp(10), dp(8))
+        contentDescription = "第 ${i + 1} 格"
+        filters = arrayOf(android.text.InputFilter.LengthFilter(200))
+        setText(now)
+        if (cell == null) cell = this
+        setOnFocusChangeListener { x, on -> if (on) cell = x as EditText }
+        addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(t: Editable?) {
+                v = JSONObject(NativeNook.codeDo("put:$i", t.toString()))
+                open()?.let { paint(it); fill(it) }
+            }
+        })
+    }
+
+    /** 選項、可以點的一行：長的左右滑，整塊都點得到（字撐滿：不然右邊空白的點擊被左右滑那層吃掉） */
+    private fun choice(s: String, on: Boolean, tap: () -> Unit) = LinearLayout(act).apply {
+        gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(44); setPadding(dp(10), dp(6), dp(10), dp(6))
+        background = act.round(8, act.tone("panel")).apply { setStroke(dp(if (on) 2 else 1), col(if (on) R.color.accent else R.color.line)) }
+        addView(scrollX(text(s, 13f, col(R.color.fg)).apply { typeface = Typeface.MONOSPACE; setOnClickListener { tap() } }).apply { isFillViewport = true }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        setOnClickListener { tap() }
+        isSelected = on; contentDescription = s.trim() + if (on) "，選了" else ""
+    }
+
+    /** 選一個、排一行：整塊重放（沒有鍵盤要留） */
+    private fun put(what: String, key: String) {
+        v = JSONObject(NativeNook.codeDo(what, key))
+        open()?.let { answer(it); fill(it) }
+    }
+
+    /** 組好的程式：填的字墊色、沒填的寫第幾格，錯的那行標紅。排順序時排好的每行都點得到，下面是還沒排的 */
+    private fun paint(o: JSONObject) {
+        val box = sheet ?: return
+        val h = holes(o) ?: return
+        val bad = o.optInt("line")
+        val vals = objs(h.getJSONArray("blanks")).map { it.optString("value").trim() }
+        val lines = strs(h.getJSONArray("lines"))
+        val order = h.getJSONArray("order").let { a -> (0 until a.length()).map { a.getInt(it) } }
+        val warn = col(R.color.warn)
+        val code = SpannableStringBuilder()
+        objs(h.getJSONArray("pieces")).forEach { p ->
+            val at = p.optInt("hole", -1)
+            if (at < 0) { code.append(p.optString("text")); return@forEach }
+            val from = code.length
+            if (lines.isNotEmpty()) code.append(if (order.isEmpty()) "    …" else order.joinToString("\n") { lines[it] })
+            else code.append(vals[at].ifEmpty { " ${num(at)} " })
+            code.setSpan(BackgroundColorSpan((col(R.color.accent) and 0xFFFFFF) or 0x33000000), from, code.length, 0)
+        }
+        while (code.endsWith("\n")) code.delete(code.length - 1, code.length)
+        val nums = SpannableStringBuilder()
+        var (n, start) = 1 to 0
+        for (i in 0..code.length) if (i == code.length || code[i] == '\n') {
+            val at = nums.length
+            nums.append(n.toString()); if (i < code.length) nums.append('\n')
+            if (n == bad) {
+                nums.setSpan(ForegroundColorSpan(warn), at, nums.length, 0)
+                code.setSpan(BackgroundColorSpan((warn and 0xFFFFFF) or 0x38000000), start, i, 0)
+            }
+            n++; start = i + 1
+        }
+        fun sheetText(s: CharSequence, c: Int) = text("", 13f, c).apply { typeface = Typeface.MONOSPACE; lineHeight = dp(LINE); isFallbackLineSpacing = false; setText(s) }
+        box.removeAllViews()
+        box.addView(LinearLayout(act).apply {
+            background = act.round(8, act.tone("panel")).apply { setStroke(dp(1), col(R.color.line)) }
+            addView(sheetText(nums, col(R.color.muted)).apply { gravity = Gravity.END; setPadding(dp(8), dp(10), dp(6), dp(10)) })
+            addView(scrollX(sheetText(code, col(R.color.fg)).apply { setPadding(dp(4), dp(10), dp(10), dp(10)); contentDescription = "現在的程式：$code" }), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        })
+        if (lines.isEmpty()) return
+        if (order.isNotEmpty()) {
+            box.put(muted("排好的，點一下退回去"), 12)
+            order.forEachIndexed { i, l -> box.put(choice("${i + 1}  ${lines[l]}", true) { put("tap", l.toString()) }, 6) }
+        }
+        val rest = lines.indices.filter { it !in order }
+        if (rest.isNotEmpty()) box.put(muted("還沒排的，點一下接在後面（可能有用不到的）"), 12)
+        rest.forEach { l -> box.put(choice(lines[l], false) { put("tap", l.toString()) }, 6) }
+    }
+
+    /** 錯在第幾行：標在現在用的那種作答上 */
+    private fun mark(o: JSONObject) { if (holes(o) != null) paint(o) else edit?.text?.let { numbers(it, o.optInt("line")) } }
 
     /** 長的一行左右捲，不折行 */
     // 程式不折行；右邊淡出，看得出還有字可以滑
@@ -245,11 +377,11 @@ internal class LlmCode(private val act: NookActivity) {
         }
     }
 
-    /** 框下面那排：Tab 縮四格，其他放進游標那裡 */
+    /** 框下面那排：Tab 縮四格（填一格時用不到），其他放進游標那裡 */
     private fun keys(): View = act.sideRow(listOf("Tab" to "    ", ":" to ":", "(" to "(", ")" to ")", "[" to "[", "]" to "]",
-        "=" to "=", "_" to "_", "\"" to "\"", "#" to "#", "+" to "+", "*" to "*").map { (k, s) ->
+        "=" to "=", "_" to "_", "\"" to "\"", "#" to "#", "+" to "+", "-" to "-", "*" to "*", "/" to "/", "." to ".", "," to ",", "<" to "<", ">" to ">").filter { sheet == null || it.first !in listOf("Tab", ":", "#") }.map { (k, s) ->
         act.soft(k) {
-            val e = edit ?: return@soft
+            val e = (if (sheet != null) cell else edit) ?: return@soft
             val (a, b) = minOf(e.selectionStart, e.selectionEnd).coerceAtLeast(0) to maxOf(e.selectionStart, e.selectionEnd).coerceAtLeast(0)
             e.text.replace(a, b, s)
             if (!e.hasFocus()) e.requestFocus()
@@ -293,23 +425,27 @@ internal class LlmCode(private val act: NookActivity) {
         fill(o)
     }
 
-    private fun hideKeys() { edit?.let { act.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0) } }
+    private fun hideKeys() { (if (sheet != null) cell else edit)?.let { act.getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0) } }
 
     private fun tap(what: String) {
         v = JSONObject(NativeNook.codeDo(what, ""))
         if (what == "stop") pumping = 0
         val o = open() ?: return act.render()
-        if (what == "reset") edit?.setText(o.optString("code"))
+        if (what == "reset") { if (holes(o) != null) answer(o) else edit?.setText(o.optString("code")) }
         if (what == "run" || what == "submit") hideKeys()
-        edit?.text?.let { numbers(it, o.optInt("line")) }
+        mark(o)
         fill(o)
+        if (what == "run" || what == "submit") peek()
     }
+
+    /** 送出、跑完：那句話和前幾個檢查捲進畫面（排順序時鈕在很下面） */
+    private fun peek() { out?.let { b -> b.post { b.requestRectangleOnScreen(android.graphics.Rect(0, 0, b.width, minOf(b.height, dp(260)))) } } }
 
     /** 試跑、送出、不等了、重來；一句結論、每個檢查、他 print 的 */
     private fun fill(o: JSONObject) {
         val box = out ?: return
         // 框裡的字不算：打字不重排這塊
-        val now = JSONObject(o.toString()).apply { remove("code") }.toString()
+        val now = JSONObject(o.toString()).apply { remove("code"); remove("holes") }.toString()
         if (now == was) return pump()
         was = now
         box.removeAllViews()
@@ -370,8 +506,9 @@ internal class LlmCode(private val act: NookActivity) {
                 v = JSONObject(NativeNook.codeView())
                 val o = open() ?: return@post drawNow()
                 if (out?.isAttachedToWindow != true) return@post drawNow()
-                edit?.text?.let { numbers(it, o.optInt("line")) }
+                mark(o)
                 fill(o)
+                if (str(o, "busy") == null) peek()
             }
         }
     }

@@ -61,9 +61,6 @@ pub enum Hers {
 pub enum Event {
     /// 他開口了（她沒在念）
     Talk,
-    /// 舊的（先小聲、還回去），不會再有；兩個 App 都不寫這兩個名字了就刪
-    Duck,
-    Back,
     /// 她在念，有人講話：停下來。不是他在講的，聽寫回來由 App 接著念
     Cut,
     /// 第幾次的聲音要送去聽寫（[`Chat::take`]），結果用 [`Chat::settled`] 問算不算
@@ -498,16 +495,6 @@ impl Live {
         c.lasting = true;
         c.slips = slips.clone();
         Live(Mutex::new(Some(c)))
-    }
-
-    /// 舊的：沒帶 [`Slips`]，重開就從頭數。兩個 App 都換成 [`Live::open`] 就和 [`Live::deafened`] 一起刪
-    pub fn lasting(barge: bool) -> Self {
-        Live::open(barge, &Slips::default())
-    }
-
-    /// 舊的，改看 [`Slips::note`]
-    pub fn deafened(&self) -> bool {
-        self.with(|c| c.slips.deaf()).unwrap_or(false)
     }
 
     /// 回音消除還在學（剛開始念的那幾秒）：先照她念完才聽，學會了再給 `false`
@@ -948,7 +935,7 @@ mod tests {
         assert!(slips.deaf());
     }
 
-    // mutation：Live::lasting 不收 slips → 重開麥克風就歸零；ROUNDS 不看 → 第三回還恢復
+    // mutation：Live::open 不收 slips → 重開麥克風就歸零；ROUNDS 不看 → 第三回還恢復
     #[test]
     fn 停錯幾次跟著整次聊天_麥克風重開不歸零_三回就整次不聽() {
         let slips = Slips::default();

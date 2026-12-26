@@ -353,8 +353,13 @@ impl Root {
                 .child(small("範例"))
                 .children(q.examples.iter().map(|e| {
                     (div().flex().flex_wrap().gap_x(px(8.)))
-                        .child(mono(e.call.clone(), cx))
-                        .child(mono(format!("→ {}", e.want), cx).text_color(rgb(t.muted)))
+                        // 比欄寬長的要折行，不是切掉
+                        .child(mono(e.call.clone(), cx).max_w_full())
+                        .child(
+                            mono(format!("→ {}", e.want), cx)
+                                .max_w_full()
+                                .text_color(rgb(t.muted)),
+                        )
                 }))
         });
         let tests = (!q.tests.is_empty()).then(|| {

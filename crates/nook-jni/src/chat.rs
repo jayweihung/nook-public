@@ -167,8 +167,6 @@ fn act(a: Act, t: &Turns) -> Value {
         Act::Say(s) => json!({ "k": "say", "text": s, "over": t.cuts(), "held": t.holds() }),
         Act::Note(s) => json!({ "k": "note", "text": s }),
         Act::End(s) => json!({ "k": "end", "text": s }),
-        // 沒列到的（舊的小聲、放大）不用做事
-        _ => json!({ "k": "none" }),
     }
 }
 

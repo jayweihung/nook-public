@@ -174,8 +174,18 @@ impl Root {
 
     /// 開麥克風
     fn chat_mic(&self, w: With, slips: &Slips) -> Talk {
-        let her = self.chat_speaker(w);
-        Talk::lasting(her.filter(|_| voice::can_barge()), slips)
+        Talk::lasting(over(voice::can_barge(), self.chat_speaker(w)), slips)
+    }
+
+    /// 測試用：一直聊時現在開口插不插得進去、她是不是停著（變了就印，見 [`trace`]）
+    pub(super) fn trace_barge(&self, w: With) -> String {
+        let Some(c) = self.chat_with(w) else {
+            return String::new();
+        };
+        let can = c.mic.as_ref().is_some_and(Talk::barge);
+        let held = self.chat_speaker(w).is_some_and(Speaker::paused);
+        let on = self.chat_hers(w) == Hers::Speaking;
+        format!("插話 {} 能={can} 停={held} 在念={on}", w.she())
     }
 
     /// 開始跟這一位說話（按說話鍵、一直聊）：跟另一位聊的結束、正在錄的不要，一句話不會送給兩個人
@@ -773,6 +783,11 @@ impl Root {
     }
 }
 
+/// 她在念時也聽的才把喇叭給麥克風那邊；這台還沒開就不給，她念完才聽
+fn over(can: bool, her: Option<&Speaker>) -> Option<&Speaker> {
+    her.filter(|_| can)
+}
+
 /// 念到第 `at` 句：那句和前一句
 pub(crate) fn last_two(script: &[String], at: usize) -> String {
     let at = at.min(script.len());
@@ -819,6 +834,15 @@ pub(crate) fn composer_go(id: &'static str, send: bool, w: With) -> Button {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // mutation：over 不看 can → 沒量過的系統也邊念邊聽，會被自己的聲音打斷
+    #[test]
+    fn 沒開插話的系統不把喇叭給麥克風() {
+        let her = Speaker::new(Box::new(|_, _| Err(None)), true);
+        assert!(over(false, Some(&her)).is_none());
+        assert!(over(true, Some(&her)).is_some());
+        assert_eq!(voice::can_barge(), cfg!(target_os = "macos"));
+    }
 
     #[test]
     fn 她剛念的兩句() {

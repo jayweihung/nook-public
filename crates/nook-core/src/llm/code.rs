@@ -7,6 +7,7 @@
 //! 他寫的字存在這台（[`save`]、[`saved`]，登出時跟 eda 資料夾一起刪），不寫進 log。[`Code::tell`] 只講題目和結果；
 //! 他開著這一題問 Natasha 的那一次，才另外帶上框裡的字（[`crate::natasha::ChipAt::writing`]）。
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +17,7 @@ use serde_json::Value;
 
 use crate::api::{check_detail, lenient, lenient_one, ApiError, Client, Result};
 use crate::eda::{error_text, log_text, safe_name, Worker};
+use crate::llm::parts::{Fill, Kept, Parts};
 use crate::write::check;
 
 pub const FLOW: &str = "code";
@@ -53,6 +55,9 @@ pub struct Problem {
     pub ban: Vec<String>,
     /// 一個探針最多跑幾秒
     pub time_s: u32,
+    /// 填空、選行、排順序；沒有就只能整段寫
+    #[serde(deserialize_with = "lenient_one")]
+    pub parts: Option<Parts>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -260,6 +265,26 @@ pub fn save(dir: &Path, id: &str, code: &str) {
     let _ = std::fs::write(p, code);
 }
 
+/// 填空那份跟整段寫的分開存：`<題號>.json`
+fn fill_path(dir: &Path, id: &str) -> Option<PathBuf> {
+    keep_path(dir, id).map(|p| p.with_extension("json"))
+}
+
+/// 他上次在這題填到哪；沒填過、讀不懂是 None
+pub fn saved_fill(dir: &Path, id: &str) -> Option<Kept> {
+    serde_json::from_slice(&std::fs::read(fill_path(dir, id)?).ok()?).ok()
+}
+
+pub fn save_fill(dir: &Path, id: &str, kept: &Kept) {
+    let (Some(p), Ok(s)) = (fill_path(dir, id), serde_json::to_vec(kept)) else {
+        return;
+    };
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(p, s);
+}
+
 /// 要做的一步（連網，交給 [`Client::code_step`]）
 #[derive(Clone, Debug, PartialEq)]
 pub struct Want {
@@ -328,6 +353,10 @@ pub struct View {
 pub struct Code {
     pub problem: Problem,
     code: String,
+    /// 題目挖好洞的那種作答；None 是只能整段寫（題目沒有洞，或沒叫 [`Code::holes`]）
+    fill: Option<Fill>,
+    /// 有洞的題他切到整段寫
+    whole: bool,
     done: Option<(String, Box<Got>)>,
     live: Option<Live>,
     bad: Option<String>,
@@ -342,12 +371,23 @@ impl Code {
         Code {
             problem,
             code,
+            fill: None,
+            whole: false,
             done: None,
             live: None,
             bad: None,
             turn: 0,
             asking: false,
         }
+    }
+
+    /// 開洞那種作答（手機用）：題目沒給、對不上就不開。沒填過、可是整段寫過的（`wrote`），先停在整段寫
+    pub fn holes(mut self, kept: Option<Kept>, wrote: bool) -> Code {
+        if let Some(p) = self.problem.parts.as_ref().filter(|p| p.ok()) {
+            self.whole = kept.as_ref().map_or(wrote, |k| k.whole);
+            self.fill = Some(Fill::new(p, &kept.unwrap_or_default()));
+        }
+        self
     }
 
     pub fn id(&self) -> &str {
@@ -359,8 +399,67 @@ impl Code {
         format!("{}.py", self.id())
     }
 
+    /// 整段寫的那份
     pub fn code(&self) -> &str {
         &self.code
+    }
+
+    /// 現在用洞作答：題目的洞、他填的
+    pub fn filling(&self) -> Option<(&Parts, &Fill)> {
+        (self.problem.parts.as_ref().zip(self.fill.as_ref())).filter(|_| !self.whole)
+    }
+
+    /// 這題兩種都行（畫面上才有得切）
+    pub fn two_ways(&self) -> bool {
+        self.fill.is_some()
+    }
+
+    /// 用洞的那種作答叫什麼（切換鈕上的字）
+    pub fn way(&self) -> &'static str {
+        match &self.problem.parts {
+            Some(p) if p.ordering() => "排順序",
+            Some(p) if p.blanks.iter().all(|b| !b.options.is_empty()) => "選一個",
+            _ => "填空",
+        }
+    }
+
+    /// 要送出去的那份：用洞的是組好的程式
+    pub fn program(&self) -> Cow<'_, str> {
+        match self.filling() {
+            Some((p, f)) => f.program(p).into(),
+            None => Cow::Borrowed(&self.code),
+        }
+    }
+
+    /// 切到整段寫、切回來：兩份各自留著
+    pub fn write_whole(&mut self, on: bool) {
+        if self.two_ways() && self.whole != on {
+            self.whole = on;
+            self.bad = None;
+        }
+    }
+
+    /// 填一格、選一個
+    pub fn put(&mut self, blank: usize, s: &str) {
+        self.fill_in(|p, f| f.put(p, blank, s));
+    }
+
+    /// 排順序：點一行
+    pub fn tap(&mut self, line: usize) {
+        self.fill_in(|p, f| f.tap(p, line));
+    }
+
+    fn fill_in(&mut self, act: impl FnOnce(&Parts, &mut Fill)) {
+        if let (Some(p), Some(f), false) = (&self.problem.parts, &mut self.fill, self.whole) {
+            act(p, f);
+            self.bad = None;
+        }
+    }
+
+    /// 要存在這台的填空那份；題目沒有洞是 None
+    pub fn kept(&self) -> Option<Kept> {
+        let (p, f) = self.problem.parts.as_ref().zip(self.fill.as_ref())?;
+        Some(f.keep(p, self.whole))
     }
 
     /// 打了字：換成新的；送不出去的那句是講舊的，收掉
@@ -371,8 +470,11 @@ impl Code {
         }
     }
 
-    /// 「重來」：放回起頭
+    /// 「重來」：放回起頭；用洞的是清空格子，整段寫的不動
     pub fn reset(&mut self) {
+        if self.filling().is_some() {
+            return self.fill_in(|_, f| f.clear());
+        }
         let stub = self.problem.stub.clone();
         self.edit(&stub);
     }
@@ -382,7 +484,9 @@ impl Code {
         if self.live.is_some() {
             return false;
         }
-        if let Err(e) = check(&self.code) {
+        let missing = self.filling().and_then(|(p, f)| f.missing(p));
+        let code = self.program().into_owned();
+        if let Some(e) = missing.or_else(|| check(&code).err()) {
             self.bad = Some(e);
             return false;
         }
@@ -391,7 +495,7 @@ impl Code {
         self.asking = false;
         self.live = Some(Live {
             id: None,
-            code: self.code.clone(),
+            code,
             mode,
             status: String::new(),
             worker: Worker::default(),
@@ -499,10 +603,16 @@ impl Code {
             checks: vec![],
             line: None,
             stdout: String::new(),
-            moved: self.code != self.problem.stub,
+            moved: match self.filling() {
+                Some((_, f)) => !f.is_empty(),
+                None => self.code != self.problem.stub,
+            },
         };
+        if let Some(m) = self.filling().and_then(|(p, f)| f.missing(p)) {
+            v.say = m;
+        }
         if let Some((code, r)) = &self.done {
-            v.stale = *code != self.code;
+            v.stale = *code != self.program();
             (v.tone, v.say) = verdict(r);
             if let Some(j) = &r.result {
                 v.checks = j.checks.clone();
@@ -528,6 +638,14 @@ impl Code {
         }
         if !p.signature.is_empty() {
             out.push(format!("要寫的函式：{}", p.signature));
+        }
+        if let Some((p, _)) = self.filling() {
+            let how = if p.ordering() {
+                "把打散的行排成順序"
+            } else {
+                "填空，___ 是還沒填的"
+            };
+            out.push(format!("作答方式：{how}"));
         }
         out.push(format!("現在：{}", self.view().say));
         crate::natasha::fold(out)
@@ -591,6 +709,80 @@ pub fn clean(mut b: Board) -> Board {
 mod tests {
     use super::*;
     use crate::api::tests::{client, reply, serve_many};
+
+    // mutation：program 不看 filling → 送的是起頭；write_whole 清掉格子 → 切回來變空的；view 不比 program → stale 不會變
+    #[test]
+    fn 用洞作答_送的是組好的程式_切到整段寫各留各的() {
+        use crate::llm::parts::tests::{blanks, order};
+        let p = Problem {
+            id: "M03".into(),
+            title: "softmax".into(),
+            stub: "def softmax(x):\n    ...\n".into(),
+            parts: Some(blanks()),
+            ..Default::default()
+        };
+        assert!(
+            !Code::new(p.clone(), None).two_ways(),
+            "沒開的（電腦版）照舊"
+        );
+        let mut c = Code::new(p.clone(), None).holes(None, false);
+        assert!(c.two_ways() && c.filling().is_some());
+        assert_eq!(c.view().say, "還有 2 格沒填");
+        assert!(!c.send(Mode::Run));
+        assert_eq!((c.view().tone, c.view().moved), (Tone::Bad, false));
+        c.put(0, "x - x.max()");
+        c.put(1, "e");
+        assert!(c.view().moved && c.view().tone == Tone::Calm);
+        let full = "def softmax(x):\n    z = x - x.max()\n    return e\n";
+        assert_eq!(c.program(), full);
+        assert!(c.send(Mode::Submit));
+        let (w, _) = c.ask().unwrap();
+        assert!(matches!(&w.what, What::Send(id, s, _) if id == "M03" && s == full));
+        let r = got(
+            serde_json::json!({"id": "r", "status": "done", "result": {"ok": false, "verdict": "錯", "line": 3}}),
+        );
+        assert_eq!(c.got(&w, Ok(r)), Some(Mode::Submit));
+        assert_eq!((c.view().line, c.view().stale), (Some(3), false));
+        assert!(c.tell().iter().any(|s| s.starts_with("作答方式：填空")));
+        // 整段寫的是另一份：結果是照格子那份跑的，標成舊的
+        c.write_whole(true);
+        assert_eq!(c.program(), p.stub.as_str());
+        assert!(c.view().stale && !c.view().moved);
+        c.put(0, "切走時不收");
+        c.edit("def softmax(x):\n    return x\n");
+        let dir = std::env::temp_dir().join(format!("nook-holes-{}", std::process::id()));
+        save_fill(&dir, "M03", &c.kept().unwrap());
+        save_fill(&dir, "../x", &c.kept().unwrap());
+        c.write_whole(false);
+        assert_eq!(c.program(), full);
+        c.reset();
+        assert!(!c.view().moved);
+        assert_eq!(c.code(), "def softmax(x):\n    return x\n", "重來只清格子");
+        // 再開：停在上次那種，格子都在
+        let mut c = Code::new(p.clone(), None).holes(saved_fill(&dir, "M03"), true);
+        assert!(c.filling().is_none());
+        c.write_whole(false);
+        assert_eq!(c.program(), full);
+        assert!(saved_fill(&dir, "M01").is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+        // 整段寫過、沒填過的先停在整段寫；洞對不上的題目照舊
+        assert!(Code::new(p.clone(), Some("x".into()))
+            .holes(None, true)
+            .filling()
+            .is_none());
+        let mut bad = p.clone();
+        bad.parts.as_mut().unwrap().template = "沒有洞".into();
+        assert!(!Code::new(bad, None).holes(None, false).two_ways());
+        let ord = Problem {
+            parts: Some(order()),
+            ..p
+        };
+        let mut c = Code::new(ord, None).holes(None, false);
+        assert!(!c.send(Mode::Run));
+        assert_eq!(c.way(), "排順序");
+        c.tap(1);
+        assert!(c.send(Mode::Run));
+    }
 
     const STUB: &str = "def dot(a, b):\n    total = 0.0\n    ...\n    return total\n";
     const MINE: &str = "def dot(a, b):\n    return sum(x * y for x, y in zip(a, b))  # 祕密\n";

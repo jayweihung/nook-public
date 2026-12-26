@@ -22,9 +22,6 @@ pub enum Act {
     Hold,
     /// 從停的地方接著念
     GoOn,
-    /// 舊的，不會再有，同 [`Event::Duck`]、[`Event::Back`]
-    Low,
-    Loud,
     /// 他蓋過她講：停在這裡
     Cut,
     /// 第幾次的聲音拿去聽寫（[`crate::live::Live::say`]），結果交回 [`Turns::got`]
@@ -66,8 +63,6 @@ impl Turns {
                 self.held = true;
                 Act::Hold
             }
-            Event::Duck => Act::Low,
-            Event::Back => Act::Loud,
             Event::Cut => {
                 self.held = true;
                 Act::Cut
@@ -181,8 +176,6 @@ pub fn code(h: Option<Heard>) -> i64 {
     let (kind, n) = match h.event {
         None => (0, 0),
         Some(Event::Talk) => (1, 0),
-        Some(Event::Duck) => (2, 0),
-        Some(Event::Back) => (3, 0),
         Some(Event::Cut) => (4, 0),
         Some(Event::Send(n)) => (5, n),
         Some(Event::Idle) => (6, 0),

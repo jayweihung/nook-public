@@ -13,6 +13,7 @@ use jni::JNIEnv;
 use nook_core::api::ApiError;
 use nook_core::eda::error_text;
 use nook_core::llm::code::{self as cd, Board, Code, Mark, Mode, Tone};
+use nook_core::llm::parts::Piece;
 use nook_core::natasha::ChipAt;
 use serde_json::{json, Value};
 
@@ -48,7 +49,7 @@ pub(crate) fn seen(full: bool) -> Option<(ChipAt, Vec<String>)> {
     let c = g.now.as_ref().filter(|_| g.on)?;
     let (design, file) = (nook_core::journey::LLM.to_owned(), c.file());
     let at = if full {
-        ChipAt::writing(design, file, c.code())
+        ChipAt::writing(design, file, &c.program())
     } else {
         ChipAt {
             design,
@@ -63,7 +64,7 @@ pub(crate) fn seen(full: bool) -> Option<(ChipAt, Vec<String>)> {
 pub(crate) fn hint() -> Option<&'static str> {
     let g = lock(&CODE);
     let c = g.now.as_ref().filter(|_| g.on)?;
-    nook_core::natasha::writing_hint(c.code())
+    nook_core::natasha::writing_hint(&c.program())
 }
 
 fn tone(t: Tone) -> &'static str {
@@ -91,6 +92,25 @@ fn mode(m: Mode) -> &'static str {
     }
 }
 
+/// 填空、選行、排順序那塊；題目沒有就是 null。`pieces` 照順序：照抄的字、第幾個洞
+fn holes_json(c: &Code) -> Option<Value> {
+    if !c.two_ways() {
+        return None;
+    }
+    let Some((p, f)) = c.filling() else {
+        return Some(json!({"whole": true, "way": c.way()}));
+    };
+    Some(json!({
+        "whole": false, "way": c.way(),
+        "pieces": p.pieces().iter().map(|x| match x {
+            Piece::Text(s) => json!({"text": s}),
+            Piece::Hole(i) => json!({"hole": i}),
+        }).collect::<Vec<_>>(),
+        "blanks": p.blanks.iter().zip(f.blanks()).map(|(b, s)| json!({"hint": b.hint, "options": b.options, "value": s})).collect::<Vec<_>>(),
+        "lines": p.lines, "order": f.order(),
+    }))
+}
+
 /// 開著的那題（欄位見 NativeNook.codeView）
 fn open_json(c: &Code) -> Value {
     let p = &c.problem;
@@ -102,7 +122,7 @@ fn open_json(c: &Code) -> Value {
         "tests": p.tests, "connects": p.connects,
         "limits": format!("{}。最多 {} 行、{} KB。寫到一半的存在這台，問 Natasha 時會帶給她看。",
             p.rules(), nook_core::write::MAX_LINES, nook_core::write::MAX_BYTES / 1024),
-        "code": c.code(),
+        "code": c.code(), "holes": holes_json(c),
         "tone": tone(v.tone), "say": v.say, "busy": v.busy.map(mode), "stale": v.stale, "moved": v.moved,
         "line": v.line, "stdout": v.stdout,
         "checks": v.checks.iter().map(|k| {
@@ -156,7 +176,8 @@ fn took(g: &mut Seat, got: Result<Board, ApiError>) {
     }
 }
 
-/// 不連網的操作：open（key 那題）、close（回全圖，寫的留著）、reset（放回起頭）、run、submit、stop（不等了）
+/// 不連網的操作：open（key 那題）、close（回全圖，寫的留著）、reset（放回起頭）、
+/// whole／holes（整段寫、用洞作答）、put:第幾格（key 是填的）、tap（排順序，key 是第幾行）、run、submit、stop（不等了）
 fn act(what: &str, key: &str) -> Value {
     let mut g = lock(&CODE);
     let g = &mut *g;
@@ -166,8 +187,11 @@ fn act(what: &str, key: &str) -> Value {
                 let Some(p) = g.board.as_ref().and_then(|b| b.problem(key)).cloned() else {
                     return view_of(g);
                 };
-                let kept = crate::chip::dir().and_then(|d| cd::saved(d, key));
-                g.now = Some(Code::new(p, kept));
+                let dir = crate::chip::dir();
+                let kept = dir.and_then(|d| cd::saved(d, key));
+                let fill = dir.and_then(|d| cd::saved_fill(d, key));
+                let wrote = kept.as_ref().is_some_and(|k| *k != p.stub);
+                g.now = Some(Code::new(p, kept).holes(fill, wrote));
             }
             g.on = true;
         }
@@ -175,6 +199,24 @@ fn act(what: &str, key: &str) -> Value {
         "reset" => {
             if let Some(c) = &mut g.now {
                 c.reset();
+                keep(c);
+            }
+        }
+        "whole" | "holes" => {
+            if let Some(c) = &mut g.now {
+                c.write_whole(what == "whole");
+                keep(c);
+            }
+        }
+        "tap" => {
+            if let (Some(c), Ok(line)) = (&mut g.now, key.parse()) {
+                c.tap(line);
+                keep(c);
+            }
+        }
+        _ if what.starts_with("put:") => {
+            if let (Some(c), Ok(blank)) = (&mut g.now, what["put:".len()..].parse()) {
+                c.put(blank, key);
                 keep(c);
             }
         }
@@ -204,6 +246,9 @@ fn act(what: &str, key: &str) -> Value {
 fn keep(c: &Code) {
     if let Some(d) = crate::chip::dir() {
         cd::save(d, c.id(), c.code());
+        if let Some(k) = c.kept() {
+            cd::save_fill(d, c.id(), &k);
+        }
     }
 }
 
@@ -325,6 +370,53 @@ mod tests {
             "progress": {"passed": {}, "again": [], "tried": {"M01": 1}},
         }))
         .unwrap()
+    }
+
+    // mutation：open 不讀存的格子 → 換帳號再開是空的；put 沒存 → 同上；seen 帶整段寫那份 → 沒有 x.max()
+    #[test]
+    fn 用洞作答_填的存在這台_問_natasha_帶組好的那份() {
+        let _g = crate::test_global();
+        crate::test_cache();
+        forget();
+        let b: Board = serde_json::from_value(json!({"problems": [
+            {"id": "H01", "title": "softmax", "stub": "def softmax(x):\n    ...\n", "parts": {
+                "template": "def softmax(x):\n    z = ⟦1⟧\n    return ⟦2⟧\n",
+                "blanks": [{"hint": "先減"}, {"hint": "除以總和", "options": ["e / e.sum()", "e"]}]}},
+            {"id": "H02", "title": "排", "stub": "", "parts": {"template": "def f():\n⟦1⟧\n", "lines": ["    b", "    a"]}},
+        ]}))
+        .unwrap();
+        took(&mut lock(&CODE), Ok(b.clone()));
+        let v = act("open", "H01");
+        let h = &v["open"]["holes"];
+        assert_eq!(h["whole"], false, "{v}");
+        assert_eq!(h["pieces"][1], json!({"hole": 0}));
+        assert_eq!(v["open"]["say"], "還有 2 格沒填");
+        act("put:0", "x - x.max()");
+        act("put:1", "e / e.sum()");
+        act("put:x", "壞的");
+        let (at, _) = seen(true).unwrap();
+        assert!(at
+            .text
+            .unwrap()
+            .contains("z = x - x.max()\n    return e / e.sum()"));
+        assert_eq!(
+            act("whole", "")["open"]["holes"],
+            json!({"whole": true, "way": "填空"})
+        );
+        act("holes", "");
+        forget();
+        took(&mut lock(&CODE), Ok(b.clone()));
+        let v = act("open", "H01");
+        assert_eq!(
+            v["open"]["holes"]["blanks"][1]["value"], "e / e.sum()",
+            "{v}"
+        );
+        let v = act("open", "H02");
+        assert_eq!(v["open"]["holes"]["lines"][1], "    a");
+        act("tap", "1");
+        assert_eq!(act("tap", "0")["open"]["holes"]["order"], json!([1, 0]));
+        assert_eq!(act("reset", "")["open"]["moved"], false);
+        forget();
     }
 
     // mutation：關起來不收 → open 不是 null；seen 帶字 → 找得到「祕密」；edit 不存 → 重開不是 MINE

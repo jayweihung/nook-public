@@ -11,6 +11,7 @@ mod desk;
 pub mod map;
 /// 跑自己的模型：選檔讀進來、生成、每一步拆開看，畫面要的字和數都在這裡（電腦、手機同一份）
 pub mod own;
+pub mod parts;
 /// 跑自己訓練的模型：讀 safetensors、前向、取樣、拆開看
 pub mod run;
 /// 送去訓練：設計台的設定送到家裡的訓練機，看進度、取消、練好的拿來寫字
