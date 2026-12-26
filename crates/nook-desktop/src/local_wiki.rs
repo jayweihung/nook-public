@@ -16,8 +16,8 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
-    div, prelude::*, rgb, AnyElement, ClipboardItem, Context, Entity, EventEmitter, FontWeight,
-    PathPromptOptions, ScrollHandle, SharedString, Subscription, Task, Window,
+    div, prelude::*, rgb, AnyElement, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    FontWeight, PathPromptOptions, ScrollHandle, SharedString, Subscription, Task, Window,
 };
 use nook_core::wiki::{self, Node};
 use nook_core::wiki_read;
@@ -30,6 +30,7 @@ use nook_local::{Found, Index, Vault};
 use crate::local_src::Src;
 use crate::settings::{card, row};
 use crate::theme::{self, px, tx, Tokens};
+use crate::wiki::find;
 use crate::wiki::peek::Peeks;
 use crate::wiki::tall::Tall;
 use crate::wiki::{
@@ -103,6 +104,11 @@ pub(crate) struct LocalWiki {
     charts: crate::chart::Charts,
     scroll: ScrollHandle,
     tall: Tall,
+    find: Option<Entity<find::FindBar>>,
+    /// 從搜尋結果點進來：頁到了直接找搜的那個字
+    find_seed: Option<(String, SharedString)>,
+    /// 關掉找字時焦點還給 Root（翻頁鍵、⌘F 在那裡收）
+    focus: FocusHandle,
     scale: u32,
     /// 換頁、換資料夾、搜尋加一：慢回來的舊結果不蓋新的
     seq: u64,
@@ -131,7 +137,7 @@ impl Tree for LocalWiki {
 }
 
 impl LocalWiki {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(focus: FocusHandle, cx: &mut Context<Self>) -> Self {
         let tick = cx.spawn(async move |this, cx| loop {
             cx.background_executor().timer(EVERY).await;
             let again = this.update(cx, |v: &mut Self, cx| {
@@ -163,6 +169,9 @@ impl LocalWiki {
             charts: Default::default(),
             scroll: ScrollHandle::new(),
             tall: Tall::default(),
+            find: None,
+            find_seed: None,
+            focus,
             scale: load_scale(),
             seq: 0,
             nav: 0,
@@ -345,6 +354,9 @@ impl LocalWiki {
                             me.open.insert(p.slug.clone());
                             me.scroll.set_offset(Default::default());
                         }
+                        if me.page.as_ref().is_none_or(|o| o.slug != p.slug) {
+                            me.tall.find_close();
+                        }
                         me.tall.set(&p.sections);
                         me.page = Some(p);
                     }
@@ -523,6 +535,26 @@ impl LocalWiki {
             cx.notify();
         }
         took
+    }
+
+    /// ⌘F、⌘G：找開著的這頁（Root 收到再轉來）
+    pub(crate) fn find_key(
+        &mut self,
+        key: find::Key,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.page.is_none() || self.hits.is_some() || self.src.is_some() {
+            return false;
+        }
+        find::on_key(
+            key,
+            &mut self.find,
+            (&self.tall, &self.scroll),
+            &self.focus,
+            window,
+            cx,
+        )
     }
 
     // ---- 資料夾和來源 ----
@@ -1145,7 +1177,7 @@ impl LocalWiki {
                     .child(format!("「{q}」{} 筆", hits.len())),
             )
             .children(hits.iter().enumerate().map(|(i, h)| {
-                let slug = h.slug.clone();
+                let (slug, asked) = (h.slug.clone(), q.clone());
                 ui::row(("local-hit", i), t)
                     .cursor_pointer()
                     .child(
@@ -1155,7 +1187,10 @@ impl LocalWiki {
                             .child(h.title.clone()),
                     )
                     .child(ui::hit_snippet(&h.snippet, self.hits_w.get(), f32::MAX, t))
-                    .on_click(cx.listener(move |me, _, _, cx| me.show(slug.clone(), true, cx)))
+                    .on_click(cx.listener(move |me, _, _, cx| {
+                        me.show(slug.clone(), true, cx);
+                        me.find_seed = Some((slug.clone(), asked.clone()));
+                    }))
             }))
             .into_any_element()
     }
@@ -1200,6 +1235,11 @@ impl Render for LocalWiki {
                 .child(self.blank(t, cx));
         }
         let bar = self.bar(t, window, cx);
+        let here = self.hits.is_none().then_some(self.page.as_ref()).flatten();
+        let here = here.map(|p| p.slug.clone());
+        if let Some((_, q)) = self.find_seed.take_if(|(s, _)| Some(&*s) == here.as_ref()) {
+            find::seed(&mut self.find, &self.tall, &q, &self.focus, window, cx);
+        }
         let (body, contents) = match (&self.hits, &self.page) {
             _ if self.src.is_some() => (
                 self.src
@@ -1209,7 +1249,13 @@ impl Render for LocalWiki {
             ),
             (Some((q, hits)), _) => (self.hits_view(q, hits, t, cx), None),
             (None, Some(p)) => (
-                self.page_view(p, t, cx),
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .children(find::row(&self.find, &self.tall))
+                    .child(div().flex_1().min_h_0().child(self.page_view(p, t, cx)))
+                    .into_any_element(),
                 (!split::folded(split::WIKI_TOC))
                     .then(|| toc(&p.sections, t, cx))
                     .flatten(),
@@ -1329,7 +1375,8 @@ impl Root {
         if let Some((v, _)) = &self.local.view {
             return v.clone();
         }
-        let v = cx.new(LocalWiki::new);
+        let focus = self.focus.clone();
+        let v = cx.new(|cx| LocalWiki::new(focus, cx));
         let subs = [
             cx.observe(&v, |_, _, cx| cx.notify()),
             cx.subscribe(&v, |r, _, _: &Open, cx| {

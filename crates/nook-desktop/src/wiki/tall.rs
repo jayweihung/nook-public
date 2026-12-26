@@ -12,11 +12,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::base::{input::SelectAll, ElementExt as _};
-use gpui_kit::component::text::{TableData, TextView, TextViewState, TextViewStyle};
-use gpui_kit::{
-    div, point, prelude::*, rgb, size, AnyElement, App, AvailableSpace, Entity, ImageSource,
-    Pixels, ScrollHandle, SharedString, WeakEntity, Window,
+use gpui_kit::component::text::{
+    RangeHighlight, TableData, TextView, TextViewState, TextViewStyle,
 };
+use gpui_kit::{
+    div, point, prelude::*, rgb, size, AnyElement, App, AvailableSpace, Entity, EntityId, Hsla,
+    ImageSource, Pixels, ScrollHandle, SharedString, WeakEntity, Window,
+};
+use nook_core::find;
 use nook_core::math::MATH_URL;
 use nook_core::wiki;
 
@@ -24,6 +27,7 @@ use super::peek::Peeks;
 use super::{page_style, Maths, PARAGRAPH_GAP};
 use crate::bigfig::BigFig;
 use crate::theme::{px, tx, Tokens};
+use crate::ui::tint;
 
 /// 還沒畫過的圖先當這麼高
 const CHART_H: f32 = 320.;
@@ -57,6 +61,48 @@ struct Chunk {
     real: bool,
     guess: Pixels,
     text: Option<WeakEntity<TextViewState>>,
+    /// 畫出來的字（找字用）；找過一次就留著
+    plain: Option<SharedString>,
+    /// 大塊在背景解析，還沒好的先抓著（只有找字時）
+    wait: Option<Entity<TextViewState>>,
+    /// 標過第幾次的找字結果、標在哪個 TextView（捲遠了會換一個新的）
+    marked: Option<(usize, EntityId)>,
+}
+
+/// 頁裡找字：打的字、每一處在第幾塊的哪裡、目前第幾處
+#[derive(Default)]
+struct Find {
+    q: String,
+    hits: Vec<(usize, Range<usize>)>,
+    at: usize,
+    /// 從哪裡往下找：打開時畫面最上面那塊，換過就是那一處
+    from: (usize, usize),
+    /// 結果或目前第幾處變了就加一，畫面上的塊照著重標
+    rev: usize,
+    /// 要重找：換了字、換了頁、還有大塊沒解析好
+    dirty: bool,
+    /// 捲到目前那一處
+    go: bool,
+    /// 同一頁重讀（這台電腦的資料夾有變）：重找重標就好，第幾處和畫面都不動
+    keep: bool,
+    /// 找不到就收掉（從搜尋結果點進來的，不是他自己按的）
+    auto: bool,
+}
+
+impl Find {
+    /// 找完一輪：停在哪一處、要不要捲過去；wait 是還有大塊沒解析好，等一下再找一輪
+    fn land(&mut self, wait: bool) {
+        if self.keep {
+            self.at = self.at.min(self.hits.len().saturating_sub(1));
+        } else {
+            let next = (self.hits.iter()).position(|(i, r)| (*i, r.start) >= self.from);
+            self.at = next.unwrap_or(0);
+            self.go = !self.hits.is_empty();
+        }
+        self.rev += 1;
+        self.dirty = wait;
+        self.keep &= wait;
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -83,6 +129,8 @@ impl Chunk {
 enum Goto {
     /// 捲動區的第幾個（0 是頁首）
     Part(usize),
+    /// 第幾塊（找字）：看得到就不動
+    Chunk(usize),
     End,
 }
 
@@ -102,6 +150,74 @@ struct Inner {
     /// 畫面上面的塊晚一步才變高（圖載好了）：下次重畫補回來
     late: Pixels,
     ids: usize,
+    find: Option<Find>,
+}
+
+impl Inner {
+    /// 重找一次；大塊還在背景解析就先給找得到的，回 true（等一下再找一次）
+    fn search(&mut self, cx: &mut App) -> bool {
+        let Some(f) = &mut self.find else {
+            return false;
+        };
+        let mut wait = false;
+        f.hits.clear();
+        for (i, c) in self.chunks.iter_mut().enumerate() {
+            let What::Md(md) = &c.what else { continue };
+            if c.plain.is_none() && !f.q.trim().is_empty() {
+                let drawn = c.wait.take().or_else(|| c.text.as_ref()?.upgrade());
+                let state =
+                    drawn.unwrap_or_else(|| cx.new(|cx| TextViewState::markdown(md.as_str(), cx)));
+                if state.read(cx).is_parsing() {
+                    c.wait = Some(state);
+                    wait = true;
+                } else {
+                    let text = state.read(cx).rendered_text();
+                    c.plain = Some(SharedString::from(text.as_str().to_owned()));
+                }
+            }
+            let text = c.plain.as_deref().unwrap_or_default();
+            let left = find::SPOTS - f.hits.len();
+            let spots = find::spots(text, &f.q).into_iter().take(left);
+            f.hits.extend(spots.map(|r| (i, r)));
+        }
+        f.land(wait);
+        if f.auto && f.hits.is_empty() && !wait {
+            self.find = None;
+        }
+        wait
+    }
+
+    /// 畫面上的塊：標出找到的字，目前那處深一點；沒在找就拿掉
+    fn mark(
+        &mut self,
+        i: usize,
+        state: &Entity<TextViewState>,
+        now: Hsla,
+        all: Hsla,
+        cx: &mut App,
+    ) {
+        let c = &mut self.chunks[i];
+        let Some(f) = &self.find else {
+            if c.marked.take().is_some() {
+                state.update(cx, |t, cx| t.clear_range_highlights(cx));
+            }
+            return;
+        };
+        let want = Some((f.rev, state.entity_id()));
+        if c.marked == want || state.read(cx).is_parsing() {
+            return;
+        }
+        c.marked = want;
+        let from = f.hits.partition_point(|(n, _)| *n < i);
+        let marks: Vec<RangeHighlight> = (f.hits[from..].iter().enumerate())
+            .take_while(|(_, (n, _))| *n == i)
+            .map(|(k, (_, r))| {
+                RangeHighlight::new(r.clone(), if from + k == f.at { now } else { all })
+            })
+            .collect();
+        // 字對不上（不會發生）就不標，不影響看
+        let _ = state.update(cx, |t, cx| t.set_range_highlights(marks, cx));
+    }
 }
 
 /// 一頁內文的切塊和高度；家裡的 Wiki 和這台電腦的 Wiki 各一份，跟捲動區放一起
@@ -123,15 +239,20 @@ impl Tall {
         s.end = None;
         s.all = None;
         s.late = Pixels::ZERO;
+        if let Some(f) = &mut s.find {
+            // 還沒找完第一輪就重讀的不算：那時還沒停在哪一處
+            f.keep |= !f.dirty;
+            f.dirty = true;
+        }
         s.gaps = sections.iter().map(gap_above).collect();
         for (part, sec) in sections.iter().enumerate() {
             // 一段裡的字和 K 線圖（nook_core::wiki::blocks）：字給 TextView，圖另外畫
             for b in wiki::blocks(&sec.md) {
                 let mut add = |what, gap, (ems, lines), was: Option<Chunk>| {
                     s.ids += 1;
-                    let (id, h, text) = match was {
-                        Some(c) => (c.id, c.h, c.text),
-                        None => (s.ids, None, None),
+                    let (id, h, text, plain) = match was {
+                        Some(c) => (c.id, c.h, c.text, c.plain),
+                        None => (s.ids, None, None, None),
                     };
                     s.chunks.push(Chunk {
                         id,
@@ -144,6 +265,9 @@ impl Tall {
                         real: false,
                         guess: Pixels::ZERO,
                         text,
+                        plain,
+                        wait: None,
+                        marked: None,
                     });
                 };
                 match b {
@@ -173,6 +297,71 @@ impl Tall {
     pub(crate) fn go(&self, part: usize) {
         let s = &mut *self.0.borrow_mut();
         (s.goto, s.end) = (Some(Goto::Part(part)), None);
+    }
+
+    /// 頁裡找 `q`（換一次字叫一次）；`top` 是畫面最上面那段（捲動區的第幾個），從那裡往下找
+    pub(crate) fn find(&self, q: &str, top: usize) {
+        let s = &mut *self.0.borrow_mut();
+        let first = || s.chunks.iter().position(|c| c.part + 1 >= top);
+        let f = match &mut s.find {
+            Some(f) => f,
+            None => {
+                let from = (first().unwrap_or(0), 0);
+                s.find.insert(Find {
+                    from,
+                    ..Default::default()
+                })
+            }
+        };
+        if f.q != q {
+            (f.q, f.dirty, f.keep) = (q.to_owned(), true, false);
+        }
+        f.auto = false;
+    }
+
+    /// 從頭找 `q`；頁裡沒有就當沒找過
+    pub(crate) fn find_if_any(&self, q: &str) {
+        self.0.borrow_mut().find = Some(Find {
+            q: q.to_owned(),
+            dirty: true,
+            auto: true,
+            ..Default::default()
+        });
+    }
+
+    /// 下一處、上一處；到底了繞回去
+    pub(crate) fn find_step(&self, back: bool) {
+        let s = &mut *self.0.borrow_mut();
+        let Some(f) = s.find.as_mut().filter(|f| !f.hits.is_empty()) else {
+            return;
+        };
+        let n = f.hits.len();
+        f.at = (f.at + if back { n - 1 } else { 1 }) % n;
+        f.from = (f.hits[f.at].0, f.hits[f.at].1.start);
+        (f.rev, f.go) = (f.rev + 1, true);
+    }
+
+    pub(crate) fn find_close(&self) {
+        let s = &mut *self.0.borrow_mut();
+        s.find = None;
+        s.chunks.iter_mut().for_each(|c| c.wait = None);
+    }
+
+    pub(crate) fn finding(&self) -> bool {
+        self.0.borrow().find.is_some()
+    }
+
+    /// 找字條寫的那句；還沒打字是 None。第二個：找得到
+    pub(crate) fn find_count(&self) -> Option<(String, bool)> {
+        let s = self.0.borrow();
+        let f = s.find.as_ref().filter(|f| !f.q.trim().is_empty())?;
+        let n = f.hits.len();
+        Some(match n {
+            0 if f.dirty => ("找字中…".into(), false),
+            0 => ("找不到".into(), false),
+            find::SPOTS => (format!("{}／{n} 處以上", f.at + 1), true),
+            _ => (format!("{}／{n}", f.at + 1), true),
+        })
     }
 
     /// 按了翻頁鍵。End：底下的還沒量過，量了才知道多高；別的鍵就不再跟著捲到底
@@ -262,6 +451,7 @@ impl Body<'_> {
             style: page_style(t),
             fg: t.fg,
             muted: t.muted,
+            found: (tint(t.warn, 0x99).into(), tint(t.warn, 0x40).into()),
             zoom: self.zoom,
             room: f32::MAX,
         }
@@ -287,6 +477,8 @@ struct Text {
     style: TextViewStyle,
     fg: u32,
     muted: u32,
+    /// 找到的字的底色：目前那處、其他
+    found: (Hsla, Hsla),
     zoom: f32,
     /// 內文多寬：表格比它寬就在下面寫一句可以左右捲
     room: f32,
@@ -424,6 +616,14 @@ impl RenderOnce for Page {
             }
         }
 
+        if s.find.as_ref().is_some_and(|f| f.dirty) && s.search(cx) {
+            window.request_animation_frame();
+        }
+        let hit = (s.find.as_mut())
+            .and_then(|f| std::mem::take(&mut f.go).then(|| f.hits.get(f.at).cloned())?);
+        if let Some((i, _)) = &hit {
+            (s.goto, s.end) = (Some(Goto::Chunk(*i)), None);
+        }
         let goto = s.goto.take();
         let all = s.all.map(|(part, _)| part);
         let late = std::mem::take(&mut s.late);
@@ -439,6 +639,12 @@ impl RenderOnce for Page {
                     y = i.checked_sub(1).map_or(Pixels::ZERO, |i| {
                         parts.get(i).copied().unwrap_or(Pixels::ZERO)
                     });
+                }
+                // 在畫面外：先把那塊的頭放到畫面上，量好了再捲到那一行
+                Some(Goto::Chunk(i)) => {
+                    if tops[i] >= y + view_h || tops[i] + s.chunks[i].height() <= y {
+                        y = (tops[i] - view_h * 0.3).max(Pixels::ZERO);
+                    }
                 }
                 Some(Goto::End) => y = end - view_h,
                 None => {}
@@ -502,6 +708,24 @@ impl RenderOnce for Page {
                 s.all = None;
             }
         }
+        for (i, state) in &states {
+            s.mark(*i, state, self.text.found.0, self.text.found.1, cx);
+        }
+        if let Some((i, r)) = hit {
+            match states.get(&i) {
+                // 大塊剛換上來還在解析：等它好
+                Some(t) if t.read(cx).is_parsing() => {
+                    if let Some(f) = &mut s.find {
+                        f.go = true;
+                    }
+                    window.request_animation_frame();
+                }
+                Some(t) => {
+                    let _ = t.update(cx, |t, cx| t.reveal_range(r, cx));
+                }
+                None => {}
+            }
+        }
         match goto {
             // 位置是用估的高度算的，對準交給 gpui（照這次排好的）
             Some(Goto::Part(i)) => {
@@ -513,8 +737,8 @@ impl RenderOnce for Page {
                 let far = y + view_h * 100.;
                 self.scroll.set_offset(point(self.scroll.offset().x, -far));
             }
-            None if y != was => self.scroll.set_offset(point(self.scroll.offset().x, -y)),
-            None => {}
+            _ if y != was => self.scroll.set_offset(point(self.scroll.offset().x, -y)),
+            _ => {}
         }
 
         let mut parts: Vec<gpui_kit::Div> =
@@ -523,7 +747,17 @@ impl RenderOnce for Page {
             let part = std::mem::replace(&mut parts[c.part], div());
             let view = match (self.charts.remove(&i), states.get(&i)) {
                 (Some(chart), _) => div().w_full().child(chart),
-                (_, Some(state)) if shown[i] => self.text.view(TextView::new(state), c.gap),
+                (_, Some(state)) if shown[i] => {
+                    let scroll = self.scroll.clone();
+                    let text = TextView::new(state).on_reveal(move |line, window, _| {
+                        let view = scroll.bounds();
+                        let at = line.top() - view.top() - view.size.height * 0.3;
+                        let to = (scroll.offset().y - at).min(Pixels::ZERO);
+                        scroll.set_offset(point(scroll.offset().x, to));
+                        window.refresh();
+                    });
+                    self.text.view(text, c.gap)
+                }
                 _ => {
                     parts[c.part] = part.child(div().h(c.height()));
                     continue;
@@ -614,6 +848,36 @@ fn tops(chunks: &[Chunk], gaps: &[f32], head: Pixels) -> (Vec<Pixels>, Vec<Pixel
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 同一頁重讀_第幾處不動也不捲() {
+        let hits = |n: usize| (0..n).map(|i| (i, 0..1)).collect::<Vec<_>>();
+        let mut f = Find {
+            from: (2, 0),
+            hits: hits(9),
+            ..Default::default()
+        };
+        f.land(false);
+        assert_eq!(
+            (f.at, std::mem::take(&mut f.go)),
+            (2, true),
+            "第一次找：從畫面往下"
+        );
+        (f.at, f.keep) = (5, true);
+        f.land(true);
+        assert_eq!(
+            (f.at, f.go, f.keep),
+            (5, false, true),
+            "還沒解析好，下一輪也不動"
+        );
+        f.hits = hits(3);
+        f.land(false);
+        assert_eq!(
+            (f.at, f.go, f.keep),
+            (2, false, false),
+            "剩三處：停在最後一處"
+        );
+    }
 
     #[test]
     fn 表格比內文寬才提示() {

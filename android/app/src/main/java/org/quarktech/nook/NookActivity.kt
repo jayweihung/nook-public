@@ -212,6 +212,7 @@ class NookActivity : Activity() {
     private var wikiShowBooks = false
     private var wikiByBook = false
     private val wikiTree by lazy { WikiTree(this) }
+    private val wikiFind by lazy { WikiFind(this) }
     /** 每日複習卡（#757）：開著就蓋掉頁面；牌堆在 Rust，畫面在 Review.kt */
     private val review by lazy { Review(this) }
     private var wikiReview = false
@@ -1640,7 +1641,13 @@ class NookActivity : Activity() {
 
     // ---- Wiki（第 4 步）：跟網頁、桌面同一支 /knowledge/wiki；頁面轉 HTML、前處理在 Rust，這裡只顯示 ----
 
-    private fun wikiCanBack() = wikiReview || wikiHits != null || wikiShowBooks || wikiTrail.isNotEmpty() || wikiFrom >= 0 || reading != null
+    /** 自己動過了：不再接回上次的位置，也算在讀 */
+    internal fun wikiMoved() { wikiTouched = SystemClock.uptimeMillis(); wikiHold = false }
+
+    /** 找字那條看得到（清單、複習蓋著的時候不算） */
+    private fun wikiFinding() = wikiFind.shown && !wikiReview && wikiHits == null && !wikiShowBooks
+
+    private fun wikiCanBack() = wikiFinding() || wikiReview || wikiHits != null || wikiShowBooks || wikiTrail.isNotEmpty() || wikiFrom >= 0 || reading != null
 
     /** 現在這頁就是從別的分頁跳來的那頁：再返回就離開 Wiki */
     private fun wikiAtFrom() = wikiFrom >= 0 && wikiTrail.size <= wikiFromAt
@@ -1648,6 +1655,7 @@ class NookActivity : Activity() {
     /** 返回一層：清單 → 頁面、頁面 → 上一頁、從別的分頁（書、來源清單、教室…）跳來的 → 回那裡 */
     private fun wikiBack() {
         when {
+            wikiFinding() -> wikiFind.close()
             wikiReview || wikiHits != null || wikiShowBooks -> { wikiListSeq++; wikiReview = false; wikiHits = null; wikiShowBooks = false; wikiNote = null; render() }
             wikiAtFrom() -> { tab = wikiFrom; wikiFrom = -1; render() }
             wikiTrail.isNotEmpty() -> openWiki(wikiTrail.removeAt(wikiTrail.size - 1), false, back = true)
@@ -1706,16 +1714,16 @@ class NookActivity : Activity() {
     }
 
     /** 開一頁（空的是首頁）；push：現在這頁放進返回的清單 */
-    /** start：第一次進 Wiki，接回上次讀到的頁和段落（slug 不用）；back：從返回的清單拿出來的，開不了就放回去 */
-    internal fun openWiki(slug: String, push: Boolean, start: Boolean = false, back: Boolean = false) {
-        hushWiki(); wikiBackTo = null
+    /** find：從搜尋結果來的，頁面好了就停在這個字；start：第一次進 Wiki，接回上次讀到的頁和段落（slug 不用）；back：從返回的清單拿出來的，開不了就放回去 */
+    internal fun openWiki(slug: String, push: Boolean, start: Boolean = false, back: Boolean = false, find: String? = null) {
+        hushWiki(); wikiBackTo = null; wikiFind.turn(find)
         // 還沒開好又點別的：現在這頁已經在清單最後，不放兩次
         if (push) wiki?.optString("slug")?.takeIf { it != slug && it != wikiTrail.lastOrNull() }?.let { wikiTrail.add(it) }
         wikiListSeq++
         wikiReview = false; wikiHits = null; wikiShowBooks = false; wikiNote = "載入中…"; wikiSel = null
         val seq = ++wikiSeq
         // 返回沒開成時 slug 放回清單了：再試一次要先拿掉，不然返回又是同一頁
-        wikiAgain = { if (back && wikiTrail.lastOrNull() == slug) wikiTrail.removeAt(wikiTrail.size - 1); openWiki(slug, push, start, back) }
+        wikiAgain = { if (back && wikiTrail.lastOrNull() == slug) wikiTrail.removeAt(wikiTrail.size - 1); openWiki(slug, push, start, back, find) }
         wait("wiki")
         loadWikiTree() // 跟頁一起拿（先放上次存的）：等頁到了才問，連線慢時左欄要多等一輪
         render()
@@ -1963,6 +1971,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             addView(soft("請 Natasha 講解") { wikiExplain(null) }.apply {
                 tooltipText = "講畫面上這一段；選了字，在選字選單按「請 Natasha 講解」講選的"
             })
+            addView(soft("找字") { wikiFind.open(wikiWeb) }.apply { tooltipText = "在這一頁找字" }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
             wiki?.optJSONObject("origin")?.let { addView(wikiOrigin(it), LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) }) }
         }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(8)) })
         if (wikiShowBooks) head.addView(segments(listOf("tree" to "探索", "books" to "書目"), if (wikiByBook) "books" else "tree") { showWikiList(it == "books") }.apply {
@@ -1977,7 +1986,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
             wikiReview -> review.view(head)
             hits != null -> {
                 for (i in 0 until hits.length()) hits.optJSONObject(i)?.let { h ->
-                    head.addView(wikiRow(h.optString("label"), str(h, "snippet"), 0, str(h, "place")) { openWiki(h.optString("slug"), true) })
+                    head.addView(wikiRow(h.optString("label"), str(h, "snippet"), 0, str(h, "place")) { openWiki(h.optString("slug"), true, find = wikiQ) })
                 }
                 scrollPage(head)
             }
@@ -2016,7 +2025,9 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     }
                     webViewClient = object : WebViewClient() {
                         override fun onPageFinished(v: WebView, url: String) {
-                            if (wikiBackTo == null || !url.startsWith(WIKI_URL)) return
+                            if (!url.startsWith(WIKI_URL)) return
+                            wikiFind.loaded(v)
+                            if (wikiBackTo == null) return
                             v.postVisualStateCallback(0, object : WebView.VisualStateCallback() {
                                 override fun onComplete(id: Long) {
                                     val at = wikiBackTo ?: return
@@ -2061,7 +2072,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                 }.also { wikiWeb = it; if (wiki != null) it.loadUrl(wikiAt()) }
                 if (wikiTopIn.isNotEmpty() && wikiTopIn != wikiTop) w.reload()
                 wikiHead = head
-                if (!wikiSide) webPage(w, head).also(::wikiWaveIn)
+                if (!wikiSide) wikiFind.over(webPage(w, head).also(::wikiWaveIn))
                 // 內螢幕：左欄放分類樹（同桌面的「探索」，可以收起來），右邊是這頁；點分類就換頁、樹跟著標出來
                 else LinearLayout(this).apply {
                     val side = LinearLayout(context).apply {
@@ -2079,7 +2090,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
                     }
                     addView(wikiTree.view(wiki?.optString("slug") ?: "", side).apply { setBackgroundColor(col(R.color.panel)) },
                         LinearLayout.LayoutParams(dp(280), MATCH_PARENT))
-                    addView(webPage(w, head).also(::wikiWaveIn), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                    addView(wikiFind.over(webPage(w, head).also(::wikiWaveIn)), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
                 }
             }
         }
@@ -3749,7 +3760,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         library.reset(); links.reset(); wikiSrc.reset(); scrolledTo.clear()
         signedIn = false; reading = null; readFull = false; bookTab = -1; books = JSONArray(); resume = JSONArray(); domains = null; shelfTotal = 0; shelfPick.clear(); shelfPick.sort = null; shelfBox?.setText(""); mine = null; hot.reset(); classroom.reset(); chip.reset(); llm.reset(); covers.clear(); note = say
         media = null; ep = null; epNote = null; mediaNote = null; mediaSrc = null; mediaCat = null; sugAll = false; thumbs.evictAll(); thumbBad.clear(); epShown = JSONArray(); epAdapter.notifyDataSetChanged()
-        podDlg?.dismiss(); podDlg = null; peekDlg?.dismiss(); anna.close(); wikiQueue.close(); find.close()
+        podDlg?.dismiss(); podDlg = null; peekDlg?.dismiss(); anna.close(); wikiQueue.close(); find.close(); wikiFind.reset()
         setMode(0); study = 0; stats.reset(); quiz = null; quizNote = null; voc = null; vocNote = null; vocSrc = null; vocBox.setText("")
         wiki = null; wikiSel = null; wikiNote = null; wikiTrail.clear(); wikiFrom = -1; wikiHits = null; wikiBooks = null; wikiShowBooks = false; wikiByBook = false; wikiTree.reset(); wikiReview = false; review.reset(); wikiSeq++; wikiListSeq++; wikiQ = ""; wikiBox?.setText("")
         wikiWeb?.loadUrl("about:blank")

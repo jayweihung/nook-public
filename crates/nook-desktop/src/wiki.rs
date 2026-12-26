@@ -2,6 +2,7 @@
 //! 閱讀進度、複習、閱讀紀錄在 read.rs。資料和前處理在 nook_core::wiki，
 //! 這裡用 gpui 的 markdown（原生畫，不跑 HTML、不跑腳本）。站內的圖（`/wiki/…`）用 Nook 金鑰拿（#5901），外站的圖不拿。
 
+pub(crate) mod find;
 pub(crate) mod peek;
 mod read;
 pub(crate) mod tall;
@@ -99,6 +100,10 @@ pub struct Wiki {
     scroll: ScrollHandle,
     /// 內文只排畫面附近的（tall.rs）
     tall: tall::Tall,
+    /// 頁裡找字那條；開沒開看 tall.finding()
+    find: Option<Entity<find::FindBar>>,
+    /// 從搜尋結果點進來：頁到了直接找搜的那個字（頁裡沒有就算了）
+    find_seed: Option<SharedString>,
     /// 朗讀音檔（nook_core::audio）：第一次點才開；換頁、登出停
     speaker: Option<crate::voice::Speaker>,
     /// 每點一次加一，慢回來的舊音檔不播
@@ -529,9 +534,12 @@ impl Root {
     pub(crate) fn wiki_key(
         &mut self,
         ev: &gpui_kit::KeyDownEvent,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.wiki_find_key(ev, window, cx) {
+            return cx.stop_propagation();
+        }
         let k = &ev.keystroke;
         let m = k.modifiers;
         if self.section != crate::Section::Wiki
@@ -556,6 +564,37 @@ impl Root {
             cx.notify();
             cx.stop_propagation();
         }
+    }
+
+    /// ⌘F、⌘G、⇧⌘G、Esc：找開著的這頁（打字中也算；⌘K 開著、放大看圖時不接）
+    fn wiki_find_key(
+        &mut self,
+        ev: &gpui_kit::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.section != crate::Section::Wiki || self.palette.is_some() {
+            return false;
+        }
+        let Some(key) = find::key(ev, cx) else {
+            return false;
+        };
+        if self.wiki_local() {
+            let v = self.local_view(cx);
+            return v.update(cx, |v, cx| v.find_key(key, window, cx));
+        }
+        if self.wiki_page_shown().is_none() {
+            return false;
+        }
+        let w = &mut self.wiki;
+        find::on_key(
+            key,
+            &mut w.find,
+            (&w.tall, &w.scroll),
+            &self.focus,
+            window,
+            cx,
+        )
     }
 
     /// 給 Natasha 的 context：開著的那頁（首頁的路徑是空的，後端認 index）
@@ -655,6 +694,9 @@ impl Root {
         w.query = None;
         w._query_sub = None;
         w.page = None;
+        w.find = None;
+        w.find_seed = None;
+        w.tall.find_close();
         w.note = None;
         w.trail.clear();
         w.back = None;
@@ -847,6 +889,7 @@ impl Root {
         }
         self.wiki.hits = None;
         self.wiki.panel = None;
+        self.wiki.find_seed = None;
         self.wiki_leave_resume();
         self.wiki_load_index(cx);
         self.wiki_load_read(cx);
@@ -902,6 +945,9 @@ impl Root {
                     let w = &mut root.wiki;
                     w.open.extend(wiki::ancestors(&page.slug));
                     w.open.insert(page.slug.clone());
+                    if w.page.as_ref().is_none_or(|p| p.slug != page.slug) {
+                        w.tall.find_close();
+                    }
                     w.tall.set(&page.sections);
                     w.peeked = Default::default();
                     w.page = Some(page);
@@ -1160,6 +1206,12 @@ impl Root {
     ) -> Vec<AnyElement> {
         self.wiki_start_tick(window, cx);
         self.wiki_pick(window, cx);
+        if self.wiki_page_shown().is_some() && self.wiki.note.is_none() {
+            if let Some(q) = self.wiki.find_seed.take() {
+                let w = &mut self.wiki;
+                find::seed(&mut w.find, &w.tall, &q, &self.focus, window, cx);
+            }
+        }
         let q = self.wiki_query(window, cx);
         let [review, reading] = self.wiki_read_bar(cx);
         let can_back = !self.wiki.trail.is_empty();
@@ -1279,7 +1331,7 @@ impl Root {
         let w = &self.wiki;
         let shut = split::folded(split::WIKI);
         let tree = (!shut).then(|| self.wiki_tree(t, cx));
-        let (mut toc, mut strip) = (None, None);
+        let (mut toc, mut strip, mut finding) = (None, None, None);
         let body = if let Some((q, hits)) = &w.hits {
             self.wiki_hits(q, hits, t, cx)
         } else if let Some(p) = w.panel {
@@ -1289,6 +1341,7 @@ impl Root {
                 .then(|| self::toc(&p.sections, t, cx))
                 .flatten();
             strip = self.wiki_strip(p, t, cx);
+            finding = find::row(&self.wiki.find, &self.wiki.tall);
             self.wiki_page_view(p, t, cx)
         } else if w.note.as_ref().is_some_and(|n| n == LOADING) {
             // 第一頁還沒拿到：先放字的樣子
@@ -1348,6 +1401,7 @@ impl Root {
                             .flex()
                             .flex_col()
                             .children(strip)
+                            .children(finding)
                             .child(body)
                             .children(self.wiki_wave_view(t, cx)),
                     )
@@ -1723,7 +1777,7 @@ impl Root {
                     .child(format!("「{q}」{} 筆", hits.len())),
             )
             .children(hits.iter().enumerate().map(|(i, h)| {
-                let slug = h.target().to_owned();
+                let (slug, asked) = (h.target().to_owned(), q.clone());
                 ui::row(("wiki-hit", i), t)
                     .cursor_pointer()
                     .child(
@@ -1744,7 +1798,10 @@ impl Root {
                         h.excerpt()
                             .map(|s| ui::hit_snippet(&s, self.wiki.hits_w.get(), f32::MAX, t)),
                     )
-                    .on_click(cx.listener(move |r, _, _, cx| r.open_wiki(slug.clone(), true, cx)))
+                    .on_click(cx.listener(move |r, _, _, cx| {
+                        r.open_wiki(slug.clone(), true, cx);
+                        r.wiki.find_seed = Some(asked.clone());
+                    }))
             }))
             .into_any_element()
     }
