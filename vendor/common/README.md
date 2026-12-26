@@ -8,12 +8,21 @@ qt-app 和 Nook 共用的程式（#764）。新的共用程式也放這裡；只
 | `crates/chart`（common-chart） | K 線、統計圖的算圖層，輸出 `Prim`；`tests/fixtures` 是答案檔 | qt-chart |
 | `crates/chart-gpui`（common-chart-gpui） | `Prim` 畫到 GPUI | qt-chart |
 | `crates/chat`（common-chat） | 跟 Natasha 的對話：一輪怎麼跑、邊寫邊出字；不連網、沒有金鑰 | qt-app |
+| `crates/voice`（common-voice） | 跟 Natasha 用聲音聊：切句念稿、聽他講完了沒、開口就停；不連網、沒有金鑰 | qt-app |
+| `crates/voice-cpal`（common-voice-cpal） | 電腦版的念稿播放；麥克風（說話鍵、一直聊）要開 `mic`；連後端由 App 給函式 | qt-app |
+| `android/voice` | Android 的念稿播放、說話鍵、一直聊；連後端、切句由 App 給函式 | qt-app |
 | `crates/avatar`（common-avatar） | 人物（Natasha、老師）：讀 VRM、動作和表情、離屏畫、模型檔的快取；不連網、沒有金鑰 | nook-chart |
 | `crates/avatar-gpui`（common-avatar-gpui） | 人物貼到 GPUI 右下角 | nook-chart |
 | `android/avatar` | 人物貼到 Android 的 View | nook-chart |
 | `android/draw` | `Prim`（wire 的 byte）畫到 Android Canvas | qt-chart |
 
 `Prim` 加一種時，`chart/src/render`（mod、svg、wire）、`chart-gpui`、`android/draw` 要在同一個 commit 改。
+
+## 加功能之前
+
+1. 對話、聲音、人物、圖表、登入這幾塊，動手前先在卡上問另一個 App 的格要不要用。兩邊會用的寫在這裡，不寫在自己的 App；一塊只有一個人寫。
+2. 不能弄壞另一個 App：要換介面，先加新的，兩個 App 都換過去之後才刪舊的。
+3. 每個 App 釘自己的 commit，改這裡不會馬上影響對方；對方更新子模組時才會拿到。
 
 ## 引用
 
@@ -29,7 +38,7 @@ qt-chart = { path = "../../vendor/common/crates/chart", package = "common-chart"
 2. 先推 common 的 `ci`（`git push ci HEAD:main`）：CI 的 Linux 機器跑排版、測試、clippy（管線 common，只測 main，結果在 CI/CD 頁）。
 3. 綠了，App 那邊把子模組指到這個 commit，再推 App 的 ci。
 
-`chart-gpui`、`avatar-gpui`（GPUI）和 `android/draw`、`android/avatar` 在這裡的 CI 不編，由 qt-app、Nook 的 CI 編到。
+`chart-gpui`、`avatar-gpui`（GPUI）和 `android/*` 在這裡的 CI 不編，由 qt-app、Nook 的 CI 編到。
 
 ## 來源
 

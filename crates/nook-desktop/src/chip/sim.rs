@@ -643,12 +643,22 @@ impl Root {
         self.chip_design(p).is_none().then_some(p)
     }
 
+    /// 看著「自己寫」時框裡的字（上面蓋著動手題、改數值、說明就不是在寫）
+    pub(crate) fn chip_mine(&self) -> Option<&str> {
+        let over = self.chip.about || self.drilling().is_some() || self.sweeping().is_some();
+        (self.writing().filter(|_| !over && !self.chip.jr.open)).map(|w| w.code())
+    }
+
     /// 給 Natasha：開著哪個設計的哪個檔、檔裡的內容（#838）。原始碼帶選的那行（那行的字當 selection），
     /// 波形帶游標時間，版圖帶勾著的圖層；本機開的檔不屬於任何設計、範例，設計名寫「本機檔」。
     /// 左欄的模擬狀態、log、合成統計寫在內容前面（#919）；只選了範例沒開檔就寫明沒開
     pub(crate) fn chip_at(&self) -> Option<nook_core::natasha::ChipAt> {
         use nook_core::chip_text::{unopened, with_note};
         let (design, file) = self.chip_where()?;
+        // 自己寫：他問的這一次帶上框裡的字；範例的檔、模擬的 log 都不帶，題目和結果在 visible
+        if let Some(w) = self.chip_mine() {
+            return Some(nook_core::natasha::ChipAt::writing(design, file, w));
+        }
         let sim = self.sim_tell(&design);
         let mut at = nook_core::natasha::ChipAt {
             design,
@@ -689,8 +699,6 @@ impl Root {
         });
         at.text = with_note(x.as_deref(), true, sim, |max| match doc {
             _ if self.sweeping().is_some() => self.sweeping().map(|s| s.tell(max)),
-            // 自己寫：只講題目和結果，他寫的字不給
-            _ if self.writing().is_some() => self.writing().map(|w| w.tell().join("\n")),
             super::Doc::Src(s) => Some(s.tell(&self.chip.src_scroll, max)),
             super::Doc::Wave(o) => o.tell((&at.design, &at.file), max),
             super::Doc::Gds(g) => Some(g.tell(max)),

@@ -29,7 +29,7 @@ import java.time.ZoneId
 /**
  * LLM 程式練習（#1210，同電腦版 llm/code.rs）：全圖底下一塊列題目，點一題進題目頁，
  * 題目在上（內螢幕在左）、寫 Python 的框和試跑、送出、結果在下（內螢幕在右）。
- * 題目、寫到哪、判題結果怎麼說都在 Rust（nook-jni llm_code.rs），這裡只畫；他打的字只存在這台。
+ * 題目、寫到哪、判題結果怎麼說都在 Rust（nook-jni llm_code.rs），這裡只畫；他打的字存在這台，問 Natasha 的那一次才帶。
  * 手機打 Python：換行照上一行縮排（冒號結尾多縮四格），框下面一排 Tab 和常用符號。
  */
 internal class LlmCode(private val act: NookActivity) {
@@ -68,7 +68,13 @@ internal class LlmCode(private val act: NookActivity) {
     /** 開著一題：返回鍵回全圖 */
     val shown get() = open() != null
 
-    fun reset() { epoch++; v = JSONObject(); asked = null; row = null; edit = null; rowId = null; pumping = 0 }
+    /** 關掉前開著的那題：題目回來了就開 */
+    var want: String? = null
+
+    /** 開著的那題；還在等題目的也算 */
+    fun at(): String? = str(JSONObject(NativeNook.codeView()).optJSONObject("open"), "id") ?: want
+
+    fun reset() { want = null; epoch++; v = JSONObject(); asked = null; row = null; edit = null; rowId = null; pumping = 0 }
 
     /** LLM 頁每次畫之前：今天還沒問過就問（打勾、今天該再寫的跟著換） */
     fun tick() { if (act.signedIn && asked != day()) load() }
@@ -87,12 +93,14 @@ internal class LlmCode(private val act: NookActivity) {
                 if (e != epoch || n != loads || act.isDestroyed) return@post
                 if (r.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
                 v = JSONObject(NativeNook.codeView())
+                want?.takeIf { v.has("board") && !v.isNull("board") }?.let { go(it) }
                 drawNow()
             }
         }
     }
 
     private fun go(id: String) {
+        want = null
         v = JSONObject(NativeNook.codeDo("open", id))
         was = ""; act.scrolledTo.remove(PAGE_KEY)
         act.render(); act.syncBack()
@@ -186,10 +194,11 @@ internal class LlmCode(private val act: NookActivity) {
         val nums = text("", 13f, col(R.color.muted)).apply {
             typeface = Typeface.MONOSPACE; gravity = Gravity.END; setPadding(dp(8), dp(10), dp(6), dp(10))
             // 行高寫死：有中文註解的那行不會比較高，行號才對得上
-            lineHeight = dp(LINE)
+            // （光寫 lineHeight 不夠：中文換字型的那行系統會自己加高，要關掉）
+            lineHeight = dp(LINE); isFallbackLineSpacing = false
         }
         val e = EditText(act).apply {
-            typeface = Typeface.MONOSPACE; textSize = 13f; setTextColor(col(R.color.fg)); lineHeight = dp(LINE)
+            typeface = Typeface.MONOSPACE; textSize = 13f; setTextColor(col(R.color.fg)); lineHeight = dp(LINE); isFallbackLineSpacing = false
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             // 不折行、外面包左右捲：EditText 自己左右捲只跟著游標，手指拖不動

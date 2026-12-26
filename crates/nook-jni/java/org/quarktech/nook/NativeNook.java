@@ -328,7 +328,7 @@ public final class NativeNook {
     /** 自己寫 Verilog（#1194）：送出去、看跑到哪的一步（會連網、會等一下）：chipView 的 write.busy 是 true 就一直叫。
      *  回的同 chipView；沒有要做的是 {"stale":true} */
     public static native String chipWrite();
-    /** 自己寫：框裡的字換了（只存在這台，不給 Natasha）。回 moved（「重來」能不能按）、stale（結果是改之前的）、say */
+    /** 自己寫：框裡的字換了（存在這台；問 Natasha 的那一次才帶）。回 moved（「重來」能不能按）、stale（結果是改之前的）、say */
     public static native String chipWriteCode(String code);
     /** 自己寫：下載標準答案、你的、比對疊在一起的波形，換成開著的檔（會連網）。回的同 chipView；{"error"} */
     public static native String chipWriteWave();
@@ -394,7 +394,9 @@ public final class NativeNook {
     /** LLM 全圖現在的樣子（不連網）：{map_at（idle、wait、gone 是後端沒有全圖、fail、done）,map_error,
      *  map:{title,one,progress,head,next,now,again,due:[{lab,lesson,label}],rails:[{key,title,one,progress,steps:[{key,title,one,ready,count,needs,
      *  lessons:[{key,title,done,ready,now}]}]}],credits:[{line,url}]},open（開著的課 key）,title,lesson_at,lesson_error,stale（回全圖要再拿一次）,ask,
-     *  lesson:{key,no,title,needs,problem,build:{kind（desk、bpe、attn、none）,say,look（同 journeyView 的 st.look）,bpe:{text,at,last,line,words:[[{t,new}]]}},
+     *  lesson:{key,no,title,needs,problem,build:{kind（desk、bpe、attn、math、none）,say,look（同 journeyView 的 st.look）,bpe:{text,at,last,line,words:[[{t,new}]]},
+     *  math:{guess,steps:[說明],formula:[[[字,是不是下標]…]一行一個],parts（App 還不會畫這種是 null）:[{knobs:[{t:slide,key,label,lo,step,last,at,text}、{t:pick,key,label,options,at}、{t:press,key,label}],
+     *  lines:[{label,value,tone（plain、good、bad）}]}]}},
      *  real:{title,cols,rows,note,link},keep,labs（同 journeyView 的 st.labs，用 journeyAnswer("llm-from-scratch", …) 答）,terms:[{term,one}],read:[{slug,title}],credits,prev:{key,title},next:{key,title}}} */
     public static native String mapView();
     /** 拿 mapDo("open") 開的那課（會連網），順便記下看到這課。回的同 mapView；登入過期是 {"error","login"} */
@@ -404,6 +406,11 @@ public final class NativeNook {
     public static native String mapDo(String what, String key, int a);
     /** 「請 Natasha 講這課」問的那句；沒開課是 null */
     public static native String mapAsk();
+    /** 數學課的互動（#1210，不連網）：tap、down、drag、up（手指在第 part 張圖、圖寬 w、位置 x,y，都是 dp）、set（撥 key 到 x：滑桿的值、選第幾個、按鈕不看）、
+     *  reset（回到一開始）。回 {grab（down 抓到東西，頁面不要跟著捲）,parts（同 mapView 的 math.parts）} */
+    public static native String mathDo(String what, String key, int part, double w, double x, double y);
+    /** 數學課第 part 張圖（PNG，w 是 dp，高照圖）；colors＝[bg,fg,muted,line,accent,紅,藍]。沒有是 null。不要在 UI 執行緒叫 */
+    public static native byte[] mathPng(int part, double w, double dpr, int[] colors);
     /** LLM 程式練習（#1210，會連網）：拿題目和進度。回的同 codeView；登入過期是 {"error","login"} */
     public static native String codeLoad();
     /** 程式練習現在的樣子（不連網）：{board:{summary,worker（排隊的機器不在線是一句，在線是 null）,problems:[{id,title,mark（new、tried、again、passed）}]},error,
@@ -414,7 +421,7 @@ public final class NativeNook {
     /** 不連網：open（key 那題）、close（回全圖，寫的留著）、reset（放回起頭）、run（試跑）、submit（送出）、stop（不等了）。回的同 codeView；
      *  run、submit 之後 open.busy 不是 null 就一直叫 codeStep */
     public static native String codeDo(String what, String key);
-    /** 框裡的字換了（只存在這台，不給 Natasha）。回 moved、stale、tone、say */
+    /** 框裡的字換了（存在這台；問 Natasha 的那一次才帶）。回 moved、stale、tone、say */
     public static native String codeEdit(String code);
     /** 送出去、看跑到哪的一步（會連網、會等一下）。回的同 codeView；沒有要做的是 {"stale":true}；登入過期是 {"error","login"} */
     public static native String codeStep();

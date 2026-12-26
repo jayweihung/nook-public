@@ -38,6 +38,8 @@ internal class LlmMap(
     private var lessons = 0
     /** 全圖底下的程式練習（#1210） */
     private val code = LlmCode(act)
+    /** 數學課的互動（#1210） */
+    private val math = LlmMath(act)
 
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
@@ -51,6 +53,17 @@ internal class LlmMap(
 
     /** 有開著的課，或從全圖切到設計台：返回鍵回全圖 */
     val shown get() = code.shown || (v.has("map") && (!v.isNull("open") || (deskOn && !v.isNull("map"))))
+
+    /** 開著哪題、哪課：關掉再開照這份回來；在全圖是 null */
+    fun at(): String? = code.at()?.let { "code:$it" }
+        ?: JSONObject(NativeNook.mapView()).takeIf { !deskOn && !it.isNull("open") }?.let { "lesson:" + it.optString("open") }
+
+    /** 回到 [at] 記的；摺疊換螢幕時還開著就不動 */
+    fun restore(s: String) {
+        if (s == at()) return
+        val key = s.substringAfter(':')
+        if (s.startsWith("code:")) code.want = key else open(key)
+    }
 
     fun reset() { epoch++; v = JSONObject(); asked = null; deskOn = false; code.reset() }
 
@@ -91,6 +104,7 @@ internal class LlmMap(
 
     /** 開一課：拿內容，後端記下看到這課 */
     private fun open(key: String) {
+        code.want = null
         v = JSONObject(NativeNook.mapDo("open", key, 0))
         deskOn = false
         act.scrolledTo.remove(LESSON_KEY); act.wait(LESSON_KEY)
@@ -237,6 +251,7 @@ internal class LlmMap(
             if (now) {
                 val tint = (col(R.color.accent) and 0xFFFFFF) or 0x30000000
                 background = act.ripple(18, android.graphics.drawable.InsetDrawable(act.round(18, tint), 0, dp(4), 0, dp(4)))
+                setPadding(dp(13), 0, dp(13), 0) // InsetDrawable 會改內距
                 setTextColor(col(R.color.accent)); typeface = Typeface.DEFAULT_BOLD
             }
             if (!ready) { isEnabled = false; alpha = .5f; setTextColor(col(R.color.muted)) }
@@ -297,7 +312,7 @@ internal class LlmMap(
         left.put(text(l.optString("title"), 20f, col(R.color.fg), true), 4)
         str(l, "needs")?.let { left.put(muted(it), 4) }
         step(left, 1, "問題", text(l.optString("problem"), 15f, col(R.color.fg)))
-        step(left, 2, "自己做", build(l.optJSONObject("build") ?: JSONObject()))
+        step(left, 2, "自己做", build(l.optString("key"), l.optJSONObject("build") ?: JSONObject()))
         l.optJSONObject("real")?.let { step(left, 3, "真的工具", real(it)) }
         str(l, "keep")?.let { step(left, 4, "留下的", text(it, 15f, col(R.color.fg))) }
         val labs = objs(l.optJSONArray("labs"))
@@ -332,7 +347,7 @@ internal class LlmMap(
     }
 
     /** 自己做：設計台照這課擺好（撥過的留著）、BPE 一步一步合、注意力看設計台推論那組；別的只有說明 */
-    private fun build(b: JSONObject) = stack().apply {
+    private fun build(key: String, b: JSONObject) = stack().apply {
         str(b, "say")?.let { put(text(it, 15f, col(R.color.fg))) }
         val look = b.optJSONObject("look")?.let(desk)
         when (b.optString("kind")) {
@@ -345,6 +360,7 @@ internal class LlmMap(
                 ), 0, 8), 6)
             }
             "bpe" -> b.optJSONObject("bpe")?.let { put(bpe(it), 8) }
+            "math" -> b.optJSONObject("math")?.let { put(math.view(key, it), 12) }
             "attn" -> {
                 put(muted("先看設計台現在這個模型：每多看一個字，KV 快取就多存一份"), 8)
                 look?.let { put(it, 8) }
@@ -397,7 +413,7 @@ internal class LlmMap(
     }
 
     /** 一排放不下就換行（課、BPE 的詞） */
-    private class Wrap(ctx: android.content.Context, private val gap: Int, private val lineGap: Int = gap) : ViewGroup(ctx) {
+    internal class Wrap(ctx: android.content.Context, private val gap: Int, private val lineGap: Int = gap) : ViewGroup(ctx) {
         override fun onMeasure(ws: Int, hs: Int) {
             val w = MeasureSpec.getSize(ws) - paddingLeft - paddingRight
             var x = 0; var y = 0; var line = 0

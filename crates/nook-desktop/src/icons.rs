@@ -38,6 +38,7 @@ gpui_kit::assets::icon_assets!(
         RotateCcw,
         Rss,
         SkipBack,
+        SlidersHorizontal,
         Telescope,
         Trash,
         Volume2,

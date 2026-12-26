@@ -206,7 +206,9 @@ fn seeing_of(here: &Value, full: bool) -> Seeing {
         // 開著 LLM 學習路的一站：算晶片頁那條的 llm-from-scratch，後端照它帶題目和進度（#1195，同電腦版）
         _ if here.get("screen").and_then(Value::as_str) == Some("llm") => {
             // 開著程式練習的一題、全圖開著一課：也算那條（同電腦版 map_seen）
-            let seen = (crate::llm_code::seen())
+            let code = crate::llm_code::seen(full);
+            let coding = code.is_some();
+            let seen = code
                 .or_else(|| crate::journey::seen(nook_core::journey::LLM))
                 .or_else(crate::llm_map::seen);
             if let Some((at, say)) = seen {
@@ -216,7 +218,8 @@ fn seeing_of(here: &Value, full: bool) -> Seeing {
                     out.visible = say;
                 }
             }
-            if full {
+            // 寫程式時畫面上沒有設計台：那一大串數字不帶（同電腦版）
+            if full && !coding {
                 out.visible.extend(crate::llm::seen());
             }
         }
@@ -231,11 +234,16 @@ fn seeing_of(here: &Value, full: bool) -> Seeing {
     out
 }
 
-/// 這一頁歸哪一串（不連網）：`{"topic":鍵|null,"label":"在聊：…" 的那個名字}`
+/// 這一頁歸哪一串（不連網）：`{"topic":鍵|null,"label":"在聊：…" 的那個名字,"hint":問她時會不會帶上他正在寫的程式|null}`
 pub fn topic(here: &str) -> Value {
     let here: Value = serde_json::from_str(here).unwrap_or(Value::Null);
     let t = seeing_of(&here, false).fit().topic();
-    json!({ "label": label(t.as_deref()), "topic": t })
+    let hint = match here.get("screen").and_then(Value::as_str) {
+        Some("chip") => crate::chip::hint(),
+        Some("llm") => crate::llm_code::hint(),
+        _ => None,
+    };
+    json!({ "label": label(t.as_deref()), "topic": t, "hint": hint })
 }
 
 fn label(t: Option<&str>) -> String {
@@ -544,16 +552,7 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaStarters<'l>(
 ) -> jstring {
     call(env, |env| {
         let t = string(env, &topic)?;
-        // LLM 學習路開著一站、在聊它那串：也是「這一站」那幾句
-        let llm = format!("chip:{}", nook_core::journey::LLM);
         let doing = match crate::chip::doing() {
-            _ if t == llm
-                && (crate::journey::seen(nook_core::journey::LLM).is_some()
-                    || crate::llm_code::seen().is_some()
-                    || crate::llm_map::seen().is_some()) =>
-            {
-                natasha::Doing::Station
-            }
             Some(d) => d.0,
             None if crate::journey::seen(nook_core::journey::EXAMPLE).is_some() => {
                 natasha::Doing::Station

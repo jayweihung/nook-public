@@ -310,7 +310,7 @@ fn file_name(p: &Path) -> String {
 }
 
 /// 滑鼠位置換成畫圖那塊裡的 CSS 像素 (x, y)，和那塊的寬、高
-fn local(area: &Cell<Bounds<Pixels>>, at: Point<Pixels>) -> (f64, f64, f64, f64) {
+pub(crate) fn local(area: &Cell<Bounds<Pixels>>, at: Point<Pixels>) -> (f64, f64, f64, f64) {
     let b = area.get();
     (
         f64::from(unpx(at.x - b.origin.x)),
@@ -321,7 +321,7 @@ fn local(area: &Cell<Bounds<Pixels>>, at: Point<Pixels>) -> (f64, f64, f64, f64)
 }
 
 /// 畫圖那塊：量位置存進 area（大小變了下一幀重畫，讓 prepare 照新大小算），再畫
-fn surface(
+pub(crate) fn surface(
     area: Rc<Cell<Bounds<Pixels>>>,
     paint: impl FnOnce(Bounds<Pixels>, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -1305,7 +1305,7 @@ impl Root {
         } else if write.is_some() {
             (
                 None,
-                "寫好按「送出」跟標準答案比 · 寫的字只存在這台 · 點框外再按 Tab 換分頁 · Esc 回到主畫面",
+                "寫好按「送出」跟標準答案比 · 寫到一半的存在這台 · 點框外再按 Tab 換分頁 · Esc 回到主畫面",
             )
         } else if covered {
             (None, "Tab 換分頁")

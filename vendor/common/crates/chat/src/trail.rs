@@ -83,10 +83,18 @@ impl Chats {
         self.talks.values_mut().for_each(Talk::close);
     }
 
-    /// 在 `here` 送一句；上一句還在送就不收
+    /// 在 `here` 送一句；上一句還在送就不收。只是叫她等一下的（[`crate::hold_only`]）不送：她停下，輸入框照樣清掉
     pub fn say(&mut self, here: &Place, a: Ask) -> bool {
+        if crate::hold_only(a.text()) {
+            self.stop();
+            // 沒有後端給的 id：用負的，跟上一次的不一樣就好
+            self.sent = (-self.sent.0.abs() - 1, a.text().to_owned());
+            return true;
+        }
         let ok = self.talks.entry(here.topic.clone()).or_default().say(a);
         if ok {
+            // 她正在別頁那串開口：一樣打斷
+            self.talks.values_mut().for_each(Talk::cut_in);
             self.asked.insert(here.topic.clone(), here.clone());
         }
         ok
@@ -123,6 +131,12 @@ impl Chats {
     /// 最後送成功的那句（id、字），不管在哪頁說的：畫面看到 id 變了就清輸入框（框裡還是這些字才清）
     pub fn sent(&self) -> (i64, &str) {
         (self.sent.0, &self.sent.1)
+    }
+
+    /// 要念出來的那則（[`Talk::reply`]）和它在哪一串：他最後問的那句的
+    pub fn reply(&self) -> Option<(&str, i64, &str, bool)> {
+        let (t, c) = (self.talks.iter()).find(|(_, c)| c.sent() > 0 && c.sent() == self.sent.0)?;
+        c.reply().map(|(of, text, done)| (&**t, of, text, done))
     }
 
     /// 字長出來一點；回要不要重畫
@@ -414,6 +428,27 @@ mod tests {
         };
         c.got(t, n, &what, Ok(what.read(reply).unwrap()), now);
         what
+    }
+
+    /// 她在寫時打「等一下」：她停下，不送、多不出一則，輸入框清得掉；沒在寫時打也不送。後面接著問的照常送
+    #[test]
+    fn wait_stops_her_and_is_not_sent() {
+        let a = place("a", "消息");
+        let say = |c: &mut Chats, t: &str| c.say(&a, Ask::new(t, Some("一段新聞")).unwrap());
+        let mut c = Chats::default();
+        c.look(&a, 0);
+        run(&mut c, "a", 0, json!({"chat": [], "live": null}));
+        say(&mut c, "怎麼了？");
+        run(&mut c, "a", 0, json!({"id": 1, "job": 9}));
+        assert!(say(&mut c, "等一下"));
+        assert!(c.stopping() && c.talk(&a).unwrap().sending().is_none());
+        assert_eq!(c.sent(), (-2, "等一下"));
+        assert_eq!(run(&mut c, "a", 10, json!({})), Do::Stop(9));
+        assert!(say(&mut c, "等一下"));
+        assert!(!c.stopping() && c.talk(&a).unwrap().sending().is_none());
+        assert_eq!(c.sent(), (-3, "等一下"), "再打一次也清得掉");
+        assert!(say(&mut c, "等一下，為什麼跌"));
+        assert!(c.talk(&a).unwrap().sending().is_some());
     }
 
     /// 一頁問、換頁、停下：她在別頁還沒回完也看得到、停得了

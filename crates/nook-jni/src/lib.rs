@@ -40,6 +40,7 @@ mod links;
 mod llm;
 mod llm_code;
 mod llm_map;
+mod llm_math;
 mod media;
 mod natasha;
 mod podcast;

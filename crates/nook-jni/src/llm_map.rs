@@ -37,6 +37,7 @@ struct Seat {
 pub(crate) fn forget() {
     LOGIN.fetch_add(1, Ordering::SeqCst);
     *lock(&MAP) = Seat::default();
+    crate::llm_math::forget();
 }
 
 /// 學習路的站要擺設計台：開著的課撥到哪先記下來
@@ -48,8 +49,9 @@ pub(crate) fn hold() {
 /// 給 Natasha：開著一課時她看得到的（同電腦版 map_seen），算晶片頁那條的 llm-from-scratch
 pub(crate) fn seen() -> Option<(ChipAt, Vec<String>)> {
     let g = lock(&MAP);
-    g.tour.open.as_ref()?;
-    let say = g.tour.seen()?;
+    let key = g.tour.open.as_ref()?;
+    let mut say = g.tour.seen()?;
+    say.extend(crate::llm_math::seen(key));
     let at = ChipAt {
         design: LLM.into(),
         file: NO_FILE.into(),
@@ -121,6 +123,7 @@ fn lesson(g: &Seat, l: &Lesson) -> Value {
         Make::Desk => "desk",
         Make::Bpe => "bpe",
         Make::Attn => "attn",
+        Make::Math(_) => "math",
         Make::None => "none",
     };
     let look = match b.kind {
@@ -138,6 +141,10 @@ fn lesson(g: &Seat, l: &Lesson) -> Value {
         "build": {
             "kind": kind, "say": b.say, "look": look,
             "bpe": b.bpe().map(|x| bpe(&x, g.bpe)),
+            "math": matches!(b.kind, Make::Math(_)).then(|| json!({
+                "guess": b.guess(), "steps": b.steps(), "formula": b.formula(),
+                "parts": crate::llm_math::parts(&l.key),
+            })),
         },
         "real": l.real.as_ref().map(|x| json!({
             "title": x.title, "cols": x.cols, "rows": x.rows, "note": x.note, "link": x.link(),
@@ -156,8 +163,7 @@ fn view_of(g: &Seat, labs: Vec<Value>) -> Value {
     let (map_at, map_err) = fetch(&t.map_at);
     let (lesson_at, lesson_err) = fetch(&t.lesson_at);
     let title = match t.lesson.as_ref() {
-        Some(l) if !l.no.is_empty() => format!("第 {} 課：{}", l.no, l.title),
-        Some(l) => l.title.clone(),
+        Some(l) => l.name(),
         None => (t.open.as_ref())
             .and_then(|k| t.map.as_ref()?.find(k))
             .map_or_else(String::new, |b| b.title),
@@ -233,6 +239,9 @@ fn took(n: u64, key: &str, got: Result<Option<Lesson>, ApiError>) {
             return;
         }
         crate::llm::with_desk(|d| g.tour.place(d));
+        if let Some(l) = &g.tour.lesson {
+            crate::llm_math::open(l);
+        }
         g.tour.lesson.as_ref().map_or(vec![], |l| l.labs.clone())
     };
     crate::journey::llm_more(labs);
@@ -344,9 +353,6 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_mapAsk<'l>(
 mod tests {
     use super::*;
 
-    /// 全圖、學習路那條都是整個 App 一份：這裡的測試一個一個跑
-    static ONE: Mutex<()> = Mutex::new(());
-
     fn got_map(m: Option<Map>) -> Value {
         let n = lock(&MAP).tour.ask_map();
         lock(&MAP).tour.got_map(n, Ok(m));
@@ -356,7 +362,7 @@ mod tests {
     /// 開一課：課的題接到學習路那條（判題找得到）、課頁帶得出題目；回全圖題目收掉、要再拿一次全圖
     #[test]
     fn 全圖_開課_題目接得上() {
-        let _g = lock(&ONE);
+        let _g = crate::test_global(); // 登出、學習路的測試會清掉同一份
         forget();
         let v = got_map(Some(nook_core::llm::map::sample()));
         assert_eq!(v["map_at"], "done", "{v}");
@@ -397,7 +403,7 @@ mod tests {
     /// 晚回來的課不算：開了 A 又開 B，A 回來不蓋掉
     #[test]
     fn 晚回來的課不算() {
-        let _g = lock(&ONE);
+        let _g = crate::test_global();
         forget();
         got_map(Some(nook_core::llm::map::sample()));
         act("open", "tokens", 0);
@@ -414,7 +420,7 @@ mod tests {
     /// 後端沒有全圖：gone（照舊畫設計台和學習路），不是錯
     #[test]
     fn 後端沒有全圖_是_gone() {
-        let _g = lock(&ONE);
+        let _g = crate::test_global();
         forget();
         let v = got_map(None);
         assert_eq!(v["map_at"], "gone", "{v}");

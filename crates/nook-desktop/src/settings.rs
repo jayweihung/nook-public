@@ -924,7 +924,7 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::BufRead;
     use std::net::TcpListener;
 
     fn rel(version: &str, sha256: &str) -> AppRelease {
@@ -947,12 +947,18 @@ mod tests {
     /// 對的留下正式檔名、不留 .part；對不上的兩個都不留
     #[test]
     fn download_keeps_only_verified_file() {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        // 打包用的受限帳號只連得到 CI_PORT_BASE 起的 50 個本機埠；平常沒有這個變數，隨機挑
+        let port = (std::env::var("CI_PORT_BASE").ok())
+            .and_then(|p| p.parse::<u16>().ok())
+            .map_or(0, |b| b + 40);
+        let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
         let base = format!("http://{}", l.local_addr().unwrap());
         let h = std::thread::spawn(move || {
             for body in ["abc", "abd"] {
                 let (mut s, _) = l.accept().unwrap();
-                let _ = s.read(&mut [0; 4096]);
+                // 整個請求讀完才回：沒讀完就關，對方有時會先看到斷線
+                let mut head = std::io::BufReader::new(&s).lines();
+                while head.next().is_some_and(|l| !l.unwrap().is_empty()) {}
                 write!(
                     s,
                     "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{body}"

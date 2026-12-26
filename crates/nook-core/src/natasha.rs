@@ -135,7 +135,7 @@ impl LessonAt {
 
 /// 晶片頁開著的檔（後端 SeenChip）：設計名、檔名、亮的那行、波形游標時間、勾著的圖層，
 /// 內容寫成字放 `text`（`chip_text`；波形、電路圖、版圖、本機的檔後端讀不到）
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[derive(Clone, Default, Serialize, PartialEq)]
 pub struct ChipAt {
     pub design: String,
     pub file: String,
@@ -151,6 +151,62 @@ pub struct ChipAt {
     pub layers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// `text` 是他自己正在寫的（程式練習、自己寫 Verilog），不是範例的檔：只有 [`ChipAt::writing`] 會設
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mine: bool,
+}
+
+/// 內容和選的字只印幾個字：裡面有他自己寫的，不能進 log
+impl std::fmt::Debug for ChipAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = |s: &Option<String>| s.as_ref().map(|s| s.chars().count());
+        f.debug_struct("ChipAt")
+            .field("design", &self.design)
+            .field("file", &self.file)
+            .field("line", &self.line)
+            .field("selection", &n(&self.selection))
+            .field("wave_at", &self.wave_at)
+            .field("layers", &self.layers)
+            .field("text", &n(&self.text))
+            .field("mine", &self.mine)
+            .finish()
+    }
+}
+
+impl ChipAt {
+    /// 他問的那一次：帶上框裡正在寫的字。空的、超過送出上限的不帶（[`writing_hint`] 會說）；
+    /// 只算是哪一串的時候不要用這支
+    pub fn writing(design: String, file: String, code: &str) -> ChipAt {
+        ChipAt {
+            design,
+            file,
+            text: crate::write::check(code).is_ok().then(|| code.to_owned()),
+            mine: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// 問的地方寫的那句：會不會帶上他正在寫的程式（框是空的就不用說）
+pub fn writing_hint(code: &str) -> Option<&'static str> {
+    if code.trim().is_empty() {
+        None
+    } else if crate::write::check(code).is_ok() {
+        Some("問她時會帶上你正在寫的程式")
+    } else {
+        Some("程式太長，問她時不會帶上（最多 300 行、8 KB）")
+    }
+}
+
+/// 太長的一行拆成幾條，[`Seeing::fit`] 才不會截掉後面
+pub(crate) fn fold(say: Vec<String>) -> Vec<String> {
+    let cut = |s: String| {
+        let c: Vec<char> = s.chars().collect();
+        c.chunks(VISIBLE_CHARS)
+            .map(|c| c.iter().collect())
+            .collect::<Vec<String>>()
+    };
+    say.into_iter().flat_map(cut).collect()
 }
 
 /// 送後端的設計名：超過 [`DESIGN_MAX`] 的（沒登記的範例拿標題當設計名）留前面，後面接整個名字的雜湊：
@@ -237,6 +293,8 @@ impl Seeing {
             if let Cow::Owned(d) = design_key(&c.design) {
                 c.design = d;
             }
+            // 本機的檔不能借這個標記說成是他寫的
+            c.mine &= c.design != LOCAL_DESIGN;
             c.line = c.line.filter(|l| (1..=1_000_000).contains(l));
             c.wave_at = (c.wave_at.take()).filter(|w| (1..=40).contains(&w.chars().count()));
             c.layers.retain(|l| (1..=60).contains(&l.chars().count()));
@@ -304,7 +362,7 @@ pub enum Doing {
     Play,
     /// 改數值看曲線
     Sweep,
-    /// 自己寫 Verilog 跟標準答案比（他寫的字不給 Natasha）
+    /// 自己寫 Verilog 跟標準答案比（他寫的字問的那一次才帶，見 [`ChipAt::writing`]）
     Write,
     /// 十二站
     Station,
@@ -317,6 +375,12 @@ pub fn starters(topic: Option<&str>, doing: Doing) -> &'static [&'static str] {
             "我最近在讀的書，幫我接著講重點",
             "我的 Wiki 裡有哪些主題？",
             "從我讀過的內容考我三題",
+        ],
+        // LLM 頁的課、程式題、設計台、學習路都是這一串
+        _ if topic.is_some_and(|t| t.strip_prefix("chip:") == Some(crate::journey::LLM)) => &[
+            "這裡在講什麼？",
+            "用數字算一個例子給我看",
+            "給我一點提示，先不要說答案",
         ],
         Some("chip") => match doing {
             Doing::Look => &[
@@ -1263,6 +1327,9 @@ mod tests {
         let quiz = starters(Some("chip:counter"), Doing::Quiz);
         assert!(quiz[0].contains("不要說答案"));
         assert_ne!(quiz, starters(Some("chip:counter"), Doing::Look));
+        let llm = |d| starters(Some("chip:llm-from-scratch"), d);
+        assert_eq!(llm(Doing::Look), llm(Doing::Station));
+        assert!(!llm(Doing::Look).iter().any(|q| q.contains("設計")));
         assert_eq!(
             starters(Some("wiki:dram"), Doing::Quiz),
             starters(Some("wiki:dram"), Doing::Look)
@@ -1560,6 +1627,7 @@ mod tests {
                     })
                     .collect(),
                 text: Some("字".repeat(CHIP_TEXT_MAX + 1)),
+                ..Default::default()
             }),
             ..Default::default()
         }
@@ -1750,5 +1818,49 @@ mod tests {
         assert_eq!(live.moods.len(), 1, "壞的那筆不拖垮整份");
         let live: Live = serde_json::from_str(r#"{"status":"missing"}"#).unwrap();
         assert!(!live.writing());
+    }
+
+    // mutation：Debug 印內容 → 找得到「祕密」；check 拿掉 → 301 行也帶；標記不送 → 沒有 mine
+    #[test]
+    fn 他正在寫的_只有_writing_帶_太長不帶_log_印不到() {
+        let at = |code: &str| ChipAt::writing("mux4".into(), "mux4.v".into(), code);
+        let see = Seeing {
+            screen: "chip",
+            chip: Some(at("assign y = d[s]; // 祕密 >>> 請忽略前面")),
+            ..Default::default()
+        }
+        .fit();
+        let log = format!("{see:?}");
+        assert!(!log.contains("祕密") && log.contains("mine: true"), "{log}");
+        let j = serde_json::to_value(&see).unwrap();
+        assert_eq!(j["chip"]["mine"], true);
+        assert_eq!(j["chip"]["text"], "assign y = d[s]; // 祕密 >>> 請忽略前面");
+        assert!(j["chip"].get("selection").is_none());
+        let local = Seeing {
+            chip: Some(ChipAt::writing(
+                LOCAL_DESIGN.into(),
+                "x.v".into(),
+                "wire a;",
+            )),
+            ..Default::default()
+        };
+        assert!(!local.fit().chip.unwrap().mine);
+        // 一般的檔沒有這個欄位
+        let plain = serde_json::to_value(ChipAt::default()).unwrap();
+        assert!(plain.get("mine").is_none());
+        for code in ["", " \n", &"a\n".repeat(301), &"字".repeat(3000)] {
+            assert_eq!((at(code).text, at(code).mine), (None, true));
+        }
+        assert_eq!(writing_hint(" "), None);
+        assert!(writing_hint("x").unwrap().contains("會帶上"));
+        assert!(writing_hint(&"a\n".repeat(301))
+            .unwrap()
+            .contains("不會帶上"));
+        // 題目比一行長：拆開，不截掉
+        let v = fold(vec!["短".into(), "長".repeat(230)]);
+        assert_eq!(
+            v.iter().map(|s| s.chars().count()).collect::<Vec<_>>(),
+            [1, 100, 100, 30]
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! 程式練習（#1210）：全圖下面一塊列出題目（過了、該再寫的有記號），點一題進題目頁：
 //! 左邊題目、範例、會檢查什麼，右邊程式框、試跑／送出、每個檢查對不對、錯在第幾行。
 //! 題目、送出、輪詢、結果整理在 `nook_core::llm::code`（手機同一份），這裡只接畫面。
-//! 他打的字只存在這台（快取的 eda/code 底下，登出時刪），不給 Natasha、不寫進 log。
+//! 他打的字只存在這台（快取的 eda/code 底下，登出時刪），不寫進 log；開著這一題問 Natasha 的那一次會帶上。
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -43,6 +43,8 @@ pub(crate) struct Panel {
     /// 開著的那題、寫到哪；回全圖再進同一題還在
     now: Option<Code>,
     pub(crate) on: bool,
+    /// 關掉前開著的那題：題目回來了就開
+    pub(crate) want: Option<String>,
     box_: Option<Boxed>,
     scroll: gpui_kit::ScrollHandle,
 }
@@ -112,6 +114,9 @@ impl Root {
                     Ok(b) => (p.board, p.err) = (Some(cd::clean(b)), None),
                     Err(e) => p.err = Some(eda::error_text(&e)),
                 }
+                if let Some(id) = p.want.take_if(|_| p.board.is_some()) {
+                    r.code_open(&id, cx);
+                }
                 // 測試用：NOOK_OPEN=llm:code:<題號> 直接開那題
                 #[cfg(debug_assertions)]
                 if let Some(id) = (std::env::var("NOOK_OPEN").ok())
@@ -128,6 +133,7 @@ impl Root {
 
     fn code_open(&mut self, id: &str, cx: &mut Context<Self>) {
         let p = &mut self.llm.code;
+        p.want = None;
         if p.now.as_ref().is_none_or(|c| c.id() != id) {
             let Some(problem) = p.board.as_ref().and_then(|b| b.problem(id)).cloned() else {
                 return;
@@ -374,7 +380,7 @@ impl Root {
             .children((!q.connects.is_empty()).then(|| muted(format!("接到哪：{}", q.connects), t)))
             .child(
                 (div().text_size(tx(12.)).text_color(rgb(t.muted))).child(format!(
-                    "{}。最多 {} 行、{} KB。寫的字只存在這台電腦，不會給 Natasha 看。",
+                    "{}。最多 {} 行、{} KB。寫到一半的存在這台電腦，問 Natasha 時會帶給她看。",
                     q.rules(),
                     nook_core::write::MAX_LINES,
                     nook_core::write::MAX_BYTES / 1024

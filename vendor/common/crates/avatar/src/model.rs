@@ -39,16 +39,24 @@ pub struct Node {
 /// 作者沒做頭髮陰影時用的暗面顏色（線性色）
 const HAIR_SHADE: [f32; 3] = [0.62, 0.50, 0.52];
 
-/// 暗面顏色：照檔案；只有頭髮的暗面設得跟亮面一模一樣（整頭一片平的色塊）時補一點暖色陰影
+/// 暗面顏色：照檔案，兩種例外。頭髮的暗面設得跟亮面一模一樣（整頭一片平的色塊）時補一點暖色陰影；
+/// 衣服只改了亮面的色、暗面還是灰的（背光處透出一塊灰黃色）時，暗面跟著染成那個色
 fn shade_color(
     name: Option<&str>,
+    base: [f32; 4],
     factor: [f32; 3],
     shade_tex: Option<usize>,
     base_tex: Option<usize>,
 ) -> [f32; 3] {
+    let is = |k: &str| name.is_some_and(|n| n.contains(k));
+    let spread = |c: &[f32]| {
+        c.iter().fold(0.0, |m, &v| f32::max(m, v)) - c.iter().fold(1.0, |m, &v| f32::min(m, v))
+    };
     let flat = factor == [1.0; 3] && shade_tex.is_none_or(|t| Some(t) == base_tex);
-    if flat && name.is_some_and(|n| n.contains("HAIR")) {
+    if flat && is("HAIR") {
         HAIR_SHADE
+    } else if is("CLOTH") && spread(&base[..3]) > 0.2 && spread(&factor) < 0.1 {
+        std::array::from_fn(|i| factor[i] * base[i])
     } else {
         factor
     }
@@ -288,6 +296,7 @@ impl Model {
                     .map(|t| t.source().index());
                 let shade_color = shade_color(
                     m.name(),
+                    pbr.base_color_factor(),
                     f32s(mt.get("shadeColorFactor"), [1.0; 3]),
                     shade_tex,
                     base_tex,
@@ -705,12 +714,36 @@ pub(crate) mod tests {
     fn only_unshaded_hair_gets_a_shade() {
         let hair = Some("N00_000_Hair_00_HAIR (Instance)");
         let white = [1.0; 3];
-        assert_eq!(shade_color(hair, white, Some(3), Some(3)), HAIR_SHADE);
-        assert_eq!(shade_color(hair, white, None, Some(3)), HAIR_SHADE);
+        assert_eq!(
+            shade_color(hair, [1.0; 4], white, Some(3), Some(3)),
+            HAIR_SHADE
+        );
+        assert_eq!(
+            shade_color(hair, [1.0; 4], white, None, Some(3)),
+            HAIR_SHADE
+        );
         // 作者有做暗面（另一張貼圖或另一個顏色）照作者的
-        assert_eq!(shade_color(hair, white, Some(4), Some(3)), white);
-        assert_eq!(shade_color(hair, [0.5; 3], Some(3), Some(3)), [0.5; 3]);
+        assert_eq!(shade_color(hair, [1.0; 4], white, Some(4), Some(3)), white);
+        assert_eq!(
+            shade_color(hair, [1.0; 4], [0.5; 3], Some(3), Some(3)),
+            [0.5; 3]
+        );
         // 臉和衣服不動
-        assert_eq!(shade_color(Some("Face_00_SKIN"), white, None, None), white);
+        assert_eq!(
+            shade_color(Some("Face_00_SKIN"), [1.0; 4], white, None, None),
+            white
+        );
+        // 改色的外套：暗面沒跟著染就染上；作者自己染過的、接近灰的褲子、皮膚不動
+        let (coat, blue) = (Some("Tops_01_CLOTH_01"), [0.2, 0.1, 1.0, 1.0]);
+        let got = shade_color(coat, blue, [0.5, 0.4, 0.5], None, None);
+        assert_eq!(got, [0.5 * 0.2, 0.4 * 0.1, 0.5]);
+        let own = [0.1, 0.06, 0.6];
+        assert_eq!(shade_color(coat, blue, own, None, None), own);
+        let pants = [0.34, 0.34, 0.39, 1.0];
+        assert_eq!(shade_color(coat, pants, [0.5; 3], None, None), [0.5; 3]);
+        assert_eq!(
+            shade_color(Some("Body_00_SKIN"), blue, [0.5; 3], None, None),
+            [0.5; 3]
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! LLM 程式練習（#1210，同電腦版 llm/code.rs）：全圖底下列題目，點一題寫 Python、試跑、送出。
 //! 寫到哪、送出去跑到哪、結果怎麼說在 `nook_core::llm::code`（電腦版同一份），這裡只轉 JSON。
-//! 他打的字只存在這台（eda/code/<題號>.py），不給 Natasha、不寫進 log。
+//! 他打的字只存在這台（eda/code/<題號>.py），不寫進 log；開著這一題問 Natasha 的那一次會帶上。
 //! codeLoad、codeStep 會連網，不要在 UI 執行緒叫。
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +13,7 @@ use jni::JNIEnv;
 use nook_core::api::ApiError;
 use nook_core::eda::error_text;
 use nook_core::llm::code::{self as cd, Board, Code, Mark, Mode, Tone};
-use nook_core::natasha::{ChipAt, NO_FILE};
+use nook_core::natasha::ChipAt;
 use serde_json::{json, Value};
 
 use crate::{api, api_err, call, lock, string, text};
@@ -41,16 +41,29 @@ pub(crate) fn forget() {
     *lock(&CODE) = Seat::default();
 }
 
-/// 給 Natasha：開著一題時她看得到的（同電腦版 map_seen），算晶片頁那條的 llm-from-scratch。他寫的字不給
-pub(crate) fn seen() -> Option<(ChipAt, Vec<String>)> {
+/// 給 Natasha：開著一題時她看得到的（同電腦版 map_seen），算晶片頁那條的 llm-from-scratch。
+/// `full`（他問的那一次）才帶框裡的字
+pub(crate) fn seen(full: bool) -> Option<(ChipAt, Vec<String>)> {
     let g = lock(&CODE);
     let c = g.now.as_ref().filter(|_| g.on)?;
-    let at = ChipAt {
-        design: nook_core::journey::LLM.into(),
-        file: NO_FILE.into(),
-        ..Default::default()
+    let (design, file) = (nook_core::journey::LLM.to_owned(), c.file());
+    let at = if full {
+        ChipAt::writing(design, file, c.code())
+    } else {
+        ChipAt {
+            design,
+            file,
+            ..Default::default()
+        }
     };
     Some((at, c.tell()))
+}
+
+/// 問她時會不會帶上框裡的字（寫在「在聊」下面）；沒開著題是 None
+pub(crate) fn hint() -> Option<&'static str> {
+    let g = lock(&CODE);
+    let c = g.now.as_ref().filter(|_| g.on)?;
+    nook_core::natasha::writing_hint(c.code())
 }
 
 fn tone(t: Tone) -> &'static str {
@@ -87,7 +100,7 @@ fn open_json(c: &Code) -> Value {
         "signature": p.signature,
         "examples": p.examples.iter().map(|e| json!({"call": e.call, "want": e.want})).collect::<Vec<_>>(),
         "tests": p.tests, "connects": p.connects,
-        "limits": format!("{}。最多 {} 行、{} KB。寫的字只存在這台，不會給 Natasha 看。",
+        "limits": format!("{}。最多 {} 行、{} KB。寫到一半的存在這台，問 Natasha 時會帶給她看。",
             p.rules(), nook_core::write::MAX_LINES, nook_core::write::MAX_BYTES / 1024),
         "code": c.code(),
         "tone": tone(v.tone), "say": v.say, "busy": v.busy.map(mode), "stale": v.stale, "moved": v.moved,
@@ -316,7 +329,7 @@ mod tests {
 
     // mutation：關起來不收 → open 不是 null；seen 帶字 → 找得到「祕密」；edit 不存 → 重開不是 MINE
     #[test]
-    fn 開題_寫_關起來留著_給_natasha_的不帶他寫的字() {
+    fn 開題_寫_關起來留著_問_natasha_那一次才帶他寫的字() {
         let _g = crate::test_global();
         crate::test_cache();
         forget();
@@ -336,12 +349,34 @@ mod tests {
         );
         let e = edit(MINE);
         assert_eq!(e["moved"], true);
-        let (_, say) = seen().unwrap();
+        let here = json!({"screen": "llm"});
+        // 只算是哪一串：不帶；問的那一次：帶這一題的，題目和結果在 visible
+        let t = crate::natasha::topic(&here.to_string());
+        assert_eq!(t["topic"], "chip:llm-from-scratch");
+        assert!(t["hint"].as_str().unwrap().contains("會帶上"), "{t}");
+        let (at, _) = seen(false).unwrap();
+        assert_eq!((at.text, at.mine), (None, false));
+        let s = crate::natasha::seeing(&here).fit();
+        assert!(!format!("{s:?}").contains("祕密"), "log 印得到他的字");
+        let j = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            (&j["chip"]["text"], &j["chip"]["mine"]),
+            (&json!(MINE), &json!(true))
+        );
+        assert!(j["chip"].get("selection").is_none());
+        assert_eq!(j["chip"]["file"], "M01.py");
+        // 寫程式時畫面上沒有設計台：那些數字不帶
+        assert!(!s.visible.iter().any(|l| l.contains("設計台")), "{s:?}");
+        let (_, say) = seen(true).unwrap();
         assert!(say.iter().any(|s| s.contains("點積")));
         assert!(!say.join("\n").contains("祕密"));
         let v = act("close", "");
         assert!(v["open"].is_null());
-        assert!(seen().is_none());
+        assert!(seen(true).is_none());
+        assert!(crate::natasha::topic(&here.to_string())["hint"].is_null());
+        assert!(!serde_json::to_string(&crate::natasha::seeing(&here))
+            .unwrap()
+            .contains("祕密"));
         // 換帳號再開：從這台存的那份接著寫
         forget();
         took(&mut lock(&CODE), Ok(board()));

@@ -27,7 +27,7 @@ use nook_core::api::{ApiError, Client};
 use nook_core::chat::{hold_only, Event, Hers, Said};
 use nook_core::look::{mix, Figure};
 use nook_core::natasha::{
-    self, BookAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
+    self, BookAt, ChipAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
 };
 use nook_core::picture::{Picture, FITTING, MAX, NEED_WORDS, TOO_MANY};
 use nook_core::reader::{self, At};
@@ -35,8 +35,8 @@ use nook_core::spot::{opens, Source};
 use nook_core::thread::{Row as _, Spot, Thread, Turned};
 use nook_core::typing;
 use nook_core::{api::TrendRow, media, trend};
+use nook_draw::avatar::wave::{Wave, BARS, FLOOR};
 use nook_draw::avatar::{AvatarState, Mood};
-use nook_draw::voice::{Voice as Wave, BARS, FLOOR};
 
 use crate::lesson::SAID_BG;
 use crate::picture::{self, Raw, Seen, Shot, Thumb};
@@ -940,12 +940,11 @@ impl Root {
                 let at = if full {
                     self.chip_at()
                 } else {
-                    self.chip_where()
-                        .map(|(design, file)| nook_core::natasha::ChipAt {
-                            design,
-                            file,
-                            ..Default::default()
-                        })
+                    self.chip_where().map(|(design, file)| ChipAt {
+                        design,
+                        file,
+                        ..Default::default()
+                    })
                 };
                 if let Some(c) = at {
                     s.screen = "chip";
@@ -974,19 +973,27 @@ impl Root {
                 let j = &self.llm.jr;
                 let station = (j.study.ask(nook_core::journey::LLM)).filter(|_| j.open);
                 // 全圖開著一課（#1195）也算 llm-from-scratch
+                let code = self.map_mine().filter(|_| station.is_none());
                 let station = station.map(|(_, say)| say).or_else(|| self.map_seen());
                 if let Some(say) = &station {
+                    let design = nook_core::journey::LLM.to_owned();
+                    let file = code.map_or(nook_core::natasha::NO_FILE.into(), |c| c.file());
                     s.screen = "chip";
-                    s.chip = Some(nook_core::natasha::ChipAt {
-                        design: nook_core::journey::LLM.into(),
-                        file: nook_core::natasha::NO_FILE.into(),
-                        ..Default::default()
+                    // 開著程式練習：他問的這一次帶上框裡的字
+                    s.chip = Some(match code.filter(|_| full) {
+                        Some(c) => ChipAt::writing(design, file, c.code()),
+                        None => ChipAt {
+                            design,
+                            file,
+                            ..Default::default()
+                        },
                     });
                     if full {
                         s.visible = say.clone();
                     }
                 }
-                if full {
+                // 寫程式時畫面上沒有設計台：那一大串數字不帶
+                if full && code.is_none() {
                     s.visible.extend(self.llm.desk.seen());
                     // 送去訓練的那筆練到哪（同手機）
                     s.visible.extend(self.llm.train.t.tell(&self.llm.desk));
@@ -1001,6 +1008,16 @@ impl Root {
             Section::Natasha => {}
         }
         s
+    }
+
+    /// 這一頁問她時會不會帶上他正在寫的程式：寫在「在聊」下面
+    fn natasha_hint(&self) -> Option<&'static str> {
+        let code = match self.page() {
+            Section::Chip => self.chip_mine(),
+            Section::Llm if !self.llm.jr.open => self.map_mine().map(|c| c.code()),
+            _ => None,
+        };
+        nook_core::natasha::writing_hint(code?)
     }
 
     /// 熱門卡的「三句話」：打開右欄，替我問這一句；內容當資料帶過去
@@ -3300,7 +3317,8 @@ impl Root {
                     .pb(px(4.))
                     .text_size(tx(12.))
                     .text_color(rgb(t.muted))
-                    .child(div().truncate().child(format!("在聊：{label}"))),
+                    .child(div().truncate().child(format!("在聊：{label}")))
+                    .children(self.natasha_hint().map(|h| div().child(h))),
             )
             .child(
                 (div().relative().flex_1().min_h_0().flex().flex_col())

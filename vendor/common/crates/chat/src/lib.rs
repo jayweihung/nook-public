@@ -142,6 +142,8 @@ pub fn mood_at(moods: &[MoodAt], text: &str, byte: usize) -> Option<String> {
 pub enum Face {
     #[default]
     Idle,
+    /// 用講的：在聽他說
+    Listening,
     Thinking,
     /// 正在寫的那句和它的語氣；字停下來等後端時是空的（嘴閉著）
     Speaking(String, Option<String>),
@@ -365,6 +367,8 @@ pub struct Talk {
     seq: u32,
     /// 那件什麼時候送的
     asked: i64,
+    /// 最後那句什麼時候送的：等她開口時數秒；重開 App 才讀到的不知道
+    since: Option<i64>,
     due: i64,
     /// 畫面長到她寫的第幾個 byte、上次長是什麼時候
     shown: usize,
@@ -397,10 +401,11 @@ impl Talk {
         (self.note, self.stale, self.due) = (None, true, 0);
     }
 
-    /// 送一句；上一句還在送就不收
+    /// 送一句；上一句還在送就不收。她已經開口了就先打斷（寫到的後端會留），還在想、在查的不打斷，她照順序回
     pub fn say(&mut self, a: Ask) -> bool {
         let ok = self.ask.is_none();
         if ok {
+            self.cut_in();
             (self.ask, self.note, self.unsent) = (Some(a), None, None);
         }
         ok
@@ -411,15 +416,20 @@ impl Talk {
         self.stop = self.job.is_some();
     }
 
+    /// 他又說了一句：她開口了才停
+    fn cut_in(&mut self) {
+        self.stop |= self.job.is_some() && !self.end && !self.live.partial.trim().is_empty();
+    }
+
     pub fn next(&mut self, now: i64) -> Next {
         if matches!(self.out, Some((_, true))) {
             return Next::Wait;
         }
         // 送出、停下不等正在讀的那件（它回來時號碼對不上，丟掉）
-        let what = if let Some(a) = &self.ask {
-            Do::Say(a.clone())
-        } else if let (true, Some(j)) = (self.stop, self.job) {
+        let what = if let (true, Some(j)) = (self.stop, self.job) {
             Do::Stop(j)
+        } else if let Some(a) = &self.ask {
+            Do::Say(a.clone())
         } else if self.out.is_some() {
             return Next::Wait;
         } else {
@@ -508,6 +518,9 @@ impl Talk {
                     }
                 }
                 let answered = self.lines.last().is_some_and(Line::hers);
+                if answered {
+                    self.since = None;
+                }
                 if std::mem::take(&mut self.ended) && self.job.is_none() && !answered {
                     self.note = Some(NO_REPLY.into());
                 } else if self.job.is_none() && self.lines.last().is_some_and(|l| !l.hers()) {
@@ -518,6 +531,7 @@ impl Talk {
                 let a = self.ask.take();
                 self.forget_job();
                 (self.sent, self.job, self.stale) = (s.id, s.job, true);
+                self.since = Some(self.asked);
                 self.note = s.job.is_none().then(|| LATER.into());
                 self.lines.push(Line {
                     id: s.id,
@@ -581,12 +595,21 @@ impl Talk {
 
     /// 每 [`typing::TICK_MS`] 叫一次：後端一段一段給的字平滑長出來。回畫面要不要重畫
     pub fn grow(&mut self, now: i64) -> bool {
+        let was = self.waited();
         let ms = (now - std::mem::replace(&mut self.grew, now)).clamp(0, 250) as u64;
         let more = self.shown < self.live.partial.len();
         if more {
             self.shown = typing::step(&self.live.partial, self.shown, ms.max(1));
         }
-        more
+        more || self.waited() != was
+    }
+
+    /// 還沒開口時等了幾秒
+    fn waited(&self) -> Option<u64> {
+        let quiet = self.job.is_some()
+            && self.live.partial.trim().is_empty()
+            && self.live.paused().is_none();
+        Some((self.grew - self.since.filter(|_| quiet)?).max(0) as u64 / 1000)
     }
 
     /// 還有沒長出來的字
@@ -598,8 +621,24 @@ impl Talk {
     pub fn writing(&self) -> Option<(String, String)> {
         self.job.map(|_| {
             let t = typing::tidy(&self.live.partial, self.shown);
-            (t, self.live.doing())
+            let doing = self.live.doing();
+            match self.waited() {
+                Some(s) => (t, typing::waited(doing.trim_end_matches('…'), s)),
+                None => (t, doing),
+            }
         })
+    }
+
+    /// 要念出來的那則：回哪一句的、她寫到哪（原文）、寫完了沒。這次開著 App 問的才有，以前的不念
+    pub fn reply(&self) -> Option<(i64, &str, bool)> {
+        if self.sent == 0 {
+            return None;
+        }
+        if self.job.is_some() {
+            return Some((self.sent, &self.live.partial, false));
+        }
+        let l = self.lines.last()?;
+        (l.hers() && l.id > self.sent).then_some((self.sent, &*l.body, true))
     }
 
     /// 人物現在的樣子：在送、還沒開口是在想，字在長是在講，額度用完在等就閒著
@@ -1008,6 +1047,77 @@ mod tests {
         c.close();
         assert!(c.look(3_000));
         take(&mut c, 3_000, Do::Load);
+    }
+
+    /// 輪到的那件（不管哪件）收到 `got`
+    fn go(c: &mut Talk, got: Got, now: i64) {
+        match c.next(now) {
+            Next::Do(n, d) => c.got(n, &d, Ok(got), now),
+            x => panic!("{x:?}"),
+        }
+    }
+
+    /// 她查了很久還沒開口：寫等了幾秒；開口了就不寫。重開 App 才讀到的不亂寫
+    #[test]
+    fn waiting_says_how_long() {
+        let mut c = Talk::default();
+        c.look(0);
+        go(&mut c, chat(vec![], None), 0);
+        assert!(c.say(ask("先看哪檔")));
+        go(
+            &mut c,
+            Got::Said(serde_json::from_value(json!({"id": 5, "job": 9})).unwrap()),
+            1_000,
+        );
+        go(
+            &mut c,
+            chat(vec![line(5, "jay", "先看哪檔")], Some(9)),
+            1_000,
+        );
+        c.grow(2_000);
+        assert_eq!(c.writing().unwrap().1, "在想…");
+        assert!(c.grow(13_000), "換一秒就要重畫");
+        assert!(!c.grow(13_100));
+        assert_eq!(c.writing().unwrap().1, "在想…（12 秒）");
+        let l = json!({"status": "running", "partial": "先看"});
+        go(
+            &mut c,
+            Got::Live(serde_json::from_value(l).unwrap()),
+            14_000,
+        );
+        assert_eq!(c.writing().unwrap().1, "");
+
+        let mut c = Talk::default();
+        c.look(0);
+        go(
+            &mut c,
+            chat(vec![line(5, "jay", "先看哪檔")], Some(9)),
+            50_000,
+        );
+        c.grow(60_000);
+        assert_eq!(c.writing().unwrap().1, "在想…");
+    }
+
+    /// 她開口了再說一句＝打斷她；還在想就排著，兩句都會回
+    #[test]
+    fn talking_over_her_cuts_her_off() {
+        for (partial, cut) in [("", false), ("先看", true)] {
+            let mut c = Talk::default();
+            c.look(0);
+            go(&mut c, chat(vec![line(5, "jay", "先看哪檔")], Some(9)), 0);
+            let l = json!({"status": "running", "partial": partial});
+            go(&mut c, Got::Live(serde_json::from_value(l).unwrap()), 0);
+            assert!(c.say(ask("不是，看大盤")));
+            let mut did = Vec::new();
+            for _ in 0..2 {
+                if let Next::Do(n, what) = c.next(9_000) {
+                    c.got(n, &what, Ok(Got::Done), 9_000);
+                    did.push(what);
+                }
+            }
+            assert_eq!(did.first() == Some(&Do::Stop(9)), cut, "{did:?}");
+            assert!(matches!(did[cut as usize], Do::Say(_)), "{did:?}");
+        }
     }
 
     #[test]

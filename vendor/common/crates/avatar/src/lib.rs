@@ -12,6 +12,7 @@ pub mod prop;
 pub mod render;
 pub mod spring;
 pub mod stage;
+pub mod wave;
 
 pub use model::LoadError;
 pub use motion::{AvatarState, Mood, Side};

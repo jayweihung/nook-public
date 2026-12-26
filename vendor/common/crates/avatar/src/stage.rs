@@ -59,6 +59,7 @@ fn fps(s: AvatarState) -> f64 {
 fn input(face: Face) -> AvatarInput {
     let (state, words, mood) = match face {
         Face::Idle => (AvatarState::Idle, String::new(), None),
+        Face::Listening => (AvatarState::Listening, String::new(), None),
         Face::Thinking => (AvatarState::Thinking, String::new(), None),
         Face::Speaking(w, m) => (AvatarState::Speaking, w, m),
     };

@@ -1,6 +1,7 @@
-//! 語音對話的聲波（#1159）：電腦、手機畫同一組直條。這裡只算每條多高（0–1），
+//! 語音對話的聲波：電腦、手機畫同一組直條。2026-12-26 從 nook `5efe775` 的 nook-draw voice.rs 搬來。
+//!這裡只算每條多高（0–1），
 //! 兩邊照自己的主題色畫圓角直條（同英語聽力的聲波圖）。建議顏色：聽、講用 accent，其他用 muted。
-use crate::avatar::{motion, AvatarState};
+use crate::{motion, AvatarState};
 
 /// 直條數（單數，中間那條是最新的音量）
 pub const BARS: usize = 21;
@@ -10,9 +11,9 @@ pub const FLOOR: f32 = 0.06;
 const STEP: f64 = 0.05;
 const HALF: usize = BARS / 2;
 
-/// 一個畫面留一份，每幀 [`Voice::step`] 一次
+/// 一個畫面留一份，每幀 [`Wave::step`] 一次
 #[derive(Clone, Debug)]
-pub struct Voice {
+pub struct Wave {
     /// [0] 最新
     heard: [f32; HALF + 1],
     bars: [f32; BARS],
@@ -20,9 +21,9 @@ pub struct Voice {
     acc: f64,
 }
 
-impl Default for Voice {
+impl Default for Wave {
     fn default() -> Self {
-        Voice {
+        Wave {
             heard: [0.0; HALF + 1],
             bars: [FLOOR; BARS],
             t: 0.0,
@@ -31,7 +32,7 @@ impl Default for Voice {
     }
 }
 
-impl Voice {
+impl Wave {
     /// `level`：這一刻的音量 RMS 0–1（聽＝麥克風、講＝正在播的），其他狀態不看。
     /// `dt`：離上一幀幾秒。中間大、往兩邊傳出去；想的時候一小波慢慢掃過；被插話、閒著很快收平。
     pub fn step(&mut self, state: AvatarState, level: f32, dt: f64) -> &[f32; BARS] {
@@ -77,7 +78,7 @@ impl Voice {
 mod tests {
     use super::*;
 
-    fn run(v: &mut Voice, state: AvatarState, level: f32, secs: f64) -> [f32; BARS] {
+    fn run(v: &mut Wave, state: AvatarState, level: f32, secs: f64) -> [f32; BARS] {
         let mut out = [0.0; BARS];
         for _ in 0..(secs * 30.0).round() as usize {
             out = *v.step(state, level, 1.0 / 30.0);
@@ -87,7 +88,7 @@ mod tests {
 
     #[test]
     fn follows_volume_from_the_middle_out() {
-        let mut v = Voice::default();
+        let mut v = Wave::default();
         let loud = run(&mut v, AvatarState::Speaking, 0.3, 1.0);
         assert!(loud[HALF] > 0.8, "{loud:?}");
         assert!(loud[HALF] > loud[0]);
@@ -99,7 +100,7 @@ mod tests {
 
     #[test]
     fn flat_when_idle_or_interrupted() {
-        let mut v = Voice::default();
+        let mut v = Wave::default();
         run(&mut v, AvatarState::Listening, 0.3, 1.0);
         let out = run(&mut v, AvatarState::Interrupted, 0.3, 0.3);
         assert!(out.iter().all(|b| *b < FLOOR + 0.02), "{out:?}");
@@ -109,7 +110,7 @@ mod tests {
 
     #[test]
     fn old_sound_is_dropped_and_long_gaps_are_capped() {
-        let mut v = Voice::default();
+        let mut v = Wave::default();
         run(&mut v, AvatarState::Speaking, 0.3, 1.0);
         v.step(AvatarState::Thinking, 0.0, 1.0 / 30.0);
         assert_eq!(v.heard, [0.0; HALF + 1]);
@@ -122,7 +123,7 @@ mod tests {
 
     #[test]
     fn thinking_moves_and_bad_input_stays_in_range() {
-        let mut v = Voice::default();
+        let mut v = Wave::default();
         let a = run(&mut v, AvatarState::Thinking, 0.0, 0.5);
         let b = run(&mut v, AvatarState::Thinking, 0.0, 0.4);
         assert_ne!(a, b);

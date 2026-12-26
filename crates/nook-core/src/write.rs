@@ -2,7 +2,8 @@
 //! 後端在沙箱編、跑同一組測試，跟標準答案的波形一段一段比。電腦、手機同一份：送之前先擋（[`check`]）、
 //! 送出去和看進度（[`Write::ask`]、[`Write::got`]、連網在 [`Client::eda_write`]）、結果整理成畫面要的（[`Write::view`]）。
 //!
-//! 他寫的字只留在這台（[`save`]、[`saved`]）：不放進給 Natasha、老師看的內容（[`Write::tell`] 只講題目和結果），也不寫進 log。
+//! 他寫的字存在這台（[`save`]、[`saved`]），不寫進 log。[`Write::tell`] 只講題目和結果；
+//! 他開著這一頁問 Natasha 的那一次，才另外帶上框裡的字（[`crate::natasha::ChipAt::writing`]）。老師看不到。
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -424,7 +425,7 @@ impl Write {
         v
     }
 
-    /// 給 Natasha 看的：在寫哪一題、結果怎樣。他寫的字不給
+    /// 給 Natasha 看的：在寫哪一題、結果怎樣。這裡不帶他寫的字
     pub fn tell(&self) -> Vec<String> {
         let s = &self.spec;
         let title = if s.title.is_empty() {
@@ -438,7 +439,7 @@ impl Write {
         }
         let v = self.view();
         out.push(format!("現在：{}", v.say));
-        out
+        crate::natasha::fold(out)
     }
 }
 

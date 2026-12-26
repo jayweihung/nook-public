@@ -254,6 +254,7 @@ class NookActivity : Activity() {
     /** natLines 是哪一串（#870）：每個在看的東西一串，換頁就換；null 是一般那串 */
     private var natTopic: String? = null
     private var natLabel = "一般"
+    private var natHint: String? = null // 問她時會不會帶上他正在寫的程式（寫在「在聊」下面）
     /** 這串還沒說過話時點了就問的幾句（照在聊什麼，Rust 給） */
     private val natStarts get() = JSONArray(NativeNook.natashaStarters(natTopic ?: "")).let { a -> (0 until a.length()).map(a::getString) }
     private var natNote: String? = null
@@ -673,6 +674,7 @@ class NookActivity : Activity() {
         out.putInt("natFrom", natFrom)
         if (tab == 5) out.putInt("settings", scrolledTo["設定"] ?: 0)
         if (tab == 6) out.putString("lesson", classroom.lesson.tutor)
+        if (tab == Llm.TAB) out.putString("llmAt", llm.at())
         out.putInt("tab", tab); out.putBoolean("natDock", natDock); out.putBoolean("natMoved", natMoved); if (natSheet) out.putString("natSheet", natSheetAt)
         reading?.let { out.putString("book", it.toString()); out.putString("bookFrom", readFrom?.let(NativeNook::bookFrom)); out.putBoolean("readFull", readFull); out.putInt("bookTab", bookTab) }
         saveBookOf?.let { out.putString("saveBookOf", it.toString()) }
@@ -788,6 +790,7 @@ class NookActivity : Activity() {
                 wikiFrom = at.getInt("wikiFrom", -1); wikiFromAt = at.getInt("wikiFromAt") // goTab 會清掉
                 if (wikiFrom >= 0) render()
                 if (tab == 1) studyBack(at.getInt("study"))
+                if (tab == Llm.TAB) at.getString("llmAt")?.let(llm::restore)
                 natFrom = at.getInt("natFrom") // goTab(4) 記成館藏了
                 if (signedIn && at.containsKey("video")) hot.reopen(at.getBoolean("video"), b == null)
                 // 服務已經沒在播了：那集停在上次聽到的地方
@@ -2657,7 +2660,7 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
     private fun natTopicCheck() {
         if (natJob >= 0 || natAsking || natNotes != null || rec != null || natHearing) return
         val t = JSONObject(NativeNook.natashaTopic(natHere()))
-        if (str(t, "topic") == natTopic) return
+        if (str(t, "topic") == natTopic) { if (str(t, "hint") != natHint) natFill(); return }
         natLines = null; natUnsent = null; natLoad = 0; natEpoch++ // 還在拿的舊那串、沒送出的那句丟掉（同電腦版）
         natStray = true; natBarTick()
         natOpen()
@@ -3346,7 +3349,9 @@ ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
         val c = natChat ?: return
         c.removeAllViews(); natRich.clear(); natMarked = null; natLive = null; natWait = null
         val here = c === cueChat
+        natHint = str(JSONObject(NativeNook.natashaTopic(natHere())), "hint")
         if (!here) c.addView(text("在聊：$natLabel", 12f, col(R.color.muted)).apply { setPadding(dp(14), dp(4), dp(14), dp(4)); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+        if (!here) natHint?.let { h -> c.addView(text(h, 12f, col(R.color.muted)).apply { setPadding(dp(14), 0, dp(14), dp(4)) }) }
         // 她以前的回答下面一個「再念一次」（開著念稿、她沒在回、不是在整理重點；展開在字幕下面的，播放列就有重念）
         val again = !here && look.getBoolean("voice") && natJob < 0 && !natAsking && natNotes == null
         // 展開在字幕下面的：從這次第一個問題之後列起（那句「講解這句」是按鈕代問的，不用列）

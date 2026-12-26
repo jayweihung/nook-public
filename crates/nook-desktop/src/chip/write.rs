@@ -1,6 +1,6 @@
 //! 「自己寫」分頁（#1194）：有標準答案的範例，自己寫一份 Verilog，送去跟答案跑同一組測試比，
 //! 哪一段不一樣、哪一行編不過都標出來。送出、輪詢、結果整理在 `nook_core::write`（手機同一份），這裡只接畫面。
-//! 他打的字只存在這台（快取的 write/ 底下），不給 Natasha、不寫進 log。
+//! 他打的字只存在這台（快取的 write/ 底下），不寫進 log；開著這一頁問 Natasha 的那一次會帶上。
 
 use std::time::Duration;
 
@@ -315,7 +315,7 @@ impl Root {
             }))
             .child(
                 (div().text_size(tx(12.)).text_color(rgb(t.muted))).child(format!(
-                    "最多 {} 行、{} KB。寫的字只存在這台電腦，不會給 Natasha 看。",
+                    "最多 {} 行、{} KB。寫到一半的存在這台電腦，問 Natasha 時會帶給她看。",
                     wr::MAX_LINES,
                     wr::MAX_BYTES / 1024
                 )),

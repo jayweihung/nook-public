@@ -8,6 +8,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::{div, prelude::*, rgb, AnyElement, Context, Div, FontWeight, SharedString};
 use nook_core::journey::LLM;
+use nook_core::llm::code::Code;
 use nook_core::llm::map::{Bpe, Fetch, Lesson, Make, Map, Tour};
 
 use crate::chip::journey::Jr;
@@ -36,13 +37,15 @@ pub(crate) struct Panel {
     stale: bool,
     /// BPE 走到第幾步（換課從頭）
     bpe: usize,
+    /// 開著的數學課的互動（#1210）
+    pub(super) toy: Option<super::math::Toy>,
     /// 全圖、課頁各捲各的：回全圖還在原來的地方
     scroll: gpui_kit::ScrollHandle,
     lesson_scroll: gpui_kit::ScrollHandle,
 }
 
 /// 一段：說明字
-fn para(s: &str) -> Div {
+pub(super) fn para(s: &str) -> Div {
     div()
         .text_size(tx(14.))
         .line_height(tx(22.))
@@ -108,6 +111,7 @@ impl Root {
             self.llm.jr.more.clear();
             (p.lesson_scroll).set_offset(gpui_kit::point(px(0.), px(0.)));
         }
+        self.llm.code.want = None;
         // 換課：設計台上一課撥到哪記下來
         p.tour.hold(&self.llm.desk);
         (p.desk, p.stale) = (false, true);
@@ -129,6 +133,8 @@ impl Root {
                     return;
                 }
                 r.llm.jr.more = (p.tour.lesson.as_ref()).map_or(vec![], |l| l.labs.clone());
+                let old = p.toy.take();
+                p.toy = (p.tour.lesson.as_ref()).and_then(|l| super::math::open(old, l));
                 if p.tour.place(&mut r.llm.desk) {
                     r.llm.copied = false;
                     r.llm_store();
@@ -148,6 +154,16 @@ impl Root {
             },
             cx,
         );
+    }
+
+    /// 開著哪課、哪題：關掉再開照這份回來
+    pub(crate) fn map_at(&self) -> (Option<String>, Option<String>) {
+        let p = &self.llm.map;
+        let code = self.coding().map(|c| c.id().to_owned());
+        (
+            p.tour.open.clone().filter(|_| !p.desk),
+            code.or_else(|| self.llm.code.want.clone()),
+        )
     }
 
     /// 回全圖：這課撥過的設計台留著；答過題就再拿一次全圖
@@ -174,11 +190,18 @@ impl Root {
     /// 給 Natasha 看的：開著的課（開著程式練習的一題就講那題）
     pub(crate) fn map_seen(&self) -> Option<Vec<String>> {
         let p = &self.llm.map;
-        if let Some(c) = self.coding().filter(|_| !p.desk) {
+        if let Some(c) = self.map_mine() {
             return Some(c.tell());
         }
         p.tour.open.as_ref().filter(|_| !p.desk)?;
-        p.tour.seen()
+        let mut say = p.tour.seen()?;
+        say.extend(p.toy.iter().flat_map(|t| t.seen()));
+        Some(say)
+    }
+
+    /// 開著的那一題程式練習
+    pub(crate) fn map_mine(&self) -> Option<&Code> {
+        self.coding().filter(|_| !self.llm.map.desk)
     }
 
     /// 全圖或課頁；後端沒有全圖、切到設計台那頁是 None（照舊畫設計台）
@@ -213,7 +236,7 @@ impl Root {
         }
         p.tour.map.as_ref()?;
         let label = match p.tour.lesson.as_ref().filter(|_| p.tour.open.is_some()) {
-            Some(l) => format!("回第 {} 課：{}", l.no, l.title),
+            Some(l) => format!("回{}", l.name()),
             None => "回全圖".into(),
         };
         Some(
@@ -454,8 +477,7 @@ impl Root {
         let tour = &p.tour;
         let l = tour.lesson.as_ref();
         let title = match l {
-            Some(l) if !l.no.is_empty() => format!("第 {} 課：{}", l.no, l.title),
-            Some(l) => l.title.clone(),
+            Some(l) => l.name(),
             None => (tour.open.as_ref())
                 .and_then(|k| tour.map.as_ref()?.find(k))
                 .map_or_else(String::new, |b| b.title),
@@ -683,6 +705,7 @@ impl Root {
                 Some(x) => col.child(self.map_bpe(&x, t, cx)),
                 None => col,
             },
+            Make::Math(_) => col.child(self.toy_view(b, t, cx)),
             Make::Attn => col
                 .child(muted(
                     "先看設計台現在這個模型：每多看一個字，KV 快取就多存一份",

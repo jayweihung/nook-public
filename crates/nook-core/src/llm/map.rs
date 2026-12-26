@@ -227,9 +227,35 @@ pub struct Lesson {
     pub ready: bool,
 }
 
+impl Lesson {
+    /// 「第 1.2 課：BPE」；先修的數學課沒有課號（空的或 `math.1` 這種代號），只有課名
+    pub fn name(&self) -> String {
+        if self.no.starts_with(|c: char| c.is_ascii_digit()) {
+            format!("第 {} 課：{}", self.no, self.title)
+        } else {
+            self.title.clone()
+        }
+    }
+}
+
+/// `Yᵢⱼ` → `Y`、下標 `ij`：下標的 Unicode 字各家字型高低不一（有的還沒有 ⱼ），畫面拿普通字自己縮小往下放
+fn subs(s: &str) -> Vec<(String, bool)> {
+    const SUB: &str = "₀₁₂₃₄₅₆₇₈₉ₐₑₕᵢⱼₖₗₘₙₒₚₛₜₓ₊₋";
+    const PLAIN: &str = "0123456789aehijklmnopstx+−";
+    let mut out: Vec<(String, bool)> = vec![];
+    for c in s.chars() {
+        let sub = SUB.chars().position(|x| x == c);
+        let c = sub.and_then(|i| PLAIN.chars().nth(i)).unwrap_or(c);
+        match out.last_mut().filter(|l| l.1 == sub.is_some()) {
+            Some(l) => l.0.push(c),
+            None => out.push((c.into(), sub.is_some())),
+        }
+    }
+    out
+}
+
 /// 自己做的那塊畫什麼
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Make {
     /// 只有文字和題；App 不認得的種類也是這個
     #[default]
@@ -240,7 +266,24 @@ pub enum Make {
     Bpe,
     /// 注意力：先畫說明，接設計台推論那組
     Attn,
+    /// 數學課拉的、按的（#1210）：哪一種。圖和算式在 `nook_draw::math`
+    Math(&'static str),
 }
+
+/// 數學課的互動種類
+const MATH: [&str; 11] = [
+    "vector",
+    "matmul",
+    "transform",
+    "shape",
+    "deriv",
+    "softmax",
+    "xent",
+    "bigram",
+    "grad",
+    "descent",
+    "graph",
+];
 
 impl<'de> Deserialize<'de> for Make {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
@@ -248,7 +291,7 @@ impl<'de> Deserialize<'de> for Make {
             "desk" => Make::Desk,
             "bpe" => Make::Bpe,
             "attn" => Make::Attn,
-            _ => Make::None,
+            k => (MATH.iter().find(|m| **m == k)).map_or(Make::None, |m| Make::Math(m)),
         })
     }
 }
@@ -274,6 +317,25 @@ impl Build {
             ("", Make::Attn) => "kv",
             (l, _) => l,
         }
+    }
+
+    /// 數學課：先猜的那句、每一段怎麼玩、式子
+    pub fn guess(&self) -> Option<&str> {
+        (self.params.get("guess")?.as_str()).filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn steps(&self) -> Vec<&str> {
+        self.lines("steps")
+    }
+
+    /// 每行式子切成一段一段的（字、是不是下標）
+    pub fn formula(&self) -> Vec<Vec<(String, bool)>> {
+        self.lines("formula").into_iter().map(subs).collect()
+    }
+
+    fn lines(&self, k: &str) -> Vec<&str> {
+        (self.params.get(k).and_then(Value::as_array))
+            .map_or(vec![], |a| a.iter().filter_map(Value::as_str).collect())
     }
 
     /// bpe 的那段字和合併幾次
@@ -694,6 +756,41 @@ impl Bpe {
     }
 }
 
+/// 數學課撥過的樣子，一課一份，記在這台：關掉 App 再開還在（`<eda 資料夾>/llm/math.json`，登出一起刪）
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Toys(serde_json::Map<String, Value>);
+
+impl Toys {
+    /// 上次記的；沒記過、讀不懂是空的
+    pub fn stored(dir: &std::path::Path) -> Toys {
+        let v = (std::fs::read(toys_path(dir)).ok())
+            .and_then(|b| serde_json::from_slice::<serde_json::Map<String, Value>>(&b).ok());
+        Toys(v.unwrap_or_default())
+    }
+
+    /// 這課撥過的樣子
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.0.get(key)
+    }
+
+    /// 記下這課（None 是回到一開始：不記）。存不了就算了
+    pub fn put(&mut self, key: &str, v: Option<Value>, dir: Option<&std::path::Path>) {
+        match v {
+            Some(v) => _ = self.0.insert(key.to_owned(), v),
+            None => _ = self.0.remove(key),
+        }
+        let Some(p) = dir.map(toys_path) else { return };
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(p, Value::Object(self.0.clone()).to_string());
+    }
+}
+
+fn toys_path(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("llm").join("math.json")
+}
+
 /// 拿的狀態：還沒問、在拿、後端沒有、拿不到、拿到了
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Fetch {
@@ -858,7 +955,7 @@ impl Tour {
     /// 給 Natasha 看的：開著哪課、這課在講什麼
     pub fn seen(&self) -> Option<Vec<String>> {
         let l = self.lesson.as_ref()?;
-        let mut say = vec![format!("LLM 全圖第 {} 課：{}", l.no, l.title)];
+        let mut say = vec![format!("LLM 全圖{}", l.name())];
         let mut put = |k: &str, v: &str| {
             if !v.is_empty() {
                 say.push(format!("{k}：{}", v.chars().take(90).collect::<String>()));
@@ -874,8 +971,8 @@ impl Tour {
     pub fn ask(&self) -> Option<String> {
         let l = self.lesson.as_ref()?;
         Some(format!(
-            "我們來上 LLM 全圖的第 {} 課「{}」。先用一個比方講這課的問題，再考我一題，一次問一題",
-            l.no, l.title
+            "我們來上 LLM 全圖的「{}」。先用一個比方講這課的問題，再考我一題，一次問一題",
+            l.name()
         ))
     }
 }
@@ -1064,6 +1161,14 @@ mod tests {
             "credits": ["MIT"], "extra": {"沒看過": 1}
         }));
         assert_eq!(l.no, "1.2");
+        assert_eq!(l.name(), "第 1.2 課：BPE");
+        for no in ["", "math.1"] {
+            let l = Lesson {
+                no: no.into(),
+                ..l.clone()
+            };
+            assert_eq!(l.name(), "BPE");
+        }
         assert_eq!(l.build.kind, Make::None);
         let real = l.real.as_ref().unwrap();
         assert_eq!(real.rows, [vec!["GPT-2", "50257"], vec!["", ""]]);
@@ -1253,5 +1358,53 @@ mod tests {
         assert!(heads[0].starts_with("get /api/v1/eda/examples/llm-from-scratch?panel=map "));
         assert!(heads[3].contains("panel=lesson&lesson=text-2"));
         assert!(c.llm_lesson("../x").is_err());
+    }
+
+    #[test]
+    fn 數學課_認得五種_字照課給的() {
+        let b = lesson(
+            json!({"key": "m", "build": {"kind": "matmul", "say": "點格子",
+            "params": {"guess": "幾成？", "steps": ["一", "二"], "formula": "壞的"}}}),
+        )
+        .build;
+        assert_eq!(b.kind, Make::Math("matmul"));
+        assert_eq!((b.guess(), b.steps()), (Some("幾成？"), vec!["一", "二"]));
+        assert!(b.formula().is_empty());
+        for k in MATH {
+            let b = lesson(json!({"key": "m", "build": {"kind": k}})).build;
+            assert_eq!(b.kind, Make::Math(k));
+        }
+        let b = lesson(json!({"key": "m", "build": {"kind": "matrix"}})).build;
+        assert_eq!(b.kind, Make::None);
+    }
+
+    #[test]
+    fn 式子的下標切出來() {
+        let f = |s: &str| {
+            let v = subs(s);
+            (v.iter())
+                .map(|(t, sub)| if *sub { format!("[{t}]") } else { t.clone() })
+                .collect::<String>()
+        };
+        assert_eq!(f("Yᵢⱼ = Σₖ XᵢₖWₖⱼ"), "Y[ij] = Σ[k] X[ik]W[kj]");
+        assert_eq!(f("誤差和 h² 同級"), "誤差和 h² 同級");
+        assert_eq!(f("xₙ₋₁"), "x[n−1]");
+        assert!(subs("").is_empty());
+    }
+
+    #[test]
+    fn 數學課撥過的_關掉再開還在_回到一開始就不記() {
+        let d = std::env::temp_dir().join(format!("nook-toys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut t = Toys::stored(&d);
+        t.put("math-01", Some(json!({"a": [3, 4]})), Some(&d));
+        t.put("math-02", Some(json!(1)), Some(&d));
+        t.put("math-02", None, Some(&d));
+        let back = Toys::stored(&d);
+        assert_eq!(back.get("math-01"), Some(&json!({"a": [3, 4]})));
+        assert_eq!(back.get("math-02"), None);
+        std::fs::write(d.join("llm/math.json"), "壞的").unwrap();
+        assert_eq!(Toys::stored(&d), Toys::default());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

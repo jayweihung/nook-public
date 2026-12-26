@@ -4,7 +4,8 @@
 //! 電腦、手機同一份：送之前先擋（同 [`crate::write::check`]）、送出去和看進度（[`Code::ask`]、[`Code::got`]、
 //! 連網在 [`Client::code_step`]）、結果整理成畫面要的（[`Code::view`]）。
 //!
-//! 他寫的字只留在這台（[`save`]、[`saved`]，登出時跟 eda 資料夾一起刪）：不給 Natasha（[`Code::tell`] 只講題目和結果），也不寫進 log。
+//! 他寫的字存在這台（[`save`]、[`saved`]，登出時跟 eda 資料夾一起刪），不寫進 log。[`Code::tell`] 只講題目和結果；
+//! 他開著這一題問 Natasha 的那一次，才另外帶上框裡的字（[`crate::natasha::ChipAt::writing`]）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -353,6 +354,11 @@ impl Code {
         &self.problem.id
     }
 
+    /// 給 Natasha 的檔名：`M01.py`
+    pub fn file(&self) -> String {
+        format!("{}.py", self.id())
+    }
+
     pub fn code(&self) -> &str {
         &self.code
     }
@@ -513,7 +519,7 @@ impl Code {
         v
     }
 
-    /// 給 Natasha 看的：在寫哪一題、結果怎樣。他寫的字不給
+    /// 給 Natasha 看的：在寫哪一題、結果怎樣。這裡不帶他寫的字
     pub fn tell(&self) -> Vec<String> {
         let p = &self.problem;
         let mut out = vec![format!("他在寫程式練習 {}：{}", p.id, p.title)];
@@ -524,7 +530,7 @@ impl Code {
             out.push(format!("要寫的函式：{}", p.signature));
         }
         out.push(format!("現在：{}", self.view().say));
-        out
+        crate::natasha::fold(out)
     }
 }
 

@@ -24,6 +24,7 @@ use crate::chip::journey::Jr;
 /// LLM 全圖和課頁（#1195）
 mod code;
 mod map;
+mod math;
 mod train;
 use crate::theme::{px, tx, Tokens};
 use crate::{ui, Root};
@@ -158,6 +159,7 @@ impl Root {
         self.code_prepare(window, cx);
         self.jr_prepare(Jr::Llm, window, cx);
         self.train_prepare(cx);
+        self.toy_prepare(window, cx);
         let knobs = self.llm.desk.view().knobs;
         if self.llm.dials.is_empty() {
             self.llm.dials = (knobs.iter().enumerate())

@@ -67,6 +67,10 @@ internal class Llm(private val act: NookActivity) {
     /** 開著學習路的一站、全圖的一課，或從全圖切到設計台 */
     val shown get() = journey.shown || map.shown
 
+    /** 關掉再開要回哪一課、哪一題 */
+    fun at() = map.at()
+    fun restore(s: String) = map.restore(s)
+
     /** 返回：學習路的站頁回設計台；課頁、設計台回全圖 */
     fun close() = if (journey.shown) journey.back() else map.back()
 

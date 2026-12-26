@@ -1,5 +1,5 @@
 //! 自己寫 Verilog 跟標準答案比（#1194）：寫到哪、送出去跑到哪、結果怎麼說在 `nook_core::write`（電腦版同一份）；
-//! 這裡交畫面要的字，連網的一步一步由 Kotlin 叫 chipWrite。他打的字只存在這台，不給 Natasha、不寫進 log。
+//! 這裡交畫面要的字，連網的一步一步由 Kotlin 叫 chipWrite。他打的字只存在這台，不寫進 log；開著這一頁問 Natasha 的那一次會帶上。
 
 use std::time::Duration;
 
@@ -85,7 +85,7 @@ pub(super) fn json(p: Option<&Panel>, d: &Doc, ex: Option<&Example>) -> Value {
         "ports_head": format!("模組名字要叫 {}，腳位照這張", s.module),
         "ports": s.port_rows(),
         "tests": s.tests,
-        "limits": format!("最多 {} 行、{} KB。寫的字只存在這台，不會給 Natasha 看。", wr::MAX_LINES, wr::MAX_BYTES / 1024),
+        "limits": format!("最多 {} 行、{} KB。寫到一半的存在這台，問 Natasha 時會帶給她看。", wr::MAX_LINES, wr::MAX_BYTES / 1024),
         "code": w.code(),
         "tone": match v.tone {
             Tone::Calm => "calm",
@@ -233,6 +233,17 @@ pub(super) fn tell(g: &Chip, d: &Doc) -> Option<Vec<String>> {
     g.write.as_ref()?.over(d).map(Write::tell)
 }
 
+/// 看著「自己寫」時框裡的字（上面蓋著動手題、改數值就不是在寫，同 [`super::doing`] 的先後）
+pub(super) fn mine(g: &Chip) -> Option<String> {
+    let d = g.doc.as_ref()?;
+    let file = d.path.file_name()?.to_string_lossy();
+    let drill = (d.ex.as_deref()).and_then(|ex| crate::journey::drill_say(ex, &file));
+    if drill.is_some() || g.sweep.as_ref().and_then(|p| p.over(d)).is_some() {
+        return None;
+    }
+    (g.write.as_ref()?.over(d)).map(|w| w.code().to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,7 +271,7 @@ mod tests {
 
     // mutation：沒開著也給題目 → on 不是 false；換檔不收 → 還蓋著；doing／seen 帶了字 → 找得到「祕密」
     #[test]
-    fn 自己寫_開著才有題目_給_natasha_的不帶他寫的字() {
+    fn 自己寫_開著才有題目_問_natasha_那一次才帶他寫的字() {
         let _g = crate::test_global();
         super::super::forget();
         mux4();
@@ -282,14 +293,18 @@ mod tests {
         assert!(say.iter().any(|s| s.contains("寫一個四選一")));
         assert!(!say.join("\n").contains("祕密"));
         let at = super::super::seen(None, None).unwrap();
-        let text = at.text.clone().unwrap_or_default();
-        assert!(
-            text.contains("寫一個四選一") && !text.contains("祕密"),
-            "{text}"
-        );
+        assert_eq!((at.text.as_deref(), at.mine), (Some(MINE), true));
+        assert_eq!((&at.line, &at.selection), (&None, &None));
+        let here = json!({"screen": "chip"}).to_string();
+        let t = crate::natasha::topic(&here);
+        assert!(t["hint"].as_str().unwrap().contains("會帶上"), "{t}");
         assert!(!format!("{at:?}").contains("祕密"));
         // 太長的先擋：不送出去
         code(&"wire a;\n".repeat(301));
+        let long = super::super::seen(None, None).unwrap();
+        assert_eq!((long.text, long.mine), (None, true), "太長不帶");
+        let t = crate::natasha::topic(&here);
+        assert!(t["hint"].as_str().unwrap().contains("不會帶上"), "{t}");
         let v = super::super::act("write-send", 0., 0.);
         assert_eq!(
             (&v["write"]["busy"], &v["write"]["tone"]),

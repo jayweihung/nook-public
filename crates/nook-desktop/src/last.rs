@@ -1,4 +1,4 @@
-//! 關掉再開、更新後重開，回到上次的地方：哪一區、哪本書、哪頁 Wiki 的哪一段、哪堂課、哪集影音、晶片頁的哪個檔、
+//! 關掉再開、更新後重開，回到上次的地方：哪一區、哪本書、哪頁 Wiki 的哪一段、哪堂課、哪集影音、晶片頁的哪個檔、LLM 的哪一課、
 //! Natasha 欄開著嗎，還有視窗的大小和位置。影音、影片接回來都停著。書讀到哪、上課講到哪、那集聽到哪本來就存在後端。
 //! 設定頁「打開 Nook 時」選「到館藏」就只記視窗。寫在這台（last.json），登出就刪。
 
@@ -26,6 +26,8 @@ pub(crate) struct Last {
     episode: Option<String>,
     study: crate::study::Tab,
     chip: Option<PathBuf>,
+    /// LLM 頁開著的課、程式練習的題號
+    llm: (Option<String>, Option<String>),
     /// Natasha 欄
     natasha: bool,
     /// Natasha 放大著（`page` 是放大前那頁）
@@ -149,6 +151,7 @@ impl Root {
                 episode: self.media_at().map(|(id, ..)| id),
                 study: self.media.study.tab,
                 chip: self.chip_path(),
+                llm: self.map_at(),
                 natasha: self.natasha_open,
                 big: self.section == Section::Natasha,
                 win: self.last.win.take(),
@@ -232,6 +235,13 @@ impl Root {
                 if let Some(p) = l.chip.filter(|p| p.is_file()) {
                     self.chip_open(p, cx);
                 }
+            }
+            Section::Llm => {
+                self.go(page, cx);
+                if let Some(k) = l.llm.0 {
+                    self.map_open(k, cx);
+                }
+                self.llm.code.want = l.llm.1;
             }
             _ => self.go(page, cx),
         }

@@ -754,7 +754,7 @@ pub(crate) fn doing() -> Option<(Doing, Vec<String>)> {
     if g.sweep.as_ref().and_then(|p| p.over(d)).is_some() {
         return Some((Doing::Sweep, vec![]));
     }
-    // 自己寫：只講題目和結果，他寫的字不給
+    // 自己寫：這裡只講題目和結果，他寫的字在 [`seen`]
     if let Some(say) = write::tell(&g, d) {
         return Some((Doing::Write, say));
     }
@@ -774,24 +774,29 @@ pub(crate) fn title_of(seen: &str) -> Option<String> {
     Some(ex.title.clone())
 }
 
+/// 問她時會不會帶上框裡的字（寫在「在聊」下面）；沒在「自己寫」是 None
+pub(crate) fn hint() -> Option<&'static str> {
+    nook_core::natasha::writing_hint(&write::mine(&lock(&STATE))?)
+}
+
 /// 給 Natasha：開著哪個範例的哪個檔、檔裡的內容（#838，寫法跟電腦版同一份 chip_text）、波形游標停在哪。
 /// `lines` 是原始碼畫面上看得到的行（從 0 起，Kotlin 量的），`pick` 是選起來的字（見 [`picked`]）。
 /// 電路圖、版圖手機還沒畫，內容照樣讀給她
 pub(crate) fn seen(lines: Option<Range<usize>>, pick: Option<Range<usize>>) -> Option<ChipAt> {
     let mut g = lock(&STATE);
+    // 自己寫：他問的這一次帶上框裡的字；範例的檔不帶，題目和結果在 visible
+    if let Some(code) = write::mine(&g) {
+        let d = g.doc.as_ref()?;
+        let ex = d.ex.as_deref()?;
+        let design = g.full.iter().find(|e| e.id == ex)?.seen_name().into_owned();
+        let file = d.path.file_name()?.to_string_lossy().into_owned();
+        return Some(ChipAt::writing(design, file, &code));
+    }
     let Chip {
-        full,
-        doc,
-        sweep,
-        write,
-        ..
+        full, doc, sweep, ..
     } = &mut *g;
     let d = doc.as_mut()?;
     let sweep = sweep.as_ref().and_then(|p| p.over(d)).cloned();
-    // 自己寫：只講題目和結果，他寫的字不給
-    let write = (write.as_ref())
-        .and_then(|p| p.over(d))
-        .map(|w| w.tell().join("\n"));
     let file = d.path.file_name()?.to_string_lossy().into_owned();
     let id = d.ex.as_deref()?;
     let ex = full.iter().find(|e| e.id == id)?;
@@ -799,7 +804,6 @@ pub(crate) fn seen(lines: Option<Range<usize>>, pick: Option<Range<usize>>) -> O
     let text = chip_text::with_note(Some(ex), false, None, |max| match &mut d.body {
         // 蓋在檔上面：他看的是曲線
         _ if sweep.is_some() => sweep.as_ref().map(|s| s.tell(max)),
-        _ if write.is_some() => write.clone(),
         Body::Wave(o) => {
             wave_at = o.cursor.map(|c| cw::fmt_time(o.scale, c));
             let (win, c) = (o.win, o.cursor);
@@ -1004,12 +1008,21 @@ fn states(m: &Machine, t: u64) -> bench::States {
 
 /// 圖元 → 晶片頁底色的 PNG
 pub(crate) fn png(w: f64, h: f64, dpr: f64, prims: &[Prim]) -> Option<Vec<u8>> {
-    png_layers(w, h, dpr, &[((0.0, 0.0), prims)])
+    png_on(w, h, dpr, chip_theme::COLORS.bg, prims)
+}
+
+/// 圖元 → 底色 `bg` 的 PNG
+pub(crate) fn png_on(w: f64, h: f64, dpr: f64, bg: u32, prims: &[Prim]) -> Option<Vec<u8>> {
+    layers_on(w, h, dpr, bg, &[((0.0, 0.0), prims)])
 }
 
 /// 同上，好幾塊疊在一起：(左上角, 圖元)
 fn png_layers(w: f64, h: f64, dpr: f64, at: &[((f64, f64), &[Prim])]) -> Option<Vec<u8>> {
-    let bg = format!("#{:06x}", chip_theme::COLORS.bg);
+    layers_on(w, h, dpr, chip_theme::COLORS.bg, at)
+}
+
+fn layers_on(w: f64, h: f64, dpr: f64, bg: u32, at: &[((f64, f64), &[Prim])]) -> Option<Vec<u8>> {
+    let bg = format!("#{bg:06x}");
     let s = svg(
         w,
         h,
