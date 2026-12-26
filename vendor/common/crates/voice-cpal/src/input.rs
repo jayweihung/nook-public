@@ -5,23 +5,24 @@ use std::sync::{Arc, Mutex};
 
 use common_voice::speech::RECORD_MAX_S;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+pub use cpal::DeviceId;
 use cpal::SampleFormat;
-pub use cpal::{DeviceId, Stream};
 
 use crate::lock;
+use crate::mic::Opened;
 
 /// 現在用的麥克風
 pub fn now() -> Option<DeviceId> {
     cpal::default_host().default_input_device()?.id().ok()
 }
 
-/// 收進 `buf`（最多 `max` 個），裝置不見了 `lost` 變 true。回串流、取樣率、聲道數、麥克風的名字。
+/// 收進 `buf`（最多 `max` 個），裝置不見了 `lost` 變 true。回麥克風、取樣率、聲道數、麥克風的名字。
 /// 裝置的預設格式只收 f32 和 i16，一律換成 f32
 pub fn open(
     buf: Arc<Mutex<Vec<f32>>>,
     max: Arc<AtomicUsize>,
     lost: Arc<AtomicBool>,
-) -> Result<(Stream, u32, usize, String), String> {
+) -> Result<Opened, String> {
     let dev = cpal::default_host()
         .default_input_device()
         .ok_or("找不到麥克風")?;
@@ -63,5 +64,25 @@ pub fn open(
     }
     .map_err(|e| format!("麥克風開不了：{e}"))?;
     stream.play().map_err(|e| format!("麥克風開不了：{e}"))?;
+    Ok((Box::new(stream), rate, ch, name))
+}
+
+#[cfg_attr(target_os = "macos", path = "call_mac.rs")]
+#[cfg_attr(windows, path = "call_win.rs")]
+mod call;
+
+/// 同 [`open`]，但系統已經把喇叭放的聲音減掉（跟手機的通話模式一樣）；這台沒有就是錯誤。
+/// 聽到一半不減了，`echo` 變 true
+pub fn call(
+    buf: Arc<Mutex<Vec<f32>>>,
+    max: Arc<AtomicUsize>,
+    lost: Arc<AtomicBool>,
+    echo: Arc<AtomicBool>,
+) -> Result<Opened, String> {
+    let dev = cpal::default_host()
+        .default_input_device()
+        .ok_or("找不到麥克風")?;
+    let name = (dev.description()).map_or_else(|_| "麥克風".into(), |d| d.name().to_owned());
+    let (stream, rate, ch) = call::open(buf, max, lost, echo)?;
     Ok((stream, rate, ch, name))
 }

@@ -1258,8 +1258,13 @@ name = "common-voice-cpal"
 version = "0.1.0"
 dependencies = [
  "common-voice",
+ "coreaudio-rs",
  "cpal",
+ "objc2-audio-toolbox",
+ "objc2-core-audio",
+ "objc2-core-foundation",
  "sonora-aec3",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -5880,6 +5885,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6948501a91121d6399b79abaa33a8aa4ea7857fe019f341b8c23ad6e81b79b08"
 dependencies = [
  "bitflags 2.13.2",
+ "block2 0.6.2",
+ "dispatch2",
  "libc",
  "objc2 0.6.5",
  "objc2-core-audio",
@@ -5916,7 +5923,9 @@ version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e1eebcea8b0dbff5f7c8504f3107c68fc061a3eb44932051c8cf8a68d969c3b2"
 dependencies = [
+ "block2 0.6.2",
  "dispatch2",
+ "libc",
  "objc2 0.6.5",
  "objc2-core-audio-types",
  "objc2-core-foundation",

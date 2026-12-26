@@ -276,7 +276,8 @@ impl Root {
         });
         let picture = (div()
             .id(("toy-pic", i))
-            .flex_grow(1.)
+            // 寬的時候多的給圖，數字欄的名字和值不要離太遠
+            .flex_grow(3.)
             .flex_basis(px(PIC_W))
             .min_w_0()
             .h(px(h))

@@ -1057,6 +1057,7 @@ mod tests {
             .unwrap()
             .ends_with(v["line"].as_str().unwrap()));
         assert_eq!(v["lineMood"], "curious");
+        let first = v["line"].as_str().unwrap().to_owned();
         // 暫停：不念、不換句；跳句、再按一次繼續
         let v = act("pause", 0).unwrap();
         assert_eq!(
@@ -1065,6 +1066,8 @@ mod tests {
         );
         let v = act("seek", 9).unwrap();
         assert_eq!((&v["lineAt"], &v["lines"]), (&json!(1), &json!(2)));
+        // 剛念的兩句：上一句的尾巴還在喇叭裡，也要認得
+        assert_eq!(v["lineSaid"], first + v["line"].as_str().unwrap());
         let v = act("pause", 0).unwrap();
         assert!(v["paused"] == false && v["lineSay"][0] == v["line"]);
         act("seek", 0).unwrap();

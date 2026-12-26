@@ -4,11 +4,11 @@
 //! cargo run -p common-voice-cpal --features mic --example echo -- far.raw 48000 mic.raw [mine.raw]
 //! ```
 //! `mic.raw` 是 16kHz，麥克風收到她的聲音；`mine.raw` 是他講的（一樣 16kHz、一樣長），加進麥克風。
-//! 照 App 那樣，先小聲時喇叭放小、0.1 秒後麥克風收到的也變小。聲音檔不要放進 git。
+//! 聲音檔不要放進 git。
 
-use common_voice::live::{Event, Hers, Live};
+use common_voice::live::{Hers, Live, Slips};
 use common_voice::speech::rms;
-use common_voice_cpal::{echo::Echo, LOW};
+use common_voice_cpal::echo::Echo;
 
 fn read(p: &str) -> Vec<f32> {
     let b = std::fs::read(p).unwrap_or_else(|e| panic!("{p}：{e}"));
@@ -25,19 +25,18 @@ fn main() {
     let rate: u32 = rate.parse().expect("取樣率");
     let (far, mic) = (read(far), read(mic));
     let mine = mine.first().map(|p| read(p)).unwrap_or_default();
-    let (mut echo, live) = (Echo::default(), Live::lasting(true));
-    let (mut n, mut ready, mut gain) = (0, false, [1.0f32; 4]);
+    let (mut echo, live) = (Echo::default(), Live::open(true, &Slips::default()));
+    let (mut n, mut ready) = (0, false);
     let (mut before, mut after) = (Vec::new(), Vec::new());
     for (i, m) in mic.chunks(640).enumerate() {
         let to = ((i + 1) * rate as usize / 25).min(far.len());
-        let f: Vec<f32> = far[n..to].iter().map(|s| s * gain[0]).collect();
+        let f = &far[n..to];
         n = to;
         let m: Vec<i16> = (m.iter().enumerate())
-            .map(|(j, s)| s * gain[3] + mine.get(i * 640 + j).unwrap_or(&0.0))
+            .map(|(j, s)| s + mine.get(i * 640 + j).unwrap_or(&0.0))
             .map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
             .collect();
-        let s = echo.clean(&f, rate, &m).expect("消不了");
-        gain.copy_within(0..3, 1);
+        let s = echo.clean(f, rate, &m).expect("消不了");
         let t = i as f32 * 0.04;
         if echo.ready() != ready {
             ready = !ready;
@@ -46,11 +45,6 @@ fn main() {
         live.learning(!ready);
         if let Some(e) = live.hear(&s, Hers::Speaking).and_then(|h| h.event) {
             println!("{t:6.2} 秒 {e:?}");
-            match e {
-                Event::Duck => gain[0] = LOW,
-                Event::Back | Event::Cut => gain[0] = 1.0,
-                _ => {}
-            }
         }
         before.extend(m);
         after.extend(s);

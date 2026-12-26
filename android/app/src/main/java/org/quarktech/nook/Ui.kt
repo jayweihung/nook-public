@@ -223,9 +223,9 @@ internal fun NookActivity.webPage(w: WebView, head: View) = object : FrameLayout
     w.setOnScrollChangeListener { _, _, y, _, _ -> head.translationY = -y.toFloat() }
 }
 
-/** 頁首有多高，寫成接在網頁後面的樣式（1 CSS px＝1 dp） */
-internal fun NookActivity.headCss(head: View): String {
-    head.measure(View.MeasureSpec.makeMeasureSpec(resources.displayMetrics.widthPixels - dp(natW), View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
+/** 頁首有多高，寫成接在網頁後面的樣式（1 CSS px＝1 dp）。side：左欄佔掉多寬（dp），沒扣的話字折的行數不同、上面空得不夠 */
+internal fun NookActivity.headCss(head: View, side: Int = 0): String {
+    head.measure(View.MeasureSpec.makeMeasureSpec(resources.displayMetrics.widthPixels - dp(natW + side), View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
     return "<style>html{padding-top:${head.measuredHeight / resources.displayMetrics.density}px}</style>"
 }
 

@@ -248,7 +248,21 @@ impl Snap {
     }
 }
 
+/// 鈕上的數字；那一份還沒拿到過就只寫名字，不寫成 0
+fn counted(got: bool, name: &str, n: usize) -> String {
+    if got {
+        format!("{name} {n}")
+    } else {
+        name.into()
+    }
+}
+
 impl Hot {
+    /// 哪一份（[`SNAPS`]）的數字
+    fn label(&self, name: &str, snap: &str, n: usize) -> String {
+        counted(!self.saved.raw(snap).is_null(), name, n)
+    }
+
     /// 帶上次的篩選、排列、看過的，和上次拿到的那份清單（拿到新的之前、離線時先看）
     fn load() -> Self {
         let prefs = login::trend_prefs()
@@ -1936,13 +1950,13 @@ impl Root {
                 .child(tab("tab-hot", "熱門".into(), Tab::Hot, cx))
                 .child(tab(
                     "tab-videos",
-                    format!("影片 {n_videos}"),
+                    h.label("影片", "videos", n_videos),
                     Tab::Videos,
                     cx,
                 ))
                 .child(tab(
                     "tab-reports",
-                    format!("報告 {}", h.reports.len()),
+                    h.label("報告", "reports", h.reports.len()),
                     Tab::Reports,
                     cx,
                 ))
@@ -2204,7 +2218,10 @@ impl Root {
                     d.child("比平常久")
                         .child(late::retry("hot", cx, Self::load_hot))
                 })
-                .when(h.failed, |d| d.child(copy("copy-note", n)))
+                .when(h.failed, |d| {
+                    d.child(copy("copy-note", n))
+                        .child(late::retry("hot", cx, Self::load_hot))
+                })
         });
         let notices = self.hot_notices(h, t, cx);
         if h.tab == Tab::Videos {
@@ -2336,7 +2353,7 @@ impl Root {
         let n_new = count("new", &h.site);
         let mut cats = vec![pick(
             "cat".into(),
-            format!("全部 {}", count("all", &h.site)),
+            h.label("全部", "list", count("all", &h.site)),
             Pick::All,
             cx,
         )];
@@ -2498,7 +2515,7 @@ impl Root {
                             if finding {
                                 format!("{q} 搜尋中")
                             } else {
-                                format!("{q} {n}")
+                                h.label(q, "list", n)
                             },
                             Pick::Topic(q.clone()),
                             cx,
@@ -2946,7 +2963,7 @@ impl Root {
         };
         let mut picks = vec![pick(
             "vq".into(),
-            format!("全部 {}", shown.len()),
+            h.label("全部", "videos", shown.len()),
             String::new(),
             None,
             h.vstar.is_none() && h.vpick.is_empty(),
@@ -2969,7 +2986,7 @@ impl Root {
                 .count();
             let chip = pick(
                 format!("vq-{q}").into(),
-                format!("{q} {n}"),
+                h.label(q, "videos", n),
                 q.clone(),
                 None,
                 h.vstar.is_none() && h.vpick == *q,
@@ -3341,6 +3358,13 @@ mod tests {
         assert_eq!(length_secs("1:02:03"), Some(3723.));
         assert_eq!(length_secs("直播中"), None);
         assert_eq!(length_secs("0:00"), None);
+    }
+
+    #[test]
+    fn no_zero_before_it_arrives() {
+        assert_eq!(counted(false, "影片", 0), "影片");
+        assert_eq!(counted(true, "影片", 0), "影片 0");
+        assert_eq!(counted(true, "全部", 12), "全部 12");
     }
 
     #[test]

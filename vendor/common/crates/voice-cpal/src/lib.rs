@@ -9,7 +9,7 @@ use std::io::Read;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "mic")]
 pub mod echo;
@@ -77,17 +77,11 @@ struct Play {
     /// 上次停掉之後放出去幾個樣本、喇叭的取樣率：聲波圖要知道播到哪
     played: usize,
     rate: u32,
-    /// 先小聲（[`Speaker::low`]）、現在小聲了多少（0 沒有、1 到底）：慢慢變，不然有一聲啪
-    low: bool,
-    dim: f32,
-    /// 有人要聽喇叭真的放出去的（[`Tap`]）：變小聲、暫停、沒在播都照放出去的記
+    /// 有人要聽喇叭真的放出去的（[`Tap`]）：暫停、沒在播都照放出去的記
     /// 只記給最後來聽的那份（號碼對得上的）
     tap: Option<(u64, Vec<f32>)>,
 }
 
-/// 先小聲時剩多少；從大聲到小聲約 0.02 秒（48kHz）
-pub const LOW: f32 = 0.2;
-const FADE: f32 = 1.0 / 960.0;
 /// [`Tap`] 最多積幾個（48kHz 約 2 秒）：沒人來拿就丟
 const TAP_MAX: usize = 96_000;
 
@@ -110,9 +104,7 @@ impl Play {
 
     /// 喇叭要下一個樣本；沒得放是 `None`（放靜音）
     fn pop(&mut self) -> Option<f32> {
-        let to = if self.low { 1.0 } else { 0.0 };
-        self.dim += (to - self.dim).clamp(-FADE, FADE);
-        let s = self.take().map(|s| s * (1.0 - self.dim * (1.0 - LOW)));
+        let s = self.take();
         if let Some((_, t)) = &mut self.tap {
             if t.len() >= TAP_MAX {
                 t.clear();
@@ -172,8 +164,8 @@ pub struct Speaker {
     waiting: Arc<AtomicUsize>,
     /// 念不出來的原因（503 這類），畫面拿走就清；裡面是 None 表示 401（要走登入過期）
     error: Arc<Mutex<Option<Option<String>>>>,
-    /// 這一輪（[`Speaker::stop`] 之後算新的）開始念時的喇叭（[`Speaker::moved`]）
-    began: Arc<Mutex<Option<Began>>>,
+    /// 這一輪（[`Speaker::stop`] 之後算新的）的喇叭：[`Speaker::expect`] 那時的，沒叫就是排第一句時的
+    began: Mutex<Option<Began>>,
     /// 換過喇叭的那一輪：插回去也算換過
     left: AtomicU64,
     silent: bool,
@@ -190,11 +182,10 @@ impl Speaker {
             level: Arc::default(),
             waiting: Arc::default(),
             error: Arc::default(),
-            began: Arc::default(),
+            began: Mutex::default(),
             left: AtomicU64::new(u64::MAX),
             silent,
         };
-        let began = s.began.clone();
         let (round, queue, level, waiting, error) = (
             s.round.clone(),
             s.queue.clone(),
@@ -210,6 +201,13 @@ impl Speaker {
             let mut said = Said::new();
             // 讀停掉那句時先拿出來看的下一個命令
             let mut next: Option<Cmd> = None;
+            // 停掉的不排：拿著鎖看，不然 stop 剛清掉又排進去，會再放出一段
+            let put = |r: u64, tag: u64, s: &[f32]| {
+                let mut q = lock(&queue);
+                if r == round.load(Ordering::SeqCst) {
+                    q.push(tag, s);
+                }
+            };
             while let Some(cmd) = next.take().or_else(|| rx.recv().ok()) {
                 let r = match &cmd {
                     Cmd::Say(r, _, _, _) | Cmd::Pcm(r, _, _) => *r,
@@ -224,12 +222,6 @@ impl Speaker {
                     }
                     // 換了喇叭（插拔耳機）：沒在播的時候重開一次
                     let now = if silent { None } else { out::now() };
-                    {
-                        let mut b = lock(&began);
-                        if b.as_ref().is_none_or(|b| b.0 != r) {
-                            *b = Some((r, now.clone()));
-                        }
-                    }
                     let moved = device != now;
                     if out.is_none() || (moved && lock(&queue).is_empty()) {
                         out = None;
@@ -245,7 +237,7 @@ impl Speaker {
                     };
                     if let Some(hit) = key.as_ref().and_then(|k| said.iter().find(|(x, _)| x == k))
                     {
-                        lock(&queue).push(tag, &hit.1);
+                        put(r, tag, &hit.1);
                         return Ok(());
                     }
                     let (rate, mut body): (u32, Box<dyn Read + Send>) = match cmd {
@@ -312,18 +304,20 @@ impl Speaker {
                         if let Some(a) = all.as_mut() {
                             a.extend_from_slice(&buf);
                         }
-                        if live {
-                            lock(&queue).push(tag, &buf);
-                        }
+                        put(r, tag, &buf);
                     }
                 })();
-                waiting.fetch_sub(1, Ordering::SeqCst);
                 // 已經停掉的那句出錯不算：不然它會把接著排的句子（暫停後繼續）一起取消
+                // （拿著鎖看：跟 stop 清掉它的那下不會錯過）
+                let mut error = lock(&error);
                 if let (Err(e), true) = (res, r == round.load(Ordering::SeqCst)) {
-                    *lock(&error) = Some(e);
+                    *error = Some(e);
                     // 一句念不出來，後面的也不念了（多半 GPU 掛了），字照常看
                     round.fetch_add(1, Ordering::SeqCst);
                 }
+                drop(error);
+                // 原因放好了才算念完：看到不在念了才來拿原因的，不會撲空
+                waiting.fetch_sub(1, Ordering::SeqCst);
             }
         });
         s
@@ -339,7 +333,18 @@ impl Speaker {
         self.say_tagged(None, text, tag);
     }
 
+    /// 他剛問了一句，等一下要念：記下現在的喇叭。等她開口前耳機拔掉的，第一句也不能從喇叭放出來
+    /// （[`Speaker::moved`]）。這一輪記過了就不動
+    pub fn expect(&self) {
+        let round = self.round.load(Ordering::SeqCst);
+        let mut b = lock(&self.began);
+        if b.as_ref().is_none_or(|b| b.0 != round) {
+            *b = Some((round, if self.silent { None } else { out::now() }));
+        }
+    }
+
     fn say_tagged(&self, tutor: Option<String>, text: String, tag: u64) {
+        self.expect();
         // 上課的一句可能超過念稿上限：切開排著念
         for part in common_voice::speech::chunks(&text) {
             self.waiting.fetch_add(1, Ordering::SeqCst);
@@ -352,6 +357,7 @@ impl Speaker {
 
     /// 播一段解好的聲音（單聲道 s16le 位元組）；跟念稿排同一條
     pub fn play(&self, rate: u32, pcm: Vec<u8>) {
+        self.expect();
         self.waiting.fetch_add(1, Ordering::SeqCst);
         if self
             .tx
@@ -362,9 +368,13 @@ impl Speaker {
         }
     }
 
-    /// 插話、登出：排著的不念，正在播的馬上停
+    /// 插話、登出：排著的不念，正在播的馬上停；停之前念不出來、還沒拿走的原因也不說了
     pub fn stop(&self) {
-        self.round.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut error = lock(&self.error);
+            self.round.fetch_add(1, Ordering::SeqCst);
+            *error = None;
+        }
         lock(&self.queue).clear();
         self.level.store(0, Ordering::Relaxed);
     }
@@ -375,11 +385,6 @@ impl Speaker {
         if on {
             self.level.store(0, Ordering::Relaxed);
         }
-    }
-
-    /// 好像有人插話：先小聲；[`Speaker::stop`] 會還回去
-    pub fn low(&self, on: bool) {
-        lock(&self.queue).low = on;
     }
 
     pub fn paused(&self) -> bool {
@@ -406,7 +411,7 @@ impl Speaker {
         f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
-    /// 這一輪開始念之後喇叭換了（耳機拔掉、藍牙斷了）：接著念會從喇叭放出來，App 要停。
+    /// 這一輪他問了（[`Speaker::expect`]）、或開始念之後喇叭換了（耳機拔掉、藍牙斷了）：接著念會從喇叭放出來，App 要停。
     /// 兩句中間的空檔拔掉也算；[`Speaker::stop`] 之後重新算。排下一句之前也要先看，不然那句會放出來
     pub fn moved(&self) -> bool {
         let round = self.round.load(Ordering::SeqCst);
@@ -424,10 +429,12 @@ impl Speaker {
         moved
     }
 
-    /// 測試用：當作這一輪念到一半耳機拔掉了
+    /// 測試用：當作耳機拔掉了；這一輪還沒記下喇叭就看不出來，跟真的一樣
     pub fn unplug(&self) {
         let round = self.round.load(Ordering::SeqCst);
-        self.left.store(round, Ordering::SeqCst);
+        if lock(&self.began).as_ref().is_some_and(|b| b.0 == round) {
+            self.left.store(round, Ordering::SeqCst);
+        }
     }
 
     pub fn take_error(&self) -> Option<Option<String>> {
@@ -474,12 +481,16 @@ fn output_stream(
     if silent {
         let queue = Arc::downgrade(&queue);
         std::thread::spawn(move || {
+            // 照鐘算放到哪：每圈固定放 20 毫秒的話，睡過頭就比真的喇叭慢，跟麥克風越差越多
+            let (since, mut played) = (Instant::now(), 0);
             while let Some(q) = queue.upgrade() {
                 {
                     let mut q = lock(&q);
-                    for _ in 0..960 {
+                    let to = (since.elapsed().as_secs_f64() * 48_000.0) as usize;
+                    for _ in played..to {
                         q.pop();
                     }
+                    played = to;
                 }
                 drop(q);
                 std::thread::sleep(Duration::from_millis(20));
@@ -531,6 +542,28 @@ mod tests {
         assert!(lock(&s.queue).tap.is_none());
     }
 
+    // mutation：put 不看 round → 停了又排進去一段，還在念
+    #[test]
+    fn 停掉就不會再放出一段() {
+        let open = |_: Option<&str>, _: &str| {
+            let pcm = std::io::repeat(1).take(24_000 * 2 * 20);
+            Ok((24_000, Box::new(pcm) as Box<dyn Read + Send>))
+        };
+        let s = Speaker::new(Box::new(open), true);
+        for i in 0..100 {
+            s.say_tag(1, format!("第 {i} 句"));
+            while s.now().is_none() {
+                std::thread::yield_now();
+            }
+            s.stop();
+            // 等這句整個收完：停掉那下正在排的也排完了
+            while s.waiting.load(Ordering::SeqCst) > 0 {
+                std::thread::yield_now();
+            }
+            assert_eq!(s.now(), None, "第 {i} 次");
+        }
+    }
+
     #[test]
     fn 分段記得正在播哪一句_暫停不往下拿() {
         let mut p = Play::default();
@@ -556,7 +589,7 @@ mod tests {
         assert_eq!((p.played, p.rate, p.paused), (0, 48_000, false));
     }
 
-    // mutation：tap 記變小聲之前的 → 第二個數不對；沒在播時不記 → 長度少，回音對不上
+    // mutation：沒在播時不記 → 長度少，回音對不上
     #[test]
     fn 給回音消除的是喇叭真的放出去的() {
         let mut p = Play {
@@ -565,17 +598,12 @@ mod tests {
         };
         p.push(1, &[0.5; 3000]);
         p.pop();
-        p.low = true;
-        for _ in 0..2000 {
-            p.pop();
-        }
         p.paused = true;
         p.pop();
         let t = p.tap.clone().unwrap().1;
-        assert_eq!((t.len(), t[0], t[2001]), (2002, 0.5, 0.0));
-        assert!((t[2000] - 0.5 * LOW).abs() < 1e-3, "{}", t[2000]);
+        assert_eq!(t, [0.5, 0.0]);
         p.clear();
-        assert!(!p.low && p.tap.is_some(), "停掉還回原來的音量，照樣記");
+        assert!(p.tap.is_some(), "停掉照樣記");
         for _ in 0..TAP_MAX * 2 {
             p.pop();
         }
@@ -603,6 +631,24 @@ mod tests {
         assert!(s.moved(), "念完了的空檔也算");
         s.stop();
         assert!(!s.moved());
+        // 他問了、她還沒開口：耳機拔掉也要知道。mutation：say 自己重記 → 第一句從喇叭放出來
+        s.expect();
+        s.unplug();
+        s.say_tag(2, "一".into());
+        assert!(s.moved());
+    }
+
+    // mutation：stop 不清 → 停了之後才冒出「念不出來」，蓋掉為什麼停
+    #[test]
+    fn 停之前念不出來的_停了就不說() {
+        let s = Speaker::new(Box::new(|_, _| Err(Some("壞".into()))), true);
+        s.say_tag(1, "一".into());
+        until(|| !s.speaking());
+        s.stop();
+        assert_eq!(s.take_error(), None);
+        s.say_tag(2, "一".into());
+        until(|| !s.speaking());
+        assert_eq!(s.take_error(), Some(Some("壞".into())));
     }
 
     #[test]

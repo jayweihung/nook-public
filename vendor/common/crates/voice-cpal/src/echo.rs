@@ -254,7 +254,7 @@ impl Echo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common_voice::live::{Event, Hers, Live};
+    use common_voice::live::{Event, Hers, Live, Slips};
     use common_voice::speech::rms;
 
     /// 像講話的聲音：一個一個音節，長短、高低、母音、大小聲都不一樣，前面有氣音，偶爾停一下。
@@ -305,8 +305,7 @@ mod tests {
             .collect()
     }
 
-    /// 照 [`crate::mic::Talk`] 那樣一段一段來：喇叭一次給 `burst` 秒的，麥克風 40 毫秒一段；
-    /// 先小聲時喇叭放小，0.1 秒後麥克風收到的她（`hers`）也變小。
+    /// 照 [`crate::mic::Talk`] 那樣一段一段來：喇叭一次給 `burst` 秒的，麥克風 40 毫秒一段。
     /// 回第幾秒學會、學會後小了幾 dB、有什麼事
     fn run(
         far: &[f32],
@@ -315,21 +314,20 @@ mod tests {
         hers: &[f32],
         mine: &[f32],
     ) -> (f32, f32, Vec<(f32, Event)>) {
-        let (mut e, live) = (Echo::default(), Live::lasting(true));
+        let (mut e, live) = (Echo::default(), Live::open(true, &Slips::default()));
         let (mut mic, mut out, mut given) = (Vec::new(), Vec::new(), 0);
-        let (mut ready, mut events, mut gain) = (f32::MAX, Vec::new(), [1.0; 4]);
+        let (mut ready, mut events) = (f32::MAX, Vec::new());
         let burst = (burst * rate as f32) as usize;
         for (i, h) in hers.chunks(640).enumerate() {
             let played = (i + 1) * rate as usize / 25;
             let to = (played.div_ceil(burst) * burst).min(far.len());
-            let f: Vec<f32> = far[given..to].iter().map(|s| s * gain[0]).collect();
+            let f = &far[given..to];
             given = to;
             let m: Vec<i16> = (h.iter().enumerate())
-                .map(|(j, s)| s * gain[3] + mine.get(i * 640 + j).unwrap_or(&0.0))
+                .map(|(j, s)| s + mine.get(i * 640 + j).unwrap_or(&0.0))
                 .map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)
                 .collect();
-            let s = e.clean(&f, rate, &m).unwrap();
-            gain.copy_within(0..3, 1);
+            let s = e.clean(f, rate, &m).unwrap();
             let t = i as f32 * 0.04;
             live.learning(!e.ready());
             if e.ready() {
@@ -338,7 +336,6 @@ mod tests {
                 out.extend(&s);
             }
             if let Some(e) = live.hear(&s, Hers::Speaking).unwrap().event {
-                gain[0] = if e == Event::Duck { crate::LOW } else { 1.0 };
                 events.push((t, e));
             }
         }

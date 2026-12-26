@@ -105,6 +105,13 @@ impl Chats {
         self.talks.values_mut().for_each(Talk::stop);
     }
 
+    /// 見 [`Talk::soon`]
+    pub fn soon(&mut self, here: &Place, now: i64) {
+        if let Some(c) = self.talks.get_mut(&here.topic) {
+            c.soon(now);
+        }
+    }
+
     pub fn retry(&mut self) {
         self.talks.values_mut().for_each(Talk::retry);
     }

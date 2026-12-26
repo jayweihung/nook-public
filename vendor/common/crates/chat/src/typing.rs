@@ -11,8 +11,8 @@ pub const POLL_MS: u64 = 1000;
 const SOON_MS: u64 = 60;
 /// 每秒至少幾個字
 const PACE: u64 = 40;
-/// 落後的字大約在這段時間內追上
-const CATCH_MS: u64 = 350;
+/// 落後的字用多久追：她常常一秒內就寫完一段（#1253），追太快看起來是一次跳出來
+const CATCH_MS: u64 = 1200;
 
 /// 問完一次，多久再問。`asked`：帶去問的 rev；`got`：回的（後端不會等的沒有）；`took_ms`：這次等了多久
 pub fn ask_again(asked: Option<&str>, got: Option<&str>, took_ms: u64) -> u64 {

@@ -30,6 +30,8 @@ const PAUSED_EVERY: i64 = 30_000;
 const RETRY: i64 = 5_000;
 /// 在等她晚點回的時候，畫面開著多久重讀一次
 const LOOK_EVERY: i64 = 30_000;
+/// 多久沒讀，他正要說話時再讀一次（後端讀過算開著 10 分鐘）
+const SOON: i64 = 5 * 60_000;
 
 /// 出處
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -266,7 +268,8 @@ impl Do {
     /// `topic`：重讀哪一串
     pub fn call(&self, topic: &str) -> Call {
         let (path, body) = match self {
-            Do::Load => (format!("?topic={topic}"), None),
+            // 只要這兩塊；後端看到 live 就知道他打開對話了，先叫醒她（#1253）
+            Do::Load => (format!("?topic={topic}&fields=chat,live"), None),
             Do::Live(j, rev) => {
                 let q = typing::hold(rev.as_deref()).into_iter();
                 let q: Vec<String> = q.map(|(k, v)| format!("{k}={v}")).collect();
@@ -373,8 +376,22 @@ pub struct Talk {
     /// 畫面長到她寫的第幾個 byte、上次長是什麼時候
     shown: usize,
     grew: i64,
+    /// 寫完了、畫面還沒長完的那則
+    tail: Option<Tail>,
     /// 送成功的最後一句的 id：畫面看到它變了就清空輸入框
     sent: i64,
+}
+
+/// 寫完的那則接著長完，不一次跳出整則（#1253）。長完之前 [`Talk::lines`] 不給它
+#[derive(Debug, Clone, Default)]
+struct Tail {
+    /// 存好的那則；還沒重讀回來是 None，先留著寫到的字
+    id: Option<i64>,
+    text: String,
+    shown: usize,
+    /// 還沒讀回來時下面那行小字
+    doing: String,
+    moods: Vec<MoodAt>,
 }
 
 impl Talk {
@@ -389,16 +406,21 @@ impl Talk {
         {
             self.stale = true;
         }
-        self.stale || self.job.is_some()
+        self.stale || self.job.is_some() || self.tail.is_some()
     }
 
     /// 面板收起來：她在寫的照樣收完尾，整串等下次打開再讀
     pub fn close(&mut self) {
-        self.open = false;
+        (self.open, self.tail) = (false, None);
     }
 
     pub fn retry(&mut self) {
         (self.note, self.stale, self.due) = (None, true, 0);
+    }
+
+    /// 他正要說話（開始打字、按麥克風）：一陣子沒讀就再讀一次，後端看到就先叫醒她，第一句少等（#1253）
+    pub fn soon(&mut self, now: i64) {
+        self.stale |= self.job.is_none() && now - self.loaded_at > SOON;
     }
 
     /// 送一句；上一句還在送就不收。她已經開口了就先打斷（寫到的後端會留），還在想、在查的不打斷，她照順序回
@@ -406,6 +428,7 @@ impl Talk {
         let ok = self.ask.is_none();
         if ok {
             self.cut_in();
+            self.show_all();
             (self.ask, self.note, self.unsent) = (Some(a), None, None);
         }
         ok
@@ -414,6 +437,12 @@ impl Talk {
     /// 停下她正在回的
     pub fn stop(&mut self) {
         self.stop = self.job.is_some();
+        self.show_all();
+    }
+
+    /// 存好的那則不慢慢長了，整則給他看；還沒讀回來的先留著寫到的字
+    fn show_all(&mut self) {
+        self.tail = self.tail.take().filter(|t| t.id.is_none());
     }
 
     /// 他又說了一句：她開口了才停
@@ -439,6 +468,7 @@ impl Talk {
                 Some(j) if self.end => Do::Finish(j),
                 _ if read => Do::Load,
                 Some(j) => Do::Live(j, self.live.rev.clone().filter(|r| rev_ok(r))),
+                None if self.tail.is_some() => return Next::Wait,
                 None => return Next::Idle,
             }
         };
@@ -469,6 +499,7 @@ impl Talk {
             Do::Load => {
                 self.note = Some(format!("讀不到對話：{}", e.why()));
                 (self.stale, self.due) = (!gone, now + RETRY);
+                self.tail = self.tail.take().filter(|_| !gone);
             }
             Do::Stop(_) | Do::Live(..) | Do::Finish(_) if e == Fail::Gone => {
                 self.forget_job();
@@ -505,6 +536,7 @@ impl Talk {
                 self.note = None;
                 let newest = self.lines.iter().map(|l| l.id).max().unwrap_or(0);
                 self.lines = c.chat;
+                self.tail = self.tail.take().and_then(|t| self.settle(t));
                 if let Some((a, _)) = &self.unsent {
                     let got = |l: &&Line| l.id > newest && !l.hers() && l.body == a.text;
                     if let Some(id) = self.lines.iter().rev().find(got).map(|l| l.id) {
@@ -530,6 +562,7 @@ impl Talk {
             Got::Said(s) => {
                 let a = self.ask.take();
                 self.forget_job();
+                self.tail = None;
                 (self.sent, self.job, self.stale) = (s.id, s.job, true);
                 self.since = Some(self.asked);
                 self.note = s.job.is_none().then(|| LATER.into());
@@ -543,7 +576,11 @@ impl Talk {
             Got::Live(l) => {
                 self.end = !l.writing();
                 if self.end {
-                    return; // 寫到的留著，等收尾完重讀才換成存好的那則
+                    // 寫到的留著，等收尾完重讀才換成存好的那則；最後這次多寫的也接著長
+                    if l.partial.len() > self.live.partial.len() {
+                        (self.live.partial, self.live.moods) = (l.partial, l.moods);
+                    }
+                    return;
                 }
                 self.due = now
                     + if l.paused().is_some() {
@@ -559,16 +596,46 @@ impl Talk {
                 self.live = l;
             }
             Got::Done => {
+                if self.open && matches!(what, Do::Finish(_)) {
+                    self.tail = self.writing().map(|(_, doing)| Tail {
+                        id: None,
+                        text: std::mem::take(&mut self.live.partial),
+                        shown: self.shown,
+                        doing,
+                        moods: self.live.moods.take().unwrap_or_default(),
+                    });
+                }
                 self.forget_job();
                 (self.stale, self.ended) = (true, matches!(what, Do::Finish(_)));
             }
         }
     }
 
+    /// 重讀回來了：她這次回的那則從畫面長到的地方接著長。沒有回答、已經長完的不用
+    fn settle(&self, t: Tail) -> Option<Tail> {
+        let was = t.id.unwrap_or(self.sent);
+        let l = self.lines.last().filter(|l| l.hers())?;
+        let new = if t.id.is_some() {
+            l.id == was
+        } else {
+            l.id > was
+        };
+        (new && t.shown < l.body.len()).then(|| Tail {
+            id: Some(l.id),
+            text: l.body.clone(),
+            doing: String::new(),
+            ..t
+        })
+    }
+
     // ── 畫面 ──
 
     pub fn lines(&self) -> &[Line] {
-        &self.lines
+        let n = self.lines.len();
+        match self.tail.as_ref().and_then(|t| t.id) {
+            Some(id) if self.lines.last().is_some_and(|l| l.id == id) => &self.lines[..n - 1],
+            _ => &self.lines,
+        }
     }
 
     /// 還沒讀到、也沒出錯
@@ -597,6 +664,17 @@ impl Talk {
     pub fn grow(&mut self, now: i64) -> bool {
         let was = self.waited();
         let ms = (now - std::mem::replace(&mut self.grew, now)).clamp(0, 250) as u64;
+        if let Some(t) = &mut self.tail {
+            let more = t.shown < t.text.len();
+            if more {
+                t.shown = typing::step(&t.text, t.shown, ms.max(1));
+            }
+            let end = t.id.is_some() && t.shown >= t.text.len();
+            if end {
+                self.tail = None;
+            }
+            return more || end;
+        }
         let more = self.shown < self.live.partial.len();
         if more {
             self.shown = typing::step(&self.live.partial, self.shown, ms.max(1));
@@ -614,11 +692,17 @@ impl Talk {
 
     /// 還有沒長出來的字
     pub fn growing(&self) -> bool {
-        self.shown < self.live.partial.len()
+        match &self.tail {
+            Some(t) => t.shown < t.text.len(),
+            None => self.shown < self.live.partial.len(),
+        }
     }
 
     /// 她正在回：長到哪的字（不露寫到一半的記號）、下面那行小字
     pub fn writing(&self) -> Option<(String, String)> {
+        if let Some(t) = &self.tail {
+            return Some((typing::tidy(&t.text, t.shown), t.doing.clone()));
+        }
         self.job.map(|_| {
             let t = typing::tidy(&self.live.partial, self.shown);
             let doing = self.live.doing();
@@ -637,23 +721,28 @@ impl Talk {
         if self.job.is_some() {
             return Some((self.sent, &self.live.partial, false));
         }
+        if let Some(Tail { id: None, text, .. }) = &self.tail {
+            return Some((self.sent, text, false));
+        }
         let l = self.lines.last()?;
         (l.hers() && l.id > self.sent).then_some((self.sent, &*l.body, true))
     }
 
     /// 人物現在的樣子：在送、還沒開口是在想，字在長是在講，額度用完在等就閒著
     pub fn face(&self) -> Face {
-        if self.job.is_none() {
-            return match self.ask {
-                Some(_) => Face::Thinking,
-                None => Face::Idle,
-            };
-        }
         let l = &self.live;
-        if l.paused().is_some() {
-            return Face::Idle;
-        }
-        let done = l.partial.get(..self.shown).unwrap_or("");
+        let (text, shown, moods) = match &self.tail {
+            Some(t) => (&t.text, t.shown, &t.moods[..]),
+            None if self.job.is_none() => {
+                return match self.ask {
+                    Some(_) => Face::Thinking,
+                    None => Face::Idle,
+                };
+            }
+            None if l.paused().is_some() => return Face::Idle,
+            None => (&l.partial, self.shown, l.moods.as_deref().unwrap_or(&[])),
+        };
+        let done = text.get(..shown).unwrap_or("");
         if done.trim().is_empty() {
             return Face::Thinking;
         }
@@ -666,7 +755,7 @@ impl Talk {
             true => done[from..].trim().to_owned(),
             false => String::new(),
         };
-        let mood = mood_at(l.moods.as_deref().unwrap_or(&[]), &l.partial, from);
+        let mood = mood_at(moods, text, from);
         Face::Speaking(words, mood)
     }
 
@@ -779,8 +868,88 @@ mod tests {
             line(12, NATASHA, "先看 2330。"),
         ];
         c.got(n, &Do::Load, Ok(chat(all, None)), 1_000);
+        assert_eq!(c.reply(), Some((11, "先看 2330。", true)), "念的不等字長完");
+        grown(&mut c);
         assert!(c.lines()[1].hers() && c.writing().is_none() && c.note().is_none());
         assert_eq!(c.next(1_000), Next::Idle);
+    }
+
+    /// 她一下子就寫完（短答不到一秒，或整份一次給）：字照樣一點一點長，不跳出整則；按停下、又問一句才整則給他看
+    #[test]
+    fn a_reply_finished_at_once_still_grows() {
+        let body = "今天漲最多的是半導體，台積電量比平常大，外資連買三天。".repeat(4);
+        for (first, end) in [("", "長完"), ("今天漲", "長完"), ("", "停下"), ("", "再問")]
+        {
+            let mut c = open(vec![]);
+            say(&mut c, "一", 0, 11, Some(7));
+            go(&mut c, chat(vec![line(11, "jay", "一")], Some(7)), 0);
+            if !first.is_empty() {
+                let l = json!({"status": "running", "partial": first, "rev": "1"});
+                go(&mut c, live(l), 0);
+                grown(&mut c);
+            }
+            c.grow(1_000);
+            let all = json!({"status": "done", "partial": body});
+            go(&mut c, live(all), 1_000);
+            let mut seen = vec![c.writing().unwrap().0.len()];
+            go(&mut c, Got::Done, 1_000);
+            assert!(c.look(1_000), "還沒長完，迴圈要跑");
+            assert!(
+                c.writing().unwrap().0.len() >= seen[0],
+                "讀回來之前字不見了"
+            );
+            let saved = vec![line(11, "jay", "一"), line(12, NATASHA, &body)];
+            go(&mut c, chat(saved, None), 1_000);
+            assert_eq!(c.reply(), Some((11, &*body, true)), "念的不等字長完");
+            match end {
+                "停下" => c.stop(),
+                "再問" => assert!(c.say(ask("二"))),
+                _ => {}
+            }
+            let mut now = 1_000;
+            while let Some((t, _)) = c.writing() {
+                assert_eq!(c.lines().len(), 1, "長的時候不能又有整則");
+                assert_eq!(c.next(now), Next::Wait, "還沒長完就停，字會卡在一半");
+                seen.push(t.len());
+                now += typing::TICK_MS as i64;
+                assert!(c.grow(now));
+            }
+            assert_eq!(c.lines()[1].body, body);
+            assert!(!c.growing());
+            let most = seen.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0);
+            match end {
+                "長完" => {
+                    assert!(most < body.len() / 8, "{first}：一次跳出 {most} 位元組");
+                    assert!((1_500..4_000).contains(&(now - 1_000)), "{now}");
+                    assert!(!c.look(now) && c.next(now) == Next::Idle);
+                }
+                _ => assert_eq!(now, 1_000, "{end}：要馬上整則"),
+            }
+        }
+    }
+
+    /// 還在長就收起來、她其實沒回：不留著半則
+    #[test]
+    fn a_growing_reply_is_dropped_when_closed_or_not_saved() {
+        for closed in [true, false] {
+            let mut c = open(vec![]);
+            say(&mut c, "一", 0, 11, Some(7));
+            go(&mut c, chat(vec![line(11, "jay", "一")], Some(7)), 0);
+            go(
+                &mut c,
+                live(json!({"status": "done", "partial": "寫到一半"})),
+                0,
+            );
+            go(&mut c, Got::Done, 0);
+            if closed {
+                c.close();
+                assert_eq!(c.next(0), Next::Idle);
+            } else {
+                go(&mut c, chat(vec![line(11, "jay", "一")], None), 0);
+                assert_eq!(c.note(), Some(NO_REPLY));
+            }
+            assert!(c.writing().is_none() && c.face() == Face::Idle);
+        }
     }
 
     /// 後端會等新字的：帶上次的記號馬上再問；字平滑長出來，寫到一半的粗體不露星號
@@ -1121,6 +1290,19 @@ mod tests {
     }
 
     #[test]
+    fn about_to_speak_after_a_while_reads_again() {
+        let mut c = open(vec![line(1, "jay", "a"), line(2, NATASHA, "b")]);
+        c.soon(SOON);
+        assert_eq!(c.next(SOON), Next::Idle, "剛讀過");
+        c.soon(SOON + 1);
+        assert!(c.look(SOON + 1) && c.lines().len() == 2, "字還在");
+        let n = take(&mut c, SOON + 1, Do::Load);
+        c.got(n, &Do::Load, Ok(chat(vec![], None)), SOON + 1);
+        c.soon(SOON + 2);
+        assert_eq!(c.next(SOON + 2), Next::Idle);
+    }
+
+    #[test]
     fn closed_panel_still_finishes_her_reply() {
         let mut c = open(vec![]);
         say(&mut c, "一", 0, 11, Some(7));
@@ -1158,8 +1340,10 @@ mod tests {
             );
             let n = take(&mut c, 0, Do::Finish(live));
             c.got(n, &Do::Finish(live), Ok(Got::Done), 0);
-            assert!(next == 9 || c.writing().is_none());
+            assert!(next == 9 || c.lines().len() == 2);
         }
+        go(&mut c, chat(two(), None), 0);
+        assert!(c.writing().is_none());
     }
 
     #[test]
@@ -1171,7 +1355,7 @@ mod tests {
         let post = |p: &str, b: Value| (format!("/knowledge/agents/chief{p}"), Some(b));
         let get = |p: &str| (format!("/knowledge/agents/chief{p}"), None);
         for (d, want) in [
-            (Do::Load, get("?topic=daily:2026-12-24")),
+            (Do::Load, get("?topic=daily:2026-12-24&fields=chat,live")),
             (Do::Live(7, None), get("/live/7")),
             (
                 Do::Say(a),

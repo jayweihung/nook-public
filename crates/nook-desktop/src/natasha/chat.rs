@@ -3,6 +3,7 @@
 //! 兩邊不一樣的只有：聽到的字送去哪、她的字從哪來、停下來的是什麼（老師還有講到一半的課）。
 
 use super::*;
+use nook_core::chat::Slips;
 
 /// 別的聲音停多久才接著聽
 const QUIET: Duration = Duration::from_secs(2);
@@ -35,17 +36,7 @@ impl With {
     }
 }
 
-/// 偵測到他在講：這句算不算蓋過她。只看他剛開口那一刻她出聲（`cut`）或出字（`said`）了沒，
-/// 這句還沒講完前又偵測到的不改；講到一半她才開口念、被插話停下來（`cut`）的照樣算
-fn talk_over(held: bool, over: bool, cut: bool, said: bool) -> bool {
-    if held {
-        over || cut
-    } else {
-        cut || said
-    }
-}
-
-/// 麥克風、還有幾句在聽寫、他開口了所以她先停著
+/// 一次聊天
 pub(crate) struct Chatting {
     /// 暫停時是 None：麥克風真的關掉，不是開著不送
     mic: Option<Talk>,
@@ -60,15 +51,15 @@ pub(crate) struct Chatting {
     topic: Option<String>,
     /// 剛接著聽的時候：那一列寫一下「接著聽了」
     back: Option<Instant>,
-    /// 插話壞了或一直停錯，改成她講完才聽：暫停回來也照這樣
-    deaf: bool,
+    /// 她停錯幾次、還能不能邊念邊聽：暫停、重開麥克風都給同一份，不歸零
+    slips: Slips,
+    /// 為什麼她在念時聽不到他。重開麥克風後 [`Talk::why`] 是空的，留在這裡，聊天列一直看得到
+    why: Option<SharedString>,
     since: Instant,
     /// 別的聲音最後一次在出聲：停滿 2 秒才接著聽，換段、緩衝時不會一開一關
     loud: Option<Instant>,
-    wait: usize,
-    held: bool,
-    /// 他開口那一刻她已經出聲或出字了：這句送出時才算打斷她；還沒開口就照順序各自回
-    over: bool,
+    /// 輪到誰、她是不是先停著、這句算不算打斷她
+    turns: Turns,
     /// 她念到一半按了「換我說」的時刻：先停下來看著他，再聽
     cut: Option<Instant>,
     /// 老師答完了、輪到他：從什麼時候起沒人說話
@@ -80,7 +71,7 @@ pub(crate) struct Chatting {
 }
 
 impl Chatting {
-    fn new(mic: Talk, api: Arc<Client>) -> Chatting {
+    fn new(mic: Talk, slips: Slips, api: Arc<Client>) -> Chatting {
         let now = Instant::now();
         Chatting {
             mic: Some(mic),
@@ -90,12 +81,11 @@ impl Chatting {
             ears: voice::ears(),
             topic: None,
             back: None,
-            deaf: false,
+            slips,
+            why: None,
             since: now,
             loud: None,
-            wait: 0,
-            held: false,
-            over: false,
+            turns: Turns::default(),
             cut: None,
             rest: None,
             wave: Wave::default(),
@@ -110,7 +100,7 @@ impl Chatting {
 
     /// 他開口了還沒講完，或暫停著：她先不出聲
     pub(crate) fn holds(&self) -> bool {
-        self.held || self.mic.is_none()
+        self.turns.holds() || self.mic.is_none()
     }
 
     /// 暫停著（麥克風關了）
@@ -182,10 +172,10 @@ impl Root {
         }
     }
 
-    /// 開麥克風。`deaf`：這次聊天已經改成她講完才聽
-    fn chat_mic(&self, w: With, deaf: bool) -> Talk {
+    /// 開麥克風
+    fn chat_mic(&self, w: With, slips: &Slips) -> Talk {
         let her = self.chat_speaker(w);
-        Talk::lasting(her.filter(|_| voice::barge() && !deaf))
+        Talk::lasting(her.filter(|_| voice::can_barge()), slips)
     }
 
     /// 開始跟這一位說話（按說話鍵、一直聊）：跟另一位聊的結束、正在錄的不要，一句話不會送給兩個人
@@ -252,8 +242,9 @@ impl Root {
             n.mute = false;
             n.hears += 1;
         }
-        let mic = self.chat_mic(w, false);
-        *self.chat_slot(w) = Some(Chatting::new(mic, api));
+        let slips = Slips::default();
+        let mic = self.chat_mic(w, &slips);
+        *self.chat_slot(w) = Some(Chatting::new(mic, slips, api));
         cx.notify();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -289,7 +280,6 @@ impl Root {
         }
         if let Some(s) = self.chat_speaker(w) {
             s.pause(false);
-            s.low(false);
         }
         if let Some(why) = why {
             self.chat_note(w, Some(why.to_owned()));
@@ -305,7 +295,7 @@ impl Root {
             With::Teacher => self.hand_stop(cx),
         }
         if let Some(c) = self.chat_slot(w) {
-            c.held = false;
+            c.turns.next();
             c.cut = on.then(Instant::now);
             c.stay.said(SystemTime::now());
         }
@@ -360,7 +350,9 @@ impl Root {
         match self.chat_hers(w) {
             Hers::Speaking => AvatarState::Speaking,
             Hers::Thinking => AvatarState::Thinking,
-            Hers::Quiet if hearing || chat.is_some_and(|c| c.wait > 0) => AvatarState::Thinking,
+            Hers::Quiet if hearing || chat.is_some_and(|c| c.turns.hearing()) => {
+                AvatarState::Thinking
+            }
             Hers::Quiet if chat.is_some_and(|c| c.mic.is_some()) => AvatarState::Listening,
             Hers::Quiet => AvatarState::Idle,
         }
@@ -442,7 +434,7 @@ impl Root {
         c.at = Instant::now();
         c.bars = *c.wave.step(now, loud, dt);
         // 老師答完了、他沒再說話：接著講課
-        let idle = over && !c.holds() && !c.talking() && c.wait == 0;
+        let idle = over && !c.holds() && !c.talking() && !c.turns.hearing();
         c.rest = idle.then(|| c.rest.unwrap_or(c.at));
         if c.rest.is_some_and(|t| t.elapsed() > GO_ON) {
             c.rest = None;
@@ -457,22 +449,31 @@ impl Root {
         let Some(mic) = self.chat_with(w).and_then(|c| c.mic.as_ref()) else {
             return;
         };
-        let (why, dead, deafened) = (
+        let (cannot, why, dead) = (
+            mic.why().to_owned(),
             voice::dead_note(mic.name()),
             mic.dead(),
-            mic.live.deafened(),
         );
         if dead != (self.chat_noted(w) == Some(why.as_str())) {
             self.chat_note(w, dead.then_some(why));
         }
-        let was = (self.chat_slot(w).as_mut()).is_some_and(|c| {
-            let was = c.deaf;
-            c.deaf |= deafened;
-            was
-        });
-        if deafened && !was {
-            self.chat_note(w, Some(stay::DEAFENED.to_owned()));
+        if let Some(say) = self.chat_with(w).and_then(|c| c.slips.note()) {
+            self.chat_deaf(w, say.to_owned());
         }
+        // 這台減不掉喇叭的聲音：記一行說一次，聊天列留著
+        if !cannot.is_empty()
+            && (self.chat_with(w)).is_some_and(|c| c.why.as_deref() != Some(cannot.as_str()))
+        {
+            self.chat_deaf(w, cannot);
+        }
+    }
+
+    /// 改成她講完才聽了，為什麼
+    fn chat_deaf(&mut self, w: With, why: String) {
+        if let Some(c) = self.chat_slot(w) {
+            c.why = Some(why.clone().into());
+        }
+        self.chat_note(w, Some(why));
     }
 
     /// 暫停：麥克風關掉，錄到一半的、還在聽寫的都不要，她停在念到的地方
@@ -481,11 +482,11 @@ impl Root {
         let Some(c) = self.chat_slot(w) else { return };
         c.mic = None;
         c.topic = topic;
-        (c.wait, c.held, c.over, c.back) = (0, false, false, None);
+        c.turns.away();
+        c.back = None;
         c.bars = [FLOOR; BARS];
         if let Some(s) = self.chat_speaker(w) {
             s.pause(true);
-            s.low(false);
         }
         cx.notify();
     }
@@ -497,7 +498,7 @@ impl Root {
             let why = "麥克風、耳機或喇叭換了，先結束了，要接著聊再按一次";
             return self.chat_end(w, Some(why), cx);
         }
-        let mic = self.chat_mic(w, c.deaf);
+        let mic = self.chat_mic(w, &c.slips);
         if let Some(c) = self.chat_slot(w) {
             c.back = Some(Instant::now());
             c.at = Instant::now();
@@ -514,38 +515,29 @@ impl Root {
         }
     }
 
+    /// 她這則已經寫出字了
+    fn chat_wrote(&self, w: With) -> bool {
+        match w {
+            With::Natasha => !self.natasha.partial.is_empty(),
+            With::Teacher => (self.classroom.seat.as_ref()).is_some_and(|s| s.hand.writing()),
+        }
+    }
+
     fn chat_on(&mut self, w: With, e: Event, cx: &mut Context<Self>) {
-        match e {
-            // 她在想的時候他先講了：還沒念的先不念。插話：馬上停
-            Event::Talk | Event::Cut => {
-                let cut = e == Event::Cut;
-                let said = match w {
-                    With::Natasha => !self.natasha.partial.is_empty(),
-                    With::Teacher => {
-                        (self.classroom.seat.as_ref()).is_some_and(|s| s.hand.writing())
-                    }
-                };
-                if let Some(c) = self.chat_slot(w) {
-                    c.over = talk_over(c.held, c.over, cut, said);
-                    c.held = true;
-                    if cut {
-                        c.cut = Some(Instant::now());
-                    }
+        let wrote = self.chat_wrote(w);
+        let Some(c) = self.chat_slot(w) else { return };
+        match c.turns.on_while(e, wrote) {
+            Act::Listen(i) => self.chat_say(w, i, cx),
+            Act::End(why) => self.chat_end(w, Some(&why), cx),
+            // 他開口了：在念的馬上停，還沒念的先不念
+            act => {
+                if act == Act::Cut {
+                    c.cut = Some(Instant::now());
                 }
                 if let Some(s) = self.chat_speaker(w) {
                     s.pause(true);
-                    s.low(false);
                 }
             }
-            // 好像有人插話：她先小聲，不是就還回去
-            Event::Duck | Event::Back => {
-                if let Some(s) = self.chat_speaker(w) {
-                    s.low(e == Event::Duck);
-                }
-            }
-            Event::Send(i) => self.chat_say(w, i, cx),
-            // 安靜多久、聊多久結束由 stay 看
-            Event::Idle | Event::Full => {}
         }
     }
 
@@ -566,7 +558,6 @@ impl Root {
         let Some(live) = c.mic.as_ref().map(|m| m.live.clone()) else {
             return;
         };
-        c.wait += 1;
         // 問老師的是這張：聽寫回來前翻走了就不送（同按住說話）
         let page = move |r: &Root| {
             let s = (r.classroom.seat.as_ref()).filter(|_| w == With::Teacher);
@@ -584,10 +575,9 @@ impl Root {
                 let mine = |c: &&mut Chatting| {
                     (c.mic.as_ref()).is_some_and(|m| Arc::ptr_eq(&m.live, &live))
                 };
-                let Some(c) = r.chat_slot(w).as_mut().filter(mine) else {
+                if r.chat_slot(w).as_mut().filter(mine).is_none() {
                     return;
-                };
-                c.wait -= 1;
+                }
                 r.chat_got(w, got, moved, cx);
                 cx.notify();
             });
@@ -595,59 +585,68 @@ impl Root {
         .detach();
     }
 
+    /// 聽寫回來了：停著的要接著念、送出去還是結束，由 [`Turns`] 說
     fn chat_got(&mut self, w: With, got: Said, moved: bool, cx: &mut Context<Self>) {
-        let mut over = false;
-        if let (Said::Text(_) | Said::Hold, Some(c)) = (&got, self.chat_slot(w)) {
-            c.stay.said(SystemTime::now());
-            c.held = false;
-            over = std::mem::take(&mut c.over);
+        if matches!(got, Said::Error { login: true, .. }) {
+            return self.expired();
         }
-        match got {
-            Said::Error { login: true, .. } => return self.expired(),
-            Said::Error { end: true, .. } => {
-                return self.chat_end(w, Some("連續聽不到，先結束了，可以打字"), cx)
-            }
-            Said::Error { why, .. } => self.chat_note(w, Some(why.to_string())),
-            Said::Again | Said::Drop => {}
-            // 只是叫她等：一直停著（不從停的地方接著念），他下一句再接
-            Said::Hold => {
-                return match w {
+        let waits = self.chat_waits(w);
+        let moved = moved && matches!(got, Said::Text(_));
+        if moved {
+            self.chat_note(w, Some(MOVED.into()));
+        }
+        let Some(c) = self.chat_slot(w) else { return };
+        if matches!(got, Said::Text(_) | Said::Hold) {
+            c.stay.said(SystemTime::now());
+        }
+        let talking = c.talking();
+        c.turns.keep(waits);
+        for act in c.turns.got(if moved { Said::Drop } else { got }, talking) {
+            match act {
+                // 只是叫她等：一直停著（不從停的地方接著念），他下一句再接
+                Act::Hold => match w {
                     With::Natasha => self.natasha_wait(cx),
                     With::Teacher => self.teacher_wait(cx),
-                }
-            }
-            Said::Text(_) if moved => self.chat_note(w, Some(MOVED.into())),
-            Said::Text(said) => {
-                // 他開口時她還沒出聲出字：不算打斷，她接著把第一句講完（收著的下一幀念），這句排在後面
-                if let Some(s) = self.chat_speaker(w).filter(|_| !over) {
-                    s.pause(false);
-                }
-                // 用講的就是一句話，跟打字一樣；會改資料的照舊要在畫面上按
-                let told = match w {
-                    With::Natasha => {
-                        self.natasha.pressed = !over;
-                        let told = self.natasha_tell(said.clone(), true, cx);
-                        self.natasha.pressed = false;
-                        told
-                    }
-                    With::Teacher => self.hand_tell(said.clone(), true, over, cx),
-                };
-                if told {
-                    return;
-                }
-                // 沒送成的留到輸入框，不用再說一次
-                match w {
-                    With::Natasha => self.natasha.unsaid = Some(said),
-                    With::Teacher => self.classroom.unsaid = Some(said),
-                }
+                },
+                // 不是在問她（一聲咳嗽、聽不出字）：從停的地方接著念
+                Act::GoOn => self.chat_unhold(w),
+                Act::Say(said) => self.chat_tell(w, said, cx),
+                Act::Note(why) => self.chat_note(w, Some(why)),
+                Act::End(why) => return self.chat_end(w, Some(&why), cx),
+                // 停住和拿去聽寫在開口那邊做；沒列到的不用做事
+                _ => {}
             }
         }
-        // 不是在問她（一聲咳嗽、聽不出字）：從停的地方接著念；他說過「等一下」的照樣停著（審查 4453194）
-        let Some(c) = (self.chat_slot(w).as_mut()).filter(|c| !c.talking() && c.wait == 0) else {
-            return;
+    }
+
+    /// 用講的就是一句話，跟打字一樣；會改資料的照舊要在畫面上按
+    fn chat_tell(&mut self, w: With, said: String, cx: &mut Context<Self>) {
+        let Some(c) = self.chat_with(w) else { return };
+        let (over, held, hearing) = (c.turns.cuts(), c.turns.holds(), c.turns.hearing());
+        // 他開口時她還沒出聲出字：不算打斷，她接著把第一句講完（收著的下一幀念），這句排在後面
+        if let Some(s) = self.chat_speaker(w).filter(|_| !over && !held) {
+            s.pause(false);
+        }
+        let told = match w {
+            With::Natasha => {
+                self.natasha.pressed = !over;
+                let told = self.natasha_tell(said.clone(), true, cx);
+                self.natasha.pressed = false;
+                told
+            }
+            With::Teacher => self.hand_tell(said.clone(), true, over, cx),
         };
-        c.held = false;
-        self.chat_unhold(w);
+        if told {
+            return;
+        }
+        // 沒送成的留到輸入框，不用再說一次
+        match w {
+            With::Natasha => self.natasha.unsaid = Some(said),
+            With::Teacher => self.classroom.unsaid = Some(said),
+        }
+        if !held && !hearing {
+            self.chat_unhold(w);
+        }
     }
 
     /// 一直聊的那一列（代替輸入列）：現在輪到誰、換我說、結束
@@ -663,10 +662,7 @@ impl Root {
         let dead = c.mic.as_ref().is_some_and(Talk::dead);
         let name = c.mic.as_ref().map_or("", Talk::name).to_owned();
         let other = w == With::Natasha && self.natasha.elsewhere();
-        let wrote = match w {
-            With::Natasha => !self.natasha.partial.is_empty(),
-            With::Teacher => (self.classroom.seat.as_ref()).is_some_and(|s| s.hand.writing()),
-        };
+        let wrote = self.chat_wrote(w);
         let she = w.she();
         let (word, busy): (SharedString, bool) = match (&c.mic, hers) {
             (None, _) if other => ("暫停中".into(), false),
@@ -674,7 +670,7 @@ impl Root {
             (None, _) => (stay::PAUSED.into(), false),
             _ if dead => ("沒有聲音".into(), false),
             (Some(m), _) if m.talking() => ("在聽你說".into(), false),
-            _ if c.wait > 0 => ("在聽寫".into(), false),
+            _ if c.turns.hearing() => ("在聽寫".into(), false),
             (Some(m), Hers::Speaking) if m.barge() => ("開口就能插話".into(), true),
             (_, Hers::Speaking) => (format!("{she}講完再聽你說").into(), true),
             // 還沒寫出字時他直接講就好（不算打斷，她照順序回），沒有可以停的，不出「換我說」
@@ -685,6 +681,8 @@ impl Root {
             _ if c.rest.is_some() => ("換你說，沒有要問就接著講課".into(), false),
             _ => ("換你說".into(), false),
         };
+        let deaf = (c.why.clone())
+            .filter(|_| hers == Hers::Speaking && c.mic.as_ref().is_some_and(|m| !m.barge()));
         let live = matches!(
             self.chat_state(w),
             AvatarState::Listening | AvatarState::Speaking
@@ -709,7 +707,7 @@ impl Root {
                     div().min_w_0().truncate().text_size(tx(14.)).child(word)
                 })
                 .child(
-                    // 換你說的時候看得到是哪支麥克風在聽
+                    // 換你說的時候看得到是哪支麥克風在聽；她在念又不能插話，寫為什麼
                     (div().id("chat-mic").flex_1().min_w_0().truncate())
                         .text_size(tx(12.))
                         .text_color(rgb(t.muted))
@@ -717,6 +715,10 @@ impl Root {
                             let tip = format!("在用的麥克風：{name}");
                             d.child(name)
                                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        })
+                        .when_some(deaf, |d, why| {
+                            d.child(why.clone())
+                                .tooltip(move |w, cx| Tooltip::new(why.clone()).build(w, cx))
                         }),
                 )
                 .when(dead, |d| {
@@ -817,19 +819,6 @@ pub(crate) fn composer_go(id: &'static str, send: bool, w: With) -> Button {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn 一直聊_他開口時她還沒出字_不算打斷() {
-        // 剛開口：她還沒出字不算，已經出字或在念算
-        assert!(!talk_over(false, false, false, false));
-        assert!(talk_over(false, false, false, true));
-        assert!(talk_over(false, false, true, false));
-        // 他還在講時她才寫出字：不改
-        assert!(!talk_over(true, false, false, true));
-        // 已經算了的不會變回不算；講到一半被判插話的算
-        assert!(talk_over(true, true, false, false));
-        assert!(talk_over(true, false, true, false));
-    }
 
     #[test]
     fn 她剛念的兩句() {

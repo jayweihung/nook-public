@@ -19,6 +19,7 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
 import android.os.Build
+import android.os.SystemClock
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
@@ -161,6 +162,9 @@ private fun AudioManager.earphones() = getDevices(AudioManager.GET_DEVICES_OUTPU
     it.type in setOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET, AudioDeviceInfo.TYPE_BLE_HEADSET)
 }
 
+/** 接著的麥克風、耳機、喇叭：一直聊暫停時記著，回來不一樣了就不自己接著聽 */
+fun AudioManager.plugged() = getDevices(AudioManager.GET_DEVICES_ALL).map { it.type to it.productName.toString() }.toSet()
+
 /**
  * 通話的聲音走法：回音消除要知道喇叭在放什麼，她的聲音得走通話那條路，麥克風才分得出誰在講。
  * 有耳機就用耳機，沒有就外放。通話音量不動：每個裝置各記一份，改了還不回去，下一通電話會太大聲。用完還原走法。
@@ -205,11 +209,11 @@ private class CallMode(private val am: AudioManager) {
 
 /**
  * 一直聊：麥克風開到 [close]，切句在 Rust（[line]），聲音只在記憶體。呼叫前要先拿到 RECORD_AUDIO。
- * [hers] 她在做什麼（0 沒事、1 在想、2 在念）；[on] 在錄音執行緒叫：[Line.hear] 的 1–7（5 帶第幾次），或下面兩種。
- * 來電、別的 App 出聲、耳機拔掉都是 [LOST]，不會自己接回去。
+ * [hers] 她在做什麼（0 沒事、1 在想、2 在念）；[on] 在錄音執行緒叫：[Line.hear] 的 1–7（5 帶第幾次），或下面三種。
+ * 耳機拔掉、系統不給是 [LOST]；開到一半別人要出聲是 [OTHER]（來電、別的 App，或自己 App 的影片）。都不會自己接回去：要接著聽就再開一份。
  */
 class Talk(ctx: Context, private val am: AudioManager, private val line: Line, private val note: (String, Exception?) -> Unit = { _, _ -> }, private val hers: () -> Int, private val on: (Talk, Int, Int) -> Unit) {
-    private val focus = Focus(am, AudioAttributes.USAGE_VOICE_COMMUNICATION) { stop(LOST) }
+    private val focus = Focus(am, AudioAttributes.USAGE_VOICE_COMMUNICATION) { stop(OTHER) }
     private val call = CallMode(am)
     /** 正在用的那個耳機不見了（只有通話那種連線的藍牙不會有下面那個通知） */
     private val gone = object : AudioDeviceCallback() {
@@ -222,6 +226,8 @@ class Talk(ctx: Context, private val am: AudioManager, private val line: Line, p
     @Volatile var level = 0f; private set
     /** 他正在講 */
     @Volatile var talking = false; private set
+    /** 她在念的時候也聽得到他；一直聽到她自己就改成她講完才聽（false） */
+    @Volatile var barge = true; private set
     /** 這次聊的號碼，給 chatSay */
     @Volatile var id = 0L; private set
 
@@ -270,6 +276,7 @@ class Talk(ctx: Context, private val am: AudioManager, private val line: Line, p
                 val r = line.hear(id, chunk, n, hers())
                 if (r < 0) return stop(BROKEN)
                 talking = r and 16L != 0L
+                barge = r and 32L != 0L
                 val kind = (r and 15L).toInt()
                 if (kind != 0) on(this, kind, (r shr 8).toInt())
             }
@@ -279,13 +286,15 @@ class Talk(ctx: Context, private val am: AudioManager, private val line: Line, p
     companion object {
         const val LOST = 8
         const val BROKEN = 9
+        const val OTHER = 10
     }
 }
 
 /**
- * 念稿：句子排隊，一句一句跟後端拿 L16 串流、邊拿邊放。[open] 要一句，回 `{"rate"}` 或 `{"error","busy"?,"login"?}`；
+ * 念稿：句子排隊，一句一句跟後端拿 L16 串流、邊拿邊放。[open] 要一句，回 `{"rate"}` 或 `{"error","busy"?,"login"?,"cut"?}`（cut 是被 [onStop] 放開的，不算失敗）；
  * [read] 接著讀 s16le 單聲道，0 是完了。stop() 之後排著的、念到一半的都丟掉。[onBusy]、[onFail]、[onLost] 在念稿執行緒或主執行緒叫：
- * onBusy 是念稿沒空、要重新登入，後面的句子不念；onFail 每次失敗都叫；onLost 是來電、別的 App 拿走聲音（預設不管，接著念）。
+ * onBusy 是念稿沒空、要重新登入，後面的句子不念；onFail 每次失敗都叫；onLost 是來電、別的 App 拿走聲音（預設不管，接著念）；
+ * [onStop] 在 stop() 裡叫：正在等後端的那句（卡在 [open]、[read]）馬上放開，不擋下一句。只有這份拿著念稿的槽時才叫。
  */
 class Speaker(
     private val am: AudioManager,
@@ -297,6 +306,7 @@ class Speaker(
     private val onFail: (JSONObject) -> Unit = {},
     private val onLost: () -> Unit = {},
     private val note: (String, Exception?) -> Unit = { _, _ -> },
+    private val onStop: () -> Unit = {},
 ) {
     private val focus = Focus(am, AudioAttributes.USAGE_ASSISTANT) { onLost() }
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "voice-say") }
@@ -313,12 +323,13 @@ class Speaker(
     /** 一直聊的時候音訊焦點由 [Talk] 拿著，這裡再拿會把它擠掉；聲音也走通話那條路，回音才消得掉 */
     @Volatile var kept = false
     private var usage = 0
-    /** 好像有人插話：先小聲 */
-    @Volatile var low = false
-        set(v) { field = v; track?.let { runCatching { it.setVolume(if (v) .2f else 1f) } } }
 
     /** 還有句子在排或在念 */
     val speaking get() = pending.get() > 0
+    /** 這句跟後端要了、聲音還沒來：從什麼時候等起，沒在等是 0 */
+    @Volatile private var asked = 0L
+    /** 聲音還在準備：等了幾秒，不到 2 秒是 0（不用說） */
+    val prep get() = asked.takeIf { it > 0 && speaking && !paused }?.let { ((SystemClock.uptimeMillis() - it) / 1000).toInt() }?.takeIf { it >= 2 } ?: 0
 
     fun say(text: String, tag: Int = 0) {
         val r = round.get()
@@ -339,7 +350,7 @@ class Speaker(
             }
             // AudioTrack 建不起來（原生的用完了）、寫的時候壞掉：這句不念，不能讓例外在執行緒裡把整個 App 帶走
             catch (e: Exception) { note("念不出來", e); onFail(JSONObject().put("error", e.message ?: "播放器壞了")) }
-            finally { if (pending.decrementAndGet() == 0) { focus.drop(); now = 0 }; level = 0f; words = "" }
+            finally { if (pending.decrementAndGet() == 0) { focus.drop(); now = 0 }; level = 0f; words = ""; asked = 0 }
         }
     }
 
@@ -353,6 +364,7 @@ class Speaker(
     fun stop() {
         round.incrementAndGet()
         paused = false
+        if (shared && sayHolder === this) onStop()
         track?.let { runCatching { it.pause(); it.flush() } }
         level = 0f
     }
@@ -365,8 +377,11 @@ class Speaker(
     }
 
     private fun play(text: String, r: Int) {
+        asked = SystemClock.uptimeMillis()
         val j = JSONObject(open(text))
         if (!j.has("rate")) {
+            asked = 0
+            if (j.optBoolean("cut")) return
             // 已經停掉的那句出錯不算（登入過期除外）：不然 round+1 會把接著排的句子（暫停後繼續）一起取消
             if (r != round.get() && !j.optBoolean("login")) return
             note("念不出來：" + j.optString("error"), null)
@@ -387,7 +402,6 @@ class Speaker(
                 .build().also { track = it }
         }
         hold(r)
-        t.setVolume(if (low) .2f else 1f)
         t.play()
         val b = ByteArray(8193)
         val tmp = ByteArray(8192)
@@ -395,6 +409,7 @@ class Speaker(
         while (r == round.get()) {
             hold(r)
             val n = read(tmp)
+            asked = 0
             if (n <= 0) break
             System.arraycopy(tmp, 0, b, have, n)
             val total = have + n

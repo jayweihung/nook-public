@@ -1477,6 +1477,8 @@ pub fn parse(json: &str) -> Result<Circuit, String> {
             instances,
             bounds,
             nets: out_nets,
+            notes: vec![],
+            defaults: vec![],
         },
         src,
     })

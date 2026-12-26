@@ -22,8 +22,9 @@ pub const AWAY_END: &str = "離開太久，先結束聊天了";
 /// 暫停時畫面上那句、回來接著聽時那句
 pub const PAUSED: &str = "暫停了，回來會接著聽";
 pub const RESUMED: &str = "接著聽了";
-/// [`crate::live::Live::deafened`] 變 true 時說一次（還在學的時候 `barge` 也是 false，不要看它）
-pub const DEAFENED: &str = "一直聽到她自己的聲音，改成她講完再聽你說";
+/// 她一直停錯（[`crate::live::Slips::note`]）：剩下的先念完才聽，他講一句就恢復；太多回就整次都這樣
+pub const RESTED: &str = "一直聽到她自己的聲音，這段她講完再聽你說";
+pub const DEAFENED: &str = "一直聽到她自己的聲音，之後都等她講完再聽你說";
 
 /// 在哪裡聊：離開多久還會自己接著聽。手機短，常在別人旁邊拿起來解鎖
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

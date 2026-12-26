@@ -31,6 +31,10 @@ import android.widget.TextView
 import android.widget.VideoView
 import org.json.JSONArray
 import org.json.JSONObject
+import org.quarktech.voice.MIC_ASK
+import org.quarktech.voice.Recorder
+import org.quarktech.voice.Speaker
+import org.quarktech.voice.plugged
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
@@ -552,7 +556,7 @@ internal class Lesson(private val act: NookActivity) {
         cutIn() // 老師先停，才不會錄進去
         tell(null)
         recCancel = false
-        rec = Recorder(act.audio) { r, why -> act.ui.post { if (rec === r) { micUp(why != null); why?.let(::tell) } } }
+        rec = recorder(act.audio) { r, why -> act.ui.post { if (rec === r) { micUp(why != null); why?.let(::tell) } } }
         drawMic()
     }
 
@@ -791,7 +795,7 @@ internal class Lesson(private val act: NookActivity) {
     /** 停掉正在念的；回來或換句再從這句念 */
     internal fun hush() { voice?.stop(); lecturing = false; spoken = ""; heard = false; answering = false; answerOn = false }
 
-    internal fun speaker() = voice ?: Speaker(act.audio, { e ->
+    internal fun speaker() = voice ?: natVoice(act.audio, { e ->
         act.ui.post {
             if (e.optBoolean("login")) act.signOut("登入過期了，請重新登入")
             else if (shown) { mute = e.optString("error"); fill() }

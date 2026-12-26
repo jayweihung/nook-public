@@ -408,11 +408,19 @@ pub fn schematic(v: &SchView, net: Option<usize>, pick: Option<usize>, max: usiz
             on.insert(*p, k);
         });
     }
-    let mut out = format!(
-        "電路圖：{} 個元件、{} 個網路\n",
-        v.instances.len(),
-        v.nets.len()
-    );
+    // 標題框畫面上不畫，不要跟她說有
+    let shown: Vec<usize> = (0..v.instances.len())
+        .filter(|&i| !crate::sch::is_title(&v.instances[i].symbol))
+        .collect();
+    let mut out = format!("電路圖：{} 個元件、{} 個網路\n", shown.len(), v.nets.len());
+    if !v.notes.is_empty() {
+        let notes = v.notes.iter().map(|s| format!("「{s}」"));
+        out.push_str(&format!("圖上寫的字：{}\n", list(notes, LIST_MAX)));
+    }
+    if !v.defaults.is_empty() {
+        let d = v.defaults.iter().map(|(k, p)| format!("{k}={p}"));
+        out.push_str(&format!("參數沒另外給時用：{}\n", list(d, LIST_MAX)));
+    }
     if let Some(k) = net.filter(|&k| k < v.nets.len()) {
         out.push_str(&format!("他點著的網路：{}\n", name(k)));
     }
@@ -450,13 +458,10 @@ pub fn schematic(v: &SchView, net: Option<usize>, pick: Option<usize>, max: usiz
         out.push_str(&format!("他點著的元件：{few}\n"));
     }
     let mut n = out.chars().count();
-    for i in 0..v.instances.len() {
+    for (k, &i) in shown.iter().enumerate() {
         let s = line(i);
         if !push(&mut out, &mut n, &s, max.saturating_sub(100)) {
-            out.push_str(&format!(
-                "（還有 {} 個元件放不下）\n",
-                v.instances.len() - i
-            ));
+            out.push_str(&format!("（還有 {} 個元件放不下）\n", shown.len() - k));
             break;
         }
     }
@@ -633,6 +638,20 @@ mod tests {
         assert!(
             s.contains("R3 res.sym value=10k；腳：P→VOUT、M 沒接"),
             "{s}"
+        );
+        // 作者寫在圖上的字、尺寸的預設值都帶；畫面上不畫的標題框、「@name」不帶
+        let v2 = SchView::parse(
+            "K {type=subcircuit template=\"name=X1 WP=45u\"}\nT {@name} 0 0 0 0 0.2 0.2 {}\n\
+             T {R1 量電流用} 0 0 0 0 0.2 0.2 {}\nC {title.sym} 0 0 0 0 {name=l5}\n\
+             C {res.sym} 100 -100 0 0 {name=R1 value=10}\n",
+            |n| (n == "res.sym").then(|| RES.to_string()),
+        )
+        .unwrap();
+        let s2 = schematic(&v2, None, None, CHIP_TEXT_MAX);
+        assert_eq!(
+            s2,
+            "電路圖：1 個元件、0 個網路\n圖上寫的字：「R1 量電流用」\n\
+             參數沒另外給時用：WP=45u\nR1 res.sym value=10；腳：P 沒接、M 沒接\n"
         );
         // 索引過期不會壞
         assert!(!schematic(&v, Some(9), Some(9), CHIP_TEXT_MAX).contains("點著"));

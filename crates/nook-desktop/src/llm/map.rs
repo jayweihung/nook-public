@@ -16,10 +16,6 @@ use crate::theme::{px, tx, Tokens};
 use crate::wiki::today;
 use crate::{ui, Root};
 
-/// 一行字最寬到這裡
-const PAGE_W: f32 = 760.;
-/// 全圖的軌最寬到這裡
-const MAP_W: f32 = 1040.;
 /// 比這窄旋鈕排一欄
 const ONE_COL_W: f32 = 700.;
 /// 等太久那句的鍵
@@ -440,7 +436,6 @@ impl Root {
             .track_scroll(&p.scroll)
             .child(
                 (div().flex().flex_col().gap(px(24.)).pb(px(32.)))
-                    .max_w(px(MAP_W))
                     .pt(px(1.))
                     .px(px(1.))
                     .child(head)
@@ -533,7 +528,7 @@ impl Root {
             ),
             _ => None,
         };
-        let body = (div().flex().flex_col().gap(px(24.)).max_w(px(PAGE_W)))
+        let body = (div().flex().flex_col().gap(px(24.)))
             .children(state)
             .children(l.map(|l| self.map_lesson_body(l, t, cx)));
         div()

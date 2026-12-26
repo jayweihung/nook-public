@@ -151,6 +151,10 @@ pub struct SchView {
     pub bounds: Option<Bounds>,
     /// 最上層導線和元件接腳連成的網路（有導線、或兩個以上接腳相碰的才算）
     pub nets: Vec<Net>,
+    /// 作者直接寫在圖上的字（元件自己帶的不算）
+    pub notes: Vec<String>,
+    /// 尺寸這類參數沒另外給時用多少（`WP` 是 `45u`）
+    pub defaults: Vec<(String, String)>,
 }
 
 /// 縮放平移：螢幕 = 圖 × scale + (ox, oy)
@@ -255,11 +259,25 @@ impl SchView {
             cx.out.drain(from..to);
         }
         let nets = nets(&cx.out[..top_end], &instances);
+        // 「@name」這種是別張圖放它時才填的，不是作者寫的話
+        let notes = (top.shapes.iter())
+            .filter_map(|s| match s {
+                Shape::Text { text, .. } if !text.trim().is_empty() && !text.starts_with('@') => {
+                    Some(text.trim().to_owned())
+                }
+                _ => None,
+            })
+            .collect();
+        let defaults = (top.template.into_iter())
+            .filter(|(k, _)| k != "name")
+            .collect();
         Ok(SchView {
             shapes: cx.out,
             instances,
             bounds,
             nets,
+            notes,
+            defaults,
         })
     }
 
@@ -545,7 +563,7 @@ fn nets(top: &[Shape], instances: &[Instance]) -> Vec<Net> {
 }
 
 /// xschem 的標題框符號：title.sym、title-2.sym、title-3.sym（可帶資料夾）
-fn is_title(sym: &str) -> bool {
+pub(crate) fn is_title(sym: &str) -> bool {
     let f = sym.rsplit('/').next().unwrap_or(sym);
     f.starts_with("title") && f.ends_with(".sym")
 }

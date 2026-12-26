@@ -1,4 +1,5 @@
 //! 一直聊（Android）：切句、聽寫、等他講完都在 [`nook_core::chat`]，多久暫停、結束在 [`nook_core::chat::stay`]，
+//! 她什麼時候停、接著念、這句算不算打斷在 [`nook_core::chat::turns`]（同電腦版、QuarkTech），
 //! 這裡轉成 Kotlin 收得到的樣子。
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -9,18 +10,27 @@ use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use nook_core::api::Client;
 use nook_core::chat::stay::{self, Move, Place, Stay};
-use nook_core::chat::{go_on_only, hold_only, Event, Hers, Live, Said};
+use nook_core::chat::turns::{self, Act, Turns};
+use nook_core::chat::{go_on_only, hold_only, Hers, Live, Said, Slips};
 use serde_json::{json, Value};
 
 use crate::natasha::samples;
 use crate::{api, call, guard, string, text};
 
-/// 按了一次「一直聊」：開始時的金鑰、多久沒講話、改成她講完才聽了沒。暫停時還在，麥克風那份（[`CHAT`]）不在
+/// 按了一次「一直聊」：開始時的金鑰、多久沒講話、她停錯幾次（暫停、重開麥克風不歸零）。暫停時還在，麥克風那份（[`CHAT`]）不在
 struct Going {
     api: Arc<Client>,
     stay: Stay,
-    deaf: bool,
+    slips: Slips,
+    /// 這支手機減不掉喇叭的聲音，還沒告訴他（[`NO_ECHO`]）
+    echo: bool,
+    turns: Turns,
+    /// 聽寫好、還沒交給畫面的：哪次開的麥克風、第幾次聽寫
+    heard: Vec<(i64, u32, Said)>,
 }
+
+/// 沒有回音消除、開不了、中途壞了：整次都講完才聽
+const NO_ECHO: &str = "這支手機減不掉喇叭的聲音，講完才聽你說，戴耳機就能插話";
 
 static GOING: Mutex<Option<Going>> = Mutex::new(None);
 
@@ -48,7 +58,10 @@ pub fn open() -> bool {
     *going() = api.map(|api| Going {
         api,
         stay: Stay::new(Place::Phone, SystemTime::now()),
-        deaf: false,
+        slips: Slips::default(),
+        echo: false,
+        turns: Turns::default(),
+        heard: Vec::new(),
     });
     ok
 }
@@ -60,19 +73,24 @@ pub fn over() {
 }
 
 /// 開麥克風（按下去、暫停回來），回這次的號碼。`barge`：她在念時也聽（有回音消除或戴耳機）；
-/// 這次聊天已經改成她講完才聽的照舊
+/// 這次聊天裡有一次消不掉回音，之後就都等她講完
 pub fn start(barge: bool) -> i64 {
     end();
-    let deaf = going().as_ref().is_some_and(|g| g.deaf);
+    let slips = (going().as_ref()).map_or_else(Slips::default, |c| c.slips.clone());
+    if !barge {
+        if let Some(c) = going().as_mut() {
+            c.echo |= !slips.for_good();
+        }
+        slips.broke();
+    }
     let mut g = chat();
-    *g = (g.0 + 1, Some(Arc::new(Live::lasting(barge && !deaf))));
+    *g = (g.0 + 1, Some(Arc::new(Live::open(barge, &slips))));
     g.0
 }
 
 /// 每 0.1 秒看一次。`here`：看得到「在聽」那一列、在最前面、同一串、沒有別的聲音在播。
 /// `{"do":"pause"|"resume"|"end"|"deaf","say":畫面寫的那句}`，沒事是 `None`
 pub fn tick(here: bool, now: SystemTime) -> Option<Value> {
-    let live = chat().1.clone();
     let mut g = going();
     let Some(c) = g.as_mut() else {
         return Some(json!({ "do": "end", "say": stay::AWAY_END }));
@@ -82,14 +100,8 @@ pub fn tick(here: bool, now: SystemTime) -> Option<Value> {
         Some(Move::Pause) => ("pause", stay::PAUSED),
         Some(Move::Resume) => ("resume", stay::RESUMED),
         Some(Move::End(why)) => ("end", why),
-        None => {
-            let deaf = !c.deaf && live.is_some_and(|l| l.deafened());
-            if !deaf {
-                return None;
-            }
-            c.deaf = true;
-            ("deaf", stay::DEAFENED)
-        }
+        None if std::mem::take(&mut c.echo) => ("deaf", NO_ECHO),
+        None => ("deaf", c.slips.note()?),
     };
     Some(json!({ "do": what, "say": say }))
 }
@@ -111,47 +123,100 @@ pub fn end() {
     if let Some(l) = chat().1.take() {
         l.end();
     }
+    if let Some(c) = going().as_mut() {
+        c.turns.away();
+        c.heard.clear();
+    }
 }
 
-/// 收一段：最低 4 位是什麼事（0 沒事、1 開口、2 先小聲、3 還回去、4 插話、5 要聽寫），
-/// 第 5 位他正在講，第 6 位她在念時也聽得到，8 位以上是第幾次聽寫；結束了是 -1
+/// 收一段，回什麼見 [`turns::code`]；結束了是 -1
 pub fn hear(id: i64, pcm: &[u8], hers: i32) -> i64 {
     let hers = match hers {
         2 => Hers::Speaking,
         1 => Hers::Thinking,
         _ => Hers::Quiet,
     };
-    let Some(h) = live(id).and_then(|l| l.hear(&samples(pcm), hers)) else {
-        return -1;
-    };
-    let (kind, n) = match h.event {
-        // 安靜多久、聊多久結束看 [`tick`]
-        None | Some(Event::Idle | Event::Full) => (0, 0),
-        Some(Event::Talk) => (1, 0),
-        Some(Event::Duck) => (2, 0),
-        Some(Event::Back) => (3, 0),
-        Some(Event::Cut) => (4, 0),
-        Some(Event::Send(n)) => (5, n),
-    };
-    kind | i64::from(h.talking) << 4 | i64::from(h.barge) << 5 | i64::from(n) << 8
+    turns::code(live(id).and_then(|l| l.hear(&samples(pcm), hers)))
 }
 
-/// 第 `n` 次的聲音拿去聽寫，等到他真的講完才回：`{"text"}`；只說了「等一下」這類 `{"hold"}`；作廢、結束了 `{"drop"}`；沒聽到字、聽到的是她自己
-/// （`hers`：她正在念的那兩句）`{"again"}`；失敗 `{"error","login","end"}`，`end` 是連續失敗、不聊了
-pub fn say(id: i64, n: u32, hers: &str) -> Value {
+/// 第 `n` 次的聲音拿去聽寫，等到他真的講完才回。`hers`：她正在念的那兩句
+fn listen(id: i64, n: u32, hers: &str) -> Said {
     let said = live(id).map_or(Said::Drop, |l| {
         l.say(n, hers, |wav| Ok(api().and_then(|a| a.listen_live(wav))?))
     });
     if matches!(said, Said::Text(_) | Said::Hold) {
         self::said();
     }
-    match said {
-        Said::Drop => json!({ "drop": true }),
-        Said::Text(t) => json!({ "text": t }),
-        Said::Hold => json!({ "hold": true }),
-        Said::Again => json!({ "again": true }),
-        Said::Error { why, login, end } => json!({ "error": why, "login": login, "end": end }),
+    said
+}
+
+/// [`listen`]，結果留著等 [`got`] 來拿：輪到誰只在畫面那條執行緒改
+pub fn say(id: i64, n: u32, hers: &str) {
+    let said = listen(id, n, hers);
+    if let Some(c) = going().as_mut() {
+        c.heard.push((id, n, said));
     }
+}
+
+fn act(a: Act, t: &Turns) -> Value {
+    match a {
+        Act::Hold => json!({ "k": "hold" }),
+        Act::Cut => json!({ "k": "cut" }),
+        Act::GoOn => json!({ "k": "go" }),
+        Act::Listen(n) => json!({ "k": "listen", "n": n }),
+        Act::Say(s) => json!({ "k": "say", "text": s, "over": t.cuts(), "held": t.holds() }),
+        Act::Note(s) => json!({ "k": "note", "text": s }),
+        Act::End(s) => json!({ "k": "end", "text": s }),
+        // 沒列到的（舊的小聲、放大）不用做事
+        _ => json!({ "k": "none" }),
+    }
+}
+
+/// 麥克風那邊的事（`Talk` 的 `on`）：畫面照著做的 `{"k"}`；裝置壞了這類不是他講話的是 `None`。
+/// `wrote`：對方這則已經寫出字了
+pub fn on(kind: i32, n: u32, wrote: bool) -> Option<Value> {
+    let e = turns::event(kind, n)?;
+    let mut g = going();
+    let t = &mut g.as_mut()?.turns;
+    let a = t.on_while(e, wrote);
+    Some(act(a, t))
+}
+
+/// 第 `n` 次聽寫回來了：照順序做的 `[{"k"}]`。`hold` 在這裡是他說了「等一下」。`moved`：問的那張翻走了，不送；
+/// `stay`：還停著等他（「等一下」也能用打的說、按繼續解掉）；`talking`：他現在正在講
+pub fn got(id: i64, n: u32, moved: bool, stay: bool, talking: bool) -> Vec<Value> {
+    let mut g = going();
+    let Some(c) = g.as_mut() else { return vec![] };
+    let Some(i) = c.heard.iter().position(|h| (h.0, h.1) == (id, n)) else {
+        return vec![];
+    };
+    let mut said = c.heard.swap_remove(i).2;
+    if matches!(said, Said::Error { login: true, .. }) {
+        return vec![json!({ "k": "login" })];
+    }
+    let mut out = vec![];
+    if moved && matches!(said, Said::Text(_)) {
+        said = Said::Drop;
+        out.push(json!({ "k": "moved" }));
+    }
+    c.turns.keep(stay);
+    let acts = c.turns.got(said, talking);
+    out.extend(acts.into_iter().map(|a| act(a, &c.turns)));
+    out
+}
+
+/// 他按了「換我說」、打字叫她等：前面停著的都不算了
+pub fn next() {
+    if let Some(c) = going().as_mut() {
+        c.turns.next();
+    }
+}
+
+/// 1 他開口了、她先停著；2 還有在聽寫的
+pub fn turn() -> i32 {
+    (going().as_ref()).map_or(0, |c| {
+        i32::from(c.turns.holds()) | i32::from(c.turns.hearing()) << 1
+    })
 }
 
 #[no_mangle]
@@ -229,16 +294,65 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatHear<'l>(
 
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatSay<'l>(
-    env: JNIEnv<'l>,
+    mut env: JNIEnv<'l>,
     _: JClass<'l>,
     id: jlong,
     n: jint,
     hers: JString<'l>,
-) -> jstring {
-    call(env, |env| {
+) {
+    guard(&mut env, (), |env| {
         let hers = string(env, &hers)?;
-        Ok(text(say(id, n.max(0) as u32, &hers)))
+        say(id, n.max(0) as u32, &hers);
+        Ok(())
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatOn<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    kind: jint,
+    n: jint,
+    wrote: jboolean,
+) -> jstring {
+    call(env, |_| {
+        Ok(on(kind, n.max(0) as u32, wrote != 0).and_then(text))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatGot<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+    n: jint,
+    moved: jboolean,
+    stay: jboolean,
+    talking: jboolean,
+) -> jstring {
+    call(env, |_| {
+        let acts = got(id, n.max(0) as u32, moved != 0, stay != 0, talking != 0);
+        Ok(text(Value::Array(acts)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatNext<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+) {
+    guard(&mut env, (), |_| {
+        next();
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatTurn<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jint {
+    guard(&mut env, 0, |_| Ok(turn()))
 }
 
 /// 她停著等的時候，這句只是叫她接著說（「繼續」「go on」）
@@ -347,13 +461,13 @@ mod tests {
         ]);
         let id = start(true);
         let n = speak(id, 1.0, 1.0).unwrap();
-        assert_eq!(say(id, n, ""), json!({ "text": "這是什麼" }));
+        assert_eq!(listen(id, n, ""), Said::Text("這是什麼".into()));
         let n = speak_when(id, 1.0, 1.0, 2).unwrap();
-        let v = say(id, n, "上升邊來，計數器把 q 加一。");
-        assert_eq!(v, json!({ "again": true }));
+        let v = listen(id, n, "上升邊來，計數器把 q 加一。");
+        assert_eq!(v, Said::Again);
         assert_eq!(hear(id, &[0; 640], 2) & 32, 32, "聽到她自己也接著聽");
         let n = speak(id, 1.0, 1.0).unwrap();
-        assert_eq!(say(id, n, ""), json!({ "again": true }));
+        assert_eq!(listen(id, n, ""), Said::Again);
         end();
         set_token("https://x.org", None).unwrap();
     }
@@ -368,21 +482,21 @@ mod tests {
         ]);
         let id = start(false);
         let n = speak(id, 1.0, 1.0).unwrap();
-        let v = say(id, n, "");
-        assert!(v["error"].is_string() && v["end"] == false, "{v}");
+        let v = listen(id, n, "");
+        assert!(matches!(v, Said::Error { end: false, .. }), "{v:?}");
         assert_eq!(crate::natasha::interrupt(None), None);
         assert!(
             hear(id, &[0; 640], 0) >= 0,
             "問新的一句會先打斷上一輪，聊天要接著"
         );
         let n = speak(id, 1.0, 1.0).unwrap();
-        assert_eq!(say(id, n, "")["end"], true);
+        assert!(matches!(listen(id, n, ""), Said::Error { end: true, .. }));
         // 還不知道講完沒就結束：聽寫回來了也不交
         let n = speak(id, 1.0, 0.45).unwrap();
-        let late = std::thread::spawn(move || say(id, n, ""));
+        let late = std::thread::spawn(move || listen(id, n, ""));
         std::thread::sleep(Duration::from_millis(200));
         crate::natasha::forget();
-        assert_eq!(late.join().unwrap(), json!({ "drop": true }));
+        assert_eq!(late.join().unwrap(), Said::Drop);
         assert_eq!(hear(id, &[0; 640], 0), -1);
         // 舊的那次不會收進新的
         let new = start(false);
@@ -439,15 +553,88 @@ mod tests {
         assert!(open());
         let id = start(true);
         assert_eq!(hear(id, &[0; 1920], 2) & 32, 32);
-        live(id).unwrap().deafen();
-        let v = tick(true, SystemTime::now()).unwrap();
-        assert_eq!(v, json!({ "do": "deaf", "say": stay::DEAFENED }));
+        let slips = || going().as_ref().unwrap().slips.clone();
+        let wrong = || (0..3).for_each(|_| slips().wrong());
+        let deaf = |say| Some(json!({ "do": "deaf", "say": say }));
+        // 連停錯 3 次：這段先不聽，暫停回來也照舊；他真的講一句就恢復
+        wrong();
+        assert_eq!(tick(true, SystemTime::now()), deaf(stay::RESTED));
         assert_eq!(tick(true, SystemTime::now()), None, "只說一次");
         let id = start(true);
         assert_eq!(hear(id, &[0; 1920], 2) & 32, 0);
+        slips().right(true);
+        assert_eq!(hear(id, &[0; 1920], 2) & 32, 32);
+        // 滿 3 回：整次都等她講完
+        wrong();
+        assert_eq!(tick(true, SystemTime::now()), deaf(stay::RESTED));
+        slips().right(true);
+        wrong();
+        assert_eq!(tick(true, SystemTime::now()), deaf(stay::DEAFENED));
+        slips().right(true);
+        let id = start(true);
+        assert_eq!(hear(id, &[0; 1920], 2) & 32, 0);
+        // 有一次消不掉回音，這次聊天之後都等她講完：說一次，重開麥克風不再說
+        assert!(open());
+        start(false);
+        assert_eq!(tick(true, SystemTime::now()), deaf(NO_ECHO));
+        start(false);
+        let id = start(true);
+        assert_eq!(hear(id, &[0; 1920], 2) & 32, 0);
+        assert_eq!(tick(true, SystemTime::now()), None);
         assert!(open());
         let id = start(true);
         assert_eq!(hear(id, &[0; 1920], 2) & 32, 32, "重新按一次就照原本的");
+        over();
+        set_token("https://x.org", None).unwrap();
+    }
+
+    /// 聽寫好了，換畫面來拿
+    fn put(id: i64, n: u32, said: Said) {
+        going().as_mut().unwrap().heard.push((id, n, said));
+    }
+
+    #[test]
+    fn 他開口她就停_咳嗽接著念_一句話才算打斷() {
+        let _g = test_global();
+        set_token("https://x.org", Some("k".into())).unwrap();
+        assert!(open());
+        let id = start(true);
+        assert_eq!(on(4, 0, false), Some(json!({ "k": "cut" })));
+        assert_eq!(on(5, 1, false), Some(json!({ "k": "listen", "n": 1 })));
+        assert_eq!((turn(), on(9, 0, false)), (3, None), "麥克風壞了不是他講話");
+        put(id, 1, Said::Again);
+        assert_eq!(got(id, 1, false, false, false), [json!({ "k": "go" })]);
+        assert_eq!(turn(), 0);
+        assert!(got(id, 1, false, false, false).is_empty(), "拿過就沒了");
+        // 一句話蓋過她；聽寫回來時他已經在講下一句：先不出聲
+        on(4, 0, false);
+        on(5, 2, false);
+        put(id, 2, Said::Text("為什麼".into()));
+        let v = json!({ "k": "say", "text": "為什麼", "over": true, "held": true });
+        assert_eq!(got(id, 2, false, false, true), [v]);
+        // 她還沒出字：不算打斷。問的那張翻走了：不送
+        next();
+        on(1, 0, false);
+        on(5, 3, false);
+        put(id, 3, Said::Text("還有".into()));
+        assert_eq!(got(id, 3, false, false, false)[0]["over"], false);
+        on(1, 0, true);
+        on(5, 4, true);
+        put(id, 4, Said::Text("這張".into()));
+        let v = [json!({ "k": "moved" }), json!({ "k": "go" })];
+        assert_eq!(got(id, 4, true, false, false), v);
+        // 他說過「等一下」：咳嗽也不接著念
+        on(4, 0, false);
+        on(5, 5, false);
+        put(id, 5, Said::Drop);
+        assert!(got(id, 5, false, true, false).is_empty());
+        // 關了麥克風：停著的、還在聽寫的都不算
+        on(4, 0, false);
+        on(5, 6, false);
+        put(id, 6, Said::Text("晚到的".into()));
+        end();
+        assert_eq!(turn(), 0);
+        assert!(got(id, 6, false, false, false).is_empty());
         over();
         set_token("https://x.org", None).unwrap();
     }

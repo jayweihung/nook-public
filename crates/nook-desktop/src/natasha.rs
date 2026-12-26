@@ -25,6 +25,7 @@ use gpui_kit::{
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::chat::stay::{self, Move, Place, Stay};
+use nook_core::chat::turns::{Act, Turns};
 use nook_core::chat::{go_on_only, hold_only, Event, Hers, Said};
 use nook_core::look::{mix, Figure};
 use nook_core::natasha::{
@@ -3052,12 +3053,18 @@ impl Root {
                 div()
                     .flex_none()
                     .pl(px(18.))
-                    .pr(px(80.))
+                    .pr(px(92.))
                     .pt(px(12.))
                     .pb(px(4.))
                     .text_size(tx(12.))
                     .text_color(rgb(t.muted))
-                    .child(div().truncate().child(format!("在聊：{label}")))
+                    // 不裁：中文標點連在一起時 gpui 量得比畫的窄，裁了「…」會少半個；右邊本來就留了空
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(format!("在聊：{label}")),
+                    )
                     .children(self.natasha_hint().map(|h| div().child(h))),
             )
             .child(

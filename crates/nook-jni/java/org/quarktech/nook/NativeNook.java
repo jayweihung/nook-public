@@ -509,11 +509,19 @@ public final class NativeNook {
     public static native void chatOver();
     /** 開麥克風，回這次的號碼；barge：她在念時也聽（有回音消除、戴耳機）。不連網 */
     public static native long chatStart(boolean barge);
-    /** 麥克風一塊一塊給（hers：她 0 沒事、1 在想、2 在念）：最低 4 位是什麼事（1 他開口、2 她先小聲、3 還回去、4 插話、
-     *  5 要聽寫），第 5 位他正在講，第 6 位她在念時也聽得到，8 位以上是第幾次聽寫；結束了 -1。不連網 */
+    /** 麥克風一塊一塊給（hers：她 0 沒事、1 在想、2 在念），回什麼見 org.quarktech.voice.Line；結束了 -1。不連網 */
     public static native long chatHear(long id, byte[] pcm, int len, int hers);
-    /** 第 n 次聽寫，等他真的講完才回：{"text"}、{"hold"}（只說了等一下）、{"drop"}、{"again","note"?}、{"error","login","end"}。hers：她正在念的那兩句 */
-    public static native String chatSay(long id, int n, String hers);
+    /** 麥克風那邊的事（Talk 的 on 給的）：{"k":"hold"（她先停著）|"cut"（插話）|"listen","n"|"end","text"}；裝置壞了這類是 null。wrote：對方這則已經寫出字了。不連網 */
+    public static native String chatOn(int what, int n, boolean wrote);
+    /** 第 n 次聽寫，等他真的講完才回，接著叫 chatGot。hers：她正在念的那兩句 */
+    public static native void chatSay(long id, int n, String hers);
+    /** 聽寫的結果，照順序做：[{"k":"say","text","over"（蓋過她講的）,"held"（他又在講了）}|"go"（從停的地方接著念）|"hold"（他說了等一下）|"note","text"|"moved"|"end","text"|"login"]。
+     *  moved：問的那張翻走了；stay：還停著等他；talking：他正在講。不連網 */
+    public static native String chatGot(long id, int n, boolean moved, boolean stay, boolean talking);
+    /** 按了「換我說」、打字叫她等：前面停著的都不算了 */
+    public static native void chatNext();
+    /** 1 他開口了、她先停著，2 還有在聽寫的 */
+    public static native int chatTurn();
     /** 關麥克風（暫停、結束）：手上的聲音丟掉，還在聽寫的不算 */
     public static native void chatEnd();
     /** 她停著等的時候，這句只是叫她接著說（「繼續」「go on」）。不連網 */

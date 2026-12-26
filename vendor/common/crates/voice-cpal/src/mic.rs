@@ -1,6 +1,7 @@
 //! 說話鍵錄音（按住說，或按一下、講完自己停）、一直聊的麥克風。錄音最長 60 秒，轉 16kHz 單聲道交給 `speech::wav`。
 //! App 不在最前面時要不要停，由 App 看（測試用檔案當麥克風時見 [`fake_mic`]）
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -11,23 +12,25 @@ use crate::echo::Echo;
 use crate::out::{self, DeviceId};
 use crate::{input, lock, Speaker, Tap};
 use common_voice::ear::{Ear, Heard};
-use common_voice::live::{Event, Hers, Live};
+use common_voice::live::{Event, Hers, Live, Slips};
 use common_voice::speech::{self, RECORD_MAX_S};
 use common_voice::stay;
+
+/// 開好的麥克風：丟掉就關，取樣率、聲道數、名字
+pub type Opened = (Box<dyn Any>, u32, usize, String);
 
 /// 開麥克風（[`input::open`]）；測試用檔案當麥克風時不開
 fn input_stream(
     buf: Arc<Mutex<Vec<f32>>>,
     max: Arc<AtomicUsize>,
     lost: Arc<AtomicBool>,
-) -> Result<(Option<input::Stream>, u32, usize, String), String> {
+) -> Result<Opened, String> {
     if let Some(f) = fake_mic() {
         max.store(usize::MAX, Ordering::Relaxed);
         play_file(f.into(), &buf);
-        return Ok((None, speech::LISTEN_RATE, 1, "測試的音檔".into()));
+        return Ok((Box::new(()), speech::LISTEN_RATE, 1, "測試的音檔".into()));
     }
-    let (stream, rate, ch, name) = input::open(buf, max, lost)?;
-    Ok((Some(stream), rate, ch, name))
+    input::open(buf, max, lost)
 }
 
 /// 從開麥克風到現在一點聲音都沒有：靜音鍵、權限沒開、選到收不到音的那支（蓋著的筆電內建麥克風），
@@ -271,7 +274,18 @@ impl Drop for Open {
     }
 }
 
+/// 麥克風開著卻連安靜的聲音都不送來這麼久：裝置出事了，不要停在「在聽」
+const SILENT: Duration = Duration::from_secs(5);
 const GONE: &str = "麥克風停了，要接著聊再按一次";
+
+/// 電腦版她在念時也聽（[`Talk::lasting`] 給 `Some`）開了沒：用真喇叭量過、她不會被自己的聲音打斷才改成 `true`，
+/// 沒量過的系統不開。兩個 App 都看這個
+const MEASURED: bool = false;
+
+/// [`MEASURED`]；debug build 帶 `VOICE_BARGE` 先試
+pub fn can_barge() -> bool {
+    MEASURED || cfg!(debug_assertions) && std::env::var_os("VOICE_BARGE").is_some()
+}
 
 /// 一直聊的麥克風那邊告訴畫面的
 #[derive(Debug, PartialEq, Eq)]
@@ -290,19 +304,27 @@ pub struct Talk {
     /// 她在做什麼（[`Talk::hers`]）
     hers: Arc<AtomicUsize>,
     level: Arc<AtomicU32>,
+    raw: Arc<AtomicU32>,
     talking: Arc<AtomicBool>,
     /// 她在念時也聽得到（[`Talk::barge`]）
     barge: Arc<AtomicBool>,
     /// 用的是哪支麥克風；還沒開好是空的
     name: Arc<OnceLock<String>>,
+    why: Arc<OnceLock<String>>,
     dead: Arc<AtomicBool>,
     seen: Seen,
 }
 
 impl Talk {
     /// 不開麥克風的一份，和塞事情給它的那頭：App 的測試用（開真的會跳權限視窗、錄到旁邊的人）
-    pub fn parts() -> (mpsc::Sender<Mic>, Talk) {
-        Talk::with(Live::new(false), false)
+    /// `barge`、`why` 同 [`Talk::barge`]、[`Talk::why`]，`slips` 同 [`Talk::lasting`]
+    pub fn parts(barge: bool, why: &str, slips: &Slips) -> (mpsc::Sender<Mic>, Talk) {
+        let (tx, t) = Talk::with(Live::open(barge, slips), barge && !slips.deaf());
+        let _ = t.name.set("測試".into());
+        if !why.is_empty() {
+            let _ = t.why.set(why.into());
+        }
+        (tx, t)
     }
 
     fn with(live: Live, barge: bool) -> (mpsc::Sender<Mic>, Talk) {
@@ -312,9 +334,11 @@ impl Talk {
             said,
             hers: Arc::default(),
             level: Arc::default(),
+            raw: Arc::default(),
             talking: Arc::default(),
             barge: Arc::new(AtomicBool::new(barge)),
             name: Arc::default(),
+            why: Arc::default(),
             dead: Arc::default(),
             seen: Seen::default(),
         };
@@ -323,29 +347,50 @@ impl Talk {
 
     /// 她在念的時候不聽；30 秒沒人講話、滿 30 分鐘自己停
     pub fn start() -> Talk {
-        let (tx, t) = Talk::parts();
-        t.run(tx, None);
+        let (tx, t) = Talk::with(Live::new(false), false);
+        t.run(tx, None, Slips::default());
         t
     }
 
     /// 安靜也一直聽，什麼時候暫停、結束由 App 用 [`common_voice::stay::Stay`] 看；暫停就是丟掉這份。
-    /// `her`：念她的話的那個 [`Speaker`]，給了就她在念時也聽（減掉她放出去的聲音），他開口就停。
-    /// 減不掉（取樣率接不上）、連續三次停錯，會自己改成念完才聽（[`Talk::barge`]）
-    pub fn lasting(her: Option<&Speaker>) -> Talk {
-        let (tx, t) = Talk::with(Live::lasting(her.is_some()), false);
-        t.run(tx, her.map(|s| (Echo::default(), Tap::new(s))));
+    /// `her`：念她的話的那個 [`Speaker`]，給了就她在念時也聽，他開口就停。喇叭的聲音由系統的通話收音減掉
+    /// （[`input::call`]，跟手機一樣）；這台沒有就念完才聽（[`Talk::why`]）。一直停錯的記在 `slips`，同一次聊天
+    /// 每次都給同一份：已經說好整次念完才聽的，不再開通話收音。
+    /// 測試用檔案當麥克風時沒有系統可用，用 [`Echo`] 減
+    pub fn lasting(her: Option<&Speaker>, slips: &Slips) -> Talk {
+        let her = her.filter(|_| !slips.for_good());
+        let (tx, t) = Talk::with(Live::open(her.is_some(), slips), false);
+        t.run(
+            tx,
+            her.map(|s| (Echo::default(), Tap::new(s))),
+            slips.clone(),
+        );
         t
     }
 
-    fn run(&self, tx: mpsc::Sender<Mic>, mut echo: Option<(Echo, Tap)>) {
+    fn run(&self, tx: mpsc::Sender<Mic>, mut echo: Option<(Echo, Tap)>, slips: Slips) {
         let (live, hers) = (self.live.clone(), self.hers.clone());
         let (level, talking) = (self.level.clone(), self.talking.clone());
         let (barge, mic) = (self.barge.clone(), self.name.clone());
-        let still = self.dead.clone();
+        let (still, raw) = (self.dead.clone(), self.raw.clone());
+        let why = self.why.clone();
         std::thread::spawn(move || {
             let lost = Arc::new(AtomicBool::new(false));
             let buf = Arc::new(Mutex::new(Vec::new()));
-            let got = input_stream(buf.clone(), Arc::default(), lost.clone());
+            let gone = Arc::new(AtomicBool::new(false));
+            let mut got = None;
+            if echo.is_some() && fake_mic().is_none() {
+                echo = None;
+                match input::call(buf.clone(), Arc::default(), lost.clone(), gone.clone()) {
+                    Ok(o) => got = Some(Ok(o)),
+                    Err(e) => {
+                        let _ = why.set(e);
+                        slips.broke();
+                    }
+                }
+            }
+            let got =
+                got.unwrap_or_else(|| input_stream(buf.clone(), Arc::default(), lost.clone()));
             let (stream, rate, ch, name) = match got {
                 Ok(s) => s,
                 Err(e) => {
@@ -361,6 +406,7 @@ impl Talk {
             let unit = (rate as usize / 100).max(1) * ch.max(1);
             let was = sound();
             let (born, mut look) = (SystemTime::now(), Instant::now());
+            let mut came = Instant::now();
             loop {
                 std::thread::sleep(Duration::from_millis(40));
                 let new: Vec<f32> = {
@@ -368,18 +414,32 @@ impl Talk {
                     let to = b.len() - b.len() % unit;
                     b.drain(..to).collect()
                 };
+                if !new.is_empty() {
+                    came = Instant::now();
+                } else if came.elapsed() > SILENT {
+                    live.end();
+                    let _ = tx.send(Mic::Stopped(GONE.into()));
+                    break;
+                }
+                if gone.swap(false, Ordering::Relaxed) {
+                    let _ = why.set("系統的回音消除中途關了".into());
+                    slips.broke();
+                }
                 let mut pcm = speech::to_listen(&new, rate, ch);
                 still.store(dead.hear(&pcm), Ordering::Relaxed);
                 if let Some((e, tap)) = &mut echo {
                     let (far, far_rate) = tap.take();
                     room.mix(&far, far_rate, &mut pcm);
+                    if !pcm.is_empty() {
+                        raw.store(speech::rms(&pcm).to_bits(), Ordering::Relaxed);
+                    }
                     match e.clean(&far, far_rate, &pcm) {
                         Some(s) => {
                             pcm = s;
                             live.learning(!e.ready());
                         }
                         None => {
-                            live.deafen();
+                            slips.broke();
                             echo = None;
                         }
                     }
@@ -421,9 +481,14 @@ impl Talk {
     }
 
     /// 她在念的時候也聽得到他：畫面寫「開口就能插話」，不然要給「換我說」。剛開始念的幾秒、
-    /// 喇叭和麥克風重新對的時候還在學她的聲音怎麼繞回來，是 false；壞了看 [`Live::deafened`]
+    /// 喇叭和麥克風重新對的時候還在學她的聲音怎麼繞回來，是 false；一直停錯看 [`Slips::note`]
     pub fn barge(&self) -> bool {
         self.barge.load(Ordering::Relaxed)
+    }
+
+    /// 她在念時為什麼聽不到他（這台沒有系統的回音消除）；沒問題是空的
+    pub fn why(&self) -> &str {
+        self.why.get().map_or("", String::as_str)
     }
 
     pub fn name(&self) -> &str {
@@ -461,6 +526,12 @@ impl Talk {
 
     pub fn level(&self) -> f32 {
         f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+
+    /// 減掉她的聲音之前麥克風多大聲（只有她在念時也聽的那種有）：她在念時跟安靜時一樣，
+    /// 就是麥克風收不到喇叭，量不出會不會被自己打斷。系統減的看不到減之前，是 0
+    pub fn raw(&self) -> f32 {
+        f32::from_bits(self.raw.load(Ordering::Relaxed))
     }
 
     /// 聊天列畫出來了、最近一次畫的畫面上沒有它：同 [`Recorder::seen`]
@@ -565,7 +636,7 @@ mod tests {
     // mutation：Disconnected 也回 None → 當掉後畫面一直寫在聽
     #[test]
     fn 錄音那條當掉了要說_先前說的照樣拿得到() {
-        let (tx, t) = Talk::parts();
+        let (tx, t) = Talk::parts(false, "", &Slips::default());
         assert_eq!(t.next(), None);
         tx.send(Mic::Event(Event::Talk)).unwrap();
         drop(tx);
