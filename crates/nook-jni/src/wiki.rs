@@ -225,7 +225,7 @@ pub(crate) fn is_fresh() -> bool {
 /// 上次存的不蓋手上的；登出途中回來的不放
 fn put_site(index: wiki::Index, round: u64, fresh: bool) -> Result<Arc<Site>, ApiError> {
     let got = Arc::new(Site {
-        tree: wiki::tree(&index.pages),
+        tree: wiki::site_tree(&index.pages),
         index,
     });
     with(|s| {
@@ -306,7 +306,8 @@ fn crumbs(p: &wiki::Page, title: &str, site: Option<&Site>) -> String {
 
 /// 頁名下面：日期、閱讀時間、標籤。標籤和分鐘有樹就用樹的（跟網頁同一份），同桌面 wiki_props
 fn props(p: &wiki::Page, site: Option<&Site>) -> String {
-    let e = site.and_then(|s| s.index.pages.get(&p.slug));
+    // 首頁是 App 自己組的，樹上那筆是後端的整站索引
+    let e = (site.and_then(|s| s.index.pages.get(&p.slug))).filter(|_| !p.slug.is_empty());
     let minutes = e.map(|e| e.minutes).or(p.minutes);
     let minutes = minutes.unwrap_or_else(|| wiki::reading_minutes(&p.markdown));
     let tags = e.map(|e| e.tags.clone()).filter(|t| !t.is_empty());

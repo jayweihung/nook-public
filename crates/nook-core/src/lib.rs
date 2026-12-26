@@ -51,6 +51,7 @@ pub mod tutor_books;
 pub mod typing;
 pub mod wave;
 pub mod wiki;
+pub mod wiki_home;
 pub mod wiki_queue;
 pub mod wiki_read;
 pub mod wiki_sources;

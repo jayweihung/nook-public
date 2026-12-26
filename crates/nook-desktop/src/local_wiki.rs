@@ -237,6 +237,7 @@ impl LocalWiki {
                             tags: m.tags.clone(),
                             file: m.file.clone(),
                             minutes: 0,
+                            day: None,
                         };
                         (s.clone(), e)
                     })

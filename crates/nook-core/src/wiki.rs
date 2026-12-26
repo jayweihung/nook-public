@@ -15,7 +15,7 @@ use crate::math::{Math, Maths};
 use crate::wiki_read::{or_none, Prereq, Source};
 
 /// 一頁（GET /knowledge/wiki/page/{slug}）
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct Page {
     pub slug: String,
     pub title: String,
@@ -317,8 +317,11 @@ pub(crate) fn slug_path(slug: &str) -> Result<String> {
 }
 
 impl Client {
-    /// 一頁；slug 空的是首頁
+    /// 一頁；slug 空的是首頁（[`crate::wiki_home`] 組的，不拿後端那份整站索引）
     pub fn wiki_page(&self, slug: &str) -> Result<Page> {
+        if norm_slug(slug).is_empty() {
+            return self.wiki_home();
+        }
         let mut p: Page =
             self.get_json(&format!("/knowledge/wiki/page/{}", slug_path(slug)?), &[])?;
         p.drop_title();
@@ -457,6 +460,9 @@ pub struct Entry {
     /// 閱讀時間（分鐘，網頁那行的；沒 build 出 HTML 的是 0）
     #[serde(default)]
     pub minutes: u32,
+    /// 最近改的那天（YYYY-MM-DD，網頁那行的）
+    #[serde(default)]
+    pub day: Option<String>,
 }
 
 /// 網路上 /tree 的一筆（只取要的欄位，其他 serde 直接略過；null 當沒給）
@@ -471,6 +477,8 @@ struct RawEntry {
     file: Option<String>,
     #[serde(default)]
     minutes: Option<u32>,
+    #[serde(default)]
+    modified: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -546,6 +554,7 @@ pub fn parse_index(r: impl Read, max: u64) -> Result<BTreeMap<String, Entry>> {
                 tags: e.tags.unwrap_or_default(),
                 file: e.file.unwrap_or_default(),
                 minutes: e.minutes.unwrap_or_default(),
+                day: (e.modified.as_deref()).and_then(|m| m.get(..10).map(str::to_owned)),
             };
             (norm_slug(&e.slug).to_owned(), entry)
         })
@@ -568,7 +577,9 @@ impl Client {
                 .agent()
                 .get(self.url(INDEX_PATH))
                 .header("Authorization", &auth);
-            if let Some(tag) = old.as_ref().and_then(|i| i.etag.as_deref()) {
+            // 舊版存的沒有日期：不帶 ETag，整份重拿一次
+            let dated = |i: &&Index| i.pages.values().any(|e| e.day.is_some());
+            if let Some(tag) = (old.as_ref().filter(dated)).and_then(|i| i.etag.as_deref()) {
                 req = req.header("If-None-Match", tag);
             }
             req.call()
@@ -782,6 +793,13 @@ pub fn tree(pages: &BTreeMap<String, Entry>) -> Vec<Node> {
         n.page = true;
     }
     build("", root, pages)
+}
+
+/// 家裡那份 Wiki 的左欄：[`tree`] 去掉維護 Wiki 用的頁（操作日誌、健檢報告、給程式看的慣例）
+pub fn site_tree(pages: &BTreeMap<String, Entry>) -> Vec<Node> {
+    let mut t = tree(pages);
+    t.retain(|n| !crate::wiki_home::upkeep(&n.slug));
+    t
 }
 
 /// 「第2章」排在「第10章」前面：數字一段照大小比，其他照字（不分大小寫）
@@ -2967,6 +2985,7 @@ mod tests {
                 tags: vec!["遊戲".into(), "遊戲/角色與職業".into()],
                 file: "遊戲/歧路旅人2/概念/角色與職業/盜賊.md".into(),
                 minutes: 1,
+                day: Some("2026-10-24".into()),
             }
         );
         let t = tree(&pages);

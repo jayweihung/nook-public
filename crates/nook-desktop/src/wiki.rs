@@ -662,7 +662,7 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let get = |a: &Client| {
                 a.wiki_index().map(|i| {
-                    let tree = wiki::tree(&i.pages);
+                    let tree = wiki::site_tree(&i.pages);
                     (Arc::new(i), Arc::new(tree))
                 })
             };
@@ -1486,7 +1486,10 @@ impl Root {
     /// 頁名下面：日期、閱讀時間（同網頁 Quartz 的 content-meta）和 tags（note-properties）。
     /// tags、閱讀時間有樹就用樹的（跟網頁同一份），沒有用 /page 的
     fn wiki_props(&self, p: &Shown, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let e = self.wiki.index.as_ref().and_then(|i| i.pages.get(&p.slug));
+        // 首頁是 App 自己組的，樹上那筆是後端的整站索引
+        let e = (self.wiki.index.as_ref())
+            .and_then(|i| i.pages.get(&p.slug))
+            .filter(|_| !p.slug.is_empty());
         let minutes = e.map_or(p.minutes, |e| e.minutes);
         let tags = e
             .map(|e| &e.tags)

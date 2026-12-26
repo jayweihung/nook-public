@@ -176,7 +176,9 @@ mod tests {
                 .into_bytes()
         };
         let tree = |t: &str| {
-            format!(r#"{{"pages":[{{"slug":"fin/index","title":"{t}","file":"F.md"}}]}}"#)
+            format!(
+                r#"{{"pages":[{{"slug":"fin/index","modified":"2026-12-25T00:00:00Z","title":"{t}","file":"F.md"}}]}}"#
+            )
         };
         let (base, h) = serve_many(vec![
             reply("200 OK\r\nETag: \"a\"", &tree("甲")),
@@ -184,7 +186,11 @@ mod tests {
             reply("500 X", ""),
             reply("200 OK\r\nETag: \"b\"", &tree("乙")),
             reply("200 OK\r\nETag: \"c\"", &tree("丙")),
-            reply("200 OK\r\nETag: \"d\"", &tree("丁")),
+            reply(
+                "200 OK\r\nETag: \"d\"",
+                &tree("丁").replace("modified", "x"),
+            ),
+            reply("200 OK\r\nETag: \"e\"", &tree("戊")),
         ]);
         let client =
             |k: &str| (Client::new(&base, Some(Token(k.into()))).unwrap()).keep_in(books.kept());
@@ -207,6 +213,7 @@ mod tests {
         books.clear().unwrap();
         none(&a);
         assert_eq!(title(&a).unwrap(), "丁");
+        assert_eq!(title(&a).unwrap(), "戊", "存的沒有日期：整份重拿");
         none(&client("k1"));
         let seen = h.join().unwrap();
         let tag = |i: usize| {
@@ -215,8 +222,8 @@ mod tests {
         };
         let a = Some("\"a\"".to_owned());
         assert_eq!(
-            [0, 1, 2, 3, 4, 5].map(tag),
-            [None, a.clone(), a.clone(), a, None, None]
+            [0, 1, 2, 3, 4, 5, 6].map(tag),
+            [None, a.clone(), a.clone(), a, None, None, None]
         );
         fs::remove_dir_all(&d).unwrap();
     }

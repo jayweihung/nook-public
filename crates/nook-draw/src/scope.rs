@@ -15,8 +15,10 @@ const BOTTOM: f64 = 20.0;
 const RIGHT: f64 = 8.0;
 const FONT_PX: f64 = 11.0;
 const TICK_PX: f64 = 100.0;
-/// 輸入照順序用的顏色（黃、青）；輸出用 accent 的綠
+/// 輸入照順序用的顏色（黃、青）
 const INPUT: [u32; 2] = [0xe8c14a, 0x56c8d8];
+/// 第二條輸出起用的顏色（紫、粉）；第一條是 accent 的綠
+const OUTPUT: [u32; 2] = [0xa371e8, 0xe0588f];
 
 pub struct Trace {
     pub name: String,
@@ -199,11 +201,15 @@ impl Scope {
     }
 
     fn color(&self, i: usize, c: &Colors) -> u32 {
-        if !self.traces[i].input {
-            return c.accent;
+        let input = self.traces[i].input;
+        let nth = self.traces[..i].iter().filter(|t| t.input == input).count();
+        if input {
+            INPUT[nth % INPUT.len()]
+        } else if nth == 0 {
+            c.accent
+        } else {
+            OUTPUT[(nth - 1) % OUTPUT.len()]
         }
-        let nth = self.traces[..i].iter().filter(|t| t.input).count();
-        INPUT[nth % INPUT.len()]
     }
 
     pub fn prims(
@@ -425,6 +431,20 @@ mod tests {
             win: (a, b),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn 兩條輸出不同色() {
+        let mut s = scope(vec![0.0, 10.0], vec![0.0, 1.8]);
+        s.traces.push(Trace {
+            name: "C".into(),
+            input: false,
+            v: vec![0.6, 1.2],
+            at: None,
+        });
+        let c = &C;
+        assert_eq!(s.color(0, c), c.accent);
+        assert_eq!(s.color(1, c), OUTPUT[0]);
     }
 
     // mutation：放大到兩個取樣點中間時沒補邊 → 一條線都沒有
