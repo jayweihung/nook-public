@@ -527,6 +527,18 @@ impl Map {
         Some(out)
     }
 
+    /// 「先學過」「要先會」寫給人看的名字：代號可能是一課、一步或一條軌；都找不到才寫代號
+    pub fn name(&self, k: &str) -> String {
+        let lesson = self.lessons().find(|l| l.key == k).map(|l| &l.title);
+        let step = (self.stages.iter().flat_map(|s| &s.steps)).find(|x| x.key == k);
+        let track = self.pre.iter().find(|t| t.key == k);
+        (lesson.into_iter())
+            .chain(step.map(|x| &x.title))
+            .chain(track.map(|t| &t.title))
+            .find(|s| !s.is_empty())
+            .map_or_else(|| k.to_owned(), String::clone)
+    }
+
     /// 這課那條軌的課，照順序（換軌不跳過去）
     fn rail_of(&self, key: &str) -> Vec<Brief> {
         let has = |ls: &[Brief]| ls.iter().any(|l| l.key == key);
@@ -646,14 +658,6 @@ impl Map {
     /// 畫全圖要的：一條軌一條
     pub fn rails(&self) -> Vec<Rail> {
         let now = self.now();
-        let name = |k: &str| -> String {
-            let step = (self.stages.iter().flat_map(|s| &s.steps)).find(|x| x.key == k);
-            let track = self.pre.iter().find(|t| t.key == k);
-            (step.map(|x| x.title.clone()))
-                .or_else(|| track.map(|t| t.title.clone()))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| k.to_owned())
-        };
         let ready_track = |k: &str| self.pre.iter().find(|t| t.key == k).is_none_or(|t| t.ready);
         (self.tracks().into_iter())
             .map(|(key, title, one, steps)| {
@@ -672,7 +676,7 @@ impl Map {
                             ready,
                             count: format!("{sd}／{st}"),
                             needs: step
-                                .map_or(vec![], |s| s.needs.iter().map(|k| name(k)).collect()),
+                                .map_or(vec![], |s| s.needs.iter().map(|k| self.name(k)).collect()),
                             lessons: (ls.iter())
                                 .map(|l| Dot {
                                     key: l.key.clone(),
@@ -1170,6 +1174,11 @@ mod tests {
         assert_eq!(build.steps[0].count, "1／3");
         assert_eq!(build.steps[0].needs, ["數學"]);
         assert_eq!(build.steps[1].needs, ["文字變數字"]);
+        // 課頁的「先學過」：課、步、軌的代號都寫成名字，不認得的照寫
+        assert_eq!(m.name("text-2"), "BPE：常一起出現的就合成一塊");
+        assert_eq!(m.name(&m.stages[0].steps[0].key), "文字變數字");
+        assert_eq!(m.name("math"), "數學");
+        assert_eq!(m.name("nowhere"), "nowhere");
         let text = &build.steps[0].lessons;
         assert!(text[0].done && !text[0].now);
         assert!(text[1].now && text[1].ready);

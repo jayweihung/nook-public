@@ -141,20 +141,31 @@ fn percent(v: u64) -> String {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Load {
-    row: usize,
+    /// 點到哪一列；一開始哪列都沒點
+    row: Option<usize>,
+    /// 點過的列才寫它放進哪裡：課文先問 768×2304 是什麼
+    opened: [bool; NAMES.len()],
     part: usize,
 }
 
 impl Load {
     pub(super) fn new() -> Load {
-        // 一開始停在要轉置又要切的那一列
-        Load { row: 3, part: 0 }
+        Load {
+            row: None,
+            opened: [false; NAMES.len()],
+            part: 0,
+        }
+    }
+
+    fn open(&mut self, i: usize) {
+        self.row = Some(i);
+        self.opened[i] = true;
     }
 
     fn draw_names(&self, w: f64, c: &WaveColors, out: &mut Vec<Prim>) {
         for (i, n) in NAMES.iter().enumerate() {
             let y = i as f64 * ROW;
-            let on = i == self.row;
+            let on = self.row == Some(i);
             if on {
                 fill(
                     out,
@@ -176,7 +187,7 @@ impl Load {
                 if on { 2.5 } else { 1.0 },
             );
             text(out, n.file, 8.0, y + 15.0, c.c.muted, TextAlign::Left);
-            let said = format!("→ {}", n.part);
+            let said = format!("→ {}", if self.opened[i] { n.part } else { "？" });
             text(out, said, w - 8.0, y + 30.0, c.c.fg, TextAlign::Right);
         }
     }
@@ -201,26 +212,29 @@ impl Load {
 
 impl Panel for Load {
     fn parts(&self) -> Vec<Part> {
-        let n = &NAMES[self.row];
+        let names = match self.row.map(|i| &NAMES[i]) {
+            Some(n) => vec![
+                line("檔裡的名字", n.file, Tone::Plain),
+                line("放進", n.part, Tone::Good),
+                line("形狀", n.shape, Tone::Plain),
+                line(
+                    "轉置",
+                    n.turn,
+                    if n.turn == NO {
+                        Tone::Plain
+                    } else {
+                        Tone::Good
+                    },
+                ),
+                line("切", n.cut, Tone::Plain),
+            ],
+            None => vec![line("名字對照", "點一列看它放進哪裡", Tone::Plain)],
+        };
         let (label, count, how) = shares()[self.part];
         vec![
             Part {
                 knobs: Vec::new(),
-                lines: vec![
-                    line("檔裡的名字", n.file, Tone::Plain),
-                    line("放進", n.part, Tone::Good),
-                    line("形狀", n.shape, Tone::Plain),
-                    line(
-                        "轉置",
-                        n.turn,
-                        if n.turn == NO {
-                            Tone::Plain
-                        } else {
-                            Tone::Good
-                        },
-                    ),
-                    line("切", n.cut, Tone::Plain),
-                ],
+                lines: names,
             },
             Part {
                 knobs: vec![Knob::Pick {
@@ -262,7 +276,7 @@ impl Panel for Load {
         }
         let at = |h: f64| (y / h) as usize;
         match part {
-            0 if at(ROW) < NAMES.len() => self.row = at(ROW),
+            0 if at(ROW) < NAMES.len() => self.open(at(ROW)),
             1 if at(BAR) < shares().len() => self.part = at(BAR),
             _ => {}
         }
@@ -271,17 +285,23 @@ impl Panel for Load {
     fn set(&mut self, key: &str, v: f64) {
         let v = v.round().max(0.0) as usize;
         match key {
-            "row" => self.row = v.min(NAMES.len() - 1),
+            "row" => self.open(v.min(NAMES.len() - 1)),
             "part" => self.part = v.min(shares().len() - 1),
             _ => {}
         }
     }
 
     fn save(&self) -> Value {
-        json!({"row": self.row, "part": self.part})
+        let opened: Vec<usize> = (0..NAMES.len()).filter(|&i| self.opened[i]).collect();
+        json!({"row": self.row, "opened": opened, "part": self.part})
     }
 
     fn load(&mut self, v: &Value) {
+        for i in v["opened"].as_array().into_iter().flatten() {
+            if let Some(i) = i.as_u64().filter(|&i| i < NAMES.len() as u64) {
+                self.opened[i as usize] = true;
+            }
+        }
         for key in ["row", "part"] {
             if let Some(x) = v[key].as_f64() {
                 self.set(key, x);
@@ -290,13 +310,16 @@ impl Panel for Load {
     }
 
     fn seen(&self) -> Vec<String> {
-        let n = &NAMES[self.row];
         let (label, count, _) = shares()[self.part];
-        vec![
-            format!(
+        let names = match self.row.map(|i| &NAMES[i]) {
+            Some(n) => format!(
                 "名字對照停在 {} → {}：形狀 {}，轉置{}，{}",
                 n.file, n.part, n.shape, n.turn, n.cut
             ),
+            None => "名字對照還沒點任何一列".to_string(),
+        };
+        vec![
+            names,
             format!(
                 "參數看的是{label}：{}（{}），總和 {}",
                 commas(count),
@@ -322,6 +345,15 @@ mod tests {
     #[test]
     fn tap_a_row_and_state_returns() {
         let mut m = Math::new("load", &Value::Null).unwrap();
+        // 打開時看不到答案
+        let all = format!("{:?}{:?}", m.parts(), m.seen());
+        let c = &crate::chip_theme::WAVE;
+        let drawn = format!(
+            "{:?}",
+            m.prims(0, 330.0, c, &qt_chart::render::text::FixedWidthMeasurer)
+        );
+        assert!(!all.contains("q、k、v 三") && !drawn.contains("q、k、v"));
+        m.tap(0, 330.0, 5.0, ROW * 3.5);
         assert_eq!(m.parts()[0].lines[1].value, "q、k、v");
         m.tap(0, 330.0, 5.0, ROW * 7.5);
         assert_eq!(m.parts()[0].lines[1].value, "前饋第一層");

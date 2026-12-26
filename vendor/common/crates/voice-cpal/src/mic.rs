@@ -288,7 +288,7 @@ const SILENT: Duration = Duration::from_secs(5);
 const GONE: &str = "麥克風停了，要接著聊再按一次";
 
 /// 通話收音開成功了，這麼久還沒有聲音（一格都沒來，或來的全是 0）：改開一般的麥克風，她念完才聽。
-/// 能用的收得到底噪，不會剛好全是 0
+/// 能用的收得到底噪，不會剛好全是 0；加起來有 0.1 秒不是 0 才算有聲音，剛開的那一聲不算
 const MUTE: Duration = Duration::from_secs(2);
 const MUTED: &str = "系統的回音消除沒有給聲音";
 
@@ -402,14 +402,14 @@ impl Talk {
             let buf = Arc::new(Mutex::new(Vec::new()));
             let gone = Arc::new(AtomicBool::new(false));
             let mut got = None;
-            // 通話收音什麼時候開好的；有聲音進來過就不用再看
+            // 通話收音什麼時候開好的、有幾個不是 0；有聲音進來過就不用再看
             let mut fresh = None;
             if echo.is_some() && fake_mic().is_none() {
                 echo = None;
                 match call(buf.clone(), Arc::default(), lost.clone(), gone.clone()) {
                     Ok(o) => {
                         got = Some(Ok(o));
-                        fresh = Some(Instant::now());
+                        fresh = Some((Instant::now(), 0));
                     }
                     Err(e) => {
                         let _ = why.set(e);
@@ -441,26 +441,29 @@ impl Talk {
                     let to = b.len() - b.len() % unit(rate, ch);
                     b.drain(..to).collect()
                 };
-                if new.iter().any(|&s| s != 0.0) {
-                    // 它連底噪也減掉，小到 [`Dead`] 會當成沒聲音
-                    dead.heard |= fresh.take().is_some();
-                } else if fresh.is_some_and(|t: Instant| t.elapsed() > MUTE) {
-                    fresh = None;
-                    let _ = why.set(MUTED.into());
-                    slips.broke();
-                    // 先關掉，不要兩支一起開
-                    drop(std::mem::replace(&mut stream, Box::new(())));
-                    lock(&buf).clear();
-                    match plain(buf.clone(), Arc::default(), lost.clone()) {
-                        Ok(o) => (stream, rate, ch, _) = o,
-                        Err(e) => {
-                            live.end();
-                            let _ = tx.send(Mic::Stopped(e));
-                            break;
+                if let Some((since, n)) = &mut fresh {
+                    *n += new.iter().filter(|&&s| s != 0.0).count();
+                    if *n >= rate as usize * ch / 10 {
+                        // 它連底噪也減掉，小到 [`Dead`] 會當成沒聲音
+                        (fresh, dead.heard) = (None, true);
+                    } else if since.elapsed() > MUTE {
+                        fresh = None;
+                        let _ = why.set(MUTED.into());
+                        slips.broke();
+                        // 先關掉，不要兩支一起開
+                        drop(std::mem::replace(&mut stream, Box::new(())));
+                        lock(&buf).clear();
+                        match plain(buf.clone(), Arc::default(), lost.clone()) {
+                            Ok(o) => (stream, rate, ch, _) = o,
+                            Err(e) => {
+                                live.end();
+                                let _ = tx.send(Mic::Stopped(e));
+                                break;
+                            }
                         }
+                        (dead, came) = (Dead::default(), Instant::now());
+                        continue;
                     }
-                    (dead, came) = (Dead::default(), Instant::now());
-                    continue;
                 }
                 if !new.is_empty() {
                     came = Instant::now();
@@ -681,12 +684,19 @@ mod tests {
         assert!(dead_note("Yeti").starts_with("「Yeti」沒有聲音進來"));
     }
 
-    /// 假的麥克風：每 20 毫秒給一段，丟掉就停
-    fn feed(buf: Arc<Mutex<Vec<f32>>>, loud: f32) -> Result<Opened, String> {
+    /// 會動到 [`OPEN`] 的一次跑一題
+    static ONE: Mutex<()> = Mutex::new(());
+
+    /// 假的麥克風：每 20 毫秒給一段，丟掉就停。`n` 段之後全是 0
+    fn feed(buf: Arc<Mutex<Vec<f32>>>, n: usize) -> Result<Opened, String> {
         let open = Arc::new(());
         let on = Arc::downgrade(&open);
         std::thread::spawn(move || {
-            while on.upgrade().is_some() {
+            for at in 0.. {
+                if on.upgrade().is_none() {
+                    break;
+                }
+                let loud = if at < n { 0.003 } else { 0.0 };
                 lock(&buf).extend((0..320).map(|i| if i % 2 == 0 { loud } else { -loud }));
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -695,29 +705,38 @@ mod tests {
     }
 
     /// 通話收音開得成但沒有聲音：關掉它、改用一般的麥克風接著聊，她念完才聽、寫得出為什麼。有聲音的不動
-    // mutation：拿掉 MUTE 那段 → 一格都沒來的 5 秒後整個結束、全是 0 的永遠聽不到；舊的那支不丟 → 還在給 0
+    // mutation：拿掉 MUTE 那段 → 一格都沒來的 5 秒後整個結束、全是 0（或只有剛開那一聲）的永遠聽不到；舊的那支不丟 → 還在給 0
     #[test]
     fn 通話收音沒有聲音就改用一般麥克風() {
+        let _one = lock(&ONE);
+        let n = open_mics();
         let run = |call: Call| {
             let her = Speaker::new(Box::new(|_, _| Err(None)), true);
             let slips = Slips::default();
             let (tx, t) = Talk::with(Live::open(true, &slips), false);
             let echo = Some((Echo::default(), Tap::new(&her)));
-            t.run(tx, echo, slips.clone(), call, |buf, _, _| feed(buf, 0.003));
+            t.run(tx, echo, slips.clone(), call, |buf, _, _| {
+                feed(buf, usize::MAX)
+            });
             (t, slips)
         };
         let all = [
             run(|_, _, _, _| Ok((Box::new(()), 48_000, 1, "測試".into()))),
-            run(|buf, _, _, _| feed(buf, 0.0)),
-            run(|buf, _, _, _| feed(buf, 0.003)),
+            run(|buf, _, _, _| feed(buf, 0)),
+            run(|buf, _, _, _| feed(buf, 2)),
+            run(|buf, _, _, _| feed(buf, usize::MAX)),
         ];
         std::thread::sleep(SILENT + Duration::from_secs(1));
         for (i, (t, slips)) in all.iter().enumerate() {
-            let bad = i < 2;
+            let bad = i < 3;
             assert_eq!(t.next(), None, "{i}：聊天結束了");
             assert!(t.level() > 0.0025 && !t.dead(), "{i}：還是沒有聲音");
             assert_eq!(t.why(), if bad { MUTED } else { "" }, "{i}");
             assert_eq!((slips.for_good(), t.barge()), (bad, !bad), "{i}");
+        }
+        drop(all);
+        while open_mics() != n {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -736,6 +755,7 @@ mod tests {
         drop(tx);
         assert_eq!(t.next(), Some(Mic::Event(Event::Talk)));
         assert_eq!(t.next(), Some(Mic::Stopped(GONE.into())));
+        let _one = lock(&ONE);
         drop(Open::new());
         let n = open_mics();
         let _ = std::panic::catch_unwind(|| {

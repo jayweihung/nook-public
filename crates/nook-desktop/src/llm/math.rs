@@ -403,9 +403,10 @@ fn toy_line(l: &Line, t: &Tokens) -> Div {
             .gap(px(12.))
             .text_size(tx(14.)),
     )
-    .child(div().text_color(rgb(t.muted)).child(l.label.clone()))
+    .child((div().flex_none().text_color(rgb(t.muted))).child(l.label.clone()))
     .child(
-        (div().font_weight(FontWeight::MEDIUM))
+        // 值可能是一整句（猜對了為什麼）：折行，不要被卡片切掉
+        (div().min_w_0().font_weight(FontWeight::MEDIUM))
             .text_color(rgb(color))
             .child(l.value.clone()),
     )

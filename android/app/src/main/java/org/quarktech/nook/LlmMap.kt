@@ -341,7 +341,7 @@ internal class LlmMap(
             l.optJSONObject("next")?.let { n -> act.button("下一課：" + n.optString("title"), true) { open(n.optString("key")) } },
         )
         nav.forEach { right.put(it, 10, WRAP_CONTENT) }
-        right.put(act.soft("請 Natasha 講這課") { NativeNook.mapAsk()?.let { act.natGo(); act.natSay(it) } }, 10, WRAP_CONTENT)
+        right.put(act.soft("請 Natasha 講這課") { NativeNook.mapAsk()?.let { act.natGo(); act.natAsk(it) } }, 10, WRAP_CONTENT)
         val body = if (two) act.narrow(sides(left, right), 1100) else act.narrow(left)
         return act.keepPage(LESSON_KEY, *listOfNotNull(bar, state, body).toTypedArray())
     }

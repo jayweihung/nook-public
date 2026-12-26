@@ -555,7 +555,7 @@ internal class Hot(private val act: NookActivity) {
             if (n != null) addView(bare("看報告") { go("report", "name" to n); act.render() })
             else if (deep != null) addView(busy(bare("深入查", col(R.color.fg)) { ask(topic) }, deep.optBoolean("busy"), if (deep.optBoolean("this")) "查詢中" else "深入查"))
             // 問 Natasha 用三句話說明；那張卡的內容當資料帶過去（nook-core three_ask）
-            r.optJSONObject("three")?.let { q -> addView(bare("三句話", col(R.color.fg)) { act.natGo(); act.natSay(q.optString("ask"), q.optJSONArray("visible")) }) }
+            r.optJSONObject("three")?.let { q -> addView(bare("三句話", col(R.color.fg)) { act.natGo(); act.natAsk(q.optString("ask"), q.optJSONArray("visible")) }) }
             if (full != null || comment != null || links.isNotEmpty()) addView(bare(if (opened) "收起" else "更多", col(R.color.muted)) { if (!more.remove(topic)) more.add(topic); fill() })
         })
         val u = str(r, "url")

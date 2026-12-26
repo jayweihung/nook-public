@@ -9,9 +9,8 @@ const DATA: usize = 1_003_854;
 const T_LO: usize = 2;
 const T_HI: usize = 64;
 const B_HI: usize = 128;
-/// 第一段最多畫幾個位置；一排七格在 330 寬上每格超過 44
+/// 第一段最多畫幾個位置
 const SHOWN: usize = 14;
-const COLS: usize = 7;
 const CELL_H: f64 = 44.0;
 const ROW_H: f64 = 26.0;
 /// 一排位置：上面位置號、看的字、要猜的字
@@ -45,6 +44,8 @@ pub(super) struct Batch {
     pos: usize,
     stage: usize,
     zero: bool,
+    /// 動過窗或位置了沒：課文先問「一個窗幾題」，沒動手不寫答案
+    moved: bool,
 }
 
 fn chars() -> Vec<char> {
@@ -55,8 +56,11 @@ fn per_row(w: f64) -> usize {
     ((w / 24.0) as usize).max(1)
 }
 
-fn cell_w(w: f64) -> f64 {
-    (w / COLS as f64).min(56.0)
+/// 第一段一排幾格、每格多寬：每格至少 44，各排平均分（8 格在窄畫面是 4＋4，不留一格落單）
+fn grid(w: f64, shown: usize) -> (usize, f64) {
+    let fit = ((w / CELL_H) as usize).clamp(1, shown);
+    let cols = shown.div_ceil(shown.div_ceil(fit));
+    (cols, (w / cols as f64).min(56.0))
 }
 
 impl Batch {
@@ -69,6 +73,7 @@ impl Batch {
             pos: 3,
             stage: 0,
             zero: true,
+            moved: false,
         }
     }
 
@@ -147,10 +152,10 @@ impl Batch {
             );
         }
         let top = Batch::text_h(w);
-        let cw = cell_w(w);
+        let (cols, cw) = grid(w, self.shown());
         for i in 0..self.shown() {
-            let x = (i % COLS) as f64 * cw;
-            let y = top + (i / COLS) as f64 * BLOCK_H;
+            let x = (i % cols) as f64 * cw;
+            let y = top + (i / cols) as f64 * BLOCK_H;
             let on = i == self.pos;
             let mid = x + cw / 2.0;
             text(
@@ -298,11 +303,13 @@ impl Panel for Batch {
             format!("看「{seen}」猜「{next}」"),
             Tone::Good,
         )];
-        window.push(line(
-            "一個窗出幾題",
-            format!("{} 題（每個位置一題）", self.t),
-            Tone::Plain,
-        ));
+        if self.moved {
+            window.push(line(
+                "一個窗出幾題",
+                format!("{} 題（每個位置一題）", self.t),
+                Tone::Plain,
+            ));
+        }
         if self.t > SHOWN {
             window.push(line("格子", format!("只畫前 {SHOWN} 個位置"), Tone::Plain));
         }
@@ -376,7 +383,7 @@ impl Panel for Batch {
 
     fn height(&self, part: usize, w: f64) -> f64 {
         match part {
-            0 => Batch::text_h(w) + self.shown().div_ceil(COLS) as f64 * BLOCK_H,
+            0 => Batch::text_h(w) + self.shown().div_ceil(grid(w, self.shown()).0) as f64 * BLOCK_H,
             1 => self.b.min(BARS) as f64 * BAR_H + 40.0,
             _ => 5.0 * (BOX_H + BOX_GAP) + 10.0 + 14.0 + 3.0 * 24.0,
         }
@@ -399,13 +406,13 @@ impl Panel for Batch {
         }
         match part {
             0 => {
-                let cw = cell_w(w);
+                let (cols, cw) = grid(w, self.shown());
                 let top = Batch::text_h(w);
                 let col = (x / cw) as usize;
-                if y >= top && col < COLS {
-                    let i = ((y - top) / BLOCK_H) as usize * COLS + col;
+                if y >= top && col < cols {
+                    let i = ((y - top) / BLOCK_H) as usize * cols + col;
                     if i < self.shown() {
-                        self.pos = i;
+                        self.set("pos", i as f64);
                     }
                 } else if y < top - 10.0 {
                     // 點上面的字：窗從那裡開始
@@ -426,6 +433,7 @@ impl Panel for Batch {
 
     fn set(&mut self, key: &str, v: f64) {
         let v = v.round().max(0.0) as usize;
+        self.moved |= matches!(key, "at" | "t" | "pos");
         match key {
             "at" => self.at = v.min(self.last_at()),
             "t" => {
@@ -446,6 +454,7 @@ impl Panel for Batch {
         json!({
             "at": self.at, "t": self.t, "b": self.b, "stride": self.stride,
             "pos": self.pos, "stage": self.stage, "zero": u8::from(!self.zero),
+            "moved": self.moved,
         })
     }
 
@@ -456,6 +465,8 @@ impl Panel for Batch {
                 self.set(key, x);
             }
         }
+        // 放回狀態不算動手
+        self.moved = v["moved"].as_bool().unwrap_or(false);
     }
 
     fn seen(&self) -> Vec<String> {
@@ -514,10 +525,37 @@ mod tests {
     }
 
     #[test]
+    fn answer_shows_only_after_moving() {
+        let mut m = new();
+        let count = |m: &Math| m.parts()[0].lines.iter().any(|l| l.label == "一個窗出幾題");
+        assert!(!count(&m));
+        m.set("b", 8.0);
+        assert!(!count(&m));
+        m.set("pos", 1.0);
+        assert!(count(&m));
+    }
+
+    #[test]
+    fn no_lonely_cell_and_cells_stay_big() {
+        assert_eq!(grid(330.0, 8).0, 4);
+        assert_eq!(grid(400.0, 8).0, 8);
+        for w in [330.0, 500.0, 800.0] {
+            for shown in T_LO..=SHOWN {
+                let (cols, cw) = grid(w, shown);
+                assert!(
+                    cw >= 44.0 && (shown % cols != 1 || cols == 1),
+                    "{w} {shown} {cols}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn taps_pick_a_position_and_a_stage() {
         let mut m = new();
         let w = 330.0;
-        m.tap(0, w, cell_w(w) * 5.5, Batch::text_h(w) + 30.0);
+        // 330 寬的 8 格是 4＋4：第二排第 2 格是位置 5
+        m.tap(0, w, grid(w, 8).1 * 1.5, Batch::text_h(w) + BLOCK_H + 30.0);
         assert_eq!(m.save()["pos"], json!(5));
         m.tap(2, w, 10.0, 3.0 * (BOX_H + BOX_GAP) + 5.0);
         assert_eq!(m.save()["stage"], json!(3));

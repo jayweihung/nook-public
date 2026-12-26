@@ -56,7 +56,8 @@ impl Sched {
             total: 1000.0,
             max: 1e-3,
             min: 1e-4,
-            at: 50.0,
+            // 課文先問第 50 步是多少，游標不能一開始就停在那裡
+            at: 0.0,
             g: [3.0, 4.0],
             c: 1.0,
             grab: false,
@@ -125,22 +126,14 @@ impl Sched {
             } else {
                 (x + 4.0, TextAlign::Left)
             };
-            text(out, label, lx, up + 8.0, c.c.muted, align);
+            text(out, label, lx, up + 16.0, c.c.muted, align);
         }
         let (x, y) = a.at(self.at, self.lr(self.at));
         segment(out, (x, y), (x, zy), c.x, 1.0, true);
         dot_at(out, x, y, 6.0, c.x);
         let said = format!("第 {} 步：{}", num(self.at, 0), rate(self.lr(self.at)));
-        let room = 78.0;
-        let lx = x.clamp(room, (w - room).max(room));
-        text(
-            out,
-            said,
-            lx,
-            (y - 14.0).max(10.0),
-            c.c.fg,
-            TextAlign::Center,
-        );
+        // 寫在右上角：跟著游標走的話會壓在暖身那段斜線上
+        text(out, said, w - 4.0, 8.0, c.c.fg, TextAlign::Right);
         text(out, "0", zx, zy + 13.0, c.c.muted, TextAlign::Center);
         let end = format!("第 {} 步", num(self.total, 0));
         text(out, end, ex, zy + 13.0, c.c.muted, TextAlign::Right);
@@ -446,6 +439,8 @@ mod tests {
     #[test]
     fn lesson_numbers() {
         let mut m = new();
+        assert_eq!(m.parts()[0].lines[0].value, "0");
+        m.set("at", 50.0);
         assert_eq!(m.parts()[0].lines[0].value, "0.0005");
         m.set("at", 550.0);
         assert_eq!(m.parts()[0].lines[0].value, "0.00055");
@@ -457,7 +452,7 @@ mod tests {
         let mut m = new();
         let w = 330.0;
         let s = Sched::new();
-        let (x, y) = s.axes(w).at(50.0, s.lr(50.0));
+        let (x, y) = s.axes(w).at(0.0, s.lr(0.0));
         assert!(m.down(0, w, x, y));
         m.drag(0, w, 9999.0, 0.0);
         m.up();

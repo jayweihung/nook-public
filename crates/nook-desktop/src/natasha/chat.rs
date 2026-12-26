@@ -49,6 +49,8 @@ pub(crate) struct Chatting {
     ears: Ears,
     /// 暫停時是哪一串：回來要同一串才接著聽（老師的離開那堂課就結束，用不到）
     topic: Option<String>,
+    /// 接下來這句是按鈕替他問的（見 [`Chatting::asked`]）
+    pub(super) ask: bool,
     /// 剛接著聽的時候：那一列寫一下「接著聽了」
     back: Option<Instant>,
     /// 她停錯幾次、還能不能邊念邊聽：暫停、重開麥克風都給同一份，不歸零
@@ -80,6 +82,7 @@ impl Chatting {
             api,
             ears: voice::ears(),
             topic: None,
+            ask: false,
             back: None,
             slips,
             why: None,
@@ -106,6 +109,22 @@ impl Chatting {
     /// 暫停著（麥克風關了）
     pub(crate) fn paused(&self) -> bool {
         self.mic.is_none()
+    }
+
+    /// 送出一句：是按鈕替他問的就回 true，暫停著的改成在 `topic` 這一段接著聽
+    pub(super) fn asked(&mut self, topic: Option<&str>) -> bool {
+        let ask = std::mem::take(&mut self.ask);
+        if ask && self.paused() {
+            self.topic = topic.map(str::to_owned);
+            self.stay.said(SystemTime::now());
+        }
+        ask
+    }
+
+    /// 測試的一步 `do:loud`：當作有別的聲音在播，會暫停
+    #[cfg(debug_assertions)]
+    pub(super) fn trace_loud(&mut self) {
+        self.loud = Some(Instant::now());
     }
 
     /// 停著的是不是 `topic` 這一串
@@ -178,6 +197,7 @@ impl Root {
     }
 
     /// 測試用：一直聊時現在開口插不插得進去、她是不是停著（變了就印，見 [`trace`]）
+    #[cfg(debug_assertions)]
     pub(super) fn trace_barge(&self, w: With) -> String {
         let Some(c) = self.chat_with(w) else {
             return String::new();
@@ -185,7 +205,8 @@ impl Root {
         let can = c.mic.as_ref().is_some_and(Talk::barge);
         let held = self.chat_speaker(w).is_some_and(Speaker::paused);
         let on = self.chat_hers(w) == Hers::Speaking;
-        format!("插話 {} 能={can} 停={held} 在念={on}", w.she())
+        let open = !c.paused();
+        format!("插話 {} 能={can} 停={held} 在念={on} 聽={open}", w.she())
     }
 
     /// 開始跟這一位說話（按說話鍵、一直聊）：跟另一位聊的結束、正在錄的不要，一句話不會送給兩個人
@@ -232,6 +253,10 @@ impl Root {
     /// 開始一直聊：麥克風開到按「結束」，安靜也一直聽。看不到這一列、切到別的視窗、有別的聲音在播就暫停
     /// （麥克風關掉），回來自己接著聽；換了耳機、登出、太久沒講話或離開太久才結束（[`stay`]）
     pub(crate) fn chat_start(&mut self, w: With, cx: &mut Context<Self>) {
+        // 暫停時換了麥克風或耳機：這次又按了，就用現在這副重新開始
+        if (self.chat_with(w)).is_some_and(|c| c.paused() && c.ears != voice::ears()) {
+            self.chat_end(w, None, cx);
+        }
         let Some(api) = (self.chat_api(w)).filter(|_| self.chat_with(w).is_none()) else {
             return;
         };

@@ -46,7 +46,13 @@ impl Root {
         let (what, arg) = what.split_once(':').unwrap_or((what, ""));
         match what {
             // 右欄收著的頁先打開，跟真的要打字一樣
-            "ask" => self.natasha_ask(arg.to_owned(), cx),
+            "ask" => {
+                self.natasha_show();
+                self.natasha_open(cx);
+                self.natasha_say(arg.to_owned(), cx);
+            }
+            // 選了對話裡的字按「講解」
+            "pick" => self.natasha_ask(arg.to_owned(), cx),
             "talk" => self.natasha_talk_down(cx),
             "talk-go" => self.natasha_talk_go(cx),
             "chat" => self.chat_start(With::Natasha, cx),
@@ -63,8 +69,16 @@ impl Root {
             "chip" => self.natasha_explain_chip(cx),
             "llm" => self.natasha_ask_chip(self.llm.desk.ask().into(), cx),
             "notes" => self.natasha_notes(cx),
+            "loud" =>
+            {
+                #[cfg(debug_assertions)]
+                if let Some(c) = &mut self.natasha.chat {
+                    c.trace_loud();
+                }
+            }
             "wiki-page" => self.go(Section::Wiki, cx),
             "seat" => drop(self.hand_tell(arg.to_owned(), false, true, cx)),
+            "seat-more" => self.hand_ask(arg.to_owned(), cx),
             "seat-talk" => self.hand_talk_down(cx),
             "seat-talk-go" => self.hand_talk_go(cx),
             "seat-chat" => self.chat_start(With::Teacher, cx),

@@ -98,7 +98,8 @@ fn plot_h(w: f64) -> f64 {
 }
 
 fn colors(c: &WaveColors) -> [u32; 3] {
-    [c.x, c.z, c.c.accent]
+    // GD 用字色：紅和主色在有些主題分不出來
+    [c.c.fg, c.z, c.c.accent]
 }
 
 impl Adam {

@@ -129,6 +129,12 @@ impl Root {
         }
     }
 
+    /// 點延伸問題：問出去，也開始一直聊（同 Natasha 那些按鈕，見 `natasha_talk`）
+    pub(crate) fn hand_ask(&mut self, q: String, cx: &mut Context<Self>) {
+        self.chat_start(With::Teacher, cx);
+        self.hand_send(q, false, true, cx);
+    }
+
     fn hand_send_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(q) = self.classroom.seat.as_ref().and_then(|s| s.hand_q.clone()) else {
             return;
@@ -759,7 +765,7 @@ impl Root {
                         ui::chip(("hand-follow", i), q, false, t)
                             .disabled(h.asking)
                             .on_click(cx.listener(move |r, _, _, cx| {
-                                r.hand_send(send.clone(), false, true, cx);
+                                r.hand_ask(send.clone(), cx);
                             }))
                     })),
             );

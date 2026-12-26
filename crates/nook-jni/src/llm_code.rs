@@ -245,7 +245,7 @@ fn act(what: &str, key: &str) -> Value {
 
 fn keep(c: &Code) {
     if let Some(d) = crate::chip::dir() {
-        cd::save(d, c.id(), c.code());
+        cd::save(d, c.id(), &c.problem.stub, c.code());
         if let Some(k) = c.kept() {
             cd::save_fill(d, c.id(), &k);
         }

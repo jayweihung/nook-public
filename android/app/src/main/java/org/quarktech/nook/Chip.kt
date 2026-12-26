@@ -556,7 +556,7 @@ internal class Chip(private val act: NookActivity) {
         if (dr.optBoolean("settled")) {
             put(act.button(word(dr, "ask"), true) {
                 NativeNook.chipDo("lab-look", 0.0, 0.0)
-                str(dr, "ask")?.let { act.natGo(); act.natSay(it) }
+                str(dr, "ask")?.let { act.natGo(); act.natAsk(it) }
             }, 12)
             put(LinearLayout(act).apply {
                 if (dr.optBoolean("look")) addView(act.soft(word(dr, "look")) { labWave = true; labDo("lab-look") }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(8) })
@@ -886,7 +886,7 @@ internal class Chip(private val act: NookActivity) {
         if (covered && g.optBoolean("drawn")) put(act.soft("擦掉重畫") { sweepDo("sweep-wipe") })
         // 在做題：題目那邊有「請 Natasha 講」，也不另外猜
         if (drill == null) {
-            if (!covered) put(act.button("問 Natasha 為什麼", true) { sweep?.let { str(it, "ask") }?.let { act.natGo(); act.natSay(it) } })
+            if (!covered) put(act.button("問 Natasha 為什麼", true) { sweep?.let { str(it, "ask") }?.let { act.natGo(); act.natAsk(it) } })
             if (on || g.optBoolean("can")) put(act.soft(if (on) "不猜了" else "先猜再看") { sweepDo("sweep-guess", if (on) 0 else 1) })
         }
         if (s.optBoolean("near")) put(act.soft("看整段") { sweepDo("sweep-all") })
@@ -1319,7 +1319,7 @@ internal class Chip(private val act: NookActivity) {
         val go = LinearLayout(act).apply {
             gravity = Gravity.CENTER_VERTICAL or Gravity.END; setPadding(dp(16), 0, dp(8), 0)
             addView(schSrc)
-            addView(act.soft("問 Natasha") { doc?.let { str(it, "ask") }?.let { act.natGo(); act.natSay(it) } }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
+            addView(act.soft("問 Natasha") { doc?.let { str(it, "ask") }?.let { act.natGo(); act.natAsk(it) } }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
         }
         val hint = text("兩指放大、拖曳移動・點元件看它是什麼、寫在哪一行（圖太小先放大）・點導線看整條接到哪", 12f, col(R.color.muted)).apply {
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(4), dp(16), dp(4)); maxLines = 2

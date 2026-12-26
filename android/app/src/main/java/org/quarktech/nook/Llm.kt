@@ -304,7 +304,7 @@ internal class Llm(private val act: NookActivity) {
             isHorizontalScrollBarEnabled = false
             addView(LinearLayout(act).apply {
                 gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), 0, dp(16), dp(8))
-                addView(act.soft("請 Natasha 講") { act.natGo(); act.natSay(v.getString("ask")) })
+                addView(act.soft("請 Natasha 講") { act.natGo(); act.natAsk(v.getString("ask")) })
                 val gap = { LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(4) } }
                 if (v.getJSONArray("changes").length() > 0) addView(act.button("回到起點", false) { turn("reset") }, gap())
                 // 釘住這份，之後撥的跟它並排比；只在記憶體裡，不存檔

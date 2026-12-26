@@ -119,10 +119,7 @@ fn bpe(x: &Bpe, at: usize) -> Value {
 /// 課頁要的字；題目另外從 journey.rs 補（`labs`）
 fn lesson(g: &Seat, l: &Lesson) -> Value {
     let map = g.tour.map.as_ref();
-    let name = |k: &String| {
-        map.and_then(|m| m.find(k))
-            .map_or_else(|| k.clone(), |b| b.title)
-    };
+    let name = |k: &String| map.map_or_else(|| k.clone(), |m| m.name(k));
     let b = &l.build;
     let kind = match b.kind {
         Make::Desk => "desk",

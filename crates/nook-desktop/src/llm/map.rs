@@ -557,10 +557,7 @@ impl Root {
     fn map_lesson_body(&self, l: &Lesson, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let tour = &self.llm.map.tour;
         let map = tour.map.as_ref();
-        let name = |k: &String| {
-            map.and_then(|m| m.find(k))
-                .map_or_else(|| k.clone(), |b| b.title)
-        };
+        let name = |k: &String| map.map_or_else(|| k.clone(), |m| m.name(k));
         let needs = (!l.needs.is_empty()).then(|| {
             muted(
                 format!(

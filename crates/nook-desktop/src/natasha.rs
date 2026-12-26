@@ -1058,8 +1058,7 @@ impl Root {
 
     /// 熱門卡的「三句話」：打開右欄，替我問這一句；內容當資料帶過去
     pub(crate) fn natasha_three(&mut self, r: &TrendRow, cx: &mut Context<Self>) {
-        self.natasha_show();
-        self.natasha_open(cx);
+        self.natasha_talk(cx);
         let (ask, visible) = trend::three_ask(r);
         let seeing = Seeing {
             visible,
@@ -1085,7 +1084,7 @@ impl Root {
             // 欄裡寫著為什麼不送、要放行按哪裡
             return cx.notify();
         }
-        self.natasha_open(cx);
+        self.natasha_talk(cx);
         let seeing = self.seeing(cx);
         self.natasha_say_with(ask, seeing, Vec::new(), false, None, cx);
     }
@@ -1093,16 +1092,14 @@ impl Root {
     /// 閱讀器工具列的「講解」：講選的（或點到的劃線）那段
     pub(crate) fn natasha_explain_book(&mut self, text: String, cx: &mut Context<Self>) {
         self.natasha_selection(text);
-        self.natasha_show();
-        self.natasha_open(cx);
+        self.natasha_talk(cx);
         self.natasha_say(reader::EXPLAIN_ASK.into(), cx);
     }
 
     /// 影音的「講解這句」：先暫停，不跟她的聲音疊在一起
     pub(crate) fn natasha_explain_line(&mut self, cx: &mut Context<Self>) {
         self.media_pause();
-        self.natasha_show();
-        self.natasha_open(cx);
+        self.natasha_talk(cx);
         self.natasha_say(media::EXPLAIN_ASK.into(), cx);
     }
 
@@ -1111,8 +1108,7 @@ impl Root {
         let Some((ask, text)) = self.wiki_explain(selected) else {
             return;
         };
-        self.natasha_show();
-        self.natasha_open(cx);
+        self.natasha_talk(cx);
         let mut seeing = self.seeing(cx);
         if let Some(w) = &mut seeing.wiki {
             w.selection = (!text.trim().is_empty()).then_some(text);
@@ -1125,10 +1121,21 @@ impl Root {
         self.natasha_focus(window, cx);
     }
 
-    /// 選了字按「講解」：直接問這一句
-    pub(crate) fn natasha_ask(&mut self, text: String, cx: &mut Context<Self>) {
+    /// 按鈕替他問一句之前（「講解這句」「請 Natasha 講」…）：打開右欄，也開始一直聊，她講完直接開口就好，不用再按一次。
+    /// 打字送出、整理重點不走這裡，不會開麥克風
+    fn natasha_talk(&mut self, cx: &mut Context<Self>) {
         self.natasha_show();
         self.natasha_open(cx);
+        self.chat_start(With::Natasha, cx);
+        // 暫停在另一段的：這一句就換到這一段接著聽
+        if let Some(c) = &mut self.natasha.chat {
+            c.ask = true;
+        }
+    }
+
+    /// 選了字按「講解」：直接問這一句
+    pub(crate) fn natasha_ask(&mut self, text: String, cx: &mut Context<Self>) {
+        self.natasha_talk(cx);
         self.natasha_say(text, cx);
     }
 
@@ -1374,8 +1381,10 @@ impl Root {
             self.natasha_turn_to(topic.clone(), cx);
         }
         let n = &mut self.natasha;
+        // 按鈕問的：照念，暫停著的改在這一段接著聽
+        let ask = (n.chat.as_mut()).is_some_and(|c| c.asked(topic.as_deref()));
         // 一直聊暫停時打字問的（在另一串、有別的聲音在播）：念不念照念稿開關，不因為在聊就出聲
-        n.mute = n.chat.as_ref().is_some_and(Chatting::paused) && !theme::look().voice;
+        n.mute = !ask && n.chat.as_ref().is_some_and(Chatting::paused) && !theme::look().voice;
         if let Some(s) = n.speaker.as_ref().filter(|_| n.elsewhere()) {
             s.pause(false);
         }

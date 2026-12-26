@@ -212,7 +212,7 @@ impl Root {
         }
         c.edit(code);
         if let Some(d) = eda::dir() {
-            cd::save(&d, c.id(), code);
+            cd::save(&d, c.id(), &c.problem.stub, code);
         }
         cx.notify();
     }
@@ -225,7 +225,7 @@ impl Root {
         c.reset();
         let (id, code) = (c.id().to_owned(), c.code().to_owned());
         if let Some(d) = eda::dir() {
-            cd::save(&d, &id, &code);
+            cd::save(&d, &id, &c.problem.stub, &code);
         }
         if let Some(b) = self.llm.code.box_.as_ref().filter(|b| b.id == id) {
             b.state.update(cx, |s, cx| s.set_value(code, window, cx));

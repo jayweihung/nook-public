@@ -254,11 +254,16 @@ pub fn saved(dir: &Path, id: &str) -> Option<String> {
     (s.len() <= KEEP_MAX).then_some(s)
 }
 
-/// 記下他寫的（只在這台）；存不了就算了，下次從起頭開始
-pub fn save(dir: &Path, id: &str, code: &str) {
+/// 記下他寫的（只在這台）；存不了就算了，下次從起頭開始。
+/// 跟起頭一樣就不留檔：留了的話，題目之後改起頭，他打開還是舊的
+pub fn save(dir: &Path, id: &str, stub: &str, code: &str) {
     let Some(p) = keep_path(dir, id).filter(|_| code.len() <= KEEP_MAX) else {
         return;
     };
+    if code == stub {
+        let _ = std::fs::remove_file(p);
+        return;
+    }
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
@@ -1003,12 +1008,15 @@ mod tests {
     #[test]
     fn 存在這台_題號怪的不存() {
         let dir = std::env::temp_dir().join(format!("nook-code-{}", std::process::id()));
-        save(&dir, "M01", MINE);
+        save(&dir, "M01", "", MINE);
         assert_eq!(saved(&dir, "M01").as_deref(), Some(MINE));
-        save(&dir, "../x", MINE);
+        save(&dir, "../x", "", MINE);
         assert!(!dir.join("x.py").exists());
         assert_eq!(saved(&dir, "../x"), None);
         assert_eq!(saved(&dir, "M02"), None);
+        // 只動了格子、整段沒寫過（或按了重來）：不留起頭，題目改起頭才看得到新的
+        save(&dir, "M01", MINE, MINE);
+        assert_eq!(saved(&dir, "M01"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

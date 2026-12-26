@@ -2273,7 +2273,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                         override fun onComplete(id: Long) { if (natSheet && at.bottom > w.height) w.scrollBy(0, at.top - dp(72)) }
                     })
                 }
-                natSay(j.getString("ask"))
+                natAsk(j.getString("ask"))
             }
         }
     }
@@ -2592,7 +2592,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     /** 講解這句：先暫停，不跟她的聲音疊在一起；正在播的那句由 Rust 補。她已經在旁邊就在那裡回 */
     private fun openTalk(ask: String) {
         ctl?.pause()
-        if (natW > 0) return natSay(ask)
+        if (natW > 0) return natAsk(ask)
         // 停在兩句中間算剛念完的那句（同 Rust 的 line_at）；聽寫是正在做的那句
         val pos = ctl?.currentPosition ?: 0
         natCue = if (mode == 1 && dict.has("i")) dict.optInt("i") else (0 until cueAdapter.count).lastOrNull { cueAdapter.getItem(it).getLong(0) <= pos } ?: 0
@@ -2602,7 +2602,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         render()
         // 字幕捲到別處時那句還沒畫出來，講解沒地方放：先跳過去（看得到的由 natPut 慢慢捲）
         if (mode != 1) cueJump(natCue)
-        natOpen(); natSay(ask)
+        natOpen(); natAsk(ask)
     }
 
     /** 跳到第 i 句。排版前 [frame] 又刷新一次清單的話會留在原位，所以畫之前再核，沒到就再跳 */
@@ -2806,7 +2806,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(b.windowToken, 0) // 鍵盤會蓋住回答，同上課舉手
     }
 
-    /** 自己打的、說的一句：附著的圖跟著送（講解、整理重點那些鈕走 [natSay]，不帶圖）。沒送的回 false，打的字留著。
+    /** 自己打的、說的一句：附著的圖跟著送（講解那些鈕走 [natAsk]、整理重點走 [natSay]，不帶圖）。沒送的回 false，打的字留著。
      *  spoken：用講的、等著聽，她先回一句短的 */
     private fun natTell(s: String, spoken: Boolean = false): Boolean {
         if (natStay && NativeNook.goOnOnly(s)) { natStay = false; speaker.pause(false); natFill(); natBarTick(); return true } // 停著時說「繼續」：從停的地方接著念
@@ -2816,6 +2816,17 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         if (why != null || s.isEmpty()) return false
         natSay(s, shots = pictures.take(), spoken = spoken)
         return true
+    }
+
+    /** 按鈕替他問的（「講解這句」「請 Natasha 講」…）：也開始一直聊，她講完直接開口就好，不用再按一次。
+     *  打字送出、整理重點不走這裡，不會開麥克風 */
+    internal fun natAsk(t: String, visible: JSONArray? = null) {
+        chatStart()
+        val why = MIC_FIRST.takeIf { natNote == it }
+        natSay(t, visible)
+        // 暫停在另一段的：改在這一段接著聽，這句也照念
+        if (natChatting && talk == null) { chatTopic = natTopic; chatMute = -1 }
+        if (why != null) { natNote = why; natFill() }
     }
 
     /** 說一句：她還在念、在寫就先停（後端也會打斷上一輪） */
@@ -3262,8 +3273,10 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
 
     /** who：true 是跟老師聊（同一套，在講的課照樣講，他開口才停） */
     internal fun chatStart(who: Boolean = false) {
+        // 暫停時換了麥克風或耳機：這次又按了，就用現在這副重新開始
+        if (chatting && withTeacher == who && talk == null && audio.plugged() != chatPlugged) chatEnd(null)
         if (!signedIn || chatting && withTeacher == who) return
-        if (!micReady()) { "允許用麥克風後，再按一次「一直聊」".let { if (who) teacher.tell(it) else { natNote = it; natFill() } }; return }
+        if (!micReady()) { if (who) teacher.tell(MIC_FIRST) else { natNote = MIC_FIRST; natFill() }; return }
         if (who) teacher.micDrop() else { talkDrop(); natOpen(); natHush() } // 她在念的先停
         talkTo(who)
         hushWiki()
@@ -4456,7 +4469,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 j.optString("eval").takeIf { it.isNotEmpty() }?.let { web?.evaluateJavascript(it, null) }
                 if (j.optBoolean("later")) { if (SystemClock.uptimeMillis() > webHold) { webUp = 0f; web?.translationY = 0f }; ui.removeCallbacks(flushLater); ui.postDelayed(flushLater, 1500) }
                 // 工具列的「講解」：選的字 Rust 記著，跟著這句一起送
-                if (j.has("explain")) { val at = webAt; natGo(); webClear(at); natSay(j.getString("explain")) }
+                if (j.has("explain")) { val at = webAt; natGo(); webClear(at); natAsk(j.getString("explain")) }
                 if (j.has("wiki")) openWikiTab(j.optString("wiki"))
                 when (j.optString("full")) {
                     "toggle" -> { readFull = !readFull; render() }

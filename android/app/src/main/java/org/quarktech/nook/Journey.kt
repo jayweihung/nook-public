@@ -242,7 +242,7 @@ internal class Journey(
         }
         part("還沒有的內容", str(st, "missing"), 20)
         body = rest
-        put(act.button("跟 Natasha 討論今天的", true) { NativeNook.journeyAsk(ex)?.let { act.natGo(); act.natSay(it) } }, 24, WRAP_CONTENT)
+        put(act.button("跟 Natasha 討論今天的", true) { NativeNook.journeyAsk(ex)?.let { act.natGo(); act.natAsk(it) } }, 24, WRAP_CONTENT)
         str(v, "next")?.let { n -> put(act.soft(n) { open(v.optInt("at") + 1) }, 6, WRAP_CONTENT) }
         val bar = act.topBar(
             act.iconButton(R.drawable.ic_chevron_left, line.home, col(R.color.fg)) { back() },

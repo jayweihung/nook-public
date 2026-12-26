@@ -764,7 +764,7 @@ internal class Lesson(private val act: NookActivity) {
         // 內螢幕就排在輸入框上面（老師旁邊）
         val at = handMore?.also { it.removeAllViews() } ?: b
         if (more.isNotEmpty()) at.addView(act.sideRow(more.map { q ->
-            act.soft(q) { ask(q) }
+            act.soft(q) { act.chatStart(true); ask(q) } // 同 Natasha 那些按鈕：問出去就開始一直聊
         }, 0, 8))
         answerMark()
     }
