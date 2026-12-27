@@ -226,6 +226,22 @@ impl Root {
         Some(say)
     }
 
+    /// 開著設計台、學習路：重開回不去（swap.rs）
+    pub(crate) fn llm_half(&self) -> bool {
+        self.llm.map.desk || self.llm.jr.open
+    }
+
+    /// 切到別頁也還在、重開就沒了的：課的設計台撥過、釘著一份在比、在下載練好的、送出的程式在跑、答案沒送成
+    /// （swap.rs）。送去訓練的在後端跑，重開會接著看
+    pub(crate) fn llm_kept(&self) -> bool {
+        let l = &self.llm;
+        l.desk.pinned()
+            || l.map.tour.touched(&l.desk)
+            || l.train.fetching
+            || l.code.busy()
+            || l.jr.unsent()
+    }
+
     /// 開著的那一課；設計台、學習路蓋著，或在寫程式就沒有
     pub(crate) fn map_open_key(&self) -> Option<String> {
         let p = &self.llm.map;
@@ -845,5 +861,56 @@ impl Root {
             .children(x.rows.iter().map(|r| row(r.clone(), false)))
             .children((!x.note.is_empty()).then(|| muted(x.note.clone(), t)))
             .children(link)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swap::tests::{root, what};
+    use nook_core::llm::code as cd;
+
+    /// 在哪一頁都算：在下載模型、送出的程式在跑、釘著一份、課的設計台撥過
+    #[gpui_kit::test]
+    fn own_llm_work_keeps_it_open(cx: &mut gpui_kit::TestAppContext) {
+        let (r, cx) = root(cx);
+        let llm = |cx: &mut gpui_kit::VisualTestContext, f: &dyn Fn(&mut crate::llm::Llm)| {
+            r.update(cx, |r, _| f(&mut r.llm))
+        };
+        let kept = Some("LLM 頁有還沒存的");
+        assert_eq!(what(&r, cx), None);
+        llm(cx, &|l| l.train.fetching = true);
+        assert_eq!(what(&r, cx), kept, "在下載");
+        llm(cx, &|l| l.train.fetching = false);
+        assert_eq!(what(&r, cx), None);
+        llm(cx, &|l| {
+            let mut c = Code::new(cd::Problem::default(), Some("x = 1\n".into()));
+            assert!(c.send(cd::Mode::Run));
+            l.code.now = Some(c);
+        });
+        assert_eq!(what(&r, cx), kept, "程式在跑");
+        llm(cx, &|l| {
+            l.code.now.as_mut().unwrap().stop();
+        });
+        assert_eq!(what(&r, cx), None);
+        llm(cx, &|l| l.desk.pin());
+        assert_eq!(what(&r, cx), kept, "釘著一份");
+        llm(cx, &|l| l.desk.unpin());
+        assert_eq!(what(&r, cx), None);
+        llm(cx, &|l| {
+            let n = l.map.tour.ask_lesson("spec");
+            let params: serde_json::Value =
+                serde_json::from_str(&nook_core::llm::PRESETS[0].config.export()).unwrap();
+            let x = serde_json::from_value(serde_json::json!({"key": "spec",
+                "build": {"kind": "desk", "params": params}}));
+            assert!(l.map.tour.got_lesson(n, "spec", Ok(Some(x.unwrap()))));
+            assert!(l.map.tour.place(&mut l.desk));
+        });
+        assert_eq!(what(&r, cx), None, "剛擺好");
+        llm(cx, &|l| {
+            let at = l.desk.view().knobs[0].at;
+            l.desk.set(0, usize::from(at == 0));
+        });
+        assert_eq!(what(&r, cx), kept, "撥過");
     }
 }

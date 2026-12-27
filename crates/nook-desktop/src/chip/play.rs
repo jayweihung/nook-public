@@ -11,7 +11,7 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Panel {
-    now: Option<Play>,
+    pub(super) now: Option<Play>,
     /// 從哪個波形開始的（範例原來的那個）
     from: PathBuf,
     /// 換成新跑的波形時，照原本勾的訊號、時間

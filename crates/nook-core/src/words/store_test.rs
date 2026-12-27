@@ -644,6 +644,78 @@ fn 複習到一半_別台刪掉複習過的拿掉_忘了的和多拿的留著() 
 }
 
 #[test]
+fn 複習到一半例句和圖做好了_手上那張也換_關掉再開還在() {
+    let done = r#","examples":[{"en":"A w1.","zh":"一","from":"editor"}],
+        "illustration":{"title":"w1","image":"/static/w1.webp"},"making":[]"#;
+    let wait = r#","making":["examples","picture"]"#;
+    let (base, h) = serve(vec![
+        ok(&deck(&[1, 2])),
+        list(&[item(1, "w1", wait), item(2, "w2", "")]),
+        list(&[item(1, "w1", done), item(2, "w2", "")]),
+    ]);
+    let c = cache("dress");
+    let api = client(&base);
+    c.words().bind(&api);
+    c.words().deal(&api, None);
+    c.words().flip(&api);
+    c.words().sync(&api);
+    let now = |c: &BookCache| session(c).card().unwrap().word.clone().unwrap();
+    assert!(now(&c).writing() && now(&c).drawing());
+    c.words().sync(&api);
+    let w = now(&c);
+    assert!(!w.again(0) && w.illustration.is_some());
+    assert_eq!((w.more().len(), session(&c).shown), (1, true));
+    let c = reopen(c);
+    let v = c.words().view();
+    assert_eq!(v.item(1).unwrap().illustration, w.illustration);
+    assert_eq!(v.item(1).unwrap().more(), w.more());
+    assert_eq!(now(&c), w);
+    h.join().unwrap();
+}
+
+#[test]
+fn 點字查到的例句和圖比清單新_存過的那張換上_舊的後端沒給不動() {
+    let hit = |mine: &str, more: &str| {
+        ok(&format!(
+            r#"[{{"word":"w1","senses":[{{"zh":["一"],"from":"dict"}}],"mine":{mine}{more}}}]"#
+        ))
+    };
+    let mine = r#"{"id":1,"state":"new"}"#;
+    let half = r#","examples":[{"en":"A w1.","from":"video","video_id":"v1","start_ms":5,"end_ms":9}],
+        "illustration":null,"making":["picture"]"#;
+    let (base, h) = serve(vec![
+        list(&[item(1, "w1", ""), item(2, "w2", "")]),
+        hit(mine, half),
+        hit(mine, ""),
+        hit("null", r#","examples":[{"en":"別人的","from":"editor"}]"#),
+        hit(
+            mine,
+            r#","examples":3,"illustration":"x","making":["examples"]"#,
+        ),
+    ]);
+    let c = cache("look-dress");
+    let api = client(&base);
+    c.words().bind(&api);
+    c.words().sync(&api);
+    let look = || c.words().look(&api, "w1", None, None).unwrap().words;
+    let now = || c.words().view().item(1).cloned().unwrap();
+    assert_eq!(look()[0].making, ["picture"]);
+    let w = now();
+    assert_eq!((w.more().len(), w.drawing(), w.writing()), (1, true, false));
+    look();
+    assert_eq!(now(), w);
+    look();
+    assert_eq!(now(), w);
+    // 壞的值當沒有，字照樣查得到
+    look();
+    assert_eq!((now().more().len(), now().writing()), (0, true));
+    let c = reopen(c);
+    let v = c.words().view();
+    assert!(v.item(1).unwrap().writing() && !v.item(2).unwrap().writing());
+    h.join().unwrap();
+}
+
+#[test]
 fn 隔天的牌換新的_舊的後端給的書的章不收() {
     let mut i = Inner::default();
     let d = |ids: &[i64]| serde_json::from_str::<WordDeck>(&deck(ids)).unwrap();

@@ -1,6 +1,6 @@
 //! 數學課的互動圖（#1210）：算式、圖、旋鈕清單、旁邊的數字和字都在這裡，電腦和手機同一份。
 //! App 只把旋鈕畫成滑桿／選單，把手指和滑鼠接進 `down`／`drag`／`up`／`set`。
-//! 座標是圖自己的左上角起、CSS 像素；輸出 qt-chart 的 Prim。現在有 vector、matmul、transform、shape、deriv、softmax、xent、bigram、grad、descent、graph、sample、adam、sched、entropy、batch、losses、load、gelu 十九種。
+//! 座標是圖自己的左上角起、CSS 像素；輸出 qt-chart 的 Prim。現在有 vector、matmul、transform、shape、deriv、softmax、xent、bigram、grad、descent、graph、sample、adam、sched、entropy、batch、losses、load、gelu、confuse、lora、mask、winrate、lowrank、passrate、dpo 二十六種。
 use qt_chart::render::text::{make_font, TextMeasurer};
 use qt_chart::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
 use serde_json::{json, Value};
@@ -10,20 +10,27 @@ use crate::wave::{css, mix, WaveColors};
 mod adam;
 mod batch;
 mod bigram;
+mod confuse;
 mod deriv;
 mod descent;
+mod dpo;
 mod entropy;
 mod gelu;
 mod grad;
 mod graph;
 mod load;
+mod lora;
 mod losses;
+mod lowrank;
+mod mask;
 mod matmul;
+mod passrate;
 mod sample;
 mod sched;
 mod shape;
 mod softmax;
 mod transform;
+mod winrate;
 mod xent;
 
 /// 一段的旋鈕和旁邊的字
@@ -98,6 +105,13 @@ enum Kind {
     Entropy(entropy::Entropy),
     Sched(sched::Sched),
     Adam(adam::Adam),
+    Dpo(dpo::Dpo),
+    Passrate(passrate::Passrate),
+    Lowrank(lowrank::Lowrank),
+    Winrate(winrate::Winrate),
+    Mask(mask::Mask),
+    Lora(lora::Lora),
+    Confuse(confuse::Confuse),
 }
 
 /// 每一種互動都要會的事；說明見 `Math` 的同名函式
@@ -140,6 +154,13 @@ impl Math {
             "entropy" => Kind::Entropy(entropy::Entropy::new()),
             "sched" => Kind::Sched(sched::Sched::new()),
             "adam" => Kind::Adam(adam::Adam::new()),
+            "confuse" => Kind::Confuse(confuse::Confuse::new(params)?),
+            "lora" => Kind::Lora(lora::Lora::new()),
+            "mask" => Kind::Mask(mask::Mask::new()),
+            "winrate" => Kind::Winrate(winrate::Winrate::new()),
+            "lowrank" => Kind::Lowrank(lowrank::Lowrank::new(params)?),
+            "passrate" => Kind::Passrate(passrate::Passrate::new(params)?),
+            "dpo" => Kind::Dpo(dpo::Dpo::new(params)?),
             _ => return None,
         };
         Some(Math { kind })
@@ -166,6 +187,13 @@ impl Math {
             Kind::Entropy(p) => p,
             Kind::Sched(p) => p,
             Kind::Adam(p) => p,
+            Kind::Dpo(p) => p,
+            Kind::Passrate(p) => p,
+            Kind::Lowrank(p) => p,
+            Kind::Winrate(p) => p,
+            Kind::Mask(p) => p,
+            Kind::Lora(p) => p,
+            Kind::Confuse(p) => p,
         }
     }
 
@@ -190,6 +218,13 @@ impl Math {
             Kind::Entropy(p) => p,
             Kind::Sched(p) => p,
             Kind::Adam(p) => p,
+            Kind::Dpo(p) => p,
+            Kind::Passrate(p) => p,
+            Kind::Lowrank(p) => p,
+            Kind::Winrate(p) => p,
+            Kind::Mask(p) => p,
+            Kind::Lora(p) => p,
+            Kind::Confuse(p) => p,
         }
     }
 
@@ -253,7 +288,7 @@ impl Math {
 const GRAB: f64 = 22.0;
 const FONT: f64 = 13.0;
 
-/// 最多 `d` 位小數，尾巴的 0 去掉；不寫 -0
+/// 最多 `d` 位小數，尾巴的 0 去掉；不寫 -0；五位以上有千分位
 fn num(v: f64, d: usize) -> String {
     let mut s = format!("{v:.d$}");
     if s.contains('.') {
@@ -262,7 +297,27 @@ fn num(v: f64, d: usize) -> String {
     if s == "-0" {
         s = "0".into();
     }
+    let from = usize::from(s.starts_with('-'));
+    let to = s.find('.').unwrap_or(s.len());
+    if to - from > 4 {
+        if let Ok(n) = s[from..to].parse::<u64>() {
+            s.replace_range(from..to, &commas(n));
+        }
+    }
     s
+}
+
+/// 千分位：個數、步數、參數量都用這個，跟課文一樣
+fn commas(v: impl TryInto<u64>) -> String {
+    let s = v.try_into().unwrap_or(u64::MAX).to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn line(label: &str, value: impl Into<String>, tone: Tone) -> Line {
@@ -1005,9 +1060,69 @@ pub(super) mod tests {
     use super::*;
     use qt_chart::render::text::FixedWidthMeasurer;
 
+    /// 畫面上（旋鈕、旁邊、圖裡）和給 Natasha 的字：一串數字超過 `max` 位沒有千分位的
+    fn bare(m: &Math, max: usize) -> Vec<String> {
+        let mut all = m.seen();
+        for (i, p) in m.parts().into_iter().enumerate() {
+            all.extend(
+                p.lines
+                    .into_iter()
+                    .map(|l| format!("{}：{}", l.label, l.value)),
+            );
+            all.extend(p.knobs.into_iter().filter_map(|k| match k {
+                Knob::Slide { label, text, .. } => Some(format!("{label}：{text}")),
+                _ => None,
+            }));
+            let prims = m.prims(i, 330.0, &crate::chip_theme::WAVE, &FixedWidthMeasurer);
+            all.extend(prims.into_iter().filter_map(|p| match p {
+                Prim::Text { text, .. } => Some(text),
+                _ => None,
+            }));
+        }
+        // 小數點後面的不算
+        let long = |s: &String| {
+            let (mut n, mut dot) = (0, false);
+            s.chars().any(|c| {
+                n = if c.is_ascii_digit() { n + 1 } else { 0 };
+                dot = c == '.' || dot && c.is_ascii_digit();
+                n > max && !dot
+            })
+        };
+        all.into_iter().filter(long).collect()
+    }
+
+    /// 每種互動圖，旋鈕推到頭：大的數字都有千分位，跟課文一樣（#1210）
+    #[test]
+    fn big_numbers_have_commas() {
+        let kinds = "matmul shape deriv grad descent graph sample gelu load batch entropy sched adam lora mask winrate lowrank passrate dpo";
+        for kind in kinds.split(' ') {
+            let mut m = Math::new(kind, &Value::Null).unwrap();
+            assert_eq!(bare(&m, 4), [""; 0], "{kind}");
+            for part in 0..m.parts().len() {
+                for at in 0..m.parts()[part].knobs.len() {
+                    for end in [false, true] {
+                        let Some(k) = m.parts()[part].knobs.get(at).cloned() else {
+                            continue;
+                        };
+                        let (key, v) = match k {
+                            Knob::Slide { key, lo, hi, .. } => (key, if end { hi } else { lo }),
+                            Knob::Pick { key, options, .. } => {
+                                (key, if end { options.len() as f64 - 1.0 } else { 0.0 })
+                            }
+                            Knob::Press { key, .. } => (key, 1.0),
+                        };
+                        m.set(&key, v);
+                        assert_eq!(bare(&m, 4), [""; 0], "{kind} {key}={v}");
+                    }
+                }
+            }
+        }
+    }
+
     /// 手機到寬螢幕每一段都畫得出來、字裡沒有 inf／NaN
     pub(super) fn clean(m: &Math, parts: usize) {
         assert_eq!(m.parts().len(), parts);
+        assert_eq!(bare(m, 4), [""; 0]);
         for w in [330.0, 800.0] {
             for part in 0..parts {
                 let c = &crate::chip_theme::WAVE;

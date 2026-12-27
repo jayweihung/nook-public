@@ -194,6 +194,17 @@ fn failure(e: &ApiError) -> SharedString {
 }
 
 impl Root {
+    /// 跳級小考開著、「全部核可」走到一半（swap.rs）
+    pub(crate) fn classroom_half(&self) -> bool {
+        self.classroom.skip.is_some() || !matches!(self.classroom.bulk, Bulk::Idle)
+    }
+
+    /// 遊戲老師的隊伍改了還沒存（swap.rs）
+    pub(crate) fn game_half(&self) -> bool {
+        matches!(&self.classroom.game, Some(Ok(g))
+            if game::party(&g.rows) != game::party(&g.data.progress.party))
+    }
+
     pub(crate) fn classroom_reset(&mut self) {
         self.classroom = Classroom::default();
     }
@@ -3669,5 +3680,43 @@ impl Root {
             }
         }
         out.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swap::tests::{root, what};
+
+    /// 隊伍改了還沒存：不自己重開；改回去、存好就不擋
+    #[gpui_kit::test]
+    fn a_changed_party_keeps_it_open(cx: &mut gpui_kit::TestAppContext) {
+        let (r, cx) = root(cx);
+        let mut data = game::GameData::default();
+        let who = |job: &str| game::Member {
+            who: "歐休特".into(),
+            job: job.into(),
+            sub: None,
+        };
+        data.progress.party = vec![who("學者")];
+        r.update(cx, |r, _| {
+            r.classroom.game = Some(Ok(GameView {
+                rows: data.rows(),
+                data,
+                near: false,
+                busy: false,
+                said: None,
+            }))
+        });
+        let set = |cx: &mut gpui_kit::VisualTestContext, f: &dyn Fn(&mut GameView)| {
+            r.update(cx, |r, _| {
+                f(r.classroom.game.as_mut().unwrap().as_mut().unwrap())
+            })
+        };
+        assert_eq!(what(&r, cx), None, "跟存的一樣（空的那幾列不算）");
+        set(cx, &|g| g.rows[0] = who("藥師"));
+        assert_eq!(what(&r, cx), Some("隊伍改了還沒存"));
+        set(cx, &|g| g.data.progress.party = vec![who("藥師")]);
+        assert_eq!(what(&r, cx), None, "存好了");
     }
 }

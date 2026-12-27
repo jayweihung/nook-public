@@ -78,11 +78,11 @@ pub(crate) struct Panel {
     /// 正在送的那題、答了什麼、第幾次送的（等太久可以再送，晚回來的那次不管）
     sending: Option<(String, Answer, u64)>,
     /// 沒送成的題、填的不是數字：寫在那題底下
-    failed: HashMap<String, SharedString>,
+    pub(crate) failed: HashMap<String, SharedString>,
     hints: HashSet<String>,
     /// 填數字的題的輸入框（畫到才建，要 window）
     inputs: HashMap<String, (Entity<InputState>, Subscription)>,
-    place: Option<Placing>,
+    pub(super) place: Option<Placing>,
     /// 迷宮走到第幾步
     maze: usize,
     area: Rc<Cell<Bounds<Pixels>>>,
@@ -93,6 +93,13 @@ pub(crate) struct Panel {
     pub(super) flow: super::flow::Panel,
     /// LLM 全圖開著的那課的題（#1195）：判題、再考跟站的題同一套
     pub(crate) more: Vec<Lab>,
+}
+
+impl Panel {
+    /// 答案在送、或沒送成（填的不是數字的不算，字還在框裡）
+    pub(crate) fn unsent(&self) -> bool {
+        self.sending.is_some() || self.failed.values().any(|e| *e != NOT_NUMBER)
+    }
 }
 
 impl Panel {
@@ -760,14 +767,13 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(muted(
-                if again {
-                    format!("{} · 上次答錯，再考一次", l.kind_label())
-                } else {
-                    l.kind_label().into()
-                }
-                .into(),
-            ))
+            .child(
+                (div().flex().items_center().gap(px(4.)))
+                    .children(s.did(l, again).then(|| {
+                        (Icon::new(Lucide::Check).size(px(14.)).flex_none()).text_color(rgb(t.ok))
+                    }))
+                    .child(muted(s.label(l, again).into())),
+            )
             .child(
                 div()
                     .text_size(tx(15.))

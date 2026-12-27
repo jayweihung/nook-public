@@ -70,6 +70,16 @@ pub(crate) struct Sim {
 }
 
 impl Sim {
+    /// 送了一筆，跑完要自動打開；或正在下載、等合成
+    pub(super) fn waits(&self) -> bool {
+        self.starting || self.follow.is_some() || self.fetching.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait(&mut self, on: bool) {
+        self.starting = on;
+    }
+
     /// 正在下載一筆：先不開別筆。在等合成的不算：別的紀錄照樣打得開，開了就不等它
     fn busy(&self) -> bool {
         self.fetching.is_some() && !self.synthing
@@ -861,6 +871,8 @@ impl Root {
         };
         let view = WaveSave::new(&o.tree, o.scale, &picked, t);
         self.chip.sim.saving = true;
+        // 送出之後又動的還是沒存
+        self.chip.own = false;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (a, v, d) = (api.clone(), view.clone(), design.clone());
@@ -870,6 +882,7 @@ impl Root {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 r.chip.sim.saving = false;
+                r.chip.own |= got.is_err();
                 if !r.same_api(&api) {
                     return cx.notify();
                 }

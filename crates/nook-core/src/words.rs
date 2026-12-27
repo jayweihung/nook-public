@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::api::{check_detail, ApiError, Client, Result};
+use crate::media::Illustration;
 use crate::quiz::VocabWord;
 use crate::wiki_read::Grade;
 
@@ -187,6 +188,13 @@ pub struct Lookup {
     /// 在那句裡的位置（字元數）
     pub range: Option<(usize, usize)>,
     pub mine: Option<Mine>,
+    /// 後端配的例句、圖、還在做的（同 [`Item`]；存過的字才有在做的）
+    #[serde(deserialize_with = "crate::api::lenient")]
+    pub examples: Vec<Example>,
+    #[serde(deserialize_with = "art")]
+    pub illustration: Option<Illustration>,
+    #[serde(deserialize_with = "crate::api::lenient")]
+    pub making: Vec<String>,
 }
 
 impl Lookup {
@@ -209,6 +217,7 @@ impl Lookup {
                     due: i.due.clone(),
                     has_line: false,
                 }),
+                ..Lookup::default()
             };
         }
         let hits: Vec<&VocabWord> = (dict.iter())
@@ -236,8 +245,7 @@ impl Lookup {
             ipa: hits.iter().find_map(|w| w.ipa.clone()),
             senses: senses.collect(),
             forms: vec![k],
-            range: None,
-            mine: None,
+            ..Lookup::default()
         }
     }
 }
@@ -282,16 +290,67 @@ impl Line {
             None => t.into(),
         })
     }
+
+    /// 句子底下那行，從哪裡來的：「影音庫 · TED · 2:14」「編輯寫的」；他自己存的只有哪一集
+    pub fn source(&self) -> Option<String> {
+        let by = match self.kind.as_str() {
+            "video" => Some("影音庫"),
+            "editor" => Some("編輯寫的"),
+            _ => None,
+        };
+        let all: Vec<String> = (by.map(String::from).into_iter())
+            .chain(self.place())
+            .collect();
+        (!all.is_empty()).then(|| all.join(" · "))
+    }
 }
 
+/// 後端配的例句：影音裡找到的（有那集、那幾秒）或編纂寫的（只有句子和中譯）
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Example {
     #[serde(deserialize_with = "nul")]
     pub en: String,
     pub zh: Option<String>,
+    /// video、editor
     #[serde(deserialize_with = "nul")]
     pub from: String,
+    /// 那個字在句子裡的位置（字元數）
+    #[serde(deserialize_with = "crate::api::lenient_one")]
+    pub range: Option<(usize, usize)>,
+    pub video_id: Option<String>,
+    pub title: Option<String>,
+    pub start_ms: Option<i64>,
+    pub end_ms: Option<i64>,
+    pub audio_url: Option<String>,
+}
+
+impl Example {
+    /// 跟存下來的那句一樣畫、一樣聽
+    fn line(&self) -> Line {
+        Line {
+            id: 0,
+            kind: self.from.clone(),
+            video_id: self.video_id.clone(),
+            title: self.title.clone(),
+            start_ms: self.start_ms,
+            end_ms: self.end_ms,
+            text: self.en.clone(),
+            zh: self.zh.clone().filter(|z| !z.trim().is_empty()),
+            range: self.range,
+            audio_url: self.audio_url.clone(),
+        }
+    }
+}
+
+/// 單字圖：讀不懂、不安全、沒有圖的都當沒有
+fn art<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Illustration>, D::Error> {
+    let got: Option<Illustration> = crate::api::lenient_one(d)?;
+    Ok(got.and_then(|mut i| {
+        i.drop_unsafe();
+        i.image = i.image.take().filter(|u| u.starts_with("/static/"));
+        (i.svg.is_some() || i.image.is_some()).then_some(i)
+    }))
 }
 
 /// 我的一張單字卡
@@ -331,8 +390,13 @@ pub struct Item {
     pub saved_at: String,
     #[serde(deserialize_with = "nul")]
     pub lines: Vec<Line>,
-    #[serde(deserialize_with = "nul")]
+    #[serde(deserialize_with = "crate::api::lenient")]
     pub examples: Vec<Example>,
+    #[serde(deserialize_with = "art")]
+    pub illustration: Option<Illustration>,
+    /// 後端還在做的：examples、picture；做完是空的
+    #[serde(deserialize_with = "crate::api::lenient")]
+    pub making: Vec<String>,
 }
 
 impl Item {
@@ -399,6 +463,49 @@ impl Item {
                 }
             }
         }
+    }
+
+    /// 後端配的例句；他存過的那句不再列一次
+    pub fn more(&self) -> Vec<Line> {
+        let mut out: Vec<Line> = Vec::new();
+        for e in self.examples.iter().map(Example::line) {
+            let same = |l: &Line| {
+                let at = l.video_id.is_some() && l.start_ms.is_some();
+                l.text.trim().eq_ignore_ascii_case(e.text.trim())
+                    || (at && (&l.video_id, l.start_ms) == (&e.video_id, e.start_ms))
+            };
+            if !e.text.trim().is_empty() && !self.lines.iter().chain(&out).any(same) {
+                out.push(e);
+            }
+        }
+        out
+    }
+
+    /// 全部的句子：他存的在前面，再來是後端配的
+    pub fn sentences(&self) -> Vec<Line> {
+        self.lines.iter().cloned().chain(self.more()).collect()
+    }
+
+    /// 例句還在寫
+    pub fn writing(&self) -> bool {
+        self.making.iter().any(|m| m == "examples")
+    }
+
+    /// 圖還在畫；有一張先看著的不算
+    pub fn drawing(&self) -> bool {
+        self.illustration.is_none() && self.making.iter().any(|m| m == "picture")
+    }
+
+    /// 畫面開著時第 `beat` 次（每 20 秒一次）要不要再拿：例句幾秒就好，每次都拿；圖要幾分鐘，三次拿一次
+    pub fn again(&self, beat: u32) -> bool {
+        self.writing() || (self.drawing() && beat.is_multiple_of(3))
+    }
+
+    /// 例句和圖換成新拿到的
+    pub(crate) fn dress(&mut self, ex: &[Example], art: &Option<Illustration>, making: &[String]) {
+        self.examples = ex.to_vec();
+        self.illustration.clone_from(art);
+        self.making = making.to_vec();
     }
 
     /// 單獨念這個字的連結（[`crate::audio::fetch`] 收的）
@@ -486,6 +593,13 @@ impl WordCard {
     /// 考哪一句
     pub fn line(&self) -> Option<&Line> {
         self.word.as_ref()?.lines.first()
+    }
+
+    /// 翻面後看的兩句：存下來的那句，再配一句；沒有字幕句子的兩句都是後端配的
+    pub fn backs(&self) -> Vec<Line> {
+        let mut v = (self.word.as_ref()).map_or_else(Vec::new, Item::sentences);
+        v.truncate(2);
+        v
     }
 
     /// 照後端定的考；沒有原句、沒有聲音就退回前一種
@@ -1170,5 +1284,75 @@ mod tests {
         assert_eq!(w.zh.as_deref(), Some("堆疊"));
         let w: VocabWord = serde_json::from_str(r#"{"word":"stack","zh":null}"#).unwrap();
         assert_eq!(w.zh, None);
+    }
+
+    #[test]
+    fn 例句和圖_舊的後端照舊_新的讀得到_壞的那一筆丟掉() {
+        let read = |j: &str| serde_json::from_str::<Item>(j).unwrap();
+        // 舊的：examples 是空的，其他沒有
+        let old = read(r#"{"id":1,"word":"thrive","examples":[]}"#);
+        assert!(old.more().is_empty() && old.illustration.is_none() && !old.again(0));
+        let i = read(
+            r#"{"id":1,"word":"thrive","lines":[{"video_id":"v1","start_ms":900,"text":"They thrive."}],
+            "examples":[
+              {"en":"They thrive.","zh":"重複的","from":"video","video_id":"v1","start_ms":900},
+              {"en":"Plants thrive here.","zh":"植物在這裡長得好。","range":[7,13],"from":"video","video_id":"v2",
+               "title":"TED","start_ms":5000,"end_ms":8000,"audio_url":"/knowledge/audio/v2"},
+              {"en":"Kids thrive on praise.","zh":"","range":"壞的","from":"editor","video_id":null,"title":null,"start_ms":null,"end_ms":null,"audio_url":null},
+              {"en":"plants thrive here. ","from":"editor"}, {"en":""}, 7],
+            "illustration":{"title":"thrive：茁壯","desc":"盆栽","svg":null,"image":"/static/w/1.webp","ai":true},
+            "making":["examples",3,"picture"]}"#,
+        );
+        let v = i.more();
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].at(), Some(7..13));
+        assert!(v[0].clip().is_some() && v[0].source().as_deref() == Some("影音庫 · TED · 0:05"));
+        assert!(v[1].clip().is_none() && v[1].source().as_deref() == Some("編輯寫的"));
+        assert!(v[1].at().is_none() && i.lines[0].source().is_none());
+        assert_eq!(v[1].zh, None);
+        assert_eq!(i.sentences().len(), 3);
+        // 小卡：正在看的那句不再列
+        let two = i.others(Some(("v1", 900)));
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[0].text, "Plants thrive here.");
+        // 圖有了，還在重畫也先看著
+        assert!(i.writing() && !i.drawing() && i.again(1));
+        // 存進 words-list.json 再讀回來一樣
+        assert_eq!(read(&serde_json::to_string(&i).unwrap()), i);
+        for bad in [
+            r#""x""#,
+            "null",
+            r#"{"title":"只有字"}"#,
+            r#"{"image":"https://a.b/c.png"}"#,
+            r#"{"svg":"<svg onload=x></svg>"}"#,
+        ] {
+            let j = format!(
+                r#"{{"id":1,"word":"a","examples":null,"illustration":{bad},"making":["picture"]}}"#
+            );
+            let i = read(&j);
+            assert!(i.illustration.is_none() && i.drawing(), "{bad}");
+            assert!(i.again(3) && !i.again(1));
+        }
+    }
+
+    #[test]
+    fn 翻面有例句_沒有字幕句子的用後端配的_沒翻面不說() {
+        let card = |lines: &str| -> WordCard {
+            serde_json::from_str(&format!(
+                r#"{{"key":"word:1","heading":"thrive","ask":"meaning","word":{{"id":1,"word":"thrive","zh":"茁壯","lines":[{lines}],
+                "examples":[{{"en":"One thrives."}},{{"en":"Two thrive."}},{{"en":"Three thrive."}}],
+                "illustration":{{"image":"/static/a.webp"}}}}}}"#
+            ))
+            .unwrap()
+        };
+        let text = |c: &WordCard| c.backs().into_iter().map(|l| l.text).collect::<Vec<_>>();
+        let c = card("");
+        assert_eq!(text(&c), ["One thrives.", "Two thrive."]);
+        assert_eq!((c.line(), c.ask()), (None, Ask::Meaning));
+        assert_eq!(c.seen(true), "複習單字：thrive 茁壯 One thrives.");
+        assert_eq!(c.seen(false), "複習單字：thrive，還沒翻面");
+        let c = card(r#"{"text":"Mine."}"#);
+        assert_eq!(text(&c), ["Mine.", "One thrives."]);
+        assert!(WordCard::default().backs().is_empty());
     }
 }

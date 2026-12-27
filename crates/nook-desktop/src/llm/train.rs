@@ -23,7 +23,7 @@ pub(crate) struct Train {
     /// 每秒重畫在跑（正在停、等 429 倒數）
     ticking: bool,
     /// 下載中
-    fetching: bool,
+    pub(super) fetching: bool,
     /// 下載的結果：放在哪，或為什麼沒拿到
     note: Option<(bool, String)>,
 }

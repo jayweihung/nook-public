@@ -23,6 +23,8 @@ chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 nook-core = { path = "../nook-core" }
 # 登入（PKCE）和存金鑰，跟 qt-app 同一份（vendor/common 子模組）
 qt-auth = { path = "../../vendor/common/crates/auth", package = "common-auth" }
+# 換了新版、沒在用時自己重開（src/swap.rs），跟 qt-app 同一份
+common-reopen = { path = "../../vendor/common/crates/reopen" }
 # Natasha 人物（wgpu 離屏畫，換成 gpui 的圖）
 nook-draw = { path = "../nook-draw" }
 nook-local = { path = "../nook-local" }

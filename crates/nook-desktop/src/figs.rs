@@ -17,6 +17,7 @@ use gpui_kit::{
 };
 use nook_core::api::ApiError;
 use nook_core::lesson::Figure;
+use nook_core::look::CHALKBOARD;
 use nook_core::spot::{parse, Spot};
 
 use crate::bigfig::BigFig;
@@ -34,7 +35,7 @@ type Late = Rc<Cell<Option<Instant>>>;
 
 /// 備好的一張
 #[derive(Clone)]
-struct Pic {
+pub(crate) struct Pic {
     thumb: Thumb,
     /// 上次畫的那份：換了寬、新的還沒縮好時先用，拉寬拉窄不會閃
     last: Arc<Mutex<Option<Arc<RenderImage>>>>,
@@ -138,7 +139,7 @@ impl Figs {
             h: ph,
         } = &p.thumb;
         let (big, ratio) = (image.clone(), pw / ph);
-        let back = chalky(image);
+        let back = chalky(image).then_some(CHALKBOARD);
         let pic = fig_back(image, t)
             .child(fit(p.at(w.min(FIG_H * ratio)), FIG_H).aspect_ratio(ratio))
             .id(("answer-fig", key))
@@ -210,12 +211,16 @@ impl From<Thumb> for Pic {
 }
 
 impl Pic {
+    pub(crate) fn thumb(&self) -> &Thumb {
+        &self.thumb
+    }
+
     fn last(&self) -> MutexGuard<'_, Option<Arc<RenderImage>>> {
         self.last.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// 畫成 `w` 寬
-    fn at(&self, w: f32) -> ImageSource {
+    pub(crate) fn at(&self, w: f32) -> ImageSource {
         let p = self.clone();
         ImageSource::Custom(Arc::new(move |window, cx| {
             let w = f32::from(px(w)) * window.scale_factor();
@@ -299,7 +304,7 @@ fn tip(s: &Spot) -> &'static str {
 }
 
 /// svg 多寬多高：解開之前就留得出位子，圖出來時字不會再跳一次
-fn svg_size(svg: &str) -> Option<(f32, f32)> {
+pub(crate) fn svg_size(svg: &str) -> Option<(f32, f32)> {
     let tag = svg.get(svg.find("<svg")?..)?;
     let tag = tag.split('>').next()?;
     let attr = |name: &str| {

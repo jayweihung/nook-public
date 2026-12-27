@@ -441,7 +441,10 @@ internal class Chip(private val act: NookActivity) {
 
     private fun docView(): View {
         val d = doc!!
-        val root = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        val page = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        // 原始碼：標題到出處跟著程式一起捲（手機畫面小，上面不固定）；波形、電路圖要拖，照樣固定
+        val whole = drill == null && sweep == null && writing == null && d.optString("kind") == "src"
+        val root = if (whole) LinearLayout(act).apply { orientation = LinearLayout.VERTICAL } else page
         root.addView(act.topBar(
             act.iconButton(R.drawable.ic_chevron_left, "回範例", col(R.color.fg)) { back() },
             act.title(str(d, "title") ?: d.optString("file"), true),
@@ -490,12 +493,12 @@ internal class Chip(private val act: NookActivity) {
         if (wr == null) writeOut = null
         val body: View = if (dr != null) drillView(dr) else if (sw != null) sweepView(sw) else if (wr != null) writeView(wr) else when (d.optString("kind")) {
             "wave" -> waveView()
-            "src" -> srcView(d.optJSONArray("lines") ?: JSONArray())
+            "src" -> srcView(root, d.optJSONArray("lines") ?: JSONArray())
             "sch" -> schView()
             else -> act.blank(R.drawable.ic_cpu, str(d, "later") ?: "這個檔這版還不能看")
         }
-        root.addView(body, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        return root
+        page.addView(body, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        return page
     }
 
     // ---- 動手題 ----
@@ -1224,10 +1227,15 @@ internal class Chip(private val act: NookActivity) {
     fun seenLines(): Pair<Int, Int>? {
         val tv = code?.takeIf { shown && doc?.optString("kind") == "src" } ?: return null
         val l = tv.layout ?: return null
-        val sv = tv.parent?.parent as? ScrollView ?: return null
-        val top = sv.scrollY - tv.top - tv.paddingTop
+        val sv = tv.page() ?: return null
+        val top = sv.scrollY - tv.topIn(sv)
         return l.getLineForVertical(top.coerceAtLeast(0)) to l.getLineForVertical((top + sv.height).coerceAtLeast(0)) + 1
     }
+
+    /** 原始碼在哪個捲動的頁裡 */
+    private fun View.page(): ScrollView? = parent.let { if (it is ScrollView) it else (it as? View)?.page() }
+    /** 第一行離那頁最上面多遠（上面還有標題、步驟、出處） */
+    private fun View.topIn(sv: ScrollView) = Rect(0, paddingTop, 1, paddingTop + 1).also { sv.offsetDescendantRectToMyCoords(this, it) }.top
 
     /** 原始碼選起來的字從哪到哪，給 Natasha；沒選、開著的不是原始碼是 null */
     fun picked(): Pair<Int, Int>? = picked.takeIf { shown && doc?.optString("kind") == "src" }
@@ -1258,7 +1266,8 @@ internal class Chip(private val act: NookActivity) {
         }
     }
 
-    private fun srcView(lines: JSONArray): View {
+    /** head 是標題到出處那幾排，跟程式一起捲 */
+    private fun srcView(head: View, lines: JSONArray): View {
         val sb = SpannableStringBuilder()
         val tone = mapOf("kw" to col(R.color.accent), "dir" to col(R.color.accent), "cmt" to col(R.color.muted),
             "num" to col(R.color.warn), "str" to col(R.color.warn))
@@ -1287,17 +1296,17 @@ internal class Chip(private val act: NookActivity) {
             mark(true) // 重排畫面：原本選著的照樣標
         }
         val wasX = code?.takeIf { drawn === doc }?.parent as? HorizontalScrollView
-        val wasY = wasX?.parent as? ScrollView
+        val wasY = wasX?.page()
         // 要捲到指定那行的，捲好才算畫過：還沒捲又重畫，下一次照樣捲
         val jump = wasY == null && goto in 1..lines.length()
         code = tv; drawn = doc.takeIf { !jump }
         return ScrollView(act).apply {
             // 長行不折：左右捲（原始碼折行對不齊）
             val across = HorizontalScrollView(act).apply { addView(tv) }
-            addView(across)
+            addView(LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; addView(head); addView(across) })
             if (wasY != null) { val (x, y) = wasX.scrollX to wasY.scrollY; post { scrollTo(0, y); across.scrollTo(x, 0) } }
             // 不折行，第幾行就是版面的第幾行；捲到畫面上三分之一
-            else if (jump) post { drawn = doc; tv.layout?.let { l -> scrollTo(0, (tv.top + tv.paddingTop + l.getLineTop(goto - 1) - height / 3).coerceAtLeast(0)) } }
+            else if (jump) post { drawn = doc; tv.layout?.let { l -> scrollTo(0, (tv.topIn(this) + l.getLineTop(goto - 1) - height / 3).coerceAtLeast(0)) } }
         }
     }
 

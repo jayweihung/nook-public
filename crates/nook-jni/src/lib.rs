@@ -195,6 +195,7 @@ pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
         llm_code::forget();
         lesson::forget(); // 同一把再設一次（Activity 重建）時，上到一半的課留著
         natasha::drop_figures();
+        nook_core::chat::forget(); // 量過的回音也不留給下一個帳號（同電腦版 natasha_reset）
         words::forget();
     }
     if out {
@@ -590,6 +591,8 @@ pub fn message(body: &str) -> Option<Value> {
         // 全螢幕（藏系統列和 App 的標題列）、存檔（系統的「存到哪」）都是 Kotlin 做；匯出的內容另外叫 notes_export
         Msg::Fullscreen { leave } => json!({ "full": if leave { "leave" } else { "toggle" } }),
         Msg::Export => json!({ "export": true }),
+        // 電腦版換新版前要知道；手機的 App 自己不重開
+        Msg::Typing(_) => json!({}),
     })
 }
 
@@ -1472,6 +1475,10 @@ mod tests {
     #[test]
     fn 書架_搜尋篩選排序_登出清掉() {
         let _g = test_global();
+        // 量過的回音只在 common 裡，看不到內容：釘住換金鑰那段有叫
+        let src = include_str!("lib.rs");
+        let gone = src.split("if !same {").nth(1).unwrap();
+        assert!(gone[..gone.find("\n    }").unwrap()].contains("nook_core::chat::forget();"));
         let b = |id: i64, name: &str, dom: i64, up: &str, pct: Option<f64>| {
             serde_json::from_value::<Book>(json!({
                 "id": id, "filename": format!("{name}.epub"), "file_type": "epub", "upload_date": up,

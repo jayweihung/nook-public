@@ -86,6 +86,10 @@ internal class Lesson(private val act: NookActivity) {
     private var ctl: LinearLayout? = null
     /** 講解那塊：換句時只重畫它，標出老師講到的那句（#762） */
     private var talkBox: LinearLayout? = null
+    /** 講解裡標著的那句：哪塊字、從哪到哪（回答在念時不標，是 null） */
+    private var talkSaid: Triple<TextView, Int, Int>? = null
+    /** 他自己把那句捲出去了：不拉回來，翻張、點一句、選答案、接著講才又跟 */
+    private var talkAway = false
     /** 用老師的聲音念對白（#603）；念不出來的原因記在 mute，這堂就不再念、改看字 */
     @Volatile private var voice: Speaker? = null
     @Volatile private var mute: String? = null
@@ -137,7 +141,11 @@ internal class Lesson(private val act: NookActivity) {
     /** 答案還在寫、念到哪接到哪；按了停、去聽別的就不接 */
     private var answerOn = false
     private var answering = false
+    /** 念回答的那一排：在下面換掉講課的那一排（[lowBox]），不會有兩排播放鍵 */
     private var answerBox: LinearLayout? = null
+    private var lowBox: LinearLayout? = null
+    /** 舉手區那顆「再聽一次」，念不出來時寫為什麼 */
+    private var answerMore: LinearLayout? = null
     private var answerDrawn: List<Any?>? = null
     /** 念的每一句在哪一題的哪裡（byte）；那題畫在哪、現在標著哪句 */
     private val spots = ArrayList<Triple<Long, Int, Int>>()
@@ -146,8 +154,14 @@ internal class Lesson(private val act: NookActivity) {
     /** 他說了「等一下」：停在這裡等他下一句（同 Natasha 的 natStay） */
     internal var wait = false
         private set
-    /** 課是為了答他才停的：一直聊時答完接著講 */
+    /** 課是為了一句問話才停的：答完念完、安靜幾秒自己接著講（[goOnLoop]）。他按停的、拔耳機停的不算 */
     private var resume = false
+    /** 問的是 Natasha；她念完了沒（收起她也記得） */
+    private var askedHer = false
+    private var herTold = false
+    /** 正在數那幾秒：輸入那一列寫「沒有要問就接著講課」 */
+    internal var resting = false
+        private set
     /** 在講課（人物、麥克風那條執行緒讀） */
     @Volatile private var lecturing = false
     private var handQ: EditText? = null
@@ -208,10 +222,10 @@ internal class Lesson(private val act: NookActivity) {
     private fun stay(v: JSONObject): JSONObject {
         if (!still || v.has("error")) return v
         still = false
-        return if (v.optBoolean("paused")) v else NativeNook.lessonDo("pause", 0)?.let(::JSONObject) ?: v
+        return if (v.optBoolean("paused") || v.optBoolean("told")) v else NativeNook.lessonDo("pause", 0)?.let(::JSONObject) ?: v
     }
 
-    private fun begin(id: String?) { act.teacherOff(null); epoch++; hears++; film?.dismiss(); quiet(save, again, poll, talk, handTick, handLoop); hush(); handStepped = 0; rec?.stop(true); rec = null; hearing = false; mute = null; wait = false; resume = false; spots.clear(); askRich.clear(); marked = null; handFollow = false; hearNext = false; still = false; tutor = id; j = null; note = null; pic = null; deep = null; spin = null; askFigs.forget(); askFigs.close(); drawnAt = -1; answer.clear(); hushed = false; handNote = null; handPlugged = null; handQ?.setText("") }
+    private fun begin(id: String?) { act.teacherOff(null); epoch++; hears++; film?.dismiss(); quiet(save, again, poll, talk, handTick, handLoop); hush(); stay(); talkAway = false; handStepped = 0; rec?.stop(true); rec = null; hearing = false; mute = null; wait = false; spots.clear(); askRich.clear(); marked = null; handFollow = false; hearNext = false; still = false; tutor = id; j = null; note = null; pic = null; deep = null; spin = null; askFigs.forget(); askFigs.close(); drawnAt = -1; answer.clear(); hushed = false; handNote = null; handPlugged = null; handQ?.setText("") }
 
     fun close() {
         begin(null)
@@ -227,7 +241,7 @@ internal class Lesson(private val act: NookActivity) {
         front = false
         film?.dismiss()
         micDrop()
-        quiet(save, again, poll, talk, handTick, handLoop)
+        quiet(save, again, poll, talk, handTick, handLoop, goOnLoop)
         leave()
         if (shown) net.execute { NativeNook.lessonSync(true) }
     }
@@ -235,7 +249,7 @@ internal class Lesson(private val act: NookActivity) {
     /** 離開這頁、App 到後面：正在念的停掉；一直聊的只暫停，回來從停的地方接著 */
     internal fun leave() { if (act.teacherChatting) voice?.pause(true) else hush() }
 
-    fun resume() { front = true; if (shown && j != null) view()?.let(::show) }
+    fun resume() { front = true; if (shown && j != null) view()?.let(::show); if (resume) goOnStart() }
 
     private fun work(f: () -> String, on: Executor = net, done: (JSONObject) -> Unit) {
         val e = epoch
@@ -258,7 +272,7 @@ internal class Lesson(private val act: NookActivity) {
         // 排隊時又按了「再試一次」：這次不用拿了，拿了會蓋掉正在上的
         work({ if (n == loads) NativeNook.lessonLoad(id) else "{}" }, if (again) act.load else net) {
             if (n != loads) return@work
-            pic = null; deep = null; spin = null; drawnAt = -1
+            pic = null; deep = null; spin = null; drawnAt = -1; stay()
             // 接回來的這堂已經沒了：回課表
             if (still && it.optBoolean("gone")) { close(); act.toast("上次那堂課打不開了：${it.optString("error")}") } else take(stay(it))
             // 課自己換節、還原畫面的不算他按的；人已經不在這頁就不開
@@ -282,12 +296,16 @@ internal class Lesson(private val act: NookActivity) {
 
     private fun go(i: Int) {
         tap("go", i)
+        // 問到一半翻頁：這張從頭講起，不用再按繼續；Natasha 還在答的等她念完
+        if (resume && !(askedHer && act.herTurn) && j?.optBoolean("paused") == true) lineDo("pause")
         val v = j ?: return
         say("第 ${v.optInt("at") + 1} 張，共 ${v.optInt("n")} 張：${v.optJSONObject("head")?.optString("text")}")
     }
 
     private fun pick(i: Int) {
-        tap("pick", i)
+        talkAway = false
+        tap("pick", i) // 選了就從講解第一句念
+        if (act.herTurn) { hold(); askedNatasha() } // Natasha 還在答：等她念完
         val x = j?.optJSONObject("explain") ?: return
         say(verdict(x))
         if (x.has("ok")) act.avAnswered(x.optBoolean("ok"))
@@ -429,6 +447,31 @@ internal class Lesson(private val act: NookActivity) {
         }
     }
 
+    /** 那塊字的第 from 到 to 個字在整頁的哪裡（跟 scrollY 同一個算法） */
+    private fun lineAt(m: ScrollView, v: TextView, from: Int, to: Int): Rect? {
+        val l = v.layout?.takeIf { v.isAttachedToWindow && to <= v.length() } ?: return null
+        val r = Rect(0, l.getLineTop(l.getLineForOffset(from)), 1, l.getLineBottom(l.getLineForOffset(maxOf(from, to - 1)))).also { it.offset(0, v.totalPaddingTop) }
+        return r.takeIf { runCatching { m.offsetDescendantRectToMyCoords(v, r) }.isSuccess }
+    }
+
+    /** 念到的那句捲進來看得到（只捲剛好的量）。在看回答、他自己捲走了不拉；剛翻到的第一句先留著看黑板 */
+    private fun talkAim() {
+        val m = main ?: return
+        m.post {
+            val (v, from, to) = talkSaid ?: return@post
+            if (main !== m || talkAway || handFollow || telling) return@post
+            val r = lineAt(m, v, from, to) ?: return@post
+            val first = j?.let { it.optInt("lineAt") == 0 && it.optJSONObject("explain")?.has("ok") != true } == true
+            val y = when {
+                r.top < m.scrollY -> r.top - dp(24)
+                r.bottom > m.scrollY + m.height && !first -> minOf(r.bottom + dp(64) - m.height, r.top - dp(12))
+                else -> return@post
+            }
+            handTouch = false
+            m.smoothScrollTo(0, maxOf(0, y))
+        }
+    }
+
     /** 問了之後該停在哪（同 Natasha 的 natAim）：盡量看到舉手那塊的最下面，正在念的那句不捲出去；自己捲走了不拉 */
     private fun handAim() {
         val m = main ?: return
@@ -458,33 +501,78 @@ internal class Lesson(private val act: NookActivity) {
         return "老師 字=$n/$n 念=${if (answering) voice?.now ?: 0 else 0}/${answer.size} 聲音等=${voice?.takeIf { answering }?.prep ?: 0} 等=${if (waiting) words else ""} 註=${str(h, "note") ?: handNote ?: mute ?: ""}"
     }
 
+    /** 輪到念回答：在念，或前面寫好的念完了在等下一句 */
+    private val telling get() = answering || answerOn && asking && answer.isNotEmpty()
+
+    /** 講解那句標不標：在念老師或 Natasha 的回答時不標（那邊標著，一次只標一處），接著講再回來 */
+    private val marking get() = !telling && !(askedHer && resume)
+
+    /** 念回答時下面換成念回答的那一排，講解的標記也先收掉（一次只標一處）；念完換回來 */
     private fun answerFill() {
         val c = answerBox ?: return
         val paused = answering && voice?.paused == true
         val on = act.look.getBoolean("voice") || act.teacherChatting
         val prep = voice?.takeIf { answering }?.prep ?: 0
-        val state = listOf(answer.firstOrNull(), answer.size, answerAt, answering, paused, on, mute, prep, spots.size)
+        val state = listOf(answer.firstOrNull(), answer.size, answerAt, answering, paused, on, mute, prep, spots.size, telling)
         if (state == answerDrawn) return
+        val was = answerDrawn?.last()
         answerDrawn = state
-        c.visibility = if (answer.isEmpty() || !on) View.GONE else View.VISIBLE
         val m = mute
-        if (m == null) return act.sayBar(c, answer, answerAt, answering, paused, ::answerSeek, ::answerPause, slim = spots.size == answer.size, prep = prep) { hush(); answerMark(); answerFill() }
-        // 念不出來就寫原因（有字幕的張寫在字幕下面）
-        c.removeAllViews()
-        if (j?.isNull("line") != false) c.addView(text(m, 12f, col(R.color.muted))) else c.visibility = View.GONE
+        val bar = telling && on && m == null
+        c.visibility = if (bar) View.VISIBLE else View.GONE
+        lowBox?.visibility = if (bar) View.GONE else View.VISIBLE
+        if (was != telling) talkFill()
+        answerMore?.let { b ->
+            b.removeAllViews()
+            // 念不出來就寫原因（有字幕的張寫在字幕下面）
+            if (answer.isNotEmpty() && on && !bar) {
+                if (m == null) b.addView(row(act.soft("再聽一次") { answerSeek(0) }))
+                else if (j?.isNull("line") != false) b.addView(text(m, 12f, col(R.color.muted)))
+            }
+            b.visibility = if (b.childCount == 0) View.GONE else View.VISIBLE
+        }
+        if (bar) act.sayBar(c, answer, answerAt, answering, paused, ::answerSeek, ::answerPause, slim = spots.size == answer.size, prep = prep) { hush(); answerMark(); answerFill() }
     }
 
     /** 課講到一半 */
-    private val running get() = j?.let { !it.optBoolean("paused") && it.optInt("lines") > 0 && it.optInt("lineAt") < it.optInt("lines") } == true
+    private val running get() = j?.let { !it.optBoolean("paused") && !it.optBoolean("told") && it.optInt("lines") > 0 } == true
 
     /** 老師講到一半先停下來；已經暫停的只停掉正在念的 */
     internal fun hold() {
         j ?: return
-        if (running) { resume = true; lineDo("pause") } else { hush(); tick() }
+        if (running) pauseToAnswer() else { hush(); tick() }
+    }
+
+    /** 為了一句問話停下來：盯到答完念完、安靜幾秒就接著講 */
+    private fun pauseToAnswer() { stay(); resume = true; lineDo("pause"); goOnStart() }
+
+    /** 停在這句等他按，不自己接著講 */
+    internal fun stay() { quiet(goOnLoop); val hers = askedHer; resume = false; askedHer = false; herTold = false; resting = false; if (hers) talkFill() }
+
+    /** 講到一半問了 Natasha：她答完念完也接著講 */
+    internal fun askedNatasha() { askedHer = resume; herTold = false; if (askedHer) talkFill() }
+
+    /** 重新數：離開過這頁、剛停下來的都從零起 */
+    private fun goOnStart() {
+        quiet(goOnLoop)
+        NativeNook.lessonGoOn(SystemClock.uptimeMillis(), false, false, false)
+        resting = false
+        if (front) act.ui.postDelayed(goOnLoop, POLL_MS)
+    }
+
+    /** 規則在 nook-core 的 seat::GoOn（同電腦版），這裡只說現在的樣子。只放老師的聲音，不碰麥克風 */
+    private val goOnLoop: Runnable = Runnable { goOnTick() }
+    private fun goOnTick() {
+        if (!resume || j?.optBoolean("paused") != true) { resting = false; return }
+        herTold = askedHer && (herTold || act.herTold)
+        val her = askedHer && act.herTurn
+        val got = NativeNook.lessonGoOn(SystemClock.uptimeMillis(), true, told || herTold && !her, front && act.tab == 6 && !held && !her && act.hushed)
+        resting = got == 1
+        if (got == 2) lectureOn() else act.ui.postDelayed(goOnLoop, POLL_MS)
     }
 
     /** 在講的課停在這句；正在念的回答不動 */
-    private fun yieldLesson() { if (running) { resume = true; lineDo("pause") } }
+    private fun yieldLesson() { if (running) pauseToAnswer() }
 
     /** 他在說話、叫等一下、人不在這頁：不出聲、不往下講 */
     private val held get() = wait || rec != null || hearing || act.teacherHeld
@@ -501,8 +589,8 @@ internal class Lesson(private val act: NookActivity) {
     internal val writing get() = j?.optJSONObject("hand")?.optBoolean("writing") == true
     /** 剛念的兩句：聽到的是老師自己就不要 */
     internal fun justSaid() = if (answering) answer.subList(maxOf(0, answerAt - 1).coerceAtMost(answer.size), minOf(answer.size, answerAt + 1)).joinToString("") else str(j ?: JSONObject(), "lineSaid").orEmpty()
-    /** 講到一半回答他，整段念完了（按停的、念不出來的不算） */
-    internal val told get() = resume && !wait && mute == null && answerOn && !answering && !asking && j?.optBoolean("paused") == true
+    /** 老師的回答整段念完了（按停的、沒念的、念不出來的不算） */
+    private val told get() = !wait && voiced && answerOn && !answering && !asking
     /** 接著講課 */
     internal fun lectureOn() { if (j?.optBoolean("paused") == true && (j?.optInt("lines") ?: 0) > 0) { hush(); lineDo("pause") } }
 
@@ -552,7 +640,8 @@ internal class Lesson(private val act: NookActivity) {
 
     /** 開始聊了：正在念的這句從頭再念，改走通話那條路，麥克風才消得掉老師的聲音 */
     internal fun chatOn() {
-        wait = false; hushed = false; resume = false
+        // 按住說話問的也會走到這裡：為了那句停下來的課（resume）照樣等答完接著講
+        wait = false; hushed = false
         if (voice?.speaking != true || voice?.paused == true) return
         if (answering) answerPlay(answerAt) else { hush(); tick() }
     }
@@ -575,7 +664,7 @@ internal class Lesson(private val act: NookActivity) {
     }
 
     /** 麥克風關好了：在講的課從這句接著講；stop（停著的、不是他按的）就停在這句，不會突然出聲 */
-    internal fun chatOver(stop: Boolean) { if (stop) hold() else tick(); answerFill() }
+    internal fun chatOver(stop: Boolean) { if (stop) { val on = running; hold(); if (on) stay() } else tick(); answerFill() }
 
     private val voiced get() = mute == null && (act.look.getBoolean("voice") || act.teacherChatting)
 
@@ -596,6 +685,7 @@ internal class Lesson(private val act: NookActivity) {
         val on = voice?.speaking == true
         if (on) hold()
         if (on || asking) unread(EARS)
+        stay() // 等他按才講，不會突然從喇叭出聲
     }
 
     private fun micDown() {
@@ -717,7 +807,7 @@ internal class Lesson(private val act: NookActivity) {
         handBox = box(10).also { addView(it) }
         handDrawn = ""
         if (answerFor != v.optInt("at")) { answer.clear(); spots.clear() }
-        answerBox = box().apply { background = act.round(CARD_R, act.tone("card")); setPadding(dp(16), dp(8), dp(8), dp(4)) }.also { addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)) }
+        answerMore = box().also(::addView)
         answerDrawn = null; answerFill()
         drawHand(v)
     }
@@ -826,7 +916,7 @@ internal class Lesson(private val act: NookActivity) {
         val v = j ?: return
         val line = str(v, "line")
         mood = str(v, "lineMood"); saying = line.orEmpty(); sayingMs = if (v.optBoolean("paused")) 0 else v.optLong("lineLen")
-        val key = "${v.optInt("at")}|$line|${v.optBoolean("paused")}"
+        val key = "${v.optInt("at")}|$line|${v.optBoolean("paused")}|${v.optBoolean("told")}"
         val on = front && !v.optBoolean("paused")
         // 回答還在念時課是停著的：不要把它停掉
         if (front && key != spoken && !(answering && v.optBoolean("paused"))) {
@@ -861,12 +951,18 @@ internal class Lesson(private val act: NookActivity) {
         if (v.has("error")) return
         j = v
         words?.text = v.optString("line")
-        v.optJSONObject("explain")?.let { x -> talkBox?.let { b -> b.removeAllViews(); explainFill(b, x) } }
         ctl?.let { lineBar(it, v) }
         if (what == "seek") hush()
-        if (!v.optBoolean("paused")) { wait = false; resume = false }
+        if (!v.optBoolean("paused")) { wait = false; stay() }
         tick()
+        talkFill(); answerFill()
+        // 點了一句、接著講：回到念的那句；其他只是換下一句，他捲走了就不拉
+        if (what != "line" && !v.optBoolean("paused")) { talkAway = false; if (!asking) handFollow = false }
+        if (!v.optBoolean("paused") || what == "seek") talkAim()
     }
+
+    /** 講解重畫一次：標到現在念的那句 */
+    private fun talkFill() { val x = j?.optJSONObject("explain") ?: return; talkBox?.let { it.removeAllViews(); explainFill(it, x) } }
 
     /** 靜音（跟設定的「念出回覆」同一個開關）：關了照字數換句；開回來再試一次念得出來沒 */
     private fun toggleVoice() { act.setPref("voice:${!act.look.getBoolean("voice")}"); mute = null; hush(); fill() }
@@ -886,18 +982,24 @@ internal class Lesson(private val act: NookActivity) {
                 }, LinearLayout.LayoutParams(0, dp(24), 1f).apply { if (k > 0) leftMargin = dp(4) })
             }
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        fun b(res: Int, s: String, ok: Boolean = true, go: () -> Unit) = act.iconButton(res, s, col(R.color.fg)) { go() }.apply { isEnabled = ok; if (!ok) alpha = .4f }
+        val told = v.optBoolean("told")
+        val (play, tip) = if (told) R.drawable.ic_play_fill to "從頭再講" else if (paused) R.drawable.ic_play_fill to "繼續講" else R.drawable.ic_pause_fill to "暫停"
+        fun size(h: Int = 44) = LinearLayout.LayoutParams(dp(40), dp(h))
+        fun b(res: Int, s: String, ok: Boolean = true, go: () -> Unit) = act.iconButton(res, s, col(R.color.fg), 20) { go() }.apply { isEnabled = ok; if (!ok) alpha = .4f; layoutParams = size() }
         val voice = act.look.getBoolean("voice")
         c.addView(LinearLayout(act).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(b(R.drawable.ic_chevron_left, "上一句", at > 0) { lineDo("seek", at - 1) })
-            addView(act.iconButton(if (paused) R.drawable.ic_play_fill else R.drawable.ic_pause_fill, if (paused) "繼續講" else "暫停", act.tone("on_accent")) { lineDo("pause") }.apply {
-                background = act.ripple(24, act.round(24, col(R.color.accent)))
-            })
+            addView(act.iconButton(play, tip, act.tone("on_accent"), 20) { lineDo("pause") }.apply {
+                background = act.ripple(20, act.round(20, col(R.color.accent)))
+            }, size(40))
             addView(b(R.drawable.ic_chevron_right, "下一句", at + 1 < n) { lineDo("seek", at + 1) })
-            addView(text("${at + 1}/$n", 13f, col(R.color.muted)).apply { contentDescription = "第 ${at + 1} 句，共 $n 句" },
+            addView(text("${at + 1}/$n", 13f, col(R.color.muted)).apply { contentDescription = "第 ${at + 1} 句，共 $n 句"
+                // 老師旁邊窄：縮字，不折行（同 sayBar）
+                maxLines = 1; setAutoSizeTextTypeUniformWithConfiguration(9, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP) },
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(8) })
-            addView(b(R.drawable.ic_rotate_ccw, "重聽這句") { lineDo("seek", at) })
+            // 外螢幕放不下：點上面亮著的最後那格就是重聽
+            if (act.wide) addView(b(R.drawable.ic_rotate_ccw, "重聽這句") { lineDo("seek", at) })
             if (JSONObject(NativeNook.natashaVoice("")).optString("pace").isNotEmpty()) addView(act.dropdown("語速", listOf("" to ""), "") {}.apply { contentDescription = "老師念多快"; setOnClickListener { act.voiceMenu(this) { paced() } } })
             addView(b(if (voice) R.drawable.ic_volume_2 else R.drawable.ic_volume_x, if (voice) "靜音" else "念出來") { toggleVoice() })
         })
@@ -917,8 +1019,8 @@ internal class Lesson(private val act: NookActivity) {
         val fresh = at != drawnAt
         if (fresh && spin?.second == null) spin = null
         if (fresh) askFigs.forget()
-        drawnAt = at; main = null; words = null; ctl = null; handBox = null; answerBox = null; handGo = null; handMic = null; handTip = null; askRich.clear(); marked = null
-        if (fresh) { if (answering) hush(); handFollow = false; wait = false; resume = false; handNote = null }
+        drawnAt = at; main = null; words = null; ctl = null; handBox = null; answerBox = null; answerMore = null; lowBox = null; talkSaid = null; handGo = null; handMic = null; handTip = null; askRich.clear(); marked = null
+        if (fresh) { if (answering) hush(); handFollow = false; talkAway = false; wait = false; handNote = null }
         if (rec != null) act.ui.post { micSeen() } // 這張沒有舉手區就關
         h.removeAllViews()
         val head = top(v)
@@ -952,8 +1054,12 @@ internal class Lesson(private val act: NookActivity) {
         val side = listOfNotNull(talk.takeIf { wide }, hand.takeIf { lying })
         if (side.isNotEmpty()) body.addView(box(12).apply { setPadding(dp(8), 0, dp(16), dp(12)); side.forEach(::addView) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, if (talk == null) 1.4f else 1f))
         if (fresh) writingTill = if (ValueAnimator.areAnimatorsEnabled()) SystemClock.uptimeMillis() + WRITE_MS * (v.optJSONArray("items")?.length() ?: 0) else 0
-        val low = box().apply { warn?.let(::addView); caption(this, v) }
-        ctl = box().apply { setPadding(dp(16), 0, dp(8), 0); lineBar(this, v) }.also(low::addView)
+        val low = box().apply { warn?.let(::addView) }
+        // 講課的字幕和那一排；念回答時整塊換成念回答的那一排
+        val line = box().apply { caption(this, v) }.also(low::addView)
+        ctl = box().apply { setPadding(dp(16), 0, dp(8), 0); lineBar(this, v) }.also(line::addView)
+        lowBox = line
+        if (hand != null) { answerBox = box().apply { setPadding(dp(16), 0, dp(8), 0) }.also(low::addView); answerDrawn = null; answerFill() }
         handMore?.let(low::addView)
         val f = teacher()
         val turn = bar(v)
@@ -964,6 +1070,7 @@ internal class Lesson(private val act: NookActivity) {
         h.addView(turn)
         h.post { main?.scrollTo(0, keep) }
         tick()
+        if (!fresh && running) talkAim()
     }
 
     /** 變高變矮（念稿列、提示、鍵盤、答案變長）就重算該停在哪；手指捲過才算他自己捲走 */
@@ -973,7 +1080,8 @@ internal class Lesson(private val act: NookActivity) {
         val fit = View.OnLayoutChangeListener { _, _, t, _, b, _, ot, _, ob -> if (b - t != ob - ot) handAim() }
         m.addOnLayoutChangeListener(fit); m.getChildAt(0).addOnLayoutChangeListener(fit)
         m.setOnTouchListener { _, e -> if (e.actionMasked == MotionEvent.ACTION_MOVE) handTouch = true; false }
-        m.setOnScrollChangeListener { _, _, y, _, _ -> if (handTouch) handFollow = marked == null && handAsks > 0 && y + m.height >= m.getChildAt(0).height - dp(24) }
+        m.setOnScrollChangeListener { _, _, y, _, _ -> if (handTouch) handFollow = marked == null && handAsks > 0 && y + m.height >= m.getChildAt(0).height - dp(24)
+            if (handTouch) talkSaid?.let { (v, from, to) -> lineAt(m, v, from, to) }?.let { talkAway = it.bottom <= y || it.top >= y + m.height } }
     }
 
     /** 右下角的老師；Natasha 出來時讓給她（同電腦版，一次只畫一個） */
@@ -1007,7 +1115,7 @@ internal class Lesson(private val act: NookActivity) {
             setPadding(dp(10), dp(3), 0, dp(3))
             background = android.graphics.drawable.LayerDrawable(arrayOf(act.round(1, col(R.color.accent)))).apply { setLayerWidth(0, dp(2)); setLayerGravity(0, Gravity.START or Gravity.FILL_VERTICAL) }
             contentDescription = "老師：$w（點一下跳下一句）"
-            setOnClickListener { nextLine() }
+            setOnClickListener { lineDo("seek", (j?.optInt("lineAt") ?: 0) + 1) }
         }
         b.addView(words, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), dp(4), dp(8), 0) })
         mute?.let { b.addView(text(it, 12f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(8), 0) }) }
@@ -1263,13 +1371,17 @@ internal class Lesson(private val act: NookActivity) {
     }.also { talkBox = it }
 
     private fun explainFill(b: LinearLayout, x: JSONObject) = b.run {
-        addView(text("講解", 15f, col(R.color.fg), true))
+        talkSaid = null
+        val items = x.getJSONArray("items")
+        // 只有出處的不寫「講解」：底下沒有東西可以講
+        if (items.length() > 0 || x.has("say") || x.has("ok")) addView(text("講解", 15f, col(R.color.fg), true))
         str(x, "say")?.let { addView(text(it, 13f, col(R.color.muted))) }
         if (x.has("ok")) addView(text(verdict(x), 15f, col(if (x.optBoolean("ok")) R.color.ok else R.color.warn), true))
-        val items = x.getJSONArray("items")
         for (i in 0 until items.length()) items.getJSONArray(i).let { it ->
             if (!it.isNull(0)) addView(text(it.getString(0), 12f, col(R.color.accent)))
-            addView(Rich(act).line(it.getJSONObject(1), 15f))
+            val w = it.getJSONObject(1)
+            val t = Rich(act).line(w, 15f, said = marking).also(::addView)
+            if (marking) w.optJSONArray("spans")?.let { a -> (0 until a.length()).map(a::getJSONArray).firstOrNull { it.getString(2) == "said" } }?.let { p -> talkSaid = Triple(t, p.getInt(0), p.getInt(1)) }
         }
         // 出處就是一頁 Wiki，點了開（同網頁）
         str(x, "source")?.let { s -> addView(text(s, 12f, col(R.color.accent)).apply {

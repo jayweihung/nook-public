@@ -276,7 +276,11 @@ internal class Journey(
         if (told != null) done += id else if (done.remove(id)) { hints -= id; boxes.remove(id) }
         val right = told?.optBoolean("ok") == true
         fun put(x: View, top: Int, w: Int = MATCH_PARENT) = addView(x, LinearLayout.LayoutParams(w, WRAP_CONTENT).apply { topMargin = dp(top) })
-        put(text(l.optString("kind"), 13f, col(R.color.muted)), 0)
+        put(LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            if (l.optBoolean("did")) addView(act.icon(R.drawable.ic_check, col(R.color.ok), 16), LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(4) })
+            addView(text(l.optString("kind"), 13f, col(R.color.muted)))
+        }, 0)
         put(text(l.optString("q"), 16f, col(R.color.fg), true), 4)
         str(l, "code")?.let { put(code(it), 8) }
         val options = objs(l.optJSONArray("options"))

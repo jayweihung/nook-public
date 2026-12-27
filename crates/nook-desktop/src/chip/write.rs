@@ -18,7 +18,7 @@ use crate::split::{WRITE_EDIT, WRITE_TASK};
 #[derive(Default)]
 pub(super) struct Panel {
     /// 哪個範例、寫到哪；切去別的分頁再回來還在
-    now: Option<Write>,
+    pub(super) now: Option<Write>,
     pub(super) on: bool,
     box_: Option<Boxed>,
     /// 在下載疊著看的波形

@@ -34,19 +34,6 @@ pub(super) struct Matmul {
     bias: bool,
 }
 
-/// 千分位
-fn thousands(v: u64) -> String {
-    let s = v.to_string();
-    let mut out = String::new();
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
-}
-
 impl Matmul {
     pub(super) fn new() -> Matmul {
         // 左上 2×2 是課裡的例子：第一行乘出來是 (17, 39)
@@ -249,13 +236,9 @@ impl Matmul {
             text(out, "b", x - 6.0, by + 5.0, c.c.fg, TextAlign::Right);
         }
         let sum = if self.bias {
-            format!(
-                "{} + {}",
-                thousands(self.weights()),
-                thousands(self.d_out.into())
-            )
+            format!("{} + {}", commas(self.weights()), commas(self.d_out))
         } else {
-            thousands(self.weights())
+            commas(self.weights())
         };
         text(
             out,
@@ -265,7 +248,7 @@ impl Matmul {
             c.c.muted,
             TextAlign::Center,
         );
-        let total = format!("＝ {} 個參數", thousands(self.total()));
+        let total = format!("＝ {} 個參數", commas(self.total()));
         text(
             out,
             total,
@@ -340,7 +323,7 @@ impl Panel for Matmul {
                         label: "GPT-2 的 FFN 第一層".into(),
                     },
                 ],
-                lines: vec![line("參數量", thousands(self.total()), Tone::Plain)],
+                lines: vec![line("參數量", commas(self.total()), Tone::Plain)],
             },
         ]
     }
@@ -487,7 +470,7 @@ impl Panel for Matmul {
                 self.d_in,
                 self.d_out,
                 if self.bias { "有" } else { "沒有" },
-                thousands(self.total())
+                commas(self.total())
             ),
         ]
     }

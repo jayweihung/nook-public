@@ -135,6 +135,18 @@ impl Item {
         }
     }
 
+    /// 小卡上：這個字別的句子，最多兩句。`at`：畫面上正在看的那句，不再列
+    pub fn others(&self, at: Option<(&str, i64)>) -> Vec<Line> {
+        let mut v = self.sentences();
+        v.retain(|l| {
+            at.is_none_or(|(v, ms)| {
+                l.video_id.as_deref() != Some(v) || l.start_ms != Some(ms.max(0))
+            })
+        });
+        v.truncate(2);
+        v
+    }
+
     /// 這一句（哪一集、幾毫秒）存過了；`None` 是沒有句子的字
     pub fn has_line(&self, at: Option<(&str, i64)>) -> bool {
         at.is_none_or(|(v, ms)| {
@@ -182,6 +194,12 @@ pub const SLOW: &str = "比平常久，還在查…不用等，可以先存";
 pub const SOON: &str = "字典準備中，大約一分鐘，好了會自己出現。也可以先存";
 pub const NOT_SOON: &str = "字典還沒準備好，先存起來也可以";
 pub const NO_SENSE: &str = "字典沒有，編纂會補；先存下來也可以";
+
+/// 存了字，後端在寫例句、畫圖
+pub const WRITING: &str = "例句正在寫，好了會自己出現";
+pub const DRAWING: &str = "圖正在畫，好了會自己出現";
+/// 圖有了但這次沒拿到
+pub const NO_PIC: &str = "圖這次沒拿到";
 
 /// 請 Natasha 講這個字
 pub fn ask(word: &str, line: Option<&str>) -> String {
@@ -244,7 +262,7 @@ impl WordCard {
     /// 給 Natasha 看的：還沒翻面不說答案
     pub fn seen(&self, shown: bool) -> String {
         if shown {
-            let l = self.line().map_or("", |l| &l.text);
+            let l = self.backs().into_iter().next().unwrap_or_default().text;
             return format!("複習單字：{} {} {l}", self.heading, self.zh());
         }
         match (self.ask(), self.line()) {

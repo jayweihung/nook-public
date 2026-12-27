@@ -10,12 +10,15 @@ use gpui_kit::{
 use nook_core::wiki_read::Grade;
 use nook_core::words::say::{self, cloze, MORE};
 use nook_core::words::store::View;
-use nook_core::words::{Ask, WordCard};
+use nook_core::words::{Ask, Item, WordCard};
 
 use super::{means, sentence, small};
 use crate::study::Tab;
 use crate::theme::{px, tx, Tokens};
 use crate::{ui, Root};
+
+/// 翻面後圖最多多寬
+const PIC_W: f32 = 224.;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Act {
@@ -119,10 +122,15 @@ impl Root {
             Act::Undo if s.can_undo() => self.review_undo(cx),
             Act::Hear => {
                 let Some(c) = card else { return true };
-                match c.line().filter(|l| l.clip().is_some()) {
+                // 翻面後，沒有字幕句子的聽後端配的那句
+                let l = match s.shown {
+                    true => c.backs().into_iter().next(),
+                    false => c.line().cloned(),
+                };
+                match l.filter(|l| l.clip().is_some()) {
                     // 挖空的還沒翻面：念出來就是答案
                     _ if !s.shown && c.ask() == Ask::Cloze => {}
-                    Some(l) => self.clip_play(l, window, cx),
+                    Some(l) => self.clip_play(&l, window, cx),
                     None => {
                         if let Some(link) = c.sound() {
                             self.words_say(link, cx);
@@ -395,14 +403,30 @@ impl Root {
                 )
                 .children(pick.map(|p| small(p, t)))
         });
+        let lines: Vec<Div> = (c.backs().iter().enumerate())
+            .map(|(k, l)| self.words_line(("review-line", k), l, false, t, cx))
+            .collect();
+        // 夠寬放在字的右邊，評分的鈕才不會被擠下去；窄了自己換到下面
+        let pic = item.and_then(|i| self.words_pic(i, PIC_W, false, t, cx));
+        let top = (div()
+            .flex_1()
+            .min_w(px(240.))
+            .flex()
+            .flex_col()
+            .gap(px(14.)))
+        .child(word)
+        .children(say_err)
+        .child(mean);
         (div().flex().flex_col().gap(px(14.)))
-            .child(word)
-            .children(say_err)
-            .child(mean)
-            .children(
-                c.line()
-                    .map(|l| self.words_line(("review-line", 0), l, false, t, cx)),
+            .child(
+                (div().flex().flex_wrap().items_start().gap(px(16.)))
+                    .child(top)
+                    .children(pic.map(|p| p.flex_none().max_w_full())),
             )
+            .children(lines)
+            .when(item.is_some_and(Item::writing), |d| {
+                d.child(small(say::WRITING, t))
+            })
             .when(c.stuck(), |d| d.child(ui::alert(say::STUCK, t)))
     }
 }

@@ -1,4 +1,4 @@
-//! 跟 Natasha 說話時附的圖（#1073），桌面和 Android 共用：先 `POST /chat/attachments` 拿 id，再跟著那句
+//! 跟 Natasha 說話時附的圖（#1073），桌面和 Android 共用：先 `POST /api/chat/attachments` 拿 id，再跟著那句
 //! 送 `attachment_ids`（[`Client::say`]）；對話串裡照 id 拿縮圖。圖由畫面先縮小、重新編過才交進來
 //! （手機照片裡的拍攝地點不會跟著出去），檔名也不送。
 
@@ -78,7 +78,7 @@ impl Client {
         body.extend_from_slice(format!("\r\n--{line}--\r\n").as_bytes());
         let resp = self
             .agent()
-            .post(self.url("/chat/attachments"))
+            .post(self.url("/api/chat/attachments"))
             .header("Authorization", self.bearer()?)
             .header(
                 "Content-Type",
@@ -90,7 +90,7 @@ impl Client {
 
     /// 自己附過的圖。過期清掉的回 `None`
     pub fn picture(&self, id: i64) -> Result<Option<Vec<u8>>> {
-        let resp = match self.get(&format!("/chat/attachments/{id}"), &[]) {
+        let resp = match self.get(&format!("/api/chat/attachments/{id}"), &[]) {
             Err(ApiError::Http(404)) => return Ok(None),
             r => r?,
         };
@@ -126,7 +126,11 @@ mod tests {
         c.say("這張在講什麼", see.clone(), &[id], false).unwrap();
         c.say("沒有圖", see, &[], true).unwrap();
         let got = h.join().unwrap();
-        assert!(got[0].starts_with("post /chat/attachments"), "{}", got[0]);
+        assert!(
+            got[0].starts_with("post /api/chat/attachments "),
+            "{}",
+            got[0]
+        );
         assert!(got[0].contains("multipart/form-data; boundary=nook-"));
         assert!(got[0].contains("name=\"file\"; filename=\"image.png\""));
         let body = got[1].split_whitespace().collect::<String>();
@@ -155,7 +159,12 @@ mod tests {
         assert_eq!(c.send_picture(PNG).unwrap_err().to_string(), why);
         assert_eq!(c.picture(7).unwrap(), None);
         assert_eq!(c.picture(8).unwrap().as_deref(), Some(PNG));
-        h.join().unwrap();
+        let got = h.join().unwrap();
+        assert!(
+            got[1].starts_with("get /api/chat/attachments/7 "),
+            "{}",
+            got[1]
+        );
     }
 
     #[test]

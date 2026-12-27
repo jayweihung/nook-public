@@ -169,6 +169,8 @@
   #back .i { width: 14px; height: 14px; }
   /* 最下面：整本讀到哪。看起來是細細一條，可以點的有 20px 高；填滿的那段用 --p（reader.js 的 showPct） */
   footer { display: flex; align-items: center; gap: 10px; min-height: 28px; padding: 0 16px; background: var(--bg); }
+  body.lift footer > * { visibility: hidden; }
+  body.lift:has(#pdf:not([hidden])) footer { background: var(--panel); }
   #pct { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; min-width: 2.8em; text-align: right; }
   #seek { flex: 1; min-width: 0; height: 20px; margin: 0; background: none; cursor: pointer; -webkit-appearance: none; appearance: none; }
   #seek::-webkit-slider-runnable-track { height: 3px; border-radius: 2px; background: linear-gradient(to right, var(--accent) var(--p, 0%), var(--line) var(--p, 0%)); }

@@ -23,6 +23,8 @@ use crate::{ui, Root};
 const ROW_H: f32 = 60.;
 const SIDE_W: f32 = 380.;
 const WIDE: f32 = 860.;
+/// 詳情那張卡的邊
+const PAD: f32 = 20.;
 /// 捲動區左右多出的，滑過去的底色往外多一點
 const BLEED: f32 = 8.;
 impl Root {
@@ -464,18 +466,11 @@ impl Root {
         let lines: Vec<Div> = (i.lines.iter().enumerate())
             .map(|(k, l)| self.words_line(("word-line", k), l, true, t, cx))
             .collect();
-        let more: Vec<Div> = (i.examples.iter())
-            .map(|e| {
-                (div().flex().flex_col().gap(px(2.)))
-                    .child(
-                        div()
-                            .text_size(tx(15.))
-                            .line_height(tx(23.))
-                            .child(e.en.clone()),
-                    )
-                    .children(e.zh.clone().map(|z| small(z, t).text_size(tx(13.))))
-            })
+        // 編號接著上面的：鈕的 id 不能一樣
+        let more: Vec<Div> = (i.more().iter().enumerate())
+            .map(|(k, l)| self.words_line(("word-line", i.lines.len() + k), l, true, t, cx))
             .collect();
+        let pic = self.words_pic(i, SIDE_W - PAD * 2., false, t, cx);
         let sure = self.words.sure == Some(id);
         let off = i.retired();
         let foot = div()
@@ -522,17 +517,19 @@ impl Root {
             .id("word-item")
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(20.))
+            .p(px(PAD))
             .flex()
             .flex_col()
             .gap(px(16.))
             .child(head)
             .children(say_err)
             .child(mean)
+            .children(pic)
             .children(lines)
             .when(!more.is_empty(), |d| {
-                d.child(small("字典的例句", t)).children(more)
+                d.child(small("例句", t)).children(more)
             })
+            .when(i.writing(), |d| d.child(small(say::WRITING, t)))
             .child(foot)
             .into_any_element()
     }
@@ -547,6 +544,8 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Div {
         let to = (l.video_id.clone()).filter(|_| go).map(|v| (v, l.start_ms));
+        // 下面那排是空的就不留
+        let from = l.clip().is_some() || to.is_some() || l.source().is_some();
         div()
             .flex()
             .flex_col()
@@ -558,7 +557,7 @@ impl Root {
                     .child(sentence(&l.text, l.at(), t)),
             )
             .children((l.zh.clone()).map(|z| small(z, t).text_size(tx(13.5))))
-            .child(
+            .children(from.then(|| {
                 div()
                     .flex()
                     .flex_wrap()
@@ -575,8 +574,8 @@ impl Root {
                                 r.open_media_at(v.clone(), ms, window, cx)
                             }))
                     }))
-                    .children(l.place().map(|p| small(p, t))),
-            )
+                    .children(l.source().map(|p| small(p, t)))
+            }))
     }
 }
 

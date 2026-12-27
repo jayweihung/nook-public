@@ -128,7 +128,7 @@ pub fn figure(key: i64, w: u32, h: u32) -> Option<Vec<u8>> {
 fn lines(chat: &[Line]) -> Value {
     chat.iter()
         .map(|l| {
-            let x = json!({ "id": l.id, "ids": l.ids, "mine": !l.hers(), "body": l.body, "sources": l.sources, "moods": l.moods,
+            let x = json!({ "id": l.id, "ids": l.ids, "mine": !l.hers() && !l.result(), "result": l.result().then(|| l.result_head()), "body": l.body, "sources": l.sources, "moods": l.moods,
             "pictures": l.pictures.iter().map(|p| p.id).collect::<Vec<_>>() });
             with_fig(x, l.figure.as_ref())
         })
@@ -464,7 +464,7 @@ pub fn finish(job: i64) -> Value {
     };
     match api.chat(now_topic().as_deref()) {
         Ok(c) => {
-            let last = c.chat.last().filter(|l| l.hers());
+            let last = natasha::last_said(&c.chat).filter(|l| l.hers());
             let say =
                 last.map_or_else(|| feed(&tail, &[], true), |l| feed(&l.body, &l.moods, true));
             *speech() = None;

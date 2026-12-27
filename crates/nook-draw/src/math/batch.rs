@@ -346,17 +346,17 @@ impl Panel for Batch {
                 lines: vec![
                     line(
                         "一步看幾個 token",
-                        format!("{}×{}＝{}", self.b, self.t, self.b * self.t),
+                        format!("{}×{}＝{}", self.b, self.t, commas(self.b * self.t)),
                         Tone::Good,
                     ),
                     line(
                         "資料切得出幾窗",
-                        format!("{DATA} 個 token → {} 窗", self.windows()),
+                        format!("{} 個 token → {} 窗", commas(DATA), commas(self.windows())),
                         Tone::Plain,
                     ),
                     line(
                         "走完一輪要幾步",
-                        format!("{} 步（不滿一批的丟掉）", self.steps()),
+                        format!("{} 步（不滿一批的丟掉）", commas(self.steps())),
                         Tone::Good,
                     ),
                 ],
@@ -483,8 +483,8 @@ impl Panel for Batch {
                 self.b,
                 self.t,
                 self.stride,
-                self.b * self.t,
-                self.steps()
+                commas(self.b * self.t),
+                commas(self.steps())
             ),
             format!(
                 "一步裡看的是「{}」；上一步的梯度{}",
@@ -511,7 +511,7 @@ mod tests {
         let p = m.parts();
         assert_eq!(p[1].lines[0].value, "4×8＝32");
         // (1003854 - 9) / 8 + 1 = 125481 窗
-        assert_eq!(p[1].lines[2].value, "31370 步（不滿一批的丟掉）");
+        assert_eq!(p[1].lines[2].value, "31,370 步（不滿一批的丟掉）");
     }
 
     #[test]

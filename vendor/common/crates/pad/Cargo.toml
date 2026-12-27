@@ -1,0 +1,23 @@
+[package]
+name = "common-pad"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "手寫板：筆劃、橡皮擦、她圈和寫的、匯出給模型看的圖、LaTeX 排成線條；不連網、不寫檔、不寫 log"
+
+[dependencies]
+qt-chart = { path = "../chart", package = "common-chart" }
+# LaTeX 排版（nook-core 的 Wiki 公式也走這裡）：MIT、純 Rust、不連網；只用解析＋排版＋KaTeX 字型
+ratex-parser = { version = "=0.1.16", default-features = false }
+ratex-layout = { version = "=0.1.16", default-features = false }
+ratex-types = "=0.1.16"
+ratex-font = "=0.1.16"
+ratex-katex-fonts = "=0.1.16"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny-skia = "=0.11.4"
+ttf-parser = "=0.25.1"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

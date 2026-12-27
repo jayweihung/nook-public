@@ -10,7 +10,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable, Sizable};
+use gpui_kit::component::{Disableable, IconName, Sizable};
 use gpui_kit::{
     div, prelude::*, rgb, AnyElement, Context, Focusable, FontWeight, ImageSource, MouseButton,
     ScrollHandle, Window,
@@ -239,7 +239,8 @@ impl Root {
         };
         (s.hand_rec, s.hand_hearing, s.hand.note) = (None, false, None);
         s.hand_hears = next_hear();
-        (s.wait, s.hush, s.resume) = (false, false, false);
+        // 按住說話問的也會走到這裡：為了那句停下來的課（resume）照樣等答完接著講
+        (s.wait, s.hush) = (false, false);
         (self.classroom.speaker).get_or_insert_with(|| crate::voice::speaker(api));
     }
 
@@ -253,8 +254,10 @@ impl Root {
             self.hand_unread();
             self.seat_quiet();
         }
-        if stop {
-            self.lecture_yield(cx);
+        // 不是為了問話才停的：不自己接著講
+        if stop && self.classroom.seat.as_ref().is_some_and(|s| s.lecturing()) {
+            self.lecture_hold(cx);
+            self.lecture_stay();
         }
     }
 
@@ -266,13 +269,11 @@ impl Root {
         }
     }
 
-    /// 一直聊：講到一半回答他，答案整段念完了（按停的、念不出來的不算）
+    /// 老師的答案整段念完了（按停的、沒念的、念不出來的不算）
     pub(crate) fn hand_told(&self) -> bool {
-        self.classroom.mute.is_none()
-            && self.classroom.seat.as_ref().is_some_and(|s| {
-                let done = s.answer_on && !s.answering && !s.hand.asking;
-                s.resume && s.paused && !s.wait && done
-            })
+        let done = |s: &Seat| s.answer_on && !s.answering && !s.hand.asking;
+        let voiced = self.classroom.mute.is_none() && self.answer_voice();
+        voiced && self.classroom.seat.as_ref().is_some_and(done)
     }
 
     /// 要問的一題（輸入框、說的、延伸問題、再送一次都走這裡）；回有沒有收下。
@@ -774,9 +775,21 @@ impl Root {
             let fig = (a.figure.as_ref()).and_then(|f| s.hand_figs.view(a.id, f, w, pin, t, cx));
             d = d.child(ask_card(i, last, a, fig, said, follow, t, window, cx));
         }
-        // 念完了要再聽：在這裡從頭念；正在念的那一排在下面老師旁邊
-        if !s.answering {
+        // 念完了要再聽：只留一顆，播放那一排（和語速）只有下面老師旁邊那一條
+        if self.classroom.mute.is_some() && !s.answering {
             d = d.children(self.answer_bar(s, t, cx));
+        } else if !s.answering && !s.answer.is_empty() && self.answer_voice() {
+            d = d.child(
+                div().flex().child(
+                    Button::new("hand-again")
+                        .small()
+                        .outline()
+                        .icon(IconName::Play)
+                        .label("再聽一次")
+                        .tooltip("把這個回答從頭再念一次")
+                        .on_click(cx.listener(|r, _, _, cx| r.answer_seek(0, cx))),
+                ),
+            );
         }
         // 最新答完的那題有延伸問題：點了直接問
         let follow = h.asks.last().map(|a| a.follow()).unwrap_or_default();

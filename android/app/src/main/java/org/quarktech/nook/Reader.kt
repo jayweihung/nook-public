@@ -3,7 +3,12 @@ package org.quarktech.nook
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.AssetManager
+import android.graphics.Rect
 import android.util.Log
+import android.view.ActionMode
+import android.view.Menu
+import android.view.MenuItem
+import android.view.View
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -41,7 +46,7 @@ object Reader {
         val loader = WebViewAssetLoader.Builder()
             .addPathHandler("/", WebViewAssetLoader.PathHandler { path -> asset(assets, path) })
             .build()
-        return WebView(ctx).apply {
+        return Page(ctx).apply {
             settings.apply {
                 javaScriptEnabled = true
                 allowFileAccess = false
@@ -83,6 +88,22 @@ object Reader {
                     else Log.w(TAG, "丟掉不是閱讀器主頁送的訊息")
                 }
             } else Log.w(TAG, "這台的 WebView 沒有 addWebMessageListener：進度、劃線存不回去")
+        }
+    }
+
+    /** 選字只留頁面自己那排（顏色、筆記、講解、複製）：系統那排清空，選取和兩端的把手照舊。寫筆記的框照樣要能貼上 */
+    private class Page(ctx: Context) : WebView(ctx) {
+        override fun startActionMode(cb: ActionMode.Callback, type: Int): ActionMode? {
+            if (hitTestResult.type == HitTestResult.EDIT_TEXT_TYPE) return super.startActionMode(cb, type)
+            return super.startActionMode(object : ActionMode.Callback2() {
+                override fun onCreateActionMode(m: ActionMode, menu: Menu) = cb.onCreateActionMode(m, menu).also { menu.clear() }
+                override fun onPrepareActionMode(m: ActionMode, menu: Menu) = cb.onPrepareActionMode(m, menu).also { menu.clear() }
+                override fun onActionItemClicked(m: ActionMode, i: MenuItem) = cb.onActionItemClicked(m, i)
+                override fun onDestroyActionMode(m: ActionMode) = cb.onDestroyActionMode(m)
+                override fun onGetContentRect(m: ActionMode, v: View, r: Rect) {
+                    if (cb is ActionMode.Callback2) cb.onGetContentRect(m, v, r) else super.onGetContentRect(m, v, r)
+                }
+            }, type)
         }
     }
 

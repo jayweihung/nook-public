@@ -101,6 +101,14 @@ pub(crate) struct LocalNatasha {
 }
 
 impl LocalNatasha {
+    /// 有問答（只在記憶體裡）、在回、在念，或有沒送成的那題
+    pub(crate) fn half(&self) -> bool {
+        !self.turns.is_empty()
+            || self.job.is_some()
+            || self.reading.is_some()
+            || self.unsent.is_some()
+    }
+
     fn new(wiki: Entity<LocalWiki>, cx: &mut Context<Self>) -> Self {
         let _quit = cx.on_app_quit(|me: &mut Self, _| {
             me.job = None;
@@ -635,5 +643,30 @@ impl Root {
             .get_or_insert_with(|| cx.new(|cx| LocalNatasha::new(wiki, cx)))
             .clone();
         div().flex_1().min_h_0().child(v).into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swap::tests::{root, what};
+
+    /// 問答只在記憶體裡：答完了、切到哪一頁都不自己重開
+    #[gpui_kit::test]
+    fn answers_only_in_memory_keep_it_open(cx: &mut gpui_kit::TestAppContext) {
+        let (r, cx) = root(cx);
+        let ask = r.update(cx, |r, cx| {
+            let _ = r.local_ask(cx);
+            r.local.ask.clone().unwrap()
+        });
+        assert_eq!(what(&r, cx), None, "還沒問");
+        ask.update(cx, |a, _| {
+            a.turns.push(Turn {
+                ask: "這頁在講什麼".into(),
+                picked: None,
+                said: None,
+            })
+        });
+        assert_eq!(what(&r, cx), Some("這台的 Natasha 有問答"));
     }
 }

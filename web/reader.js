@@ -126,7 +126,13 @@ function paint(list) {
   }
   repaint();
 }
-window.nook = Object.freeze({ paint, links, bookmarks, look, explain: explainPick });
+// 手機把整頁往上移、讓選的那段露在 Natasha 上面：頁尾的進度條先收起來。回選的那段在哪（上緣、下緣）和頁尾那條的底色 r、g、b
+function lift(on) {
+  document.body.classList.toggle("lift", on === true);
+  const rgb = getComputedStyle($("foot")).backgroundColor.match(/[\d.]+/g) || [0, 0, 0];
+  return pickRect && [pickRect.top, pickRect.bottom, ...rgb.slice(0, 3).map(Number)];
+}
+window.nook = Object.freeze({ paint, links, bookmarks, look, explain: explainPick, lift });
 
 // ---- 書籤和這本的筆記側欄（#523 第 2 步；位置、標籤跟網頁版 bookmarkSpot 一樣，存在後端由 Rust 送） ----
 // here：現在這一頁（PDF {page}、EPUB 頁首 {cfi, pct}）；bms：Rust 給的整份書籤。按了書籤鈕先鎖住，等 Rust 交回清單才放開
@@ -364,6 +370,7 @@ function drawSide() {
     li.textContent = { highlight: "這本還沒有劃線", note: "這本還沒有筆記", bookmark: "這本還沒有書籤（按書籤鈕或 B 加）" }[sideTab];
     list.append(li);
   }
+  tellTyping();
 }
 
 // ---- 改刪劃線（#533，照網頁版 TextSelectionPopover 的改色、筆記、刪除）：先改畫面再送，Rust 存好畫上後端那筆，沒存到畫回原本的 ----
@@ -425,7 +432,7 @@ function editBox(h) {
   const ta = document.createElement("textarea");
   ta.rows = 3;
   ta.placeholder = "筆記（留空就是只劃線）";
-  ta.value = h.note || "";
+  ta.value = ta.defaultValue = h.note || "";
   const ok = document.createElement("button");
   ok.textContent = "存";
   const no = document.createElement("button");
@@ -982,11 +989,13 @@ function showBar(p, rect) {
   $("hlform").hidden = !$("hltext").value; // 有筆記的點開就看得到
   $("hlbar").hidden = false;
   placeBar();
+  tellTyping();
 }
 function placeBar() {
   const bar = $("hlbar");
   const m = document.querySelector("main").getBoundingClientRect();
-  let top = pickRect.bottom - m.top + 8;
+  // 手機選字，兩端的把手垂在字下面：讓開，才不會蓋住顏色那幾顆
+  let top = pickRect.bottom - m.top + (pick.edit || !matchMedia("(hover: none)").matches ? 8 : 36);
   if (top + bar.offsetHeight > m.height) top = pickRect.top - m.top - bar.offsetHeight - 8;
   // 手機鍵盤出來畫面變矮，選的那段可能已經在鍵盤下面：工具列照樣留在看得到的地方
   bar.style.top = Math.max(4, Math.min(top, m.height - bar.offsetHeight - 4)) + "px";
@@ -995,7 +1004,17 @@ function placeBar() {
 function hideBar() {
   pick = null;
   $("hlbar").hidden = true;
+  tellTyping();
 }
+// 筆記框有打了還沒存的字：跟 App 說一聲（只說有沒有），電腦版這時不自己重開成新版。變了才送
+let typing = false;
+function tellTyping() {
+  const bar = pick && !$("hlform").hidden && $("hltext").value.trim() !== ((pick.edit && pick.edit.note) || "");
+  const box = document.querySelector("li.edit textarea");
+  const now = !!bar || (!!box && box.value !== box.defaultValue);
+  if (now !== typing) send({ kind: "typing", on: (typing = now) });
+}
+document.addEventListener("input", tellTyping);
 // 畫面自己動了（換大小、重排）：正在寫筆記就留著，手機一叫出鍵盤書頁就會變矮
 function moveBar() {
   if (pick && document.activeElement === $("hltext")) placeBar();

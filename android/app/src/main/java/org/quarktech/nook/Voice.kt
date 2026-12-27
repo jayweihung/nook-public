@@ -19,8 +19,6 @@ internal const val MIC_FIRST = "允許用麥克風後，再問一句或按「一
 internal const val UNREAD = "剛剛先停了，這則沒有念；要聽按「再念一次」"
 /** 問老師的是上一張，聽寫回來前翻走了 */
 internal const val MOVED = "翻到別張了，剛剛那句沒送"
-/** 一直聊：老師答完多久沒人說話就接著講課（同電腦版 GO_ON） */
-internal const val GO_ON_MS = 4000L
 
 internal fun note(s: String, e: Exception?) { if (e == null) Log.i("nook", s) else Log.w("nook", s, e) }
 

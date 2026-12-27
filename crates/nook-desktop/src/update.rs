@@ -7,7 +7,7 @@ use std::process::Command;
 use crate::settings::BUILD;
 
 /// 這支在哪個 .app 裡；`cargo run` 和 Windows 的沒有
-fn bundle() -> Option<PathBuf> {
+pub fn bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let app = exe.ancestors().nth(3)?;
     (app.extension()? == "app").then(|| app.to_path_buf())
@@ -34,7 +34,10 @@ fn installed(app: &Path) -> Option<u64> {
         let s = String::from_utf8(o.stdout).ok()?.trim().to_owned();
         o.status.success().then_some(s)
     };
-    (read("CFBundleIdentifier")? == "org.quarktech.nook").then_some(())?;
+    let id = read("CFBundleIdentifier")?;
+    // 測試版打包成另一個 id：`open` 才不會叫到正式裝的那份
+    let test = cfg!(debug_assertions) && id == "org.quarktech.nook.dev";
+    (id == "org.quarktech.nook" || test).then_some(())?;
     read("CFBundleVersion")?.parse().ok()
 }
 

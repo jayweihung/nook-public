@@ -79,6 +79,8 @@ pub(crate) struct Chip {
     /// 波形下面空出來的那塊（上一幀量的）：夠高才寫「看哪裡」
     room: Rc<Cell<Bounds<Pixels>>>,
     drag: Option<Drag>,
+    /// 開著的波形他自己排過（勾的訊號、進位、書籤），還沒存成視圖
+    own: bool,
     /// 背景正在算一次；算的時候又動了就記 dirty，算完再算一次
     busy: bool,
     dirty: bool,
@@ -93,7 +95,7 @@ pub(crate) struct Chip {
     /// 自己寫 Verilog 跟標準答案比（#1194）
     write: write::Panel,
     /// 一顆晶片的旅程（#1148）
-    jr: journey::Panel,
+    pub(crate) jr: journey::Panel,
     /// 模擬結果、範例的檔在快取裡叫 wave.fst 這種名字：記下好認的標題（adder · Icarus · 12/19 21:43）
     titles: HashMap<PathBuf, SharedString>,
     /// 打開後要指到哪裡：原始碼亮哪一行（主控台點錯誤）、波形的哪一刻和哪條訊號（原始碼點訊號名、
@@ -393,7 +395,9 @@ impl Root {
             multiple: false,
             prompt: Some("開檔".into()),
         });
+        let doing = crate::swap::doing();
         cx.spawn(async move |this, cx| {
+            let _doing = doing;
             let Ok(Ok(Some(paths))) = got.await else {
                 return;
             };
@@ -402,6 +406,33 @@ impl Root {
             }
         })
         .detach();
+    }
+
+    /// 開著這台的檔、在讀檔、在改數值、在寫、在答動手題，或在十二站那頁（重開回不去）（swap.rs）
+    pub(crate) fn chip_half(&self) -> bool {
+        let c = &self.chip;
+        self.chip_local().is_some()
+            || c.loading
+            || c.sweep.on
+            || c.write.on
+            || c.jr.open
+            || c.jr.drill_on
+    }
+
+    /// 切到別頁也還在、重開就沒了的：波形排過、撥過開關或旋鈕、擺過元件、在等模擬或比對、答案沒送成（swap.rs）
+    pub(crate) fn chip_kept(&self) -> bool {
+        let c = &self.chip;
+        // 觸發、翻譯不在視圖裡，設了就算
+        let set =
+            matches!(&c.cur, Some(Doc::Wave(o)) if !o.trigs.is_empty() || o.dec.proto.is_some());
+        c.own
+            || set
+            || c.board.play.now.as_ref().is_some_and(|p| p.half())
+            || c.sweep.now.as_ref().is_some_and(|s| s.1.touched())
+            || c.write.now.as_ref().is_some_and(|w| w.busy())
+            || c.jr.place.is_some()
+            || c.jr.unsent()
+            || c.sim.waits()
     }
 
     /// 開著的檔
@@ -560,6 +591,7 @@ impl Root {
                 c.files.retain(|f| *f != path);
                 c.files.insert(0, path);
                 c.drag = None;
+                c.own = false;
                 c.dirty = true;
                 c.about = false;
                 c.sweep.on = false;
@@ -585,6 +617,7 @@ impl Root {
             None => {
                 self.chip.cur = None;
                 self.chip.drag = None;
+                self.chip.own = false;
                 cx.notify();
             }
         }
@@ -604,7 +637,7 @@ impl Root {
             }
             None => o.picked.push(id),
         }
-        self.chip_changed(cx);
+        self.chip_owned(cx);
     }
 
     /// 點模組那行：全勾了就全部取消，不然把沒勾的補上（照樹的順序接在後面）
@@ -626,6 +659,12 @@ impl Root {
                 }
             }
         }
+        self.chip_owned(cx);
+    }
+
+    /// 他自己動了波形怎麼排：存成視圖之前只在這裡
+    fn chip_owned(&mut self, cx: &mut Context<Self>) {
+        self.chip.own = true;
         self.chip_changed(cx);
     }
 
@@ -718,6 +757,7 @@ impl Root {
             return;
         }
         let at = o.sel.and_then(|s| o.picked.iter().position(|&p| p == s));
+        let mut moved = false;
         match (at, shift) {
             (Some(i), true) => {
                 let j = if down {
@@ -726,6 +766,7 @@ impl Root {
                     i.saturating_sub(1)
                 };
                 o.picked.swap(i, j);
+                moved = i != j;
             }
             (Some(i), false) => {
                 let j = if down {
@@ -738,6 +779,7 @@ impl Root {
             (None, _) => o.sel = Some(o.picked[o.top.min(n - 1)]),
         }
         o.reveal(fit);
+        self.chip.own |= moved;
         self.chip_changed(cx);
     }
 
@@ -754,7 +796,7 @@ impl Root {
         for i in ids {
             o.radix.insert(i, next);
         }
-        self.chip_changed(cx);
+        self.chip_owned(cx);
     }
 
     /// 書籤：游標那裡沒有就加一個，有就拿掉
@@ -773,7 +815,7 @@ impl Root {
             }
             Err(i) => o.marks.insert(i, t),
         }
-        self.chip_changed(cx);
+        self.chip_owned(cx);
     }
 
     /// 縮放鍵：波形以游標（沒有就畫面中間）為中心，版圖、電路圖以畫面中間
@@ -921,7 +963,7 @@ impl Root {
                 };
                 let Some(s) = o.sel.take() else { return };
                 o.picked.retain(|&p| p != s);
-                self.chip_changed(cx);
+                self.chip_owned(cx);
             }
             // 版圖收尺規、電路圖取消選的網路、元件、示波器收游標
             "escape" if !wave => {
@@ -2063,6 +2105,7 @@ impl Root {
                 let s = o.picked.remove(from);
                 o.picked.insert(to, s);
                 o.sel = Some(s);
+                self.chip.own = true;
             }
             (Doc::Wave(o), Start::Wave(win)) => {
                 o.win = cw::pan(
@@ -2086,5 +2129,161 @@ impl Root {
             _ => return,
         }
         self.chip_changed(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swap::tests::{offline, root, what};
+
+    const VCD: &str = "$timescale 1ns $end
+$scope module top $end
+$var wire 1 ! clk $end
+$var wire 8 \" data [7:0] $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b00000000 \"
+#10
+1!
+b00001111 \"
+#20
+0!
+";
+
+    /// 波形自己排過、設了觸發或翻譯：切到別頁也不自己重開；換檔就不算，沒存成也還算
+    #[gpui_kit::test]
+    fn own_wave_view_keeps_it_open(cx: &mut gpui_kit::TestAppContext) {
+        let (r, cx) = root(cx);
+        offline(&r, cx);
+        let dir = std::env::temp_dir().join(format!("nook-own-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.vcd");
+        std::fs::write(&file, VCD).unwrap();
+        let open = |cx: &mut gpui_kit::VisualTestContext| {
+            r.update(cx, |r, cx| r.chip_open(file.clone(), cx));
+            cx.run_until_parked();
+            assert_eq!(what(&r, cx), None, "剛開");
+        };
+        let kept = Some("晶片頁有還沒存的");
+        type Do = fn(&mut Root, &mut Context<Root>);
+        let acts: [Do; 7] = [
+            |r, cx| {
+                let id = r.chip.wave_mut().unwrap().tree[0].signals[0].id;
+                r.chip_toggle(id, cx)
+            },
+            |r, cx| r.chip_toggle_module(0, cx),
+            |r, cx| {
+                let o = r.chip.wave_mut().unwrap();
+                o.sel = o.picked.first().copied();
+                r.chip_sel_step(true, true, cx)
+            },
+            |r, cx| {
+                let o = r.chip.wave_mut().unwrap();
+                o.sel = o.picked.first().copied();
+                r.chip_radix(cx)
+            },
+            |r, cx| {
+                r.chip.wave_mut().unwrap().cursor = Some(10);
+                r.chip_mark(cx)
+            },
+            |r, _| {
+                let o = r.chip.wave_mut().unwrap();
+                let sig = o.picked[0];
+                o.trigs.push(cw::Trig {
+                    sig,
+                    radix: Radix::Hex,
+                    cond: cw::Cond::Rise,
+                })
+            },
+            |r, _| r.chip.wave_mut().unwrap().dec.proto = Some(0),
+        ];
+        for (i, act) in acts.into_iter().enumerate() {
+            open(cx);
+            r.update(cx, act);
+            assert_eq!(what(&r, cx), kept, "{i}");
+        }
+        open(cx);
+        r.update(cx, |r, cx| {
+            r.chip.sim.waves.insert("a".into(), file.clone());
+            r.chip.own = true;
+            r.sim_save_view(cx);
+            assert!(!r.chip.own, "送出去了");
+        });
+        cx.run_until_parked();
+        assert_eq!(what(&r, cx), kept, "沒存成");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 撥過的開關、旋鈕，擺過的元件，在等的模擬、比對：切到別頁也不自己重開
+    #[gpui_kit::test]
+    fn own_chip_work_keeps_it_open(cx: &mut gpui_kit::TestAppContext) {
+        let (r, cx) = root(cx);
+        let kept = Some("晶片頁有還沒存的");
+        let mut chip = |f: &dyn Fn(&mut Chip), want, why: &str| {
+            r.update(cx, |r, _| f(&mut r.chip));
+            assert_eq!(what(&r, cx), want, "{why}");
+        };
+        chip(
+            &|c| {
+                let spec = serde_json::json!({"design": "counter", "step": 2, "inputs": [
+                    {"sig": "Top.en", "name": "允許 en", "width": 1, "init": 0}]});
+                let spec = serde_json::from_value(spec).unwrap();
+                c.board.play.now = Some(nook_core::play::Play::new("counter", spec));
+            },
+            None,
+            "還沒撥",
+        );
+        chip(
+            &|c| c.board.play.now.as_mut().unwrap().flip(0, 0, 7),
+            kept,
+            "撥過開關",
+        );
+        chip(&|c| c.board.play.now = None, None, "關掉");
+        chip(
+            &|c| {
+                let run = |i: usize| {
+                    serde_json::json!({"at": [i], "t": [0, 1], "signals": [
+                    {"name": "Y", "input": false, "v": [1.8, 0]}],
+                    "measure": {"delay_fall_ps": 20}, "marks": []})
+                };
+                let v = serde_json::json!({"cell": "inv", "vdd": 1.8, "corner": "tt", "temp_c": 27,
+                    "knobs": [{"key": "load_ff", "name": "負載", "unit": "fF", "values": [1, 5], "start": 0}],
+                    "runs": [run(0), run(1)]});
+                let s = nook_core::sweep::Sweep::new(serde_json::from_value(v).unwrap());
+                c.sweep.now = Some(("inv".into(), s.unwrap()));
+            },
+            None,
+            "還沒撥",
+        );
+        chip(
+            &|c| assert!(c.sweep.now.as_mut().unwrap().1.set(0, 1)),
+            kept,
+            "撥過旋鈕",
+        );
+        chip(&|c| c.sweep.now.as_mut().unwrap().1.reset(), None, "撥回去");
+        chip(
+            &|c| c.jr.place = Some(nook_draw::play::Placing::lesson()),
+            kept,
+            "擺過元件",
+        );
+        chip(&|c| c.jr.place = None, None, "收掉");
+        chip(
+            &|c| {
+                let spec = serde_json::json!({"design": "m", "module": "m", "ports": [
+                    {"name": "y", "dir": "out", "width": 1}], "stub": "module m(output y);\nendmodule\n"});
+                let spec = serde_json::from_value(spec).unwrap();
+                let mut w = nook_core::write::Write::new("m", spec, None);
+                assert!(w.send());
+                c.write.now = Some(w);
+            },
+            kept,
+            "在比對",
+        );
+        chip(&|c| c.write.now = None, None, "比完");
+        chip(&|c| c.sim.wait(true), kept, "在等模擬");
+        chip(&|c| c.sim.wait(false), None, "回來了");
     }
 }

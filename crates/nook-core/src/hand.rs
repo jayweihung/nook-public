@@ -241,7 +241,9 @@ pub fn slide_text(seat: &Seat) -> String {
                 .enumerate()
                 .map(|(k, c)| format!("({}) {c}", k + 1)),
         );
-        parts.extend(q.why.clone());
+        // 選了之後講解那幾格就有為什麼，不寫兩次
+        let told = |w: &&String| s.blocks.iter().any(|b| b.text == **w);
+        parts.extend(q.why.as_ref().filter(|w| !told(w)).cloned());
     }
     parts.extend(s.bullets.iter().cloned());
     let all = parts
@@ -916,7 +918,7 @@ mod tests {
         assert_eq!(slide_key(Some(1), &emo), format!("1:{}", "😀".repeat(31)));
         assert_eq!(
             slide_text(&seat(s)),
-            "火候\n（還沒作答，不要說破答案）\n是什麼：控制熱\n答案\n(1) 甲\n(2) 乙\n因為\n要點一"
+            "火候\n（還沒作答，不要說破答案）\n老師正講到這句：控制熱\n是什麼：控制熱\n答案\n(1) 甲\n(2) 乙\n因為\n要點一"
         );
         assert_eq!(slide_text(&Seat::default()), "");
     }

@@ -350,6 +350,10 @@ class NookActivity : Activity() {
     private var natTallSet
         get() = natPrefs.getFloat("tall", SHEET).coerceIn(natLow, SHEET_MAX)
         set(v) = natPrefs.edit().putFloat("tall", v).apply()
+    /** 他按過「放到旁邊」：下次打開她就直接在旁邊，重開 App 也記得；按「浮在下面」才改回來。放不下時照樣浮著 */
+    private var natAside
+        get() = natPrefs.getBoolean("aside", false)
+        set(v) = natPrefs.edit().putBoolean("aside", v).apply()
     private val natPrefs by lazy { getSharedPreferences("natasha", MODE_PRIVATE) }
     /** 她下面那頁（[webPage]）：她變高變矮，頁尾跟著空 */
     internal var natUnder: View? = null
@@ -421,8 +425,6 @@ class NookActivity : Activity() {
     private val chatCalls by lazy { if (Build.VERSION.SDK_INT < 31) null else AudioManager.OnModeChangedListener { if (talk == null && it != AudioManager.MODE_NORMAL && SystemClock.uptimeMillis() - chatPausedAt > 1000) chatCalled = true } }
     /** 他說了「等一下」：咳嗽、聽不出字也不接著念，他下一句（說、打字、按鈕問）或按繼續才出聲 */
     private var natStay = false
-    /** 跟老師聊：答完、沒人說話，從什麼時候起（0 是沒有）；滿 4 秒接著講課 */
-    private var chatRest = 0L
     /** 他開口了，她先停著（是一句話還是咳嗽，聽寫回來由核心說）；還有在聽寫的 */
     private val chatHeld get() = NativeNook.chatTurn() and 1 != 0
     private val chatWait get() = NativeNook.chatTurn() and 2 != 0
@@ -711,8 +713,8 @@ class NookActivity : Activity() {
     /** 重建回來的：分頁照存的，不因為服務還在播就跳到影音 */
     private var keepTab = false
     private var web: WebView? = null
-    /** 書頁上最後摸到哪（px）：按工具列的「講解」就是選的字旁邊 */
-    private var webAt = 0f
+    /** 書頁往上移時，下面空出來那塊的底色（跟書頁一樣） */
+    private var webTail = Color.TRANSPARENT
     /** Natasha 浮著會蓋住選的那段時，書頁往上移多少；收起她、翻頁就回來 */
     private var webUp = 0f
     /** 退出全螢幕書頁變小也會回報位置，不是翻頁：移上去後到這時候、又沒摸過書頁的回報不歸零 */
@@ -2579,13 +2581,13 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         }
         val w = web ?: Reader.create(this@NookActivity, look.getString("js"), ::readerGone) { onPage(it) }.also {
             web = it; it.loadUrl(bookUrl) // 書開好時人在 Wiki、Natasha：這時才建，現在載
-            it.setOnTouchListener { _, e -> webAt = e.y; webHold = 0; false }
+            it.setOnTouchListener { _, _ -> webHold = 0; false }
         }
         (w.parent as? ViewGroup)?.removeView(w)
-        if (!natSheet) webUp = 0f
+        if (!natSheet && webUp > 0) webDown()
         w.translationY = -webUp
         // 外面這層把往上移的書頁切在標題列下面
-        addView(FrameLayout(context).apply { addView(w) }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        addView(FrameLayout(context).apply { setBackgroundColor(webTail); addView(w) }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
     }
 
     // ---- Natasha（第 5 步）：對話串、她邊寫邊念、按住說話、插話 ----
@@ -2710,7 +2712,8 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     internal fun natGo() {
         if (tab == 4) return
         if (natW == 0 && !natSheet) {
-            if (natFits()) { natSheet = true; natSheetAt = natPlace() } else if (!natBeside()) return goTab(4)
+            if (natAside && canDock) natDock = true
+            else if (natFits()) { natSheet = true; natSheetAt = natPlace() } else if (!natBeside()) return goTab(4)
         }
         readFull = false
         render(); natOpen()
@@ -2926,6 +2929,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         val t = JSONObject(NativeNook.natashaTopic(natHere()))
         if (str(t, "topic") == natTopic) { if (str(t, "hint") != natHint) natFill(); return }
         natLines = null; natTail = null; natUnsent = null; natLoad = 0; natEpoch++ // 還在拿的舊那串、沒送出的那句丟掉（同電腦版）
+        natTopic = str(t, "topic"); natLabel = t.optString("label", "一般") // 內容還在拿，是哪一串先換：[opening] 馬上要看
         natStray = true; natBarTick()
         natOpen()
     }
@@ -3054,6 +3058,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         natStay = false // 新的一句就不等了（審查 4453194）
         natHush()
         talkTo(false) // 上課時在旁邊問她：老師先停
+        teacher.askedNatasha() // 她答完念完，課自己接著講
         if (notes == null) hot.still() // 整理重點不念出來，影片照播
         natNotes = notes
         val seq = natSeq
@@ -3161,7 +3166,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         if (isDestroyed) return
         fun size(s: String) = s.toByteArray().size
         val wait = natWait?.takeIf { it.isShown }?.text ?: ""
-        val old = natLines?.let { a -> (a.length() - 1 downTo 0).map(a::getJSONObject).firstOrNull { !it.optBoolean("mine") } }?.optString("body") ?: ""
+        val old = natLastHers()?.let { natLines?.optJSONObject(it) }?.optString("body") ?: ""
         val (at, all) = natTail?.let { it.shown to size(it.body) } ?: if (natPartial.isNotEmpty()) natShown to size(natPartial) else if (natJob >= 0 || natAsking) 0 to 0 else size(old).let { it to it }
         val her = if (!natSpeaker.isInitialized()) "0/0 聲音等=0" else "${speaker.now}/${natScript.size} 聲音等=${speaker.prep}"
         val now = listOf("她 字=$at/$all 念=$her 等=$wait 註=${natNote ?: ""}", classroom.lesson.askTrace())
@@ -3191,7 +3196,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 val (partial, shown) = natPartial to natShown
                 natBlank() // 念到哪句從這裡起標在存好的那則
                 if (natNotes == null) {
-                    natLines?.let { a -> (a.length() - 1 downTo 0).firstOrNull { !a.getJSONObject(it).optBoolean("mine") }?.let { i ->
+                    natLines?.let { a -> natLastHers()?.let { i ->
                         val body = a.getJSONObject(i).optString("body")
                         val at = NativeNook.typingResume(body, j.optString("reply"), partial, shown)
                         if (at < body.toByteArray().size) natTail = Tail(i, body, at, JSONObject(NativeNook.typingStep(body, at, 0)).optString("text"))
@@ -3201,7 +3206,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                     if (natSeq == chatMute && !natVoiced && natScript.isNotEmpty() && look.getBoolean("voice") && natNote == null) natNote = UNREAD
                     natTick()
                 }
-                natLines?.let { a -> (a.length() - 1 downTo 0).map { a.getJSONObject(it) }.firstOrNull { !it.optBoolean("mine") } }.let { natNotesEnd(it?.optString("body")) }
+                natNotesEnd(natLastHers()?.let { natLines?.optJSONObject(it) }?.optString("body"))
                 natFill()
                 askedLoad() // 剛問的那句多一個記號
             }
@@ -3410,8 +3415,15 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         if (state == natBarDrawn) return
         natBarDrawn = state
         c.visibility = if (n == 0 || !aloud) View.GONE else View.VISIBLE
-        sayBar(c, natScript, at, speaking, paused, ::natSeek, ::natPause, slim = !natStray, tight = natTight, prep = prep) { speaker.stop(); natBarTick() }
+        sayBar(c, natScript, at, speaking, paused, ::natSeek, ::natPause, slim = !natStray, tight = natTight, prep = prep) { teacher.stay(); speaker.stop(); natBarTick() }
     }
+
+    /** 還輪到她、或他正在跟她說：在想、在念（含暫停）、在錄、在聽寫、他說了「等一下」 */
+    internal val herTurn get() = natAsking || natJob >= 0 || natHearing || rec != null || natStay || natSpeaker.isInitialized() && speaker.speaking
+    /** 她的回答整段念完了（沒念的、念到一半停掉的不算） */
+    internal val herTold get() = natVoiced && natScript.isNotEmpty() && natSeq != chatMute && !herTurn
+    /** Nook 沒有別的聲音、他也沒在跟她說話：課可以接著講 */
+    internal val hushed get() = !nookLoud() && rec == null && !natHearing && !(natChatting && (talk?.talking == true || chatHeld || chatWait))
 
     /** 念稿控制列（像桌面 SayBar，Natasha 和舉手的回答共用）：上一句淡、這句粗加左邊線、下一句淡，點一句跳過去；下面上一句、暫停、下一句、x/n、重聽、不念了。
      *  slim：只要一排鈕（對話就在上面，念到的那句已經標著，不再寫一次）；tight：旁邊站著人物、位子窄，不放「重聽這句」（點粗的那句就是重聽）；prep：這句的聲音等了幾秒還沒來 */
@@ -3592,12 +3604,13 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     internal fun chatStart(who: Boolean, by: String, music: Boolean = false): Boolean {
         val open = by == "open"
         if (by != "type" && !open) chatEnded = false
-        if (open && (chatting && withTeacher == who || rec != null || natHearing || teacher.taping)) return false
+        // 跟她聊到一半暫停著（換了頁）：往下走，打開她就在現在這段接著聽
+        if (open && (chatting && withTeacher == who && (who || talk != null) || rec != null || natHearing || teacher.taping)) return false
         val say = NativeNook.talkStart(by, !signedIn || who && !teacher.canAsk, chatEnded, look.getBoolean("voice"), micBusy(), music || othersLoud(who), chatting && withTeacher != who)
         if (say != "yes") { chatWhyNot = say.ifEmpty { null }; return false }
         // 暫停時換了麥克風或耳機：這次又按了，就用現在這副重新開始
         if (chatting && withTeacher == who && talk == null && audio.plugged() != chatPlugged) chatEnd(null)
-        if (chatting && withTeacher == who) return true
+        if (chatting && withTeacher == who) { if (open && natTopic != chatTopic) { chatMove(); chatShow() }; return true }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             if (!open && !(by == "type" && micAsked)) chatWhyNot = MIC_FIRST
             return false
@@ -3611,7 +3624,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         }
         if (!NativeNook.chatOpen()) return false
         chatting = true; withTeacher = who
-        chatSince = SystemClock.uptimeMillis(); chatPausedAt = 0; chatBackAt = 0; chatLoudAt = 0; chatLostAt = 0; chatCalled = false; chatRest = 0; chatWhy = ""
+        chatSince = SystemClock.uptimeMillis(); chatPausedAt = 0; chatBackAt = 0; chatLoudAt = 0; chatLostAt = 0; chatCalled = false; chatWhy = ""
         chatPlugged = audio.plugged()
         if (Build.VERSION.SDK_INT >= 31) chatCalls?.let { audio.addOnModeChangedListener(mainExecutor, it) }
         if (who) teacher.tell(null) else natNote = null
@@ -3774,7 +3787,8 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             when (j.optString("do")) {
                 "pause" -> chatPause()
                 "resume" -> chatAgain()
-                "deaf" -> { chatWhy = chatSaid; chatNote(chatSaid) }
+                // 老師的寫在輸入那一列上面（ChatBar）；她那欄不寫那列，在對話裡說一次
+                "deaf" -> { chatWhy = chatSaid; if (!withTeacher) chatNote(chatSaid) }
                 "firm" -> chatNote(chatSaid)
                 else -> chatEnd(chatSaid)
             }
@@ -3782,9 +3796,6 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         }
         // 用講的不會碰螢幕，暗掉就斷了；安靜一陣子就照手機自己的設定
         if (NativeNook.chatBright()) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        // 老師答完了、他沒再說話：接著講課
-        val idle = withTeacher && !teacherHeld && teacher.told
-        if (!idle) chatRest = 0 else if (chatRest == 0L) chatRest = now else if (now - chatRest > GO_ON_MS) { chatRest = 0; teacher.lectureOn() }
         chatShow()
         if (shown) ui.postDelayed(chatLoop, 100) // 在背景不用看：回來時 onResume 再看，過了多久照牆上的鐘
     }
@@ -3829,17 +3840,18 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 c == null || chatLostAt != 0L -> if (chatLoudAt != 0L && now - chatLoudAt < 2000) "有別的聲音在播，停了再聽" else chatSaid
                 c.talking -> "在聽你說"
                 chatWait -> "在聽寫"
-                hers == 2 -> if (c.barge && chatFirm) "多講幾個字就能插話" else if (c.barge) "開口就能插話" else "${she}講完再聽你說"
+                hers == 2 -> if (c.barge && chatFirm) "多講幾個字就能插話" else if (c.barge) "開口就能插話" else "${she}講完再聽你說" + if (who || chatWhy.isEmpty()) "" else "：$chatWhy"
                 hers == 1 -> "${she}在想"
                 chatBackAt != 0L && now - chatBackAt < 3000 -> "接著聽了"
-                chatRest != 0L -> "換你說，沒有要問就接著講課"
+                teacher.resting -> "換你說，沒有要問就接著講課"
                 else -> "換你說"
             }
-            val deaf = hers == 2 && c?.barge == false && chatWhy.isNotEmpty()
+            // 她那欄不多一行：念稿一暫停這行就收起來，上面的按鈕會跳。原因寫在輸入框裡，每一句都看得到
+            val deaf = who && hers == 2 && c?.barge == false && chatWhy.isNotEmpty()
             val send = go.contentDescription == "送出"
-            word.set(if (deaf) "$chatWhy。$s" else s)
-            word.see(c == null || deaf || chatLostAt != 0L || chatRest != 0L || box.text.isNotEmpty())
-            tip(if (c == null) "暫停中，可以打字" else if (chatRest != 0L) "換你說" else s)
+            word.set(if (deaf) chatWhy else s)
+            word.see(c == null || deaf || chatLostAt != 0L || teacher.resting || box.text.isNotEmpty())
+            tip(if (c == null) "暫停中，可以打字" else if (teacher.resting) "換你說" else if (deaf) "可以先打字" else s)
             if (waves.contentDescription != s) waves.contentDescription = s
             val told = if (other) "在這段接著聽" else if (hers == 2 && c?.barge == false) "換我說" else ""
             more.set(told)
@@ -3858,12 +3870,14 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         when {
             withTeacher -> { chatCut = SystemClock.uptimeMillis(); teacher.cutIn() }
             talk != null -> { chatCut = SystemClock.uptimeMillis(); natHush() }
-            else -> {
-                // 停著的是原本那串念到一半的：換了一段就不接著念
-                if (speaker.paused) { speaker.stop(); chatMute = natSeq }
-                chatTopic = natTopic
-            }
+            else -> chatMove()
         }
+    }
+
+    /** 一直聊換到現在這段對話，下一次 [chatTick] 就接著聽。停著的是原本那串念到一半的：換了一段就不接著念 */
+    private fun chatMove() {
+        if (speaker.paused) { speaker.stop(); chatMute = natSeq }
+        chatTopic = natTopic
     }
     private fun TextView.set(s: String) { if (text.toString() != s) text = s }
 
@@ -3950,6 +3964,19 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         }
     }
 
+    /** 她最後說的是第幾則；任務結果（`result`）不是她說的 */
+    private fun natLastHers() = natLines?.let { a -> (a.length() - 1 downTo 0).firstOrNull { i -> a.getJSONObject(i).let { !it.optBoolean("mine") && str(it, "result") == null } } }
+
+    /** 交出去的任務有結果（#1303）：不是她說的也不是他說的，畫成一行；別格寫的字照原文，不排版、不做連結 */
+    private fun natResult(head: String, body: String, lit: Boolean) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(text(head, 12f, col(R.color.muted)))
+        addView(text(body, 14f, col(R.color.fg)).apply { setTextIsSelectable(true); maxWidth = dp(640) })
+        setPadding(dp(12), dp(7), dp(12), dp(7))
+        background = GradientDrawable().apply { cornerRadius = dp(10).toFloat(); setStroke(dp(1), col(if (lit) R.color.accent else R.color.line)) }
+        layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { gravity = Gravity.CENTER_HORIZONTAL; setMargins(dp(16), dp(6), dp(16), dp(6)) }
+    }
+
     /** 她說的一則：排進泡泡，記下來給 [natMark] 標 */
     private fun natHers(box: LinearLayout, line: Int, s: String, sources: JSONArray? = null) {
         natRich[line] = s to Rich(this, sources, live = line < 0).apply { fill(box, s) }
@@ -3960,7 +3987,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     private fun natReading(): Pair<Int, Pair<Int, Int>>? {
         if (natStray || natNotes != null || !speaker.speaking || speaker.words == natSample) return null
         val spot = natSpots.getOrNull(natAt) ?: return null
-        val line = natReread ?: if (natPartial.isNotEmpty()) -1 else natLines?.let { a -> (a.length() - 1 downTo 0).firstOrNull { !a.getJSONObject(it).optBoolean("mine") } }
+        val line = natReread ?: if (natPartial.isNotEmpty()) -1 else natLastHers()
         return line?.let { it to spot }
     }
 
@@ -4049,10 +4076,12 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         val from = if (!here) 0 else natLines?.let { a -> ((0 until a.length()).filter { a.optJSONObject(it)?.optBoolean("mine") == true }.takeLast(natCueAsks).firstOrNull() ?: (a.length() - 1)) + 1 } ?: 0
         val goto = natGotoFind(here)
         var gotoView: View? = null
-        natLines?.let { a -> for (i in from until a.length()) a.optJSONObject(i)?.let { l ->
+        natLines?.let { a -> for (i in from until a.length()) a.optJSONObject(i)?.let line@{ l ->
             val mine = l.optBoolean("mine"); val body = l.optString("body")
-            pictures.views(l.optJSONArray("pictures"))?.let(c::addView)
             val lit = goto && isLine(l, natGoto)
+            val head = str(l, "result")
+            if (head != null) { c.addView(natResult(head, body, lit).also { if (lit) gotoView = it }); return@line }
+            pictures.views(l.optJSONArray("pictures"))?.let(c::addView)
             val tail = natTail?.takeIf { it.line == i }
             val said = bubble(tail?.text ?: body, mine, i, l.optJSONArray("sources"), lit)
             if (lit) gotoView = said
@@ -4248,7 +4277,8 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             natBack -> iconButton(R.drawable.ic_chevron_left, "回" + TABS[natFrom], col(R.color.fg)) { goTab(natFrom) }
             else -> null
         }
-        val dock = if ((!side || natSheet) && canDock) iconButton(R.drawable.ic_panel_right, "放到旁邊，邊看邊問", col(R.color.fg)) { natDock = true; if (side) render() else goTab(natFrom) } else null
+        val dock = if ((!side || natSheet) && canDock) iconButton(R.drawable.ic_panel_right, "放到旁邊，邊看邊問", col(R.color.fg)) { natDock = true; natAside = true; if (side) render() else goTab(natFrom) }
+            else if (side && natDock && canDock && natFits()) iconButton(R.drawable.ic_panel_bottom, "浮在下面，內容用整個寬度", col(R.color.fg)) { natDock = false; natMoved = false; natAside = false; natSheet = true; natSheetAt = natPlace(); render() } else null
         val all = if (natSheet && reading == null) button("整段對話", false) { goTab(4) } else null
         addView(topBar(*listOfNotNull(back, title("Natasha", back != null), voicePick(), all, dock).toTypedArray()).apply { if (natSheet) minimumHeight = dp(48) }) // 上面已經有把手那一條
         val chat = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.BOTTOM; setPadding(dp(16), 0, dp(16), dp(8)) }
@@ -4832,16 +4862,34 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         }
     }
 
-    /** 選的那段會被浮著的 Natasha 蓋住：書頁往上移，工具列（at，選的字就在它旁邊）停在她上面 */
-    private fun webClear(at: Float) = ui.post {
-        val w = web ?: return@post
-        val box = w.parent as? View ?: return@post
-        val main = box.parent as? View ?: return@post
-        if (!natSheet) return@post
-        val low = main.height * (1 - natTall) - box.top
-        webUp = if (at + dp(24) > low) at + dp(80) - low else 0f
-        webHold = SystemClock.uptimeMillis() + 3000
-        w.translationY = -webUp
+    /** 選的那段會被浮著的 Natasha 蓋住：書頁往上移到剛好看得到，選的第一行不推出去（橫放只剩一小截）。
+     *  移上來時頁尾的進度條先收起來，下面空出來的塗成頁面的底色，看起來還是同一頁 */
+    private fun webClear() {
+        if (!natSheet) return
+        // 選的那段在哪、頁面底色都問頁面：[上緣, 下緣, r, g, b]
+        web?.evaluateJavascript("window.nook.lift(true)") { got ->
+            val w = web ?: return@evaluateJavascript
+            val box = w.parent as? View ?: return@evaluateJavascript
+            val main = box.parent as? View ?: return@evaluateJavascript
+            val at = runCatching { JSONArray(got).let { a -> List(5) { a.getDouble(it) } } }.getOrNull()
+            if (at == null || !natSheet) return@evaluateJavascript webDown()
+            val d = resources.displayMetrics.density
+            val low = main.height * (1 - natTall) - box.top
+            webUp = (at[1].toFloat() * d + dp(24) - low).coerceAtMost(at[0].toFloat() * d - dp(24)).coerceAtLeast(0f)
+            if (webUp == 0f) return@evaluateJavascript webDown()
+            webTail = Color.rgb(at[2].toInt(), at[3].toInt(), at[4].toInt())
+            box.setBackgroundColor(webTail)
+            webHold = SystemClock.uptimeMillis() + 3000
+            w.translationY = -webUp
+        }
+    }
+
+    /** 書頁放回原來的地方 */
+    private fun webDown() {
+        webUp = 0f; webTail = Color.TRANSPARENT
+        val w = web ?: return
+        w.translationY = 0f
+        w.evaluateJavascript("window.nook&&window.nook.lift(false)", null)
     }
 
     /** 等 1.5 秒沒再翻頁才送位置（跟桌面一樣） */
@@ -4866,9 +4914,9 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             ui.post {
                 if (isDestroyed || reading?.optLong("id") != id) return@post
                 j.optString("eval").takeIf { it.isNotEmpty() }?.let { web?.evaluateJavascript(it, null) }
-                if (j.optBoolean("later")) { if (SystemClock.uptimeMillis() > webHold) { webUp = 0f; web?.translationY = 0f }; ui.removeCallbacks(flushLater); ui.postDelayed(flushLater, 1500) }
+                if (j.optBoolean("later")) { if (webUp > 0 && SystemClock.uptimeMillis() > webHold) webDown(); ui.removeCallbacks(flushLater); ui.postDelayed(flushLater, 1500) }
                 // 工具列的「講解」：選的字 Rust 記著，跟著這句一起送
-                if (j.has("explain")) { val at = webAt; natGo(); webClear(at); natAsk(j.getString("explain")) }
+                if (j.has("explain")) { natGo(); ui.post(::webClear); natAsk(j.getString("explain")) }
                 if (j.has("wiki")) openWikiTab(j.optString("wiki"))
                 when (j.optString("full")) {
                     "toggle" -> { readFull = !readFull; render() }

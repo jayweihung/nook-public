@@ -553,7 +553,7 @@ pub fn parse_index(r: impl Read, max: u64) -> Result<BTreeMap<String, Entry>> {
     if c.over {
         return Err(ApiError::TooLarge(max));
     }
-    let raw = raw.map_err(|e| ApiError::Parse(format!("wiki/tree：{e}")))?;
+    let raw = raw?;
     Ok(raw
         .pages
         .into_iter()

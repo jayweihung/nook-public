@@ -14,6 +14,42 @@ pub const PREP_POLL_MS: u64 = 10_000;
 /// finish 回 pending（還在判過關）時多久重送、最多幾次（同網頁）
 pub const FINISH_RETRY_MS: u64 = 15_000;
 pub const FINISH_TRIES: u32 = 120;
+/// 課為了一句問話停下來，答完、念完後安靜多久就自己接著講（問老師、問 Natasha 都是這個數）
+pub const GO_ON_MS: u64 = 4000;
+
+/// 課為了一句問話停下來以後，這一刻的樣子（各平台填，算在 [`GoOn::due`]）
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Break {
+    /// 課本來在講、是為了問話才停的。他自己按停的、拔耳機停的不算：那堂課等他按才講
+    pub held: bool,
+    /// 問的那一題答完也念完了。沒念出來的、他按停的不算
+    pub told: bool,
+    /// 沒有人在說話、沒在聽他說、沒有還在想的，而且他還在教室這頁
+    pub quiet: bool,
+}
+
+/// 問完接著講：安靜滿 [`GO_ON_MS`] 才接，中間有一刻不是就重算。只決定課要不要接著講，不碰麥克風
+#[derive(Debug, Default)]
+pub struct GoOn {
+    since: Option<u64>,
+}
+
+impl GoOn {
+    /// 現在要不要接著講；`now_ms` 是哪個只會往前的鐘都行。回 true 只有一次
+    pub fn due(&mut self, now_ms: u64, b: Break) -> bool {
+        self.since = (b.held && b.told && b.quiet).then(|| self.since.unwrap_or(now_ms));
+        let due = (self.since).is_some_and(|t| now_ms.saturating_sub(t) >= GO_ON_MS);
+        if due {
+            self.since = None;
+        }
+        due
+    }
+
+    /// 正在數那幾秒（畫面寫「沒有要問就接著講課」）
+    pub fn waiting(&self) -> bool {
+        self.since.is_some()
+    }
+}
 
 #[derive(Default)]
 pub struct Seat {
@@ -33,6 +69,8 @@ pub struct Seat {
     pub sure: Option<bool>,
     /// 字幕講到第幾句
     pub line: usize,
+    /// 這張講完了（最後一句念完）：控制列給「從頭再講」，問完話也不用再接著講
+    pub told: bool,
     /// 老師講解暫停：不念、不自動換句（換張也照樣停著，跟影音一樣）
     pub paused: bool,
     pub end: Option<LessonEnd>,
@@ -124,6 +162,7 @@ impl Seat {
         self.state = saved.and_then(|p| p.state).unwrap_or_default();
         self.restack();
         self.at = slide.min(self.slides.len().saturating_sub(1));
+        self.rewind();
     }
 
     /// 還沒有課（在備、排著、沒排），或拿到的是舊格式、新的在備：停在這頁時要隔一陣子重拿
@@ -139,8 +178,35 @@ impl Seat {
         self.at = n;
         self.reveal = false;
         self.sure = None;
-        self.line = 0;
+        self.rewind();
         true
+    }
+
+    /// 這張從第一句講起
+    fn rewind(&mut self) {
+        (self.line, self.told) = (0, false);
+    }
+
+    /// 老師現在在講課（有得講、沒停、還沒講完）
+    pub fn lecturing(&self) -> bool {
+        !self.paused && !self.told && self.slide().is_some_and(|s| !lecture_lines(s).is_empty())
+    }
+
+    /// 控制列那顆播放／暫停：講完了的從頭再講
+    pub fn toggle_pause(&mut self) {
+        if self.told {
+            self.rewind();
+            self.paused = false;
+        } else {
+            self.paused = !self.paused;
+        }
+    }
+
+    /// 上完這堂的那一段：只在最後一張寫，翻回前面不跟著
+    pub fn end_here(&self) -> Option<&LessonEnd> {
+        self.end
+            .as_ref()
+            .filter(|_| self.at + 1 == self.slides.len())
     }
 
     /// 在最後一張、還沒記上完：要送 finish
@@ -159,6 +225,7 @@ impl Seat {
         self.state.asked.insert(self.at, qi);
         self.state.picked.insert(self.at, pick);
         self.restack();
+        self.rewind(); // 選了才有得講：從講解第一句
         answer
     }
 
@@ -176,10 +243,12 @@ impl Seat {
         self.sure = (self.sure != Some(sure)).then_some(sure);
     }
 
-    /// 字幕換下一句；講到最後一句停、回 false
+    /// 這句念完了，字幕換下一句；最後一句念完是這張講完、回 false
     pub fn next_line(&mut self) -> bool {
-        let more = self.line + 1 < self.slide().map_or(0, |s| lecture_lines(s).len());
+        let len = self.slide().map_or(0, |s| lecture_lines(s).len());
+        let more = self.line + 1 < len;
         self.line += usize::from(more);
+        self.told = len > 0 && !more;
         more
     }
 
@@ -189,7 +258,7 @@ impl Seat {
         if len == 0 {
             return false;
         }
-        self.line = n.min(len - 1);
+        (self.line, self.told) = (n.min(len - 1), false);
         true
     }
 
@@ -351,6 +420,113 @@ mod tests {
         assert!(s.go(5) && s.wants_finish());
         s.finishing = true;
         assert!(!s.wants_finish());
+    }
+
+    /// 同 [`course`]，選擇題有為什麼和選錯那格的提示
+    fn told_course() -> Seat {
+        let mut c = serde_json::json!({"lesson": {"id": 7, "content": {"v": 2, "goal": {"objective": "讀損益表"},
+            "points": [{"id": 1, "no": 1, "seg": 1, "text": "營收", "cells": [{"label": "是什麼", "body": "第一句。第二句。"}]}],
+            "quiz": [{"id": 9, "q": "哪個是營收", "choices": ["甲", "乙"], "answer": 1, "after": 1}]}}});
+        let q = &mut c["lesson"]["content"]["quiz"][0];
+        (q["why"], q["hints"]) = (json!("因為乙。乙先進帳。"), json!(["甲是成本。", null]));
+        let mut s = Seat::default();
+        s.load(resp(c), None, None);
+        s
+    }
+
+    #[test]
+    fn 選了答案才有講解可以念_從第一句念起() {
+        // 選錯：先講選的那個哪裡不對，再講為什麼
+        let mut s = told_course();
+        assert!(s.go(2) && s.slide().unwrap().quiz.is_some());
+        assert!(!s.lecturing() && lecture_lines(s.slide().unwrap()).is_empty());
+        s.pick(0);
+        let lines = lecture_lines(s.slide().unwrap());
+        assert_eq!(lines, ["甲是成本。", "因為乙。", "乙先進帳。"]);
+        assert!(s.lecturing() && s.line == 0);
+        // 送給老師的板書：為什麼只寫一次
+        let text = s.now().unwrap().text;
+        assert_eq!(text.matches("因為乙。乙先進帳。").count(), 1, "{text}");
+        // 選對：不講提示
+        let mut s = told_course();
+        s.go(2);
+        s.pick(1);
+        assert_eq!(
+            lecture_lines(s.slide().unwrap()),
+            ["因為乙。", "乙先進帳。"]
+        );
+        // 他自己停著的：選了也不出聲
+        let mut s = told_course();
+        s.paused = true;
+        s.go(2);
+        s.pick(1);
+        assert!(!s.lecturing());
+    }
+
+    #[test]
+    fn 最後一句念完就是講完了_按播放從頭再講() {
+        let mut s = seat();
+        s.go(2);
+        assert!(s.lecturing() && s.next_line() && s.lecturing());
+        assert!(!s.next_line() && s.told && !s.lecturing(), "念完了還寫暫停");
+        s.toggle_pause();
+        assert_eq!((s.line, s.told, s.paused), (0, false, false));
+        // 講到一半按的是暫停，再按接著這句
+        s.next_line();
+        s.toggle_pause();
+        assert!((s.paused, s.line) == (true, 1) && !s.lecturing());
+        s.toggle_pause();
+        assert!(s.lecturing() && s.line == 1);
+        // 講完了點其中一句、翻頁：又在講了
+        s.next_line();
+        assert!(s.told && s.set_line(1) && s.lecturing());
+        s.next_line();
+        assert!(s.told && s.go(2) && s.lecturing());
+        // 沒得講的張不算講完
+        s.go(0);
+        assert!(!s.next_line() && !s.told);
+    }
+
+    #[test]
+    fn 上完那一段只寫在最後一張() {
+        let mut s = seat();
+        s.end =
+            serde_json::from_value(json!({"advanced": true, "pending": false, "skills": []})).ok();
+        assert!(s.end.is_some());
+        for n in 0..s.slides.len() {
+            s.go(n);
+            assert_eq!(s.end_here().is_some(), n == 5, "第 {n} 張");
+        }
+    }
+
+    #[test]
+    fn 問完接著講_為了問話停的_念完了_安靜滿四秒() {
+        let ok = Break {
+            held: true,
+            told: true,
+            quiet: true,
+        };
+        let mut g = GoOn::default();
+        assert!(!g.due(1000, ok) && g.waiting());
+        assert!(!g.due(4999, ok));
+        assert!(g.due(5000, ok) && !g.waiting(), "四秒到了還不接");
+        // 少一樣都不接，等多久都一樣
+        for no in [
+            Break { held: false, ..ok },  // 他自己按停的
+            Break { told: false, ..ok },  // 還沒答完、按停的
+            Break { quiet: false, ..ok }, // 他在說話、她還在念
+        ] {
+            let mut g = GoOn::default();
+            assert!(
+                !g.due(0, no) && !g.due(60_000, no) && !g.waiting(),
+                "{no:?}"
+            );
+        }
+        // 數到一半他開口了：重數
+        let mut g = GoOn::default();
+        g.due(0, ok);
+        g.due(3900, Break { quiet: false, ..ok });
+        assert!(!g.due(4100, ok) && !g.due(8000, ok) && g.due(8100, ok));
     }
 
     #[test]

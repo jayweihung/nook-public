@@ -224,13 +224,12 @@ impl Saved {
 /// 拿一份的原樣（名字見 [`Saved`]）；格式不對的當沒拿到，不換掉上次那份
 pub fn fetch(api: &Client, name: &str) -> Result<Value, ApiError> {
     fn checked<T: serde::de::DeserializeOwned>(v: Value) -> Result<Value, ApiError> {
-        T::deserialize(&v).map_err(|e| ApiError::Parse(e.to_string()))?;
+        T::deserialize(&v)?;
         Ok(v)
     }
-    let json = |e: serde_json::Error| ApiError::Parse(e.to_string());
     match name {
-        "reports" => serde_json::to_value(api.trend_reports()?).map_err(json),
-        "favs" => serde_json::to_value(api.sync_items()?).map_err(json),
+        "reports" => Ok(serde_json::to_value(api.trend_reports()?)?),
+        "favs" => Ok(serde_json::to_value(api.sync_items()?)?),
         "list" => checked::<TrendList>(api.trend_snapshot(name)?),
         "status" => checked::<TrendStatus>(api.trend_snapshot(name)?),
         "topics" => checked::<TrendTopics>(api.trend_snapshot(name)?),

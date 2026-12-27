@@ -132,6 +132,9 @@ pub struct Lab {
     /// 題目在講哪一項量測：先放大到那項、那句也講那項
     pub sweep_row: String,
     pub wiki: String,
+    /// 以前答對過（後端記的）；這次答了什麼看 [`Study::told`]
+    #[serde(deserialize_with = "or_default")]
+    pub done: bool,
     /// 參考資料的網址
     pub source: String,
 }
@@ -473,6 +476,23 @@ impl Study {
     /// 開著的那一站的 key：跟著問題送，後端照它帶那一站的內容和下一站
     pub fn key(&self) -> Option<String> {
         self.station().map(|s| s.key.clone())
+    }
+
+    /// 以前答對過、這次還沒動：重開那課看得出來做過。`again` 是上次答錯今天再考的，不算
+    pub fn did(&self, l: &Lab, again: bool) -> bool {
+        l.done && !again && !self.told.contains_key(&l.id)
+    }
+
+    /// 題目上面那行小字：哪種題、之前做得怎樣
+    pub fn label(&self, l: &Lab, again: bool) -> String {
+        let kind = l.kind_label();
+        if again {
+            format!("{kind} · 上次答錯，再考一次")
+        } else if self.did(l, again) {
+            format!("{kind} · 答對過")
+        } else {
+            kind.into()
+        }
     }
 
     /// 「給我提示」要給的字；答過的下面就是提示或解說，不用再有
@@ -1123,6 +1143,26 @@ mod tests {
         assert!(ask.contains("今天的LLM：第 5 站") && !ask.contains("晶片"));
         assert_eq!(say[0], "LLM 學習路第 5 站：合成");
         assert!(sample().line(LLM).starts_with("LLM 學習路 · 做完 1／4 站"));
+    }
+
+    #[test]
+    fn 以前答對過的題_重開看得出來() {
+        let lab = |v| serde_json::from_value::<Lab>(v).unwrap();
+        let l = lab(serde_json::json!({"id": "a", "kind": "calc", "q": "?", "done": true}));
+        let mut s = Study::default();
+        assert!(s.did(&l, false));
+        assert_eq!(s.label(&l, false), "算算看 · 答對過");
+        assert_eq!(s.label(&l, true), "算算看 · 上次答錯，再考一次");
+        assert!(!s.did(&l, true));
+        // 這次又答了：下面寫這次的結果
+        s.got(1, &l, Answer::Num(1.), Verdict::default());
+        assert_eq!(s.label(&l, false), "算算看");
+        for v in [
+            serde_json::json!({"id": "a", "kind": "calc"}),
+            serde_json::json!({"id": "a", "kind": "calc", "done": null}),
+        ] {
+            assert_eq!(Study::default().label(&lab(v), false), "算算看");
+        }
     }
 
     #[test]

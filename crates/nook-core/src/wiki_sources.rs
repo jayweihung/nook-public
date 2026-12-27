@@ -772,9 +772,7 @@ impl Client {
     pub fn wiki_sources(&self) -> Result<Option<Listing>> {
         match self.get_json::<Value>("/knowledge/wiki/sources", &[("options", "true".into())]) {
             Err(e) if hidden(&e) => Ok(None),
-            r => Listing::from_value(r?)
-                .map(Some)
-                .map_err(|e| ApiError::Parse(e.to_string())),
+            r => Ok(Some(Listing::from_value(r?)?)),
         }
     }
 

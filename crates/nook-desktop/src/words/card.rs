@@ -19,9 +19,9 @@ use nook_core::api::ApiError;
 use nook_core::media::Cue;
 use nook_core::words::store::Look as Looked;
 use nook_core::words::text::{Known, Pick};
-use nook_core::words::{say, sound as say_link, Draft, Lookup, NewLine};
+use nook_core::words::{say, sound as say_link, Draft, Item, Lookup, NewLine};
 
-use super::{senses, small, toggle, Own};
+use super::{senses, sentence, small, toggle, Own};
 use crate::theme::{px, tx, Tokens};
 use crate::{ui, Root, Section};
 
@@ -758,7 +758,8 @@ impl Root {
                 .children(kinds)
                 .children(miss)
                 .child(list.mx(px(-8.)))
-                .child(Input::new(&c.own.0).small().cleanable(true)),
+                .child(Input::new(&c.own.0).small().cleanable(true))
+                .children(item.map(|i| self.card_more(c, i, t, cx))),
         );
         let has = c.saved(&v);
         let mean = !c.picked.is_empty() || !c.own.0.read(cx).value().trim().is_empty();
@@ -812,6 +813,30 @@ impl Root {
                 .children(had)
                 .child(foot),
         ]
+    }
+
+    /// 存過的字：圖和別的句子（正在看的那句不再列）
+    fn card_more(&self, c: &Card, i: &Item, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let at = match &c.src {
+            Src::Cue { vid, cue, .. } => Some((&**vid, cue.start_ms)),
+            Src::Word => None,
+        };
+        let lines = i.others(at).into_iter().map(|l| {
+            (div().flex().flex_col().gap(px(2.)))
+                .child(
+                    (div().text_size(tx(14.)).line_height(tx(21.))).child(sentence(
+                        &l.text,
+                        l.at(),
+                        t,
+                    )),
+                )
+                .children(l.zh.clone().map(|z| small(z, t)))
+                .children(l.source().map(|s| small(s, t)))
+        });
+        (div().flex().flex_col().gap(px(8.)))
+            .children(self.words_pic(i, W - 32., true, t, cx))
+            .children(lines)
+            .when(i.writing(), |d| d.child(small(say::WRITING, t)))
     }
 
     /// 選的字和旁邊幾個：點旁邊的連成片語
@@ -875,6 +900,11 @@ impl Src {
 }
 
 impl Card {
+    /// 小卡現在是哪個字
+    pub(super) fn word(&self) -> Option<&str> {
+        self.looks.get(self.sel).map(|l| &*l.word)
+    }
+
     /// 這個字連這一句都存過了
     fn saved(&self, v: &super::View) -> bool {
         let at = match &self.src {

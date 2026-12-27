@@ -40,6 +40,7 @@ import android.widget.ListView
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Space
 import android.widget.TextView
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -490,8 +491,8 @@ internal class Hot(private val act: NookActivity) {
                     isBaselineAligned = false
                     setPadding(dp(12), dp(5), dp(12), dp(5))
                     val cards = (x as List<*>).map { card(it as JSONObject) }
-                    // 最後只剩一張：右邊空著，跟上面的對齊
-                    for (n in 0..1) addView(cards.getOrNull(n) ?: View(act), LinearLayout.LayoutParams(0, if (n < cards.size) MATCH_PARENT else 1, 1f).apply { if (n == 1) leftMargin = dp(10) })
+                    // 最後只剩一張：右邊空著，跟上面的對齊。空的那格也要 MATCH_PARENT：寫死高度的話整列照它，那張就看不到
+                    for (n in 0..1) addView(cards.getOrNull(n) ?: Space(act), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f).apply { if (n == 1) leftMargin = dp(10) })
                 }
                 // 卡片之間留白：外面包一層（ListView 的列不吃 margin）
                 else -> FrameLayout(act).apply {

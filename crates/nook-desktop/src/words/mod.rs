@@ -1,9 +1,10 @@
-//! 單字庫（#1276）：影音字幕點字存起來（card.rs）、自己的單字清單（page.rs）、照排程複習（review.rs）、聽原句那幾秒（clip.rs）。
+//! 單字庫（#1276）：影音字幕點字存起來（card.rs）、自己的單字清單（page.rs）、照排程複習（review.rs）、單字的圖（pic.rs）、聽原句那幾秒（clip.rs）。
 //! 存了什麼、還沒送的、複習到哪都在 nook_core::words（跟 Android 共用，斷網也能用）；這裡只管畫面和什麼時候送。
 
 pub(crate) mod card;
 mod clip;
 mod page;
+mod pic;
 mod review;
 
 use std::cell::{Cell, RefCell};
@@ -54,6 +55,10 @@ pub(crate) struct Ui {
     /// 清單跟著變了，送完要再拿一次，今天的張數才對
     relist: bool,
     push_again: bool,
+    /// 單字的圖，照網址記
+    pics: HashMap<String, pic::Pic>,
+    /// 例句、圖還在做：正在悄悄再拿一次清單
+    peeking: bool,
     /// 正在拿清單、拿今天的牌
     listing: bool,
     /// 登入後拿過一次清單了（字幕的底線、分頁上的張數要用）
@@ -105,6 +110,11 @@ pub(crate) fn book() -> Option<&'static Words> {
 }
 
 impl Root {
+    /// 選了字的小卡、單字庫的「改」開著（swap.rs）
+    pub(crate) fn words_half(&self) -> bool {
+        self.words.card.is_some() || self.words.edit.is_some()
+    }
+
     /// 現在的清單、複習；沒登入是空的
     pub(crate) fn words_view(&self) -> Arc<View> {
         (self.api.as_ref().and(book())).map_or_else(Arc::default, Words::view)
@@ -125,12 +135,16 @@ impl Root {
         };
     }
 
-    /// 開 App：先拿一次清單；還有沒送成的，每 20 秒再送
+    /// 開 App：先拿一次清單；還有沒送成的，每 20 秒再送。正在看的那張例句、圖還在做，也隔一陣子再拿清單，離開就停
     pub(crate) fn words_start(&mut self, cx: &mut Context<Self>) {
+        let mut beat = 0u32;
         cx.spawn(async move |this, cx| loop {
+            beat = beat.wrapping_add(1);
             let on = this.update(cx, |r, cx| {
                 if r.api.is_some() && !r.words.asked {
                     r.words_list(cx);
+                } else if r.words_due(beat) {
+                    r.words_again(cx);
                 } else if r.words_view().waiting > 0 {
                     r.words_push(cx);
                 }
@@ -177,8 +191,33 @@ impl Root {
         .detach();
     }
 
-    /// 開頁、做完複習：拿清單
+    /// 悄悄再拿一次清單（先把沒送的送完）：畫面不寫在拿、不轉圈
+    fn words_again(&mut self, cx: &mut Context<Self>) {
+        let (Some(api), Some(w)) = (self.api.clone(), book()) else {
+            return;
+        };
+        if self.words.peeking || self.words.listing || self.words.dealing {
+            return;
+        }
+        self.words.peeking = true;
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = (cx.background_executor())
+                .spawn(async move { w.sync(&a) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                if r.same_api(&api) {
+                    r.words.peeking = false;
+                    r.words_sent(got, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 開頁、做完複習：拿清單；上次沒拿到的圖也再拿
     pub(crate) fn words_list(&mut self, cx: &mut Context<Self>) {
+        (self.words.pics).retain(|_, p| !matches!(p, pic::Pic::Miss));
         self.words_go(Go::List, cx);
     }
 

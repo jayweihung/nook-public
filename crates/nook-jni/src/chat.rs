@@ -537,7 +537,12 @@ mod tests {
         assert_eq!(v, Said::Again);
         assert_eq!(hear(id, &[0; 640], 2) & 32, 32, "聽到她自己也接著聽");
         let n = speak(id, 1.0, 1.0).unwrap();
-        assert_eq!(listen(id, n, "", None), Said::Again);
+        // 講了一秒卻沒聽出字：要說，不能默默不理他
+        let v = listen(id, n, "", None);
+        assert!(
+            matches!(&v, Said::Error { why, end: false, .. } if why == nook_core::chat::UNCLEAR),
+            "{v:?}"
+        );
         end();
         set_token("http://127.0.0.1:9", None).unwrap();
     }

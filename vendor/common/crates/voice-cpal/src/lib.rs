@@ -113,10 +113,11 @@ struct Play {
     more: bool,
     hold: bool,
     gaps: u32,
-    /// 上一個真的放出去的樣本、停的地方還沒滑完的、開頭滑上來滑到幾成
+    /// 上一個真的放出去的樣本、停的地方還沒滑完的、開頭滑上來滑到幾成；上次問之後放了多少（[`Play::loud`]）
     last: f32,
     tail: f32,
     rise: f32,
+    sum: (f32, usize),
 }
 
 /// 停住和再開始的地方用這麼久滑過去
@@ -143,6 +144,7 @@ impl Play {
             last: self.last,
             tail: self.tail,
             rise: self.rise,
+            sum: self.sum,
             ..Play::default()
         };
     }
@@ -177,7 +179,15 @@ impl Play {
             self.last += s * self.rise;
         }
         self.last = self.last.clamp(-1.0, 1.0);
+        self.sum = (self.sum.0 + self.last * self.last, self.sum.1 + 1);
         self.last
+    }
+
+    /// 上次問之後放了多大聲（RMS）
+    #[cfg(feature = "mic")]
+    fn loud(&mut self) -> f32 {
+        let (sum, n) = std::mem::take(&mut self.sum);
+        (sum / n.max(1) as f32).sqrt()
     }
 
     fn push(&mut self, tag: u64, s: &[f32]) {
@@ -688,6 +698,11 @@ impl Soft {
     /// `less` 見 [`common_voice::live::Heard::less`]
     fn set(&self, less: u8) {
         lock(&self.0).less = f32::from(less.min(100)) / 100.0;
+    }
+
+    /// 上次問之後喇叭放了多大聲（給 [`common_voice::live::Live::played`]）
+    fn loud(&self) -> f32 {
+        lock(&self.0).loud()
     }
 }
 

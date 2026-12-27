@@ -82,6 +82,14 @@ fn level_color(level: &str, t: &Tokens) -> u32 {
 }
 
 impl Study {
+    /// 聽力測驗考到一半、考完的結果還在（沒存到哪裡），或在播題目（swap.rs）
+    pub(crate) fn half(&self) -> bool {
+        self.quiz
+            .as_ref()
+            .is_some_and(|q| q.running || q.done.is_some())
+            || (self.speaker.as_ref()).is_some_and(crate::voice::Speaker::speaking)
+    }
+
     /// 拿到的字表；還沒拿到是空的
     pub(crate) fn dict(&self) -> &[VocabWord] {
         self.words.as_deref().unwrap_or_default()
@@ -994,5 +1002,28 @@ impl Root {
             })
             .detach();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swap::tests::{root, what};
+
+    /// 考完的結果只在畫面上：不自己重開
+    #[gpui_kit::test]
+    fn a_finished_quiz_keeps_it_open(cx: &mut gpui_kit::TestAppContext) {
+        let (r, cx) = root(cx);
+        let done = |d: Option<usize>, cx: &mut gpui_kit::VisualTestContext| {
+            r.update(cx, |r, _| {
+                let mut q = Quiz::new(vec![]);
+                q.done = d;
+                r.media.study.quiz = Some(q);
+            })
+        };
+        done(None, cx);
+        assert_eq!(what(&r, cx), None, "題目拿到了，還沒考");
+        done(Some(2), cx);
+        assert_eq!(what(&r, cx), Some("在做聽力測驗"));
     }
 }

@@ -602,12 +602,18 @@ impl Page {
 /// 在這個視窗開 `kind` 那頁，放進 `slot`
 #[cfg(target_os = "macos")]
 pub fn open(slot: &Slot, kind: Kind, window: &mut Window, _cx: &mut App) {
-    opened(slot, kind, macos::build(window, kind));
+    // 測試的假視窗放不了網頁
+    if !cfg!(test) {
+        opened(slot, kind, macos::build(window, kind));
+    }
 }
 
 #[cfg(windows)]
 pub fn open(slot: &Slot, kind: Kind, window: &mut Window, cx: &mut App) {
-    win::open_later(slot.clone(), kind, window, cx);
+    // 測試的假視窗放不了網頁
+    if !cfg!(test) {
+        win::open_later(slot.clone(), kind, window, cx);
+    }
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]
@@ -899,6 +905,7 @@ fn on_message(kind: Kind, from: &str, body: &str) {
         },
         Msg::Fullscreen { leave } => eprintln!("nook: 全螢幕（只離開 {leave}）"),
         Msg::Export => eprintln!("nook: 匯出筆記"),
+        Msg::Typing(on) => eprintln!("nook: 筆記打到一半 {on}"),
     }
     let _ = chan().0.try_send(msg);
 }

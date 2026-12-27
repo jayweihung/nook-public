@@ -289,8 +289,7 @@ impl Lesson {
             .iter_mut()
             .filter_map(|t| t.illustration.as_mut())
         {
-            i.svg = i.svg.take().filter(|s| crate::wiki::safe_svg(s));
-            i.svg = i.svg.take().map(|s| crate::wiki::xml_mark(&s));
+            i.drop_unsafe();
         }
     }
 
@@ -354,7 +353,7 @@ where
 /// 單字圖（wiki 整理 agent 畫的 `<svg data-illustration>`，自帶背景、不換主題色）：
 /// title 是「詞：一句話記憶點」、desc 是圖畫了什麼；svg 是 None 就只顯示 title。
 /// 沒有 svg 的詞，後端可能給一張 AI 畫的去背貼圖 image（`/static/….webp`，[`crate::api::Client::lesson_paint`] 拿）
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Illustration {
     #[serde(default)]
     pub title: String,
@@ -367,6 +366,13 @@ pub struct Illustration {
 }
 
 impl Illustration {
+    /// 不過 [`crate::wiki::safe_svg`] 的 svg 丟掉
+    pub(crate) fn drop_unsafe(&mut self) {
+        self.svg = (self.svg.take())
+            .filter(|s| crate::wiki::safe_svg(s))
+            .map(|s| crate::wiki::xml_mark(&s));
+    }
+
     /// 圖底下那行；貼圖的 title 只是「詞：中文」，卡片上已經有，改說是 AI 畫的
     pub fn cap(&self) -> Option<&str> {
         match self.image {

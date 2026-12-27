@@ -154,6 +154,8 @@ impl Place {
 pub struct Sweep {
     spec: Spec,
     here: Place,
+    /// 一開始、或題目擺好的那組：跟它不一樣就是他自己撥的
+    home: Place,
     was: Option<Place>,
     rc: Option<live::Rc>,
     guess: Option<Guess>,
@@ -167,6 +169,7 @@ impl Sweep {
         spec.runs.retain(|r| r.curve.sound());
         spec.ok().then(|| Self {
             here: Place::start(&spec),
+            home: Place::start(&spec),
             rc: live::Rc::of(&spec),
             spec,
             was: None,
@@ -342,11 +345,13 @@ impl Sweep {
             let was = std::mem::replace(&mut self.here, Place::grid(at.to_vec()));
             self.was = from.map(|_| was);
         }
+        self.home = self.here.clone();
     }
 
     /// 回到一開始的樣子；在猜的從頭猜
     pub fn reset(&mut self) {
         self.here = Place::start(&self.spec);
+        self.home = self.here.clone();
         (self.was, self.held) = (None, None);
         if let Some(g) = &mut self.guess {
             *g = Guess::default();
@@ -355,6 +360,11 @@ impl Sweep {
 
     pub fn moved(&self) -> bool {
         !self.here.same(&Place::start(&self.spec))
+    }
+
+    /// 他自己撥過、或猜著畫了線（只在記憶體裡）；題目擺的不算
+    pub fn touched(&self) -> bool {
+        !self.here.same(&self.home) || self.guess.as_ref().is_some_and(|g| !g.pts.is_empty())
     }
 
     // ---- 先猜再看 ----
@@ -661,7 +671,7 @@ mod tests {
         assert!(s.before().is_none() && !s.moved());
         assert!(!s.set(0, 1), "沒動不算");
         assert!(!s.set(0, 3) && !s.set(9, 0));
-        assert!(s.set(0, 2) && s.moved());
+        assert!(!s.touched() && s.set(0, 2) && s.moved() && s.touched());
         assert_eq!(s.range(), Some((0., 2.)));
         assert_eq!(
             s.say(None),
@@ -679,7 +689,7 @@ mod tests {
             ("20.0 ps", Some("90.0 ps"))
         );
         s.reset();
-        assert!(!s.moved() && s.before().is_none());
+        assert!(!s.moved() && !s.touched() && s.before().is_none());
     }
 
     // mutation：不留一開始那組 → 答完看不出差在哪；沒算過的照擺 → 整張空的
@@ -689,6 +699,7 @@ mod tests {
         s.set(0, 0);
         s.show(None, Some(&[2, 0]));
         assert_eq!((s.at(0), s.at(1)), (2, 0));
+        assert!(s.moved() && !s.touched(), "題目擺的不算他撥的");
         assert!(s.before().is_none(), "題目沒說原本是哪組：不拿一開始的來比");
         s.show(Some(&[2, 0]), Some(&[1, 0]));
         assert!(

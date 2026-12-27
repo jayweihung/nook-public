@@ -39,6 +39,7 @@ mod split;
 mod stage;
 mod stats;
 mod study;
+mod swap;
 mod teacher;
 mod theme;
 mod trend;
@@ -240,6 +241,22 @@ struct Reading {
     at: Option<At>,
     /// 每換一次位置加一，計時到了還是同一號才送
     seq: u64,
+    /// 筆記框（在網頁裡）有打了還沒存的字
+    noting: bool,
+    /// 有劃線沒存到：只畫在頁面上，關掉就不見
+    unsaved: bool,
+}
+
+impl Reading {
+    /// 這台沒有的書還在下載
+    fn fetching(&self) -> bool {
+        self.status.as_deref().is_some_and(loading)
+    }
+}
+
+/// 打開中、下載到哪的那一行；不是打不開的原因
+fn loading(status: &str) -> bool {
+    status == OPENING || status.starts_with("下載中")
 }
 
 /// 跨書「我的劃線」：新的在前，一次拿一頁
@@ -628,7 +645,7 @@ impl Root {
             section: Section::Library,
             book_from: None,
             natasha_open: true,
-            chat_ended: false,
+            chat_ended: cx.default_global::<Opening>().by_itself.ended,
             natasha_from: Section::Library,
             drawer_open: false,
             main_w: 0.,
@@ -1010,6 +1027,8 @@ impl Root {
             missing: None,
             at: None,
             seq: 0,
+            noting: false,
+            unsaved: false,
         });
         let n = self.wait("book", cx);
         cx.notify();
@@ -1025,10 +1044,7 @@ impl Root {
             };
             let _ = this.update(cx, |r, cx| {
                 // 同一本關掉又開：舊的那次還在下載，不要蓋掉已經開好的
-                let book = (r.reading.as_mut()).filter(|b| {
-                    let s = b.status.as_deref().unwrap_or_default();
-                    b.id == id && (s == OPENING || s.starts_with("下載中"))
-                });
+                let book = (r.reading.as_mut()).filter(|b| b.id == id && b.fetching());
                 if let (Some(b), Some(l)) = (book, line) {
                     b.status = Some(l.into());
                     cx.notify();
@@ -1263,7 +1279,9 @@ impl Root {
             &home.join("Downloads"),
             Some(&reader::notes_file(&book.title)),
         );
+        let doing = crate::swap::doing();
         cx.spawn(async move |this, cx| {
+            let _doing = doing;
             let done = match ask.await {
                 // 按了取消
                 Ok(Ok(None)) | Err(_) => return,
@@ -1298,6 +1316,7 @@ impl Root {
         };
         match m {
             Msg::Ready => {
+                book.noting = false;
                 // 書還在下載時收到的 ready 是前一頁（START）的，不是這本的
                 if book.status.is_some() {
                     return;
@@ -1374,6 +1393,7 @@ impl Root {
                             // shortcut: 沒存到只提醒（頁面上已經標了，關掉就不見）；離線佇列做好再改成排進佇列重送
                             Err(e) => {
                                 eprintln!("nook: 劃線沒存到：{e}");
+                                b.unsaved = true;
                                 b.notice = Some("剛才那筆劃線沒存到，關掉這本就會不見".into());
                                 cx.notify();
                             }
@@ -1413,6 +1433,7 @@ impl Root {
                 cx.notify();
             }
             Msg::Export => self.export_notes(cx),
+            Msg::Typing(on) => book.noting = on,
         }
     }
 
@@ -2989,6 +3010,7 @@ fn main() {
             return cx.restart();
         }
         gpui_kit::init(cx);
+        swap::start(cx);
         gpui_kit::component::set_locale("zh-TW");
         // 系統通知要知道是哪個 App；點了通知就把視窗叫出來、切到熱門
         cx.set_app_identity("org.quarktech.nook", "Nook");
@@ -3043,6 +3065,8 @@ fn main() {
                 MenuItem::action("實際大小", ZoomReset),
             ]),
         ]);
+        let back = swap::Back::from_args(std::env::args());
+        cx.default_global::<Opening>().by_itself = back;
         open_main(fixed, cx);
         // Windows：關掉最後一個視窗就結束（Mac 照慣例留在 Dock，點了由 on_reopen 重開）
         if !cfg!(target_os = "macos") {
@@ -3053,7 +3077,7 @@ fn main() {
             })
             .detach();
         }
-        if fixed.is_none() {
+        if fixed.is_none() && !back.behind {
             cx.activate(true);
         }
     });
@@ -3066,6 +3090,8 @@ struct Opening {
     on: bool,
     /// 點通知叫出來的：開好後切到熱門
     hot: bool,
+    /// 自己重開成新版的
+    by_itself: swap::Back,
 }
 impl gpui_kit::Global for Opening {}
 
@@ -3087,6 +3113,7 @@ fn open_main(fixed: Option<Size<Pixels>>, cx: &mut App) {
         fixed.unwrap_or(size(gpui_kit::px(1400.), gpui_kit::px(900.))),
         cx,
     );
+    let behind = cx.default_global::<Opening>().by_itself.behind;
     let last = last::window(cx).filter(|_| fixed.is_none());
     let open = gpui_kit::open_window(
         WindowOptions {
@@ -3108,7 +3135,7 @@ fn open_main(fixed: Option<Size<Pixels>>, cx: &mut App) {
             } else {
                 WindowKind::Normal
             },
-            focus: fixed.is_none(),
+            focus: fixed.is_none() && !behind,
             ..TitleBar::window_options()
         },
         cx,
@@ -3116,7 +3143,11 @@ fn open_main(fixed: Option<Size<Pixels>>, cx: &mut App) {
     );
     // 視窗是非同步開的：不接住就取消，開不了照舊當掉說原因
     cx.spawn(async move |cx| {
-        open.await.expect("開不了視窗");
+        let _opened = open.await.expect("開不了視窗");
+        #[cfg(target_os = "macos")]
+        if fixed.is_some() {
+            let _ = _opened.0.update(cx, |_, window, _| pass_through(window));
+        }
         cx.update(|cx| {
             if std::mem::take(cx.default_global::<Opening>()).hot {
                 show_hot(cx);
@@ -3405,24 +3436,45 @@ fn shot(window: &mut Window, file: &str) -> async_channel::Receiver<bool> {
     rx
 }
 
+/// gpui 這個視窗的 NSWindow；在主執行緒拿、當場用
+#[cfg(target_os = "macos")]
+fn ns_window(window: &Window) -> Option<*mut objc2::runtime::AnyObject> {
+    use objc2::{msg_send, runtime::AnyObject};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::AppKit(h) = HasWindowHandle::window_handle(window).ok()?.as_raw() else {
+        return None;
+    };
+    let view = h.ns_view.as_ptr().cast::<AnyObject>();
+    // SAFETY: ns_view 是 gpui 這個視窗活著的 NSView；NSView.window 是唯讀屬性
+    let w: *mut AnyObject = unsafe { msg_send![view, window] };
+    (!w.is_null()).then_some(w)
+}
+
+/// 測試的視窗浮在最上層：滑鼠穿過去；`NOOK_GHOST=1` 再淡到看不見。別人正在用這台，不能擋到
+#[cfg(target_os = "macos")]
+fn pass_through(window: &Window) {
+    use objc2::msg_send;
+    let Some(w) = ns_window(window) else {
+        return;
+    };
+    // SAFETY: w 是這個視窗活著的 NSWindow（[`ns_window`]），兩個都是主執行緒設的屬性
+    unsafe {
+        let _: () = msg_send![w, setIgnoresMouseEvents: true];
+        if std::env::var_os("NOOK_GHOST").is_some() {
+            let _: () = msg_send![w, setAlphaValue: 0.01f64];
+        }
+    }
+}
+
 /// 拿自己視窗的編號叫系統的 screencapture（-o 不要陰影、-x 不出聲），等它存好才回
 #[cfg(target_os = "macos")]
 fn save_shot(window: &mut Window, file: &str, done: impl FnOnce(Result<(), String>)) {
-    use objc2::{msg_send, runtime::AnyObject};
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(RawWindowHandle::AppKit(h)) = HasWindowHandle::window_handle(window).map(|h| h.as_raw())
-    else {
+    use objc2::msg_send;
+    let Some(w) = ns_window(window) else {
         return done(Err("拿不到視窗".into()));
     };
-    let view = h.ns_view.as_ptr().cast::<AnyObject>();
-    // SAFETY: ns_view 是 gpui 這個視窗活著的 NSView（在主執行緒拿、當場用）；NSView.window、NSWindow.windowNumber 都是唯讀屬性
-    let num: isize = unsafe {
-        let w: *mut AnyObject = msg_send![view, window];
-        if w.is_null() {
-            return done(Err("視窗還沒放上去".into()));
-        }
-        msg_send![w, windowNumber]
-    };
+    // SAFETY: w 是這個視窗活著的 NSWindow（[`ns_window`]）；windowNumber 是唯讀屬性
+    let num: isize = unsafe { msg_send![w, windowNumber] };
     let start = std::time::SystemTime::now();
     done(
         match std::process::Command::new("/usr/sbin/screencapture")
@@ -3462,6 +3514,7 @@ fn save_shot(_: &mut Window, _: &str, done: impl FnOnce(Result<(), String>)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::swap::tests::{offline, root, what};
 
     #[test]
     fn layout_by_width() {
@@ -3482,5 +3535,24 @@ mod tests {
         // 側欄只列前 7 個；最後的 Natasha 是放大用的，沒有數字鍵
         assert_eq!(Section::ALL[7], Section::Natasha);
         assert!(!Section::ALL[..7].contains(&Section::Natasha));
+    }
+
+    /// 劃線沒存到只畫在頁面上：書還開著就不自己重開
+    #[gpui_kit::test]
+    fn a_lost_highlight_keeps_it_open(cx: &mut gpui_kit::TestAppContext) {
+        let (r, cx) = root(cx);
+        offline(&r, cx);
+        r.update(cx, |r, cx| {
+            r.open(1, BookKind::Pdf, "書".into(), None, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(what(&r, cx), None, "沒下載到");
+        let hl = r#"{"kind":"highlight","color":"yellow","text":"原句","page":3}"#;
+        let hl = reader::parse_msg(hl).unwrap();
+        r.update_in(cx, |r, w, cx| r.on_page(hl, w, cx));
+        cx.run_until_parked();
+        assert_eq!(what(&r, cx), Some("劃線沒存到"));
+        r.update(cx, |r, _| r.reading = None);
+        assert_eq!(what(&r, cx), None);
     }
 }

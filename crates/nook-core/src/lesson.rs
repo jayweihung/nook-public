@@ -691,7 +691,8 @@ pub fn slides_v2(lesson_title: &str, c: &Content, st: &State) -> Vec<Slide> {
         }));
     }
     for (si, &n) in segs.iter().enumerate() {
-        let seg = Some(format!("第 {}/{} 段", si + 1, segs.len()));
+        // 只有一段的不寫：「第 1/1 段」沒說到什麼
+        let seg = (segs.len() > 1).then(|| format!("第 {}/{} 段", si + 1, segs.len()));
         let pts: Vec<&Point> = c.points.iter().filter(|p| p.seg == n).collect();
         for p in &pts {
             deck.push(Deck::Ready(Slide {
@@ -811,6 +812,10 @@ pub fn slides_v2(lesson_title: &str, c: &Content, st: &State) -> Vec<Slide> {
                 });
             }
             Slide {
+                blocks: st
+                    .picked
+                    .get(&i)
+                    .map_or_else(Vec::new, |&p| told_blocks(q, p)),
                 quiz: Some(Quiz {
                     choices: q.choices.clone(),
                     answer: q.answer,
@@ -900,6 +905,20 @@ pub fn pick_question(levels: &[u8], used: &HashSet<usize>, level: u8) -> Option<
         }
     }
     best
+}
+
+/// 選擇題選了 pick 之後的講解：選錯先講那個選項哪裡不對，再講為什麼（老師念的、標的也是這幾格）
+fn told_blocks(q: &QuizItem, pick: usize) -> Vec<Block> {
+    let hint = (q.hints.get(pick).cloned().flatten()).filter(|_| pick != q.answer);
+    let say = |label: &str, text: String| Block {
+        label: label.into(),
+        text,
+        moods: Vec::new(),
+    };
+    (hint.map(|t| say("你選的這個", t)).into_iter())
+        .chain(q.why.clone().map(|t| say("為什麼", t)))
+        .filter(|b| !b.text.trim().is_empty())
+        .collect()
 }
 
 /// 一個重點的每一格：有 cells 照它的格名，沒有就是舊的四塊
@@ -1036,7 +1055,7 @@ pub fn quiz_answer(s: &Slide, pick: usize, sure: Option<bool>, lesson_id: i64) -
     })
 }
 
-/// 老師站在黑板前一句一句講的字幕：講解切句，表格列跳過、條列記號和粗體拿掉。選擇題不講（講解就是答案）
+/// 老師站在黑板前一句一句講的字幕：講解切句，表格列跳過、條列記號和粗體拿掉。選擇題選了才有講解可以講（沒選之前講解就是答案）
 pub fn lecture_lines(s: &Slide) -> Vec<String> {
     lecture_marks(s).into_iter().map(|m| m.text).collect()
 }
@@ -1055,9 +1074,6 @@ pub struct LectureMark {
 
 /// [`lecture_lines`] 每一句連同它在講解裡的位置，一句一個，順序相同
 pub fn lecture_marks(s: &Slide) -> Vec<LectureMark> {
-    if s.blocks.is_empty() || s.quiz.is_some() {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     for (bi, b) in s.blocks.iter().enumerate() {
         // 下一行從 b.text 的哪裡開始
@@ -1558,6 +1574,24 @@ mod tests {
     }
 
     use Kind::*;
+
+    #[test]
+    fn 只有一段的不寫第幾段() {
+        let one = json!({"v": 2, "goal": {}, "points": [{"id": 1, "no": 1, "seg": 1, "text": "營收"}, {"id": 2, "no": 2, "seg": 1, "text": "毛利"}]});
+        let two = json!({"v": 2, "goal": {}, "points": [{"id": 1, "no": 1, "seg": 1, "text": "營收"}, {"id": 2, "no": 2, "seg": 2, "text": "毛利"}]});
+        let segs = |v: serde_json::Value| -> Vec<Option<String>> {
+            let c: Content = serde_json::from_value(v).unwrap();
+            let all = slides_v2("損益表", &c, &State::default());
+            (all.into_iter().filter(|s| s.kind == Point))
+                .map(|s| s.seg)
+                .collect()
+        };
+        assert_eq!(segs(one), [None, None]);
+        assert_eq!(
+            segs(two),
+            [Some("第 1/2 段".into()), Some("第 2/2 段".into())]
+        );
+    }
 
     #[test]
     fn study_days() {
@@ -2262,11 +2296,8 @@ mod tests {
         // mutation：位置只算這一行的、把 byte 當字數 → 紅
         let feel: Vec<_> = m.iter().map(|m| m.mood.as_deref()).collect();
         assert_eq!(feel, [None, None, Some("happy"), Some("thinking")]);
-        let quiz = Slide {
-            quiz: deck()[6].quiz.clone(),
-            ..s("答案是甲。")
-        };
-        assert!(lecture_lines(&quiz).is_empty());
+        // 選擇題：沒選之前沒得講，選了講那個選項的提示和為什麼
+        assert!(lecture_lines(&deck()[6]).is_empty());
         assert_eq!(
             (
                 line_ms("短"),

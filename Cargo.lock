@@ -1247,6 +1247,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "common-reopen"
+version = "0.1.0"
+
+[[package]]
 name = "common-voice"
 version = "0.1.0"
 dependencies = [
@@ -5545,6 +5549,7 @@ dependencies = [
  "common-auth",
  "common-avatar-gpui",
  "common-chart-gpui",
+ "common-reopen",
  "common-voice-cpal",
  "gpui",
  "gpui-component",

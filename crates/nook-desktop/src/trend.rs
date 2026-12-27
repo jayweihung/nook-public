@@ -504,6 +504,8 @@ pub(crate) struct OpenVideo {
     pub(crate) title: SharedString,
     pub(crate) page: web::Slot,
     save: trend::YtSave,
+    /// 頁面上次回報時在播（一停就報）
+    plays: bool,
     /// YouTube 說這部不准嵌入（錯誤 101、150）
     pub(crate) blocked: bool,
     /// 頁面上次要開新視窗、交給瀏覽器的時間（ms）：3 秒內只開一次（資安審查 72eb73a ①）
@@ -512,6 +514,13 @@ pub(crate) struct OpenVideo {
     queue: Vec<TrendVideo>,
     /// 這輪遇到不准嵌入的，連續播跳過
     bad: Vec<String>,
+}
+
+impl Hot {
+    /// 影片在播（swap.rs）
+    pub(crate) fn video_plays(&self) -> bool {
+        self.video.as_ref().is_some_and(|v| v.plays)
+    }
 }
 
 impl OpenVideo {
@@ -1514,6 +1523,7 @@ impl Root {
             title: x.title.clone().unwrap_or_else(|| x.id.clone()).into(),
             page,
             save: trend::YtSave::new(start, now_ms()),
+            plays: false,
             blocked: false,
             outside_at: None,
             queue,
@@ -1850,6 +1860,7 @@ impl Root {
                     eprintln!("nook: 丟掉不是正在播那支的影片進度");
                     return;
                 }
+                v.plays = !paused;
                 let now = now_ms();
                 if let Some(t) = v.save.feed(t, paused, now) {
                     eprintln!("nook: 影片進度寫回 {t} 秒");

@@ -42,12 +42,19 @@ pub(crate) struct Panel {
     /// 題目讀不到的原因
     err: Option<String>,
     /// 開著的那題、寫到哪；回全圖再進同一題還在
-    now: Option<Code>,
+    pub(super) now: Option<Code>,
     pub(crate) on: bool,
     /// 關掉前開著的那題：題目回來了就開
     pub(crate) want: Option<String>,
     box_: Option<Boxed>,
     scroll: gpui_kit::ScrollHandle,
+}
+
+impl Panel {
+    /// 送出的還在跑（回全圖了也算）
+    pub(crate) fn busy(&self) -> bool {
+        self.now.as_ref().is_some_and(Code::busy)
+    }
 }
 
 /// 程式框：哪一題的、標紅的那一行

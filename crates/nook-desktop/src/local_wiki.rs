@@ -657,7 +657,9 @@ impl LocalWiki {
             multiple: false,
             prompt: Some(prompt.into()),
         });
+        let doing = crate::swap::doing();
         cx.spawn(async move |this, cx| {
+            let _doing = doing;
             let Ok(Ok(Some(paths))) = got.await else {
                 return;
             };
@@ -1423,6 +1425,11 @@ impl Root {
     /// Wiki 頁切在「這台電腦」
     pub(crate) fn wiki_local(&self) -> bool {
         self.local.on == Some(true)
+    }
+
+    /// 這台的 Natasha 有問答、在回、在念，或有沒送成的那題（swap.rs）
+    pub(crate) fn local_half(&self, cx: &gpui_kit::App) -> bool {
+        (self.local.ask.as_ref()).is_some_and(|a| a.read(cx).half())
     }
 
     /// 正在看本機的東西：Natasha 欄、⌘K、閱讀進度這時都不連後端

@@ -116,6 +116,8 @@ internal class Figs(
             hint.text = when { gone -> lost; miss -> "圖拿不到，點一下再試"; else -> "圖載入中…" }
             hint.isClickable = miss; if (miss) hint.minHeight = act.dp(48)
             hint.visibility = if (img.visibility == VISIBLE && !miss) GONE else VISIBLE
+            // 圖還沒來、拿不到：不留一行「AI 畫的」
+            if (paint && link == null) told.visibility = if (hint.visibility == VISIBLE) GONE else VISIBLE
         }
 
         override fun onAttachedToWindow() { super.onAttachedToWindow(); cards += this; viewTreeObserver.addOnPreDrawListener(this) }

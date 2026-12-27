@@ -47,7 +47,7 @@ pub enum ApiError {
     Refused(u16, String),
     /// 沒拿到回應（連不上、逾時、中途斷線）
     Network(String),
-    /// 回應格式不對（JSON 對不上、書檔不是 pdf/epub）
+    /// 回應格式不對（JSON 對不上、書檔不是 pdf/epub）：裡面是給人看的一句
     Parse(String),
     /// 超過下載上限，已中止
     TooLarge(u64),
@@ -64,7 +64,7 @@ impl std::fmt::Display for ApiError {
             ApiError::Http(s) => write!(f, "伺服器回 HTTP {s}"),
             ApiError::Refused(_, detail) => write!(f, "{detail}"),
             ApiError::Network(e) => write!(f, "連線失敗：{e}"),
-            ApiError::Parse(e) => write!(f, "回應格式不對：{e}"),
+            ApiError::Parse(e) => write!(f, "{e}"),
             ApiError::TooLarge(n) => write!(f, "超過下載上限 {n} bytes"),
             ApiError::Insecure => write!(f, "站台網址只能是正式站或本機"),
         }
@@ -92,10 +92,21 @@ impl ApiError {
     }
 }
 
+/// JSON 對不上時畫面上寫的
+const BAD_REPLY: &str = "伺服器回的內容讀不懂，等一下再試";
+
+/// JSON 對不上：缺哪個欄位、第幾行是給我們查的，只進 stderr
+impl From<serde_json::Error> for ApiError {
+    fn from(e: serde_json::Error) -> Self {
+        eprintln!("nook: 回應格式不對：{e}");
+        ApiError::Parse(BAD_REPLY.into())
+    }
+}
+
 impl From<ureq::Error> for ApiError {
     fn from(e: ureq::Error) -> Self {
         match e {
-            ureq::Error::Json(e) if !e.is_io() => ApiError::Parse(e.to_string()),
+            ureq::Error::Json(e) if !e.is_io() => e.into(),
             // http_status_as_error 關掉了，這裡剩下的都是沒拿到（完整）回應
             other => ApiError::Network(why(&other)),
         }
@@ -1083,7 +1094,7 @@ impl Client {
         if v.get("updated_at").is_none() {
             return Ok(p.clone());
         }
-        serde_json::from_value(v).map_err(|e| ApiError::Parse(e.to_string()))
+        Ok(serde_json::from_value(v)?)
     }
 
     pub fn annotations(&self, id: i64) -> Result<Vec<Annotation>> {
@@ -1283,7 +1294,7 @@ impl Client {
                 .unwrap_or_default(),
             v => v,
         };
-        serde_json::from_value(list).map_err(|e| ApiError::Parse(e.to_string()))
+        Ok(serde_json::from_value(list)?)
     }
 
     /// 一份報告的 HTML。名字只收 `[\w.-]`（同手機的白名單），不讓路徑跑出 reports/
@@ -1558,8 +1569,7 @@ impl Client {
         let Some((name, kept, round)) = self.slot(path, query)? else {
             return self.get_json(path, query);
         };
-        let parse =
-            |b: &[u8]| serde_json::from_slice(b).map_err(|e| ApiError::Parse(e.to_string()));
+        let parse = |b: &[u8]| serde_json::from_slice(b).map_err(ApiError::from);
         if self.only_kept {
             let b = (kept.get(&name)).ok_or(ApiError::Network("沒有上次的內容".into()))?;
             return parse(&b);
@@ -1907,6 +1917,22 @@ pub(crate) mod tests {
             client("http://127.0.0.1:9").download_app(APP_MAC, &rel("x"), &mut Vec::new()),
             Err(ApiError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn 內容對不上_畫面寫人看得懂的一句() {
+        let e: ApiError = serde_json::from_str::<Vec<u8>>("{}").unwrap_err().into();
+        assert_eq!(e.to_string(), BAD_REPLY);
+        // 收到的 JSON 對不上（統計那次缺 daily）：不會把 missing field 那句丟給他
+        let (base, h) = serve(reply("200 OK", "", b"{}"));
+        let got = client(&base).get_json::<Vec<u8>>("/x", &[]);
+        assert_eq!(got.unwrap_err().to_string(), BAD_REPLY);
+        h.join().unwrap();
+        // 自己寫的原因照舊看得到，前面不加術語
+        assert_eq!(
+            ApiError::Parse("只能附圖片".into()).to_string(),
+            "只能附圖片"
+        );
     }
 
     #[test]

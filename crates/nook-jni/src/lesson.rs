@@ -57,6 +57,8 @@ struct Sitting {
     hand_said: u32,
     /// 這堂拿過的點陣圖、立體模型（網址 → 內容）：翻回來不用再等
     paints: HashMap<String, Vec<u8>>,
+    /// 課為了一句問話停著：什麼時候自己接著講
+    go_on: seat::GoOn,
 }
 
 /// 登出、換金鑰：這一堂和還沒送的都丟掉（API 換好之後才叫）
@@ -137,13 +139,15 @@ impl Sitting {
             "lineSaid": lines.iter().skip(s.line.saturating_sub(1)).take(2.min(s.line + 1)).map(String::as_str).collect::<String>(),
             // 講解控制列（#618）：第幾句、共幾句、暫停中（暫停時不念、不換句）
             "lineAt": s.line, "lines": lines.len(), "paused": s.paused,
+            // 最後一句念完了：那顆鍵換成「從頭再講」
+            "told": s.told,
             // 念稿一次最多 TTS_MAX 字：切好給手機一段一段念（#603）
-            "lineSay": lines.get(s.line).filter(|_| !s.paused).map(|l| nook_core::natasha::chunks(l)),
+            "lineSay": lines.get(s.line).filter(|_| s.lecturing()).map(|l| nook_core::natasha::chunks(l)),
             // 人物：這句的語氣、沒出聲時嘴動多久
             "lineMood": nook_core::lesson::lecture_marks(slide).into_iter().nth(s.line).and_then(|m| m.mood),
             "lineLen": lines.get(s.line).map(|l| line_ms(l)),
-            "lineMs": if s.line + 1 < lines.len() && !s.paused { line_ms(&lines[s.line]) } else { 0 },
-            "end": s.end.as_ref().map(|e| {
+            "lineMs": lines.get(s.line).filter(|_| s.lecturing()).map_or(0, |l| line_ms(l)),
+            "end": s.end_here().map(|e| {
                 let (head, next, ready) = end_words(e);
                 let skills: Vec<String> = skill_words(e).into_iter().map(|(w, _)| w).collect();
                 let skills = (!skills.is_empty())
@@ -403,21 +407,29 @@ fn hand_step(ms: u64) -> Option<Value> {
 /// 三格自評，左到右
 const GRADES: [SelfGrade; 3] = [SelfGrade::Know, SelfGrade::Hard, SelfGrade::Again];
 
+/// 課為了一句問話停著的時候一直問（不連網）：現在要不要自己接著講。0 還不用、1 正在數那幾秒、2 接著講（只回一次）
+pub fn go_on(now: u64, b: seat::Break) -> i32 {
+    let mut g = lock(&SEAT);
+    let Some(s) = g.as_mut() else { return 0 };
+    if s.go_on.due(now, b) {
+        2
+    } else {
+        i32::from(s.go_on.waiting())
+    }
+}
+
 /// 黑板旁邊的講解（同桌面 explain）：`{"say"|"ok","items":[[小標,字]],"source","wiki"}`（wiki＝出處那頁，點了開），什麼都沒有（目標、小結）是 null。
 /// 老師正在講第 `line` 句：那格的字多一段 "said" 標出那句（#762）
 fn explain(slide: &Slide, picked: Option<usize>, line: usize) -> Value {
     let mut items: Vec<Value> = Vec::new();
     let mut v = json!({ "source": slide.source.as_ref().map(|s| format!("出處：{s}")), "wiki": slide.source });
+    // 選了之後要講的在 blocks 裡（選錯的提示、為什麼），跟重點那張一樣標念到的那句
+    if let (Some(q), Some(p)) = (&slide.quiz, picked) {
+        v["ok"] = json!(p == q.answer);
+    }
     match (&slide.quiz, picked) {
         (Some(_), None) => v["say"] = json!("選了答案才會講"),
-        (Some(q), Some(p)) => {
-            let ok = p == q.answer;
-            v["ok"] = json!(ok);
-            let hint = q.hints.get(p).cloned().flatten().filter(|_| !ok);
-            let words = hint.into_iter().chain(q.why.clone());
-            items.extend(words.map(|w| json!([null, script(&w)])));
-        }
-        _ if slide.blocks.is_empty() && slide.source.is_none() => return Value::Null,
+        (None, _) if slide.blocks.is_empty() && slide.source.is_none() => return Value::Null,
         _ => {
             let said = lecture_marks(slide).into_iter().nth(line);
             items.extend(slide.blocks.iter().enumerate().map(|(bi, b)| {
@@ -481,6 +493,7 @@ pub fn load(tutor: &str) -> Value {
         hand_no: 0,
         hand_said: 0,
         paints: HashMap::new(),
+        go_on: seat::GoOn::default(),
     };
     NO.store(s.no, Ordering::SeqCst); // 輪數只在 SEAT 的鎖裡改
     s.seat.load(resp, saved, study);
@@ -558,7 +571,7 @@ pub fn act(what: &str, i: usize) -> Option<Value> {
         "sure" => s.seat.toggle_sure(i == 1),
         "line" => _ = s.seat.next_line(),
         "seek" => _ = s.seat.set_line(i),
-        "pause" => s.seat.paused = !s.seat.paused,
+        "pause" => s.seat.toggle_pause(),
         _ => {}
     }
     Some(s.view())
@@ -869,6 +882,25 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonCut<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonGoOn<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    now: jlong,
+    held: jboolean,
+    told: jboolean,
+    quiet: jboolean,
+) -> jint {
+    guard(&mut env, 0, |_| {
+        let b = seat::Break {
+            held: held != 0,
+            told: told != 0,
+            quiet: quiet != 0,
+        };
+        Ok(go_on(u64::try_from(now).unwrap_or(0), b))
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonInterrupt<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -1122,15 +1154,32 @@ mod tests {
         let v = act("seek", 9).unwrap();
         assert_eq!((&v["lineAt"], &v["lines"]), (&json!(1), &json!(2)));
         // 剛念的兩句：上一句的尾巴還在喇叭裡，也要認得
-        assert_eq!(v["lineSaid"], first + v["line"].as_str().unwrap());
+        assert_eq!(v["lineSaid"], first.clone() + v["line"].as_str().unwrap());
         let v = act("pause", 0).unwrap();
         assert!(v["paused"] == false && v["lineSay"][0] == v["line"]);
-        act("seek", 0).unwrap();
+        // 最後一句也看著，念完就是講完：不再念、那顆鍵變從頭再講
+        assert!(v["lineMs"].as_u64().unwrap() > 0 && v["told"] == false);
+        let v = act("line", 0).unwrap();
+        assert_eq!(
+            (&v["told"], &v["paused"], &v["lineSay"], &v["lineMs"]),
+            (&json!(true), &json!(false), &Value::Null, &json!(0))
+        );
+        let v = act("pause", 0).unwrap();
+        assert_eq!(
+            (&v["told"], &v["lineAt"], &v["lineSay"][0]),
+            (&json!(false), &json!(0), &json!(first))
+        );
         assert!(figure(2, 400, 400).unwrap().starts_with(b"\x89PNG") && figure(1, 9, 9).is_none());
         assert_eq!(act("go", 3).unwrap()["explain"]["say"], "選了答案才會講");
         let v = act("pick", 0).unwrap();
         assert_eq!(v["quiz"]["choices"][0]["is"], "bad");
         assert_eq!(v["explain"]["items"][0][1]["text"], "不是");
+        // 選完就從講解第一句念起，也標出那句
+        assert_eq!(
+            (&v["line"], &v["lineSay"][0], &v["explain"]["ok"]),
+            (&json!("不是"), &json!("不是"), &json!(false))
+        );
+        assert_eq!(v["explain"]["items"][0][1]["spans"][0][2], "said");
 
         assert_eq!(sync(true), json!({})); // 403 不是登出
         let v = view().unwrap();
@@ -1148,6 +1197,24 @@ mod tests {
         assert_eq!(finish(), json!({}));
         let v = view().unwrap();
         assert_eq!((&v["finish"], &v["again"]), (&json!(false), &json!(0)));
+        // 這堂上完那段只在最後一張
+        lock(&SEAT).as_mut().unwrap().seat.end =
+            serde_json::from_value(json!({"advanced": true, "pending": false, "skills": []})).ok();
+        let v = view().unwrap();
+        assert!(v["end"]["head"].is_string());
+        assert_eq!(act("go", 2).unwrap()["end"], Value::Null);
+        // 問完接著講：安靜滿四秒回一次 2
+        let b = seat::Break {
+            held: true,
+            told: true,
+            quiet: true,
+        };
+        assert_eq!(
+            [10, 4009, 4010].map(|t| go_on(t, b)),
+            [1, 1, 2],
+            "四秒到了才接"
+        );
+        assert_eq!(go_on(4011, seat::Break { held: false, ..b }), 0);
         let log = lock(&log).clone();
         assert_eq!(log.len(), 4, "{log:?}"); // 兩筆作答、一次進度、一次完成
         set_token(&site, None).unwrap();

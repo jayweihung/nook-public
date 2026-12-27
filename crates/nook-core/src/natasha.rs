@@ -535,6 +535,13 @@ pub struct Line {
     /// 她這則畫的、從書或 Wiki 拿的那張圖（#778），畫在字的下面
     #[serde(default, deserialize_with = "crate::hand::drawn")]
     pub figure: Option<crate::lesson::Figure>,
+    /// 交出去的任務有結果時才有（#1303）：哪一格、哪張卡、做到哪
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    pub from_label: Option<String>,
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    pub task: Option<i64>,
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    pub state: Option<String>,
 }
 
 impl crate::thread::Row for Line {
@@ -550,6 +557,26 @@ impl Line {
     pub fn hers(&self) -> bool {
         self.from == NATASHA
     }
+
+    /// 任務的結果、那一格回的話（#1303）：不是她說的，也不是他說的
+    pub fn result(&self) -> bool {
+        self.from == "kit"
+    }
+
+    /// 結果那一行的開頭：「Nook 前端　#1310 做完了」
+    pub fn result_head(&self) -> String {
+        let who = self.from_label.as_deref().map(str::trim).unwrap_or("");
+        let task = self.task.map_or(String::new(), |n| format!("#{n} "));
+        let what = match self.state.as_deref() {
+            Some("done") => "做完了",
+            Some("returned") => "退回來了",
+            Some("failed") => "沒開成",
+            Some("opened") => "開好了",
+            Some("reply") => "回你了",
+            _ => "有新消息",
+        };
+        format!("{who}　{task}{what}").trim().to_owned()
+    }
 }
 
 /// 收尾了，她最後沒有一則、也沒寫到半句的時候畫面講的話（不講看起來像沒送出，站長 12/18 23:25）
@@ -557,7 +584,12 @@ pub const NO_REPLY: &str = "她這輪沒回成（後端沒寫出字），再說�
 
 /// 收尾後的對話串最後不是她、寫到的也是空的：後端那輪沒寫出字（失敗、逾時、找不到那輪）
 pub fn no_reply(chat: &[Line], tail: &str) -> bool {
-    tail.trim().is_empty() && !chat.last().is_some_and(Line::hers)
+    tail.trim().is_empty() && !last_said(chat).is_some_and(Line::hers)
+}
+
+/// 他和她最後說的那句：任務結果隨時會插進來，不算
+pub fn last_said(chat: &[Line]) -> Option<&Line> {
+    chat.iter().rev().find(|l| !l.result())
 }
 
 /// 打開時要的：最近 30 則（舊的在前）和還在寫的那一輪
@@ -663,7 +695,7 @@ impl Live {
             .looking()
             .or_else(|| self.doing.clone().filter(|d| !d.is_empty()));
         let plain = match self.status.as_str() {
-            "pending" => "在叫她",
+            "pending" => crate::typing::CALLING,
             _ => "她在想",
         };
         (doing.unwrap_or_else(|| plain.into()), false)
@@ -1299,6 +1331,21 @@ mod tests {
     }
 
     #[test]
+    fn 任務結果另算一種_開頭寫得出誰和哪張卡() {
+        let l = |v: serde_json::Value| serde_json::from_value::<Line>(v).unwrap();
+        let done = l(
+            serde_json::json!({"id": 9, "from": "kit", "kind": "result", "from_label": "Nook 前端",
+            "body": "改好了", "state": "done", "task": 1310, "reply_to": 5, "at": null}),
+        );
+        assert!(done.result() && !done.hers());
+        assert_eq!(done.result_head(), "Nook 前端　#1310 做完了");
+        // 欄位少了、狀態不認得也畫得出來
+        let odd = l(serde_json::json!({"id": 9, "from": "kit", "state": "x", "task": null}));
+        assert_eq!(odd.result_head(), "有新消息");
+        assert!(!l(serde_json::json!({"id": 9, "from": "jay"})).result());
+    }
+
+    #[test]
     fn 收尾沒回才講() {
         let l = |from: &str| Line {
             id: 1,
@@ -1310,7 +1357,13 @@ mod tests {
             moods: Vec::new(),
             pictures: Vec::new(),
             figure: None,
+            from_label: None,
+            task: None,
+            state: None,
         };
+        // 任務結果插在後面（#1303）：她回過就是回過，沒回照樣要講
+        assert!(!no_reply(&[l("jay"), l(NATASHA), l("kit")], ""));
+        assert!(no_reply(&[l(NATASHA), l("jay"), l("kit")], ""));
         assert!(no_reply(&[l("jay")], ""));
         assert!(no_reply(&[], " "));
         assert!(!no_reply(&[l("jay")], "寫到一半"));

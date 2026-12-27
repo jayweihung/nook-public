@@ -286,6 +286,13 @@ fn theme_card(x: &'static Theme, on: bool, t: &Tokens, cx: &mut Context<Root>) -
         )
 }
 
+impl Settings {
+    /// 新版的安裝檔下載到一半（swap.rs）
+    pub(crate) fn downloading(&self) -> bool {
+        self.got.is_some()
+    }
+}
+
 impl Root {
     /// 登出、過期、換帳號：下次打開再查一次（下載中的讓它下載完）
     pub(crate) fn settings_reset(&mut self) {
@@ -320,6 +327,7 @@ impl Root {
                 if ready.await {
                     let _ = this.update(cx, |r, cx| {
                         r.settings.ready = true;
+                        crate::swap::alone(cx);
                         cx.notify();
                     });
                 }

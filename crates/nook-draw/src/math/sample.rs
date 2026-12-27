@@ -62,7 +62,7 @@ pub(super) struct Sample {
 }
 
 /// 第 `i` 個籤，0 到 1；同一個 `i` 永遠一樣（splitmix64）
-fn lot(seed: u64, i: u64) -> f64 {
+pub(super) fn lot(seed: u64, i: u64) -> f64 {
     let mut z = seed.wrapping_add((i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);

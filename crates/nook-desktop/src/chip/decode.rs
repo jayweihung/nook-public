@@ -25,7 +25,7 @@ pub(super) struct Panel {
 #[derive(Default)]
 pub(super) struct Decode {
     /// PROTOS 的第幾個；None 還沒選
-    proto: Option<usize>,
+    pub(super) proto: Option<usize>,
     /// 協定的每條線接哪條訊號
     lines: Vec<Option<SigId>>,
     mode: u8,

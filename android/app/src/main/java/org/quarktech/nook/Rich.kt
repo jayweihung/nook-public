@@ -92,8 +92,8 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
 
     private fun plain(s: CharSequence, size: Float, c: Int = col(R.color.fg)): TextView = act.text("", size, c).apply { text = s; setTextIsSelectable(true) }
 
-    /** 一塊字（rich.rs 的 {"text","spans"}）；上課的黑板字也用這個 */
-    fun line(x: JSONObject, size: Float, c: Int = col(R.color.fg)): TextView {
+    /** 一塊字（rich.rs 的 {"text","spans"}）；上課的黑板字也用這個。said：正在講的那句要不要標 */
+    fun line(x: JSONObject, size: Float, c: Int = col(R.color.fg), said: Boolean = true): TextView {
         val spans = x.optJSONArray("spans") ?: JSONArray()
         var link = false
         var low = false
@@ -111,7 +111,7 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
                 "sub" -> { low = true; listOf(Script(.3f)) }
                 "sup" -> listOf(Script(-.32f))
                 // 老師正在講的這句（#762）：強調色字＋淡底，同影音逐字稿正在念的那句
-                "said" -> listOf(Said(col(R.color.accent)))
+                "said" -> if (said) listOf(Said(col(R.color.accent))) else emptyList()
                 "h1" -> listOf(StyleSpan(Typeface.BOLD), RelativeSizeSpan(1.3f))
                 "h2" -> listOf(StyleSpan(Typeface.BOLD), RelativeSizeSpan(1.2f))
                 else -> listOf(StyleSpan(Typeface.BOLD), RelativeSizeSpan(1.07f)) // h3 以下

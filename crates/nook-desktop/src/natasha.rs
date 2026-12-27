@@ -234,6 +234,20 @@ impl Natasha {
         self.typed < self.partial.len() || self.tail.is_some()
     }
 
+    /// 她那邊有做到一半的：一直聊著（暫停也算）、在送、在回、在錄、在聽寫、在念，附了圖、沒送成的那句還在（swap.rs）
+    pub(crate) fn half(&self) -> bool {
+        self.chat.is_some()
+            || self.busy()
+            || self.growing()
+            || self.speaker.as_ref().is_some_and(Speaker::speaking)
+            || self.held.is_some()
+            || self.wait
+            || !self.shots.is_empty()
+            || self.fitting > 0
+            || !self.unsent.is_empty()
+            || self.unsaid.is_some()
+    }
+
     /// 先不換段：她在回、在送、在錄、在聽寫、在整理重點（那一輪屬於原本那段）
     fn busy(&self) -> bool {
         self.waiting() || self.rec.is_some() || self.hearing || self.notes_for.is_some()
@@ -336,6 +350,45 @@ impl Natasha {
         self.closing = false;
         self.notes_for = None;
     }
+}
+
+/// 交出去的任務有結果（#1303）：不是她說的也不是他說的，畫成一行，跟泡泡分得開
+fn result_row(l: &Line, lit: bool, t: &Tokens) -> Div {
+    div().flex().justify_center().child(
+        div()
+            .max_w(px(640.))
+            .min_w_0()
+            .flex()
+            .items_start()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(7.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(if lit { t.accent } else { t.line }))
+            .child(
+                Icon::new(match l.state.as_deref() {
+                    Some("returned" | "failed") => IconName::CircleX,
+                    _ => IconName::Check,
+                })
+                .size(px(14.))
+                .mt(px(2.))
+                .flex_none()
+                .text_color(rgb(t.accent)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(tx(12.))
+                            .text_color(rgb(t.muted))
+                            .child(l.result_head()),
+                    )
+                    // 別格寫的字：照原文，不排版、不做連結
+                    .child(div().text_size(tx(13.)).child(l.body.clone())),
+            ),
+    )
 }
 
 /// 對話算不算在最下面（離底 `below`、總共能捲 `room`）。最後一下滾輪往上的不算：觸控板慢慢捲一次不到兩點，
@@ -1344,7 +1397,9 @@ impl Root {
             multiple: true,
             prompt: Some("附圖".into()),
         });
+        let doing = crate::swap::doing();
         cx.spawn(async move |this, cx| {
+            let _doing = doing;
             if let Ok(Ok(Some(paths))) = got.await {
                 let raw = paths.into_iter().map(Raw::File).collect();
                 let _ = this.update(cx, |r, cx| r.natasha_attach(raw, cx));
@@ -1450,6 +1505,10 @@ impl Root {
             self.natasha_hush();
         }
         self.others_hold(With::Natasha, cx);
+        // 講到一半問她的：她答完念完，課自己接著講
+        if let Some(s) = self.classroom.seat.as_mut() {
+            s.asked_her = s.resume;
+        }
         // 選的字只跟著下一句送一次（審查 1d2dd8c）
         self.natasha.selection = None;
         self.wiki_unpick();
@@ -1487,6 +1546,9 @@ impl Root {
             moods: Vec::new(),
             pictures: (0..shots.len()).map(|i| Picture { id: temp(i) }).collect(),
             figure: None,
+            from_label: None,
+            task: None,
+            state: None,
         });
         n.lines.spoke(now_secs());
         if !n.waiting() {
@@ -1637,6 +1699,9 @@ impl Root {
                 let body = format!("{}（被你打斷）", self.natasha.partial);
                 self.natasha.lines.push(Line {
                     id: -job,
+                    from_label: None,
+                    task: None,
+                    state: None,
                     ids: Vec::new(),
                     from: natasha::NATASHA.into(),
                     body,
@@ -1899,6 +1964,30 @@ impl Root {
         n.waiting() && voice && !n.mute || n.speaker.as_ref().is_some_and(Speaker::speaking)
     }
 
+    /// 她的回答整段念完了（沒念的、念不出來的、換去別處停掉的不算）
+    pub(crate) fn natasha_told(&self) -> bool {
+        let n = &self.natasha;
+        !n.script.is_empty() && !n.mute && n.voiceless.is_none() && !self.her_turn()
+    }
+
+    /// 還輪到她、或他正在跟她說：在想、在念（含暫停）、在錄、在聽寫、他說了「等一下」
+    pub(crate) fn her_turn(&self) -> bool {
+        let n = &self.natasha;
+        n.waiting()
+            || n.rec.is_some()
+            || n.hearing
+            || n.held.is_some()
+            || n.wait
+            || n.speaker.as_ref().is_some_and(Speaker::speaking)
+    }
+
+    /// 她正在出聲，或他按著跟她說話（老師先不開口）
+    pub(crate) fn her_loud(&self) -> bool {
+        let n = &self.natasha;
+        let on = |sp: &Speaker| sp.speaking() && !sp.paused();
+        n.rec.is_some() || n.hearing || n.speaker.as_ref().is_some_and(on)
+    }
+
     /// 正在念的停掉，還在寫的照樣寫完、不念；下一句再念
     pub(crate) fn natasha_unread(&mut self, why: &'static str) {
         let n = &mut self.natasha;
@@ -2112,6 +2201,8 @@ impl Root {
                 if let Some(sp) = &r.natasha.speaker {
                     sp.stop();
                 }
+                // 他按停的：課不自己接著講（同停老師的回答）
+                r.lecture_stay();
                 cx.notify();
             },
         };
@@ -2144,7 +2235,7 @@ impl Root {
                 let tail = r.natasha.partial.clone();
                 match r.natasha_done(r.natasha.seq, got) {
                     Some(c) => {
-                        let last = c.chat.last().filter(|l| l.hers()).cloned();
+                        let last = natasha::last_said(&c.chat).filter(|l| l.hers()).cloned();
                         let none = natasha::no_reply(&c.chat, &tail);
                         r.natasha_lines(topic.as_deref(), c.chat);
                         r.natasha.lines.spoke(now_secs());
@@ -2814,6 +2905,10 @@ impl Root {
                     .scroll_to_top_of_item(kids.saturating_sub(1).max(1));
             }
             kids += 1;
+            if l.result() {
+                list = list.child(result_row(l, lit, t));
+                continue;
+            }
             let last = i + 1 == end || !n.lines.lines()[i + 1..].iter().any(Line::hers);
             let tail = (n.tail.as_ref()).filter(|(body, _)| last && l.hers() && *body == l.body);
             let body = tail.map(|(body, at)| typing::tidy(body, *at));
@@ -3570,6 +3665,29 @@ mod tests {
     }
 
     use super::*;
+
+    /// 沒在用時自己重開成新版之前問的：每一種做到一半都要擋
+    #[test]
+    fn 她做到一半的都算() {
+        assert!(!Natasha::default().half());
+        let on: [fn(&mut Natasha); 10] = [
+            |n| n.sending = true,
+            |n| n.job = Some(1),
+            |n| n.closing = true,
+            |n| n.hearing = true,
+            |n| n.notes_for = Some("v".into()),
+            |n| n.partial = "還沒長完".into(),
+            |n| n.held = Some(Default::default()),
+            |n| n.wait = true,
+            |n| n.fitting = 1,
+            |n| n.unsaid = Some("沒送成的".into()),
+        ];
+        for (i, on) in on.into_iter().enumerate() {
+            let mut n = Natasha::default();
+            on(&mut n);
+            assert!(n.half(), "第 {i} 種");
+        }
+    }
 
     #[test]
     fn 同一輪只排一次_整理重點的補記上() {

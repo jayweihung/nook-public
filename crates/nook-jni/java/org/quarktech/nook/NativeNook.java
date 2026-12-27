@@ -293,6 +293,9 @@ public final class NativeNook {
     public static native String lessonAsk(String question, boolean spoken, boolean over, boolean reading);
     /** 換他說（不連網）：老師寫到一半的停在那裡，回的同 lessonAsk */
     public static native String lessonCut();
+    /** 課為了一句問話停著時一直問（不連網）：held 課本來在講、為了問話才停；told 答完也念完了；quiet 沒人說話、人還在教室。
+     *  回 0 還不用、1 正在數那幾秒、2 現在自己接著講（只回一次）。now 是只會往前的毫秒 */
+    public static native int lessonGoOn(long now, boolean held, boolean told, boolean quiet);
     /** 跟後端說打斷了哪一題（會連網） */
     public static native void lessonInterrupt(long id);
     /** 過了 ms：老師寫到一半的字再長出來一點：{"hand":同 lessonView,"go":還要再叫}；換了張、下課了是 null。不連網 */
@@ -595,6 +598,8 @@ public final class NativeNook {
     public static native String wordsDo(String op);
     /** 單字庫連網的（別在主執行緒叫）：op 是 {"do":push|sync|deal|look|dict|clip}，回的見 nook-jni words.rs 的 net */
     public static native String wordsNet(String op);
+    /** 單字的圖，key 是 wordsSee 給的 pic：同 natashaFigure，沒有這張、畫不出來回空的陣列，這次拿不到回 null */
+    public static native byte[] wordsFigure(long key, int w, int h);
     /** 這句裡哪幾段存過了：[從,到,從,到…]（字串的位置）；不連網 */
     public static native int[] wordsHits(String line);
 }

@@ -185,7 +185,9 @@ impl Root {
         (self.last, self.last_saved) = (l.clone(), l.clone());
         self.last_window(window, cx);
         let look = theme::look();
-        if off() || !look.reopen || self.api.is_none() {
+        // 自己重開成新版的不是他關的：設定選「到館藏」也回原頁
+        let back = cx.default_global::<crate::Opening>().by_itself.back;
+        if off() || !(look.reopen || back) || self.api.is_none() {
             return;
         }
         let find = |t: &str| page_of(t).map(|(s, _)| s);

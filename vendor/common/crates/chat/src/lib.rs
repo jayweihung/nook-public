@@ -25,6 +25,8 @@ const LOST: &str = "暫時讀不到她寫到哪，會自己再試";
 
 const PATH: &str = "/knowledge/agents/chief";
 const NATASHA: &str = "manager.chief";
+/// 任務結果那幾則是 kit 放的（#1303）
+const KIT: &str = "kit";
 /// 被額度擋住時慢慢問；讀不到隔一下再試（她在寫時多久問一次在 [`typing::ask_again`]）
 const PAUSED_EVERY: i64 = 30_000;
 const RETRY: i64 = 5_000;
@@ -66,11 +68,30 @@ pub struct Line {
     /// 問的時候圈起來的那段
     #[serde(default)]
     pub selection: Option<String>,
+    /// 誰放的（[`Line::result`] 才用：哪一格）
+    #[serde(default)]
+    pub from_label: Option<String>,
+    /// 任務做到哪（[`Line::result`] 才有）：reply、done、returned，不認得的照字串留著
+    #[serde(default)]
+    pub state: Option<String>,
+    /// 哪張任務卡（[`Line::result`] 才有）
+    #[serde(default)]
+    pub task: Option<i64>,
 }
 
 impl Line {
     pub fn hers(&self) -> bool {
         self.from == NATASHA
+    }
+
+    /// 交出去的任務的結果、那一格回的話（#1303）：不是她說的，也不是他說的，畫成一行結果
+    pub fn result(&self) -> bool {
+        self.from == KIT
+    }
+
+    /// 他說的
+    pub fn his(&self) -> bool {
+        !self.hers() && !self.result()
     }
 
     /// 能點的出處：只收 https
@@ -400,7 +421,7 @@ impl Talk {
         if !std::mem::replace(&mut self.open, true) {
             (self.stale, self.due) = (true, 0);
         }
-        let waiting = self.job.is_none() && self.lines.last().is_some_and(|l| !l.hers());
+        let waiting = self.job.is_none() && self.said().is_some_and(Line::his);
         if !self.loaded && self.note.is_none()
             || waiting && !self.stale && now - self.loaded_at > LOOK_EVERY
         {
@@ -538,7 +559,7 @@ impl Talk {
                 self.lines = c.chat;
                 self.tail = self.tail.take().and_then(|t| self.settle(t));
                 if let Some((a, _)) = &self.unsent {
-                    let got = |l: &&Line| l.id > newest && !l.hers() && l.body == a.text;
+                    let got = |l: &&Line| l.id > newest && l.his() && l.body == a.text;
                     if let Some(id) = self.lines.iter().rev().find(got).map(|l| l.id) {
                         (self.sent, self.unsent) = (id, None);
                     }
@@ -549,13 +570,13 @@ impl Talk {
                         self.job = Some(j);
                     }
                 }
-                let answered = self.lines.last().is_some_and(Line::hers);
+                let answered = self.said().is_some_and(Line::hers);
                 if answered {
                     self.since = None;
                 }
                 if std::mem::take(&mut self.ended) && self.job.is_none() && !answered {
                     self.note = Some(NO_REPLY.into());
-                } else if self.job.is_none() && self.lines.last().is_some_and(|l| !l.hers()) {
+                } else if self.job.is_none() && self.said().is_some_and(Line::his) {
                     self.note = Some(LATER.into());
                 }
             }
@@ -614,7 +635,7 @@ impl Talk {
     /// 重讀回來了：她這次回的那則從畫面長到的地方接著長。沒有回答、已經長完的不用
     fn settle(&self, t: Tail) -> Option<Tail> {
         let was = t.id.unwrap_or(self.sent);
-        let l = self.lines.last().filter(|l| l.hers())?;
+        let l = self.said().filter(|l| l.hers())?;
         let new = if t.id.is_some() {
             l.id == was
         } else {
@@ -630,12 +651,16 @@ impl Talk {
 
     // ── 畫面 ──
 
+    /// 她那則還在長：那則和排在它後面的任務結果，等長完才給
     pub fn lines(&self) -> &[Line] {
-        let n = self.lines.len();
-        match self.tail.as_ref().and_then(|t| t.id) {
-            Some(id) if self.lines.last().is_some_and(|l| l.id == id) => &self.lines[..n - 1],
-            _ => &self.lines,
-        }
+        let id = self.tail.as_ref().and_then(|t| t.id);
+        let at = id.and_then(|id| self.lines.iter().rposition(|l| l.id == id));
+        &self.lines[..at.unwrap_or(self.lines.len())]
+    }
+
+    /// 他和她最後說的那句：任務結果隨時會插進來，不算
+    fn said(&self) -> Option<&Line> {
+        self.lines.iter().rev().find(|l| !l.result())
     }
 
     /// 還沒讀到、也沒出錯
@@ -724,7 +749,7 @@ impl Talk {
         if let Some(Tail { id: None, text, .. }) = &self.tail {
             return Some((self.sent, text, false));
         }
-        let l = self.lines.last()?;
+        let l = self.said()?;
         (l.hers() && l.id > self.sent).then_some((self.sent, &*l.body, true))
     }
 
@@ -1089,6 +1114,81 @@ mod tests {
         assert_eq!(c.writing().unwrap().1, "額度用完了，10:00 接著回");
         assert_eq!(c.next(29_999), Next::Wait);
         take(&mut c, 30_000, Do::Live(7, None));
+    }
+
+    /// 任務結果（from=kit）插在哪裡都不影響：她回完了不說「晚點回」、還沒回的照樣等、字照樣長、照樣念
+    #[test]
+    fn a_task_result_is_neither_hers_nor_his() {
+        const DONE: &str = "#1310 做完了";
+        let kit = |id: i64| {
+            json!({"id": id, "ids": [id], "from": "kit", "from_label": "nook-app", "kind": "result",
+                   "body": DONE, "state": "done", "task": 1310, "reply_to": 11, "at": "12/28 01:00"})
+        };
+        // 她回過了，後面接一行結果：不是在等她
+        let mut c = open(vec![
+            line(11, "jay", "一"),
+            line(12, NATASHA, "好"),
+            kit(13),
+        ]);
+        let l = &c.lines()[2];
+        assert!(l.result() && !l.hers() && !l.his());
+        assert_eq!(
+            (l.from_label.as_deref(), l.state.as_deref(), l.task),
+            (Some("nook-app"), Some("done"), Some(1310))
+        );
+        assert_eq!(c.note(), None);
+        assert!(!c.look(30_001), "沒有在等她，不用一直重讀");
+        // 剛問的、她還沒回：結果排在後面也照樣說晚點回、照樣去看
+        say(&mut c, "二", 0, 14, None);
+        let n = take(&mut c, 0, Do::Load);
+        c.got(
+            n,
+            &Do::Load,
+            Ok(chat(vec![line(14, "jay", "二"), kit(15)], None)),
+            0,
+        );
+        assert_eq!(c.note(), Some(LATER));
+        assert!(c.look(30_001));
+        // 沒問過、只有結果：不是他說的，不用說晚點回
+        let c = open(vec![kit(13)]);
+        assert_eq!(c.note(), None);
+
+        // 她寫完那則和結果一起讀回來：字接著長、念的是她那則、結果等長完才出現
+        let mut c = open(vec![]);
+        say(&mut c, "三", 0, 21, Some(7));
+        let n = take(&mut c, 0, Do::Load);
+        let asked = chat(vec![line(21, "jay", "三")], Some(7));
+        c.got(n, &Do::Load, Ok(asked), 0);
+        let n = take(&mut c, 0, Do::Live(7, None));
+        c.got(
+            n,
+            &Do::Live(7, None),
+            Ok(live(json!({"status": "done", "partial": "先看這裡。"}))),
+            0,
+        );
+        let n = take(&mut c, 0, Do::Finish(7));
+        c.got(n, &Do::Finish(7), Ok(Got::Done), 0);
+        let n = take(&mut c, 0, Do::Load);
+        let all = vec![
+            line(21, "jay", "三"),
+            line(22, NATASHA, "先看這裡。"),
+            kit(23),
+        ];
+        c.got(n, &Do::Load, Ok(chat(all, None)), 0);
+        assert_eq!(c.note(), None);
+        assert_eq!(c.reply(), Some((21, "先看這裡。", true)));
+        assert!(
+            c.writing().is_some() && c.lines().len() == 1,
+            "還在長，先不給後面的"
+        );
+        grown(&mut c);
+        assert_eq!(c.lines().len(), 3);
+
+        // 一樣的字是結果說的，不當成他那句送到了
+        let mut c = open(vec![]);
+        c.unsent = Some((ask(DONE), String::new()));
+        c.ok(&Do::Load, chat(vec![kit(31)], None), 0);
+        assert!(c.unsent.is_some());
     }
 
     #[test]

@@ -9,10 +9,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use jni::objects::{JClass, JIntArray, JString};
-use jni::sys::{jintArray, jlong, jstring};
+use jni::sys::{jbyteArray, jint, jintArray, jlong, jstring};
 use jni::JNIEnv;
 use nook_core::api::{ApiError, Client};
-use nook_core::media::Cue;
+use nook_core::media::{Cue, Illustration};
 use nook_core::wiki_read::Grade;
 use nook_core::words::store::{Synced, View, Words};
 use nook_core::words::text::Pick;
@@ -242,7 +242,8 @@ impl Card {
 
     /// `{"n":第幾次查,"i":第幾句|null,"range":選了哪段（UTF-16）|null,"from":那句開頭 ms,"to":句尾 ms,"wait":還在查,"word","about","sound",
     /// "near":[[第幾個字,字,選了]]|null,"left","right":那邊還有字,"kinds":[查到的幾種],"sel",
-    /// "note":為什麼還沒有意思|null,"bones":畫成在載入,"senses":[[`senses`]],"had":已在單字庫哪天再考|null,"save":鈕上的字,"can":按得下去,"ask":請 Natasha 講的話}`；
+    /// "note":為什麼還沒有意思|null,"bones":畫成在載入,"senses":[[`senses`]],"had":已在單字庫哪天再考|null,"save":鈕上的字,"can":按得下去,"ask":請 Natasha 講的話}`，
+    /// 存過的字多 `"others":[別的句子]` 和 [`extras`]；
     /// `own` 是他自己寫了意思沒有
     fn json(&self, own: bool) -> Value {
         let v = view();
@@ -270,6 +271,15 @@ impl Card {
             "had": item.map(Item::had), "save": say::save_label(item.is_some(), has, mean), "can": !has || mean,
             "ask": say::ask(&self.text, Some(said).filter(|s| !s.is_empty())),
         });
+        // 存過的字：圖和別的句子（正在看的那句不再列）
+        if let Some(i) = item {
+            let at = match &self.src {
+                Src::Cue { vid, cue, .. } => Some((&**vid, cue.start_ms)),
+                Src::Word => None,
+            };
+            j["others"] = i.others(at).iter().map(line).collect();
+            extras(&mut j, i);
+        }
         if let (Src::Cue { i, cue, .. }, Some(p)) = (&self.src, &self.pick) {
             j["i"] = json!(i);
             j["range"] = span(said, &p.range());
@@ -336,7 +346,7 @@ fn line(l: &Line) -> Value {
         .clip()
         .and_then(|(u, a, b)| Some(json!([api().ok()?.media_url(u)?, a, b])));
     json!({
-        "text": l.text, "at": l.at().map(|r| span(&l.text, &r)), "zh": l.zh, "place": l.place(),
+        "text": l.text, "at": l.at().map(|r| span(&l.text, &r)), "zh": l.zh, "place": l.place(), "source": l.source(),
         "vid": to.map(|t| t.0), "ms": to.and_then(|t| t.1), "clip": clip,
     })
 }
@@ -350,13 +360,53 @@ fn edit(i: &Item) -> Value {
     json!({ "id": i.id, "zh": i.zh, "own": i.own(), "senses": senses(&i.senses, &HashSet::new()) })
 }
 
+/// 圖的名字：換了圖就換一個，畫面照它來拿（[`figure`]）
+fn pic_key(i: &Illustration) -> i64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    (&i.svg, &i.image).hash(&mut h);
+    (h.finish() >> 1) as i64
+}
+
+/// 加上圖和還在做的：`"pic":{"key","what":圖說|null,"paint":墊白底}|null,"draw":圖還在畫的那行|null,"write":例句還在寫的那行|null,"busy":隔幾個 20 秒再拿一次清單（0 是都做好了）`
+fn extras(j: &mut Value, i: &Item) {
+    j["pic"] = (i.illustration.as_ref()).map_or(
+        Value::Null,
+        |p| json!({ "key": pic_key(p), "what": p.cap(), "paint": true }),
+    );
+    j["draw"] = json!(i.drawing().then_some(say::DRAWING));
+    j["write"] = json!(i.writing().then_some(say::WRITING));
+    let every = (1..=60).find(|n| i.again(*n));
+    j["busy"] = json!(every.unwrap_or(0));
+}
+
+/// 單字的圖 key（[`pic_key`]）：svg 等比放進 w×h 像素，畫好的點陣圖原樣給（會連網，不要在 UI 執行緒叫）。
+/// 沒有這張（字刪了、換了一張）、畫不出來是空的，這次拿不到是 None（下次再拿）
+fn figure(key: i64, w: u32, h: u32) -> Option<Vec<u8>> {
+    let v = view();
+    let cards = v.session.iter().flat_map(|s| &s.cards);
+    let all = (v.items.iter()).chain(cards.filter_map(|c| c.word.as_ref()));
+    let Some(ill) = (all.filter_map(|i| i.illustration.as_ref())).find(|i| pic_key(i) == key)
+    else {
+        return Some(vec![]);
+    };
+    if let Some(svg) = &ill.svg {
+        // 壞的圖讓 resvg panic 時當成畫不出來（同黑板的圖）
+        let png = std::panic::catch_unwind(|| crate::lesson::raster(svg, w, h));
+        return Some(png.ok().flatten().unwrap_or_default());
+    }
+    api().ok()?.lesson_paint(ill.image.as_ref()?).ok()
+}
+
 fn item(i: &Item) -> Value {
-    json!({
+    let mut j = json!({
         "id": i.id, "word": i.word, "about": i.about(), "sound": i.sound(), "means": means(&i.means()), "edit": edit(i),
         "lines": i.lines.iter().map(line).collect::<Vec<_>>(),
-        "examples": i.examples.iter().map(|e| json!([e.en, e.zh])).collect::<Vec<_>>(),
+        "examples": i.more().iter().map(line).collect::<Vec<_>>(),
         "next": i.next_line(), "off": i.retired(), "sent": i.id > 0,
-    })
+    });
+    extras(&mut j, i);
+    j
 }
 
 fn page(v: &View, q: &str) -> Value {
@@ -402,7 +452,7 @@ fn card(c: &WordCard, shown: bool) -> Value {
             json!({ "heading": c.heading, "line": l })
         }
         _ => json!({
-            "heading": c.heading, "line": c.line().map(line), "about": c.word.as_ref().map(Item::about), "sound": c.sound(),
+            "heading": c.heading, "lines": c.backs().iter().map(line).collect::<Vec<_>>(), "about": c.word.as_ref().map(Item::about), "sound": c.sound(),
             "means": means(&c.means()), "edit": c.word.as_ref().map(edit), "unpicked": c.unpicked(), "stuck": c.stuck().then_some(say::STUCK),
             "retire": c.can_retire().then(|| Grade::Retire.label()),
             "grades": Grade::ALL.map(|g| json!([grade_id(g), g.label(), c.next(g)])),
@@ -412,7 +462,11 @@ fn card(c: &WordCard, shown: bool) -> Value {
         unreachable!("兩個都是上面寫的物件");
     };
     b.extend(m);
-    Value::Object(b)
+    let mut j = Value::Object(b);
+    if let (true, Some(i)) = (shown, &c.word) {
+        extras(&mut j, i);
+    }
+    j
 }
 
 fn grade_id(g: Grade) -> &'static str {
@@ -688,6 +742,23 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_wordsNet<'l>(
 
 fn parse(s: &str) -> Value {
     serde_json::from_str(s).unwrap_or_default()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_wordsFigure<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    key: jlong,
+    w: jint,
+    h: jint,
+) -> jbyteArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let u = |x: jint| u32::try_from(x).unwrap_or(0);
+        Ok(match figure(key, u(w), u(h)) {
+            Some(b) => env.byte_array_from_slice(&b)?.into_raw(),
+            None => std::ptr::null_mut(),
+        })
+    })
 }
 
 #[no_mangle]

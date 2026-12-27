@@ -593,7 +593,11 @@ impl Words {
         at: Option<(&str, i64)>,
     ) -> Result<Look, ApiError> {
         let has = |v: &[Lookup]| v.iter().any(|l| l.senses.iter().any(|s| s.from == "dict"));
-        let ask = || api.word_look(text, sentence, at);
+        let ask = || {
+            let v = api.word_look(text, sentence, at)?;
+            self.dress(api, &v);
+            Ok::<_, ApiError>(v)
+        };
         let mut words = ask()?;
         if has(&words) {
             self.dict.store(true, Ordering::Relaxed);
@@ -611,6 +615,28 @@ impl Words {
             }
         }
         Ok(Look { words, soon: false })
+    }
+
+    /// 查到的字存過，例句、圖比手上的清單新：換上（舊的後端什麼都沒給，不動）
+    fn dress(&self, api: &Client, got: &[Lookup]) {
+        let new = |l: &&Lookup| {
+            !l.examples.is_empty() || l.illustration.is_some() || !l.making.is_empty()
+        };
+        let got: Vec<(i64, &Lookup)> = (got.iter().filter(new))
+            .filter_map(|l| Some((l.mine.as_ref()?.id, l)))
+            .collect();
+        if got.is_empty() {
+            return;
+        }
+        self.change(api, |i| {
+            for (id, l) in &got {
+                if let Some(x) = i.list.items.iter_mut().find(|x| x.id == *id) {
+                    x.dress(&l.examples, &l.illustration, &l.making);
+                }
+            }
+            self.write(LIST, &i.list);
+            i.recheck();
+        });
     }
 
     // ---- 送後端 ----
@@ -1124,9 +1150,16 @@ impl Inner {
     /// 拿到新的清單：別台刪掉、複習過、按了不再出的，從今天的牌裡拿掉。這台忘了要再出的、還沒送的、
     /// 多拿的（本來就還沒到期）留著
     fn recheck(&mut self) {
-        let Some(s) = &self.state.session else {
+        let Some(s) = &mut self.state.session else {
             return;
         };
+        // 例句和圖是存了字以後才做好的：手上的牌也換成新的
+        for w in s.cards.iter_mut().filter_map(|c| c.word.as_mut()) {
+            if let Some(i) = self.list.items.iter().find(|i| i.id == w.id) {
+                w.dress(&i.examples, &i.illustration, &i.making);
+            }
+        }
+        let s = &*s;
         let gone = |c: &&WordCard| {
             let Some(w) = c.word.as_ref().filter(|w| w.id > 0 && !c.again) else {
                 return false;

@@ -515,6 +515,9 @@ impl Talk {
                     1 => Hers::Thinking,
                     _ => Hers::Quiet,
                 };
+                if let Some(s) = &soft {
+                    live.played(s.loud());
+                }
                 // 按了結束：不再聽
                 let Some(h) = live.hear(&pcm, now) else { break };
                 if let Some(s) = &soft {
@@ -805,6 +808,50 @@ mod tests {
         drop(t);
         closed();
         assert_eq!(less(), 0.0, "聊完了還是小聲");
+    }
+
+    /// 她放多大聲要交給認回音的那邊（麥克風只有一點底噪，沒有停錯，純粹看有沒有接上）
+    // mutation：run 不叫 played → 一直等不到
+    #[test]
+    fn 她放多大聲有告訴認回音的() {
+        let _one = lock(&ONE);
+        closed();
+        let her = Speaker::new(Box::new(|_, _| Err(None)), true);
+        let slips = Slips::default();
+        let (tx, mut t) = Talk::with(Live::open(true, &slips), false);
+        t.her = Some(her.queue.clone());
+        t.hers(Hers::Speaking);
+        let echo = Some((Echo::default(), Tap::new(&her)));
+        let call: Call = |buf, _, _, _| {
+            let open = Arc::new(());
+            let on = Arc::downgrade(&open);
+            std::thread::spawn(move || {
+                while on.upgrade().is_some() {
+                    lock(&buf).extend((0..320).map(|i| if i % 2 == 0 { 0.003 } else { -0.003 }));
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            Ok((Box::new(open), speech::LISTEN_RATE, 1, "測試".into()))
+        };
+        let plain: Plain = |_, _, _| Err("不會用到".into());
+        t.run(tx, echo, slips, call, plain, || [None, None]);
+        {
+            let mut q = lock(&her.queue);
+            q.rate = 48_000;
+            q.push(1, &vec![0.5; 960_000]);
+        }
+        let until = Instant::now() + Duration::from_secs(8);
+        while !t.live.knows() {
+            assert!(Instant::now() < until, "不知道她放多大聲");
+            let mut q = lock(&her.queue);
+            for _ in 0..960 {
+                q.sound();
+            }
+            drop(q);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(t);
+        closed();
     }
 
     fn id(name: &str) -> Option<DeviceId> {

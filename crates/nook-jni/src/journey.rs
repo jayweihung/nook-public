@@ -178,17 +178,12 @@ fn flow(g: &Seat, s: &Study) -> Value {
     out
 }
 
-/// 一題，十二站和動手題同一種；`again` 是上次答錯、今天再考
+/// 一題，十二站和動手題同一種；`again` 是上次答錯、今天再考；did 是以前答對過、這次還沒動
 fn lab_json(s: &Study, l: &Lab, again: bool) -> Value {
     let told = s.told.get(&l.id);
-    let again = if again {
-        " · 上次答錯，再考一次"
-    } else {
-        ""
-    };
     let mark = |i| (told.filter(|(a, _)| *a == Answer::Pick(i))).map(|(_, v)| v.ok);
     json!({
-        "id": l.id, "kind": format!("{}{again}", l.kind_label()), "q": l.q, "code": l.code, "unit": l.unit, "hint": s.hint(l),
+        "id": l.id, "kind": s.label(l, again), "did": s.did(l, again), "q": l.q, "code": l.code, "unit": l.unit, "hint": s.hint(l),
         "options": l.options.iter().enumerate().map(|(i, o)| json!({"text": o, "mark": mark(i)})).collect::<Vec<_>>(),
         "told": told.map(|(_, v)| json!({"ok": v.ok, "head": v.head(), "why": v.why})),
     })

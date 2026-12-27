@@ -89,6 +89,8 @@ pub enum Msg {
     Fullscreen { leave: bool },
     /// 匯出這本的筆記：`{"kind":"export"}`。不帶內容：App 用自己手上的清單組（[`notes_md`]），頁面塞不進東西
     Export,
+    /// 筆記框裡有打了還沒存的字：`{"kind":"typing","on":true}`，存了、關了送 false。只有有沒有，不帶字
+    Typing(bool),
 }
 
 /// 一筆劃線要怎麼改
@@ -234,6 +236,7 @@ pub fn parse_msg(body: &str) -> Option<Msg> {
             Some(_) => None,
         },
         "export" if o.len() == 1 => Some(Msg::Export),
+        "typing" if only(&["on"]) => Some(Msg::Typing(o.get("on")?.as_bool()?)),
         _ => None,
     }
 }
@@ -1094,6 +1097,8 @@ mod tests {
                 Msg::Fullscreen { leave: true },
             ),
             (r#"{"kind":"export"}"#.into(), Msg::Export),
+            (r#"{"kind":"typing","on":true}"#.into(), Msg::Typing(true)),
+            (r#"{"kind":"typing","on":false}"#.into(), Msg::Typing(false)),
             (
                 r#"{"kind":"explain","text":"均線"}"#.into(),
                 Msg::Explain {
@@ -1122,6 +1127,8 @@ mod tests {
             r#"{"kind":"fullscreen","on":true}"#.into(),
             r#"{"kind":"fullscreen","on":null}"#.into(),
             r#"{"kind":"fullscreen","w":1}"#.into(),
+            r#"{"kind":"typing"}"#.into(),
+            r#"{"kind":"typing","on":true,"text":"他打的"}"#.into(),
             r#"{"kind":"export","path":"/etc/x"}"#.into(),
             r#"{"kind":"export","text":"x"}"#.into(),
             r#"{"kind":"explain"}"#.into(),

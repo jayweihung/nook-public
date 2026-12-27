@@ -36,7 +36,7 @@ const fn name(
 
 const NO: &str = "不用";
 const NAMES: [Name; 11] = [
-    name("wte.weight", "詞嵌入", "50257×768", NO, "不切"),
+    name("wte.weight", "詞嵌入", "50,257×768", NO, "不切"),
     name("wpe.weight", "位置嵌入", "1024×768", NO, "不切"),
     name(
         "h.N.ln_1",
@@ -94,7 +94,7 @@ const NAMES: [Name; 11] = [
 /// 名字、個數、怎麼算出來的
 fn shares() -> [(&'static str, u64, &'static str); 5] {
     [
-        ("詞嵌入", VOCAB * WIDTH, "50257×768"),
+        ("詞嵌入", VOCAB * WIDTH, "50,257×768"),
         ("位置嵌入", CONTEXT * WIDTH, "1024×768"),
         (
             "注意力（12 層）",
@@ -116,18 +116,6 @@ fn shares() -> [(&'static str, u64, &'static str); 5] {
 
 fn total() -> u64 {
     shares().iter().map(|s| s.1).sum()
-}
-
-fn commas(v: u64) -> String {
-    let s = v.to_string();
-    let mut out = String::new();
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 fn percent(v: u64) -> String {

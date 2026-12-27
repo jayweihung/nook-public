@@ -10,8 +10,6 @@ use nook_core::voices::MOUTH;
 
 /// 別的聲音停多久才接著聽
 const QUIET: Duration = Duration::from_secs(2);
-/// 老師答完、他沒再說話，多久接著講課
-const GO_ON: Duration = Duration::from_secs(4);
 
 /// 問老師的那句還在聽寫就翻頁了
 pub(crate) const MOVED: &str = "翻到別張了，剛剛那句沒送";
@@ -67,8 +65,6 @@ pub(crate) struct Chatting {
     turns: Turns,
     /// 她念到一半按了「換我說」的時刻：先停下來看著他，再聽
     cut: Option<Instant>,
-    /// 老師答完了、輪到他：從什麼時候起沒人說話
-    rest: Option<Instant>,
     /// 聊天列左邊的聲波、上次走到哪
     wave: Wave,
     bars: [f32; BARS],
@@ -76,10 +72,10 @@ pub(crate) struct Chatting {
 }
 
 impl Chatting {
-    fn new(mic: Talk, slips: Slips, api: Arc<Client>) -> Chatting {
+    fn new(mic: Option<Talk>, slips: Slips, api: Arc<Client>) -> Chatting {
         let now = Instant::now();
         Chatting {
-            mic: Some(mic),
+            mic,
             stay: Stay::new(Place::Desktop, SystemTime::now()),
             seen: voice::Seen::default(),
             api,
@@ -93,7 +89,6 @@ impl Chatting {
             loud: None,
             turns: Turns::default(),
             cut: None,
-            rest: None,
             wave: Wave::default(),
             bars: [FLOOR; BARS],
             at: now,
@@ -189,6 +184,13 @@ impl Root {
             (With::Teacher, Some(s)) => s.hand.note = note,
             (With::Teacher, None) => {}
         }
+    }
+
+    /// 一直聊時（跟誰都算）他正在說、說完在聽寫，或她停下來聽他說
+    pub(crate) fn chat_hearing(&self) -> bool {
+        ([With::Teacher, With::Natasha].into_iter())
+            .filter_map(|w| self.chat_with(w))
+            .any(|c| c.mid() || c.turns.holds())
     }
 
     /// 他說了「等一下」，還沒說別的
@@ -348,7 +350,7 @@ impl Root {
         }
         let slips = Slips::default();
         let mic = self.chat_mic(w, &slips);
-        *self.chat_slot(w) = Some(Chatting::new(mic, slips, api));
+        *self.chat_slot(w) = Some(Chatting::new(Some(mic), slips, api));
         cx.notify();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -536,20 +538,12 @@ impl Root {
         }
         self.chat_mic_note(w);
         let (now, loud) = (self.chat_state(w), self.chat_level(w));
-        let over = w == With::Teacher && self.hand_told();
         let Some(c) = self.chat_slot(w) else {
             return false;
         };
         let dt = c.at.elapsed().as_secs_f64();
         c.at = Instant::now();
         c.bars = *c.wave.step(now, loud, dt);
-        // 老師答完了、他沒再說話：接著講課
-        let idle = over && !c.holds() && !c.talking() && !c.turns.hearing();
-        c.rest = idle.then(|| c.rest.unwrap_or(c.at));
-        if c.rest.is_some_and(|t| t.elapsed() > GO_ON) {
-            c.rest = None;
-            self.lecture_on(cx);
-        }
         cx.notify();
         true
     }
@@ -823,11 +817,15 @@ impl Root {
             _ if (c.back).is_some_and(|t| t.elapsed() < Duration::from_secs(3)) => {
                 (stay::RESUMED.into(), false)
             }
-            _ if c.rest.is_some() => ("換你說，沒有要問就接著講課".into(), false),
+            _ if (self.classroom.seat.as_ref()).is_some_and(|s| s.go_on.waiting()) => {
+                ("換你說，沒有要問就接著講課".into(), false)
+            }
             _ => ("換你說".into(), false),
         };
         let deaf = (c.why.clone())
-            .filter(|_| hers == Hers::Speaking && c.mic.as_ref().is_some_and(|m| !m.barge()));
+            .filter(|_| hers == Hers::Speaking && c.mic.as_ref().is_some_and(|m| !m.barge()))
+            // 上面那行正寫著同一句：一句話只寫一處
+            .filter(|why| self.chat_noted(w) != Some(why.as_ref()));
         let live = matches!(
             self.chat_state(w),
             AvatarState::Listening | AvatarState::Speaking
@@ -989,6 +987,26 @@ pub(crate) fn composer_go(id: &'static str, send: bool, w: With) -> Button {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::swap::tests::{offline, root, what};
+
+    /// 一直聊著（麥克風關著的暫停也算），跟 Natasha 或跟老師：不自己重開；按了結束就不擋
+    #[gpui_kit::test]
+    fn an_open_chat_keeps_it_open(cx: &mut gpui_kit::TestAppContext) {
+        let (r, cx) = root(cx);
+        offline(&r, cx);
+        for (w, why) in [
+            (With::Natasha, "Natasha 在聊、在回或在念"),
+            (With::Teacher, "老師在講、在答或在聽"),
+        ] {
+            r.update(cx, |r, _| {
+                let api = r.api.clone().unwrap();
+                *r.chat_slot(w) = Some(Chatting::new(None, Slips::default(), api));
+            });
+            assert_eq!(what(&r, cx), Some(why));
+            r.update(cx, |r, _| *r.chat_slot(w) = None);
+            assert_eq!(what(&r, cx), None, "{w:?}：結束了");
+        }
+    }
 
     // mutation：over 不看 can → 沒量過的系統也邊念邊聽，會被自己的聲音打斷
     #[test]

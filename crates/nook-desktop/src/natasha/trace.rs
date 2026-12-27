@@ -122,7 +122,7 @@ impl Root {
                 wait = Live::waiting(n.live.as_ref(), secs);
                 (at, all) = (0, 0);
             } else {
-                let body = (n.lines.lines().last().filter(|l| l.hers()))
+                let body = (nook_core::natasha::last_said(n.lines.lines()).filter(|l| l.hers()))
                     .map_or(0, |l: &Line| l.body.len());
                 (at, all) = (n.tail.as_ref().map_or(body, |t| t.1), body);
             }

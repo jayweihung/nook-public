@@ -140,9 +140,14 @@ fn link(s: &str) -> Option<usize> {
     }
 }
 
+/// 送到了、她還沒接到這一句
+pub const CALLING: &str = "在叫她";
+
 /// 等的那一行：在做什麼、過了幾秒。剛開始不寫秒數，久了說一聲還在等
 pub fn waited(doing: &str, secs: u64) -> String {
     match secs {
+        // 只數秒看起來像卡住：平常兩秒就接到，後端 8 秒沒接到會重新叫她
+        6.. if doing == CALLING => format!("她還沒接到，還在叫她…（{secs} 秒）"),
         0..3 => format!("{doing}…"),
         3..25 => format!("{doing}…（{secs} 秒）"),
         _ => format!("{doing}…（{secs} 秒，比平常久，還在等）"),
@@ -152,6 +157,14 @@ pub fn waited(doing: &str, secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 她還沒接到的話要說_不能只數秒() {
+        assert_eq!(waited(CALLING, 2), "在叫她…");
+        assert_eq!(waited(CALLING, 5), "在叫她…（5 秒）");
+        assert_eq!(waited(CALLING, 22), "她還沒接到，還在叫她…（22 秒）");
+        assert_eq!(waited("她在想", 22), "她在想…（22 秒）");
+    }
 
     #[test]
     fn 一段一段來的字_平滑長出來_不切開字() {

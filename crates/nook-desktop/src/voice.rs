@@ -98,6 +98,8 @@ impl crate::Root {
         }
         if teacher {
             self.lecture_hold(cx);
+            // 拔耳機停的：等他按才講，不會突然從喇叭出聲
+            self.lecture_stay();
             self.hand_unread();
             if let Some(s) = self.classroom.seat.as_mut() {
                 s.hand.note.get_or_insert_with(|| EARS.into());

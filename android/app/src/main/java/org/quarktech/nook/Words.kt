@@ -82,6 +82,7 @@ internal class Words(private val act: NookActivity) {
         closeCard(false); stopClip(); bar?.let(act.root::removeView); bar = null
         pushing = false; again = false; relist = false; asked = false; listing = false; dealing = false
         sel = null; sure = false; edit = null; dict = false; peek = false; box.setText(""); marks.clear()
+        figs.forget(); figs.close()
         brief = JSONObject()
     }
 
@@ -98,12 +99,14 @@ internal class Words(private val act: NookActivity) {
     private var lists = 0
     private var deals = 0
 
-    /** 開 App：先拿一次清單；還有沒送成的，每 20 秒再送 */
+    private var beats = 0
+    /** 開 App：先拿一次清單；還有沒送成的，每 20 秒再送。正在看的那張例句、圖還在做，也隔一陣子再拿清單，離開就停 */
     val beat = object : Runnable {
         override fun run() {
             if (act.signedIn && act.shown) {
                 if (!asked) { sync(); act.load.execute { NativeNook.wordsNet(op("dict").toString()) } }
                 else if (brief.optInt("waiting") > 0) push()
+                else if (busy().let { it > 0 && ++beats % it == 0 } && !listing && !dealing && edit == null && !box.hasFocus()) sync(true) // 重畫會收掉打字的鍵盤
             }
             act.ui.removeCallbacks(this); act.ui.postDelayed(this, 20_000)
         }
@@ -135,10 +138,18 @@ internal class Words(private val act: NookActivity) {
         }
     }
 
-    /** 拿清單（先把沒送的送完） */
-    fun sync() {
+    /** 看得到的那張（小卡、一個字、翻了面的複習）例句還在寫、圖還在畫：隔幾個 20 秒再拿清單，都好了是 0 */
+    private fun busy(): Int = when {
+        layer != null -> card
+        !onPage || dict -> null
+        open -> JSONObject(see("review")).optJSONObject("card")
+        else -> sel?.let(::one)
+    }?.optInt("busy") ?: 0
+
+    /** 拿清單（先把沒送的送完）；quiet：在背景更新，畫面不寫在拿、好了才換 */
+    fun sync(quiet: Boolean = false) {
         val n = ++lists
-        asked = true; listing = true; act.wait("words"); if (onPage) act.refresh()
+        if (!quiet) { figs.again(); asked = true; listing = true; act.wait("words"); if (onPage) act.refresh() }
         net(op("sync")) { j -> if (n == lists) { listing = false; sent(j) } }
     }
 
@@ -158,6 +169,7 @@ internal class Words(private val act: NookActivity) {
     /** 清單、張數變了：在單字庫就重畫，在聽影音就換底線；影音的其他頁只有分頁上的張數要換 */
     private fun redraw(count: Boolean = false) {
         marks.clear()
+        if (layer != null && card.optInt("busy") > 0) fill()
         if (act.ep != null) act.cuesChanged() else if (onPage || count && act.signedIn && act.tab == 1) act.refresh()
     }
 
@@ -350,8 +362,12 @@ internal class Words(private val act: NookActivity) {
                 })
             })
         }
+        l.more.apply { removeAllViews(); picture(this, c); c.optJSONArray("others")?.let { for (k in 0 until it.length()) addView(brief(it.getJSONObject(k))) }; doing(this, c, "write") }
         saveButton()
     }
+
+    /** 小卡裡別的句子：不放鈕 */
+    private fun brief(l: JSONObject) = column(2).apply { addView(marked(l, 15f)); str(l, "zh")?.let { addView(small(it)) }; str(l, "source")?.let { addView(small(it)) } }
 
     /** 選了哪個字：左右換一個，點旁邊的字加長成片語 */
     private fun near(a: JSONArray) = line().apply {
@@ -438,6 +454,8 @@ internal class Words(private val act: NookActivity) {
     private inner class Layer : FrameLayout(act) {
         val head = line().apply { setPadding(dp(16), dp(8), dp(4), dp(4)) }
         val mid = column()
+        /** 存過的字：圖和別的句子 */
+        val more = column(8)
         val foot = column().apply { setPadding(dp(16), dp(8), dp(8), dp(8)) }
         val face = column().apply {
             background = act.round(20, act.tone("card")); elevation = dp(10).toFloat(); isClickable = true
@@ -447,7 +465,7 @@ internal class Words(private val act: NookActivity) {
                 addView(column().apply {
                     setPadding(dp(16), 0, dp(16), dp(4))
                     (own.parent as? ViewGroup)?.removeView(own)
-                    addView(mid); addView(own, full().apply { topMargin = dp(10) })
+                    addView(mid); addView(own, full().apply { topMargin = dp(10) }); addView(more, full().apply { topMargin = dp(8) })
                 })
             }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, 1f))
             addView(foot, full())
@@ -660,7 +678,7 @@ internal class Words(private val act: NookActivity) {
         if (open) return review()
         if (dict) return act.vocabView(top, tabs(null))
         val p = JSONObject(see("page", 0, box.text.toString()))
-        val item = sel?.let { JSONObject(see("item", it).takeIf { s -> s != "null" } ?: "{}") }?.takeIf { it.has("id") }
+        val item = sel?.let(::one)
         if (item == null) sel = null
         if (item != null && !side) return act.keepPage("word-item-$sel", act.narrow(item(item, false)))
         val h = head
@@ -771,6 +789,15 @@ internal class Words(private val act: NookActivity) {
         }
     }
 
+    private fun one(id: Long) = see("item", id).takeIf { it != "null" }?.let(::JSONObject)?.takeIf { it.has("id") }
+
+    /** 單字的圖：載入、點開放大、拿不到再試跟對話裡的圖同一套；小卡裡矮一點 */
+    private val figs by lazy { Figs(act, "單字的圖", "圖畫不出來", NativeNook::wordsFigure, { dp(if (layer != null) 120 else 240) }) { _, put -> put() } }
+
+    /** o 的圖，或圖還在畫的那行；都沒有就不放 */
+    private fun picture(box: LinearLayout, o: JSONObject) { o.optJSONObject("pic")?.let { box.addView(figs.view(it)) }; doing(box, o, "draw") }
+    private fun doing(box: LinearLayout, o: JSONObject, what: String) { str(o, what)?.let { box.addView(small(it)) } }
+
     /** 一張卡的全部 */
     private fun item(i: JSONObject, side: Boolean): View = column(16).apply {
         val id = i.optLong("id")
@@ -785,14 +812,13 @@ internal class Words(private val act: NookActivity) {
             if (side) addView(act.iconButton(R.drawable.ic_x, "收起來", size = 20) { choose(null) })
         })
         addView(meaning(i.getJSONObject("edit"), i.optJSONArray("means"), "還沒有意思", 17f))
+        picture(this, i)
         val ls = i.optJSONArray("lines") ?: JSONArray()
         for (k in 0 until ls.length()) addView(sentence(ls.getJSONObject(k), true))
         val es = i.optJSONArray("examples") ?: JSONArray()
-        if (es.length() > 0) addView(small("字典的例句"))
-        for (k in 0 until es.length()) addView(column(2).apply {
-            addView(text(es.getJSONArray(k).optString(0), 15f, col(R.color.fg)).apply { setLineSpacing(0f, 1.2f) })
-            if (!es.getJSONArray(k).isNull(1)) addView(small(es.getJSONArray(k).optString(1)))
-        })
+        if (es.length() > 0) addView(small("例句"))
+        for (k in 0 until es.length()) addView(sentence(es.getJSONObject(k), true))
+        doing(this, i, "write")
         addView(View(act).apply { setBackgroundColor(col(R.color.line)) }, full(1))
         addView(line().apply {
             addView(small(i.optString("next")), rest())
@@ -849,7 +875,7 @@ internal class Words(private val act: NookActivity) {
             if (vid != null) addView(act.button("跳回那集", false) { act.openAt(vid, l.optString("place"), if (l.isNull("ms")) -1 else l.optLong("ms")) })
         })
         clipNote(l)?.let { addView(small(it)) }
-        str(l, "place")?.let { addView(small(it)) }
+        str(l, "source")?.let { addView(small(it)) }
     }
 
     // ---- 複習 ----
@@ -935,7 +961,10 @@ internal class Words(private val act: NookActivity) {
         if (e != null) addView(meaning(e, c.optJSONArray("means"), "還沒有意思，自己寫一個", 18f))
         else addView(text("", 18f, col(R.color.fg)).apply { text = means(c.optJSONArray("means"), "還沒有意思") })
         if (edit == null) str(c, "unpicked")?.let { addView(small(it)) }
-        if (l != null) addView(sentence(l, false))
+        picture(this, c)
+        val ls = c.optJSONArray("lines") ?: JSONArray()
+        for (k in 0 until ls.length()) addView(sentence(ls.getJSONObject(k), false))
+        doing(this, c, "write")
         str(c, "stuck")?.let { addView(text(it, 14f, col(R.color.warn))) }
     }
 

@@ -12,7 +12,7 @@ use crate::split::{SWEEP_PLOT, SWEEP_SIDE};
 #[derive(Default)]
 pub(super) struct Panel {
     /// 哪個範例的、撥到哪；切去別的分頁再回來還在
-    now: Option<(String, Sweep)>,
+    pub(super) now: Option<(String, Sweep)>,
     pub(super) on: bool,
     /// 放大到哪一項量測（ROWS 的 key），None 看整段
     pick: Option<&'static str>,

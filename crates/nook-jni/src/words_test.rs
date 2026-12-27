@@ -296,7 +296,7 @@ fn 複習沒翻面不給答案_評分_復原() {
         (&json!("zebra"), &json!([[null, "答案"]]))
     );
     assert_eq!(
-        c["line"]["clip"],
+        c["lines"][0]["clip"],
         json!([format!("{site}/static/a.mp3"), 10, 20])
     );
     assert_eq!(c["grades"][2][0], "good");
@@ -316,5 +316,88 @@ fn 複習沒翻面不給答案_評分_復原() {
     );
     ops(json!({"do": "leave"}));
     assert_eq!(see("brief", 0, "")["open"], false);
+    crate::set_token("http://127.0.0.1:9", None).unwrap();
+}
+
+#[test]
+fn 例句和圖_單字頁和翻面才有_圖照名字拿() {
+    let _g = crate::test_global();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 5"><rect width="8" height="5" fill="red"/></svg>"#;
+    let word = |id: i64, more: Value| {
+        let mut w = json!({"id": id, "key": format!("word:{id}"), "word": format!("w{id}"), "zh": "答案", "senses": [], "state": "learning", "lines": []});
+        w.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        w
+    };
+    let items = [
+        word(
+            1,
+            json!({"examples": [{"en": "One w1.", "zh": "一", "range": [4, 6], "from": "editor"}], "illustration": {"title": "w1：圖說", "svg": svg}}),
+        ),
+        word(
+            2,
+            json!({"examples": [], "illustration": {"title": "x", "image": "/static/w2.webp"}, "making": ["examples"]}),
+        ),
+        word(3, json!({"making": ["examples", "picture"]})),
+    ];
+    let card = json!({"key": "word:1", "heading": "w1", "ask": "meaning", "word": items[0]});
+    let (deck, list) = (
+        json!({"cards": [card], "today": {"left": 1}}),
+        json!({"today": {"left": 1}, "items": items}),
+    );
+    let (site, _) = serve(move |req| match () {
+        _ if req.contains("review") => (200, deck.clone()),
+        _ if req.contains("/words/mine") => (200, list.clone()),
+        _ => (503, json!({})),
+    });
+    login(&site, "f");
+    assert_eq!(net(&json!({"do": "sync"}))["halt"], false);
+    let one = see("item", 1, "");
+    assert_eq!(
+        (&one["examples"][0]["text"], &one["examples"][0]["at"]),
+        (&json!("One w1."), &json!([4, 6]))
+    );
+    assert_eq!(
+        (&one["pic"]["what"], &one["busy"], &one["write"]),
+        (&json!("w1：圖說"), &json!(0), &Value::Null)
+    );
+    let key = |v: &Value| v["pic"]["key"].as_i64().unwrap();
+    let png = figure(key(&one), 80, 80).unwrap();
+    assert!(png.starts_with(b"\x89PNG"));
+    // 沒有這張是空的；後端拿不到是 None，之後再試
+    assert_eq!(figure(1, 80, 80), Some(vec![]));
+    let two = see("item", 2, "");
+    assert_eq!(figure(key(&two), 80, 80), None);
+    assert_eq!(
+        (&two["write"], &two["draw"], &two["busy"]),
+        (&json!(say::WRITING), &Value::Null, &json!(1))
+    );
+    let three = see("item", 3, "");
+    assert_eq!(
+        (&three["pic"], &three["draw"]),
+        (&Value::Null, &json!(say::DRAWING))
+    );
+    // 小卡：存過的字也有
+    ops(json!({"do": "word", "w": "w1"}));
+    let c = see("card", 0, "");
+    assert_eq!((&c["others"][0]["zh"], key(&c)), (&json!("一"), key(&one)));
+    ops(json!({"do": "word", "w": "new"}));
+    assert!(see("card", 0, "")["pic"].is_null() && see("card", 0, "")["busy"].is_null());
+    ops(json!({"do": "close"}));
+    // 複習：翻面前沒有圖、沒有例句
+    ops(json!({"do": "review"}));
+    net(&json!({"do": "deal"}));
+    let raw = see("review", 0, "")["card"].to_string();
+    assert!(
+        !raw.contains("pic") && !raw.contains("One w1") && !raw.contains("答案"),
+        "{raw}"
+    );
+    ops(json!({"do": "flip"}));
+    let c = see("review", 0, "")["card"].clone();
+    assert_eq!(
+        (&c["lines"][0]["text"], key(&c)),
+        (&json!("One w1."), key(&one))
+    );
     crate::set_token("http://127.0.0.1:9", None).unwrap();
 }

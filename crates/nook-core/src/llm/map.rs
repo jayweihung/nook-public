@@ -271,7 +271,7 @@ pub enum Make {
 }
 
 /// 數學課的互動種類
-const MATH: [&str; 19] = [
+const MATH: [&str; 26] = [
     "vector",
     "matmul",
     "transform",
@@ -291,6 +291,13 @@ const MATH: [&str; 19] = [
     "entropy",
     "sched",
     "adam",
+    "confuse",
+    "lora",
+    "mask",
+    "winrate",
+    "lowrank",
+    "passrate",
+    "dpo",
 ];
 
 impl<'de> Deserialize<'de> for Make {
@@ -856,6 +863,8 @@ pub struct Tour {
     pub review: bool,
     /// 每課撥過的設計台（#107）：再進同一課照撥過的擺，不回到起點
     desks: HashMap<String, Desk>,
+    /// 每課設計台剛擺好的樣子：跟它不一樣就是他撥過
+    fresh: HashMap<String, Desk>,
     /// 設計台現在是哪一課擺的
     desk_at: Option<String>,
     /// 問了第幾次：晚回來的那次不管
@@ -942,9 +951,18 @@ impl Tour {
             return false;
         }
         self.hold(desk);
+        if !self.desks.contains_key(&key) {
+            self.fresh.insert(key.clone(), next.clone());
+        }
         *desk = next;
         self.desk_at = Some(key);
         true
+    }
+
+    /// 有哪課的設計台他撥過。只在記憶體裡：App 重開後再進那課是起點
+    pub fn touched(&self, desk: &Desk) -> bool {
+        let now = self.desk_at.iter().map(|k| (k, desk));
+        (self.desks.iter().chain(now)).any(|(k, d)| self.fresh.get(k) != Some(d))
     }
 
     /// 離開擺過設計台的那課（回全圖、換課、學習路的站要擺設計台）：記下這課撥到哪
@@ -1415,9 +1433,11 @@ mod tests {
         };
         assert!(open(&mut t, &mut desk, desk_lesson("spec", &gpt2)));
         let first = desk.clone();
+        assert!(!t.touched(&desk), "剛擺好");
         let k0 = desk.view().knobs[0].at;
         desk.set(0, usize::from(k0 == 0));
         assert_ne!(desk, first);
+        assert!(t.touched(&desk));
         let mine = desk.clone();
         // 同一課又拿了一次（重整）：設計台不動
         assert!(!open(&mut t, &mut desk, desk_lesson("spec", &gpt2)));
@@ -1425,6 +1445,7 @@ mod tests {
         // 回全圖再進來：還是撥過的
         t.close(&desk);
         desk = Desk::default();
+        assert!(t.touched(&desk), "回全圖了，撥過的還留著");
         assert!(open(&mut t, &mut desk, desk_lesson("spec", &gpt2)));
         assert_eq!(desk, mine, "不回到起點");
         // 換到另一課：照那課的起點；再回來還是撥過的

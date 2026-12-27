@@ -43,7 +43,7 @@ use crate::theme::{self, px, tx, Tokens};
 use crate::{askpick, late, now_ms, ui, web, words, Root, Section, OPENING};
 
 /// 單字的 AI 貼圖（去背）墊的淺色底，深淺主題都一樣
-const STICKER_BG: u32 = 0xf4f1ea;
+pub(crate) const STICKER_BG: u32 = 0xf4f1ea;
 /// 倍速（同網頁）
 const RATES: [f32; 3] = [0.75, 1., 1.25];
 /// 重拿過網址之後，播超過這麼久才再給一次重試
@@ -257,6 +257,8 @@ pub struct Media {
     muted: bool,
     /// 跟讀：每句念完自動停（P 鍵），換集留著
     shadow: bool,
+    /// 位置沒送到後端的那幾集：這台沒另外記，重開就回到上次送到的地方（swap.rs）
+    pub(crate) unsaved: HashSet<String>,
     /// 「聽力測驗」「單字庫」分頁（study.rs）
     pub(crate) study: crate::study::Study,
 }
@@ -1143,6 +1145,7 @@ impl Root {
         let m = &mut self.media;
         m.list = None;
         m.played.clear();
+        m.unsaved.clear();
         m.note = None;
         m.loading = false;
         m.source = None;
@@ -1205,6 +1208,7 @@ impl Root {
                 let p = r.media.player.as_mut().filter(|p| p.asset.video_id == vid);
                 match got {
                     Ok(b) => {
+                        r.media.unsaved.remove(&vid);
                         r.media.played.insert(vid, b);
                     }
                     Err(ApiError::Unauthorized) => r.expired(),
@@ -1213,6 +1217,7 @@ impl Root {
                         if let Some(p) = p {
                             p.notice = Some(format!("位置沒存到：{e}").into());
                         }
+                        r.media.unsaved.insert(vid);
                     }
                 }
                 cx.notify();
@@ -1449,6 +1454,11 @@ impl Root {
         self.clip_on() || self.media.player.as_ref().is_some_and(|p| p.playing)
     }
 
+    /// 在練聽寫、填空：做到第幾句、填了什麼只在畫面上（swap.rs）
+    pub(crate) fn media_drill(&self) -> bool {
+        (self.media.player.as_ref()).is_some_and(|p| p.mode != Mode::Normal)
+    }
+
     /// 開著一集
     pub(crate) fn player_on(&self) -> bool {
         self.media.player.is_some()
@@ -1635,6 +1645,7 @@ impl Root {
     pub(crate) fn media_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.study_prepare(window, cx);
         self.card_check();
+        self.words_pics(cx);
         self.grid_prepare();
         let Some(p) = self
             .media
@@ -4169,6 +4180,7 @@ fn term_line(p: &Player, t: &Tokens) -> Option<AnyElement> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::swap::tests::{offline, root, what};
 
     #[test]
     fn 聽寫_填空_教材_廣告句不能點字看意思() {
@@ -4180,5 +4192,23 @@ mod tests {
         for m in [Mode::Dictation, Mode::Cloze] {
             assert!(!cue_opens(m, false, &c), "會洩漏答案");
         }
+    }
+
+    /// 聽到哪沒送到後端：不自己重開；登出就清掉
+    #[gpui_kit::test]
+    fn an_unsaved_place_keeps_it_open(cx: &mut gpui_kit::TestAppContext) {
+        let (r, cx) = root(cx);
+        offline(&r, cx);
+        let at = SavePlayback {
+            position_seconds: 60.,
+            duration_seconds: None,
+            updated_at: "2026-12-28T00:00:00Z".into(),
+            listened_seconds: 0,
+        };
+        r.update(cx, |r, cx| r.save_pos("a".into(), at, cx));
+        cx.run_until_parked();
+        assert_eq!(what(&r, cx), Some("聽到哪沒存到"));
+        r.update(cx, |r, _| r.media_reset());
+        assert_eq!(what(&r, cx), None);
     }
 }

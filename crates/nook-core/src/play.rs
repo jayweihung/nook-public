@@ -215,6 +215,11 @@ impl Play {
         }
     }
 
+    /// 撥過開關（只在記憶體裡），或正在跑
+    pub fn half(&self) -> bool {
+        !self.pokes.is_empty() || self.live.is_some()
+    }
+
     pub fn clear(&mut self) {
         self.pokes.clear();
         (self.until, self.bad) = (0, None);
