@@ -200,6 +200,11 @@ class NookActivity : Activity() {
     private val library by lazy { Library(this) }
     private var mineMore = false
     private var mineNote: String? = null
+    /** 我的劃線的搜尋框（留著重用，重畫不掉字）、選的顏色、清單和顏色那排（打字時就地換，不整頁重畫） */
+    private var mineBox: EditText? = null
+    private var mineRgb = ""
+    private var mineList: LinearLayout? = null
+    private var mineHead: LinearLayout? = null
     /** 熱門（清單、影片、報告、播放器）：狀態在 Rust，畫面在 Hot.kt */
     private val hot by lazy { Hot(this) }
     private val anna by lazy { Anna(this) }
@@ -1068,19 +1073,19 @@ class NookActivity : Activity() {
     internal fun wait(key: String) { waits[key] = SystemClock.elapsedRealtime() }
 
     /** 頁首那句提示。「…中…」等超過 8 秒換成「比平常久」、出現「再試一次」；拿不到的馬上有「再試一次」。
-     *  quiet：手上有舊的可以看，8 秒內不出聲 */
-    internal fun say(key: String, s: String, quiet: Boolean = false, again: (() -> Unit)?): View = LinearLayout(this).apply {
+     *  quiet：手上有舊的可以看，8 秒內不出聲；bone：在拿的時候畫成一列一列的樣子，不然寫字 */
+    internal fun say(key: String, s: String, quiet: Boolean = false, bone: Boolean = true, again: (() -> Unit)?): View = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         val line = text(s, 14f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(8)) }
-        val bone = if (s == "載入中…" || s == "讀取中…") bones(s) else null
-        addView(bone ?: line)
+        val bones = if (bone && (s == "載入中…" || s == "讀取中…")) bones(s) else null
+        addView(bones ?: line)
         fun retry() { again?.let { a -> addView(button("再試一次", false) { a() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins(dp(8), 0, dp(8), dp(4)) }) } }
         if (BAD.any(s::startsWith)) return@apply retry()
         if (!s.endsWith("中…")) return@apply
         if (quiet) visibility = View.GONE
         val late = {
             line.text = "比平常久，還在讀取…"; visibility = View.VISIBLE
-            if (bone != null) addView(line, 0)
+            if (bones != null) addView(line, 0)
             retry()
         }
         val left = SLOW - (SystemClock.elapsedRealtime() - (waits[key] ?: SystemClock.elapsedRealtime()))
@@ -1531,7 +1536,7 @@ class NookActivity : Activity() {
             title("館藏"),
             iconButton(R.drawable.ic_download, "找書") { anna.open() },
             iconButton(R.drawable.ic_list_checks, "整理名單") { wikiQueue.open(false) { loadShelf(quiet = true) } },
-            iconButton(R.drawable.ic_highlighter, "我的劃線") { mine = JSONArray(); scrolledTo.remove("劃線"); loadMine() },
+            iconButton(R.drawable.ic_highlighter, "我的劃線") { mineBox = null; mineRgb = ""; mine = JSONArray(); scrolledTo.remove("劃線"); loadMine() },
             iconButton(R.drawable.ic_refresh_cw, "重新整理") { loadShelf(now = true) },
         ))
         if (shelfTotal == 0) head.addView(libraryHead(false, null))
@@ -1661,15 +1666,57 @@ class NookActivity : Activity() {
 
     /** 我的劃線：跨書清單，新的在前；點了開那本、跳到那裡（同桌面） */
     private fun mineView(): View {
-        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(16), dp(16)) }
-        val items = mine ?: JSONArray()
-        for (i in 0 until items.length()) list.addView(noteRow(items.getJSONObject(i)))
-        mineNote?.let { list.addView(say("mine", it) { loadMine() }) }
-        if (mineMore && mineNote == null) list.addView(button("再多一些", false) { loadMine() })
+        val head = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also { mineHead = it }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(16), dp(16)) }.also { mineList = it }
+        val box = mineBox ?: EditText(this).apply {
+            hint = "找劃線、筆記、書名"
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setTextColor(col(R.color.fg)); setHintTextColor(col(R.color.muted))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(e: Editable?) { fillMine() }
+            })
+        }.also { mineBox = it }
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            if ((mine?.length() ?: 0) > 0) addView(searchField(box), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(4)) })
+            addView(head); addView(list)
+        }
+        fillMine()
         return keepPage("劃線", topBar(
             iconButton(R.drawable.ic_chevron_left, "回書架", col(R.color.fg)) { mine = null; render() },
             title("我的劃線"),
-        ), narrow(list, 760))
+        ), narrow(top, 760))
+    }
+
+    /** 照搜尋和顏色重排清單（Rust 在拿過的劃線上做，不連網）；在找的時候還沒拿的也要找，一批接一批拿完 */
+    private fun fillMine() {
+        val all = mine ?: return
+        val list = mineList ?: return
+        val head = mineHead ?: return
+        val q = mineBox?.text?.toString() ?: ""
+        val finding = q.isNotBlank() || mineRgb.isNotEmpty()
+        val got = JSONObject(NativeNook.minePick(all.toString(), q, mineRgb))
+        val items = got.optJSONArray("items") ?: all
+        val colors = got.optJSONArray("colors") ?: JSONArray()
+        head.removeAllViews()
+        if (colors.length() > 0) head.addView(sideRow(listOf(chip("全部", mineRgb.isEmpty()) { mineRgb = ""; fillMine() }) + (0 until colors.length()).map { i ->
+            val c = colors.getJSONObject(i); val rgb = c.getString("rgb")
+            chip("● " + c.getString("label"), mineRgb == rgb) { mineRgb = if (mineRgb == rgb) "" else rgb; fillMine() }.apply {
+                text = SpannableString(text).apply { setSpan(ForegroundColorSpan(Color.parseColor(rgb)), 0, 1, 0) }
+                contentDescription = "只看" + c.getString("label") + "色"
+            }
+        }))
+        list.removeAllViews()
+        for (i in 0 until items.length()) list.addView(noteRow(items.getJSONObject(i)))
+        if (finding && mineMore && mineNote == null) return loadMine()
+        mineNote?.let { list.addView(say("mine", it) { loadMine() }) }
+        if (mineMore && mineNote == null) list.addView(button("再多一些", false) { loadMine() })
+        if (finding && items.length() == 0 && !mineMore && mineNote == null) list.addView(blank(R.drawable.ic_search, "沒有符合的劃線", act = button("清除篩選", false) {
+            mineRgb = ""; mineBox?.setText(""); fillMine()
+        }))
     }
 
     private fun noteRow(a: JSONObject) = LinearLayout(this).apply {
@@ -1796,6 +1843,20 @@ class NookActivity : Activity() {
         box?.addView(narrow(w), FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply { setMargins(dp(12), 0, dp(12), dp(12)) })
     }
 
+    /** 開著一頁又點了別頁：在拿、等太久、打不開都浮在底下。頁首跟著網頁捲走，寫在那裡的話捲到中間點連結會像沒反應 */
+    private fun wikiFloat(box: ViewGroup) {
+        val note = wikiNote?.takeIf { wiki != null } ?: return
+        val card = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(12), dp(4), dp(4)); background = round(CARD_R, tone("card")); elevation = dp(6).toFloat()
+            addView(say("wiki", note, bone = false, again = wikiAgain), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(iconButton(R.drawable.ic_x, "關閉", size = 18) {
+                box.removeView(this@apply)
+                if (!note.endsWith("中…")) wikiNote = null // 看過就好：轉向、開關左欄重畫時不再浮出來
+            })
+        }
+        box.addView(card, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply { setMargins(dp(12), 0, dp(12), dp(12)) })
+    }
+
     /** 停掉朗讀，聲波圖收起來 */
     private fun hushWiki() {
         wikiSpeaker?.stop()
@@ -1826,7 +1887,7 @@ class NookActivity : Activity() {
                 if (isDestroyed || !signedIn || seq != wikiSeq) return@post
                 if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
                 if (j.has("html")) { wiki = j; wikiNote = null } else {
-                    wikiNote = "打不開這頁：" + j.optString("error")
+                    wikiNote = j.optString("error")
                     // 還在原來那頁：返回的清單也回到點之前（不然按返回又開同一頁、或少一頁）
                     if (back) wikiTrail.add(slug)
                     if (wikiTrail.isNotEmpty() && wikiTrail.last() == wiki?.optString("slug")) wikiTrail.removeAt(wikiTrail.size - 1)
@@ -1863,7 +1924,7 @@ class NookActivity : Activity() {
             }
         }
         peekWidth(d)
-        fun fill(name: String, meta: String?, body: String) {
+        fun fill(name: String, meta: String?, body: String, open: Boolean = true) {
             box.removeAllViews()
             if (name.isNotEmpty()) box.addView(text(name, 19f, col(R.color.fg), true))
             meta?.let { box.addView(text(it, 13f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, 0) }) }
@@ -1871,7 +1932,7 @@ class NookActivity : Activity() {
             box.addView(LinearLayout(this).apply {
                 gravity = Gravity.END; setPadding(0, dp(12), 0, 0)
                 addView(button("關閉", false) { d.dismiss() })
-                addView(button("打開這頁", true) { d.dismiss(); openWiki(slug, true) })
+                if (open) addView(button("打開這頁", true) { d.dismiss(); openWiki(slug, true) })
             })
         }
         fill("", null, "載入中…")
@@ -1882,7 +1943,7 @@ class NookActivity : Activity() {
             ui.post {
                 if (isDestroyed || peekDlg !== d) return@post
                 if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
-                if (j.has("error")) fill("", null, "看不到這頁：" + j.optString("error"))
+                if (j.has("error")) j.optString("error").let { fill("", null, it, open = BAD.any(it::startsWith)) } // 沒有這頁的不給「打開這頁」
                 else fill(j.optString("title"), str(j, "meta"), j.optString("text"))
             }
         }
@@ -2073,7 +2134,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         })
         wikiTop = headCss(head, if (page && wikiSide) WIKI_SIDE else 0) // 提示那行不算：拿到頁面就收掉了
         if (wikiShowBooks && !wikiByBook) wikiTree.note?.let { head.addView(say("tree", it, wikiTree.old) { wikiTreeAgain() }) }
-        else wikiNote?.let { head.addView(say("wiki", it, again = wikiAgain)) }
+        else if (!page || wiki == null) wikiNote?.let { head.addView(say("wiki", it, again = wikiAgain)) } // 開著一頁時改放在 wikiFloat
         val hits = wikiHits
         val books = wikiBooks
         return when {
@@ -2166,7 +2227,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 }.also { wikiWeb = it; if (wiki != null) it.loadUrl(wikiAt()) }
                 if (wikiTopIn.isNotEmpty() && wikiTopIn != wikiTop) w.reload()
                 wikiHead = head
-                if (!wikiSide) wikiFind.over(webPage(w, head).also(::wikiWaveIn))
+                if (!wikiSide) wikiFind.over(webPage(w, head).also(::wikiFloat).also(::wikiWaveIn))
                 // 內螢幕：左欄放分類樹（同桌面的「探索」，可以收起來），右邊是這頁；點分類就換頁、樹跟著標出來
                 else LinearLayout(this).apply {
                     val side = LinearLayout(context).apply {
@@ -2184,7 +2245,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                     }
                     addView(wikiTree.view(wiki?.optString("slug") ?: "", side).apply { setBackgroundColor(col(R.color.panel)) },
                         LinearLayout.LayoutParams(dp(WIKI_SIDE), MATCH_PARENT))
-                    addView(wikiFind.over(webPage(w, head).also(::wikiWaveIn)), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+                    addView(wikiFind.over(webPage(w, head).also(::wikiFloat).also(::wikiWaveIn)), LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
                 }
             }
         }
@@ -4270,7 +4331,9 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     /** 接著拿下一批我的劃線 */
     private fun loadMine() {
         val offset = mine?.length() ?: return
-        mineMore = false; mineNote = "載入中…"; wait("mine"); render()
+        // 清單已經畫著：只換清單，正在打字的搜尋框不動
+        fun again() { if (offset > 0 && mineList?.isAttachedToWindow == true) fillMine() else render() }
+        mineMore = false; mineNote = "載入中…"; wait("mine"); again()
         load.execute {
             val j = JSONObject(NativeNook.mine(offset.toLong()))
             ui.post {
@@ -4283,7 +4346,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                     mineMore = j.optBoolean("more")
                     mineNote = if (m.length() == 0) "還沒有劃線" else null
                 } else { mineNote = "拿不到劃線：" + j.optString("error"); mineMore = true }
-                render()
+                again()
             }
         }
     }

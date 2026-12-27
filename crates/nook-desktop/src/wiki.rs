@@ -933,7 +933,12 @@ impl Root {
     }
 
     /// 回應回來：不是最新的請求、已經登出就丟掉；401 走登入過期；其他錯誤寫在說明。Ok 才回 Some
-    fn wiki_done<T>(&mut self, seq: u64, res: Result<T, ApiError>, what: &str) -> Option<T> {
+    fn wiki_done<T>(
+        &mut self,
+        seq: u64,
+        res: Result<T, ApiError>,
+        bad: impl FnOnce(&ApiError) -> String,
+    ) -> Option<T> {
         if self.api.is_none() || self.wiki.seq != seq {
             return None;
         }
@@ -943,7 +948,7 @@ impl Root {
                 None
             }
             Err(e) => {
-                self.wiki.note = Some(format!("{what}：{e}").into());
+                self.wiki.note = Some(bad(&e).into());
                 None
             }
             Ok(v) => {
@@ -1066,7 +1071,7 @@ impl Root {
             let _ = this.update(cx, |root, cx| {
                 if root.wiki_resume_gone(seq, &res) {
                     root.open_wiki(String::new(), false, cx);
-                } else if let Some(page) = root.wiki_done(seq, res, "打不開這頁") {
+                } else if let Some(page) = root.wiki_done(seq, res, wiki::page_note) {
                     root.wiki.charts.clear();
                     if let Some(old) = root.wiki.page.as_ref().map(|p| p.slug.clone()) {
                         root.wiki_follow(old, &page.slug, cx);
@@ -1202,7 +1207,7 @@ impl Root {
                 .spawn(async move { api.wiki_search(&text) })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                if let Some(hits) = root.wiki_done(seq, res, "搜尋不到") {
+                if let Some(hits) = root.wiki_done(seq, res, |e| format!("搜尋不到：{e}")) {
                     root.wiki.hits.put(q, hits);
                     root.wiki.panel = None;
                 }

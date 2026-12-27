@@ -317,6 +317,14 @@ pub(crate) fn slug_path(slug: &str) -> Result<String> {
         .map(|v| v.join("/"))
 }
 
+/// 一頁打不開時寫給使用者看的那句。404 是那一頁不在（沒寫、改名）：再試也一樣，不寫「打不開」（畫面就不放「再試一次」）
+pub fn page_note(e: &ApiError) -> String {
+    match e {
+        ApiError::Http(404) | ApiError::Refused(404, _) => "這一頁還沒有人寫，或是改了名字".into(),
+        e => format!("打不開這頁：{e}"),
+    }
+}
+
 impl Client {
     /// 一頁；slug 空的是首頁（[`crate::wiki_home`] 組的，不拿後端那份整站索引）
     pub fn wiki_page(&self, slug: &str) -> Result<Page> {
@@ -3455,6 +3463,17 @@ mod tests {
             assert_eq!(list.len(), 2, "{list:?}");
             assert!(mark_images(md, &list).ends_with("![c](nook-img:1)"));
         }
+    }
+
+    #[test]
+    fn 沒寫的頁不說打不開() {
+        assert!(!page_note(&ApiError::Http(404)).starts_with("打不開"));
+        let refused = ApiError::Refused(404, "x".into());
+        assert_eq!(page_note(&refused), page_note(&ApiError::Http(404)));
+        assert_eq!(
+            page_note(&ApiError::Http(500)),
+            "打不開這頁：伺服器回 HTTP 500"
+        );
     }
 
     #[test]

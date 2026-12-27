@@ -193,7 +193,16 @@ fn arrange(items: Vec<Item>, video: bool) -> Queue {
         };
         match some(&i.wait) {
             Some(w) => format!("《{}》整理到一半，{w}{more}", i.name()),
-            None => format!("正在整理《{}》{more}", i.name()),
+            None => {
+                // 同時有好幾件在動（停著的不算）
+                let n = running.iter().filter(|i| some(&i.wait).is_none()).count();
+                let all = if n > 1 {
+                    format!("等 {n} {unit}")
+                } else {
+                    String::new()
+                };
+                format!("正在整理《{}》{all}{more}", i.name())
+            }
         }
     } else if !waiting.is_empty() {
         // 停著的那位：「暫停中，10/17（六）10:00 開始 · 原因：…」
@@ -351,6 +360,14 @@ mod tests {
             false,
         );
         assert_eq!(q.line, "正在整理《B》");
+        let q = made(
+            json!([{"id": 1, "name": "A", "status": "processing"},
+                   {"id": 2, "name": "B", "status": "processing"},
+                   {"id": 3, "name": "C", "status": "processing", "wait": "停著，12/22 23:10 之後沒有動"},
+                   {"id": 4, "name": "D", "status": "pending"}]),
+            false,
+        );
+        assert_eq!(q.line, "正在整理《A》等 2 本，後面排隊 1 本"); // 停著的 C 不算
         assert_eq!(made(json!([]), true).line, "還沒有整理過");
     }
 

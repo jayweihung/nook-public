@@ -350,6 +350,8 @@ impl Root {
                         (digits(div()).id("llm-line"))
                             .flex_1()
                             .min_w_0()
+                            // 標點後面的「…」畫出來比量的寬：右邊留一點，才不會整個被裁掉
+                            .pr(px(16.))
                             .truncate()
                             .text_size(tx(13.))
                             .text_color(rgb(t.muted))

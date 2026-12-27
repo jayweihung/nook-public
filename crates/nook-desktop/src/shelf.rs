@@ -104,6 +104,25 @@ pub(crate) fn cover_h(w: f32) -> f32 {
     w * 4. / 3.
 }
 
+/// 頁首的搜尋框（書架、我的劃線）
+pub(crate) fn search_box(q: &Entity<InputState>) -> AnyElement {
+    div()
+        .ml_auto()
+        // 開著 Natasha 時縮一點，後面兩顆鈕才不會掉到下一行
+        .flex_grow(1.)
+        .flex_shrink_0()
+        .flex_basis(px(136.))
+        .min_w(px(136.)) // 沒寫的話整組會少算這一段，蓋到左邊的分頁
+        .max_w(px(240.))
+        .child(
+            Input::new(q)
+                .small()
+                .cleanable(true)
+                .prefix(Icon::new(IconName::Search).small()),
+        )
+        .into_any_element()
+}
+
 impl Root {
     /// 搜尋框第一次畫時建（要 window）
     fn shelf_query(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
@@ -326,21 +345,7 @@ impl Root {
     ) -> Vec<AnyElement> {
         let q = self.shelf_query(window, cx);
         vec![
-            div()
-                .ml_auto()
-                // 開著 Natasha 時縮一點，後面兩顆鈕才不會掉到下一行
-                .flex_grow(1.)
-                .flex_shrink_0()
-                .flex_basis(px(136.))
-                .min_w(px(136.)) // 沒寫的話整組會少算這一段，蓋到左邊的分頁
-                .max_w(px(240.))
-                .child(
-                    Input::new(&q)
-                        .small()
-                        .cleanable(true)
-                        .prefix(Icon::new(IconName::Search).small()),
-                )
-                .into_any_element(),
+            search_box(&q),
             Button::new("shelf-anna")
                 .ghost()
                 .small()
@@ -371,7 +376,7 @@ impl Root {
             return self.wiki_src_seen();
         }
         if let Some(m) = &self.mine {
-            return self.mine_seen(m);
+            return self.mine_seen(m, cx);
         }
         if self.catalog.shown {
             return self.catalog_titles();

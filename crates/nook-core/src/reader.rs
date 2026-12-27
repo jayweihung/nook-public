@@ -500,6 +500,31 @@ pub fn note_page(a: &Annotation) -> Option<String> {
     }
 }
 
+/// 「我的劃線」篩顏色的鈕：顏色（[`color_rgb`]）和名字
+const NOTE_COLORS: [(u32, &str); 4] = [
+    (0xfacc15, "黃"),
+    (0x4ade80, "綠"),
+    (0x60a5fa, "藍"),
+    (0xf87171, "紅"),
+];
+
+/// 清單裡有用到的顏色，照固定順序；只有一種就不用篩，是空的
+pub fn note_colors(used: &[u32]) -> Vec<(u32, &'static str)> {
+    let all: Vec<_> = (NOTE_COLORS.into_iter())
+        .filter(|(c, _)| used.contains(c))
+        .collect();
+    if all.len() < 2 {
+        return Vec::new();
+    }
+    all
+}
+
+/// 「我的劃線」搜尋：空白分開的每一段都要出現在 `fields`（劃的那段、筆記、書名）其中一個，不分大小寫；沒打字都算
+pub fn note_hit(fields: &[&str], query: &str) -> bool {
+    let hay: Vec<String> = fields.iter().map(|f| f.to_lowercase()).collect();
+    (query.to_lowercase().split_whitespace()).all(|w| hay.iter().any(|h| h.contains(w)))
+}
+
 /// 劃線的 location 欄位 → 在哪裡（[`note_at`] 的本體；Android 從清單點進來只帶這個字串）
 pub fn location_at(location: &str) -> Option<(BookKind, At)> {
     if location.starts_with("epubcfi(") {
@@ -749,6 +774,29 @@ pub fn parse_range(h: &str, len: u64) -> Option<Option<(u64, u64)>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 我的劃線_搜尋和顏色() {
+        let f = ["Gradient descent 往下走", "考試會考", "深度學習入門"];
+        for (q, hit) in [
+            ("", true),
+            ("  ", true),
+            ("GRADIENT", true),
+            ("下走 考試", true), // 分在兩欄也算
+            ("入門", true),
+            ("descent 反向", false),
+        ] {
+            assert_eq!(super::note_hit(&f, q), hit, "{q}");
+        }
+        let (y, g) = (super::color_rgb("yellow"), super::color_rgb("green"));
+        assert_eq!(super::note_colors(&[g, y, g]), [(y, "黃"), (g, "綠")]);
+        assert!(super::note_colors(&[y, y]).is_empty());
+        for c in ["yellow", "green", "red", "blue"] {
+            assert!(super::NOTE_COLORS
+                .iter()
+                .any(|x| x.0 == super::color_rgb(c)));
+        }
+    }
+
     use super::*;
     use std::io::Write;
 

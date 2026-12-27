@@ -745,6 +745,27 @@ pub fn mine(offset: u32) -> Value {
     }
 }
 
+/// 我的劃線的搜尋和顏色篩選（不連網，UI 執行緒可以叫）：`items` 是 [`mine`] 拿過的那些。
+/// `{"items":[留下的],"colors":[{"rgb","label"}]}`；colors 是全部裡用到的顏色，只有一種是空的
+pub fn mine_pick(items: &str, query: &str, rgb: Option<&str>) -> Value {
+    let all: Vec<Value> = serde_json::from_str(items).unwrap_or_default();
+    let s = |a: &Value, k: &str| a[k].as_str().unwrap_or_default().to_owned();
+    let used: Vec<u32> = (all.iter())
+        .filter_map(|a| u32::from_str_radix(s(a, "rgb").trim_start_matches('#'), 16).ok())
+        .collect();
+    let colors: Vec<Value> = (reader::note_colors(&used).into_iter())
+        .map(|(c, label)| json!({ "rgb": format!("#{c:06x}"), "label": label }))
+        .collect();
+    let keep: Vec<Value> = (all.into_iter())
+        .filter(|a| rgb.is_none_or(|c| a["rgb"] == c))
+        .filter(|a| {
+            let f = ["text", "note", "title"].map(|k| s(a, k));
+            reader::note_hit(&f.each_ref().map(String::as_str), query)
+        })
+        .collect();
+    json!({ "items": keep, "colors": colors })
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1152,6 +1173,25 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_mine<'l>(
     offset: jlong,
 ) -> jstring {
     call(env, |_| Ok(text(mine(u32::try_from(offset).unwrap_or(0)))))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_minePick<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    items: JString<'l>,
+    query: JString<'l>,
+    rgb: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let (items, q, rgb) = (
+            string(env, &items)?,
+            string(env, &query)?,
+            string(env, &rgb)?,
+        );
+        let rgb = Some(rgb.as_str()).filter(|s| !s.is_empty());
+        Ok(text(mine_pick(&items, &q, rgb)))
+    })
 }
 
 #[no_mangle]
@@ -1915,6 +1955,14 @@ mod tests {
         }
         // 我的劃線：點得開的帶 kind 和 location，空的筆記當沒有
         let m = mine(0);
+        let items = m["items"].to_string();
+        let n = m["items"].as_array().unwrap().len();
+        let count =
+            |q: &str, c: Option<&str>| (mine_pick(&items, q, c)["items"].as_array().unwrap()).len();
+        assert_eq!(count("", None), n);
+        assert_eq!(count("這幾個字不在裡面", None), 0);
+        assert_eq!(count("", Some("#000000")), 0);
+        assert!(count("", Some("#4ade80")) >= 1);
         let it = &m["items"][0];
         assert_eq!(
             (

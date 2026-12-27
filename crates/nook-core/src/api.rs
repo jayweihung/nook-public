@@ -979,6 +979,8 @@ impl Client {
         seen.all
             .store(resp.body().content_length().unwrap_or(0), Ordering::Relaxed);
         copy_limited(resp, &mut Counting(dest, seen), max_bytes)?;
+        // 收完了：接著拿進度、劃線時不算停住
+        *seen.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(fmt)
     }
 
@@ -3024,6 +3026,7 @@ pub(crate) mod tests {
             .unwrap();
         h.join().unwrap();
         assert_eq!(seen.line().unwrap(), "下載中… 1 / 1 MB");
+        assert!(seen.last.lock().unwrap().is_none()); // 收完了，之後不會說停住
         let g = |got: u64, all: u64| Got {
             got: got.into(),
             all: all.into(),

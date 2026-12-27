@@ -58,11 +58,12 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable, TitleBar};
 use gpui_kit::{
-    actions, canvas, div, prelude::*, rgb, size, App, Bounds, Context, FocusHandle, FontWeight,
-    Image, KeyBinding, Menu, MenuItem, Pixels, SharedString, Size, Subscription, Task,
+    actions, canvas, div, prelude::*, rgb, size, App, Bounds, Context, Entity, FocusHandle,
+    FontWeight, Image, KeyBinding, Menu, MenuItem, Pixels, SharedString, Size, Subscription, Task,
     TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions,
 };
 use nook_core::api::{Annotation, ApiError, Book, Client, Got, Token};
@@ -249,6 +250,41 @@ struct Mine {
     more: bool,
     /// 清單多寬（量到才知道一行放幾個字）
     width: std::rc::Rc<std::cell::Cell<f32>>,
+    /// 搜尋框（第一次畫頁首才建）和選的顏色
+    query: Option<(Entity<InputState>, Subscription)>,
+    color: Option<u32>,
+}
+
+impl Mine {
+    /// 有打字或選了顏色
+    fn finding(&self, cx: &App) -> bool {
+        self.color.is_some() || !self.words(cx).trim().is_empty()
+    }
+
+    fn words(&self, cx: &App) -> SharedString {
+        (self.query.as_ref()).map_or_else(Default::default, |(q, _)| q.read(cx).value())
+    }
+
+    /// 照搜尋和顏色留下來的。在找的時候同一本的收在一起（篩過之後時間順序多半一則一本，標題會比字多）
+    fn picked(&self, cx: &App) -> Vec<&Annotation> {
+        let q = self.words(cx);
+        let mut out: Vec<&Annotation> = (self.items.iter())
+            .filter(|a| self.color.is_none_or(|c| c == reader::color_rgb(&a.color)))
+            .filter(|a| {
+                let note = a.note.as_deref().unwrap_or_default();
+                reader::note_hit(&[&a.selected_text, note, mine_title(a)], &q)
+            })
+            .collect();
+        if self.finding(cx) {
+            let mut nth = HashMap::new();
+            for a in &out {
+                let n = nth.len();
+                nth.entry((a.document_id, mine_title(a))).or_insert(n);
+            }
+            out.sort_by_key(|a| nth[&(a.document_id, mine_title(a))]);
+        }
+        out
+    }
 }
 
 /// 剛點開一本書；很快就會換掉，只寫在標題旁邊
@@ -1623,10 +1659,41 @@ impl Root {
                 status: None,
                 more: false,
                 width: Default::default(),
+                query: None,
+                color: None,
             });
             self.load_mine(cx);
         }
         cx.notify();
+    }
+
+    /// 在找東西時，還沒拿的也要找：一頁接一頁拿完
+    fn mine_rest(&mut self, cx: &mut Context<Self>) {
+        let rest = |m: &Mine| m.more && m.status.is_none() && m.finding(cx);
+        if self.mine.as_ref().is_some_and(rest) {
+            self.load_mine(cx);
+        }
+    }
+
+    /// 我的劃線頁首的搜尋框；一筆都沒有時不放
+    fn mine_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<gpui_kit::AnyElement>> {
+        let m = self.mine.as_mut().filter(|m| !m.items.is_empty())?;
+        if m.query.is_none() {
+            let q = cx.new(|cx| InputState::new(window, cx).placeholder("找劃線、筆記、書名"));
+            let sub = cx.subscribe_in(&q, window, |r, _, ev: &InputEvent, _, cx| {
+                if let InputEvent::Change = ev {
+                    r.mine_rest(cx);
+                    cx.notify();
+                }
+            });
+            m.query = Some((q, sub));
+        }
+        let (q, _) = m.query.as_ref()?;
+        Some(vec![shelf::search_box(q)])
     }
 
     /// 接著拿下一頁
@@ -1655,8 +1722,12 @@ impl Root {
                         m.more = a.len() == MINE_PAGE as usize;
                         m.status = (m.items.is_empty() && a.is_empty()).then(|| MINE_EMPTY.into());
                         m.items.extend(a);
+                        r.mine_rest(cx);
                     }
-                    Err(e) => m.status = Some(format!("拿不到劃線：{e}").into()),
+                    Err(e) => {
+                        m.status = Some(format!("拿不到劃線：{e}").into());
+                        m.more = !m.items.is_empty(); // 「再多一些」留著，可以再按
+                    }
                 }
                 cx.notify();
             });
@@ -1665,9 +1736,9 @@ impl Root {
     }
 
     /// 給 Natasha 看的「我的劃線」（#1196）：哪本書、劃的那段、筆記
-    fn mine_seen(&self, m: &Mine) -> Vec<String> {
+    fn mine_seen(&self, m: &Mine, cx: &App) -> Vec<String> {
         let mut out = vec!["我的劃線".to_owned()];
-        out.extend(m.items.iter().map(|a| {
+        out.extend(m.picked(cx).into_iter().map(|a| {
             let page = reader::note_page(a).map_or(String::new(), |p| p + "：");
             let mut s = format!("《{}》{page}{}", mine_title(a), a.selected_text);
             if let Some(n) = a.note.as_deref().filter(|n| !n.trim().is_empty()) {
@@ -1794,9 +1865,9 @@ impl Root {
         // 新的在前的順序不動，只把連著的同一本收成一組
         let mut groups = Vec::new();
         let mut i = 0;
-        for g in m
-            .items
-            .chunk_by(|a, b| (a.document_id, mine_title(a)) == (b.document_id, mine_title(b)))
+        let shown = m.picked(cx);
+        for g in
+            shown.chunk_by(|a, b| (a.document_id, mine_title(a)) == (b.document_id, mine_title(b)))
         {
             groups.push(
                 div()
@@ -1810,7 +1881,7 @@ impl Root {
                             .items_center()
                             .gap(px(8.))
                             .child(
-                                ui::heading(mine_title(&g[0]).to_owned())
+                                ui::heading(mine_title(g[0]).to_owned())
                                     .min_w_0()
                                     .truncate(),
                             )
@@ -1826,7 +1897,28 @@ impl Root {
             );
             i += g.len();
         }
-        div()
+        let used: Vec<u32> = (m.items.iter())
+            .map(|a| reader::color_rgb(&a.color))
+            .collect();
+        let colors = reader::note_colors(&used);
+        let none = shown.is_empty() && !m.more && status.is_none();
+        let colors = (!colors.is_empty()).then(|| {
+            let pick = |id: &'static str, c: Option<u32>, label: &'static str| {
+                ui::chip(id, label, m.color == c, t)
+                    .children(c.map(|c| div().size(px(8.)).rounded_full().bg(rgb(c))))
+                    .on_click(cx.listener(move |r, _, _, cx| {
+                        if let Some(m) = r.mine.as_mut() {
+                            m.color = c;
+                        }
+                        r.mine_rest(cx);
+                        cx.notify();
+                    }))
+            };
+            (ui::wrap().pb(px(12.)).flex_none())
+                .child(pick("mine-all", None, "全部"))
+                .children(colors.iter().map(|(c, label)| pick(label, Some(*c), label)))
+        });
+        let list = div()
             .id("mine")
             .flex_1()
             .min_h_0()
@@ -1860,7 +1952,29 @@ impl Root {
                             ),
                         )
                     }),
+            );
+        let none = none.then(|| {
+            ui::empty(Lucide::ListFilter, "沒有符合的劃線", None, t).child(
+                Button::new("mine-clear")
+                    .secondary()
+                    .small()
+                    .label("清除篩選")
+                    .on_click(cx.listener(|r, _, window, cx| {
+                        let Some(m) = r.mine.as_mut() else { return };
+                        m.color = None;
+                        if let Some((q, _)) = &m.query {
+                            q.clone().update(cx, |q, cx| q.set_value("", window, cx));
+                        }
+                        cx.notify();
+                    })),
             )
+        });
+        (div().flex_1().min_h_0().flex().flex_col())
+            .children(colors)
+            .map(|d| match none {
+                Some(n) => d.child(n),
+                None => d.child(list),
+            })
             .into_any_element()
     }
 
@@ -2234,6 +2348,9 @@ impl Render for Root {
             && self.reading.is_none()
             && matches!(self.shelf, Shelf::Ready(ref b) if !b.is_empty()))
         .then(|| self.shelf_bar(window, cx));
+        let mine_bar = (in_library && self.reading.is_none())
+            .then(|| self.mine_bar(window, cx))
+            .flatten();
         // 側欄點 Natasha：中間整塊是她，右欄不另外開
         let room = view_w
             - 64.
@@ -2638,7 +2755,7 @@ impl Render for Root {
                             )
                         })
                         // 開著 Natasha、視窗窄時放不下：搜尋框那組換到下一行，不要把框壓扁
-                        .when_some(shelf_bar.or(catalog_bar), |d, bar| {
+                        .when_some(shelf_bar.or(catalog_bar).or(mine_bar), |d, bar| {
                             // 包成一組：不然只有最後一兩顆鈕自己掉下去
                             d.w_full().flex_wrap().child(
                                 (div().flex_grow(1.).flex().items_center().justify_end())

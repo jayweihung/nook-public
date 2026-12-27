@@ -790,6 +790,14 @@ fn toc(md: &str) -> Vec<Value> {
         .collect()
 }
 
+/// 一頁打不開：`error` 是整句（沒寫的頁不說打不開），Kotlin 照寫
+fn page_err(e: ApiError) -> Value {
+    let note = wiki::page_note(&e);
+    let mut v = api_err(e);
+    v["error"] = json!(note);
+    v
+}
+
 /// 長按連結先看一眼（連網，不換頁、不算讀過）：`{"title","meta"?,"text"}` 或錯誤
 pub fn peek(slug: &str) -> Value {
     match api().and_then(|a| a.wiki_page(slug)) {
@@ -797,13 +805,13 @@ pub fn peek(slug: &str) -> Value {
             let k = wiki::Peek::new(&p);
             json!({ "title": k.title, "meta": k.meta(), "text": k.text })
         }
-        Err(e) => api_err(e),
+        Err(e) => page_err(e),
     }
 }
 
 /// 一頁（空的是首頁）：`{"slug","title","html","csp","toc"}`；樹上展開到這頁
 pub fn page(slug: &str) -> Value {
-    get_page(ask(), |a| a.wiki_page(slug)).unwrap_or_else(api_err)
+    get_page(ask(), |a| a.wiki_page(slug)).unwrap_or_else(page_err)
 }
 
 fn ask() -> u64 {
@@ -1005,13 +1013,13 @@ pub fn start() -> Value {
     });
     let got = match got {
         Err(ApiError::Http(404)) if pos.as_ref().is_some_and(|p| !p.path.is_empty()) => {
-            return get_page(ask, |a| a.wiki_page("")).unwrap_or_else(api_err)
+            return get_page(ask, |a| a.wiki_page("")).unwrap_or_else(page_err)
         }
         r => r,
     };
     let mut v = match got {
         Ok(v) => v,
-        Err(e) => return api_err(e),
+        Err(e) => return page_err(e),
     };
     let Some(pos) = pos else { return v };
     with(|s| {
