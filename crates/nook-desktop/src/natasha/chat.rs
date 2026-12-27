@@ -3,7 +3,7 @@
 //! 兩邊不一樣的只有：聽到的字送去哪、她的字從哪來、停下來的是什麼（老師還有講到一半的課）。
 
 use super::*;
-use nook_core::chat::Slips;
+use nook_core::chat::{stay::FIRM, Slips};
 use nook_core::natasha::HearAt;
 use nook_core::open_mic::{self, By, Now, Start};
 
@@ -212,8 +212,9 @@ impl Root {
         let can = c.mic.as_ref().is_some_and(Talk::barge);
         let held = self.chat_speaker(w).is_some_and(Speaker::paused);
         let on = self.chat_hers(w) == Hers::Speaking;
-        let open = !c.paused();
-        format!("插話 {} 能={can} 停={held} 在念={on} 聽={open}", w.she())
+        let (firm, open) = (c.slips.firm(), !c.paused());
+        let she = w.she();
+        format!("插話 {she} 能={can} 停={held} 在念={on} 確認={firm} 聽={open}")
     }
 
     /// 開始跟這一位說話（按說話鍵、一直聊）：跟另一位聊的結束、正在錄的不要，一句話不會送給兩個人
@@ -565,7 +566,13 @@ impl Root {
             self.chat_note(w, dead.then_some(why));
         }
         if let Some(say) = self.chat_with(w).and_then(|c| c.slips.note()) {
-            self.chat_deaf(w, say.to_owned());
+            self.chat_log(w, say);
+            // 要多講幾個字才停的還插得了話，不算聽不到
+            if say == FIRM {
+                self.chat_note(w, Some(say.to_owned()));
+            } else {
+                self.chat_deaf(w, say.to_owned());
+            }
         }
         // 這台減不掉喇叭的聲音：記一行說一次，聊天列留著
         if !cannot.is_empty()
@@ -573,6 +580,18 @@ impl Root {
         {
             self.chat_deaf(w, cannot);
         }
+    }
+
+    /// 她停下來、接著念、改了停法時記一行（見 [`stops`]）
+    fn chat_log(&self, w: With, what: &str) {
+        let Some(c) = self.chat_with(w) else { return };
+        let layer = match (c.slips.deaf(), c.slips.firm()) {
+            (true, _) => "講完才聽",
+            (_, true) => "確認才停",
+            _ => "平常",
+        };
+        let (now, raw) = (c.mic.as_ref()).map_or((0., 0.), |m| (m.level(), m.raw()));
+        stops::note(what, layer, now, raw);
     }
 
     /// 改成她講完才聽了，為什麼
@@ -644,6 +663,7 @@ impl Root {
             act => {
                 if act == Act::Cut {
                     c.cut = Some(Instant::now());
+                    self.chat_log(w, "停");
                 }
                 if let Some(s) = self.chat_speaker(w) {
                     s.pause(true);
@@ -726,7 +746,10 @@ impl Root {
                     With::Teacher => self.teacher_wait(cx),
                 },
                 // 不是在問她（一聲咳嗽、聽不出字）：從停的地方接著念
-                Act::GoOn => self.chat_unhold(w),
+                Act::GoOn => {
+                    self.chat_log(w, "接著念");
+                    self.chat_unhold(w)
+                }
                 Act::Say(said) => self.chat_tell(w, said, cx),
                 Act::Note(why) => self.chat_note(w, Some(why)),
                 Act::End(why) => return self.chat_end(w, Some(&why), cx),
@@ -788,6 +811,9 @@ impl Root {
             _ if dead => ("沒有聲音".into(), false),
             (Some(m), _) if m.talking() => ("在聽你說".into(), false),
             _ if c.turns.hearing() => ("在聽寫".into(), false),
+            (Some(m), Hers::Speaking) if m.barge() && c.slips.firm() => {
+                ("多講幾個字就能插話".into(), true)
+            }
             (Some(m), Hers::Speaking) if m.barge() => ("開口就能插話".into(), true),
             (_, Hers::Speaking) => (format!("{she}講完再聽你說").into(), true),
             // 還沒寫出字時他直接講就好（不算打斷，她照順序回），沒有可以停的，不出「換我說」

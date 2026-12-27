@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ear::{Floor, FRAME};
 use crate::speech::{rms, wav};
@@ -29,9 +29,14 @@ const LONG: usize = 59 * SEC;
 /// 沒人講話多久自己結束、一次最長多久
 const IDLE: usize = 30 * SEC;
 const FULL: usize = 30 * 60 * SEC;
-/// 她在念時停下來、結果不是他在講（空的、她自己的聲音），連續這麼多次，剩下的就念完才聽：
-/// 喇叭太大聲、回音消不掉時，不能讓她一直跟自己聊。這樣發生這麼多回，整次聊天都念完才聽
-const WRONG: u32 = 3;
+/// 她在念時停下來、結果不是他在講（空的、她自己的聲音），[`WHILE`] 內這麼多次，就先確認才停
+/// （[`Slips::firm`]）；確認了還是一樣，剩下的才念完才聽：喇叭太大聲、回音消不掉時，不能讓她一直跟自己聊。
+/// 念完才聽發生這麼多回，整次聊天都念完才聽
+const WRONG: usize = 3;
+/// 隔這麼久的停錯不算連續：她連講好幾分鐘、他都沒講話，偶爾停錯一次不會湊滿
+const WHILE: Duration = Duration::from_secs(60);
+/// 隔得再久，他都沒真的講話就停錯這麼多次也算：不能一直停下來、一直送去聽寫
+const ALL: usize = 10;
 const ROUNDS: u32 = 3;
 /// 她念完後這段還不聽：沒有回音消除時喇叭的尾巴
 const RING: usize = 20;
@@ -49,6 +54,9 @@ const SOFT_HOLD: usize = 10;
 const RISE: f32 = 15.0;
 const RISE_SLOW: f32 = 50.0;
 const SOFT_AGAIN: usize = 2 * SEC;
+/// 停錯太多次之後要確認才停（[`Slips::firm`]）：她小聲了這麼久，回音一定小下去了；之後 16 格有這麼多格還有聲音就是別人
+const SURE: usize = 15;
+const SURE_HITS: u32 = 8;
 /// 從叫她小聲到麥克風裡的回音真的小下去，最多幾格（0.1 秒）：再久就來不及，不變小聲（[`Lap`]）
 const FAST: usize = 6;
 /// 量的時候放幾格小、大、小：中間那兩格大聲，[`HOLD`] 蓋得過去，停不停跟沒量一樣
@@ -102,8 +110,11 @@ pub struct Slips(Arc<Mutex<Slip>>);
 
 #[derive(Default)]
 struct Slip {
-    /// 連續幾次停下來都不是他在講（[`WRONG`]）
-    wrong: u32,
+    /// 他上次真的講話之後，停下來都不是他在講的，各在什麼時候（[`WRONG`]、[`WHILE`]、[`ALL`]）。
+    /// 照時鐘，麥克風重開也接著算
+    wrong: Vec<Instant>,
+    /// 停錯太多次：先變小聲、確認不是她自己才停，等他真的講一句
+    firm: bool,
     /// 這段先不聽，等她沒在念時他真的講一句
     rest: bool,
     /// 這樣發生幾回了（[`ROUNDS`]）
@@ -149,28 +160,48 @@ impl Slips {
         self.get().note.take()
     }
 
-    /// 她在念時停下來，不是他在講
-    pub fn wrong(&self) {
+    /// 要確認不是她自己的聲音才停
+    pub fn firm(&self) -> bool {
+        self.get().firm
+    }
+
+    /// 她在念時停下來，不是他在講。回停法有沒有因此換
+    pub fn wrong(&self) -> bool {
+        self.wrong_at(Instant::now())
+    }
+
+    /// `now`：她停下來那一刻
+    fn wrong_at(&self, now: Instant) -> bool {
         let mut s = self.get();
         if s.deaf() {
-            return;
+            return false;
         }
-        s.wrong += 1;
-        if s.wrong >= WRONG {
-            (s.wrong, s.rest) = (0, true);
+        s.wrong.push(now);
+        let near = (s.wrong.iter()).filter(|&&t| now.saturating_duration_since(t) < WHILE);
+        if near.count() < WRONG && s.wrong.len() < ALL {
+            return false;
+        }
+        s.wrong.clear();
+        if s.firm {
+            s.rest = true;
             s.rounds += 1;
             s.note = Some(if s.rounds >= ROUNDS {
                 stay::DEAFENED
             } else {
                 stay::RESTED
             });
+        } else {
+            s.note = Some(stay::FIRM);
         }
+        s.firm = true;
+        true
     }
 
     /// 他真的講了一句；`quiet`：開口時她沒在念，先不聽的可以恢復了
     pub fn right(&self, quiet: bool) {
         let mut s = self.get();
-        s.wrong = 0;
+        s.wrong.clear();
+        s.firm = false;
         s.rest &= !quiet;
     }
 }
@@ -462,8 +493,9 @@ impl Chat {
         let v = self.peak.iter().copied().fold(0.0, f32::max);
         let low = (floor * 4.0).clamp(0.02, 0.08);
         let bar = low.max(self.bar);
-        let loud = v > bar;
-        let his = self.still(bar, floor);
+        let firm = self.slips.firm();
+        let loud = if firm { self.sure(bar, floor) } else { v > bar };
+        let his = !firm && self.still(bar, floor);
         self.hers.0 += 1;
         self.hers.1 += usize::from(v > low);
         if self.hers.0 >= CALM {
@@ -474,11 +506,12 @@ impl Chat {
             self.hers = (0, 0);
         }
         self.loud = self.loud << 1 | u32::from(loud);
-        if self.hits(16) < 12 && !his {
+        if self.hits(16) < if firm { SURE_HITS } else { 12 } && !his {
             return None;
         }
         self.lap.tap = None;
-        self.begin(16, From::Over);
+        // 確認才停的晚一點才停，句首在更前面
+        self.begin(if firm { SURE + 16 } else { 16 }, From::Over);
         Some(Event::Cut)
     }
 
@@ -515,6 +548,19 @@ impl Chat {
         gone && self.at - self.soft >= lap + ALONE && self.run.2 > self.run.1 * LATE
     }
 
+    /// 確認才停：有聲音就叫她小聲，等久一點（不用知道一圈多久），她那份該小下去了，這一格還有聲音嗎
+    fn sure(&mut self, bar: f32, floor: f32) -> bool {
+        let now = self.peak[self.at % HOLD];
+        if now > bar {
+            self.dip();
+        }
+        if self.gain > SOFT || self.at - self.soft < SURE {
+            self.top = self.top.max(now);
+            return false;
+        }
+        now > (self.top * SOFT * SPARE + floor).max(bar * EASE)
+    }
+
     /// 留著給下一支麥克風：還是這組裝置、沒被 [`forget`] 才留
     fn keep(&self) {
         if let Some((_, n)) = kept().as_mut().filter(|k| k.0 == self.device) {
@@ -537,7 +583,7 @@ impl Chat {
 
     /// 這一格她放幾成。停下來聽他講的時候也留著小聲：App 真的停住之前還有一小段
     fn volume(&mut self) {
-        if self.lap.fast.is_none() {
+        if self.lap.fast.is_none() && !self.slips.firm() {
             self.gain = if self.lap.low(self.at) { SOFT } else { 1.0 };
             return;
         }
@@ -769,6 +815,9 @@ impl Live {
             return Said::Drop;
         };
         let over = from != From::Quiet;
+        // 她是在這段聲音開頭停下來的，不是聽寫回來的時候
+        let long = Duration::from_millis(20) * (pcm.len() / FRAME) as u32;
+        let cut = Instant::now().checked_sub(long);
         let wav = wav(&pcm);
         let mut got = Err(Fail::Busy);
         for i in 0..TRIES {
@@ -819,9 +868,8 @@ impl Live {
                 Said::Text(_) | Said::Hold => c.slips.right(from != From::Over),
                 // 真的停了她才算；她剛念完那一聲沒停到，沒開邊念邊聽的更不會停
                 Said::Again if from == From::Over && c.lasting => {
-                    c.slips.wrong();
                     // 一直停錯：可能只換了喇叭，久了也不準，重量
-                    if c.slips.deaf() {
+                    if c.slips.wrong_at(cut.unwrap_or_else(Instant::now)) {
                         c.lap = Lap::default();
                         c.keep();
                     }
@@ -1087,8 +1135,8 @@ mod tests {
         (n.is_some(), live.hear(&[], Hers::Quiet).unwrap().barge)
     }
 
-    // mutation：wrong 不看 WRONG → 一直停在自己的聲音上；right 不歸零 → 早就停錯過兩次的，再錯一次就不聽；
-    // rest 不記 → 還是插得了話；right 不看 quiet → 她在念時的也恢復
+    // mutation：wrong 不看 WRONG → 一直停在自己的聲音上；right 不歸零 → 早就停錯過兩次的，再錯一次就要確認；
+    // rest 不記 → 還是插得了話；right 不看 quiet → 她在念時的也恢復；firm 不看 → 三次就不聽
     #[test]
     fn 連續三次停錯_剩下的念完才聽_她沒在念時他講一句就恢復() {
         let slips = Slips::default();
@@ -1098,7 +1146,12 @@ mod tests {
         assert_eq!(once(&live, true, "那為什麼要等"), (true, true), "真的是他");
         assert_eq!(once(&live, true, "謝謝觀看"), (true, true));
         assert_eq!(once(&live, true, ""), (true, true));
-        assert_eq!(slips.note(), None);
+        assert!(!slips.firm());
+        assert_eq!(once(&live, true, "計數器把 q 加一"), (true, true));
+        assert!(slips.firm(), "先改成確認才停");
+        assert_eq!(once(&live, true, ""), (true, true));
+        assert_eq!(once(&live, true, ""), (true, true));
+        assert_eq!(slips.note(), Some(stay::FIRM));
         assert_eq!(once(&live, true, "計數器把 q 加一"), (true, false));
         assert_eq!((slips.note(), slips.note()), (Some(stay::RESTED), None));
         assert_eq!(once(&live, true, "那為什麼要等"), (false, false), "不聽了");
@@ -1107,7 +1160,172 @@ mod tests {
             assert_eq!(once(&live, false, text), (true, false), "{text}");
         }
         assert_eq!(once(&live, false, "那為什麼要等"), (true, true));
+        assert!(!slips.firm());
         assert_eq!(once(&live, true, ""), (true, true), "從頭數");
+    }
+
+    /// 停錯到剩下的念完才聽
+    fn rested(slips: &Slips) {
+        (0..2 * WRONG).for_each(|_| _ = slips.wrong());
+        assert!(slips.deaf());
+    }
+
+    // mutation：不看 WHILE → 隔 61 秒的也湊滿；不看 ALL → 每 30 秒停一次永遠不管；right 不清 → 他講過話還接著算
+    #[test]
+    fn 停錯只算最近一分鐘的_總共太多次也算() {
+        let sec = |n: u64| Duration::from_secs(n);
+        let (slips, t) = (Slips::default(), Instant::now());
+        assert!(!slips.wrong_at(t) && !slips.wrong_at(t + sec(1)));
+        assert!(!slips.wrong_at(t + sec(61)), "隔太久");
+        assert!(!slips.wrong_at(t + sec(62)) && slips.wrong_at(t + sec(63)));
+        assert!(slips.firm() && !slips.deaf());
+
+        let slips = Slips::default();
+        let every = |from: u64| {
+            (0..ALL as u64)
+                .map(|i| slips.wrong_at(t + sec(from + 30 * i)))
+                .collect::<Vec<_>>()
+        };
+        slips.wrong_at(t);
+        slips.right(false);
+        let mut want = [false; ALL];
+        want[ALL - 1] = true;
+        assert_eq!(every(30), want, "平常");
+        assert!(slips.firm() && !slips.deaf());
+        assert_eq!(every(900), want, "確認才停");
+        assert!(slips.deaf());
+    }
+
+    /// 站長 12/27：按了講解，她一個人念了一分多鐘，他開口她不停。她自己的聲音一直漏進來（不管一圈多久、量不量得到），
+    /// 念 5 分鐘裡他隨時開口都要停，她自己停錯的愈少愈好
+    // mutation：WRONG 滿了就 rest（以前的做法）→ 後面都插不了話；sure 不等 SURE → 160、250 毫秒的照樣一直停錯
+    #[test]
+    fn 她連講五分鐘_他隨時開口都會停() {
+        for late in [2, 5, 8, 12] {
+            let (c, said, heard, wrong) = long(late, 1.0, 0.1);
+            assert_eq!((said, heard), (10, 10), "晚 {late} 格");
+            assert!(c.barge() && wrong <= WRONG, "晚 {late} 格：停錯 {wrong} 次");
+        }
+    }
+
+    /// 藍牙喇叭晚半秒以上：小聲 0.3 秒後聽到的還是她。確認才停也會停錯，三次內就要退到念完才聽
+    // mutation：firm 時不記停錯 → 一直停
+    #[test]
+    fn 回音晚半秒的_三次內就念完才聽() {
+        for late in [25, 35] {
+            let (c, _, _, wrong) = long(late, 3.0, 0.0);
+            assert!(
+                c.slips.deaf() && wrong == 2 * WRONG,
+                "晚 {late} 格：{wrong} 次"
+            );
+        }
+    }
+
+    /// 她連念 5 分鐘，回音晚 `late` 格、放大 `times` 倍；每 30 秒他講一秒，`v` 那麼大聲。聽寫一律回空
+    /// （最壞的情況，不會幫忙歸零）。回他講了幾次、停了幾次、她自己停錯幾次
+    fn long(late: usize, times: f32, v: f32) -> (Chat, usize, usize, usize) {
+        let mut c = Chat::new(true);
+        let start = Instant::now();
+        let (mut less, mut quiet) = (Vec::new(), 0);
+        let (mut said, mut heard, mut wrong) = (0, 0, 0);
+        for (i, &l) in leaks(127).iter().enumerate() {
+            let his = i % (30 * SEC) >= 29 * SEC && v > 0.0;
+            said += usize::from(his && i % (30 * SEC) == 29 * SEC);
+            let was = i.checked_sub(late).map_or(0, |i| less[i]);
+            let hers = l * times * (1.0 - f32::from(was) / 100.0);
+            let v = 0.004 + hers.hypot(if his { v } else { 0.0 });
+            let f: Vec<i16> = (0..FRAME)
+                .map(|k| ((if k % 2 == 0 { v } else { -v }) * 32767.0) as i16)
+                .collect();
+            if i >= quiet && c.hear(&f, Hers::Speaking) == Some(Event::Cut) {
+                if his {
+                    heard += 1;
+                    let after = i % (30 * SEC) - 29 * SEC;
+                    assert!(after <= 35, "晚 {late} 格：{after} 格才停");
+                } else {
+                    wrong += 1;
+                    if c.slips
+                        .wrong_at(start + Duration::from_millis(20) * i as u32)
+                    {
+                        c.lap = Lap::default();
+                    }
+                }
+                quiet = i + SEC;
+                (c.first, c.loud, c.peak, c.dip) = (None, 0, [0.0; HOLD], None);
+            }
+            less.push(c.less());
+        }
+        (c, said, heard, wrong)
+    }
+
+    /// 停錯是她停下來那一刻，不是聽寫回來那一刻：後端慢，隔很久的兩次不能擠在一起
+    // mutation：say 用聽寫回來的時間 → 紅
+    #[test]
+    fn 停錯的時間照她停下來那一刻() {
+        let slips = Slips::default();
+        let live = Live::open(true, &slips);
+        let t = Instant::now();
+        once(&live, true, "");
+        assert!(slips.get().wrong[0] < t);
+    }
+
+    /// 確認才停：只有她自己的回音，念 5 分鐘一次都不停，也沒有東西送去聽寫
+    // mutation：sure 不看 top（剩下的也算）→ 大聲的會停；volume 不看 firm → 她沒變小聲，一直停
+    #[test]
+    fn 確認才停_只有她自己的回音_五分鐘一次都不停() {
+        for times in [1.0, 3.0] {
+            for late in [2, 5, 8, 12] {
+                let mut c = Chat::new(true);
+                (0..WRONG).for_each(|_| _ = c.slips.wrong());
+                let leak: Vec<f32> = leaks(120).iter().map(|v| v * times).collect();
+                assert!(leak.len() > 290 * SEC);
+                let (cuts, soft) = talk_on(&mut c, &leak, &[], late);
+                assert_eq!((cuts, c.sent), (vec![], 0), "{times} 倍、晚 {late} 格");
+                assert!(soft > 0 && c.barge());
+            }
+        }
+    }
+
+    /// 確認才停的時候：打字、敲桌子不停，講兩三個字會停，句首留得住
+    // mutation：SURE_HITS 改成 1 → 打字會停；begin 照舊 16 格 → 句首不見
+    #[test]
+    fn 確認才停_打字敲桌子不停_講話會停_句首還在() {
+        let hear = |other: &[f32]| {
+            let mut c = Chat::new(true);
+            (0..WRONG).for_each(|_| _ = c.slips.wrong());
+            other
+                .iter()
+                .position(|v| {
+                    let v = 0.004 + v;
+                    let f: Vec<i16> = (0..FRAME)
+                        .map(|k| ((if k % 2 == 0 { v } else { -v }) * 32767.0) as i16)
+                        .collect();
+                    c.hear(&f, Hers::Speaking) == Some(Event::Cut)
+                })
+                .map(|i| (i, c.first.unwrap()))
+        };
+        let keys: Vec<f32> = (0..200)
+            .map(|i| 0.06 * (-((i % 9) as f32) / 0.6).exp())
+            .collect();
+        for (what, other) in [
+            ("打字", keys),
+            ("敲桌子", burst(3, 0.4)),
+            ("咳一聲", burst(15, 0.3)),
+        ] {
+            assert_eq!(hear(&other), None, "{what}");
+        }
+        // 字和字中間有空檔
+        let words = [
+            vec![0.0; SEC],
+            [vec![0.1; 8], vec![0.0; 5]].concat().repeat(4),
+        ]
+        .concat();
+        assert!(hear(&words).is_some(), "一整句");
+        for v in [0.03, 0.1, 0.4] {
+            let (at, first) = hear(&burst(40, v)).expect("沒停");
+            assert!(at - SEC <= 30, "{v}：{} 格才停", at - SEC);
+            assert!(first <= SEC + 5, "{v}：句首在 {first}");
+        }
     }
 
     // mutation：wrong 看 over（含她剛念完的 Near）→ 兩種都說「一直聽到她自己」；不看 → 也是
@@ -1139,7 +1357,7 @@ mod tests {
     fn 她剛念完他馬上接話_也恢復() {
         let slips = Slips::default();
         let live = Live::open(true, &slips);
-        (0..3).for_each(|_| slips.wrong());
+        rested(&slips);
         let s = sound(&[(1.5, 0.0), (1.0, 0.4), (1.0, 0.0)]);
         let mut sent = None;
         for (i, b) in s.chunks(FRAME).enumerate() {
@@ -1169,7 +1387,7 @@ mod tests {
             panic!("沒停")
         };
         live.hear(&s[32_000..], Hers::Speaking);
-        (0..3).for_each(|_| slips.wrong());
+        rested(&slips);
         let said = live.say(n, HERS, |_| Ok(Some("那為什麼要等".into())));
         assert_eq!(said, Said::Text("那為什麼要等".into()));
         assert!(slips.deaf());
@@ -1180,10 +1398,10 @@ mod tests {
     fn 停錯幾次跟著整次聊天_麥克風重開不歸零_三回就整次不聽() {
         let slips = Slips::default();
         for round in 1..=3 {
-            for i in 1..=3 {
+            for i in 1..=6 {
                 // 每次都是新開的麥克風
                 let live = Live::open(true, &slips);
-                assert_eq!(once(&live, true, ""), (true, i < 3), "{round} 回 {i} 次");
+                assert_eq!(once(&live, true, ""), (true, i < 6), "{round} 回 {i} 次");
             }
             let live = Live::open(true, &slips);
             assert_eq!(slips.for_good(), round == 3);
@@ -1555,7 +1773,8 @@ mod tests {
             assert_eq!(live.with(|c| c.lap.fast), Some(Some(3)), "停錯 {i} 次");
             wrong(&live);
         }
-        assert_eq!(live.with(|c| c.lap.fast), Some(None));
+        assert_eq!(live.with(|c| c.lap.fast), Some(None), "確認才停不用它");
+        assert!(!live.with(|c| c.slips.deaf()).unwrap());
         assert_eq!(lap(&again("甲")), (None, 0), "留著的也丟了");
     }
 
@@ -1692,8 +1911,12 @@ mod tests {
                 live
             };
             // 每停錯一次就重開一次麥克風：次數照樣累積
-            for i in 0..WRONG {
-                assert!(!slips.deaf(), "{keep}：停錯 {i} 次");
+            for i in 0..2 * WRONG {
+                assert_eq!(
+                    (slips.deaf(), slips.firm()),
+                    (false, i >= WRONG),
+                    "{keep}：停錯 {i} 次"
+                );
                 let live = open();
                 assert_eq!(live.with(|c| c.barge()), Some(true));
                 wrong(&live);

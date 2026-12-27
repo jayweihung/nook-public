@@ -22,7 +22,9 @@ pub const AWAY_END: &str = "離開太久，先結束聊天了";
 /// 暫停時畫面上那句、回來接著聽時那句
 pub const PAUSED: &str = "暫停了，回來會接著聽";
 pub const RESUMED: &str = "接著聽了";
-/// 她一直停錯（[`crate::live::Slips::note`]）：剩下的先念完才聽，他講一句就恢復；太多回就整次都這樣
+/// 她一直停錯（[`crate::live::Slips::note`]）：先改成確認了才停，再錯就剩下的念完才聽，兩種他講一句都恢復；
+/// 太多回就整次都念完才聽
+pub const FIRM: &str = "一直聽到別的聲音，要打斷她請多講幾個字";
 pub const RESTED: &str = "一直聽到她自己的聲音，這段她講完再聽你說";
 pub const DEAFENED: &str = "一直聽到她自己的聲音，之後都等她講完再聽你說";
 

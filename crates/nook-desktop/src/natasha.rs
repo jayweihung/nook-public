@@ -52,6 +52,7 @@ use crate::voice::{self, Ears, Mic, Recorder, Speaker, Talk};
 use crate::{askpick, late, ui, Root, Section};
 
 mod chat;
+mod stops;
 #[cfg(debug_assertions)]
 mod trace;
 pub(crate) use chat::{composer, composer_go, composer_row, last_two, Chatting, With, MOVED};
@@ -588,6 +589,7 @@ impl Root {
         // 老師的也先停：停了才刪，下載到一半的不會又寫回來
         self.classroom.teacher = None;
         nook_core::chat::forget();
+        stops::forget();
         stage::forget_model();
     }
 

@@ -90,7 +90,8 @@ pub fn start(barge: bool) -> i64 {
 }
 
 /// 每 0.1 秒看一次。`here`：看得到「在聽」那一列、在最前面、同一串、沒有別的聲音在播。
-/// `{"do":"pause"|"resume"|"end"|"deaf","say":畫面寫的那句}`，沒事是 `None`
+/// `{"do":"pause"|"resume"|"end"|"deaf"|"firm","say":畫面寫的那句}`，沒事是 `None`。
+/// `deaf` 是她講完才聽；`firm` 還插得了話，要多講幾個字
 pub fn tick(here: bool, now: SystemTime) -> Option<Value> {
     let mut g = going();
     let Some(c) = g.as_mut() else {
@@ -102,7 +103,10 @@ pub fn tick(here: bool, now: SystemTime) -> Option<Value> {
         Some(Move::Resume) => ("resume", stay::RESUMED),
         Some(Move::End(why)) => ("end", why),
         None if std::mem::take(&mut c.echo) => ("deaf", NO_ECHO),
-        None => ("deaf", c.slips.note()?),
+        None => match c.slips.note()? {
+            stay::FIRM => ("firm", stay::FIRM),
+            say => ("deaf", say),
+        },
     };
     Some(json!({ "do": what, "say": say }))
 }
@@ -221,10 +225,12 @@ pub fn next() {
     }
 }
 
-/// 1 他開口了、她先停著；2 還有在聽寫的
+/// 1 他開口了、她先停著；2 還有在聽寫的；4 要多講幾個字她才停
 pub fn turn() -> i32 {
     (going().as_ref()).map_or(0, |c| {
-        i32::from(c.turns.holds()) | i32::from(c.turns.hearing()) << 1
+        i32::from(c.turns.holds())
+            | i32::from(c.turns.hearing()) << 1
+            | i32::from(c.slips.firm()) << 2
     })
 }
 
@@ -621,15 +627,22 @@ mod tests {
         let id = start(true);
         assert_eq!(hear(id, &[0; 1920], 2) & 32, 32);
         let slips = || going().as_ref().unwrap().slips.clone();
-        let wrong = || (0..3).for_each(|_| slips().wrong());
         let deaf = |say| Some(json!({ "do": "deaf", "say": say }));
-        // 連停錯 3 次：這段先不聽，暫停回來也照舊；他真的講一句就恢復
+        let wrong = || {
+            (0..3).for_each(|_| _ = slips().wrong());
+            let firm = json!({ "do": "firm", "say": stay::FIRM });
+            assert_eq!(tick(true, SystemTime::now()), Some(firm), "還插得了話");
+            assert_eq!(turn(), 4);
+            (0..3).for_each(|_| _ = slips().wrong());
+        };
+        // 停錯 3 次先要多講幾個字，再 3 次：這段先不聽，暫停回來也照舊；他真的講一句就恢復
         wrong();
         assert_eq!(tick(true, SystemTime::now()), deaf(stay::RESTED));
         assert_eq!(tick(true, SystemTime::now()), None, "只說一次");
         let id = start(true);
         assert_eq!(hear(id, &[0; 1920], 2) & 32, 0);
         slips().right(true);
+        assert_eq!(turn(), 0);
         assert_eq!(hear(id, &[0; 1920], 2) & 32, 32);
         // 滿 3 回：整次都等她講完
         wrong();

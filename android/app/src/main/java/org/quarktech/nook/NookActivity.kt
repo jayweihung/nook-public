@@ -426,6 +426,7 @@ class NookActivity : Activity() {
     /** 他開口了，她先停著（是一句話還是咳嗽，聽寫回來由核心說）；還有在聽寫的 */
     private val chatHeld get() = NativeNook.chatTurn() and 1 != 0
     private val chatWait get() = NativeNook.chatTurn() and 2 != 0
+    private val chatFirm get() = NativeNook.chatTurn() and 4 != 0
     /** 結束聊天時她還在寫的那一輪：字照樣寫完，不念 */
     private var chatMute = -1
     /** 這句送出時接著的耳機、喇叭 */
@@ -3754,6 +3755,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 "pause" -> chatPause()
                 "resume" -> chatAgain()
                 "deaf" -> { chatWhy = chatSaid; chatNote(chatSaid) }
+                "firm" -> chatNote(chatSaid)
                 else -> chatEnd(chatSaid)
             }
             if (!chatting) return
@@ -3807,7 +3809,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 c == null || chatLostAt != 0L -> if (chatLoudAt != 0L && now - chatLoudAt < 2000) "有別的聲音在播，停了再聽" else chatSaid
                 c.talking -> "在聽你說"
                 chatWait -> "在聽寫"
-                hers == 2 -> if (c.barge) "開口就能插話" else "${she}講完再聽你說"
+                hers == 2 -> if (c.barge && chatFirm) "多講幾個字就能插話" else if (c.barge) "開口就能插話" else "${she}講完再聽你說"
                 hers == 1 -> "${she}在想"
                 chatBackAt != 0L && now - chatBackAt < 3000 -> "接著聽了"
                 chatRest != 0L -> "換你說，沒有要問就接著講課"
