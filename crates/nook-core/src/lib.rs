@@ -57,6 +57,7 @@ pub mod wiki_home;
 pub mod wiki_queue;
 pub mod wiki_read;
 pub mod wiki_sources;
+pub mod words;
 pub mod write;
 pub mod yt;
 

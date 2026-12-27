@@ -14,6 +14,7 @@ use nook_core::asked;
 use nook_core::items::{Item, Pick};
 use nook_core::media::{
     self, Asset, ClozeLevel, Cue, Illustration, Lesson, Loop, Playback, Saver, Sentence, Shadow,
+    Term,
 };
 use nook_draw::stats::{CalendarHeat, Colors, DailyBars};
 use qt_chart::render::svg::{svg, Layer};
@@ -42,6 +43,9 @@ struct Playing {
     figs: Vec<Option<Illustration>>,
     /// 聽力教材的單字和重點句（[`Lesson::seen`]），教材開著時給 Natasha 看；沒有教材是空的
     seen: Vec<String>,
+    /// 存進單字庫要的（#1276）：聲音網址照後端給的，聽力教材的詞
+    audio: Option<String>,
+    terms: Vec<Term>,
 }
 
 fn play() -> MutexGuard<'static, Option<Playing>> {
@@ -240,11 +244,37 @@ pub fn open(vid: &str) -> Value {
         lp: Loop::Off,
         shadow: Shadow::default(),
         seen: (lesson.as_ref().filter(|l| l.path.is_some())).map_or_else(Vec::new, Lesson::seen),
-        figs: lesson.map_or_else(Vec::new, |l| {
-            l.vocab.into_iter().map(|t| t.illustration).collect()
+        figs: lesson.as_ref().map_or_else(Vec::new, |l| {
+            l.vocab.iter().map(|t| t.illustration.clone()).collect()
         }),
+        audio: a.audio_url,
+        terms: lesson.map_or_else(Vec::new, |l| l.vocab),
     });
     view
+}
+
+/// 開著的那集第 `i` 句（字幕小卡用）：哪一集、那句、中譯；廣告句不給
+pub(crate) fn cue_of(i: usize) -> Option<(String, Cue, Option<String>)> {
+    let g = play();
+    let p = g.as_ref()?;
+    let c = p.cues.get(i).filter(|c| !c.is_ad)?;
+    let zh = p.view["cues"][i][4].as_str().map(str::to_owned);
+    Some((p.vid.clone(), c.clone(), zh))
+}
+
+/// 開著的那集的名字、聲音（存單字時一起記，後端回的之前先用）；開著的不是 vid 是 None
+pub(crate) fn from_of(vid: &str) -> (Option<String>, Option<String>) {
+    let g = play();
+    (g.as_ref().filter(|p| p.vid == vid)).map_or((None, None), |p| {
+        (p.view["title"].as_str().map(str::to_owned), p.audio.clone())
+    })
+}
+
+/// 聽力教材的第 `i` 個詞
+pub(crate) fn term_of(i: usize) -> Option<(String, Term)> {
+    let g = play();
+    let p = g.as_ref()?;
+    Some((p.vid.clone(), p.terms.get(i)?.clone()))
 }
 
 /// 一句：`{"en","zh"|null,"at":點了跳到哪 ms|null,"to":念到哪 ms|null（播到 at..to 之間標亮）,"notes":[條列]}`
@@ -292,7 +322,7 @@ fn figure(i: usize, w: u32, h: u32) -> Option<Vec<u8>> {
 }
 
 /// 第 b 個 byte 在 Kotlin 字串（UTF-16）的第幾個
-fn u16_at(s: &str, b: usize) -> usize {
+pub(crate) fn u16_at(s: &str, b: usize) -> usize {
     s[..b].encode_utf16().count()
 }
 
@@ -572,6 +602,24 @@ pub fn asked() -> Value {
         json!([i, rows.collect::<Vec<_>>()])
     });
     json!({ "vid": vid, "on": on.collect::<Vec<_>>() })
+}
+
+/// 測試用：開著一集
+#[cfg(test)]
+pub(crate) fn test_play(vid: &str, view: Value, cues: Vec<Cue>) {
+    *play() = Some(Playing {
+        vid: vid.into(),
+        view,
+        cues,
+        saver: Saver::new(0, 0.),
+        playing: false,
+        lp: Loop::Off,
+        shadow: Shadow::default(),
+        seen: Vec::new(),
+        figs: Vec::new(),
+        audio: None,
+        terms: Vec::new(),
+    });
 }
 
 /// 登出、金鑰失效：忘掉正在播的（不存）
@@ -1056,6 +1104,8 @@ mod tests {
             shadow: Shadow::default(),
             seen: Vec::new(),
             figs: Vec::new(),
+            audio: None,
+            terms: Vec::new(),
         });
         assert_eq!(cue(1500), 1);
         assert_eq!(cue(2500), -1);
@@ -1131,6 +1181,8 @@ mod tests {
             shadow: Shadow::default(),
             seen: Vec::new(),
             figs: Vec::new(),
+            audio: None,
+            terms: Vec::new(),
         });
         let v = asked();
         let (a, b) = (&v["on"][0][1], &v["on"][1][1]);
@@ -1176,6 +1228,8 @@ mod tests {
             shadow: Shadow::default(),
             seen: Vec::new(),
             figs: Vec::new(),
+            audio: None,
+            terms: Vec::new(),
         });
         let d = dict(-1);
         assert_eq!((d["i"].as_i64(), d["next"].is_null()), (Some(1), true));
@@ -1238,6 +1292,8 @@ mod tests {
             shadow: Shadow::default(),
             seen: Vec::new(),
             figs: l.vocab.iter().map(|t| t.illustration.clone()).collect(),
+            audio: None,
+            terms: Vec::new(),
         });
         let png = figure(0, 96, 96).unwrap();
         assert_eq!(&png[1..4], b"PNG");

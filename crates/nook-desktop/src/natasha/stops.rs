@@ -38,9 +38,13 @@ fn add(p: &Path, line: &str) -> std::io::Result<()> {
 
 pub(crate) fn forget() {
     if let Some(p) = file() {
-        for p in [p.with_extension("old"), p] {
-            let _ = std::fs::remove_file(p);
-        }
+        remove(&p);
+    }
+}
+
+fn remove(p: &Path) {
+    for p in [&p.with_extension("old"), p] {
+        let _ = std::fs::remove_file(p);
     }
 }
 
@@ -66,6 +70,11 @@ mod tests {
         let size = |p: &Path| p.metadata().unwrap().len();
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
         assert!(size(&p) <= MAX && size(&p.with_extension("old")) <= MAX);
+        // 登出兩份都刪；跟著聊天的東西一起丟（`natasha_reset`）
+        remove(&p);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        assert!(include_str!("../natasha.rs")
+            .contains("nook_core::chat::forget();\n        stops::forget();"));
         std::fs::remove_dir_all(d).unwrap();
     }
 }

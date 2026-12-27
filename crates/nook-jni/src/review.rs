@@ -131,7 +131,7 @@ fn card(c: &Card) -> Value {
     })
 }
 
-/// `{"card":{…}|null,"left","empty":{"title","hint"}|null,"retired":"已移出…"|null,"grades":[{"id","label"}],"retire":"不再出","note"}`；
+/// `{"card":{…}|null,"left","words":單字庫還有幾張,"empty":{"title","hint"}|null,"retired":"已移出…"|null,"grades":[{"id","label"}],"retire":"不再出","note"}`；
 /// 還沒拿過是 `{"card":null,"empty":null}`
 fn view(s: &State, note: Option<String>) -> Value {
     let retired = s.retired.as_ref().map(|r| {
@@ -156,6 +156,8 @@ fn view(s: &State, note: Option<String>) -> Value {
         "card": deck.and_then(|d| d.cards.first()).map(card),
         "left": deck.map_or(0, |d| d.cards.len()),
         "empty": empty,
+        // 單字在影音的單字庫複習，這裡只說還有幾張
+        "words": deck.map_or(0, |d| d.words_left.unwrap_or(0)),
         "retired": retired,
         "grades": Grade::ALL.map(|g| json!({ "id": format!("{g:?}").to_lowercase(), "label": g.label() })),
         "retire": Grade::Retire.label(),
@@ -400,6 +402,7 @@ mod tests {
     fn 沒有卡_還沒讀過書和今天做完分開講() {
         let s = State {
             deck: Some(Deck {
+                words_left: None,
                 cards: vec![],
                 pool: 0,
             }),
@@ -408,12 +411,18 @@ mod tests {
         assert_eq!(view(&s, None)["empty"]["title"], "還沒有複習卡");
         let s = State {
             deck: Some(Deck {
+                words_left: None,
                 cards: vec![],
                 pool: 3,
             }),
             ..State::default()
         };
         assert_eq!(view(&s, None)["empty"]["title"], "今天的複習完成了");
+        // 單字庫的不在這裡複習，只說還有幾張；舊的後端沒有這欄
+        assert_eq!(view(&s, None)["words"], 0);
+        let mut s = s;
+        s.deck.as_mut().unwrap().words_left = Some(3);
+        assert_eq!(view(&s, None)["words"], 3);
         assert_eq!(view(&State::default(), None)["empty"], Value::Null);
     }
 }

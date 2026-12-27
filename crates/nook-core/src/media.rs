@@ -442,6 +442,13 @@ fn term_hits(lower: &str, term: &str) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// 重點詞在這句的哪裡（第一個）
+pub(crate) fn term_hit(text: &str, term: &str) -> Option<std::ops::Range<usize>> {
+    term_hits(&text.to_ascii_lowercase(), term)
+        .into_iter()
+        .next()
+}
+
 /// 從 `pos` 起對 `parts`，對到回結尾；詞尾照 [`TERM_SUFFIXES`] 的順序試（同 regex 的回溯）
 fn term_rest(lower: &str, parts: &[String], pos: usize) -> Option<usize> {
     let (part, more) = parts.split_first()?;

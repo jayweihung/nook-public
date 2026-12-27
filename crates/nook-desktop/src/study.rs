@@ -14,8 +14,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
-    div, prelude::*, relative, rgb, uniform_list, AnyElement, ClipboardItem, Context, Entity,
-    FontWeight, SharedString, Subscription, UniformListScrollHandle, Window,
+    div, prelude::*, relative, rgb, uniform_list, AnyElement, Context, Entity, FontWeight,
+    SharedString, Subscription, UniformListScrollHandle, Window,
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::quiz::{self, Quiz, VocabWord, LEVELS, MAX_QUESTIONS};
@@ -26,7 +26,7 @@ use crate::{late, now_ms, ui, Root};
 
 /// 單字庫一行多高、最窄多寬、左右隔多少
 const WORD_H: f32 = 40.;
-const WORD_MIN_W: f32 = 208.;
+const WORD_MIN_W: f32 = 300.;
 const WORD_GAP: f32 = 24.;
 /// 捲動區左右各多出這麼寬：字對齊上面的搜尋框，滑過去的底色往外多一點
 const BLEED: f32 = 8.;
@@ -81,6 +81,13 @@ fn level_color(level: &str, t: &Tokens) -> u32 {
     }
 }
 
+impl Study {
+    /// 拿到的字表；還沒拿到是空的
+    pub(crate) fn dict(&self) -> &[VocabWord] {
+        self.words.as_deref().unwrap_or_default()
+    }
+}
+
 impl Root {
     /// 登出、過期（media_reset 叫）：停音檔、全部清掉，搜尋框也重建
     pub(crate) fn study_reset(&mut self) {
@@ -95,6 +102,9 @@ impl Root {
 
     /// 畫之前要 window 才能做的：建單字庫的搜尋框（media_prepare 叫）
     pub(crate) fn study_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.media.study.tab == Tab::Vocab {
+            self.words_prepare(window, cx);
+        }
         if self.media.study.tab != Tab::Vocab || self.media.study.search.is_some() {
             return;
         }
@@ -116,7 +126,14 @@ impl Root {
         }
     }
 
+    /// 回影音清單（單字庫空的時候）
+    pub(crate) fn study_back(&mut self, cx: &mut Context<Self>) {
+        self.set_tab(Tab::Video, cx);
+    }
+
     fn set_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.card_drop();
+        self.clip_stop();
         let s = &mut self.media.study;
         s.tab = tab;
         if tab != Tab::Quiz {
@@ -125,11 +142,19 @@ impl Root {
         let s = &self.media.study;
         match tab {
             Tab::Quiz if s.quiz.is_none() && !s.quiz_loading => self.load_quiz(cx),
-            Tab::Vocab if s.words.is_none() && !s.words_loading => self.load_words(cx),
+            Tab::Vocab => self.vocab_opened(cx),
             Tab::Stats => self.load_stats(cx),
             _ => {}
         }
         cx.notify();
+    }
+
+    /// 字表還沒拿就拿（斷網查字、看字表用）
+    pub(crate) fn words_want_dict(&mut self, cx: &mut Context<Self>) {
+        let s = &self.media.study;
+        if s.words.is_none() && !s.words_loading {
+            self.load_words(cx);
+        }
     }
 
     /// 拿單字庫（第一次切到、按重新整理）
@@ -348,6 +373,7 @@ impl Root {
                 }
                 out
             }
+            Tab::Vocab if !self.words.dict => self.words_seen(),
             Tab::Vocab => {
                 let mut out = vec!["單字庫".to_owned()];
                 if let Some(words) = &s.words {
@@ -381,7 +407,12 @@ impl Root {
                 (Tab::Stats, "統計"),
             ]
             .map(|(tab, label)| {
-                ui::tab(label, label, tab == on, t)
+                // 今天還有幾張單字要複習
+                let name = match self.words_view().left() {
+                    n if tab == Tab::Vocab && n > 0 => format!("{label} {n}"),
+                    _ => label.to_owned(),
+                };
+                ui::tab(label, name, tab == on, t)
                     .on_click(cx.listener(move |r, _, _, cx| r.set_tab(tab, cx)))
             }),
         )
@@ -392,12 +423,12 @@ impl Root {
         match self.media.study.tab {
             Tab::Video => self.episodes_view(cx),
             Tab::Quiz => self.quiz_view(t, cx),
-            Tab::Vocab => self.vocab_view(t, cx),
+            Tab::Vocab => self.words_page(t, cx),
             Tab::Stats => self.stats_view(t, cx),
         }
     }
 
-    fn vocab_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn vocab_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.media.study;
         let chip = |id: SharedString, label: String, on: bool| ui::chip(id, label, on, t);
         // 只有一個來源就沒得挑，不畫
@@ -493,7 +524,7 @@ impl Root {
             ui::empty(
                 Lucide::BookOpenText,
                 if none {
-                    "單字庫還沒有字"
+                    "字表還沒有字"
                 } else {
                     "沒有符合的單字"
                 },
@@ -509,6 +540,8 @@ impl Root {
                 cx.processor(move |r, range: Range<usize>, window, cx| {
                     let t = theme::tokens(window);
                     let cols = word_cols(r.media.study.width.get());
+                    let mine = r.words_view();
+                    let card = r.words.card.is_some();
                     range
                         .map(|row| {
                             let s = &r.media.study;
@@ -519,7 +552,9 @@ impl Root {
                                 .skip(row * cols)
                                 .take(cols)
                                 .filter_map(|&i| Some((i, words.get(i)?)))
-                                .map(|(i, w)| word_cell(i, w, t, cx))
+                                .map(|(i, w)| {
+                                    word_cell(i, w, mine.has(&w.word).is_some(), card, t, cx)
+                                })
                                 .collect();
                             div()
                                 .h(px(WORD_H))
@@ -826,9 +861,17 @@ impl Root {
     }
 }
 
-/// 單字庫的一個字：一行寫字、詞性、等級；滑到才出複製，停著看得到完整的字和來源
-fn word_cell(i: usize, w: &VocabWord, t: &Tokens, cx: &mut Context<Root>) -> AnyElement {
-    let word = w.word.clone();
+/// 字表的一個字：一行寫字、中文、詞性、等級；點了出小卡，滑到才出「加進單字庫」。`mine` 是加過了
+fn word_cell(
+    i: usize,
+    w: &VocabWord,
+    mine: bool,
+    card: bool,
+    t: &Tokens,
+    cx: &mut Context<Root>,
+) -> AnyElement {
+    let (word, add) = (w.word.clone(), w.word.clone());
+    let zh = w.zh.clone().unwrap_or_default();
     let tip: SharedString = [w.word.as_str(), quiz::source_name(&w.source)]
         .into_iter()
         .filter(|s| !s.is_empty())
@@ -848,28 +891,51 @@ fn word_cell(i: usize, w: &VocabWord, t: &Tokens, cx: &mut Context<Root>) -> Any
         .flex()
         .items_center()
         .gap(px(8.))
-        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+        .cursor_pointer()
+        .on_click(cx.listener(move |r, e: &gpui_kit::ClickEvent, window, cx| {
+            r.card_word(word.clone(), e.position(), window, cx)
+        }))
+        // 小卡開著就不出提示，會蓋住卡上的字
+        .when(!card, |d| {
+            d.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+        })
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .max_w(relative(0.5))
+                .flex_none()
                 .truncate()
                 .text_size(tx(15.))
                 .font_weight(FontWeight::MEDIUM)
                 .child(w.word.clone()),
         )
-        .child(ui::reveal(
-            Button::new(SharedString::from(format!("voc-copy-{i}")))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(tx(13.))
+                .text_color(rgb(t.muted))
+                .child(zh),
+        )
+        .child(if mine {
+            // 加過的一直看得到勾
+            Icon::new(IconName::Check)
+                .size(px(14.))
+                .text_color(rgb(t.accent))
+                .into_any_element()
+        } else {
+            let b = Button::new(SharedString::from(format!("voc-add-{i}")))
                 .xsmall()
                 .ghost()
-                .icon(IconName::Copy)
-                .tooltip("複製這個字")
-                .accessibility_label(format!("複製 {}", w.word))
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(word.clone()))
-                })),
-            "word",
-        ))
+                .icon(IconName::Plus)
+                .tooltip("加進單字庫")
+                .accessibility_label(format!("把 {} 加進單字庫", w.word))
+                .on_click(cx.listener(move |r, _, _, cx| {
+                    cx.stop_propagation();
+                    r.words_add(add.clone(), cx);
+                }));
+            ui::reveal(b, "word").into_any_element()
+        })
         .child(
             div()
                 .flex_none()
@@ -911,6 +977,10 @@ impl Root {
         self.go(crate::Section::Media, cx);
         match want {
             "vocab" => return self.set_tab(Tab::Vocab, cx),
+            "vocab:dict" => {
+                self.words.dict = true;
+                return self.set_tab(Tab::Vocab, cx);
+            }
             "stats" => return self.set_tab(Tab::Stats, cx),
             _ => {}
         }

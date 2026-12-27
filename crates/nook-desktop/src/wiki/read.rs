@@ -727,6 +727,33 @@ impl Root {
     }
 
     fn wiki_review_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let page = self.wiki_review_cards(t, cx);
+        // 單字在影音的單字庫複習，這裡只說還有幾張
+        let n = (self.wiki.read.deck.as_ref()).map_or(0, |d| d.words_left.unwrap_or(0));
+        let more = (n > 0).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_size(tx(13.))
+                .text_color(rgb(t.muted))
+                .child(format!("單字還有 {n} 張"))
+                .child(
+                    Button::new("wiki-words")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ArrowRight)
+                        .label("去單字庫複習")
+                        .on_click(cx.listener(|r, _, _, cx| r.words_open(cx))),
+                )
+        });
+        (div().flex().flex_col().gap(px(16.)))
+            .child(page)
+            .children(more)
+            .into_any_element()
+    }
+
+    fn wiki_review_cards(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let read = &self.wiki.read;
         let muted = |s: String| div().text_color(rgb(t.muted)).child(s);
         let Some(deck) = &read.deck else {

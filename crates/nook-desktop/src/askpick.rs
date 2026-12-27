@@ -58,12 +58,20 @@ impl Root {
         };
         let at = e.position;
         let dragged = (at - down.at).magnitude() > 3.;
-        if !(dragged || e.click_count > 1) || self.natasha_api().is_none() {
+        if !(dragged || e.click_count > 1) {
             return;
         }
         // 點兩下選的字，畫過一次才算得出來
         cx.on_next_frame(window, move |r, window, cx| {
-            if !TextSelection::selected_text(window, cx).trim().is_empty() {
+            if TextSelection::selected_text(window, cx).trim().is_empty() {
+                return;
+            }
+            // 字幕的一句裡：出單字小卡，「講解」在卡上
+            let cue = down.from == From::Talk && r.section == crate::Section::Media;
+            if cue && r.card_drag(down.at, at, window, cx) {
+                return;
+            }
+            if r.natasha_api().is_some() {
                 r.ask_pick = Some(AskPick { at, ..down });
                 cx.notify();
             }

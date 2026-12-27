@@ -251,7 +251,7 @@ public final class NativeNook {
     public static native String podcasts();
     /** 改一個來源：what 是 on（n 是 1／0）、limit（n 集）→ {} 或 {"error","login"} */
     public static native String podcastDo(long id, String what, long n);
-    /** 單字庫：{"words":[[字,詞性,等級,來源的名字]],"sources":[[來源,來源的名字]]}（會連網） */
+    /** 單字庫：{"words":[[字,詞性,等級,來源的名字,中文|null]],"sources":[[來源,來源的名字]]}（會連網） */
     public static native String vocab();
     /** 影音「統計」（會連網）：{"days":[{"day","seconds","label","time"}],"since"}，舊到新、最後一筆是今天；{"error","login"} */
     public static native String mediaDaily();
@@ -585,4 +585,16 @@ public final class NativeNook {
     public static native String avatarStats();
     /** 放掉 GPU 和模型（離開畫面、登出；signOut 也會放）。模型檔由呼叫端刪 */
     public static native void avatarClose();
+
+    /**
+     * 單字庫（#1276）畫面現在的樣子：what 是 page（q 是搜尋的字）、item（id）、review、card（q 是他寫的意思）、brief、seen。
+     * 欄位見 nook-jni words.rs；不連網
+     */
+    public static native String wordsSee(String what, long id, String q);
+    /** 單字庫的動作（不連網、馬上寫進這台）：op 是 {"do":…}，格式見 nook-jni words.rs 的 act。改完叫 wordsNet 的 push 去送 */
+    public static native String wordsDo(String op);
+    /** 單字庫連網的（別在主執行緒叫）：op 是 {"do":push|sync|deal|look|dict|clip}，回的見 nook-jni words.rs 的 net */
+    public static native String wordsNet(String op);
+    /** 這句裡哪幾段存過了：[從,到,從,到…]（字串的位置）；不連網 */
+    public static native int[] wordsHits(String line);
 }

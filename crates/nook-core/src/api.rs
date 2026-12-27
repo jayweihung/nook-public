@@ -1471,16 +1471,32 @@ impl Client {
         query: &[(&str, String)],
         body: Duration,
     ) -> Result<Response<Body>> {
+        self.get_unless(path, query, body, None)
+    }
+
+    /// `tag`：手上那份的 ETag，沒變後端回 304
+    fn get_unless(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        body: Duration,
+        tag: Option<&str>,
+    ) -> Result<Response<Body>> {
         let auth = self.bearer()?;
+        let tag = tag.map(str::to_owned);
         let get = |agent: &ureq::Agent, wait| {
             let query: Vec<_> = (query.iter())
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect();
             let (agent, url, auth) = (agent.clone(), self.url(path), auth.clone());
+            let tag = tag.clone();
             move || {
                 again(|| {
-                    (agent.get(&url).header("Authorization", &auth))
-                        .query_pairs(query.iter().map(|(k, v)| (k, v)))
+                    let mut req = agent.get(&url).header("Authorization", &auth);
+                    if let Some(t) = &tag {
+                        req = req.header("If-None-Match", t);
+                    }
+                    req.query_pairs(query.iter().map(|(k, v)| (k, v)))
                         .config()
                         .timeout_recv_response(Some(Duration::from_secs(wait)))
                         .timeout_recv_body(Some(body))
@@ -1491,7 +1507,11 @@ impl Client {
         };
         // 10 秒沒回：可能掉在路上，也可能只是慢。換新連線再要一次，原本那次留著一起等，最多還是 30 秒
         let after = Duration::from_secs(10);
-        check(race(after, get(&self.agent, 30), get(&self.fresh, 20))?)
+        let r = race(after, get(&self.agent, 30), get(&self.fresh, 20))?;
+        match r.status().as_u16() {
+            304 if tag.is_some() => Ok(r),
+            _ => check(r),
+        }
     }
 
     pub(crate) fn get_json<T: serde::de::DeserializeOwned>(
@@ -1517,6 +1537,24 @@ impl Client {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T> {
+        self.get_saved(path, query, false)
+    }
+
+    /// 同 [`Client::get_kept`]，再記 ETag：沒變就用存的，不重抓（給大的）
+    pub(crate) fn get_tagged<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<T> {
+        self.get_saved(path, query, true)
+    }
+
+    fn get_saved<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        tagged: bool,
+    ) -> Result<T> {
         let Some((name, kept, round)) = self.slot(path, query)? else {
             return self.get_json(path, query);
         };
@@ -1526,20 +1564,30 @@ impl Client {
             let b = (kept.get(&name)).ok_or(ApiError::Network("沒有上次的內容".into()))?;
             return parse(&b);
         }
+        // 讀不懂的那份不算：整份重拿
+        let old = (tagged.then(|| kept.tagged(&name)).flatten())
+            .and_then(|(tag, b)| Some((tag, parse(&b).ok()?)));
         let read = || {
-            Ok::<_, ApiError>(
-                self.get_in(path, query, JSON_BODY)?
-                    .body_mut()
-                    .read_to_vec(),
-            )
+            let mut r = self.get_unless(path, query, JSON_BODY, old.as_ref().map(|o| &*o.0))?;
+            if r.status().as_u16() == 304 {
+                return Ok(Ok(None));
+            }
+            let tag = (r.headers().get("etag")).and_then(|v| v.to_str().ok().map(str::to_owned));
+            Ok::<_, ApiError>(r.body_mut().read_to_vec().map(|b| Some((tag, b))))
         };
-        let body = match read()? {
+        let new = match read()? {
             // 內容收到一半才斷：整個重拿一次
             Err(ureq::Error::Io(_)) => read()??,
             r => r?,
         };
+        let Some((tag, body)) = new else {
+            return (old.map(|o| o.1)).ok_or(ApiError::Http(304));
+        };
         let got = parse(&body)?;
         kept.put(&name, round, &body);
+        if tagged {
+            kept.put_tag(&name, round, tag.as_deref(), &body);
+        }
         Ok(got)
     }
 

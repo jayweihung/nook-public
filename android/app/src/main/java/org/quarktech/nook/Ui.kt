@@ -6,6 +6,7 @@ import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
@@ -203,6 +204,17 @@ internal fun NookActivity.topBar(vararg views: View) = LinearLayout(this).apply 
 /** 整頁一起捲：頁首也在捲動區裡（站長 12/17：手機畫面小，上面不要固定、只有下面移動） */
 internal fun NookActivity.scrollPage(vararg views: View) = ScrollView(this).apply {
     addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; views.forEach { addView(it) } })
+}
+
+/** 捲到這塊和它下面 more 都在鍵盤上面。頁面墊了鍵盤高的底部留白，ScrollView 自己的 requestRectangleOnScreen 不算留白，所以自己捲 */
+internal fun View.aboveKeyboard(more: Int) {
+    var p = parent
+    while (p != null && p !is ScrollView) p = p.parent
+    val sv = p as? ScrollView ?: return
+    val r = Rect(0, 0, width, height + more)
+    sv.offsetDescendantRectToMyCoords(this, r)
+    val shown = sv.scrollY + sv.height - sv.paddingBottom
+    if (r.bottom > shown) sv.smoothScrollBy(0, r.bottom - shown)
 }
 
 /** 會重畫的清單頁：捲到哪照 key 記著，重畫（展開、自動重讀、載入更多）後回到原來的地方，不跳回最上面 */

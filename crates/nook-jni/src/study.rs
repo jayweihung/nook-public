@@ -28,7 +28,12 @@ pub fn forget() {
     *lock(&QUIZ) = None;
 }
 
-/// 連網拿單字庫：`{"words":[[字,詞性,等級,來源]],"sources":[[來源,給人看的名字]]}`，搜尋用 [`vocab_pick`]
+/// 字表現在有的字（字幕小卡先拿來放意思）；還沒拿過是空的
+pub(crate) fn with_words<T>(f: impl FnOnce(&[VocabWord]) -> T) -> T {
+    f(&lock(&WORDS))
+}
+
+/// 連網拿單字庫：`{"words":[[字,詞性,等級,來源,中文|null]],"sources":[[來源,給人看的名字]]}`，搜尋用 [`vocab_pick`]
 pub fn vocab() -> Value {
     match api() {
         Ok(a) => vocab_of(&a),
@@ -47,7 +52,7 @@ pub(crate) fn vocab_of(a: &Client) -> Value {
         return fail("拿到一半登出了");
     }
     let v = json!({
-        "words": got.iter().map(|w| json!([w.word, quiz::pos_name(&w.part_of_speech), w.cefr_level.to_uppercase(), quiz::source_name(&w.source)])).collect::<Vec<_>>(),
+        "words": got.iter().map(|w| json!([w.word, quiz::pos_name(&w.part_of_speech), w.cefr_level.to_uppercase(), quiz::source_name(&w.source), w.zh])).collect::<Vec<_>>(),
         "sources": quiz::vocab_sources(&got).iter().map(|s| json!([s, quiz::source_name(s)])).collect::<Vec<_>>(),
     });
     *g = got;
@@ -266,14 +271,17 @@ mod tests {
         let h = std::thread::spawn(move || {
             let (mut s, _) = l.accept().unwrap();
             let _ = s.read(&mut [0; 4096]).unwrap();
-            let body = r#"[{"word":"apple","part_of_speech":"noun","cefr_level":"a1","source":"oxford-5000"}]"#;
+            let body = r#"[{"word":"apple","part_of_speech":"noun","cefr_level":"a1","source":"oxford-5000","zh":"蘋果"}]"#;
             write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
         crate::set_token(&site, Some("k".into())).unwrap();
         let v = vocab();
         h.join().unwrap();
         assert_eq!(v["sources"], json!([["oxford-5000", "牛津 5000"]]));
-        assert_eq!(v["words"], json!([["apple", "名詞", "A1", "牛津 5000"]]));
+        assert_eq!(
+            v["words"],
+            json!([["apple", "名詞", "A1", "牛津 5000", "蘋果"]])
+        );
         assert_eq!(vocab_pick("", Some("oxford-5000")), [0]);
         crate::set_token("http://127.0.0.1:9", None).unwrap();
     }

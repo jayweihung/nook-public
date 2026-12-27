@@ -53,6 +53,7 @@ mod trend;
 mod wiki;
 mod wiki_log;
 mod wiki_src;
+mod words;
 
 /// 閱讀器頁面（Google 保留給 App 的網域，WebViewAssetLoader 供應，不往外連）
 pub const ORIGIN: &str = "https://appassets.androidplatform.net";
@@ -173,14 +174,19 @@ pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
             natasha::forget();
             study::forget();
             wiki::forget(); // 過期也走這條，不只按登出
+            words::forget();
             None
         }
     };
     let out = c.is_none();
     let mut g = API.write().unwrap_or_else(|e| e.into_inner());
     let same = matches!((&*g, &c), (Some(a), Some(b)) if a.same_login(b));
+    let now = c.clone();
     *g = c;
     drop(g);
+    if let Some(a) = &now {
+        words::bind(a); // 這台記的單字、還沒送的是別人的就清掉
+    }
     if !same {
         chip::forget(); // 換帳號：上一個帳號開的範例不留
         llm::forget_train(); // 送去訓練的那筆也不再看
@@ -189,6 +195,7 @@ pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
         llm_code::forget();
         lesson::forget(); // 同一把再設一次（Activity 重建）時，上到一半的課留著
         natasha::drop_figures();
+        words::forget();
     }
     if out {
         natasha::stop_models();
@@ -862,6 +869,7 @@ pub fn sign_out() -> Option<String> {
     natasha::forget();
     study::forget();
     wiki::forget();
+    words::forget();
     avatar::close(); // 人物的 GPU 和模型也放掉；模型檔由 avatarForget 刪（§5.4）
     forget_shelf();
     let api = API.write().unwrap_or_else(|e| e.into_inner()).take();

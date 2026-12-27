@@ -50,6 +50,7 @@ mod whatsnew;
 mod wiki;
 mod wiki_queue;
 mod wiki_src;
+mod words;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -362,6 +363,8 @@ struct Root {
     ask_pick: Option<askpick::AskPick>,
     /// 在能問的字上按下滑鼠的地方
     ask_down: Option<askpick::AskPick>,
+    /// 單字庫：小卡、清單、複習
+    words: words::Ui,
     /// 正在拖的分隔線
     split: Option<split::Drag>,
     /// 關掉再開要回到的地方（last.rs）、檔裡現在那份
@@ -633,6 +636,7 @@ impl Root {
             view_h: 0.,
             ask_pick: None,
             ask_down: None,
+            words: Default::default(),
             split: None,
             last: Default::default(),
             last_saved: Default::default(),
@@ -652,6 +656,7 @@ impl Root {
         };
         root.load_shelf(cx);
         root.links_check(cx);
+        root.words_start(cx);
         root.last_restore(window, cx);
         #[cfg(debug_assertions)]
         root.debug_open_media(window, cx);
@@ -726,7 +731,9 @@ impl Root {
         // 測試用：NOOK_OPEN=quiz、quiz:run、vocab、stats 切到影音的那個分頁，catalog 切到圖書館
         #[cfg(debug_assertions)]
         match std::env::var("NOOK_OPEN").as_deref() {
-            Ok(s @ ("quiz" | "quiz:run" | "vocab" | "stats")) => root.debug_open_study(s, cx),
+            Ok(s @ ("quiz" | "quiz:run" | "vocab" | "vocab:dict" | "stats")) => {
+                root.debug_open_study(s, cx)
+            }
             Ok("catalog") => root.show_catalog(cx),
             _ => {}
         }
@@ -1600,6 +1607,7 @@ impl Root {
         self.old.clear();
         self.chat_ended = false;
         self.last_forget();
+        self.words_reset();
         self.media_reset();
         if self.reading.take().is_some() {
             self.show_page(web::START.into());
@@ -2074,6 +2082,8 @@ impl Root {
         }
         self.drawer_open = false;
         self.ask_pick = None;
+        self.card_drop();
+        self.clip_stop();
         if s != Section::Settings && s != Section::Natasha {
             theme::remember(s.title());
         }
@@ -2867,7 +2877,10 @@ impl Render for Root {
             }))
             .capture_any_mouse_up(cx.listener(Self::ask_pick_up))
             .on_key_down(cx.listener(|r, ev: &gpui_kit::KeyDownEvent, window, cx| {
-                if r.natasha_zoom_key(ev, cx) || r.ask_pick_key(ev, window, cx) {
+                if r.natasha_zoom_key(ev, cx)
+                    || r.ask_pick_key(ev, window, cx)
+                    || r.words_key(ev, window, cx)
+                {
                     return cx.stop_propagation();
                 }
                 r.media_key(ev, window, cx);
@@ -2934,6 +2947,7 @@ impl Render for Root {
                     })
                     .children(self.split_watch(cx))
                     .children(self.ask_pick_view(t, cx))
+                    .children(self.words_float(t, window, cx))
                     .children(anim)
                     .children(podcasts)
                     .children(anna)

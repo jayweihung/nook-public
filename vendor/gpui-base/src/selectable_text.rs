@@ -63,6 +63,11 @@ impl SelectableText {
         }
     }
 
+    /// NOOK: 字畫在哪（點到哪個字、小卡要放在哪個字下面）。畫過之後才能問。
+    pub fn layout(&self) -> gpui::TextLayout {
+        self.styled_text.layout().clone()
+    }
+
     /// Places this run in reading order among the others sharing its handle.
     pub fn document_order(mut self, order: u64) -> Self {
         self.document_order = Some(order);

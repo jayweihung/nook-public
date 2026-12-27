@@ -3,7 +3,6 @@ package org.quarktech.nook
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
-import android.graphics.Rect
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import android.text.InputType
@@ -19,7 +18,6 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
@@ -187,8 +185,8 @@ internal class LlmRun(private val act: NookActivity) {
             setTextColor(col(R.color.fg)); setHintTextColor(col(R.color.muted))
             contentDescription = "開頭"
             // 鍵盤出來後把框和「生成」捲到鍵盤上面（鍵盤動畫跑完才量得準，量兩次）
-            setOnFocusChangeListener { f, has -> if (has) for (ms in longArrayOf(350, 750)) f.postDelayed({ aboveKeyboard(f) }, ms) }
-            setOnClickListener { f -> f.postDelayed({ aboveKeyboard(f) }, 350) }
+            setOnFocusChangeListener { f, has -> if (has) for (ms in longArrayOf(350, 750)) f.postDelayed({ if (f.hasFocus()) f.aboveKeyboard(dp(96)) }, ms) }
+            setOnClickListener { f -> f.postDelayed({ if (f.hasFocus()) f.aboveKeyboard(dp(96)) }, 350) }
         }.also { box = it }
         (e.parent as? ViewGroup)?.removeView(e)
         e.hint = "從這裡接著寫，例如「${info.optString("start")}」"
@@ -205,18 +203,6 @@ internal class LlmRun(private val act: NookActivity) {
             gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(10), 0, 0)
             addView(act.button(if (busy) "停" else "生成", true) { if (busy) NativeNook.llmOwnDo("stop", 0, 0, 0) else go() })
         })
-    }
-
-    /** 頁面墊了鍵盤高的底部留白，ScrollView 自己的 requestRectangleOnScreen 不算留白，所以自己捲 */
-    private fun aboveKeyboard(f: View) {
-        if (!f.hasFocus()) return
-        var p = f.parent
-        while (p != null && p !is ScrollView) p = p.parent
-        val sv = p as? ScrollView ?: return
-        val r = Rect(0, 0, f.width, f.height + dp(96))
-        sv.offsetDescendantRectToMyCoords(f, r)
-        val shown = sv.scrollY + sv.height - sv.paddingBottom
-        if (r.bottom > shown) sv.smoothScrollBy(0, r.bottom - shown)
     }
 
     private fun go() {

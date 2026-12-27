@@ -80,14 +80,24 @@ internal class Review(private val act: NookActivity) {
             addView(text(d.optString("retired"), 14f, col(R.color.muted)).apply { maxLines = 2 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(act.button("復原", false) { ask { NativeNook.wikiUndo() } })
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = dp(8) })
+        // 單字在影音的單字庫複習，這裡只說還有幾張
+        val words = d.optInt("words").takeIf { it > 0 }?.let { n ->
+            LinearLayout(act).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(text("單字還有 $n 張", 14f, col(R.color.muted)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                addView(act.button("去單字庫複習", false) { act.openWords() })
+            }
+        }
         val c = d.optJSONObject("card")
         if (c == null) {
             val e = d.optJSONObject("empty")
             if (e != null) box.addView(act.blank(R.drawable.ic_layers, e.optString("title"), e.optString("hint")))
+            words?.let(box::addView)
             return act.scrollPage(head, act.narrow(box))
         }
         box.addView(card(c, d.optInt("left")))
         box.addView(foot(c, d), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(12) })
+        words?.let { box.addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(16) }) }
         // 同一張翻面留在原地，換一張從頭
         return act.keepPage("wiki-review-" + c.optString("key"), head, act.narrow(box))
     }

@@ -2,7 +2,11 @@
 資料全寫死，不連網、不讀別的檔。沒列的路徑一律 404，絕不回 401（App 看到 401 會清掉存的金鑰）。
 用法：python3 -I tests/fake_backend.py <port> [紀錄檔]；只聽 127.0.0.1。port 給 0 自己挑空的，第一行印出挑到的埠。
 給了紀錄檔，收到的每筆請求（方法、網址、標頭、內文）寫一行 JSON：看本機的資料夾名、檔名、搜尋字有沒有送出來（#921）。"""
-import http.server, hashlib, json, sys, threading, time, urllib.parse
+import http.server, hashlib, json, os, sys, threading, time, urllib.parse
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I 不會把這個資料夾放進來
+import fake_words  # 單字庫（#1276）
 
 BOOKS = [
     {"id": 1, "filename": "deep.pdf", "display_name": "深度學習入門", "file_type": "pdf", "author": "齋藤康毅",
@@ -28,6 +32,9 @@ CUES = [[0, 4000, "So today we're building a tiny GPT from scratch.", False],
         [17500, 5000, "Then we stack a few of these blocks on top of each other.", False],
         [22500, 4500, "And train it to predict the next character.", False],
         [27000, 4000, "Let's look at the loss curve.", False]]
+WORDS = fake_words.Words(CUES, "從零做 GPT")
+MEDIA[0]["audio_url"] = "/static/v1.wav?exp=1&sig=x"
+WAV = []
 MARKS = [
     {"id": 41, "at": "2026-12-25T16:19:00Z", "said": "attention 是怎麼往回看的？", "reply": 42,
      "answer": "每個字算一個**查詢**，跟前面每個字的**鍵**比像不像，越像的那個字的**值**拿越多。"
@@ -209,6 +216,12 @@ class H(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         p = urllib.parse.unquote(u.path)
         q = urllib.parse.parse_qs(u.query)
+        if WORDS.handle(self, "GET", p, q, {}):
+            return
+        if p == "/static/v1.wav":
+            with LOCK:
+                WAV or WAV.append(fake_words.tone(CUES))
+            return fake_words.send_audio(self, WAV[0])
         if p == "/knowledge/documents":
             return self.send(200, BOOKS)
         if p == "/knowledge/wiki/tree":
@@ -222,6 +235,9 @@ class H(http.server.BaseHTTPRequestHandler):
                                                for s, t in PAGES if s != "index"]})
         if p == "/knowledge/video_assets":
             vid = q.get("video_id", [""])[0]
+            if vid and "cues_zh" in q.get("fields", [""])[0].split(","):
+                return self.send(200, [dict(m, cues_zh=[[c[0], c[1], fake_words.ZH[c[0]], c[3]] for c in CUES]
+                                            if m["video_id"] == "v1" else []) for m in MEDIA if m["video_id"] == vid])
             if vid and "cues" in q.get("fields", [""])[0].split(","):
                 return self.send(200, [dict(m, cues=CUES if m["video_id"] == "v1" else [])
                                        for m in MEDIA if m["video_id"] == vid])
@@ -288,6 +304,8 @@ class H(http.server.BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         p = urllib.parse.unquote(u.path)
         body = json.loads(self.body or b"{}")
+        if WORDS.handle(self, self.command, p, urllib.parse.parse_qs(u.query), body):
+            return
         if p == "/knowledge/agents/tutor/cook/ask":
             if not body.get("slide_key") or not body.get("slide_text") or not body.get("question"):
                 return self.send(422, {"detail": "缺欄位"})
@@ -301,7 +319,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.ask_status(p)
         return self.send(404, {"detail": "fake backend"})
 
-    do_PUT = do_DELETE = do_POST
+    do_PUT = do_DELETE = do_PATCH = do_POST
 
 
 if __name__ == "__main__":

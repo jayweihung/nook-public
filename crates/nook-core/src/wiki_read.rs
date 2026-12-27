@@ -939,15 +939,17 @@ impl Card {
 
     /// 單字卡的發音（[`crate::audio::fetch`] 收的連結）：有剪好的用剪好的，沒有就念那個字
     pub fn sound(&self) -> Option<String> {
-        if !self.word() {
-            return None;
-        }
-        match self.audio.as_deref().filter(|a| audio::linkable(a)) {
-            Some(a) => Some(format!("{}{a}", audio::AUDIO_URL)),
-            None => Some(format!("{}{}", audio::SAY_URL, pct(&self.heading))),
-        }
-        .filter(|l| audio::playable(l))
+        self.word()
+            .then(|| card_sound(self.audio.as_deref(), &self.heading))?
     }
+}
+
+pub(crate) fn card_sound(audio: Option<&str>, word: &str) -> Option<String> {
+    match audio.filter(|a| audio::linkable(a)) {
+        Some(a) => Some(format!("{}{a}", audio::AUDIO_URL)),
+        None => Some(format!("{}{}", audio::SAY_URL, pct(word))),
+    }
+    .filter(|l| audio::playable(l))
 }
 
 /// GET /review：今天到期的和新的；pool 是 0 代表還沒讀過有卡的書
@@ -957,6 +959,9 @@ pub struct Deck {
     pub cards: Vec<Card>,
     #[serde(default)]
     pub pool: u32,
+    /// 單字還有幾張（在單字庫複習）；舊的後端沒有
+    #[serde(default)]
+    pub words_left: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -981,7 +986,7 @@ impl Grade {
         }
     }
 
-    fn wire(self) -> &'static str {
+    pub(crate) fn wire(self) -> &'static str {
         match self {
             Grade::Again => "again",
             Grade::Hard => "hard",
@@ -1110,8 +1115,9 @@ impl Client {
         Ok(r.toc)
     }
 
+    /// 書的章、劃線、老師排的；單字在單字庫複習（[`crate::words`]）
     pub fn wiki_review(&self) -> Result<Deck> {
-        self.get_json("/knowledge/wiki/review", &[])
+        self.get_json("/knowledge/wiki/review", &[("words", "none".into())])
     }
 
     /// 評一張。「不再出」回退出前的到期日（原本是新卡是 None），復原時原樣交回

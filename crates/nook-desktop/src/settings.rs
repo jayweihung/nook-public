@@ -921,6 +921,10 @@ impl Root {
                             .on_click(cx.listener(|r, _, _, cx| r.sign_out(cx))),
                     ),
             )
+            .children(self.words_held().map(|h| {
+                (div().text_color(rgb(t.muted)))
+                    .child(format!("單字庫{h}，現在登出、重新連結會一起清掉"))
+            }))
             .children(
                 self.settings
                     .link

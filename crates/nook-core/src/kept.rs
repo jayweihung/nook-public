@@ -59,6 +59,24 @@ impl Kept {
         }
     }
 
+    /// 這份內容的 ETag；記著是哪份內容的，對不起來（只存成一個）就不算
+    pub(crate) fn put_tag(&self, name: &str, round: u64, tag: Option<&str>, body: &[u8]) {
+        let tag = tag.unwrap_or_default();
+        self.put(
+            &tag_name(name),
+            round,
+            format!("{} {tag}", sum(body)).as_bytes(),
+        );
+    }
+
+    /// 存著的那份和它的 ETag
+    pub(crate) fn tagged(&self, name: &str) -> Option<(String, Vec<u8>)> {
+        let line = String::from_utf8(self.get(&tag_name(name))?).ok()?;
+        let (of, tag) = line.split_once(' ')?;
+        let body = self.get(name)?;
+        (!tag.is_empty() && of == sum(&body)).then(|| (tag.to_owned(), body))
+    }
+
     fn make_dir(&self) -> io::Result<()> {
         fs::create_dir_all(&self.dir)?;
         #[cfg(unix)]
@@ -77,6 +95,16 @@ impl Kept {
             _ => Ok(()),
         }
     }
+}
+
+fn tag_name(name: &str) -> String {
+    format!("{name}.etag")
+}
+
+fn sum(body: &[u8]) -> String {
+    (Sha256::digest(body).iter())
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// 檔名；`parts` 之間隔一個不會出現在網址和金鑰裡的 0
@@ -235,6 +263,58 @@ mod tests {
             [0, 1, 2, 3, 4, 5, 6].map(tag),
             [None, a.clone(), a.clone(), a, None, None, None]
         );
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 兩萬字的字表：沒變（304）用存的、變了換新的；存的和 ETag 對不起來就整份重拿，登出就沒有
+    #[test]
+    fn 字表沒變不重抓_登出就清掉() {
+        use crate::api::{tests::serve_many, Client, Token};
+        use crate::cache::BookCache;
+        let d = std::env::temp_dir().join(format!("nook-kept-words-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let books = BookCache::open(&d).unwrap();
+        let reply = |head: &str, b: &str| {
+            let n = b.len();
+            format!("HTTP/1.1 {head}\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n{b}")
+                .into_bytes()
+        };
+        let row = |zh: &str| format!(r#"[{{"word":"stack","zh":{zh}}}]"#);
+        let (base, h) = serve_many(vec![
+            reply("200 OK\r\nETag: \"a\"", &row("null")),
+            reply("304 Not Modified", ""),
+            reply("200 OK\r\nETag: \"b\"", &row("\"堆疊\"")),
+            reply("200 OK", &row("\"疊\"")),
+            reply("200 OK\r\nETag: \"c\"", &row("\"堆\"")),
+            reply("200 OK\r\nETag: \"d\"", &row("\"堆\"")),
+            reply("200 OK\r\nETag: \"e\"", &row("\"堆\"")),
+        ]);
+        let client =
+            || (Client::new(&base, Some(Token("k".into()))).unwrap()).keep_in(books.kept());
+        let c = client();
+        let zh = || c.vocab_words().unwrap()[0].zh.clone().unwrap_or_default();
+        assert_eq!(zh(), "");
+        assert_eq!(zh(), "", "304 用存的");
+        assert_eq!(zh(), "堆疊", "字典載好了：換新的");
+        assert_eq!(zh(), "疊", "沒給 ETag 的照存");
+        assert_eq!(c.last().vocab_words().unwrap()[0].zh.as_deref(), Some("疊"));
+        assert_eq!(zh(), "堆");
+        // 存的那份被換掉：不拿舊的 ETag 去問
+        let q = [("limit", "20000".into()), ("fields", "zh".into())];
+        let (name, kept, round) = c.slot("/knowledge/words", &q).unwrap().unwrap();
+        kept.put(&name, round, row("\"別的\"").as_bytes());
+        assert_eq!(zh(), "堆");
+        books.clear().unwrap();
+        assert!(c.last().vocab_words().is_err());
+        client().vocab_words().unwrap();
+        let seen = h.join().unwrap();
+        let tag = |r: &String| {
+            let r = r.to_lowercase();
+            (r.split("if-none-match: ").nth(1)).map(|t| t[1..2].to_owned())
+        };
+        let t = |s: &str| Some(s.to_owned());
+        let want = [None, t("a"), t("a"), t("b"), None, None, None];
+        assert_eq!(seen.iter().map(tag).collect::<Vec<_>>(), want);
         fs::remove_dir_all(&d).unwrap();
     }
 

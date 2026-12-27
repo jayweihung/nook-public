@@ -21,9 +21,9 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable};
 use gpui_kit::{
-    canvas, div, img, list, prelude::*, relative, rgb, rgba, AnyElement, Bounds, Context,
-    DispatchPhase, ElementId, Entity, FontWeight, HighlightStyle, Image, ImageFormat, ImageSource,
-    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    canvas, div, img, list, prelude::*, relative, rgb, rgba, AnyElement, Bounds, ClickEvent,
+    Context, DispatchPhase, ElementId, Entity, FontWeight, HighlightStyle, Image, ImageFormat,
+    ImageSource, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, ScrollHandle, SharedString, Subscription,
     Task, Window,
 };
@@ -34,13 +34,13 @@ use nook_core::lesson::Figure;
 use nook_core::look;
 use nook_core::media::{
     self, Asset, ClozeLevel, Cue, Lesson, Loop, Playback, PlayerMsg, SavePlayback, Saver, Sentence,
-    Shadow, Suggestion, Word,
+    Shadow, Suggestion, Term, Word,
 };
 use nook_core::natasha::VISIBLE_MAX;
 
 use crate::natasha::With;
 use crate::theme::{self, px, tx, Tokens};
-use crate::{askpick, late, now_ms, ui, web, Root, Section, OPENING};
+use crate::{askpick, late, now_ms, ui, web, words, Root, Section, OPENING};
 
 /// 單字的 AI 貼圖（去背）墊的淺色底，深淺主題都一樣
 const STICKER_BG: u32 = 0xf4f1ea;
@@ -804,7 +804,7 @@ impl Root {
     }
 
     /// 播放器頁跑一段 JS；還沒好就先記著
-    fn sound_js(&mut self, js: String) {
+    pub(crate) fn sound_js(&mut self, js: String) {
         let m = &mut self.media;
         match m.sound.borrow().as_ref().filter(|_| m.ready) {
             Some(page) => page.eval(&js),
@@ -815,30 +815,39 @@ impl Root {
         }
     }
 
+    /// 播放器頁還沒建就建（第一次開一集、聽單字的原句）
+    pub(crate) fn player_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.media.opened {
+            return;
+        }
+        self.media.opened = true;
+        web::open(&self.media.sound, web::Kind::Player, window, cx);
+        let s = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(1.)
+                .step(0.05)
+                .default_value(1.)
+        });
+        let sub = cx.subscribe(&s, |r, _, ev: &SliderEvent, cx| {
+            if matches!(ev, SliderEvent::Change(_)) {
+                r.media.muted = false;
+                r.send_volume(cx);
+                cx.notify();
+            }
+        });
+        self.media.volume = Some((s, sub));
+    }
+
     /// 開一集：拿字幕和上次的位置，從那裡播（離結尾 5 秒內從頭）
     pub(crate) fn open_episode(&mut self, a: Asset, window: &mut Window, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         self.palette_seen(crate::palette::Pick::episode(&a));
         self.stop_player(cx);
-        if !self.media.opened {
-            self.media.opened = true;
-            web::open(&self.media.sound, web::Kind::Player, window, cx);
-            let s = cx.new(|_| {
-                SliderState::new()
-                    .min(0.)
-                    .max(1.)
-                    .step(0.05)
-                    .default_value(1.)
-            });
-            let sub = cx.subscribe(&s, |r, _, ev: &SliderEvent, cx| {
-                if matches!(ev, SliderEvent::Change(_)) {
-                    r.media.muted = false;
-                    r.send_volume(cx);
-                    cx.notify();
-                }
-            });
-            self.media.volume = Some((s, sub));
-        }
+        self.clip_stop();
+        // 手機剛存的也要畫底線
+        self.words_list(cx);
+        self.player_page(window, cx);
         // 別集留下的不算
         let jump = (self.media.jump.take()).and_then(|(v, ms)| (v == a.video_id).then_some(ms));
         let hold = self.media.still.take().is_some_and(|v| v == a.video_id);
@@ -1216,6 +1225,7 @@ impl Root {
     pub(crate) fn player_failed(&mut self) {
         self.media.opened = false;
         self.media.pending.clear();
+        self.clip_lost(web::NO_PAGE);
         if let Some(p) = self.media.player.as_mut() {
             p.armed = false;
             p.status = Some(web::NO_PAGE.into());
@@ -1229,6 +1239,7 @@ impl Root {
             page.load(web::PLAYER);
         }
         self.send_volume(cx);
+        self.clip_lost("播放器當掉了，再按一次");
         let Some(p) = self.media.player.as_mut().filter(|p| p.armed) else {
             return;
         };
@@ -1252,6 +1263,9 @@ impl Root {
                 self.sound_js(js);
             }
             return;
+        }
+        if self.clip_on() {
+            return self.clip_msg(m, cx);
         }
         let Some(p) = self.media.player.as_mut().filter(|p| p.armed) else {
             return;
@@ -1361,7 +1375,11 @@ impl Root {
             return;
         }
         let mut js = None;
-        if let Some(b) = p.lp.back(&p.cues, p.now()) {
+        // 小卡的「重聽這句」：念完就停，不照循環跳回去
+        if self.words.stop_at.is_some_and(|e| p.now() >= e) {
+            self.words.stop_at = None;
+            js = Some("window.nook && window.nook.toggle(false)".to_owned());
+        } else if let Some(b) = p.lp.back(&p.cues, p.now()) {
             p.set(b);
             js = Some(seek_js(b));
         }
@@ -1409,15 +1427,52 @@ impl Root {
         self.sound_js(js);
     }
 
-    /// 正在播就暫停
+    /// 正在播就暫停；單字的原句就停掉
     pub(crate) fn media_pause(&mut self) {
-        if self.media_loud() {
+        if self.media.player.as_ref().is_some_and(|p| p.playing) {
             self.toggle_play();
+        }
+        if self.clip_on() {
+            self.clip_stop();
         }
     }
 
+    /// 接著播（單字小卡關掉）
+    pub(crate) fn media_play(&mut self) {
+        if self.media.player.as_ref().is_some_and(|p| p.armed) {
+            self.sound_js("window.nook && window.nook.toggle(true)".into());
+        }
+    }
+
+    /// 影音或單字的原句正在出聲
     pub(crate) fn media_loud(&self) -> bool {
-        self.media.player.as_ref().is_some_and(|p| p.playing)
+        self.clip_on() || self.media.player.as_ref().is_some_and(|p| p.playing)
+    }
+
+    /// 開著一集
+    pub(crate) fn player_on(&self) -> bool {
+        self.media.player.is_some()
+    }
+
+    /// 正在播（停在）第幾句
+    pub(crate) fn media_cur(&self) -> Option<usize> {
+        self.media.player.as_ref()?.cur
+    }
+
+    /// 第 `i` 句，能點字的時候才有：哪一集、那句、中譯。聽寫、填空（會洩答案）、聽力教材、廣告句沒有
+    pub(crate) fn media_cue(&self, i: usize) -> Option<(String, Cue, Option<String>)> {
+        let p = self.media.player.as_ref()?;
+        let c = p.cues.get(i).filter(|c| cue_opens(p.mode, p.study, c))?;
+        let zh = p.zh.get(i).map(|z| z.text.clone());
+        Some((p.asset.video_id.clone(), c.clone(), zh))
+    }
+
+    /// 開著的那集的名字、聲音（存單字時一起記，沒收到後端回的之前先用）
+    pub(crate) fn media_line_from(&self, id: &str) -> (Option<String>, Option<String>) {
+        match self.media.player.as_ref().map(|p| &p.asset) {
+            Some(a) if a.video_id == id => (Some(a.title.clone()), a.audio_url.clone()),
+            _ => (None, None),
+        }
     }
 
     fn seek_to(&mut self, ms: i64) {
@@ -1441,7 +1496,7 @@ impl Root {
     }
 
     /// 跳到 `ms` 並播放（點句子、聽寫重播、下一句）
-    fn play_from(&mut self, ms: i64) {
+    pub(crate) fn play_from(&mut self, ms: i64) {
         self.seek_to(ms);
         if let Some(p) = self.media.player.as_mut().filter(|p| p.armed) {
             p.dict.pausing = false;
@@ -1579,6 +1634,7 @@ impl Root {
     /// 畫之前要 window 才能做的：建聽寫的輸入框、清掉它（main.rs 的 render 叫）
     pub(crate) fn media_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.study_prepare(window, cx);
+        self.card_check();
         self.grid_prepare();
         let Some(p) = self
             .media
@@ -2734,7 +2790,8 @@ impl Root {
         } else {
             // 問答裡的圖要知道多寬；清單在畫的時候不能再問它
             let w = theme::unpx(p.lines.viewport_bounds().size.width);
-            ui::with_scrollbar(
+            let lay = self.words.lay.clone();
+            let lines = ui::with_scrollbar(
                 "media-lines-bar",
                 &p.lines,
                 list(
@@ -2745,8 +2802,16 @@ impl Root {
             )
             .capture_any_mouse_down(
                 cx.listener(|r, e, _, _| r.ask_pick_down(askpick::From::Talk, e)),
-            )
-            .into_any_element()
+            );
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                // 每句的字畫在哪從頭記：捲走的不留
+                .child(canvas(|_, _, _| {}, move |_, _, _, _| lay.borrow_mut().clear()).size_0())
+                .child(lines)
+                .into_any_element()
         };
         div()
             .flex_1()
@@ -2784,7 +2849,7 @@ impl Root {
                     .flex_none()
                     .text_size(tx(12.))
                     .text_color(rgb(t.muted))
-                    .child("空白 播放／暫停 · ←→ 上一句／下一句 · R 重聽這句 · L 單句循環 · A／B 區段循環 · P 跟讀（每句停） · 1 2 3 倍速 · N／D／C 一般／聽寫／填空 · T 中譯 · M 聽力教材 · E 講解這句 · 拖過去選字，⌘C／Ctrl+C 複製"),
+                    .child("空白 播放／暫停 · ←→ 上一句／下一句 · R 重聽這句 · L 單句循環 · A／B 區段循環 · P 跟讀（每句停） · 1 2 3 倍速 · N／D／C 一般／聽寫／填空 · T 中譯 · M 聽力教材 · E 講解這句 · W 或點正在播的字看意思、存單字，右鍵直接存 · 拖過去選字，⌘C／Ctrl+C 複製"),
             )
             .into_any_element()
     }
@@ -2958,6 +3023,7 @@ impl Root {
                                             r.wiki_play(link.clone(), cx)
                                         }))
                                 }))
+                                .child(self.lesson_add(i, p, v, cx))
                                 .children(err),
                         )
                         .children(
@@ -3067,6 +3133,22 @@ impl Root {
                 ))
             });
         ui::with_scrollbar("media-lesson-bar", &p.study_scroll, body).into_any_element()
+    }
+
+    /// 教材的詞加進單字庫；加過的寫「已在單字庫」
+    fn lesson_add(&self, i: usize, p: &Player, v: &Term, cx: &mut Context<Self>) -> Button {
+        let b = Button::new(("lesson-add", i)).ghost().xsmall();
+        if self.words_view().has(&v.word).is_some() {
+            return (b.icon(IconName::Check).disabled(true))
+                .tooltip("已在單字庫")
+                .accessibility_label("已在單字庫");
+        }
+        let d = (p.asset.video_id.clone(), v.clone());
+        (b.icon(IconName::Plus).tooltip("加進單字庫"))
+            .accessibility_label("加進單字庫")
+            .on_click(cx.listener(move |r, _, _, cx| {
+                r.words_put(nook_core::words::Draft::lesson(&d.0, &d.1), cx);
+            }))
     }
 
     /// 聽寫（同網頁 DictationMode）：第幾句、正確率、提示或對完的答案、輸入框、四個按鈕
@@ -3368,6 +3450,18 @@ impl Root {
                 )
             })
             .collect();
+        // 存進單字庫的字畫底線；小卡指著的那幾個字加底色
+        let opens = cue_opens(p.mode, p.study, c);
+        let known = self.words_view();
+        let mark = match opens {
+            true => words::card::marks(&known.words, &c.text, self.card_range(i), t.accent),
+            false => Vec::new(),
+        };
+        let hl: Vec<_> = gpui_kit::combine_highlights(hl, mark).collect();
+        let en = SelectableText::new("en", c.text.clone())
+            .highlights(hl)
+            .document_order(i as u64 * 2);
+        let (lay, at) = (self.words.lay.clone(), en.layout());
         // 中譯：全開時每句下面一行；沒全開時點旁邊的「中」只看這句（網頁是滑過去看，gpui 的 tooltip 不好做）
         let zh =
             p.zh.get(i)
@@ -3434,8 +3528,8 @@ impl Root {
             .group("cue")
             // 廣告句留著但淡掉、斜體、標「廣告」（同網頁：藏起來時間會跳一段說不出為什麼）
             .when(c.is_ad, |d| d.opacity(0.4).italic())
-            .on_click(cx.listener(move |r, _, window, cx| {
-                if picked(window, cx) {
+            .on_click(cx.listener(move |r, ev: &ClickEvent, window, cx| {
+                if picked(window, cx) || r.card_click(i, ev, window, cx) {
                     return;
                 }
                 if let Some(p) = r.media.player.as_mut() {
@@ -3458,11 +3552,27 @@ impl Root {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                div().cursor_text().child(
-                                    SelectableText::new("en", c.text.clone())
-                                        .highlights(hl)
-                                        .document_order(i as u64 * 2),
-                                ),
+                                div()
+                                    .relative()
+                                    .cursor_text()
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |r, e: &MouseDownEvent, _, cx| {
+                                            r.card_right(i, e.position, cx)
+                                        }),
+                                    )
+                                    .child(en)
+                                    // 畫過了才記：還沒畫的問不到位置
+                                    .child(
+                                        canvas(
+                                            |_, _, _| {},
+                                            move |_, _, _, _| {
+                                                lay.borrow_mut().insert(i, at);
+                                            },
+                                        )
+                                        .absolute()
+                                        .size_0(),
+                                    ),
                             )
                             .when_some(zh.filter(|_| show_zh), |d, z| {
                                 d.child(
@@ -3972,6 +4082,11 @@ fn cue_line(
 /// 重點詞底色的透明度（同網頁 bg-accent/25）
 const TERM_BG: u32 = 0x40;
 
+/// 這句能不能點字看意思
+fn cue_opens(mode: Mode, study: bool, c: &Cue) -> bool {
+    mode == Mode::Normal && !study && !c.is_ad
+}
+
 /// 剛拖選了一段字：放開滑鼠不算點那句（不跳過去播）
 fn picked(window: &mut Window, cx: &mut gpui_kit::App) -> bool {
     !TextSelection::selected_text(window, cx).is_empty()
@@ -4049,4 +4164,21 @@ fn term_line(p: &Player, t: &Tokens) -> Option<AnyElement> {
         }))
         .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 聽寫_填空_教材_廣告句不能點字看意思() {
+        let c = Cue::from((0, 1000, "hello there".to_owned(), false));
+        let ad = Cue::from((0, 1000, "our sponsor".to_owned(), true));
+        assert!(cue_opens(Mode::Normal, false, &c));
+        assert!(!cue_opens(Mode::Normal, false, &ad));
+        assert!(!cue_opens(Mode::Normal, true, &c));
+        for m in [Mode::Dictation, Mode::Cloze] {
+            assert!(!cue_opens(m, false, &c), "會洩漏答案");
+        }
+    }
 }

@@ -14,7 +14,11 @@ use crate::web;
 pub fn client(token: Token) -> Option<Arc<Client>> {
     match Client::new(&crate::login::site(), Some(token)) {
         Ok(c) => Some(Arc::new(match web::books() {
-            Some(b) => c.keep_in(b.kept()),
+            Some(b) => {
+                // 單字的佇列只認一個帳號：換了人就清掉上一個的
+                b.words().bind(&c);
+                c.keep_in(b.kept())
+            }
             None => c,
         })),
         Err(e) => {

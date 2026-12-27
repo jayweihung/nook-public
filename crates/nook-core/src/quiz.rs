@@ -29,6 +29,11 @@ pub struct VocabWord {
     pub cefr_level: String,
     #[serde(default)]
     pub source: String,
+    /// 最前面一兩個意思；字典沒有、舊的後端是 None
+    #[serde(default, deserialize_with = "crate::words::opt_plain")]
+    pub zh: Option<String>,
+    #[serde(default)]
+    pub ipa: Option<String>,
 }
 
 /// 聽力測驗的一題（後端 ListeningQuizItemResponse）
@@ -54,9 +59,11 @@ pub struct QuizItem {
 }
 
 impl Client {
-    /// 單字庫全部（同網頁：limit 20000，後端最多也只給這麼多）
+    /// 字表全部，帶中文（同網頁：limit 20000，後端最多也只給這麼多）。存一份在這台，斷網點字也有意思可看；
+    /// 兩萬字帶中文有 2.7 MB，再拿時先問有沒有變
     pub fn vocab_words(&self) -> Result<Vec<VocabWord>> {
-        self.get_kept("/knowledge/words", &[("limit", "20000".into())])
+        let q = [("limit", "20000".into()), ("fields", "zh".into())];
+        self.get_tagged("/knowledge/words", &q)
     }
 
     /// 聽力測驗全部題目；讀不懂的那題跳過
@@ -422,6 +429,8 @@ mod tests {
             part_of_speech: pos.into(),
             cefr_level: lv.into(),
             source: src.into(),
+            zh: None,
+            ipa: None,
         };
         let all = [
             w("Apple", "noun", "a1", "oxford"),
