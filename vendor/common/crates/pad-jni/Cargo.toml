@@ -1,0 +1,14 @@
+[package]
+name = "common-pad-jni"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Android 的手寫板：板子和凍結的那幾份放在 Rust，Kotlin（android/pad）經 JNI 寫和畫；只在記憶體"
+
+[dependencies]
+common-chart = { path = "../chart" }
+common-pad = { path = "../pad" }
+# 跟兩個 App 的 JNI 同版
+jni = "=0.21.1"
+serde_json = "1"

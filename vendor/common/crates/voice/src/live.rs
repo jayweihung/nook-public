@@ -99,8 +99,14 @@ const RUSH: usize = 22;
 /// 前面兩句還在聽：隔多久再送、最多幾次
 const AGAIN: Duration = Duration::from_millis(400);
 const TRIES: usize = 6;
+/// 聽寫那邊一時沒接上（[`Fail::Lost`]）：同一段聲音隔 [`RETRY`] 再試，最多試這麼久。
+/// 上一句也沒接上就不等了，她才不會每次都停著
+const PATIENT: Duration = Duration::from_secs(12);
+const RETRY: Duration = Duration::from_secs(1);
 /// 聽寫回空的那句，有聲音的滿這麼多格（1 秒）才跟他說沒聽清楚
 const SPOKE: usize = SEC;
+/// 聽寫那邊沒接上，試過還是不行
+pub const LOST: &str = "聽寫沒接上，這句沒聽到。麥克風還開著，再說一次或打字";
 pub const UNCLEAR: &str = "這句沒聽清楚，再說一次";
 /// 她在念、剛停、在想時聽到的短句（有聲音的不滿 2 秒），比他平常講話小聲到四分之一（12 dB）以下：多半是她漏進麥克風的、
 /// 旁邊的電視，聽寫照樣編得出通順的句子。不當成他說的，但要跟他說。平常多大聲看他最近幾句
@@ -149,8 +155,19 @@ struct Slip {
     rounds: u32,
     /// 回音消除開不了、中途壞了：整次不聽，他講了話也不恢復
     broken: bool,
+    /// 回音消除這次沒啟動過（[`Slips::stalled`]），重開麥克風時再試過了沒
+    stall: Stall,
     /// 還沒告訴他的那句
     note: Option<&'static str>,
+}
+
+/// 只多試一次：每次都不啟動的那台，不要每次重開麥克風都白等
+#[derive(Default, PartialEq, Eq)]
+enum Stall {
+    #[default]
+    No,
+    Once,
+    Tried,
 }
 
 impl Slip {
@@ -181,6 +198,24 @@ impl Slips {
     /// 這台沒有回音消除、開不了、中途壞了。為什麼由 App 寫，不走 [`Slips::note`]
     pub fn broke(&self) {
         self.get().broken = true;
+    }
+
+    /// 回音消除開成了卻一格都沒送來：這次念完才聽，下次開麥克風再試（[`Slips::again`]），第二次就同 [`Slips::broke`]
+    pub fn stalled(&self) {
+        let mut s = self.get();
+        s.broken = true;
+        if s.stall == Stall::No {
+            s.stall = Stall::Once;
+        }
+    }
+
+    /// 要開麥克風了：上次只是沒啟動，再試一次。停錯幾次照算，不歸零
+    pub fn again(&self) {
+        let mut s = self.get();
+        if s.stall == Stall::Once {
+            s.stall = Stall::Tried;
+            s.broken = false;
+        }
     }
 
     /// 一直停錯、改成念完才聽時要寫在畫面上的，只給一次：[`stay::RESTED`]、[`stay::DEAFENED`]
@@ -301,8 +336,8 @@ pub struct Chat {
     /// 還在聽寫的有幾次、最近一分鐘每次送出是第幾格
     flying: usize,
     calls: VecDeque<usize>,
-    /// 連續幾句聽寫失敗
-    fails: u32,
+    /// 上一句聽寫沒接上
+    lost: bool,
     /// 他最近幾句最大多大聲：只算她安靜時講的。只在記憶體，換裝置就重來
     usual: VecDeque<f32>,
 }
@@ -512,7 +547,7 @@ impl Chat {
             pcm: BTreeMap::new(),
             flying: 0,
             calls: VecDeque::new(),
-            fails: 0,
+            lost: false,
             usual: VecDeque::new(),
         }
     }
@@ -804,17 +839,16 @@ impl Chat {
         self.pcm.remove(&n)
     }
 
-    /// 第 `n` 次聽寫回來了（拿不到是 `None`）。回連續失敗幾句
-    pub fn got(&mut self, n: u32, text: Option<&str>) -> u32 {
+    /// 第 `n` 次聽寫回來了（拿不到是 `None`）；`lost` 是聽寫那邊沒接上
+    pub fn got(&mut self, n: u32, text: Option<&str>, lost: bool) {
         self.flying = self.flying.saturating_sub(1);
         if self.early == Some(n) {
             self.more = text.is_some_and(unfinished);
         }
         // 作廢的那次失敗不算
         if self.settled(n) != Some(false) {
-            self.fails = if text.is_some() { 0 } else { self.fails + 1 };
+            self.lost = lost;
         }
-        self.fails
     }
 
     /// 第 `n` 次算不算數：還不知道（他可能還要講、前一句還沒交）是 `None`，作廢是 `false`
@@ -870,11 +904,10 @@ pub enum Said {
     Hold,
     /// 沒聽到字，或聽到的是她自己
     Again,
-    /// `end`：連續失敗，不聊了
+    /// 只有 `login`（登入失效）才結束聊天。聽寫沒接上不結束：那不是他按的，麥克風照開，好了就接著聽得到
     Error {
         why: String,
         login: bool,
-        end: bool,
     },
 }
 
@@ -969,24 +1002,28 @@ impl Live {
         let long = Duration::from_millis(20) * (pcm.len() / FRAME) as u32;
         let cut = Instant::now().checked_sub(long);
         let wav = wav(&pcm);
-        let mut got = Err(Fail::Busy);
-        for i in 0..TRIES {
-            if i > 0 {
-                std::thread::sleep(AGAIN);
-                if self.with(|c| c.settled(n) == Some(false)) != Some(false) {
-                    break;
+        let (start, patient) = (Instant::now(), self.with(|c| !c.lost) == Some(true));
+        let mut tries = 0;
+        let got = loop {
+            tries += 1;
+            let (got, rest) = match listen(&wav) {
+                Ok(Some(t)) => break Ok(t),
+                Ok(None) if tries < TRIES => (Fail::Busy, AGAIN),
+                Err(Fail::Lost) if patient && start.elapsed() + RETRY < PATIENT => {
+                    (Fail::Lost, RETRY)
                 }
+                Ok(None) => break Err(Fail::Busy),
+                Err(e) => break Err(e),
+            };
+            std::thread::sleep(rest);
+            if self.with(|c| c.settled(n) == Some(false)) != Some(false) {
+                break Err(got);
             }
-            match listen(&wav) {
-                Ok(None) => continue,
-                Ok(Some(t)) => got = Ok(t),
-                Err(e) => got = Err(e),
-            }
-            break;
-        }
-        let Some(fails) = self.with(|c| c.got(n, got.as_deref().ok())) else {
-            return Said::Drop;
         };
+        let lost = matches!(got, Err(Fail::Lost));
+        if self.with(|c| c.got(n, got.as_deref().ok(), lost)).is_none() {
+            return Said::Drop;
+        }
         loop {
             match self.with(|c| c.settled(n)) {
                 Some(Some(true)) => break,
@@ -994,17 +1031,22 @@ impl Live {
                 Some(Some(false)) | None => return Said::Drop,
             }
         }
+        // 只憑兩個字猜是她的：照算一次停錯，但那段多大聲不當成她漏回來的學
+        let mut sure = true;
         let out = match got {
             // 真的講了一段卻聽不出字：要說，不然看起來像她不理人。咳一聲、碰到桌子不說
             Ok(t) if t.trim().is_empty() && sounding(&pcm) >= SPOKE => Said::Error {
                 why: UNCLEAR.to_owned(),
                 login: false,
-                end: false,
             },
             Ok(t) if t.trim().is_empty() || made_up(&t) => Said::Again,
             // 她念完之後才講的，照著她的話說一遍也是他說的
             Ok(t) if over && echo(&t, hers) => {
                 self.with(|c| c.echoed(loudness(&pcm)));
+                Said::Again
+            }
+            Ok(t) if over && word_echo(&t, hers) => {
+                sure = false;
                 Said::Again
             }
             Ok(t) if common_chat::hold_only(&t) => Said::Hold,
@@ -1016,18 +1058,16 @@ impl Live {
                 Said::Error {
                     why: TOO_FAINT.to_owned(),
                     login: false,
-                    end: false,
                 }
             }
             Ok(t) => Said::Text(t.trim().to_owned()),
             Err(e) => Said::Error {
                 why: match &e {
                     Fail::Busy => "講得太快，這句沒聽到".to_owned(),
-                    Fail::Lost => "這句沒聽到，再說一次".to_owned(),
+                    Fail::Lost => LOST.to_owned(),
                     Fail::Login(w) | Fail::Other(w) => w.clone(),
                 },
                 login: matches!(e, Fail::Login(_)),
-                end: fails >= 2,
             },
         };
         let none = match &out {
@@ -1037,7 +1077,7 @@ impl Live {
         };
         self.with(|c| {
             if from == From::Over && !matches!(out, Said::Error { .. }) {
-                c.leak.judged(out == Said::Again);
+                c.leak.judged(sure && out == Said::Again);
             }
             if from == From::Quiet && matches!(out, Said::Text(_)) {
                 c.spoken(loudest(&pcm));
@@ -1159,6 +1199,29 @@ pub fn echo(said: &str, hers: &str) -> bool {
     !his && a.len() >= 2 && a.iter().filter(|p| b.contains(p)).count() * 5 >= a.len() * 3
 }
 
+/// 反對、叫停、催她、應聲的兩個字，不是東西的名字；「不…」「停…」這類看第一個字就知道
+const REPLIES: &[&str] = &[
+    "夠了", "繼續", "下一", "上一", "可以", "是的", "是啊", "安靜", "閉嘴", "結束", "取消", "錯了",
+    "懂了", "知道", "什麼", "怎麼", "為何", "重來", "再來", "再講", "再說", "快點", "慢點", "跳過",
+    "暫停", "謝謝",
+];
+
+/// 只聽到兩個字、她這兩句裡正好有（「輸入。」）：[`echo`] 說太短不猜的這種。
+/// 她在問的時候不算：他多半是在回答；照她的詞來問的、「等等」「不是」這類回她的話也不算，
+/// 寧可多送一句，不要把他的話默默丟掉
+fn word_echo(said: &str, hers: &str) -> bool {
+    let word: String = letters(said).collect();
+    let asks = |s: &str| s.contains(['？', '?']);
+    word.chars().count() == 2
+        && !word.is_ascii()
+        && !asks(said)
+        && !asks(hers)
+        && !common_chat::hold_only(said)
+        && !word.starts_with(['不', '別', '沒', '停', '太', '好', '對'])
+        && !REPLIES.contains(&word.as_str())
+        && letters(hers).collect::<String>().contains(&word)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1205,7 +1268,7 @@ mod tests {
         assert!(c.take(1).is_none(), "拿走就不留");
         assert!(run(&mut c, &sound(&[(0.5, 0.0)]), QUIET).is_empty());
         assert_eq!(c.settled(1), Some(true));
-        assert_eq!(c.got(1, Some("這是什麼")), 0);
+        c.got(1, Some("這是什麼"), false);
         c.close(1);
         assert!(!c.talking());
     }
@@ -1218,15 +1281,17 @@ mod tests {
         assert_eq!(kinds(&e), [Event::Talk, Event::Send(1), Event::Send(2)]);
         assert_eq!((c.settled(1), c.settled(2)), (Some(false), Some(true)));
         assert!(c.take(2).unwrap().len() > 16_000 * 5 / 2, "從頭整句");
-        assert_eq!(c.got(1, None), 0, "作廢的失敗不算");
-        assert_eq!(c.got(2, None), 1);
+        c.got(1, None, true);
+        assert!(!c.lost, "作廢的失敗不算");
+        c.got(2, None, true);
+        assert!(c.lost);
     }
 
     #[test]
     fn 停在連接詞上就多等一下() {
         let mut c = Chat::new(true);
         run(&mut c, &sound(&[(1.0, 0.0), (1.0, 0.3), (0.5, 0.0)]), QUIET);
-        c.got(1, Some("我想問計數器，然後…"));
+        c.got(1, Some("我想問計數器，然後…"), false);
         run(&mut c, &sound(&[(0.8, 0.0)]), QUIET);
         assert_eq!(c.settled(1), None, "1.3 秒還在等");
         run(&mut c, &sound(&[(0.7, 0.0)]), QUIET);
@@ -1283,10 +1348,10 @@ mod tests {
             live.say(n.unwrap(), "", |_| Ok(Some(" ".to_owned())))
         };
         for amp in [0.05, 0.3] {
-            let Said::Error { why, login, end } = said(3.0, amp) else {
+            let Said::Error { why, login } = said(3.0, amp) else {
                 panic!("{amp}：講了 3 秒什麼都沒說");
             };
-            assert_eq!((why.as_str(), login, end), (UNCLEAR, false, false));
+            assert_eq!((why.as_str(), login), (UNCLEAR, false));
         }
         assert_eq!(said(0.4, 0.3), Said::Again);
     }
@@ -1303,6 +1368,67 @@ mod tests {
         live.say(n, "計數器加一", |_| Ok(Some(words.to_owned())))
     }
 
+    /// #1311：聽寫斷了十幾秒，整段聊天被自己關掉
+    #[test]
+    fn 聽寫一時沒接上_同一句自己再試_一直不行也不結束() {
+        let live = Live::open(true, &Slips::default());
+        let say = |down: u32| {
+            let mut n = None;
+            for b in sound(&[(1.2, 0.0), (1.0, 0.3), (1.2, 0.0)]).chunks(1600) {
+                let h = live.hear(b, Hers::Quiet).expect("聊天自己結束了");
+                if let Some(Event::Send(k)) = h.event {
+                    n = Some(k);
+                }
+            }
+            let tries = std::cell::Cell::new(0);
+            let said = live.say(n.unwrap(), "", |_| {
+                tries.set(tries.get() + 1);
+                if tries.get() <= down {
+                    return Err(Fail::Lost);
+                }
+                Ok(Some("這個怎麼做".to_owned()))
+            });
+            (said, tries.get())
+        };
+        let ok = || Said::Text("這個怎麼做".into());
+        let lost = || Said::Error {
+            why: LOST.into(),
+            login: false,
+        };
+        assert_eq!(say(2), (ok(), 3), "他不用再說一次");
+        let t = Instant::now();
+        let (said, tries) = say(u32::MAX);
+        assert_eq!(said, lost());
+        assert!(
+            (8..=12).contains(&tries) && t.elapsed() <= PATIENT,
+            "{tries}"
+        );
+        // 還是不行：馬上說，她不會每次都停著等
+        for _ in 0..4 {
+            assert_eq!(say(u32::MAX), (lost(), 1));
+        }
+        assert_eq!(say(0), (ok(), 1), "好了就接著聽得到");
+        assert_eq!(say(2), (ok(), 3));
+    }
+
+    #[test]
+    fn 再試的時候按了結束_不再送() {
+        let live = Live::open(true, &Slips::default());
+        let mut n = None;
+        for b in sound(&[(1.2, 0.0), (1.0, 0.3), (1.2, 0.0)]).chunks(1600) {
+            if let Some(Event::Send(k)) = live.hear(b, Hers::Quiet).unwrap().event {
+                n = Some(k);
+            }
+        }
+        let tries = std::cell::Cell::new(0);
+        let said = live.say(n.unwrap(), "", |_| {
+            tries.set(tries.get() + 1);
+            live.end();
+            Err(Fail::Lost)
+        });
+        assert_eq!((said, tries.get()), (Said::Drop, 1));
+    }
+
     /// 他平常這麼大聲講過一句
     fn usual(amp: f32) -> Live {
         let live = Live::open(true, &Slips::default());
@@ -1312,7 +1438,7 @@ mod tests {
     }
 
     fn too_faint(s: &Said) -> bool {
-        matches!(s, Said::Error { why, login: false, end: false } if why == TOO_FAINT)
+        matches!(s, Said::Error { why, login: false } if why == TOO_FAINT)
     }
 
     #[test]
@@ -1717,6 +1843,27 @@ mod tests {
         assert_eq!(slips.note(), Some(stay::DEAFENED));
         let new = Live::open(true, &Slips::default());
         assert!(once(&new, false, "好了沒").1, "下一次聊天是新的");
+    }
+
+    // mutation：again 不看 stall → 真的壞掉的也一直重試；stalled 不記試過了 → 每次重開都再試
+    #[test]
+    fn 回音消除沒啟動_下次再試一次_停錯的照算() {
+        let slips = Slips::default();
+        slips.wrong();
+        let before = slips.get().wrong.len();
+        slips.stalled();
+        assert!(slips.for_good() && slips.note().is_none());
+        slips.again();
+        assert!(!slips.for_good());
+        assert_eq!(slips.get().wrong.len(), before, "停錯的不歸零");
+        slips.stalled();
+        slips.again();
+        assert!(slips.for_good(), "第二次就不再試");
+
+        let slips = Slips::default();
+        slips.broke();
+        slips.again();
+        assert!(slips.for_good(), "真的壞掉的不試");
     }
 
     // mutation：right 把 broken 也清掉 → 沒有回音消除還邊念邊聽
@@ -2440,6 +2587,46 @@ mod tests {
         assert!(!echo("計數器？", hers), "拿她的詞來問");
         assert!(made_up("謝謝觀看！"));
         assert!(!made_up("謝謝"));
+    }
+
+    /// 站長 12/28 02:11 的「輸入。」：她在講輸入，漏回來 0.6 秒，被當成他問的
+    #[test]
+    fn 只有兩個字_她剛好在講就是她的() {
+        let hers = "剛剛那個 NAND 有兩個輸入，叫 A 和 B。等等再看輸出。";
+        assert!(word_echo("輸入。", hers));
+        assert!(!word_echo("不對。", hers), "她沒講過");
+        assert!(!word_echo("輸入？", hers), "拿她的詞來問");
+        assert!(!word_echo("等等", hers), "要她停的一定停");
+        assert!(!word_echo("入", hers), "一個字不猜");
+        assert!(!word_echo("OK", "這樣就 OK 了。"), "英文的不猜");
+        for t in [
+            "不要", "不是", "不對", "好了", "夠了", "停止", "停下", "繼續", "下一", "太快", "可以",
+            "對啊", "閉嘴", "不懂", "安靜", "別講",
+        ] {
+            let hers = format!("我剛剛說{t}那一段，接著看圖。");
+            assert!(!word_echo(&format!("{t}。"), &hers), "{t}：回她的話要照送");
+        }
+        let asks = "這一點是輸入，還是輸出？";
+        assert!(!word_echo("輸入。", asks), "他在回答");
+
+        // 她念的是「計數器加一」
+        let live = Live::new(true);
+        let hear = |hers, amp, text| speak(&live, hers, 0.6, amp, text);
+        assert_eq!(hear(Hers::Speaking, 0.2, "加一。"), Said::Again);
+        // 停下來前那幾格多大聲：整句都是她的才當成她漏回來的學，只憑兩個字猜的不學
+        let learned = |text: &str| {
+            let live = Live::new(true);
+            live.with(|c| c.leak.held = vec![0.2; 5].into());
+            live.with(|c| c.leak.fresh = vec![0.2; 5].into());
+            let said = speak(&live, Hers::Speaking, 0.6, 0.2, text);
+            assert_eq!(said, Said::Again);
+            live.with(|c| c.leak.seen.len())
+        };
+        assert_eq!(learned("加一。"), Some(0), "可能是他");
+        assert_ne!(learned("計數器加一"), Some(0));
+        let text = |t: &str| Said::Text(t.into());
+        assert_eq!(hear(Hers::Speaking, 0.2, "不對。"), text("不對。"));
+        assert_eq!(hear(Hers::Quiet, 0.2, "加一。"), text("加一。"));
     }
 
     #[test]

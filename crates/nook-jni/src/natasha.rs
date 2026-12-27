@@ -12,6 +12,7 @@ use jni::JNIEnv;
 use nook_core::api::{ApiError, Client};
 use nook_core::avatar_file;
 use nook_core::ear::Ear;
+use nook_core::handoff::{Card, Press, DO, NO};
 use nook_core::lesson::Figure;
 use nook_core::natasha::{
     self, BookAt, HearAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
@@ -39,8 +40,94 @@ fn speech() -> MutexGuard<'static, Option<Speech>> {
     SPEECH.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 登出、換人：切句和念到一半的都丟掉，一直聊也結束
+/// 每一串談好的草稿（#1303）；一般那串是空字串
+static CARDS: Mutex<Option<HashMap<String, Card>>> = Mutex::new(None);
+/// 他按了、還沒送出去的：按完馬上換到別串再按，兩下都要送
+static PRESSED: Mutex<Vec<(String, Press)>> = Mutex::new(Vec::new());
+
+fn card<T>(topic: &str, f: impl FnOnce(&mut Card) -> T) -> T {
+    let mut g = CARDS.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_default().entry(topic.into()).or_default())
+}
+
+/// 那一串的卡：`{"view":[`nook_core::handoff::View`]|null,"do","no","again":幾毫秒後再問|null,"go":有一下要送}`。
+/// op：空的只看；flip（id 是哪一樣）、more、read、back；make、no 是他按了（id 是畫面上那份的 seen），
+/// go 是 true 就叫 [`card_send`]
+pub fn card_do(topic: &str, op: &str, id: &str) -> Value {
+    card(topic, |c| {
+        match op {
+            "flip" => c.flip(id),
+            "more" => c.show_all(),
+            "read" => c.read(true),
+            "back" => c.read(false),
+            _ => {}
+        }
+        let press = match op {
+            "make" => c.press(true, id),
+            "no" => c.press(false, id),
+            _ => None,
+        };
+        let go = press.is_some();
+        if let Some(p) = press {
+            (PRESSED.lock().unwrap_or_else(|e| e.into_inner())).push((topic.into(), p));
+        }
+        json!({ "view": c.view(), "do": DO, "no": NO, "again": c.again().map(|d| d.as_millis() as u64), "go": go })
+    })
+}
+
+/// 送他剛按的那一下；沒成的原因寫在卡上，金鑰沒了才回錯誤
+pub fn card_send() -> Value {
+    let (topic, p) = {
+        let mut g = PRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_empty() {
+            return json!({});
+        }
+        g.remove(0)
+    };
+    let got = api().and_then(|a| Ok((a.press_draft(&p)?, a)));
+    match got {
+        // 送的時候登出、換人了：不把上一個人的放回去
+        Ok((_, a)) if !api().is_ok_and(|b| b.same_login(&a)) => json!({}),
+        Ok((d, _)) => {
+            card(&topic, |c| c.pressed(Ok(d)));
+            json!({})
+        }
+        Err(e @ ApiError::Unauthorized) => api_err(e),
+        Err(e) => {
+            card(&topic, |c| c.pressed(Err(e.to_string())));
+            json!({})
+        }
+    }
+}
+
+/// 等開任務、等結果時再拿一次那一串；做到哪變了才帶 `lines`（多了結果那一行）
+pub fn card_poll(topic: &str) -> Value {
+    let turn = card(topic, |c| c.turn());
+    let t = Some(topic).filter(|t| !t.is_empty());
+    match api().and_then(|a| Ok((a.chat_again(t)?, a))) {
+        Ok((_, a)) if !api().is_ok_and(|b| b.same_login(&a)) => json!({}),
+        Ok((c, a)) => {
+            if card(topic, |k| k.take(c.draft, turn)) {
+                json!({ "lines": shown(&a, &c.chat) })
+            } else {
+                json!({})
+            }
+        }
+        Err(e @ ApiError::Unauthorized) => api_err(e),
+        // 不是他按的：拿不到就等下一次
+        Err(_) => json!({}),
+    }
+}
+
+/// 草稿和按了還沒送的是上一個帳號的：不留
+pub fn drop_cards() {
+    *CARDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    PRESSED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// 登出、換人：切句和念到一半的都丟掉，一直聊也結束，草稿清掉
 pub fn forget() {
+    drop_cards();
     crate::chat::over();
     nook_core::chat::forget();
     hush();
@@ -362,13 +449,18 @@ pub fn chat(here: &str) -> Value {
     let here: Value = serde_json::from_str(here).unwrap_or(Value::Null);
     let t = seeing_of(&here, false).fit().topic();
     set_topic(t.clone());
+    let key = t.as_deref().unwrap_or_default();
+    let turn = card(key, |c| c.turn());
     match api().and_then(|a| Ok((a.chat(t.as_deref())?, a))) {
-        Ok((c, a)) => json!({
-            "lines": shown(&a, &c.chat),
-            "job": c.live.and_then(|l| l.job),
-            "label": label(t.as_deref()),
-            "topic": t,
-        }),
+        Ok((c, a)) => {
+            card(key, |k| k.take(c.draft, turn));
+            json!({
+                "lines": shown(&a, &c.chat),
+                "job": c.live.and_then(|l| l.job),
+                "label": label(t.as_deref()),
+                "topic": t,
+            })
+        }
         Err(e) => api_err(e),
     }
 }
@@ -462,8 +554,12 @@ pub fn finish(job: i64) -> Value {
         Ok(l) => l.partial,
         Err(e) => return api_err(e),
     };
-    match api.chat(now_topic().as_deref()) {
+    let topic = now_topic();
+    let key = topic.as_deref().unwrap_or_default();
+    let turn = card(key, |c| c.turn());
+    match api.chat(topic.as_deref()) {
         Ok(c) => {
+            card(key, |k| k.take(c.draft, turn));
             let last = natasha::last_said(&c.chat).filter(|l| l.hers());
             let say =
                 last.map_or_else(|| feed(&tail, &[], true), |l| feed(&l.body, &l.moods, true));
@@ -630,6 +726,40 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaTopic<'l>(
     here: JString<'l>,
 ) -> jstring {
     call(env, |env| Ok(text(topic(&string(env, &here)?))))
+}
+
+/// 談好的草稿那張卡，見 [`card_do`]
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaCard<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    topic: JString<'l>,
+    op: JString<'l>,
+    id: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let (t, op) = (string(env, &topic)?, string(env, &op)?);
+        Ok(text(card_do(&t, &op, &string(env, &id)?)))
+    })
+}
+
+/// 送他剛按的那一下（會連線）
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaCardSend<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(card_send())))
+}
+
+/// 再問一次做到哪了（會連線）
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaCardPoll<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    topic: JString<'l>,
+) -> jstring {
+    call(env, |env| Ok(text(card_poll(&string(env, &topic)?))))
 }
 
 /// 這一串還沒說過話時列的幾句；`topic` 空的是一般那串
@@ -1004,6 +1134,118 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::time::Duration;
+
+    /// 登出：草稿卡、按了還沒送出去的那一下都清掉，下一個人看不到也送不出去
+    #[test]
+    fn 登出時草稿卡清掉() {
+        let _g = crate::test_global();
+        let d = json!({"id": "d7", "rev": 2, "title": "一件事", "state": "open", "can_press": true, "attach": []});
+        card("", |c| c.take(serde_json::from_value(d).unwrap(), 0));
+        let v = card_do("", "", "");
+        assert_eq!(v["view"]["title"], "一件事");
+        let seen = v["view"]["seen"].as_str().unwrap();
+        assert_eq!(card_do("", "make", seen)["go"], true);
+        assert_eq!(card_do("", "make", seen)["go"], false, "連按兩次只送一次");
+        forget();
+        assert_eq!(card_do("", "", "")["view"], Value::Null);
+        assert_eq!(card_send(), json!({}));
+        assert!(PRESSED.lock().unwrap().is_empty());
+        forget();
+    }
+
+    fn put_card(topic: &str, title: &str) -> String {
+        let d = json!({"id": "d7", "rev": 2, "title": title, "state": "open", "can_press": true, "attach": []});
+        card(topic, |c| c.take(serde_json::from_value(d).unwrap(), 0));
+        let v = card_do(topic, "", "");
+        v["view"]["seen"].as_str().unwrap().to_owned()
+    }
+
+    /// 按完馬上換到別串再按：兩下都送，不會有一張停在「送出中」
+    #[test]
+    fn 兩串各按一下都送得出去() {
+        let _g = crate::test_global();
+        forget();
+        for t in ["", "wiki:a"] {
+            let seen = put_card(t, "一件事");
+            assert_eq!(card_do(t, "make", &seen)["go"], true);
+        }
+        let sent = PRESSED.lock().unwrap().clone();
+        assert_eq!(
+            sent.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
+            ["", "wiki:a"]
+        );
+        forget();
+    }
+
+    /// 定時重問做到哪：不能帶 live（後端會當成他剛打開對話，叫醒她）
+    // mutation：card_poll 改叫 chat() → 紅
+    #[test]
+    fn 定時重問的那次不帶_live() {
+        let _g = crate::test_global();
+        forget();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut s, _) = l.accept().unwrap();
+            let mut buf = [0; 8192];
+            let n = s.read(&mut buf).unwrap();
+            let body = r#"{"chat":[],"draft":null}"#;
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            head.lines().next().unwrap_or_default().to_owned()
+        });
+        crate::set_token(&site, Some("a".into())).unwrap();
+        card_poll("");
+        let asked = h.join().unwrap();
+        assert!(
+            asked.contains("draft") && !asked.contains("live"),
+            "{asked}"
+        );
+        crate::set_token("", None).unwrap();
+        forget();
+    }
+
+    /// 按了還沒回就換帳號：上一個人的草稿、晚回來的結果都不出現在新的人那邊
+    #[test]
+    fn 按了還沒回就換人_不放回來() {
+        let _g = crate::test_global();
+        forget();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", l.local_addr().unwrap());
+        let (at, body) = (
+            site.clone(),
+            json!({"draft": {"id": "d7", "rev": 2, "title": "上一個人的", "state": "pressed", "attach": []}})
+                .to_string(),
+        );
+        let h = std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut s, _) = l.accept().unwrap();
+            let (mut req, mut buf) = (Vec::new(), [0; 8192]);
+            while !req.ends_with(b"}") && !req.ends_with(b"}\r\n0\r\n\r\n") {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "{}", String::from_utf8_lossy(&req));
+                req.extend_from_slice(&buf[..n]);
+            }
+            crate::set_token(&at, Some("b".into())).unwrap();
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        crate::set_token(&site, Some("a".into())).unwrap();
+        let seen = put_card("", "上一個人的");
+        assert_eq!(card_do("", "make", &seen)["go"], true);
+        assert_eq!(card_send(), json!({}));
+        h.join().unwrap();
+        assert_eq!(card_do("", "", "")["view"], Value::Null);
+        crate::set_token(&site, None).unwrap();
+    }
 
     /// 給幾段聲音，之後就卡住不動（後端卡住、網路斷在半路）
     struct Stuck(Vec<Vec<u8>>);

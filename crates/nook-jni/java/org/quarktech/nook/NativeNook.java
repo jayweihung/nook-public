@@ -478,6 +478,13 @@ public final class NativeNook {
     public static native String natashaChat(String here);
     /** 字幕框要找的那則不在拿回來的對話裡（#1211）：topic（空的是一般那串）那一串 id 前後那段，舊的在前：{"lines":[…]}（那則不在這串是空的）或 {"error","login"}。會連網 */
     public static native String natashaAround(String topic, long id);
+    /** 談好的草稿那張卡（#1303），不連網：{"view":照著畫|null,"do","no":兩顆鈕的字,"again":幾毫秒後叫 natashaCardPoll|null,"go"}。
+     *  op 空的只看；flip（id 是哪一樣）、more、read、back；make、no 是他按了（id 是 view.seen），go 是 true 就叫 natashaCardSend */
+    public static native String natashaCard(String topic, String op, String id);
+    /** 送他剛按的那一下：{} 或錯誤（要重新登入）；沒成的原因在卡上 */
+    public static native String natashaCardSend();
+    /** 再問一次做到哪：變了才有 {"lines"} */
+    public static native String natashaCardPoll(String topic);
     /** 這一串還沒說過話時列的幾句 ["…"]；topic 空的是一般那串 */
     public static native String natashaStarters(String topic);
     /** 這一頁（natHere 那份）歸哪一串對話，不連網：{"topic":鍵|null,"label"}（#870） */

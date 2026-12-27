@@ -540,7 +540,7 @@ mod tests {
         // 講了一秒卻沒聽出字：要說，不能默默不理他
         let v = listen(id, n, "", None);
         assert!(
-            matches!(&v, Said::Error { why, end: false, .. } if why == nook_core::chat::UNCLEAR),
+            matches!(&v, Said::Error { why, .. } if why == nook_core::chat::UNCLEAR),
             "{v:?}"
         );
         end();
@@ -548,27 +548,33 @@ mod tests {
     }
 
     #[test]
-    fn 結束登出後回來的不交出去_連續失敗就不聊了() {
+    fn 結束登出後回來的不交出去_聽寫沒接上自己再試_不結束() {
         let _g = test_global();
         server(&[
             (503, "{}"),
+            (
+                503,
+                r#"{"detail":{"reason":"asr_down","message":"聽寫暫時沒開"}}"#,
+            ),
+            (200, r#"{"text":"這是什麼"}"#),
+            (429, r#"{"detail":"太常講"}"#),
             (429, r#"{"detail":"太常講"}"#),
             (200, r#"{"text":"晚到的"}"#),
         ]);
         let id = start(false);
         let n = speak(id, 1.0, 1.0).unwrap();
-        let v = listen(id, n, "", None);
-        assert!(matches!(v, Said::Error { end: false, .. }), "{v:?}");
+        assert_eq!(listen(id, n, "", None), Said::Text("這是什麼".into()));
         assert_eq!(crate::natasha::interrupt(None), None);
         assert!(
             hear(id, &[0; 640], 0) >= 0,
             "問新的一句會先打斷上一輪，聊天要接著"
         );
-        let n = speak(id, 1.0, 1.0).unwrap();
-        assert!(matches!(
-            listen(id, n, "", None),
-            Said::Error { end: true, .. }
-        ));
+        for _ in 0..2 {
+            let n = speak(id, 1.0, 1.0).unwrap();
+            let v = listen(id, n, "", None);
+            assert!(matches!(v, Said::Error { login: false, .. }), "{v:?}");
+            assert!(hear(id, &[0; 640], 0) >= 0, "沒聽成不結束聊天");
+        }
         // 還不知道講完沒就結束：聽寫回來了也不交
         let n = speak(id, 1.0, 0.45).unwrap();
         let late = std::thread::spawn(move || listen(id, n, "", None));

@@ -574,6 +574,7 @@ impl Root {
         if !cannot.is_empty()
             && (self.chat_with(w)).is_some_and(|c| c.why.as_deref() != Some(cannot.as_str()))
         {
+            self.chat_log(w, &cannot);
             self.chat_deaf(w, cannot);
         }
     }

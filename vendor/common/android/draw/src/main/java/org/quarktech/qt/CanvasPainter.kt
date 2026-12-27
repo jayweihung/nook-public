@@ -99,6 +99,8 @@ class CanvasPainter(private val dpr: Float, private val onLw: (Float) -> Unit = 
             strokeWidth = width
             pathEffect = if (dash.isEmpty()) null else DashPathEffect(if (dash.size % 2 == 1) dash + dash else dash, 0f)
             strokeCap = when (cap) { 1 -> Paint.Cap.ROUND; 2 -> Paint.Cap.SQUARE; else -> Paint.Cap.BUTT }
+            // 圓頭的（手寫板的筆劃）轉角也圓
+            strokeJoin = if (cap == 1) Paint.Join.ROUND else Paint.Join.MITER
         }
         override fun stroke(argb: Int, width: Float, dash: FloatArray, cap: Int) {
             if (skip) return

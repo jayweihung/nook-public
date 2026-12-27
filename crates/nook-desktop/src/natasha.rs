@@ -52,6 +52,7 @@ use crate::voice::{self, Ears, Mic, Recorder, Speaker, Talk};
 use crate::{askpick, late, ui, Root, Section};
 
 mod chat;
+mod handoff;
 mod stops;
 #[cfg(debug_assertions)]
 mod trace;
@@ -164,6 +165,9 @@ pub struct Natasha {
     wait: bool,
     /// 對話串裡附過的圖。剛送出、還沒拿到後端 id 的用負的暫時編號
     pictures: HashMap<i64, Seen>,
+    /// 每一串談好、等他按的那張草稿（#1303），和上次去問有沒有開好的時候
+    cards: HashMap<Option<String>, nook_core::handoff::Card>,
+    card_asked: Option<Instant>,
     /// 她回答裡的圖（#778）
     pub(crate) figs: Figs,
     /// 使用者放行給她看的那一個本機檔（換檔、關 App 就要再按）
@@ -246,6 +250,7 @@ impl Natasha {
             || self.fitting > 0
             || !self.unsent.is_empty()
             || self.unsaid.is_some()
+            || self.cards.values().any(nook_core::handoff::Card::half)
     }
 
     /// 先不換段：她在回、在送、在錄、在聽寫、在整理重點（那一輪屬於原本那段）
@@ -861,6 +866,7 @@ impl Root {
         n.note = Some(LOADING.into());
         n.loads += 1;
         let (loads, topic) = (n.loads, n.lines.topic().map(str::to_owned));
+        let turn = n.card_turn(&topic);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (a, t) = (api.clone(), topic.clone());
@@ -886,6 +892,7 @@ impl Root {
                     return;
                 };
                 r.natasha_lines(topic.as_deref(), c.chat);
+                r.natasha.card_take(&topic, c.draft, turn);
                 r.natasha.scroll.scroll_to_bottom();
                 r.natasha_goto_again(cx);
                 // 上次問到一半（App 關掉時她還在寫）：接著等
@@ -906,6 +913,7 @@ impl Root {
             return;
         };
         self.natasha.older_busy += 1;
+        let turn = self.natasha.card_turn(&topic);
         cx.spawn(async move |this, cx| {
             let (a, t) = (api.clone(), topic.clone());
             let got = cx
@@ -916,6 +924,7 @@ impl Root {
                 r.natasha.older_busy = r.natasha.older_busy.saturating_sub(1);
                 if let (Ok(c), true) = (got, r.same_api(&api)) {
                     r.natasha.lines.older(topic.as_deref(), c.chat);
+                    r.natasha.card_take(&topic, c.draft, turn);
                     cx.notify();
                 }
                 r.natasha_goto_again(cx);
@@ -1441,7 +1450,8 @@ impl Root {
             .lines()
             .iter()
             .flat_map(|l| &l.pictures)
-            .map(|p| p.id))
+            .map(|p| p.id)
+            .chain(n.card().into_iter().flat_map(|c| c.images())))
         .filter(|id| !n.pictures.contains_key(id))
         .collect();
         if ids.is_empty() {
@@ -2218,6 +2228,7 @@ impl Root {
         };
         let n = &mut self.natasha;
         let (seq, topic) = (n.seq, n.job_topic.clone());
+        let turn = n.card_turn(&topic);
         n.closing = true;
         cx.spawn(async move |this, cx| {
             let (a, t) = (api.clone(), topic.clone());
@@ -2238,6 +2249,7 @@ impl Root {
                         let last = natasha::last_said(&c.chat).filter(|l| l.hers()).cloned();
                         let none = natasha::no_reply(&c.chat, &tail);
                         r.natasha_lines(topic.as_deref(), c.chat);
+                        r.natasha.card_take(&topic, c.draft, turn);
                         r.natasha.lines.spoke(now_secs());
                         // 剛問的那句在字幕上做記號（#1211）：開著影音才拿
                         r.media_asked(cx);
@@ -2491,6 +2503,7 @@ impl Root {
         }
         // 念完了、切回來了：排著的下一輪接著跟，還沒送的接著送
         if !kept {
+            self.card_poll(cx);
             self.natasha_next(cx);
             self.natasha_post(cx);
         }
@@ -2682,6 +2695,10 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let card = self.natasha.card().and_then(|c| c.view());
+        if let Some(doc) = card.as_ref().and_then(|v| v.reading.as_ref()) {
+            return self.card_reading(doc, t, cx);
+        }
         let me = cx.entity().downgrade();
         // 她以前的回答下面一顆「再念一次」（開著念稿、她沒在回的時候）
         let can_replay = self.natasha.speaker.is_some()
@@ -2950,6 +2967,7 @@ impl Root {
                     .child(l.clone()),
             );
         }
+        list = list.children(card.map(|v| self.draft_view(v, t, cx)));
         let below = n.scroll.max_offset().y + n.scroll.offset().y;
         let newest = (n.away && below > px(24.)).then(|| {
             div()

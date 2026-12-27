@@ -129,8 +129,12 @@ impl Carry {
         true
     }
 
-    /// 上傳好了：`rev` 是 [`crate::Export::revision`]。同一塊板先送的晚回來，不蓋掉比較新的
+    /// 上傳好了：`rev` 是 [`crate::Export::revision`]。同一塊板先送的晚回來，不蓋掉比較新的；
+    /// 又用了同一張不重新算 24 小時
     pub fn went(&mut self, rev: u64, id: i64, now_ms: u64) {
+        if self.sent.is_some_and(|(r, i, _)| (r, i) == (rev, id)) {
+            return;
+        }
         if self
             .sent
             .is_none_or(|(r, ..)| !same_board(r, rev) || r <= rev)
@@ -196,7 +200,12 @@ mod tests {
         assert_eq!(first.same, None);
         c.went(first.revision, 7, 1000);
         assert_eq!(same(&c, &p, 2000), Some(7));
-        assert_eq!(same(&c, &p, 1000 + KEEP_MS), None, "那張可能清掉了");
+        c.went(first.revision, 7, 5000);
+        assert_eq!(
+            same(&c, &p, 1000 + KEEP_MS),
+            None,
+            "從上傳那時算，那張可能清掉了"
+        );
         write(&mut p);
         assert_eq!(same(&c, &p, 2000), None, "又寫了");
         c.went(p.revision(), 9, 3000);

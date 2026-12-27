@@ -8,7 +8,6 @@ use crate::live::{Event, Heard, Hers, Said};
 
 pub const IDLE: &str = "一陣子沒聽到你說話，先結束了";
 pub const FULL: &str = "聊滿 30 分鐘了，要接著聊再按一次";
-pub const DEAF: &str = "連續聽不到，先結束了，可以打字";
 /// 切走、鎖屏、看不到「在聽」那一列
 pub const AWAY: &str = "離開畫面，先結束聊天了";
 
@@ -84,7 +83,6 @@ impl Turns {
             Said::Error {
                 why, login: true, ..
             } => return vec![Act::End(why)],
-            Said::Error { end: true, .. } => return vec![Act::End(DEAF.into())],
             Said::Error { why, .. } => out.push(Act::Note(why)),
             Said::Text(t) => {
                 self.next();
@@ -351,21 +349,23 @@ mod tests {
     }
 
     #[test]
-    fn it_ends_when_nothing_can_be_heard() {
-        let bad = |login, end| Said::Error {
+    fn 聽寫沒接上不結束_登入失效才結束() {
+        let bad = |login| Said::Error {
             why: "壞".into(),
             login,
-            end,
         };
         let mut t = Turns::default();
         t.on(Event::Talk);
         t.on(Event::Send(1));
+        // 聽寫一直沒接上也不結束（#1311）
         assert_eq!(
-            t.got(bad(false, false), false),
+            t.got(bad(false), false),
             [Act::Note("壞".into()), Act::GoOn]
         );
-        assert_eq!(t.got(bad(true, false), false), [Act::End("壞".into())]);
-        assert_eq!(t.got(bad(false, true), false), [Act::End(DEAF.into())]);
+        for _ in 0..5 {
+            assert_eq!(t.got(bad(false), false), [Act::Note("壞".into())]);
+        }
+        assert_eq!(t.got(bad(true), false), [Act::End("壞".into())]);
         assert_eq!(t.on(Event::Idle), Act::End(IDLE.into()));
         assert_eq!(t.on(Event::Full), Act::End(FULL.into()));
     }

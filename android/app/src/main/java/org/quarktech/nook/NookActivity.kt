@@ -476,6 +476,10 @@ class NookActivity : Activity() {
     private var recCancel = false
     private var natBox: EditText? = null
     private var natChat: LinearLayout? = null
+    /** 她整理好、等他按的那張（#1303） */
+    private val draft by lazy { DraftCard(this, pictures, { natTopic.orEmpty() }, { natJob < 0 && !natAsking && natTail == null && natReading() == null && natLoad == 2 }) { got -> if (got != null) { natLines = got; natOpens++; pictures.again(); natFigs.again() }; natFill() } }
+    /** 她那欄正蓋著全文 */
+    private val draftOpen get() = natChat.let { it != null && it !== cueChat && it.isShown } && draft.reading
     private var natScroll: ScrollView? = null
     private var natTalk: TextView? = null
     /** 她這次回答念的句子（念稿控制列：上一句、下一句、點一句跳過去）；插話、新問題清掉 */
@@ -502,6 +506,8 @@ class NookActivity : Activity() {
     private var natTouch = false
     /** 念稿列的句子是換串前那一串的：念完就收起來 */
     private var natStray = false
+    private var natFull = false // 對話那塊現在是草稿的全文
+    private var natFullY = 0 // 看全文之前捲到哪
     /** 控制列上一次標的那句（念完後留在最後那句） */
     private var natAt = 0
     private var natBar: LinearLayout? = null
@@ -4008,7 +4014,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     /** 該停在哪：盡量到最下面，下面的字才不會被切掉，只有正在念的那句會被捲出去時才停在那句；重念以前的一則，那句不在畫面上才捲過去。
      *  排好、變高變矮（念稿列、提示、鍵盤）都重算；使用者自己捲走了不拉 */
     private fun natAim() {
-        if (natAway) return
+        if (natAway || natFull) return
         val sc = natScroll
         val m = natMarked ?: return natEnd()
         val (v, at) = natSpotAt ?: return
@@ -4065,8 +4071,14 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     private fun natFill() {
         natTalk?.text = talkLabel(); natGoIcon(); chatShow(); voiceFill()
         val c = natChat ?: return
+        draft.load()
         c.removeAllViews(); natRich.clear(); natMarked = null; natLive = null; natWait = null; natFigLast = null
         val here = c === cueChat
+        val full = !here && draft.reading
+        c.gravity = if (full) Gravity.TOP else Gravity.BOTTOM
+        if (full) { if (!natFull) natScroll?.run { natFullY = scrollY; scrollTo(0, 0) }; natFull = true; return draft.read(c) }
+        if (natFull) natScroll?.run { val y = natFullY; post { scrollTo(0, y) } } // 回草稿：回到剛剛按的那裡
+        natFull = false
         natHint = str(JSONObject(NativeNook.natashaTopic(natHere())), "hint")
         if (!here) c.addView(text("在聊：$natLabel", 12f, col(R.color.muted)).apply { setPadding(dp(14), dp(4), dp(14), dp(4)); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
         if (!here) natHint?.let { h -> c.addView(text(h, 12f, col(R.color.muted)).apply { setPadding(dp(14), 0, dp(14), dp(4)) }) }
@@ -4106,6 +4118,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         if (opening) c.addView(say("nat", natNote!!) { natLoad = 0; natOpen() })
         for (s in listOfNotNull(natLooking.takeIf { natTyped.isNotEmpty() }, natNote.takeIf { !opening })) c.addView(text(s, 13f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, dp(4)) })
         natUnsent?.let { (t, ctx, shots) -> c.addView(button("再送一次", false) { natLines?.let { a -> a.remove(a.length() - 1) }; if (natCue >= 0) natCueAsks--; natPut(t, ctx, shots = shots) }) }
+        if (!here && natLoad == 2) draft.draw(c)
         natKeep()
         // 第一次畫到要找的那則：捲到它上面留一段（看得到前文），之後他自己捲不拉回來
         val v = gotoView
@@ -4309,13 +4322,14 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
 
     // ---- 返回：報告、閱讀器、我的劃線退一層（Android 13 起走預覽式返回）；其他時候交給系統（回桌面） ----
 
-    private fun canBack() = words.canBack() || (tab == 2 && wikiCanBack()) || (tab == 3 && hot.canBack()) || (tab == 6 && classroom.lesson.shown) || (tab == Chip.TAB && chip.shown) || (tab == Llm.TAB && llm.shown) || reading != null || ((mine != null || library.shown || wikiSrc.kind != null) && tab == 0) || (ep != null && tab == 1) || natBack || natW > 0 || natSheet
+    private fun canBack() = draftOpen || words.canBack() || (tab == 2 && wikiCanBack()) || (tab == 3 && hot.canBack()) || (tab == 6 && classroom.lesson.shown) || (tab == Chip.TAB && chip.shown) || (tab == Llm.TAB && llm.shown) || reading != null || ((mine != null || library.shown || wikiSrc.kind != null) && tab == 0) || (ep != null && tab == 1) || natBack || natW > 0 || natSheet
     /** 她那頁是從別頁過來的：返回、左上角的鈕回那一頁 */
     private val natBack get() = tab == 4 && reading == null && natW == 0 && natFrom != 4
 
     /** 返回一層：報告 → 報告清單、閱讀器 → 書庫、我的劃線、圖書館 → 書架、播放 → 影音清單、上課 → 教室 */
     private fun goBack() {
         when {
+            draftOpen -> draft.back()
             natSheet -> natHide() // 她浮在最上面，先收她
             words.canBack() -> words.back()
             tab == 2 && wikiCanBack() -> wikiBack()

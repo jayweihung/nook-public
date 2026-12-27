@@ -2966,14 +2966,11 @@ pub(crate) mod tests {
         assert!(
             matches!(c.listen(&[0; 64], &crate::natasha::HearAt::default()), Err(ApiError::Refused(503, w)) if w == WHY)
         );
-        // 一直聊的那句也要看得到原因，不是「這句沒聽到」
+        // 一直聊的那句會自己再試，不照這句結束
         let live = c
             .listen_live(&[0; 64], &crate::natasha::HearAt::default())
             .unwrap_err();
-        assert_eq!(
-            common_voice::Fail::from(live),
-            common_voice::Fail::Other(WHY.into())
-        );
+        assert_eq!(common_voice::Fail::from(live), common_voice::Fail::Lost);
         assert!(matches!(
             c.listen(&[0; 64], &crate::natasha::HearAt::default()),
             Err(ApiError::Http(503))

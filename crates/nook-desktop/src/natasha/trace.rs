@@ -53,6 +53,7 @@ impl Root {
                 self.natasha_open(cx);
                 self.natasha_tell(arg.to_owned(), false, By::Type, cx);
             }
+            "card" => self.card_do(arg, cx),
             // 他自己按開她那欄（上課、放大也是同一支）
             "open" => {
                 self.natasha_open = false;

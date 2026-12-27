@@ -602,6 +602,9 @@ pub struct Chat {
     /// 可以選的口音、語調和上次選的（#1259）；沒有這欄的後端是 None
     #[serde(default, deserialize_with = "crate::api::lenient_one")]
     voice: Option<Voices>,
+    /// 這一串裡談好、等他按的那張草稿（#1303）
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    pub draft: Option<crate::handoff::Draft>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -710,13 +713,20 @@ impl Live {
 impl Client {
     /// 對話串和還在寫的那一輪（`fields`：不必等後端把案件、報告整套算完）。`topic` 是 [`Seeing::topic`]：只拿那一串，None 是一般那串
     pub fn chat(&self, topic: Option<&str>) -> Result<Chat> {
-        let mut q = vec![("fields", "chat,live,voice".to_owned())];
+        let mut q = vec![("fields", "chat,live,voice,draft".to_owned())];
         q.extend(topic.map(|t| ("topic", t.to_owned())));
         let mut c: Chat = self.get_brisk("/knowledge/agents/chief", &q, 5)?;
         self.voice().load(c.voice.take());
         // 後端給的是她正在寫的那一輪，不分哪一串：別串的不接進來
         c.live = (c.live).filter(|l| l.topic.as_ref().is_none_or(|t| t.as_deref() == topic));
         Ok(c)
+    }
+
+    /// 等草稿開成任務、做完時隔一陣子再拿一次。不帶 `live`：網站看到它就當他剛打開對話，會叫她一直空等
+    pub fn chat_again(&self, topic: Option<&str>) -> Result<Chat> {
+        let mut q = vec![("fields", "chat,draft".to_owned())];
+        q.extend(topic.map(|t| ("topic", t.to_owned())));
+        self.get_brisk("/knowledge/agents/chief", &q, 5)
     }
 
     /// 他打開她、開始要說話了：先叫醒她，隔很久沒聊的第一句少等幾秒。不等結果，後端自己擋重複
@@ -748,7 +758,7 @@ impl Client {
         let topic = seeing.topic();
         // 回應掉了會自己再送：後端看到同一個 key 回第一次那份，不會多一句、也不打斷正在回的
         let key = uuid::Uuid::new_v4().to_string();
-        let mut body = serde_json::json!({ "text": text, "context": seeing, "key": key });
+        let mut body = serde_json::json!({ "text": text, "context": seeing, "key": key, "can": [crate::handoff::CAN] });
         if let Some(t) = topic {
             body["topic"] = t.into();
         }
@@ -1118,15 +1128,35 @@ mod tests {
                 .replace("%3a", ":")
         };
         assert!(
-            one(0).contains("/chief?fields=chat,live,voice "),
+            one(0).contains("/chief?fields=chat,live,voice,draft "),
             "{}",
             one(0)
         );
         assert!(
-            one(1).contains("/chief?fields=chat,live,voice&topic=wiki:a "),
+            one(1).contains("/chief?fields=chat,live,voice,draft&topic=wiki:a "),
             "{}",
             one(1)
         );
+    }
+
+    /// 定時重問不算他打開對話：帶了 live，任務做多久她就空等多久（#1303）
+    #[test]
+    fn 定時重問不帶_live() {
+        use crate::api::tests::{client, reply, serve_many};
+        let body = br#"{"chat":[],"draft":null}"#;
+        let (base, h) = serve_many(vec![reply("200 OK", "", body), reply("200 OK", "", body)]);
+        let c = client(&base);
+        c.chat_again(None).unwrap();
+        c.chat_again(Some("wiki:a")).unwrap();
+        let heads = h.join().unwrap();
+        for (head, want) in heads.iter().zip([
+            "/chief?fields=chat,draft ",
+            "/chief?fields=chat,draft&topic=wiki:a ",
+        ]) {
+            let one = head.lines().next().unwrap();
+            let one = one.replace("%2c", ",").replace("%3a", ":");
+            assert!(one.contains(want), "{one}");
+        }
     }
 
     /// 字幕框那則比最近拿回來的還早：帶 around 拿那則前後；接成一則的第二則也找得到；不在這串是空的

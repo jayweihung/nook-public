@@ -195,6 +195,7 @@ pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
         llm_code::forget();
         lesson::forget(); // 同一把再設一次（Activity 重建）時，上到一半的課留著
         natasha::drop_figures();
+        natasha::drop_cards();
         nook_core::chat::forget(); // 量過的回音也不留給下一個帳號（同電腦版 natasha_reset）
         words::forget();
     }

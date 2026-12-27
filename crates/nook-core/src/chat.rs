@@ -13,7 +13,10 @@ impl From<ApiError> for Fail {
     fn from(e: ApiError) -> Fail {
         match e {
             ApiError::Http(429) => Fail::Busy,
-            ApiError::Http(503) | ApiError::Network(_) => Fail::Lost,
+            // 後端換版、聽寫的那台沒接上：common 會拿同一句再試，不行才跟他說
+            ApiError::Http(500..=599) | ApiError::Refused(500..=599, _) | ApiError::Network(_) => {
+                Fail::Lost
+            }
             ApiError::Unauthorized => Fail::Login(e.to_string()),
             e => Fail::Other(e.to_string()),
         }

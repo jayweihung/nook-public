@@ -1,0 +1,14 @@
+[package]
+name = "common-pad-gpui"
+version = "0.1.0"
+description = "手寫板畫到 GPUI：滑鼠和筆、工具列、捲動（Nook、QuarkTech 電腦版共用）"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+common-pad = { path = "../pad" }
+common-chart = { path = "../chart" }
+common-chart-gpui = { path = "../chart-gpui" }
+# 跟 chart-gpui 同一版
+gpui-kit = "=1.1.0"

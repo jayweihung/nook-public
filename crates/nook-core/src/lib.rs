@@ -19,6 +19,7 @@ pub mod fsm;
 pub mod game;
 pub mod gds;
 pub mod hand;
+pub mod handoff;
 pub mod hot;
 pub mod items;
 pub mod journey;

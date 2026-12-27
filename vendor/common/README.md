@@ -8,6 +8,9 @@ qt-app 和 Nook 共用的程式（#764）。新的共用程式也放這裡；只
 | `crates/chart`（common-chart） | K 線、統計圖的算圖層，輸出 `Prim`；`tests/fixtures` 是答案檔 | qt-chart |
 | `crates/chart-gpui`（common-chart-gpui） | `Prim` 畫到 GPUI | qt-chart |
 | `crates/pad`（common-pad） | 手寫板（#1300）：筆劃、橡皮擦、退一筆、她圈和寫的、匯出給模型看的圖、LaTeX 排版（`tex`）；送出那一刻帶哪塊板、她寫回來放哪（`carry`）；不連網、不寫檔、不寫 log | nook-chart（`carry`：nook-app） |
+| `crates/pad-gpui`（common-pad-gpui） | 手寫板畫到 GPUI：滑鼠和筆、工具列（筆、橡皮擦、退一筆、清掉、這句帶不帶、收起）、捲動 | nook-app |
+| `crates/pad-jni`（common-pad-jni） | Android 的手寫板：每個對話一塊板、送出那一刻凍結的那幾份，給 `android/pad` 的 JNI；App 的 JNI 依賴它，登出要叫 `forget` | nook-app |
+| `android/pad` | 手寫板的 Android View：手指和筆、工具列、捲動；跟 `crates/pad-jni` 一起用 | nook-app |
 | `crates/chat`（common-chat） | 跟 Natasha 的對話：一輪怎麼跑、邊寫邊出字；不連網、沒有金鑰 | qt-app |
 | `crates/voice`（common-voice） | 跟 Natasha 用聲音聊：切句念稿、聽他講完了沒、開口就停、多久沒講話要暫停或結束（`stay`）、要不要自己開始聽（`open_mic`）；不連網、沒有金鑰 | qt-app |
 | `crates/voice-cpal`（common-voice-cpal） | 電腦版的念稿播放；麥克風（說話鍵、一直聊、她在念時減掉她的聲音 `echo`、別的 App 在不在用）要開 `mic`；連後端由 App 給函式 | qt-app |
@@ -39,7 +42,7 @@ qt-chart = { path = "../../vendor/common/crates/chart", package = "common-chart"
 2. 先推 common 的 `ci`（`git push ci HEAD:main`）：CI 的 Linux 機器跑排版、測試、clippy（管線 common，只測 main，結果在 CI/CD 頁）。
 3. 綠了，App 那邊把子模組指到這個 commit，再推 App 的 ci。
 
-`chart-gpui`、`avatar-gpui`（GPUI）和 `android/*` 在這裡的 CI 不編，由 qt-app、Nook 的 CI 編到。
+`chart-gpui`、`avatar-gpui`、`pad-gpui`（GPUI）和 `android/*` 在這裡的 CI 不編，由 qt-app、Nook 的 CI 編到。
 
 ## 來源
 
