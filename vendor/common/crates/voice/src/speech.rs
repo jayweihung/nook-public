@@ -357,6 +357,11 @@ pub fn chunks(s: &str) -> Vec<String> {
     out
 }
 
+/// 只有一個字（「好。」）
+fn one(s: &str) -> bool {
+    s.chars().filter(|c| c.is_alphanumeric()).count() == 1
+}
+
 /// 串流中的回覆一路切成可以念的句子：`feed` 每次給到目前為止的全文，回新寫完的句子；
 /// `done` 時連最後沒句號的那段也交出來。英文的 `.` 後面要有空白才算一句
 #[derive(Debug, Default)]
@@ -458,6 +463,10 @@ impl Speech {
                     && rest[start..i].chars().any(char::is_alphabetic));
             // 連續的結尾符號（「？！」「……」）算同一句
             if stop && !it.peek().is_some_and(|&(_, n)| ends(n)) {
+                // 「好。」單獨念常常聽不出來（#1314）：跟同一行的下一句一起念
+                if c != '\n' && one(&speakable(&rest[start..end])) {
+                    continue;
+                }
                 out.push(start..end);
                 start = end;
             }
@@ -582,6 +591,38 @@ impl Reader {
 mod tests {
     use super::*;
 
+    // mutation：不併 → 「好。」單獨一句；換行的也併 → 表格念出來；寫完了不交出來 → 最後的「好。」不見
+    #[test]
+    fn 只有一個字的跟下一句一起念() {
+        for (all, want) in [
+            ("好。我們先看圖。", vec!["好。我們先看圖。"]),
+            (
+                "先看圖。對！再來呢？嗯。",
+                vec!["先看圖。", "對！再來呢？", "嗯。"],
+            ),
+            ("**好**。我們看。", vec!["好。我們看。"]),
+            ("好的。我們看。", vec!["好的。", "我們看。"]),
+            (
+                "好。\n\n| 表 | 格 |\n|---|---|\n看完了。",
+                vec!["好。", "看完了。"],
+            ),
+            ("好。\n```\na;\n```\n看完了。", vec!["好。", "看完了。"]),
+        ] {
+            for step in [1, 400] {
+                let (mut s, mut got) = (Speech::default(), Vec::new());
+                for n in (0..all.len()).step_by(step) {
+                    if all.is_char_boundary(n) {
+                        got.extend(s.feed_at(&all[..n], false));
+                    }
+                }
+                got.extend(s.feed_at(all, true));
+                let (said, at): (Vec<_>, Vec<_>) = got.into_iter().unzip();
+                assert_eq!(said, want, "一次 {step} byte");
+                assert!(at.iter().all(|r| all.get(r.clone()).is_some()));
+            }
+        }
+    }
+
     #[test]
     fn 表格不念_前後的句子照念() {
         let all = "外資在買。\n\n| 股票 | 說明 |\n|---|---|\n| [台積電](stock:tw:2330) | 連三天買。今天最多 |\n\n以上是公開行情。\n| 沒寫完";
@@ -600,9 +641,9 @@ mod tests {
     #[test]
     fn 一則念一遍_停下後這則不念_下一則照念() {
         let mut r = Reader::default();
-        assert_eq!(r.read(1, "好。先", false), ["好。"]);
-        assert_eq!(r.read(1, "好。先看這檔。", true), ["先看這檔。"]);
-        assert!(r.read(1, "好。先看這檔。", true).is_empty());
+        assert_eq!(r.read(1, "可以。先", false), ["可以。"]);
+        assert_eq!(r.read(1, "可以。先看這檔。", true), ["先看這檔。"]);
+        assert!(r.read(1, "可以。先看這檔。", true).is_empty());
         assert_eq!(r.read(2, "第二句。", false), ["第二句。"]);
         r.hush();
         assert!(r.read(2, "第二句。還有。", true).is_empty());
@@ -749,7 +790,7 @@ mod tests {
         }
         // 算式裡的驚嘆號、分號不斷句；`$$` 換行也是同一條
         assert_eq!(
-            Speech::default().feed("共 $n!; m$ 種。$$\na = b\n$$\n好。", false),
+            Speech::default().feed("共 $n!; m$ 種。$$\na = b\n$$\n好。", true),
             ["共 n!; m 種。", "a 等於 b", "好。"]
         );
         // 還沒寫完先等，寫完一次念；錢號到「。」就知道不是算式
@@ -805,7 +846,7 @@ mod tests {
     fn 換了一段就從頭切() {
         let mut s = Speech::default();
         assert_eq!(s.feed("很長的一句話。", false), ["很長的一句話。"]);
-        assert_eq!(s.feed("短。", false), ["短。"]);
+        assert_eq!(s.feed("短的。", false), ["短的。"]);
     }
 
     #[test]

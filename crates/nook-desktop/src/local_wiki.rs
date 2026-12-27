@@ -651,13 +651,15 @@ impl LocalWiki {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) -> Result<(), String> + 'static,
     ) {
+        let Some(doing) = crate::swap::picker() else {
+            return;
+        };
         let got = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some(prompt.into()),
         });
-        let doing = crate::swap::doing();
         cx.spawn(async move |this, cx| {
             let _doing = doing;
             let Ok(Ok(Some(paths))) = got.await else {

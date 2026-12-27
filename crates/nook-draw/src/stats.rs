@@ -284,6 +284,14 @@ impl CalendarHeat {
                 }
             }
         }
+        // 哪一列是星期幾。標在右邊：兩個 App 的年曆一開都捲到最右；右邊放不下就不標
+        let end = (g.cols - 1) as f64 * g.pitch + cell + 2.0;
+        if w - end >= SMALL_PX {
+            for (row, day) in [(1, "一"), (3, "三"), (5, "五")] {
+                let y = MONTH_H + f64::from(row) * g.pitch + cell / 2.0 + SMALL_PX * 0.35;
+                out.push(text(day.into(), end, y, c.muted, TextAlign::Left));
+            }
+        }
         out
     }
 
@@ -410,6 +418,38 @@ mod tests {
         ] {
             assert_eq!(day_number(bad), None, "{bad}");
         }
+    }
+
+    // mutation：不標、標錯列、超出右邊、放不下還硬標 → 紅
+    #[test]
+    fn calendar_weekdays() {
+        let cal = CalendarHeat {
+            days: vec![],
+            today: "2026-12-15".into(),
+            since: None,
+        };
+        let labels = |w: f64, h: f64| -> Vec<(String, f64, f64)> {
+            cal.prims(w, h, &C, None)
+                .iter()
+                .filter_map(|p| match p {
+                    Prim::Text { text, x, y, .. } if !text.ends_with('月') => {
+                        Some((text.clone(), *x, *y))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        // 手機的尺寸
+        let l = labels(1070.0, 154.0);
+        let names: Vec<&str> = l.iter().map(|l| l.0.as_str()).collect();
+        assert_eq!(names, ["一", "三", "五"]);
+        let pitch = (154.0 - MONTH_H) / 7.0;
+        for (i, (_, x, y)) in l.iter().enumerate() {
+            let top = MONTH_H + (2 * i + 1) as f64 * pitch;
+            assert!(*x >= 52.0 * pitch + pitch * 0.8 && x + SMALL_PX <= 1070.0);
+            assert!(*y > top && *y <= top + pitch, "{y}");
+        }
+        assert!(labels(53.0 * pitch, 154.0).is_empty());
     }
 
     fn rects(ps: &[Prim]) -> Vec<(f64, f64, f64, f64, &str)> {

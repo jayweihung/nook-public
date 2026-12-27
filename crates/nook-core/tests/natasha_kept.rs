@@ -135,3 +135,35 @@ fn 她在寫時切到本機就停著等() {
     );
     assert!(kept < feed, "{speak}");
 }
+
+/// 手寫板（#1300）只在記憶體：登出、換帳號整個丟掉；板上的東西不寫檔、不進紀錄
+#[test]
+fn 登出時手寫板清掉_也不寫到別的地方() {
+    const MAIN: &str = include_str!("../../nook-desktop/src/main.rs");
+    const INK: &str = include_str!("../../nook-desktop/src/ink.rs");
+    let f = &MAIN[MAIN.find("fn drop_account(").unwrap()..];
+    let f = &f[..f.find("\n    }\n").unwrap()];
+    assert!(f.contains("self.ink = ink::Inks::default();"), "{f}");
+    for no in ["fs::", "println!", "log::", "trace", "settings"] {
+        assert!(!INK.contains(no), "{no}");
+    }
+}
+
+/// 手機也一樣：登出、過期、換帳號都丟掉，畫面上開著的也收起來
+#[test]
+fn 手機登出時手寫板清掉() {
+    const LIB: &str = include_str!("../../nook-jni/src/lib.rs");
+    const TALK: &str = include_str!("../../nook-jni/src/natasha.rs");
+    const APP: &str =
+        include_str!("../../../android/app/src/main/java/org/quarktech/nook/NookActivity.kt");
+    fn part<'a>(s: &'a str, from: &str, to: &str) -> &'a str {
+        let s = &s[s.find(from).unwrap_or_else(|| panic!("找不到 {from}"))..];
+        &s[..s.find(to).unwrap()]
+    }
+    assert!(part(TALK, "pub fn forget()", "\n}\n").contains("common_pad_jni::forget();"));
+    assert!(part(LIB, "pub fn sign_out()", "\n}\n").contains("natasha::forget();"));
+    let set = part(LIB, "pub fn set_token(", "\n}\n");
+    assert!(part(set, "None => {", "None\n").contains("natasha::forget();"));
+    assert!(part(set, "if !same {", "\n    }\n").contains("common_pad_jni::forget();"));
+    assert!(part(APP, "private fun natReset()", "\n    }\n").contains("boards.reset();"));
+}

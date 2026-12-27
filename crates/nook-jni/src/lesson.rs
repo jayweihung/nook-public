@@ -33,6 +33,9 @@ static NO: AtomicU64 = AtomicU64::new(0);
 /// 第幾次拿課：按了「再試一次」，先前那次不管先到後到都不寫
 static LOADS: AtomicU64 = AtomicU64::new(0);
 
+/// 還沒傳好的手寫板在畫面上的圖的 id 是 [`INK`] 減號碼（Pictures.kt 的 INK 同一個）：跟附圖的暫時編號、後端的都不會撞
+const INK: i64 = -(1 << 40);
+
 struct Sitting {
     no: u64,
     /// 開課那刻的帳號
@@ -49,6 +52,8 @@ struct Sitting {
     hand: Hand,
     /// 送不出去的那一題（「再送一次」）
     hand_retry: Option<String>,
+    /// 那一題帶的手寫板（[`common_pad_jni::frozen`] 的號碼，沒帶是 0）：再送一次是同一張
+    retry_ink: i64,
     /// 還沒讀這張問過的就先問了：[`hand`] 要補讀
     hand_unread: bool,
     /// 打斷、問新的加一：之前寫好、晚到的句子就不念
@@ -216,7 +221,7 @@ impl Sitting {
     /// 翻到新的一張：舉手換成這張的，問過的等 [`hand`] 讀
     fn hand_open(&mut self) {
         if self.hand.open(self.hand_key()) {
-            (self.hand_unread, self.hand_retry) = (true, None);
+            (self.hand_unread, self.hand_retry, self.retry_ink) = (true, None, 0);
         }
     }
 
@@ -233,6 +238,7 @@ impl Sitting {
                     "dim": a.error.is_some() || (!running && a.answer.is_none()),
                     // 老師畫的圖：有就拿 key 叫 [`hand_figure`]；畫不出來寫 figLine
                     "id": a.id, "figLine": a.figure_line(),
+                    "pictures": a.pictures.iter().map(|p| p.id).collect::<Vec<_>>(),
                 });
                 with_fig(x, a.figure.as_ref())
             })
@@ -249,7 +255,7 @@ impl Sitting {
             "asking": h.asking || h.queued(), "writing": h.writing(),
             // 標題旁那行小字：還沒問過、讀取失敗（lost）
             "past": h.past_line().filter(|_| h.key == key), "lost": h.load_failed,
-            "note": h.note, "retry": self.hand_retry,
+            "note": h.note, "retry": self.hand_retry, "retryInk": self.retry_ink,
         });
         v["handNo"] = json!(self.hand_no);
         v["handIn"] = if h.key != key || self.hand_unread || h.queued() {
@@ -260,10 +266,13 @@ impl Sitting {
     }
 }
 
+/// 只留最近幾份板子，那句要送時已經丟了：照問，但要說
+const INK_GONE: &str = "手寫板的圖沒了，這句沒帶到；打開手寫板再問一次就會帶";
+
 /// 問老師一句（不連網，馬上看得到自己問的；接著叫 [`hand`] 送）：回 [`view`]，沒字、沒板書是 None。
 /// `over`：老師在念（`reading`）、已經寫出字的就打斷，`cut` 是要跟後端說打斷的那題（[`interrupt`]）；
-/// 還沒開口的不算打斷，這句排在後面照順序答（同桌面 hand_send）
-pub fn ask(raw: &str, spoken: bool, over: bool, reading: bool) -> Option<Value> {
+/// 還沒開口的不算打斷，這句排在後面照順序答（同桌面 hand_send）。`ink`：帶著哪一份手寫板，沒帶是 0
+pub fn ask(raw: &str, spoken: bool, over: bool, reading: bool, ink: i64) -> Option<Value> {
     let mut g = lock(&SEAT);
     let s = g.as_mut()?;
     s.hand_open();
@@ -273,7 +282,13 @@ pub fn ask(raw: &str, spoken: bool, over: bool, reading: bool) -> Option<Value> 
         s.hand_no += 1;
     }
     s.hand.line_up(&q, spoken, now_ms() as u64);
-    s.hand_retry = None;
+    if let Some(f) = common_pad_jni::frozen(ink) {
+        s.hand.attach(f, INK - ink);
+    } else if ink > 0 {
+        // 只留最近幾份：再送一次時那份可能已經丟了，照問，但要說
+        s.hand.note = Some(INK_GONE.into());
+    }
+    (s.hand_retry, s.retry_ink) = (None, 0);
     let mut v = s.view();
     v["cut"] = json!(cut.flatten());
     Some(v)
@@ -329,21 +344,47 @@ pub fn hand() -> Value {
             Err(_) => s.hand.load_failed(&key),
         }
     }
+    let mut renamed = None;
+    let mut wrote = false;
     let ask = sitting(no).and_then(|mut g| {
         let s = g.as_mut().filter(|s| s.hand.key == key)?;
         let now = s.seat.now()?;
-        Some((s.hand.send_next()?, now))
+        let next = s.hand.send_next()?;
+        let ink = s.hand.sending_ink().map_or(0, |(temp, _)| INK - temp);
+        Some((next, now, ink))
     });
-    if let Some(((q, spoken), now)) = ask {
-        let got = api.ask_tutor(&tutor, &key, &now, &q, spoken);
+    if let Some(((q, spoken), now, ink)) = ask {
+        let board = common_pad_jni::pack(ink);
+        let got = (board.as_ref().map(|b| api.send_board(b)).transpose()).and_then(|picture| {
+            let with = picture.zip(board.as_ref());
+            // 圖傳上去就記著，問題沒送成也是：再送一次不用重傳
+            if let Some((picture, b)) = with {
+                common_pad_jni::went(ink, b.revision, picture);
+            }
+            let with = with.map(|(picture, b)| (picture, &b.board));
+            Ok((
+                api.ask_tutor(&tutor, &key, &now, &q, spoken, with)?,
+                picture,
+            ))
+        });
         let Some(mut g) = sitting(no) else {
             return json!({});
         };
         let s = g.as_mut().expect("sitting");
         match got {
-            Ok((id, err)) => s.hand.sent(&key, id, q, err),
+            Ok(((id, err), picture)) => {
+                s.hand.sent(&key, id, q, err);
+                // 排著的時候又送了好幾塊，這份被丟掉了
+                if ink > 0 && board.is_none() {
+                    s.hand.note = Some(INK_GONE.into());
+                }
+                renamed = picture.and_then(|p| Some([s.hand.pictured(id, p)?, p]));
+            }
             Err(ApiError::Unauthorized) => return api_err(ApiError::Unauthorized),
             Err(e) => {
+                if nook_core::picture::board_lost(&e) {
+                    common_pad_jni::lost(ink);
+                }
                 s.hand.send_failed(&key, hand::send_failure(&e));
                 if s.hand.key == key {
                     // 排著的兩題都沒送成：兩句都留著
@@ -351,6 +392,7 @@ pub fn hand() -> Value {
                         Some(old) => format!("{old}\n{q}"),
                         None => q,
                     });
+                    s.retry_ink = if ink > 0 { ink } else { s.retry_ink };
                 }
             }
         }
@@ -363,7 +405,13 @@ pub fn hand() -> Value {
         };
         let s = g.as_mut().expect("sitting");
         match got {
-            Ok(st) => s.hand.status(&key, id, st, now_ms() as u64),
+            Ok(st) => {
+                s.hand.status(&key, id, st, now_ms() as u64);
+                wrote = s
+                    .hand
+                    .take_board()
+                    .is_some_and(|b| common_pad_jni::wrote(&b));
+            }
             Err(ApiError::Unauthorized) => return api_err(ApiError::Unauthorized),
             Err(_) => s.hand.status_failed(&key, id, now_ms() as u64),
         }
@@ -382,6 +430,8 @@ pub fn hand() -> Value {
     }
     v["handFirst"] = json!(first);
     v["handAsk"] = json!(say.ask);
+    // ink：老師在手寫板上寫了，要重畫；renamed：[暫時的, 後端的] 圖的 id
+    (v["ink"], v["renamed"]) = (json!(wrote), json!(renamed));
     v["handSpots"] = (say.lines.iter())
         .map(|l| json!([l.at.start, l.at.end]))
         .collect();
@@ -489,6 +539,7 @@ pub fn load(tutor: &str) -> Value {
         tries: 0,
         hand: Hand::default(),
         hand_retry: None,
+        retry_ink: 0,
         hand_unread: false,
         hand_no: 0,
         hand_said: 0,
@@ -866,10 +917,11 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonAsk<'l>(
     spoken: jboolean,
     over: jboolean,
     reading: jboolean,
+    ink: jlong,
 ) -> jstring {
     call(env, |env| {
         let q = string(env, &question)?;
-        Ok(ask(&q, spoken != 0, over != 0, reading != 0).and_then(text))
+        Ok(ask(&q, spoken != 0, over != 0, reading != 0, ink).and_then(text))
     })
 }
 
@@ -977,6 +1029,11 @@ mod tests {
     use crate::{set_token, test_global};
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    /// 沒帶手寫板的
+    fn ask(q: &str, spoken: bool, over: bool, reading: bool) -> Option<Value> {
+        super::ask(q, spoken, over, reading, 0)
+    }
 
     const LESSON: &str = r##"{"lesson":{"id":7,"title":"損益表","content":{"v":2,"goal":{"objective":"讀損益表"},
         "recap":[{"ask":"三張表？","answer":"損益","from":"k0"}],
@@ -1236,7 +1293,7 @@ mod tests {
         assert_eq!(
             v["hand"]["asks"],
             json!([{"q": "舊的", "quote": null, "words": "舊答", "sources": [], "running": false, "waiting": false, "dim": false, "forward": null,
-                "id": 3, "fig": true, "key": key(&v, 0), "figLine": null, "what": "正反器｜《書》第 5 頁", "link": "book:1#p=5", "paint": true}])
+                "id": 3, "fig": true, "key": key(&v, 0), "figLine": null, "what": "正反器｜《書》第 5 頁", "link": "book:1#p=5", "paint": true, "pictures": []}])
         );
         assert_eq!(
             hand_figure(key(&v, 0), 40, 40).unwrap(),
@@ -1308,6 +1365,19 @@ mod tests {
                 .any(|l| l.starts_with("a POST /knowledge/agents/tutor/fin/ask ")),
             "{log:?}"
         );
+        set_token(&site, None).unwrap();
+    }
+
+    /// 再送一次時那份板子已經丟了（只留最近幾份）：照問，但要說這句沒帶到
+    #[test]
+    fn 舉手_板子丟了要說() {
+        let _g = test_global();
+        let (site, _log) = server("200 OK");
+        set_token(&site, Some("a".into())).unwrap();
+        load("fin");
+        let v = super::ask("一", false, true, false, 99_999).unwrap();
+        assert!(v["hand"]["note"].as_str().unwrap().contains("沒帶到"));
+        assert_eq!(v["hand"]["asks"][0]["q"], "一", "照問");
         set_token(&site, None).unwrap();
     }
 

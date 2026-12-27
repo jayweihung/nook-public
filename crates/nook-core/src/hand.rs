@@ -6,12 +6,14 @@
 
 use std::ops::Range;
 
+use common_pad::carry::{Frozen, Wrote};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{check_detail, Client, Result};
 use crate::classroom::url_seg;
 use crate::lesson::{lecture_lines, Figure, Slide};
 use crate::natasha::{mood_at, MoodAt, Speech};
+use crate::picture::Picture;
 use crate::seat::{self, Seat};
 use crate::typing;
 
@@ -107,6 +109,9 @@ pub struct AskStatus {
     /// 出處：回答裡的 https 只有這些點得開（[`crate::spot::opens`]）
     #[serde(default, deserialize_with = "crate::api::lenient")]
     pub sources: Vec<crate::spot::Source>,
+    /// 老師寫在板子上的（#1300）
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    pub board: Option<Wrote>,
 }
 
 impl AskStatus {
@@ -139,6 +144,13 @@ pub struct Ask {
     /// 出處：回答裡的 https 只有這些點得開（[`crate::spot::opens`]）
     #[serde(default, deserialize_with = "crate::api::lenient")]
     pub sources: Vec<crate::spot::Source>,
+    /// 問的時候帶的圖（手寫板），照 id 拿（[`Client::picture`]）
+    #[serde(
+        default,
+        rename = "attachments",
+        deserialize_with = "crate::api::lenient"
+    )]
+    pub pictures: Vec<Picture>,
     /// 正在盯：最新的進度
     #[serde(skip)]
     pub live: Option<AskStatus>,
@@ -157,6 +169,9 @@ pub struct Ask {
     /// 用講的問（請老師先短短回）；排著還沒送的要記著
     #[serde(skip)]
     spoken: bool,
+    /// 按下去那一刻的手寫板，還沒送到
+    #[serde(skip)]
+    ink: Option<Frozen>,
 }
 
 #[derive(Deserialize)]
@@ -184,6 +199,10 @@ struct AskIn<'a> {
     /// 用講的問：老師先口語短答（同 Natasha）
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     spoken: bool,
+    #[serde(skip_serializing_if = "<[i64]>::is_empty")]
+    attachment_ids: &'a [i64],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    board: Option<&'a serde_json::Value>,
     /// 回應掉了會自己再送：後端看到同一個 key 回第一次那題，不會多問一題
     key: String,
 }
@@ -458,6 +477,8 @@ pub struct Hand {
     /// 盯著時新寫完、還沒念的句子（[`Hand::take_say`] 拿走）
     say: Say,
     speech: Speech,
+    /// 老師剛寫在手寫板上、畫面還沒拿的
+    board: Option<Wrote>,
     watching: Option<i64>,
     /// 上次問的時間、那次帶的 rev：回來時算多久再問
     asked_at: u64,
@@ -560,6 +581,27 @@ impl Hand {
         });
     }
 
+    /// 剛排的那一題帶著這塊手寫板（接在 [`Hand::line_up`] 後面叫）；`temp`：上傳好之前畫面用的圖的 id
+    pub fn attach(&mut self, ink: Frozen, temp: i64) {
+        if let Some(a) = self.asks.last_mut().filter(|a| a.id == LATER) {
+            a.ink = Some(ink);
+            a.pictures = vec![Picture { id: temp }];
+        }
+    }
+
+    /// 送出中那一題帶的手寫板，和 [`Hand::attach`] 給的暫時的 id
+    pub fn sending_ink(&self) -> Option<(i64, Frozen)> {
+        let a = &self.asks[self.sending_at()?];
+        a.pictures.first().map(|p| p.id).zip(a.ink.clone())
+    }
+
+    /// [`Hand::sent`] 的那一題帶的圖傳好了，是這張；回原本暫時的 id
+    pub fn pictured(&mut self, id: i64, picture: i64) -> Option<i64> {
+        let a = self.asks.iter_mut().find(|a| a.id == id)?;
+        let p = a.pictures.first_mut()?;
+        Some(std::mem::replace(&mut p.id, picture))
+    }
+
     /// 現在該送的一題（問題、是不是用講的），拿了就算送出中；老師還在答、沒有排著的是 None
     pub fn send_next(&mut self) -> Option<(String, bool)> {
         if self.asking {
@@ -595,7 +637,7 @@ impl Hand {
         if self.cut.len() > 16 {
             self.cut.remove(0);
         }
-        self.watching = None;
+        (self.watching, self.board) = (None, None);
         self.asking = false;
         (self.speech, self.say) = Default::default();
         Some(id)
@@ -609,14 +651,15 @@ impl Hand {
         let failed = error.is_some();
         // 換在原位：後面可能還有排著的
         let i = self.sending_at();
-        let since = i.and_then(|i| self.asks.remove(i).since);
+        let was = i.map(|i| self.asks.remove(i)).unwrap_or_default();
         // 問過的題還在讀時就送，讀回來的可能已經有這題
         if !self.asks.iter().any(|a| a.id == id) {
             let new = Ask {
                 id,
                 question,
                 error,
-                since,
+                since: was.since,
+                pictures: was.pictures,
                 ..Ask::default()
             };
             self.asks.insert(i.unwrap_or(self.asks.len()), new);
@@ -698,9 +741,12 @@ impl Hand {
     }
 
     /// 進度回來：畫上去；答完（且沒在找書）、失敗就不盯了。換了張、換盯別題才回來的丟掉
-    pub fn status(&mut self, key: &str, id: i64, s: AskStatus, now_ms: u64) {
+    pub fn status(&mut self, key: &str, id: i64, mut s: AskStatus, now_ms: u64) {
         if key != self.key || self.watching != Some(id) {
             return;
+        }
+        if let Some(b) = s.board.take() {
+            self.board = Some(b);
         }
         let hold = s.hold_until.is_some();
         let finished = s.ended();
@@ -759,6 +805,11 @@ impl Hand {
         }
     }
 
+    /// 老師剛寫在手寫板上的；拿一次就沒了。被打斷的、換了張的不會有
+    pub fn take_board(&mut self) -> Option<Wrote> {
+        self.board.take()
+    }
+
     /// 問進度失敗（網路斷）：下一秒再問，不等
     pub fn status_failed(&mut self, key: &str, id: i64, now_ms: u64) {
         if key == self.key && self.watching == Some(id) {
@@ -786,7 +837,10 @@ impl Client {
         now: &seat::Now,
         question: &str,
         spoken: bool,
+        // 手寫板的圖和 [`Packed::board`](common_pad::carry::Packed)
+        board: Option<(i64, &serde_json::Value)>,
     ) -> Result<(i64, Option<String>)> {
+        let picture = board.map(|(id, _)| id);
         let body = AskIn {
             slide_key: key,
             slide_text: if now.text.is_empty() { key } else { &now.text },
@@ -795,6 +849,8 @@ impl Client {
             // 超過後端的上限整個舉手會 422：不帶就好
             sentence: now.sentence.filter(|n| *n <= 10_000),
             spoken,
+            attachment_ids: picture.as_slice(),
+            board: board.map(|(_, b)| b),
             key: uuid::Uuid::new_v4().to_string(),
         };
         let path = format!("/knowledge/agents/tutor/{}/ask", url_seg(tutor));
@@ -1254,6 +1310,41 @@ mod tests {
         assert_eq!(h.asks[0].words(0), "（老師沒答上來：老師不在）");
     }
 
+    /// 手寫板跟著那一題：排著時還在，送到了換成正式的圖；被打斷、換了張，老師寫的不會跑到板上
+    #[test]
+    fn 板子跟著那一題_打斷後寫的不上板() {
+        let mut pad = crate::picture::board("d");
+        pad.down(10., 10., 0, 400., common_pad::Tool::Pen);
+        pad.drag(60., 40., 16, 400.);
+        pad.up();
+        let ink = common_pad::carry::Carry::default().freeze(&pad, 0).unwrap();
+        let wrote = || AskStatus {
+            phase: Phase::Writing,
+            partial: Some("先說。".into()),
+            board: serde_json::from_str(r#"{"id":"b","marks":[]}"#).ok(),
+            ..AskStatus::default()
+        };
+        assert!(wrote().board.is_some());
+        let mut h = Hand::default();
+        h.open("1:a".into());
+        h.line_up("一", false, 0);
+        h.attach(ink.clone(), -1);
+        assert_eq!(h.asks[0].pictures[0].id, -1);
+        h.send_next();
+        assert_eq!(h.sending_ink(), Some((-1, ink)));
+        h.sent("1:a", 1, "一".into(), None);
+        assert_eq!(h.pictured(1, 77), Some(-1));
+        assert_eq!(h.asks[0].pictures[0].id, 77);
+        h.status("1:a", 1, wrote(), 0);
+        assert!(h.take_board().is_some());
+        assert!(h.take_board().is_none(), "拿一次就沒了");
+        h.status("1:a", 1, wrote(), 0);
+        h.cut();
+        assert!(h.take_board().is_none(), "打斷了");
+        h.status("1:a", 1, wrote(), 0);
+        assert!(h.take_board().is_none(), "打斷後才回來的");
+    }
+
     /// 一直聊：老師還沒開口就再問是排著，寫到一半再問是打斷；打斷過的翻回來不再盯
     #[test]
     fn 老師在答時再問_沒寫字排著_寫一半打斷() {
@@ -1293,7 +1384,7 @@ mod tests {
         assert_eq!(h.asks[1].words(0), "先說。再（被你打斷）");
         assert_eq!(h.take_say(), Say::default());
         h.sent("1:a", 3, "三".into(), None);
-        h.status("1:a", 3, writing("三。"), 0);
+        h.status("1:a", 3, writing("三號。"), 0);
         assert!(h.take_say().first, "打斷之後問的換掉上一題的");
         // 還在送的時候又問：照問的順序排
         h.line_up("五", true, 0);

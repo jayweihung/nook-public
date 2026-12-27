@@ -23,6 +23,7 @@ use crate::api::{check, check_detail, hurry, ApiError, Client, Result, BRISK};
 use crate::picture::Picture;
 use crate::typing::{held, hold, waited};
 use crate::voices::{Voiced, Voices};
+use common_pad::carry::Wrote;
 
 /// 對話串裡 Natasha 那一方的 `from`（後端 runs.MANAGER_KEY）
 pub const NATASHA: &str = "manager.chief";
@@ -67,6 +68,9 @@ pub struct Seeing {
     pub chip: Option<ChipAt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lesson: Option<LessonAt>,
+    /// 手寫板（#1300）：哪一塊、圖是板子的哪裡、每行在哪；圖是附的最後一張（[`Client::say`]）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub visible: Vec<String>,
 }
@@ -542,6 +546,9 @@ pub struct Line {
     pub task: Option<i64>,
     #[serde(default, deserialize_with = "crate::api::lenient_one")]
     pub state: Option<String>,
+    /// 她這則寫在板子上的（#1300）
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    pub board: Option<Wrote>,
 }
 
 impl crate::thread::Row for Line {
@@ -656,6 +663,9 @@ pub struct Live {
     /// 寫到這裡的圖（#778）：畫完整了才有，後面的字接著長
     #[serde(default, deserialize_with = "crate::hand::drawn")]
     pub figure: Option<crate::lesson::Figure>,
+    /// 她寫在板子上的（#1300）
+    #[serde(default, deserialize_with = "crate::api::lenient_one")]
+    pub board: Option<Wrote>,
 }
 
 /// 後端寫好的一句（「暫停中，約…恢復」），照著顯示；reason、until 畫面用不到不收
@@ -747,7 +757,8 @@ impl Client {
         Ok(c.chat)
     }
 
-    /// 說一句；她還在回上一句的話後端先打斷那句。`pictures` 是附的圖（[`Client::send_picture`] 給的 id）；
+    /// 說一句；她還在回上一句的話後端先打斷那句。`pictures` 是附的圖（[`Client::send_picture`] 給的 id），
+    /// 帶著 `seeing.board` 的話那塊板的圖放最後；
     /// `spoken`：用講的、等著聽回答，她會先回一句短的
     pub fn say(&self, text: &str, seeing: Seeing, pictures: &[i64], spoken: bool) -> Result<Said> {
         let text = text.trim();
@@ -908,7 +919,7 @@ impl Client {
         let mut body = serde_json::json!({ "text": text, "wake": true, "stream": true });
         // 她的聲音照選的口音、語調、快慢；老師的只照快慢
         let said = match tutor {
-            None => self.her_pick(),
+            None | Some(crate::voices::HERS) => self.her_pick(),
             Some(t) => Voiced::parse(t).unwrap_or_else(|| self.taught(t)),
         };
         if let Some(t) = &said.who {
@@ -1390,6 +1401,7 @@ mod tests {
             from_label: None,
             task: None,
             state: None,
+            board: None,
         };
         // 任務結果插在後面（#1303）：她回過就是回過，沒回照樣要講
         assert!(!no_reply(&[l("jay"), l(NATASHA), l("kit")], ""));
@@ -1649,10 +1661,31 @@ mod tests {
 
         let (base, h) = serve_many(vec![vec![], reply("200 OK", "", br#"{"id":5}"#)]);
         let now = crate::seat::Now::default();
-        let id = client(&base).ask_tutor("math", "k", &now, "問", false);
+        let id = client(&base).ask_tutor("math", "k", &now, "問", false, None);
         assert_eq!(id.unwrap().0, 5);
         let got = h.join().unwrap();
         assert_eq!(key(&got[0]), key(&got[1]));
+        assert!(!got[0].contains("board") && !got[0].contains("attachment_ids"));
+
+        // 手寫板：老師的放最外面，Natasha 的放 context，圖都在附圖裡
+        let (base, h) = serve_many(vec![reply("200 OK", "", br#"{"id":5}"#), ok()]);
+        let (c, board) = (client(&base), serde_json::json!({"id": "b"}));
+        c.ask_tutor("math", "k", &now, "問", false, Some((9, &board)))
+            .unwrap();
+        let seeing = Seeing {
+            board: Some(board.clone()),
+            ..Seeing::default()
+        };
+        c.say("問", seeing, &[8, 9], false).unwrap();
+        let got: Vec<serde_json::Value> = (h.join().unwrap().iter())
+            .map(|r| serde_json::from_str(&r[r.find("\r\n{").unwrap()..]).unwrap())
+            .collect();
+        assert_eq!(
+            (&got[0]["board"], &got[1]["context"]["board"]),
+            (&board, &board)
+        );
+        assert_eq!(got[0]["attachment_ids"], serde_json::json!([9]));
+        assert_eq!(got[1]["attachment_ids"], serde_json::json!([8, 9]));
 
         // 不收的（額度用完、太長）照回，不再送
         let (base, h) = serve_many(vec![reply("429 Too Many", "", br#"{"detail":"full"}"#)]);
@@ -1782,7 +1815,7 @@ mod tests {
     // mutation：把 byte 當字數 / 第一筆之前也給語氣 / null 沒換回平常 → 紅
     #[test]
     fn 念到哪句用哪個語氣() {
-        let text = "你好。\n- **真的嗎？**是。再見。";
+        let text = "你好。\n- **真的嗎？**是的。再見。";
         let m = |at: usize, mood: &str| MoodAt {
             at,
             mood: (!mood.is_empty()).then(|| mood.into()),
@@ -1797,7 +1830,7 @@ mod tests {
         let want = [
             ("你好。", None),
             ("真的嗎？", Some("surprised")),
-            ("是。", Some("surprised")),
+            ("是的。", Some("surprised")),
             ("再見。", None),
         ];
         assert_eq!(

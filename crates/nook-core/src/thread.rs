@@ -54,6 +54,8 @@ pub struct Thread<L> {
     parts: Vec<Part<L>>,
     /// 這次開 App 之後最近說話的時刻（unix 秒）；還沒說過就沒有「剛才」可以接
     spoke: Option<i64>,
+    /// 這是重開前畫著的那一串（[`Thread::resume`]），還沒接上現在這頁；true 是拿到了（或拿不到）
+    resumed: Option<bool>,
 }
 
 impl<L: Row> Default for Thread<L> {
@@ -68,7 +70,35 @@ impl<L: Row> Thread<L> {
             lines: Vec::new(),
             parts: vec![Part::at(0, topic, label, 0)],
             spoke: None,
+            resumed: None,
         }
+    }
+
+    /// 重開 App 後先拿關掉前畫著的那一串，拿到了再 [`Thread::turn`] 接上現在這頁：離多久都接得上
+    pub fn resume(topic: Option<String>, label: String) -> Self {
+        Thread {
+            resumed: Some(false),
+            ..Self::new(topic, label)
+        }
+    }
+
+    /// 正在拿重開前那一串：先不換成現在這頁
+    pub fn resuming(&self) -> bool {
+        self.resumed == Some(false)
+    }
+
+    /// 那一串拿到了，或拿不到
+    pub fn arrived(&mut self) {
+        self.resumed = self.resumed.map(|_| true);
+    }
+
+    /// 最近說過話的是哪一串、叫什麼，重開後接回用；畫面上沒有對話就沒有
+    pub fn talk(&self) -> Option<(Option<String>, String)> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let p = (self.parts.iter()).rfind(|p| p.from < self.lines.len())?;
+        Some((p.topic.clone(), p.label.clone()))
     }
 
     pub fn lines(&self) -> &[L] {
@@ -131,7 +161,8 @@ impl<L: Row> Thread<L> {
         if self.topic() == topic.as_deref() {
             return Turned::Same;
         }
-        let near = (self.spoke).is_some_and(|at| (0..=TOGETHER_SECS).contains(&(now - at)));
+        let near = self.resumed.take().is_some()
+            || (self.spoke).is_some_and(|at| (0..=TOGETHER_SECS).contains(&(now - at)));
         if !near || self.lines.is_empty() {
             let spoke = self.spoke;
             *self = Self::new(topic, label);
@@ -318,6 +349,31 @@ mod tests {
 
     fn froms(t: &Thread<i64>) -> Vec<usize> {
         t.parts().iter().map(|p| p.from).collect()
+    }
+
+    #[test]
+    fn 重開後接回畫著的那串_再接上現在這頁() {
+        let mut t = book();
+        assert_eq!(t.turn(some("wiki:x"), "頁".into(), 110), Turned::Kept);
+        // 在新的頁還沒說話：要接回的是書那串
+        let (topic, label) = t.talk().unwrap();
+        assert_eq!((topic.as_deref(), label.as_str()), (Some("book:a"), "書"));
+
+        let mut t = Thread::resume(topic, label);
+        assert!(t.resuming());
+        assert!(t.merge(Some("book:a"), vec![1, 2], |_| false));
+        t.arrived();
+        assert!(!t.resuming());
+        // 隔天才開也接得上
+        assert_eq!(t.turn(some("wiki:x"), "頁".into(), 99_999), Turned::Kept);
+        assert_eq!((t.lines(), froms(&t)), (&[1, 2][..], vec![0, 2]));
+        // 只有這一次：之後照平常 30 分鐘
+        assert_eq!(t.turn(some("wiki:y"), "頁二".into(), 99_999), Turned::Fresh);
+
+        // 那串拿不到：照平常拿現在這頁的
+        let mut t = Thread::<i64>::resume(some("book:a"), "書".into());
+        assert_eq!(t.turn(some("wiki:x"), "頁".into(), 110), Turned::Fresh);
+        assert_eq!(t.talk(), None);
     }
 
     #[test]

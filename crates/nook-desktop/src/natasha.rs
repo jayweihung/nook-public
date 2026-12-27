@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use common_pad::carry::Frozen;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::{ElementExt as _, RangeHighlight, TextSelectionScopeId, TextViewState};
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
@@ -33,7 +34,7 @@ use nook_core::natasha::{
     self, BookAt, ChipAt, HearAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
 };
 use nook_core::open_mic::{self, By};
-use nook_core::picture::{Picture, FITTING, MAX, NEED_WORDS, TOO_MANY};
+use nook_core::picture::{Picture, BOARD_TOO, FITTING, MAX, NEED_WORDS, TOO_MANY};
 use nook_core::reader::{self, At};
 use nook_core::spot::{opens, Source};
 use nook_core::thread::{Row as _, Spot, Thread, Turned};
@@ -69,6 +70,8 @@ pub(crate) const STRIP_W: f32 = 48.;
 pub struct Natasha {
     /// 畫面上的對話（#1196）：換頁不清空，多一段「現在在看：…」；每段是後端的一串（[`Seeing::topic`]，#870），None 是一般那串
     lines: Thread<Line>,
+    /// 重開前畫著哪一串，第一次看到那欄時接回來
+    talk: Option<(Option<String>, String)>,
     loaded: bool,
     /// outbox 最前面那句送出去、還沒拿到 job：這時不換段（不然她的回答沒人接）
     sending: bool,
@@ -164,7 +167,8 @@ pub struct Natasha {
     /// 他只說了「等一下」：她停著安靜等（不念、寫好的先收著），他下一句（說或打字）再接
     wait: bool,
     /// 對話串裡附過的圖。剛送出、還沒拿到後端 id 的用負的暫時編號
-    pictures: HashMap<i64, Seen>,
+    /// 附過的圖（她和老師的都在這裡）
+    pub(crate) pictures: HashMap<i64, Seen>,
     /// 每一串談好、等他按的那張草稿（#1303），和上次去問有沒有開好的時候
     cards: HashMap<Option<String>, nook_core::handoff::Card>,
     card_asked: Option<Instant>,
@@ -203,13 +207,20 @@ pub(crate) const UNREAD: &str = "剛剛先停了，這則沒有念；要聽按�
 /// 跳到的那則框起來亮多久
 const GOTO_LIT: Duration = Duration::from_secs(4);
 
-/// 說了還沒送到的一句：對話串裡暫時的 id、字、當時在看的、附的圖、用講的嗎、是整理哪支的重點、哪一串
+/// 跟著一句送的：附的圖、按下去那一刻的手寫板
+#[derive(Clone, Default)]
+struct Along {
+    shots: Vec<Shot>,
+    ink: Option<Frozen>,
+}
+
+/// 說了還沒送到的一句：對話串裡暫時的 id、字、當時在看的、附的圖和板子、用講的嗎、是整理哪支的重點、哪一串
 #[derive(Clone)]
 struct Out {
     id: i64,
     text: String,
     seeing: Seeing,
-    shots: Vec<Shot>,
+    along: Along,
     spoken: bool,
     notes: Option<String>,
     topic: Option<String>,
@@ -223,7 +234,22 @@ struct Queued {
     asked: Instant,
 }
 
+/// 第 `k` 句的第 `i` 張圖上傳好之前用的 id
+fn temp_id(k: i64, i: usize) -> i64 {
+    -(k * MAX as i64 + i as i64 + 1)
+}
+
 impl Natasha {
+    fn next_temp(&mut self) -> i64 {
+        self.temp += 1;
+        self.temp
+    }
+
+    /// 一張圖上傳好之前用的 id（問老師帶的手寫板）
+    pub(crate) fn picture_temp(&mut self) -> i64 {
+        temp_id(self.next_temp(), 0)
+    }
+
     /// 有話還沒回完：在送、排著、在寫、在收尾
     fn waiting(&self) -> bool {
         self.sending
@@ -604,7 +630,7 @@ fn fit(t: &Thumb, w: f32, h: f32) -> (f32, f32) {
 }
 
 /// 對話串裡附過的一張圖
-fn seen_view(p: Option<&Seen>, t: &Tokens) -> AnyElement {
+pub(crate) fn seen_view(p: Option<&Seen>, t: &Tokens) -> AnyElement {
     let words = match p {
         Some(Seen::Here(p)) => {
             let (w, h) = fit(p, 220., 160.);
@@ -669,7 +695,7 @@ impl Root {
     }
 
     /// 她那欄（那頁）看得到嗎
-    fn natasha_there(&self) -> bool {
+    pub(crate) fn natasha_there(&self) -> bool {
         self.section == Section::Natasha
             || if self.in_lesson() {
                 self.classroom.ask_natasha
@@ -839,7 +865,10 @@ impl Root {
         self.natasha.loaded = true;
         let topic = self.seeing_of(false, cx).fit().topic();
         let label = self.natasha_label_of(topic.as_deref());
-        self.natasha.lines = Thread::new(topic, label);
+        self.natasha.lines = match self.natasha.talk.take().filter(|(t, _)| *t != topic) {
+            Some((t, label)) => Thread::resume(t, label),
+            None => Thread::new(topic, label),
+        };
         if theme::look().figure != Figure::Off {
             self.natasha.stage = Some(Stage::start(api.clone(), None));
         }
@@ -854,6 +883,16 @@ impl Root {
                 break;
             }
         }));
+    }
+
+    /// 那欄畫著的對話是哪一串；這次開 App 還沒看過那欄，就還是上次那串
+    pub(crate) fn natasha_shows(&self) -> Option<(Option<String>, String)> {
+        let n = &self.natasha;
+        n.lines.talk().or_else(|| n.talk.clone())
+    }
+
+    pub(crate) fn natasha_resume(&mut self, talk: Option<(Option<String>, String)>) {
+        self.natasha.talk = talk;
     }
 
     /// 拿現在這一段的那一串；先那次還沒回來就不等了。first：剛開，她還在寫的接著等
@@ -879,6 +918,7 @@ impl Root {
                 if r.natasha.loads != loads || !r.same_api(&api) {
                     return;
                 }
+                r.natasha.lines.arrived();
                 let Some(c) = r.natasha_done(r.natasha.seq, got) else {
                     if r.api.is_some() {
                         r.natasha.missed = Some(loads);
@@ -957,7 +997,7 @@ impl Root {
     /// 換了在看的東西（#870、#1196）：對話留著，多一段「現在在看：…」；30 分鐘沒說話才整條換成那一串。
     /// 她在回、在送、在錄、在聽寫、在整理重點時不換段（那一輪屬於原本那段），回完下一次畫面再換；念到一半的照念
     fn natasha_topic_check(&mut self, cx: &mut Context<Self>) {
-        if self.natasha.busy() {
+        if self.natasha.busy() || self.natasha.lines.resuming() {
             return;
         }
         let topic = self.seeing_of(false, cx).fit().topic();
@@ -1192,7 +1232,7 @@ impl Root {
             visible,
             ..self.seeing(cx)
         };
-        self.natasha_say_with(ask, seeing, Vec::new(), false, None, cx);
+        self.natasha_say_with(ask, seeing, Along::default(), false, None, cx);
     }
 
     /// 晶片原始碼的「請 Natasha 解釋」：選了行就講那一行附近，沒選講整個檔；內容跟著 chip_at 送
@@ -1214,7 +1254,7 @@ impl Root {
         }
         self.natasha_talk(cx);
         let seeing = self.seeing(cx);
-        self.natasha_say_with(ask, seeing, Vec::new(), false, None, cx);
+        self.natasha_say_with(ask, seeing, Along::default(), false, None, cx);
     }
 
     /// 閱讀器工具列的「講解」：講選的（或點到的劃線）那段
@@ -1247,7 +1287,7 @@ impl Root {
         if let Some(w) = &mut seeing.wiki {
             w.selection = (!text.trim().is_empty()).then_some(text);
         }
-        self.natasha_say_with(ask, seeing, Vec::new(), false, None, cx);
+        self.natasha_say_with(ask, seeing, Along::default(), false, None, cx);
     }
 
     /// 影片頁的「問這支影片」：打開右欄、游標放進輸入框；播到哪、那一段字幕由 [`Root::seeing`] 帶
@@ -1289,7 +1329,7 @@ impl Root {
             m.selection = None;
             m.transcript = Some(transcript);
         }
-        self.natasha_say_with(ask, seeing, Vec::new(), false, Some(id), cx);
+        self.natasha_say_with(ask, seeing, Along::default(), false, Some(id), cx);
     }
 
     /// 正在整理（或排著要整理）哪支的重點
@@ -1300,7 +1340,7 @@ impl Root {
     /// 說一句：她還在念、在寫就先停（後端也會打斷上一輪）
     pub(crate) fn natasha_say(&mut self, text: String, cx: &mut Context<Self>) {
         let seeing = self.seeing(cx);
-        self.natasha_say_with(text, seeing, Vec::new(), false, None, cx);
+        self.natasha_say_with(text, seeing, Along::default(), false, None, cx);
     }
 
     /// 自己打的、說的一句：附著的圖跟著送（講解、整理重點那些鈕走 [`Self::natasha_say`]，不帶圖）。
@@ -1320,9 +1360,12 @@ impl Root {
             self.natasha_pause(cx);
             return true;
         }
+        let ink = self.ink_now(With::Natasha, cx);
         let n = &mut self.natasha;
         let why = if n.fitting > 0 {
             Some(FITTING)
+        } else if ink.is_some() && n.shots.len() >= MAX {
+            Some(BOARD_TOO)
         } else if text.trim().is_empty() {
             (!n.shots.is_empty()).then_some(NEED_WORDS)
         } else {
@@ -1338,7 +1381,8 @@ impl Root {
         self.chat_auto(With::Natasha, by, cx);
         let shots = std::mem::take(&mut self.natasha.shots);
         let seeing = self.seeing(cx);
-        self.natasha_say_with(text, seeing, shots, spoken, None, cx);
+        self.ink_asked(With::Natasha, cx);
+        self.natasha_say_with(text, seeing, Along { shots, ink }, spoken, None, cx);
         true
     }
 
@@ -1400,13 +1444,15 @@ impl Root {
 
     /// 附圖鈕：系統的選檔視窗
     fn natasha_pick(&mut self, cx: &mut Context<Self>) {
+        let Some(doing) = crate::swap::picker() else {
+            return;
+        };
         let got = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("附圖".into()),
         });
-        let doing = crate::swap::doing();
         cx.spawn(async move |this, cx| {
             let _doing = doing;
             if let Ok(Ok(Some(paths))) = got.await {
@@ -1443,21 +1489,26 @@ impl Root {
     }
 
     /// 對話串裡附過、還沒拿的圖：背景一張一張拿
-    fn natasha_pictures(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn pictures_ready(
+        &mut self,
+        w: With,
+        api: Option<Arc<Client>>,
+        cx: &mut Context<Self>,
+    ) {
         let n = &self.natasha;
-        let ids: Vec<i64> = (n
-            .lines
-            .lines()
-            .iter()
-            .flat_map(|l| &l.pictures)
-            .map(|p| p.id)
-            .chain(n.card().into_iter().flat_map(|c| c.images())))
-        .filter(|id| !n.pictures.contains_key(id))
-        .collect();
-        if ids.is_empty() {
-            return;
+        let all: Vec<&Picture> = match w {
+            With::Natasha => (n.lines.lines().iter()).flat_map(|l| &l.pictures).collect(),
+            With::Teacher => (self.classroom.seat.iter())
+                .flat_map(|s| &s.hand.asks)
+                .flat_map(|a| &a.pictures)
+                .collect(),
+        };
+        let mut ids: Vec<i64> = all.iter().map(|p| p.id).collect();
+        if w == With::Natasha {
+            ids.extend(n.card().into_iter().flat_map(|c| c.images()));
         }
-        let Some(api) = self.natasha_api() else {
+        ids.retain(|id| !n.pictures.contains_key(id));
+        let Some(api) = api.filter(|_| !ids.is_empty()) else {
             return;
         };
         (self.natasha.pictures).extend(ids.iter().map(|id| (*id, Seen::Loading)));
@@ -1495,7 +1546,7 @@ impl Root {
         &mut self,
         text: String,
         seeing: Seeing,
-        shots: Vec<Shot>,
+        along: Along,
         spoken: bool,
         notes: Option<String>,
         cx: &mut Context<Self>,
@@ -1538,14 +1589,16 @@ impl Root {
         n.voiceless = None;
         n.unnote();
         n.unsent.clear();
-        n.temp += 1;
         // 先看得到自己說的；送到了換成後端給的 id，沒送到留著給「再送一次」
-        let k = n.temp;
+        let k = n.next_temp();
         let mine = i64::MIN + k;
-        let temp = |i: usize| -(k * MAX as i64 + i as i64 + 1);
-        for (i, s) in shots.iter().enumerate() {
+        let temp = |i: usize| temp_id(k, i);
+        for (i, s) in along.shots.iter().enumerate() {
             n.pictures.insert(temp(i), Seen::Here(s.thumb.clone()));
         }
+        // 板子的圖接在附圖後面（送的時候也是最後一張）
+        let (last, ink) = (along.shots.len(), along.ink.clone());
+        let pictures = last + usize::from(ink.is_some());
         n.lines.push(Line {
             id: mine,
             ids: Vec::new(),
@@ -1554,11 +1607,12 @@ impl Root {
             at: None,
             sources: Vec::new(),
             moods: Vec::new(),
-            pictures: (0..shots.len()).map(|i| Picture { id: temp(i) }).collect(),
+            pictures: (0..pictures).map(|i| Picture { id: temp(i) }).collect(),
             figure: None,
             from_label: None,
             task: None,
             state: None,
+            board: None,
         });
         n.lines.spoke(now_secs());
         if !n.waiting() {
@@ -1568,12 +1622,15 @@ impl Root {
             id: mine,
             text,
             seeing,
-            shots,
+            along,
             spoken,
             notes,
             topic,
         });
         n.scroll.scroll_to_bottom();
+        if let Some(ink) = ink {
+            self.ink_shown(temp(last), ink, cx);
+        }
         self.natasha_post(cx);
         self.natasha_next(cx);
         self.typing_tick(cx);
@@ -1595,16 +1652,37 @@ impl Root {
         self.natasha.sending = true;
         cx.spawn(async move |this, cx| {
             let a = api.clone();
-            let (id, shots, seeing, text, spoken) = (o.id, o.shots, o.seeing, o.text, o.spoken);
-            let got = cx
+            let (id, along, mut seeing, text, spoken) = (o.id, o.along, o.seeing, o.text, o.spoken);
+            // 板子的圖傳上去就記著，這句沒送成也是：再送一次不用重傳
+            let (went, got) = cx
                 .background_executor()
                 .spawn(async move {
-                    let ids = (shots.iter().map(|s| a.send_picture(&s.full)))
-                        .collect::<Result<Vec<i64>, _>>()?;
-                    a.say(&text, seeing, &ids, spoken).map(|said| (said, ids))
+                    let mut went = None;
+                    let go = || {
+                        let mut ids = (along.shots.iter().map(|s| a.send_picture(&s.full)))
+                            .collect::<Result<Vec<i64>, _>>()?;
+                        if let Some(b) = along.ink.and_then(|i| i.pack()) {
+                            let id = a.send_board(&b)?;
+                            ids.push(id);
+                            went = Some((b.revision, id));
+                            seeing.board = Some(b.board);
+                        }
+                        a.say(&text, seeing, &ids, spoken).map(|said| (said, ids))
+                    };
+                    let got = go();
+                    (went, got)
                 })
                 .await;
-            let _ = this.update(cx, |r, cx| r.natasha_posted(&api, id, got, cx));
+            let _ = this.update(cx, |r, cx| {
+                if let Some((rev, picture)) = went.filter(|_| r.same_api(&api)) {
+                    r.ink_went(With::Natasha, rev, picture, cx);
+                    let sending = r.natasha.outbox.front_mut().filter(|o| o.id == id);
+                    if let Some(i) = sending.and_then(|o| o.along.ink.as_mut()) {
+                        i.sent(picture);
+                    }
+                }
+                r.natasha_posted(&api, id, got, cx)
+            });
         })
         .detach();
     }
@@ -1622,11 +1700,15 @@ impl Root {
         }
         let n = &mut self.natasha;
         n.sending = false;
-        let o = n.outbox.pop_front().expect("剛看過");
+        let mut o = n.outbox.pop_front().expect("剛看過");
         let (said, ids) = match got {
             Ok(v) => v,
             Err(ApiError::Unauthorized) => return self.expired(),
             Err(e) => {
+                let lost = nook_core::picture::board_lost(&e);
+                if let Some(i) = o.along.ink.as_mut().filter(|_| lost) {
+                    i.lost();
+                }
                 // 這句和後面排著的都留給「再送一次」（整理重點有自己的鈕）
                 n.note = Some(e.to_string().into());
                 n.unsent = (std::iter::once(o).chain(n.outbox.drain(..)))
@@ -1635,6 +1717,9 @@ impl Root {
                 if !n.waiting() {
                     n.asked = None;
                 }
+                if lost {
+                    self.ink_lost(With::Natasha, cx);
+                }
                 return cx.notify();
             }
         };
@@ -1642,9 +1727,7 @@ impl Root {
             l.id = said.id;
             // 手上就有圖，不用再跟後端拿
             for (p, id) in l.pictures.iter_mut().zip(ids) {
-                if let Some(t) = n.pictures.remove(&p.id) {
-                    n.pictures.insert(id, t);
-                }
+                picture::settle(&mut n.pictures, p.id, id);
                 p.id = id;
             }
         }
@@ -1683,7 +1766,7 @@ impl Root {
     fn natasha_again(&mut self, cx: &mut Context<Self>) {
         for o in std::mem::take(&mut self.natasha.unsent) {
             self.natasha.lines.remove(o.id);
-            self.natasha_say_with(o.text, o.seeing, o.shots, false, o.notes, cx);
+            self.natasha_say_with(o.text, o.seeing, o.along, false, o.notes, cx);
         }
     }
 
@@ -1720,6 +1803,7 @@ impl Root {
                     moods: Vec::new(),
                     pictures: Vec::new(),
                     figure: (self.natasha.drawing.now(&self.natasha.figs)).map(|(_, f)| f.clone()),
+                    board: None,
                 });
             }
         }
@@ -1865,6 +1949,9 @@ impl Root {
     }
 
     fn natasha_live(&mut self, mut l: Live, done: bool, cx: &mut Context<Self>) {
+        if let Some(b) = l.board.take() {
+            self.ink_wrote(&b, cx);
+        }
         let n = &mut self.natasha;
         if !l.partial.is_empty() {
             n.partial.clone_from(&l.partial);
@@ -2279,6 +2366,9 @@ impl Root {
         tail: String,
         cx: &mut Context<Self>,
     ) {
+        if let Some(b) = last.as_ref().and_then(|l| l.board.as_ref()) {
+            self.ink_wrote(b, cx);
+        }
         if let Some(id) = self.natasha.notes_for.take().filter(|_| rest) {
             // 只認後端存好的那則；寫到一半的不存
             match last.as_ref().and_then(|l| trend::notes_in(&l.body)) {
@@ -2414,6 +2504,7 @@ impl Root {
         self.natasha.hears += 1;
         let (seq, hears) = (self.natasha.seq, self.natasha.hears);
         let at = HearAt::natasha(self.seeing_of(false, cx));
+        let ink = self.ink_now(With::Natasha, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
@@ -2433,7 +2524,7 @@ impl Root {
                 match got {
                     Ok(text) => {
                         r.natasha.pressed = true;
-                        r.natasha_heard(text, cx);
+                        r.ink_with(With::Natasha, ink, cx, |r, cx| r.natasha_heard(text, cx));
                         r.natasha.pressed = false;
                     }
                     Err(Some(e)) => r.natasha.note = Some(e.into()),
@@ -3237,7 +3328,7 @@ impl Root {
         if last.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
             self.natasha_wake();
         }
-        self.natasha_pictures(cx);
+        self.pictures_ready(With::Natasha, self.natasha_api(), cx);
         self.figs_ready(With::Natasha, cx);
         if let Some(s) = &self.natasha.stage {
             s.visible(true);
@@ -3294,6 +3385,7 @@ impl Root {
                         .tooltip("附圖（也可以直接貼上截圖）")
                         .on_click(cx.listener(|r, _, _, cx| r.natasha_pick(cx))),
                 )
+                .child(self.ink_button(With::Natasha, t, cx))
             })
             .child(
                 div()
@@ -3413,7 +3505,8 @@ impl Root {
         } else {
             ((None, None), (shots, Some(composer)))
         };
-        let talk = col().flex_1().min_h_0().child(chat).child(
+        let ink = self.ink_pane(With::Natasha, t, cx);
+        let talk = col().flex_1().min_h_0().child(chat).children(ink).child(
             div()
                 .flex_none()
                 .flex()

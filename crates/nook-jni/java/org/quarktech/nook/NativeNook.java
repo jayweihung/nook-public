@@ -290,7 +290,7 @@ public final class NativeNook {
     public static native String lessonHand();
     /** 問老師一句（不連網，接著叫 lessonHand 送）：回的同 lessonView，多了 cut（打斷了哪一題，拿去叫 lessonInterrupt；沒有是 null）；
      *  沒字、沒板書是 null。over：老師在念（reading）、已經寫出字的就打斷，不是就排在後面照順序答 */
-    public static native String lessonAsk(String question, boolean spoken, boolean over, boolean reading);
+    public static native String lessonAsk(String question, boolean spoken, boolean over, boolean reading, long ink);
     /** 換他說（不連網）：老師寫到一半的停在那裡，回的同 lessonAsk */
     public static native String lessonCut();
     /** 課為了一句問話停著時一直問（不連網）：held 課本來在講、為了問話才停；told 答完也念完了；quiet 沒人說話、人還在教室。
@@ -490,7 +490,9 @@ public final class NativeNook {
     /** 這一頁（natHere 那份）歸哪一串對話，不連網：{"topic":鍵|null,"label"}（#870） */
     public static native String natashaTopic(String here);
     /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補；pictures 是 natashaSendPicture 給的 id，spoken：用講的、等著聽回答：{"job"|null} */
-    public static native String natashaSay(String text, String here, long[] pictures, boolean spoken);
+    public static native String natashaSay(String text, String here, long[] pictures, boolean spoken, long ink);
+    /** 上傳手寫板的第 no 份（PadCore.freeze 的號碼，會連網）：{"id"} 或 {"error","login"}；傳過的回同一張 */
+    public static native String natashaSendInk(long no);
     /** 上傳要附的一張（PNG 或 JPEG，已經縮小、重新編過）：{"id"} 或 {"error"} */
     public static native String natashaSendPicture(byte[] image);
     /** 附過的圖；過期清掉的回空的陣列，這次拿不到回 null */
@@ -533,6 +535,8 @@ public final class NativeNook {
     public static native long chatStart(boolean barge);
     /** 這支麥克風現在用哪組裝置（org.quarktech.voice.Line.device）。不連網、不寫檔、不寫 log */
     public static native void chatDevice(long id, String name);
+    /** 系統說這個 App 現在收不收得到音（org.quarktech.voice.Line.silenced）。不連網 */
+    public static native void chatSilenced(long id, boolean off);
     /** 麥克風一塊一塊給（hers：她 0 沒事、1 在想、2 在念），回什麼見 org.quarktech.voice.Line；結束了 -1。不連網 */
     public static native long chatHear(long id, byte[] pcm, int len, int hers);
     /** 麥克風那邊的事（Talk 的 on 給的）：{"k":"hold"（她先停著）|"cut"（插話）|"listen","n"|"end","text"}；裝置壞了這類是 null。wrote：對方這則已經寫出字了。不連網 */

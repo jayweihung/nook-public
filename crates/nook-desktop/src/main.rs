@@ -16,6 +16,7 @@ mod hand;
 mod icons;
 #[cfg(test)]
 mod ime_blur;
+mod ink;
 mod last;
 mod late;
 mod lesson;
@@ -336,6 +337,8 @@ struct Root {
     mine: Option<Mine>,
     wiki: wiki::Wiki,
     natasha: natasha::Natasha,
+    /// 手寫板（ink.rs）
+    ink: ink::Inks,
     /// 等回答、邊寫邊出字的計時在跑（[`Root::typing_tick`]）
     typing: bool,
     /// 要念、正在念的時候接著哪副耳機
@@ -622,6 +625,7 @@ impl Root {
             waits: Default::default(),
             old: Default::default(),
             natasha: natasha::Natasha::default(),
+            ink: ink::Inks::default(),
             typing: false,
             ears: None,
             signing_in: false,
@@ -1275,11 +1279,13 @@ impl Root {
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M").to_string();
         let (id, md) = (book.id, reader::notes_md(&book.title, &book.notes, &now));
         let home = std::env::home_dir().unwrap_or_default();
+        let Some(doing) = crate::swap::picker() else {
+            return;
+        };
         let ask = cx.prompt_for_new_path(
             &home.join("Downloads"),
             Some(&reader::notes_file(&book.title)),
         );
-        let doing = crate::swap::doing();
         cx.spawn(async move |this, cx| {
             let _doing = doing;
             let done = match ask.await {
@@ -1644,6 +1650,7 @@ impl Root {
         self.palette = None;
         self.recent.clear();
         self.natasha_reset();
+        self.ink = ink::Inks::default();
         self.mine = None;
         self.covers.clear();
         self.settings_reset();

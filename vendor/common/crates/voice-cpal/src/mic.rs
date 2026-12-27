@@ -14,6 +14,7 @@ use crate::out::{self, DeviceId};
 use crate::{input, lock, Play, Soft, Speaker, Tap};
 use common_voice::ear::{Ear, Heard};
 use common_voice::live::{self, Event, Hers, Live, Slips};
+use common_voice::silent::{Dead, Floor, LOUD};
 use common_voice::speech::{self, RECORD_MAX_S};
 use common_voice::stay;
 
@@ -61,72 +62,6 @@ fn input_stream(
     input::open(buf, max, lost)
 }
 
-/// 麥克風開著卻一點聲音都沒有：靜音鍵、權限沒開、選到收不到音的那支（蓋著的筆電內建麥克風）、USB 麥克風
-/// 自己當掉，系統照樣給一串 0。正常的麥克風再安靜也有底噪。聊到一半才變成這樣的也要說（#1318），
-/// 要不要算由 [`Talk::run`] 對照過再決定（[`Dead::gone`]）；沒人講話就送全 0 的耳機沒有底噪，不算壞
-#[derive(Default)]
-struct Dead {
-    heard: bool,
-    /// 連著幾個都是 0
-    n: usize,
-    said: bool,
-    floor: Floor,
-}
-
-/// 這支麥克風安靜時有沒有底噪：連著 1 秒小聲、又不是 0
-#[derive(Default)]
-struct Floor {
-    n: usize,
-    has: bool,
-}
-
-impl Floor {
-    fn hear(&mut self, pcm: &[i16]) {
-        if !pcm.is_empty() {
-            let low = pcm.iter().any(|s| s.unsigned_abs() > 1) && speech::rms(pcm) < LOUD;
-            self.n = if low { self.n + pcm.len() } else { 0 };
-            self.has |= self.n >= speech::LISTEN_RATE as usize;
-        }
-    }
-}
-
-impl Dead {
-    /// 這麼久都是 0 才說
-    const S: Duration = Duration::from_secs(2);
-
-    /// 現在要不要說沒聲音
-    fn hear(&mut self, pcm: &[i16]) -> bool {
-        self.floor.hear(pcm);
-        if pcm.iter().any(|s| s.unsigned_abs() > 1) {
-            self.alive();
-        } else {
-            self.n += pcm.len();
-        }
-        self.said |= !self.heard && self.still(Self::S);
-        self.said
-    }
-
-    /// 連著這麼久都是 0
-    fn still(&self, long: Duration) -> bool {
-        self.n as f32 >= long.as_secs_f32() * speech::LISTEN_RATE as f32
-    }
-
-    /// 麥克風是好的
-    fn alive(&mut self) {
-        (self.heard, self.said, self.n) = (true, false, 0);
-    }
-
-    /// 要不要重開試試。他按了靜音的不用：放開時這支就收得到
-    fn retry(&self, muted: bool, tries: &Tries) -> bool {
-        self.said && self.heard && !muted && tries.left()
-    }
-
-    /// 有過聲音，後來沒了：有聲音進來之前都算
-    fn gone(&mut self) {
-        self.said = true;
-    }
-}
-
 /// 這次聊天重開過麥克風幾次
 #[derive(Default)]
 struct Tries {
@@ -137,6 +72,11 @@ struct Tries {
 }
 
 impl Tries {
+    /// 要不要重開試試。他按了靜音的不用：放開時這支就收得到
+    fn retry(&self, dead: &Dead, muted: bool) -> bool {
+        dead.said && dead.heard && !muted && self.left()
+    }
+
     /// 還能重開：沒用過，或上次重開有用；最多 [`TIMES`] 次
     fn left(&self) -> bool {
         self.n < TIMES && (self.last.is_none() || self.helped)
@@ -417,8 +357,6 @@ const STALLED: &str = "系統的回音消除沒有啟動";
 const DOUBT: Duration = Duration::from_secs(1);
 /// 一般的麥克風聽得到有人講話這麼久（安靜的扣掉一半），通話收音還是全 0：真的壞了
 const TALKED: f32 = 0.5;
-/// 一般的麥克風這麼大聲（RMS）一定算有人在講
-const LOUD: f32 = 0.01;
 /// 講得小聲的：比這支麥克風安靜時大 [`OVER`] 倍，而且不小於這個
 const FAINT: f32 = 0.004;
 const OVER: f32 = 4.;
@@ -580,6 +518,8 @@ pub struct Talk {
     name: Arc<OnceLock<String>>,
     why: Arc<OnceLock<String>>,
     dead: Arc<AtomicBool>,
+    /// 全是 0，還不能說壞了（[`Talk::unsure`]）
+    unsure: Arc<AtomicBool>,
     /// 沒聲音時系統說它有沒有被按成靜音（[`Talk::muted`]）
     muted: Arc<Mutex<Option<bool>>>,
     seen: Seen,
@@ -612,6 +552,7 @@ impl Talk {
             name: Arc::default(),
             why: Arc::default(),
             dead: Arc::default(),
+            unsure: Arc::default(),
             muted: Arc::default(),
             seen: Seen::default(),
             her: None,
@@ -666,6 +607,7 @@ impl Talk {
         let (barge, mic) = (self.barge.clone(), self.name.clone());
         let (still, raw) = (self.dead.clone(), self.raw.clone());
         let (why, mute) = (self.why.clone(), self.muted.clone());
+        let unsure = self.unsure.clone();
         let soft = self.her.clone().map(Soft);
         std::thread::spawn(move || {
             let mut lost = Arc::new(AtomicBool::new(false));
@@ -821,9 +763,10 @@ impl Talk {
                     *lock(&mute) = off;
                 }
                 still.store(dead.said, Ordering::Relaxed);
+                unsure.store(dead.unsure(), Ordering::Relaxed);
                 // 重開一次：有的 USB 麥克風重開就好
                 let off = *lock(&mute) == Some(true);
-                if dead.retry(off, &tries) {
+                if tries.retry(&dead, off) {
                     if live.over() {
                         break;
                     }
@@ -925,6 +868,11 @@ impl Talk {
     /// 開到現在一點聲音都沒進來
     pub fn dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
+    }
+
+    /// 全是 0，還不能說壞了：可能是，也可能是安靜就送全 0 的耳機。不要寫「開口就能插話」，要給他按得到的
+    pub fn unsure(&self) -> bool {
+        self.unsure.load(Ordering::Relaxed)
     }
 
     /// 沒聲音時（[`Talk::dead`]）系統說它有沒有被按成靜音；不知道是 `None`
@@ -1069,7 +1017,7 @@ mod tests {
         assert!((0..50).all(|_| !d.hear(&zero)));
         assert!(d.still(Dead::S));
         d.gone();
-        assert!(d.retry(false, &Tries::default()) && !d.retry(true, &Tries::default()));
+        assert!(Tries::default().retry(&d, false) && !Tries::default().retry(&d, true));
         assert!(d.hear(&zero) && !d.hear(&one) && !d.still(DOUBT));
         for m in [None, Some(false)] {
             assert_eq!(why_dead("Yeti", m), dead_note("Yeti"));

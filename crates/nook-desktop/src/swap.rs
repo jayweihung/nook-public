@@ -71,6 +71,31 @@ pub(crate) fn doing() -> Doing {
     Doing(())
 }
 
+/// 選檔、存檔的鈕按下去先問這個：已經開著一個（可能被蓋在後面），就把它拿到最前面，不再多開（None）
+pub(crate) fn picker() -> Option<Doing> {
+    #[cfg(target_os = "macos")]
+    if front_picker() {
+        return None;
+    }
+    Some(doing())
+}
+
+/// Windows 的選檔視窗開著時，後面那個按不到，不用擋
+#[cfg(target_os = "macos")]
+fn front_picker() -> bool {
+    use objc2_app_kit::{NSApplication, NSSavePanel};
+    let Some(main) = objc2::MainThreadMarker::new() else {
+        return false; // 測試不在主執行緒跑，那裡沒有視窗
+    };
+    // 選檔的 NSOpenPanel 也是一種 NSSavePanel
+    let all = NSApplication::sharedApplication(main).windows();
+    let open = (all.iter()).find(|w| w.isVisible() && w.downcast_ref::<NSSavePanel>().is_some());
+    if let Some(w) = &open {
+        w.makeKeyAndOrderFront(None);
+    }
+    open.is_some()
+}
+
 impl Drop for Doing {
     fn drop(&mut self) {
         DOING.set(DOING.get() - 1);
@@ -149,6 +174,7 @@ pub(crate) fn half(r: &Root, cx: &App) -> Option<&'static str> {
     let page = r.page();
     [
         (typing(cx), "框裡有字"),
+        (r.ink_kept(cx), "手寫板上有字"),
         (
             r.reading.as_ref().is_some_and(|b| b.noting),
             "書上的筆記寫到一半",

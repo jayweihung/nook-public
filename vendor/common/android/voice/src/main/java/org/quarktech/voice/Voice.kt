@@ -49,6 +49,8 @@ interface Line {
     fun hear(id: Long, pcm: ByteArray, n: Int, hers: Int): Long
     /** 第 [id] 次現在用哪組麥克風和喇叭（給 `Live::device`，不寫檔、不寫 log）：沒變就用上次量的回音，換了就重量；空的是分不出來。不接就每次開麥克風都重量 */
     fun device(id: Long, name: String) {}
+    /** 系統說這個 App 現在收不收得到音（給 `Live::silenced`）：不接就要全 0 滿 10 秒才看得出來 */
+    fun silenced(id: Long, off: Boolean) {}
     fun end()
 }
 
@@ -244,6 +246,12 @@ class Talk(ctx: Context, private val am: AudioManager, private val line: Line, p
     @Volatile var talking = false; private set
     /** 她在念的時候也聽得到他；一直聽到她自己就改成她講完才聽（false） */
     @Volatile var barge = true; private set
+    /** 麥克風沒有聲音進來：不要寫「在聽」「開口就能插話」 */
+    @Volatile var dead = false; private set
+    /** 全是 0，還不能說壞了：不要寫「開口就能插話」，要給「換我說」 */
+    @Volatile var unsure = false; private set
+    /** 沒聲音是系統關的（按了靜音、收起麥克風、別的 App 占著），不是麥克風自己 */
+    @Volatile var off = false; private set
     /** 這次聊的號碼，給 chatSay */
     @Volatile var id = 0L; private set
 
@@ -298,6 +306,7 @@ class Talk(ctx: Context, private val am: AudioManager, private val line: Line, p
             var dev = ""
             var out = -1
             var at = 0
+            var ticks = 0
             val chunk = ByteArray(640) // 0.02 秒：她自己的回音要在 0.1 秒內小下去才不會停，不多等
             while (open) {
                 val n = rec.read(chunk, 0, chunk.size)
@@ -310,10 +319,13 @@ class Talk(ctx: Context, private val am: AudioManager, private val line: Line, p
                     val now = route(rec, calling)
                     if (now != dev) { dev = now; line.device(id, now) }
                 }
+                if (ticks++ % 25 == 0) { off = am.isMicrophoneMute || rec.activeRecordingConfiguration?.isClientSilenced == true; line.silenced(id, off) }
                 val r = line.hear(id, chunk, n, hers())
                 if (r < 0) return stop(BROKEN)
                 talking = r and 16L != 0L
                 barge = r and 32L != 0L
+                dead = r and 64L != 0L
+                unsure = r and 128L != 0L
                 // 要小百分之幾；小聲的時候每次都設：剛換的 AudioTrack、前一份聊天晚收尾把它還原了，都會再設回來
                 val less = ((r shr 40) and 127L).toInt()
                 if (less > 0 || soft) soften(1f - less / 100f)

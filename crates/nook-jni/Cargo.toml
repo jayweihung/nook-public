@@ -18,6 +18,8 @@ nook-draw = { path = "../nook-draw" }
 qt-chart = { path = "../../vendor/common/crates/chart", package = "common-chart" }
 # 登入（PKCE、換金鑰），跟桌面版同一份；Android 的金鑰存 Keystore（qt-auth/android 的 KeyVault）
 qt-auth = { path = "../../vendor/common/crates/auth", package = "common-auth" }
+# 手寫板（#1300）：板子和它的 JNI（org.quarktech.pad.PadCore）
+common-pad-jni = { path = "../../vendor/common/crates/pad-jni" }
 # 跟 qt-jni 同版
 jni = "=0.21.1"
 serde_json = "=1.0.157"

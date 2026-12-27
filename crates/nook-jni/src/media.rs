@@ -1036,16 +1036,16 @@ mod tests {
             line: 0xdddddd,
             accent: 0x8a5a2b,
         };
-        let png = c.png(1060., 154., 3., &colors, None).unwrap();
+        let png = c.png(1070., 154., 3., &colors, None).unwrap();
         // PNG 檔頭的寬高
         let side = |i| u32::from_be_bytes(png[i..i + 4].try_into().unwrap());
-        assert_eq!((side(16), side(20)), (3180, 462));
+        assert_eq!((side(16), side(20)), (3210, 462));
         // 2026-12-24 是星期四：最右欄第五列
         assert_eq!(
-            c.hit(1060., 154., 1045., 14. + 90.).as_deref(),
+            c.hit(1070., 154., 1045., 14. + 90.).as_deref(),
             Some("2026-12-24")
         );
-        assert_eq!(c.hit(1060., 154., 1045., 150.), None);
+        assert_eq!(c.hit(1070., 154., 1045., 150.), None);
     }
 
     fn cues() -> Vec<Cue> {

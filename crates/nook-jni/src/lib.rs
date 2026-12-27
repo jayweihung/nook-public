@@ -197,6 +197,7 @@ pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
         natasha::drop_figures();
         natasha::drop_cards();
         nook_core::chat::forget(); // 量過的回音也不留給下一個帳號（同電腦版 natasha_reset）
+        common_pad_jni::forget(); // 上一個帳號的手寫板
         words::forget();
     }
     if out {

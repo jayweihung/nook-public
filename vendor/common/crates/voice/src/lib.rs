@@ -5,6 +5,7 @@
 pub mod ear;
 pub mod live;
 pub mod open_mic;
+pub mod silent;
 pub mod slot;
 pub mod speech;
 pub mod stay;

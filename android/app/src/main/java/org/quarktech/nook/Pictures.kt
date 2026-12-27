@@ -22,6 +22,7 @@ import android.widget.PopupWindow
 import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
+import org.quarktech.pad.PadCore
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.Executors
@@ -42,6 +43,9 @@ internal class Pictures(private val act: NookActivity, private val changed: () -
         private const val SIDE = 2000
         private const val MAX_BYTES = 3_500_000
         const val NEED_WORDS = "跟圖一起打一句話再送"
+        const val BOARD_TOO = "一次最多 3 張圖，手寫板也算一張：拿掉一張圖，或這句不帶板子"
+        /** 還沒傳好的手寫板在對話串裡的編號：同 nook-jni lesson.rs 的 INK */
+        private const val INK = -(1L shl 40)
         private const val TOO_MANY = "一次最多附 3 張圖"
         const val FITTING = "圖還在準備，等一下再送"
         private const val BAD = "這個檔不是能附的圖，請用 PNG 或 JPG"
@@ -49,6 +53,9 @@ internal class Pictures(private val act: NookActivity, private val changed: () -
 
     /** 要附的一張：full 是送出去的 PNG 或 JPEG */
     class Shot(val full: ByteArray, val thumb: Bitmap)
+
+    /** 跟一句話一起送的；ink：帶著哪一份手寫板（[Boards.freeze]），沒帶是 0，算在圖的最後一張 */
+    class Along(val shots: List<Shot> = emptyList(), val ink: Long = 0)
 
     /** 要跟下一句一起送的；拿掉的從沒離開這支手機 */
     private val shots = ArrayList<Shot>()
@@ -58,16 +65,20 @@ internal class Pictures(private val act: NookActivity, private val changed: () -
     /** 對話串裡附過的圖：圖、「圖已過期」這類的字；剛送出、還沒拿到後端 id 的用負的編號 */
     private val seen = HashMap<Long, Any>()
     private var temp = 0L
+    /** 傳好了、換成後端編號的：還在拿的那張回來時放對地方 */
+    private val moved = HashMap<Long, Long>()
     /** 登出一次加一：上一個帳號的晚回來就丟掉 */
-    private var epoch = 0
+    @Volatile var epoch = 0; private set
     /** 一次縮一張：三張大照片一起解會吃掉太多記憶體 */
     private val work = Executors.newSingleThreadExecutor()
     private var row: LinearLayout? = null
 
     val any get() = shots.isNotEmpty()
-    fun take(): List<Shot> = shots.toList().also { shots.clear(); fill() }
+    /** 再帶一塊手寫板就太多了 */
+    val full get() = shots.size >= MAX
+    fun take(ink: Long) = Along(shots.toList(), ink).also { shots.clear(); fill() }
 
-    fun reset() { shots.clear(); seen.clear(); fitting = 0; epoch++; photo.delete(); fill() }
+    fun reset() { shots.clear(); seen.clear(); moved.clear(); fitting = 0; epoch++; photo.delete(); fill() }
     fun close() { work.shutdown() }
 
     // ---- 附圖 ----
@@ -212,25 +223,29 @@ internal class Pictures(private val act: NookActivity, private val changed: () -
     // ---- 送出、對話串裡的 ----
 
     /** 剛送出那句先用手上的圖：給暫時的編號 */
-    fun hold(of: List<Shot>) = JSONArray(of.map { s -> (--temp).also { seen[it] = s.thumb } })
+    fun hold(of: Along) = JSONArray(of.shots.map { s -> (--temp).also { seen[it] = s.thumb } } + listOf(INK - of.ink).filter { of.ink > 0 })
 
-    /** 上傳（背景叫）：`{"ids":[…]}` 或後端回的 `{"error"}` */
-    fun send(of: List<Shot>): JSONObject {
+    /** 上傳（背景叫）：`{"ids":[…]}` 或後端回的 `{"error"}`。`login`：按送出那時的 [epoch]，傳到一半登出了就不傳、那句也不送 */
+    fun send(of: Along, login: Int): JSONObject {
         val ids = JSONArray()
-        for (s in of) {
-            val j = JSONObject(NativeNook.natashaSendPicture(s.full))
+        for (up in of.shots.map { s -> { NativeNook.natashaSendPicture(s.full) } } + listOf({ NativeNook.natashaSendInk(of.ink) }).filter { of.ink > 0 }) {
+            if (login != epoch) break
+            val j = JSONObject(up())
             if (!j.has("id")) return j
             ids.put(j.getLong("id"))
         }
+        if (login != epoch) return JSONObject().put("error", "登出了")
         return JSONObject().put("ids", ids)
     }
 
     /** 送到了：手上就有圖，暫時的編號換成後端的，不用再拿 */
     fun sent(line: JSONObject, ids: JSONArray) {
         val was = line.optJSONArray("pictures") ?: return
-        for (i in 0 until min(was.length(), ids.length())) seen.remove(was.getLong(i))?.let { seen[ids.getLong(i)] = it }
+        for (i in 0 until min(was.length(), ids.length())) sent(was.getLong(i), ids.getLong(i))
         line.put("pictures", ids)
     }
+
+    fun sent(was: Long, id: Long) { moved[was] = id; seen.remove(was)?.let { seen[id] = it } }
 
     /** 那句附的圖，排在那句上面；還沒拿的去拿。沒附回 null */
     fun views(ids: JSONArray?): View? {
@@ -257,13 +272,13 @@ internal class Pictures(private val act: NookActivity, private val changed: () -
         seen[id] = "載入中…"
         val e = epoch
         act.pics.execute {
-            val b = NativeNook.natashaPicture(id)
+            val b = if (id < INK) PadCore.picture(INK - id) else NativeNook.natashaPicture(id)
             val got: Any = when {
                 b == null -> MISSED
                 b.isEmpty() -> "圖已過期"
                 else -> act.shrink(b)?.let(::small) ?: MISSED
             }
-            act.ui.post { if (!act.isDestroyed && e == epoch) { seen[id] = got; changed() } }
+            act.ui.post { if (!act.isDestroyed && e == epoch) { seen[moved[id] ?: id] = got; changed() } }
         }
     }
 }

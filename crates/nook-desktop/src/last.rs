@@ -34,6 +34,8 @@ pub(crate) struct Last {
     natasha: bool,
     /// Natasha 放大著（`page` 是放大前那頁）
     big: bool,
+    /// Natasha 欄畫著的對話是哪一串、叫什麼（換頁接著聊的，不一定是現在這頁那串）
+    talk: Option<(Option<String>, String)>,
     win: Option<Win>,
 }
 
@@ -161,6 +163,7 @@ impl Root {
                 llm: self.map_at(),
                 natasha: self.natasha_open,
                 big: self.section == Section::Natasha,
+                talk: self.natasha_shows(),
                 win: self.last.win.take(),
             };
         }
@@ -209,6 +212,7 @@ impl Root {
         };
         save(&self.last_saved);
         self.natasha_open = l.natasha;
+        self.natasha_resume(l.talk);
         if let Some((id, ext, title)) = l.book {
             if let Some(kind) = BookKind::from_ext(&ext) {
                 self.open(id, kind, title.into(), None, cx);

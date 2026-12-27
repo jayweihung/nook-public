@@ -137,6 +137,13 @@ pub(crate) const WIKI_TOC_LOW: Pane = Pane {
     ..row("wiki-toc-low", 0., 80., 2000., 1.)
 };
 
+/// 手寫板（Natasha 欄、上課都是這塊的高），線在上面
+pub(crate) const INK: Pane = Pane {
+    right: false,
+    inner: false,
+    ..row("ink", 260., 140., 900., 0.5)
+};
+
 /// LLM 設計台左邊的旋鈕
 pub(crate) const LLM_SIDE: Pane = col("llm-side", 288., 220., 480., 0.45);
 /// LLM 程式練習：題目在程式框左邊

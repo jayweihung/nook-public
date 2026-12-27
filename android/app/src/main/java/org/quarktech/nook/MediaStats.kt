@@ -143,8 +143,8 @@ internal class MediaStats(private val act: NookActivity) {
     }
 
     private companion object {
-        /** 年曆 53 週、一週 20 dp */
-        const val YEAR_W = 1060
+        /** 年曆 53 週、一週 20 dp，右邊多 10 dp 標星期幾 */
+        const val YEAR_W = 1070
         const val YEAR_H = 154
     }
 }

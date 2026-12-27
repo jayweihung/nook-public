@@ -286,8 +286,10 @@ impl Root {
         let id = b.id;
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
         let dir = home.map(|h| PathBuf::from(h).join("Downloads"));
+        let Some(doing) = crate::swap::picker() else {
+            return;
+        };
         let pick = cx.prompt_for_new_path(&dir.unwrap_or_default(), Some(&b.save_name()));
-        let doing = crate::swap::doing();
         cx.spawn(async move |this, cx| {
             let _doing = doing;
             let path = match pick.await {

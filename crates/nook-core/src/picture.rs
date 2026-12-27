@@ -2,6 +2,8 @@
 //! 送 `attachment_ids`（[`Client::say`]）；對話串裡照 id 拿縮圖。圖由畫面先縮小、重新編過才交進來
 //! （手機照片裡的拍攝地點不會跟著出去），檔名也不送。
 
+use common_pad::carry::Packed;
+use common_pad::Pad;
 use serde::Deserialize;
 
 use crate::api::{check_detail, copy_limited, ApiError, Client, Result};
@@ -16,6 +18,8 @@ pub const MAX_BYTES: usize = 3_500_000;
 pub const NEED_WORDS: &str = "跟圖一起打一句話再送";
 /// 多的那幾張不收
 pub const TOO_MANY: &str = "一次最多附 3 張圖";
+/// 附滿了又帶板子
+pub const BOARD_TOO: &str = "一次最多 3 張圖，手寫板也算一張：拿掉一張圖，或這句不帶板子";
 /// 圖還在縮就按送出、說完一句
 pub const FITTING: &str = "圖還在準備，等一下再送";
 
@@ -61,7 +65,22 @@ pub fn raster(b: &[u8]) -> bool {
     )
 }
 
+/// 新的一塊手寫板；`device`：這台的短代號（電腦 d、手機 p）
+pub fn board(device: &str) -> Pad {
+    Pad::new(&uuid::Uuid::new_v4().to_string(), device)
+}
+
+/// 問題帶著上次那張圖卻被退回來：圖可能清掉了，忘掉那個 id，他再按一次才重傳
+pub fn board_lost(e: &ApiError) -> bool {
+    matches!(e, ApiError::Refused(..) | ApiError::Http(400..=499))
+}
+
 impl Client {
+    /// 送出那一刻的板子（#1300）→ 圖的 id；沒改過的用上次那張，不重傳
+    pub fn send_board(&self, b: &Packed) -> Result<i64> {
+        b.same.map_or_else(|| self.send_picture(&b.png), Ok)
+    }
+
     /// 上傳一張（PNG 或 JPEG）→ id。後端不收的原因照原話回
     pub fn send_picture(&self, bytes: &[u8]) -> Result<i64> {
         let (mime, ext) = kind(bytes).ok_or(ApiError::Parse("只能附圖片".into()))?;

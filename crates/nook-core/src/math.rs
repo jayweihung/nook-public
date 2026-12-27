@@ -4,9 +4,9 @@
 //! - 排不出來的留原文；程式碼、錢號（`$20`）不動
 
 use crate::wiki::escape_text;
+use common_pad::tex::{self, face, MAX_TEX};
 use ratex_types::color::Color;
 use ratex_types::display_item::{DisplayItem, DisplayList};
-use ratex_types::math_style::MathStyle;
 use ratex_types::path_command::PathCommand;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -16,9 +16,7 @@ use std::time::{Duration, Instant};
 pub const MATH_URL: &str = "nook-math:";
 /// 一頁最多畫幾條不一樣的（再多的換 Unicode，換不了的留原文）、一條最長幾個 byte、一頁最多排多久
 const MAX_MATH: usize = 600;
-const MAX_TEX: usize = 4096;
 const PAGE_TIME: Duration = Duration::from_secs(2);
-const STACK: usize = 16 << 20;
 /// 數學字型看起來比內文小，放大一點才一樣大（KaTeX 用 1.21）
 const SCALE: f32 = 1.15;
 /// 四周留一點，字的邊才不會被切掉（千分之一 em）
@@ -150,14 +148,7 @@ impl Maths {
             return None;
         }
         let t = Instant::now();
-        // 套件最多收 32 層，背景執行緒 512 KB 的堆疊（macOS）放不下，另開一條大的；panic 也當排不出來
-        let m = std::thread::scope(|s| {
-            let t = std::thread::Builder::new().stack_size(STACK);
-            t.spawn_scoped(s, || typeset(tex, block))
-                .ok()?
-                .join()
-                .ok()?
-        });
+        let m = typeset(tex, block);
         self.spent += t.elapsed();
         let n = m.map(|m| {
             self.list.push(m);
@@ -386,34 +377,18 @@ fn clean(tex: &str) -> String {
     res
 }
 
-/// 排一條
+/// 排一條。長度、`\mathchoice`、大堆疊、當掉接得住都在 common-pad 的入口裡（手寫板同一套）
 fn typeset(tex: &str, block: bool) -> Option<Math> {
-    // \mathchoice 一層排四次，疊幾層就跑不完；wiki 沒在用
-    if tex.len() > MAX_TEX || tex.contains("\\mathchoice") {
-        return None;
-    }
-    let nodes = ratex_parser::parser::parse(tex).ok()?;
-    let opts = ratex_layout::LayoutOptions {
-        style: if block {
-            MathStyle::Display
-        } else {
-            MathStyle::Text
-        },
-        ..Default::default()
-    };
-    let list = ratex_layout::to_display_list(&ratex_layout::layout(&nodes, &opts));
-    let ok = |n: f64| n.is_finite() && (0.0..1000.0).contains(&n);
-    if !(ok(list.width) && ok(list.height) && ok(list.depth)) || list.width <= 0.0 {
-        return None;
-    }
-    let (body, up, down) = body(&list)?;
-    Some(Math {
-        tex: tex.into(),
-        block,
-        width: list.width * 1000.0,
-        height: up.max(list.height * 1000.0),
-        depth: down.max(list.depth * 1000.0),
-        body,
+    tex::typeset(tex, block, |list| {
+        let (body, up, down) = body(list)?;
+        Some(Math {
+            tex: tex.into(),
+            block,
+            width: list.width * 1000.0,
+            height: up.max(list.height * 1000.0),
+            depth: down.max(list.depth * 1000.0),
+            body,
+        })
     })
 }
 
@@ -595,13 +570,6 @@ fn paint(attr: &str, c: &Color) -> String {
     }
     let n = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     format!(" {attr}=\"#{:02x}{:02x}{:02x}\"", n(c.r), n(c.g), n(c.b))
-}
-
-fn face(font: &str) -> Option<ttf_parser::Face<'static>> {
-    match ratex_katex_fonts::ttf_bytes(&format!("KaTeX_{font}.ttf"))? {
-        std::borrow::Cow::Borrowed(b) => ttf_parser::Face::parse(b, 0).ok(),
-        std::borrow::Cow::Owned(_) => None,
-    }
 }
 
 /// 字形的線條，單位是字型自己的（KaTeX 一個字 1000，都是整數）

@@ -293,8 +293,13 @@ class NookActivity : Activity() {
     private val natStarts get() = JSONArray(NativeNook.natashaStarters(natTopic ?: "")).let { a -> (0 until a.length()).map(a::getString) }
     private var natNote: String? = null
     /** 沒送出去的那句（字、當時在看的、附的圖）：「再送一次」用 */
-    private var natUnsent: Triple<String, String, List<Pictures.Shot>>? = null
-    private val pictures by lazy { Pictures(this, ::natFill, { natNote = it; natFill() }) { if (natNote == Pictures.FITTING) { natNote = null; natFill() } } }
+    private var natUnsent: Triple<String, String, Pictures.Along>? = null
+    internal val boards by lazy { Boards(this) }
+    /** 手寫板多高（dp），他拖過就記著 */
+    internal var padTall: Int
+        get() = natPrefs.getInt("pad", 260)
+        set(v) = natPrefs.edit().putInt("pad", v).apply()
+    internal val pictures by lazy { Pictures(this, { natFill(); teacher.pictured() }, { natNote = it; natFill() }) { if (natNote == Pictures.FITTING) { natNote = null; natFill() } } }
     private var natPartial = ""
     /** 寫到一半先交的圖（#778）：畫在寫到一半的那則下面，寫完那則自己有 */
     private var natFig: JSONObject? = null
@@ -402,7 +407,7 @@ class NookActivity : Activity() {
     @Volatile private var withTeacher = false
     private val natChatting get() = chatting && !withTeacher
     internal val teacherChatting get() = chatting && withTeacher
-    private val teacher get() = classroom.lesson
+    internal val teacher get() = classroom.lesson
     /** 在聊的那位的喇叭 */
     private val chatSpeaker get() = if (withTeacher) teacher.speaker() else speaker
     /** 在最前面：分割畫面點到另一邊的 App 時還看得到，但不是 */
@@ -1111,8 +1116,11 @@ class NookActivity : Activity() {
 
     /** 背景拿到的結果要重畫：正在打的字不掉焦點；按著說話時等放開再畫，不然會被當成取消 */
     private var redraw = false
+    /** 剛才等著的那次重畫（說完話、寫完那一筆） */
+    internal fun drawLate() { if (redraw && rec == null && !boards.writing) { redraw = false; ui.post { if (!isDestroyed) refresh() } } }
+    internal fun hideKeys() { currentFocus?.let { getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0) } }
     internal fun refresh() {
-        if (rec != null) { redraw = true; return }
+        if (rec != null || boards.writing) { redraw = true; return }
         val f = currentFocus as? EditText
         render()
         if (f != null && f.isAttachedToWindow && !f.hasFocus()) f.requestFocus()
@@ -3023,16 +3031,19 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     }
 
     /** 自己打的、說的一句：附著的圖跟著送（講解那些鈕走 [natAsk]、整理重點走 [natSay]，不帶圖）。沒送的回 false，打的字留著。
-     *  by：他怎麼問的（[chatStart]），問出去就開始一直聊；null 是聊天裡講的一句 */
-    private fun natTell(s: String, by: String? = null): Boolean {
+     *  by：他怎麼問的（[chatStart]），問出去就開始一直聊；null 是聊天裡講的一句。board：帶哪一份手寫板 */
+    private fun natTell(s: String, by: String? = null, board: Long = boards.freeze("")): Boolean {
         if (natStay && NativeNook.goOnOnly(s)) { natStay = false; speaker.pause(false); natFill(); natBarTick(); return true } // 停著時說「繼續」：從停的地方接著念
         if (NativeNook.holdOnly(s)) { natWait(); return true } // 只是叫她等：人對談時對方停下來安靜等，不會回一段話
-        val why = if (pictures.fitting > 0) Pictures.FITTING else if (s.isEmpty() && pictures.any) Pictures.NEED_WORDS else null
+        val ink = boards.still("", board)
+        val why = if (pictures.fitting > 0) Pictures.FITTING else if (ink > 0 && pictures.full) Pictures.BOARD_TOO else if (s.isEmpty() && pictures.any) Pictures.NEED_WORDS else null
         if (why != null) { natNote = why; natFill() }
         if (why != null || s.isEmpty()) return false
         // 用講的、等著聽：她先回一句短的
-        if (by == null) natSay(s, shots = pictures.take(), spoken = true)
-        else chatAsk(false, by) { natSay(s, shots = pictures.take(), spoken = by == "say" && (natChatting || look.getBoolean("voice"))) }
+        val along = pictures.take(ink)
+        boards.asked("")
+        if (by == null) natSay(s, along = along, spoken = true)
+        else chatAsk(false, by) { natSay(s, along = along, spoken = by == "say" && (natChatting || look.getBoolean("voice"))) }
         return true
     }
 
@@ -3053,13 +3064,13 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     }
 
     /** 說一句：她還在念、在寫就先停（後端也會打斷上一輪） */
-    internal fun natSay(t: String, visible: JSONArray? = null, notes: String? = null, shots: List<Pictures.Shot> = emptyList(), spoken: Boolean = false) {
+    internal fun natSay(t: String, visible: JSONArray? = null, notes: String? = null, along: Pictures.Along = Pictures.Along(), spoken: Boolean = false) {
         val here = natHere(visible, notes != null, true)
         natWikiSel = null; wikiSel = null
-        natPut(t, here, notes, shots, spoken)
+        natPut(t, here, notes, along, spoken)
     }
 
-    private fun natPut(t: String, here: String, notes: String? = null, shots: List<Pictures.Shot> = emptyList(), spoken: Boolean = false) {
+    private fun natPut(t: String, here: String, notes: String? = null, along: Pictures.Along = Pictures.Along(), spoken: Boolean = false) {
         if (natChatting) NativeNook.chatSaid()
         natStay = false // 新的一句就不等了（審查 4453194）
         natHush()
@@ -3068,6 +3079,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         if (notes == null) hot.still() // 整理重點不念出來，影片照播
         natNotes = notes
         val seq = natSeq
+        val login = pictures.epoch
         // 按鈕直接問的（講解、整理重點）比畫面先換頁：先換到這句的那一串，收尾時拿回那串
         val to = JSONObject(NativeNook.natashaTopic(here))
         if (str(to, "topic") != natTopic) {
@@ -3077,7 +3089,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         natPlugged = audio.plugged()
         // 一直聊暫停時打字問的（在另一串、有別的聲音在播）：念不念照念稿開關，不因為在聊就出聲
         if (natChatting && talk == null && !look.getBoolean("voice")) chatMute = natSeq
-        val mine = JSONObject().put("mine", true).put("body", t).put("pictures", pictures.hold(shots))
+        val mine = JSONObject().put("mine", true).put("body", t).put("pictures", pictures.hold(along))
         (natLines ?: JSONArray().also { natLines = it }).put(mine)
         if (natCue >= 0) natCueAsks++
         natAsking = true; natNote = null; natAsked = SystemClock.uptimeMillis(); natFill(); natTick()
@@ -3087,13 +3099,13 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             else c.getChildAt(c.childCount - 2)?.let { talkShow(it, 0, it.height + dp(120), false) }
         } }
         talkNet.execute {
-            val up = pictures.send(shots)
+            val up = pictures.send(along, login)
             val ids = up.optJSONArray("ids")
-            val j = if (ids == null) up else JSONObject(NativeNook.natashaSay(t, here, LongArray(ids.length(), ids::getLong), spoken))
+            val j = if (ids == null) up else JSONObject(NativeNook.natashaSay(t, here, LongArray(ids.length(), ids::getLong), spoken, along.ink))
             ui.post {
                 if (isDestroyed || natSeq != seq) return@post
                 natAsking = false
-                if (j.has("error")) natUnsent = Triple(t, here, shots).takeIf { natNotes == null } // 整理重點有自己的鈕
+                if (j.has("error")) natUnsent = Triple(t, here, along).takeIf { natNotes == null } // 整理重點有自己的鈕
                 if (natErr(j, "沒送出：")) return@post natNotesEnd(null)
                 if (ids != null) pictures.sent(mine, ids)
                 if (j.isNull("job")) { natNote = "她現在忙，等一下會回"; natNotesEnd(null) } else natFollow(j.getLong("job"), seq)
@@ -3110,6 +3122,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         load.execute {
             val j = JSONObject(NativeNook.natashaLive(job, rev))
             ui.post {
+                if (!isDestroyed && j.optBoolean("ink")) boards.refresh(true)
                 if (isDestroyed || natSeq != seq) return@post
                 if (j.has("error") && !j.optBoolean("login") && fails < 3) {
                     ui.postDelayed({ if (natSeq == seq) natFollow(job, seq, fails + 1) }, 2000)
@@ -3194,6 +3207,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         talkNet.execute {
             val j = JSONObject(NativeNook.natashaFinish(job))
             ui.post {
+                if (!isDestroyed && j.optBoolean("ink")) boards.refresh(true)
                 if (isDestroyed || natSeq != seq) return@post
                 natJob = -1
                 if (natErr(j, "")) { natHalf(""); natBlank(); natNotesEnd(null); return@post natFill() }
@@ -3492,7 +3506,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         avFailed = 0L
         drawer.execute { avClose(); NativeNook.avatarForget(File(noBackupFilesDir, "natasha").path) }
         natSeq++; natEpoch++; natLoad = 0; natSheet = false; natSide = false; natDock = false; natMoved = false; natCue = -1; cueTalk = null; cueChat = null; natBox?.setText("")
-        pictures.reset(); natFigs.forget(); natFigs.close()
+        pictures.reset(); boards.reset(); natFigs.forget(); natFigs.close()
     }
 
     private fun talkLabel() = when {
@@ -3726,9 +3740,10 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 val page = teacher.page
                 val hers = if (withTeacher) teacher.justSaid() else natScript.subList(maxOf(0, natAt - 1).coerceAtMost(natScript.size), minOf(natScript.size, natAt + 1)).joinToString("")
                 val here = if (withTeacher) null else natHere()
+                val ink = boards.freeze(if (withTeacher) teacher.padKey else "") // 講完那一刻的板子
                 listens.execute {
                     NativeNook.chatSay(c.id, n, hers, here)
-                    ui.post { if (talk === c) chatGot(c, n, withTeacher && teacher.page != page) }
+                    ui.post { if (talk === c) chatGot(c, n, withTeacher && teacher.page != page, ink) }
                 }
             }
             "none" -> Unit
@@ -3748,7 +3763,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     private fun natWait() { NativeNook.chatNext(); natStay = true; if (natSpeaker.isInitialized()) speaker.pause(true); natFill() }
 
     /** 聽寫回來了，核心說做什麼就做什麼。moved：問老師的是上一張，聽寫回來前翻走了，不送 */
-    private fun chatGot(c: Talk, n: Int, moved: Boolean) {
+    private fun chatGot(c: Talk, n: Int, moved: Boolean, ink: Long) {
         val acts = JSONArray(NativeNook.chatGot(c.id, n, moved, if (withTeacher) teacher.wait else natStay, c.talking))
         for (i in 0 until acts.length()) {
             val a = acts.getJSONObject(i)
@@ -3760,20 +3775,20 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 "hold" -> if (withTeacher) teacher.holdOn() else natWait()
                 // 不是在問她（一聲咳嗽、聽不出字、聽到的是她自己）：從停的地方接著念
                 "go" -> chatUnhold()
-                "say" -> chatTell(a.getString("text"), a.getBoolean("over"), a.getBoolean("held"))
+                "say" -> chatTell(a.getString("text"), a.getBoolean("over"), a.getBoolean("held"), ink)
             }
         }
     }
 
     /** 用講的就是一句話，跟打字一樣；會改資料的照舊要在畫面上按。held：他又在講下一句了，她先不出聲 */
-    private fun chatTell(said: String, over: Boolean, held: Boolean) {
+    private fun chatTell(said: String, over: Boolean, held: Boolean, ink: Long) {
         if (withTeacher) {
             // 他開口時老師還沒出聲出字：不算打斷，老師接著把第一句講完，這句排在後面
             if (!over && !held) chatUnhold()
-            if (!teacher.say(said, true, over)) teacher.unsaid(said)
+            if (!teacher.say(said, true, over, board = ink)) teacher.unsaid(said)
             return
         }
-        if (!natTell(said)) { natBox?.append(said); if (!held && !chatWait) chatUnhold() }
+        if (!natTell(said, board = ink)) { natBox?.append(said); if (!held && !chatWait) chatUnhold() }
         if (held) speaker.pause(true)
     }
 
@@ -3809,7 +3824,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
 
     /** 輸入那一列。聊的時候左邊多聲波、輸入框照樣能打字（沒字時寫輪到誰）、最右邊「結束」一直在；說話鍵和一直聊那顆收起來。
      *  暫停、沒聲音、聽不到他，或打了字蓋住提示時，上面多一行寫整句。只切看不看得到、不重建：打到一半的字和焦點都留著 */
-    internal inner class ChatBar(private val who: Boolean, private val box: EditText, private val hint: String, private val talkKey: View, private val go: View, private val plus: View?) : LinearLayout(this) {
+    internal inner class ChatBar(private val who: Boolean, private val box: EditText, private val hint: String, private val talkKey: View, private val go: View, plus: View?, hand: View) : LinearLayout(this) {
         private val word = text("", 13f, col(R.color.muted)).apply { setPadding(dp(18), dp(8), dp(18), 0) }
         private val waves = Waves(who).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         private val more = button("", false) { chatMine() }
@@ -3820,8 +3835,8 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             addView(word)
             addView(LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(if (plus == null) 16 else 4), 0, dp(4), 0)
-                plus?.let { addView(it, LayoutParams(dp(44), dp(48))) }
+                setPadding(dp(4), 0, dp(4), 0)
+                listOfNotNull(plus, hand).forEach { addView(it, LayoutParams(dp(44), dp(48))) }
                 addView(waves, LayoutParams(dp(44), dp(28)).apply { marginEnd = dp(10) })
                 addView(box, LayoutParams(0, dp(52), 1f))
                 addView(talkKey)
@@ -3844,9 +3859,10 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             val s = when {
                 other -> "暫停了，這是另一段對話"
                 c == null || chatLostAt != 0L -> if (chatLoudAt != 0L && now - chatLoudAt < 2000) "有別的聲音在播，停了再聽" else chatSaid
+                c.dead -> "麥克風沒有聲音"
                 c.talking -> "在聽你說"
                 chatWait -> "在聽寫"
-                hers == 2 -> if (c.barge && chatFirm) "多講幾個字就能插話" else if (c.barge) "開口就能插話" else "${she}講完再聽你說" + if (who || chatWhy.isEmpty()) "" else "：$chatWhy"
+                hers == 2 -> if (c.barge && chatFirm) "多講幾個字就能插話" else if (c.barge && c.unsure) "開口沒停就按「換我說」" else if (c.barge) "開口就能插話" else "${she}講完再聽你說" + if (who || chatWhy.isEmpty()) "" else "：$chatWhy"
                 hers == 1 -> "${she}在想"
                 chatBackAt != 0L && now - chatBackAt < 3000 -> "接著聽了"
                 teacher.resting -> "換你說，沒有要問就接著講課"
@@ -3855,11 +3871,12 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             // 她那欄不多一行：念稿一暫停這行就收起來，上面的按鈕會跳。原因寫在輸入框裡，每一句都看得到
             val deaf = who && hers == 2 && c?.barge == false && chatWhy.isNotEmpty()
             val send = go.contentDescription == "送出"
-            word.set(if (deaf) chatWhy else s)
-            word.see(c == null || deaf || chatLostAt != 0L || teacher.resting || box.text.isNotEmpty())
+            val dead = c?.dead == true
+            word.set(if (dead) if (c!!.off) "手機現在不讓這裡收音：看看是不是按了靜音、關了麥克風，或別的 App 在用" else "麥克風沒有聲音進來：看看耳機，或換一支麥克風" else if (deaf) chatWhy else s)
+            word.see(c == null || dead || deaf || chatLostAt != 0L || teacher.resting || box.text.isNotEmpty())
             tip(if (c == null) "暫停中，可以打字" else if (teacher.resting) "換你說" else if (deaf) "可以先打字" else s)
             if (waves.contentDescription != s) waves.contentDescription = s
-            val told = if (other) "在這段接著聽" else if (hers == 2 && c?.barge == false) "換我說" else ""
+            val told = if (other) "在這段接著聽" else if (hers == 2 && c != null && (!c.barge || c.dead || c.unsure)) "換我說" else ""
             more.set(told)
             more.see(told.isNotEmpty() && (other || !send)); go.see(send)
         }
@@ -3899,7 +3916,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             rec || c?.talking == true -> "listening"
             hers == 2 -> "speaking"
             hers == 1 || hearing || on && chatWait -> "thinking"
-            c != null -> "listening"
+            c != null && !c.dead -> "listening"
             else -> "idle"
         }
     }
@@ -3933,7 +3950,8 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     private fun talkUp(cancel: Boolean) {
         val r = rec ?: return
         rec = null
-        if (redraw) { redraw = false; ui.post { if (!isDestroyed) refresh() } }
+        drawLate()
+        val ink = if (cancel) 0 else boards.freeze("") // 講完那一刻的板子
         if (!cancel) natHearing = true
         natFill()
         val seq = natSeq
@@ -3949,7 +3967,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 if (j == null || natSeq != seq) { natFill(); return@post }
                 if (natErr(j, "")) return@post
                 val said = j.optString("text")
-                if (!natTell(said, "say")) natBox?.append(said) // 圖還在縮、沒送：說的字留在輸入框
+                if (!natTell(said, "say", ink)) natBox?.append(said) // 圖還在縮、沒送：說的字留在輸入框
             }
         }
     }
@@ -4117,7 +4135,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         val opening = natLoad != 2 && natNote != null
         if (opening) c.addView(say("nat", natNote!!) { natLoad = 0; natOpen() })
         for (s in listOfNotNull(natLooking.takeIf { natTyped.isNotEmpty() }, natNote.takeIf { !opening })) c.addView(text(s, 13f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, dp(4)) })
-        natUnsent?.let { (t, ctx, shots) -> c.addView(button("再送一次", false) { natLines?.let { a -> a.remove(a.length() - 1) }; if (natCue >= 0) natCueAsks--; natPut(t, ctx, shots = shots) }) }
+        natUnsent?.let { (t, ctx, along) -> c.addView(button("再送一次", false) { natLines?.let { a -> a.remove(a.length() - 1) }; if (natCue >= 0) natCueAsks--; natPut(t, ctx, along = along) }) }
         if (!here && natLoad == 2) draft.draw(c)
         natKeep()
         // 第一次畫到要找的那則：捲到它上面留一段（看得到前文），之後他自己捲不拉回來
@@ -4247,8 +4265,10 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         orientation = LinearLayout.VERTICAL
         background = GradientDrawable().apply { cornerRadius = dp(26).toFloat(); setColor(tone("card")) }
         elevation = dp(3).toFloat()
+        val (pad, hand) = boards.place(if (who) teacher.padKey else "", if (who) "老師" else "Natasha")
+        addView(pad, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         tray?.let { addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { marginStart = dp(16); marginEnd = dp(16) }) }
-        addView(ChatBar(who, box, hint, talk, go, plus))
+        addView(ChatBar(who, box, hint, talk, go, plus, hand))
     }
 
     /** 人物這時的樣子（畫圖執行緒問）。silent：沒出聲、只有字幕時這句講了幾秒，有聲音是 -1；left：看向左邊的字 */

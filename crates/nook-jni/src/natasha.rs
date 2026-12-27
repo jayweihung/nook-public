@@ -130,6 +130,7 @@ pub fn forget() {
     drop_cards();
     crate::chat::over();
     nook_core::chat::forget();
+    common_pad_jni::forget();
     hush();
 }
 
@@ -476,15 +477,16 @@ pub fn around(topic: &str, id: i64) -> Value {
 }
 
 /// 說一句：`{"job":…|null}`（null：她現在排不進去，下次醒來才回）。pictures 是 [`send_picture`] 拿到的 id；
-/// spoken：用講的、等著聽，她先回一句短的
-pub fn say(text: &str, here: &str, pictures: &[i64], spoken: bool) -> Value {
+/// spoken：用講的、等著聽，她先回一句短的；ink：帶著哪一份手寫板（[`send_ink`] 傳過、圖是 pictures 最後一張），沒帶是 0
+pub fn say(text: &str, here: &str, pictures: &[i64], spoken: bool, ink: i64) -> Value {
     let text = text.trim();
     if text.is_empty() {
         return fail("沒有字");
     }
     let here: Value = serde_json::from_str(here).unwrap_or(Value::Null);
     *speech() = None;
-    let seen = seeing(&here);
+    let mut seen = seeing(&here);
+    seen.board = common_pad_jni::board(ink);
     set_topic(seen.clone().fit().topic());
     // 選的字只跟著下一句送一次（審查 1d2dd8c）
     if let Some(b) = open().as_mut() {
@@ -492,7 +494,12 @@ pub fn say(text: &str, here: &str, pictures: &[i64], spoken: bool) -> Value {
     }
     match api().and_then(|a| a.say(text, seen, pictures, spoken)) {
         Ok(s) => json!({ "job": s.job }),
-        Err(e) => api_err(e),
+        Err(e) => {
+            if nook_core::picture::board_lost(&e) {
+                common_pad_jni::lost(ink);
+            }
+            api_err(e)
+        }
     }
 }
 
@@ -503,6 +510,27 @@ pub fn send_picture(bytes: &[u8]) -> Value {
         Err(e) => api_err(e),
     }
 }
+
+/// 上傳手寫板的第 no 份（#1300，會連網）：`{"id"}` 或 `{"error"}`；傳過的直接回那張
+pub fn send_ink(no: i64) -> Value {
+    // 先拿連線再出圖：中間登出、換人的話板子已經清掉，不會用新的帳號送
+    let sent = api().and_then(|a| {
+        let Some(p) = common_pad_jni::pack(no) else {
+            return Ok(None);
+        };
+        let id = a.send_board(&p)?;
+        common_pad_jni::went(no, p.revision, id);
+        Ok(Some(id))
+    });
+    match sent {
+        Ok(Some(id)) => json!({ "id": id }),
+        Ok(None) => fail(INK_GONE),
+        Err(e) => api_err(e),
+    }
+}
+
+/// 那份手寫板清掉了（登出過、排太久）
+const INK_GONE: &str = "手寫板的圖沒了，再問一次";
 
 fn live_view(l: &Live, say: Value) -> Value {
     let (doing, held) = l.busy();
@@ -535,6 +563,7 @@ pub fn live(job: i64, rev: Option<&str>) -> Value {
             };
             drop(sp);
             let mut v = live_view(&l, say);
+            v["ink"] = json!(l.board.as_ref().is_some_and(common_pad_jni::wrote));
             keep(&a, l.figure.iter());
             let took = asked.elapsed().as_millis() as u64;
             v["next"] = json!(typing::ask_again(rev, l.rev.as_deref(), took));
@@ -566,7 +595,8 @@ pub fn finish(job: i64) -> Value {
             *speech() = None;
             let note = natasha::no_reply(&c.chat, &tail).then_some(natasha::NO_REPLY);
             let reply = last.map_or("", |l| l.body.as_str());
-            json!({ "lines": shown(&api, &c.chat), "say": say, "note": note, "reply": reply })
+            let ink = (last.and_then(|l| l.board.as_ref())).is_some_and(common_pad_jni::wrote);
+            json!({ "lines": shown(&api, &c.chat), "say": say, "note": note, "reply": reply, "ink": ink })
         }
         Err(e) => api_err(e),
     }
@@ -843,12 +873,13 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaSay<'l>(
     here: JString<'l>,
     pictures: JLongArray<'l>,
     spoken: jboolean,
+    ink: jlong,
 ) -> jstring {
     call(env, |env| {
         let (t, here) = (string(env, &t)?, string(env, &here)?);
         let mut ids = vec![0; env.get_array_length(&pictures)? as usize];
         env.get_long_array_region(&pictures, 0, &mut ids)?;
-        Ok(text(say(&t, &here, &ids, spoken != 0)))
+        Ok(text(say(&t, &here, &ids, spoken != 0, ink)))
     })
 }
 
@@ -861,6 +892,15 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaSendPicture<'l>
     call(env, |env| {
         Ok(text(send_picture(&env.convert_byte_array(&b)?)))
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaSendInk<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    no: jlong,
+) -> jstring {
+    call(env, |_| Ok(text(send_ink(no))))
 }
 
 /// 附過的圖：過期清掉的回空的陣列，這次拿不到回 null（下次再拿）
@@ -1680,7 +1720,7 @@ mod tests {
             json!({"screen":"reader","book":{"id":7,"cfi":"epubcfi(/6/4)","selection":"選的字"}})
         );
         // 送出一句後選字就清掉（沒登入也一樣）
-        say("這段在講什麼", r#"{"screen":"reader"}"#, &[], false);
+        say("這段在講什麼", r#"{"screen":"reader"}"#, &[], false, 0);
         assert_eq!(open().as_ref().unwrap().selection, None);
         *open() = None;
     }

@@ -9,6 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use common_pad::carry::Frozen;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
@@ -90,8 +91,8 @@ pub(crate) struct Seat {
     pub(crate) hand_q: Option<Entity<InputState>>,
     pub(crate) _hand_sub: Option<Subscription>,
     pub(crate) hand_ticking: bool,
-    /// 送不出去的那一題：「再送一次」用
-    pub(crate) hand_retry: Option<String>,
+    /// 送不出去的那一題和它帶的手寫板：「再送一次」用
+    pub(crate) hand_retry: Option<(String, Option<Frozen>)>,
     /// 按住說話舉手：錄音中、放開後聽寫中
     pub(crate) hand_rec: Option<Recorder>,
     pub(crate) hand_hearing: bool,
@@ -1381,6 +1382,7 @@ impl Root {
                             .flex_col()
                             .gap(px(12.))
                             .pb(px(14.))
+                            .children(self.ink_pane(With::Teacher, t, cx))
                             .child(self.hand_bar(s, t, window, cx))
                             // 在念回答時換成念回答的那一排，不排兩列
                             .children(if s.answering {

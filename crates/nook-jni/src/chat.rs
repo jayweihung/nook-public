@@ -307,6 +307,21 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatDevice<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatSilenced<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+    off: jboolean,
+) {
+    guard(&mut env, (), |_| {
+        if let Some(l) = live(id) {
+            l.silenced(off != 0);
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatHear<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,

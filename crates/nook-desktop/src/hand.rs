@@ -1,11 +1,13 @@
 //! 上課黑板下面的「舉手問老師」（#643）：這張問過的每一題、送出一題、盯著老師邊想邊寫到答完。
 //! 規則和 API 在 nook_core::hand（跟手機、網頁同一套），這裡只管計時、輸入框和畫。
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use common_pad::carry::Frozen;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::text::TextView;
@@ -26,9 +28,10 @@ use nook_core::spot::opens;
 use crate::figs::Figs;
 use crate::lesson::Seat;
 use crate::natasha::{
-    composer, composer_go, composer_row, hear, keep_up, prep_secs, reveal, said_view, talk_pill,
-    SayBar, With, MOVED, UNREAD,
+    composer, composer_go, composer_row, hear, keep_up, prep_secs, reveal, said_view, seen_view,
+    talk_pill, SayBar, With, MOVED, UNREAD,
 };
+use crate::picture::{self, Seen};
 use crate::theme::{self, px, tx, Tokens};
 use crate::voice::{Recorder, Speaker};
 use crate::{ui, Root};
@@ -96,6 +99,9 @@ impl Root {
 
     /// 每次畫之前：輸入框準備好、沒送成的那句放回去；錄完了，先排著的接著念
     pub(crate) fn hand_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.in_lesson() {
+            self.pictures_ready(With::Teacher, self.api.clone(), cx);
+        }
         let Some(s) = self.classroom.seat.as_mut().filter(|s| s.slide().is_some()) else {
             return;
         };
@@ -134,7 +140,7 @@ impl Root {
 
     /// 點延伸問題：問出去，也開始一直聊（同 Natasha 那些按鈕，見 `natasha_talk`）
     pub(crate) fn hand_ask(&mut self, q: String, cx: &mut Context<Self>) {
-        self.hand_send(q, false, true, Some(By::Button), cx);
+        self.hand_say_it(q, false, true, By::Button, cx);
     }
 
     /// 他自己走進教室、點了老師的輸入框：開始聽（同 Natasha 那欄）
@@ -171,7 +177,24 @@ impl Root {
         if go_on_only(&raw) && self.teacher_go_on(cx) {
             return true;
         }
-        self.hand_send(raw, spoken, over, Some(by), cx)
+        self.hand_say_it(raw, spoken, over, by, cx)
+    }
+
+    /// 他問的這句，手寫板開著就一起送
+    fn hand_say_it(
+        &mut self,
+        raw: String,
+        spoken: bool,
+        over: bool,
+        by: By,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let ink = self.ink_now(With::Teacher, cx);
+        let told = self.hand_send(raw, spoken, over, Some(by), ink, cx);
+        if told {
+            self.ink_asked(With::Teacher, cx);
+        }
+        told
     }
 
     /// 他說了「等一下」：課停在這句，念到一半的回答停在那裡，還在寫的照樣寫完但先不念
@@ -284,6 +307,7 @@ impl Root {
         spoken: bool,
         over: bool,
         by: Option<By>,
+        ink: Option<Frozen>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(s) = self.classroom.seat.as_ref().filter(|_| self.api.is_some()) else {
@@ -309,6 +333,7 @@ impl Root {
         {
             self.hand_hush();
         }
+        let temp = self.natasha.picture_temp();
         let Some(s) = self.classroom.seat.as_mut() else {
             return false;
         };
@@ -322,6 +347,9 @@ impl Root {
         // 沒開始聽的原因（剛在 chat_auto 寫的）要留著給他看
         let why = (s.hand.note.take()).filter(|n| n == open_mic::BUSY);
         s.hand.line_up(&q, spoken, now_ms());
+        if let Some(ink) = &ink {
+            s.hand.attach(ink.clone(), temp);
+        }
         s.hand.note = why;
         (s.wait, s.hush, s.away) = (false, false, false);
         // 馬上捲到剛問的那題
@@ -329,6 +357,9 @@ impl Root {
         s.hand_retry = None;
         if quiet {
             self.seat_quiet();
+        }
+        if let Some(ink) = ink {
+            self.ink_shown(temp, ink, cx);
         }
         self.hand_go(cx);
         cx.notify();
@@ -347,12 +378,26 @@ impl Root {
             return;
         };
         let (key, tutor) = (s.hand.key.clone(), s.tutor.clone());
+        let ink = s.hand.sending_ink().map(|(_, i)| i);
         self.typing_tick(cx);
         cx.spawn(async move |this, cx| {
             let (a, t, k, qq) = (api.clone(), tutor.clone(), key.clone(), q.clone());
-            let got = cx
+            // 圖傳上去就記著，問題沒送成也是：再送一次不用重傳
+            let (went, got) = cx
                 .background_executor()
-                .spawn(async move { a.ask_tutor(&t, &k, &now, &qq, spoken) })
+                .spawn({
+                    let ink = ink.clone();
+                    async move {
+                        let ink = ink.and_then(|i| i.pack());
+                        let id = match ink.as_ref().map(|b| a.send_board(b)).transpose() {
+                            Ok(id) => id,
+                            Err(e) => return (None, Err(e)),
+                        };
+                        let board = id.zip(ink.as_ref().map(|b| &b.board));
+                        let got = a.ask_tutor(&t, &k, &now, &qq, spoken, board);
+                        (id.zip(ink.map(|b| b.revision)), got)
+                    }
+                })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if !r.same_api(&api) {
@@ -365,16 +410,36 @@ impl Root {
                     Ok((id, err)) => {
                         s.hand.sent(&key, id, q, err);
                         s.follow = s.hand.key == key;
+                        if let Some((picture, rev)) = went {
+                            if let Some(temp) = s.hand.pictured(id, picture) {
+                                picture::settle(&mut r.natasha.pictures, temp, picture);
+                            }
+                            r.ink_went(With::Teacher, rev, picture, cx);
+                        }
                     }
                     Err(ApiError::Unauthorized) => return r.expired(),
                     Err(e) => {
+                        let lost = nook_core::picture::board_lost(&e);
+                        let ink = ink.map(|mut i| {
+                            match went {
+                                _ if lost => i.lost(),
+                                Some((picture, _)) => i.sent(picture),
+                                None => {}
+                            }
+                            i
+                        });
                         s.hand.send_failed(&key, hand::send_failure(&e));
                         if s.hand.key == key {
                             // 排著的兩題都沒送成：兩句都留著
                             s.hand_retry = Some(match s.hand_retry.take() {
-                                Some(old) => format!("{old}\n{q}"),
-                                None => q,
+                                Some((old, was)) => (format!("{old}\n{q}"), ink.or(was)),
+                                None => (q, ink),
                             });
+                        }
+                        if lost {
+                            r.ink_lost(With::Teacher, cx);
+                        } else if let Some((picture, rev)) = went {
+                            r.ink_went(With::Teacher, rev, picture, cx);
                         }
                     }
                 }
@@ -448,6 +513,9 @@ impl Root {
                 }
                 wait = s.hand.wait_ms(now_ms()).unwrap_or(0).min(TICK_MS);
                 let say = s.hand.take_say();
+                if let Some(b) = s.hand.take_board() {
+                    r.ink_wrote(&b, cx);
+                }
                 r.figs_ready(With::Teacher, cx);
                 r.hand_say(say, cx);
                 r.hand_go(cx);
@@ -698,6 +766,7 @@ impl Root {
         s.hand_hears = next_hear();
         let (tutor, key, hears) = (s.tutor.clone(), s.hand.key.clone(), s.hand_hears);
         let at = HearAt::teacher(s.seen(None));
+        let ink = self.ink_now(With::Teacher, cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
@@ -718,9 +787,12 @@ impl Root {
                     Ok(_) if s.hand.key != key => s.hand.note = Some(MOVED.into()),
                     // 按下說話時該打斷的已經打斷了：老師還在想上一題就排在後面
                     Ok(q) => {
-                        if !r.hand_tell(q.clone(), theme::look().voice, false, By::Button, cx) {
-                            r.classroom.unsaid = Some(q);
-                        }
+                        r.ink_with(With::Teacher, ink, cx, |r, cx| {
+                            let voice = theme::look().voice;
+                            if !r.hand_tell(q.clone(), voice, false, By::Button, cx) {
+                                r.classroom.unsaid = Some(q);
+                            }
+                        });
                     }
                     Err(Some(e)) => s.hand.note = Some(e),
                     Err(None) => return r.expired(),
@@ -773,7 +845,18 @@ impl Root {
             // 正在念最新那題：keep_up 顧著那句，晚到的圖不另外往回捲
             let pin = (said.is_none() || !last || s.away).then_some((&s.page, 0.5));
             let fig = (a.figure.as_ref()).and_then(|f| s.hand_figs.view(a.id, f, w, pin, t, cx));
-            d = d.child(ask_card(i, last, a, fig, said, follow, t, window, cx));
+            d = d.child(ask_card(
+                i,
+                last,
+                a,
+                &self.natasha.pictures,
+                fig,
+                said,
+                follow,
+                t,
+                window,
+                cx,
+            ));
         }
         // 念完了要再聽：只留一顆，播放那一排（和語速）只有下面老師旁邊那一條
         if self.classroom.mute.is_some() && !s.answering {
@@ -828,13 +911,13 @@ impl Root {
                     .items_center()
                     .gap(px(8.))
                     .child(small(n.clone(), t.warn))
-                    .children(retry.map(|q| {
+                    .children(retry.map(|(q, ink)| {
                         Button::new("hand-retry")
                             .xsmall()
                             .ghost()
                             .label("再送一次")
                             .on_click(cx.listener(move |r, _, _, cx| {
-                                r.hand_send(q.clone(), false, true, None, cx);
+                                r.hand_send(q.clone(), false, true, None, ink.clone(), cx);
                             }))
                     })),
             );
@@ -873,7 +956,10 @@ impl Root {
         let bar = self.chat_bar(With::Teacher, t, cx);
         let chatting = bar.is_some();
         let row = composer_row()
-            .pl(px(12.))
+            .when(!cfg!(nook_public), |d| {
+                d.child(self.ink_button(With::Teacher, t, cx))
+            })
+            .when(cfg!(nook_public), |d| d.pl(px(12.)))
             .children((s.hand_q.as_ref()).map(|q| {
                 (div().flex_1().min_w_0())
                     .on_mouse_down(
@@ -912,6 +998,7 @@ fn ask_card(
     i: usize,
     last: bool,
     a: &Ask,
+    shown: &HashMap<i64, Seen>,
     fig: Option<gpui_kit::Div>,
     said: Option<Range<usize>>,
     page: Option<ScrollHandle>,
@@ -936,6 +1023,7 @@ fn ask_card(
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(format!("你問：{}", a.question)),
         )
+        .children(a.pictures.iter().map(|p| seen_view(shown.get(&p.id), t)))
         .children(
             a.quote
                 .as_ref()

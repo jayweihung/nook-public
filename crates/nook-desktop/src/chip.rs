@@ -389,13 +389,15 @@ fn to_draw(v: cw::WaveView) -> dw::WaveView {
 impl Root {
     /// 「開檔」：系統的開檔對話框（沒有副檔名篩選，選了照副檔名擋）
     fn chip_pick(&mut self, cx: &mut Context<Self>) {
+        let Some(doing) = crate::swap::picker() else {
+            return;
+        };
         let got = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some("開檔".into()),
         });
-        let doing = crate::swap::doing();
         cx.spawn(async move |this, cx| {
             let _doing = doing;
             let Ok(Ok(Some(paths))) = got.await else {

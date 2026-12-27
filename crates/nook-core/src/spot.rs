@@ -54,9 +54,9 @@ pub fn parse(url: &str) -> Option<Spot> {
             },
             _ => (at, None),
         };
-        let quote = quote.map(str::trim);
-        if quote == Some("") {
-            return None;
+        let quote = quote.map(str::trim).filter(|q| !q.is_empty());
+        if quote.is_none() && at.is_none() && rest.contains('#') {
+            return None; // `#q=` 後面沒字；有頁碼的照樣翻到那頁
         }
         let at = match at {
             None => None,
@@ -249,6 +249,9 @@ mod tests {
             })
         );
         assert_eq!(parse("book:12#p=0&q=a"), None);
+        // mutation：空的 q 整個不認 → 她附的「第幾頁」點了沒反應
+        assert_eq!(parse("book:12#p=260&q="), parse("book:12#p=260"));
+        assert!(parse("book:12#p=260&q=").is_some());
     }
 
     // mutation：拿掉網頁網址那半 → 老師回答裡的 Wiki 連結點了沒反應

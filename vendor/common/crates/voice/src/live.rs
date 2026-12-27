@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::ear::{Floor, FRAME};
+use crate::silent::Dead;
 use crate::speech::{rms, wav};
 use crate::{stay, Fail};
 
@@ -289,6 +290,9 @@ pub struct Chat {
     learning: bool,
     /// 安靜也一直聽：什麼時候結束由 [`crate::stay`] 看
     lasting: bool,
+    /// 麥克風有沒有聲音進來、系統說這個 App 收不到音（[`Live::silenced`]）
+    mic: Dead,
+    off: bool,
     slips: Slips,
     /// 不滿一格的、還沒看的先留著
     rest: Vec<i16>,
@@ -515,6 +519,8 @@ impl Chat {
             barge,
             learning: false,
             lasting: false,
+            mic: Dead::default(),
+            off: false,
             slips: Slips::default(),
             rest: Vec::new(),
             buf: Vec::new(),
@@ -893,6 +899,10 @@ pub struct Heard {
     pub barge: bool,
     /// 她的聲音現在要小百分之幾（0 是平常）：[`crate::turns::code`] 帶給手機，電腦版 voice-cpal 自己照做
     pub less: u8,
+    /// 麥克風沒有聲音進來（手機；電腦版 voice-cpal 另外對照）
+    pub dead: bool,
+    /// 全是 0，還不能說壞了：不要寫「開口就能插話」，要給他按得到的
+    pub unsure: bool,
 }
 
 /// 一句聽寫的結果
@@ -982,10 +992,17 @@ impl Live {
         self.with(|c| c.leak.k.is_some()) == Some(true)
     }
 
+    /// 手機的系統說這個 App 現在收不到音（按了靜音、麥克風被關掉、別的 App 占著）
+    pub fn silenced(&self, off: bool) {
+        self.with(|c| c.off = off);
+    }
+
     /// 收一段；結束了是 `None`
     pub fn hear(&self, pcm: &[i16], hers: Hers) -> Option<Heard> {
         self.with(|c| Heard {
             event: c.hear(pcm, hers),
+            dead: c.mic.alone(pcm, c.off),
+            unsure: c.mic.unsure(),
             talking: c.talking(),
             barge: c.barge(),
             less: c.less(),
@@ -1373,6 +1390,22 @@ mod tests {
         }
         let n = n.expect("沒送去聽寫");
         live.say(n, "計數器加一", |_| Ok(Some(words.to_owned())))
+    }
+
+    /// #1318：手機也要說得出麥克風沒有聲音
+    #[test]
+    fn 麥克風沒有聲音_系統說的馬上知道_不然先說不確定() {
+        let live = Live::open(true, &Slips::default());
+        let hear = |n: usize, s: i16| {
+            let h = (0..n).map(|_| live.hear(&[s; 1600], Hers::Quiet).unwrap());
+            h.last().map(|h| (h.dead, h.unsure)).unwrap()
+        };
+        assert_eq!(hear(15, 20), (false, false));
+        assert_eq!(hear(25, 0), (false, true));
+        live.silenced(true);
+        assert_eq!(hear(1, 0), (true, false));
+        live.silenced(false);
+        assert_eq!(hear(1, 20), (false, false));
     }
 
     /// #1311：聽寫斷了十幾秒，整段聊天被自己關掉

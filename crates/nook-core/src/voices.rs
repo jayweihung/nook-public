@@ -15,12 +15,15 @@ const PLAIN: &str = "plain";
 /// 照平常的快慢
 const EVEN: &str = "1";
 
-/// 選了、她沒在念的時候，用新的聲音念這句給他聽（中英都有：口音聽英文，中文照她原本的）
+/// 選了、她沒在念的時候，用新的聲音念這句給他聽（中英都有：口音和語調兩種都聽得出來）
 pub const SAMPLE: &str =
     "Hi, this is how I'll sound from now on. Shall we keep going? 接下來我就用這個聲音跟你聊。";
 
 /// 她的念稿送來時小聲了三成（跟老師一樣大聲，#1294）：嘴巴、抬眉照音量動的乘回來，出聲的不乘
 pub const MOUTH: f32 = 1.4;
+
+/// 排的時候還沒拿到清單（剛開 App 就按講解）：[`Client::tts_as`] 念之前先問上次選的，不要第一句先用原本的聲音
+pub(crate) const HERS: &str = "natasha";
 
 /// 記到帳號但不用出聲時念的：越短越好
 const QUIET: &str = "Hi.";
@@ -301,7 +304,11 @@ impl Client {
 
     /// 現在選的，給 [`Client::tts_as`] 當 `tutor`：排著的句子照排的時候選的念
     pub fn her_voice(&self) -> String {
-        self.voice().said().key()
+        let v = self.voice();
+        if v.got.is_none() {
+            return HERS.into();
+        }
+        v.said().key()
     }
 
     /// 選的那種剛剛念不出來、後端用原本的聲音念了：畫面說一聲
@@ -436,6 +443,24 @@ mod tests {
         assert_eq!(body(&heads[1])["tone"], "plain", "不認得的照平常");
         assert_eq!(body(&heads[2])["voice"], "tutor.ko");
         assert!(body(&heads[2]).get("accent").is_none());
+    }
+
+    /// #1306：剛開 App 就問，第一句排的時候還沒拿到清單
+    // mutation：her_voice 沒清單時照給預設的 → 第一句沒帶口音
+    #[test]
+    fn 還沒拿到清單就要念_第一句也是選的那種() {
+        let us = r#"{"accent":"us","tone":"gentle"}"#;
+        let (base, h) = serve_many(vec![chief(us), pcm(""), pcm("")]);
+        let c = client(&base);
+        let first = c.her_voice();
+        c.tts_as(Some(&first), "a").unwrap();
+        c.tts_as(Some(&c.her_voice()), "b").unwrap();
+        let heads = h.join().unwrap();
+        assert!(heads[0].contains("/chief?fields=voice "), "{}", heads[0]);
+        for b in heads[1..].iter().map(|h| body(h)) {
+            assert_eq!((&b["accent"], &b["tone"]), (&"us".into(), &"gentle".into()));
+            assert!(b.get("voice").is_none(), "是她，不是老師：{b}");
+        }
     }
 
     /// 快慢（#1294）：她和老師同一個；老師只帶快慢、不記，記的那次由她帶

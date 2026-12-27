@@ -1,6 +1,7 @@
 //! 跟 Natasha 說話時附的圖（#1073）：貼上、選檔拿到的先縮小、重新編過（拍攝地點這類不會跟著出去），
 //! 對話串裡畫縮圖。上傳和拿圖在 nook_core::picture，什麼時候送在 natasha。
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,6 +40,13 @@ pub enum Seen {
     Gone,
     /// 這次沒拿到，下次拿對話串時再拿
     Missed,
+}
+
+/// 上傳好了：暫時的 id 換成後端給的，手上有圖就不用再拿；還沒縮好的之後照 id 拿
+pub fn settle(all: &mut HashMap<i64, Seen>, temp: i64, id: i64) {
+    if let Some(p) = all.remove(&temp).filter(|p| matches!(p, Seen::Here(_))) {
+        all.insert(id, p);
+    }
 }
 
 /// 剪貼簿或選檔來的，還沒讀

@@ -69,6 +69,8 @@ pub(crate) struct Chatting {
     wave: Wave,
     bars: [f32; BARS],
     at: Instant,
+    /// 上次看的時候她念到一半等過幾次聲音（[`Speaker::gaps`]）
+    gaps: Option<u32>,
 }
 
 impl Chatting {
@@ -92,6 +94,7 @@ impl Chatting {
             wave: Wave::default(),
             bars: [FLOOR; BARS],
             at: now,
+            gaps: None,
         }
     }
 
@@ -539,9 +542,15 @@ impl Root {
         }
         self.chat_mic_note(w);
         let (now, loud) = (self.chat_state(w), self.chat_level(w));
+        // 斷斷續續、爆音是不是聲音來得慢，之後查得出來
+        let gaps = self.chat_speaker(w).map_or(0, Speaker::gaps);
+        if (self.chat_with(w)).is_some_and(|c| c.gaps.is_some_and(|n| gaps > n)) {
+            self.chat_log(w, "念到一半等聲音");
+        }
         let Some(c) = self.chat_slot(w) else {
             return false;
         };
+        c.gaps = Some(gaps);
         let dt = c.at.elapsed().as_secs_f64();
         c.at = Instant::now();
         c.bars = *c.wave.step(now, loud, dt);
@@ -705,6 +714,8 @@ impl Root {
                 HearAt::teacher((self.classroom.seat.as_ref()).and_then(|s| s.seen(None)))
             }
         };
+        // 板子也是講完這一刻的，聽寫回來前又寫的不算
+        let ink = self.ink_now(w, cx);
         cx.spawn(async move |this, cx| {
             let (a, l) = (api.clone(), live.clone());
             let got = (cx.background_executor())
@@ -719,7 +730,7 @@ impl Root {
                 if r.chat_slot(w).as_mut().filter(mine).is_none() {
                     return;
                 }
-                r.chat_got(w, got, moved, cx);
+                r.ink_with(w, ink, cx, |r, cx| r.chat_got(w, got, moved, cx));
                 cx.notify();
             });
         })
@@ -811,7 +822,7 @@ impl Root {
             (Some(m), Hers::Speaking) if m.barge() && c.slips.firm() => {
                 ("多講幾個字就能插話".into(), true)
             }
-            (Some(m), Hers::Speaking) if m.barge() => ("開口就能插話".into(), true),
+            (Some(m), Hers::Speaking) if m.barge() => (cut_word(m.unsure()).into(), true),
             (_, Hers::Speaking) => (format!("{she}講完再聽你說").into(), true),
             // 還沒寫出字時他直接講就好（不算打斷，她照順序回），沒有可以停的，不出「換我說」
             (_, Hers::Thinking) => (format!("{she}在想").into(), wrote),
@@ -1002,6 +1013,14 @@ pub(crate) fn composer_go(id: &'static str, send: bool, w: With) -> Button {
     }
 }
 
+/// 她在念、開口就停時寫的；麥克風全是 0（可能壞了，`unsure`）不能保證開口有用（#1318）
+fn cut_word(unsure: bool) -> &'static str {
+    match unsure {
+        true => "開口沒停就按「換我說」",
+        false => "開口就能插話",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1024,6 +1043,13 @@ mod tests {
             r.update(cx, |r, _| *r.chat_slot(w) = None);
             assert_eq!(what(&r, cx), None, "{w:?}：結束了");
         }
+    }
+
+    // mutation：unsure 不看 → 麥克風可能壞了還保證「開口就能插話」
+    #[test]
+    fn 麥克風全是零時不保證開口就能插話() {
+        assert_ne!(cut_word(true), cut_word(false));
+        assert!(!cut_word(true).contains("就能插話") && cut_word(true).contains("換我說"));
     }
 
     // mutation：over 不看 can → 沒量過的系統也邊念邊聽，會被自己的聲音打斷
