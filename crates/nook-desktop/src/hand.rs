@@ -517,7 +517,7 @@ impl Root {
     }
 
     /// 答案從第 i 句念到最後；老師的講解先停
-    fn answer_play(&mut self, i: usize, cx: &mut Context<Self>) {
+    pub(crate) fn answer_play(&mut self, i: usize, cx: &mut Context<Self>) {
         let Some(s) = self.classroom.seat.as_ref() else {
             return;
         };
@@ -627,7 +627,14 @@ impl Root {
                 cx.notify();
             },
         };
-        Some(bar.view(t, cx).into_any_element())
+        let bar = div().flex_1().min_w_0().child(bar.view(t, cx));
+        let pace = div().flex_none().children(self.pace_menu(t, cx));
+        Some(
+            (div().flex().items_center().gap(px(4.)))
+                .child(bar)
+                .child(pace)
+                .into_any_element(),
+        )
     }
 
     /// 說話鍵舉手：老師先停下來，才不會錄進去

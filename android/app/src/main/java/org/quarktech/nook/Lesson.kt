@@ -557,6 +557,15 @@ internal class Lesson(private val act: NookActivity) {
         if (answering) answerPlay(answerAt) else { hush(); tick() }
     }
 
+    /** 換了老師念多快：正在念的從這句用新的重念，暫停著的還是暫停 */
+    private fun paced() {
+        val s = voice?.takeIf { it.speaking } ?: return
+        val paused = s.paused
+        if (answering) answerPlay(answerAt) else { hush(); tick() }
+        if (paused) s.pause(true)
+        answerFill()
+    }
+
     /** 不聊了：念到一半的回答停掉、後面的也不念（字照樣寫完）；老師還沒開口的照樣念，unread（不是他按的）就不念 */
     internal fun chatStop(unread: Boolean) {
         wait = false
@@ -889,6 +898,7 @@ internal class Lesson(private val act: NookActivity) {
             addView(text("${at + 1}/$n", 13f, col(R.color.muted)).apply { contentDescription = "第 ${at + 1} 句，共 $n 句" },
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(8) })
             addView(b(R.drawable.ic_rotate_ccw, "重聽這句") { lineDo("seek", at) })
+            if (JSONObject(NativeNook.natashaVoice("")).optString("pace").isNotEmpty()) addView(act.dropdown("語速", listOf("" to ""), "") {}.apply { contentDescription = "老師念多快"; setOnClickListener { act.voiceMenu(this) { paced() } } })
             addView(b(if (voice) R.drawable.ic_volume_2 else R.drawable.ic_volume_x, if (voice) "靜音" else "念出來") { toggleVoice() })
         })
     }

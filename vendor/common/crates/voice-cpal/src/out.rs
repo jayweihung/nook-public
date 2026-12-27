@@ -26,14 +26,11 @@ pub fn open(queue: Arc<Mutex<Play>>, level: Arc<AtomicU32>) -> Result<(Stream, u
         let mut q = lock(&queue);
         let (mut sum, mut got) = (0f32, 0usize);
         for f in 0..n / ch {
-            let s = match q.pop() {
-                Some(s) => {
-                    sum += s * s;
-                    got += 1;
-                    s
-                }
-                None => 0.0,
-            };
+            let s = q.sound();
+            if s != 0.0 {
+                sum += s * s;
+                got += 1;
+            }
             for c in 0..ch {
                 put(f * ch + c, s);
             }

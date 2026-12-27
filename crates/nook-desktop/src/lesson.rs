@@ -12,13 +12,14 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, IconName, Sizable};
 use gpui_kit::{
-    canvas, div, img, prelude::*, rgb, rgba, Animation, AnimationExt, AnyElement, App, Bounds,
-    Context, Entity, FontWeight, HighlightStyle, Image, ImageFormat, ImageSource, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, ScrollHandle, SharedString, StyledText,
-    Subscription, Window,
+    canvas, div, img, prelude::*, rgb, rgba, Anchor, Animation, AnimationExt, AnyElement, App,
+    Bounds, Context, Entity, FontWeight, HighlightStyle, Image, ImageFormat, ImageSource,
+    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, ScrollHandle, SharedString,
+    StyledText, Subscription, Window,
 };
 use nook_core::api::{ApiError, Client, Result as ApiResult};
 use nook_core::cache::BookKind;
@@ -31,6 +32,8 @@ use nook_core::look::{Board, CHALKBOARD};
 use nook_core::seat::{
     self, board_lines, write_failure, FINISH_RETRY_MS, FINISH_TRIES, PREP_POLL_MS, SAVE_MS,
 };
+
+use nook_core::voices::Pick;
 
 use crate::bigfig::BigFig;
 use crate::deep::{self, Deep};
@@ -513,7 +516,7 @@ impl Root {
         let (Some(api), Some(s)) = (self.api.clone(), self.classroom.seat.as_ref()) else {
             return false;
         };
-        let tutor = s.tutor.clone();
+        let tutor = api.tutor_voice(&s.tutor);
         // 一直聊時問的一定念（同 Natasha）；講課照念稿的開關
         let on = theme::look().voice || tag > 0 && self.classroom.chat.is_some();
         let held = self.teacher_held();
@@ -595,6 +598,56 @@ impl Root {
             s.turn += 1;
             self.lecture_tick(cx);
         }
+    }
+
+    /// 換老師念多快（#1294，跟 Natasha 同一個）：正在念的從這句用新的重念，暫停著的還是暫停
+    fn lecture_pace(&mut self, pick: Pick, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        if !api.pick_voice(pick) {
+            return;
+        }
+        Self::keep_voice(api, cx);
+        cx.notify();
+        let sp = self.classroom.speaker.as_ref();
+        let (on, paused) = sp.map_or((false, false), |sp| (sp.speaking(), sp.paused()));
+        let Some(s) = self.classroom.seat.as_ref().filter(|_| on) else {
+            return;
+        };
+        if !s.answering {
+            return self.lecture_seek(s.line, cx);
+        }
+        self.answer_play(s.answer_at, cx);
+        if let Some(sp) = self.classroom.speaker.as_ref().filter(|_| paused) {
+            sp.pause(true);
+        }
+    }
+
+    /// 選老師念多快的鈕；後端沒給清單就不出
+    pub(crate) fn pace_menu(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let v = self.api.as_ref()?.voices()?;
+        let me = cx.entity().downgrade();
+        Some(
+            Button::new("seat-pace")
+                .small()
+                .ghost()
+                .label(v.pace()?)
+                .dropdown_caret(true)
+                .tooltip("老師和 Natasha 念多快")
+                .text_color(rgb(t.muted))
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                    v.speeds.iter().fold(menu, |menu, i| {
+                        let (me, on) = (me.clone(), i.id == v.picked.speed);
+                        let p = Pick {
+                            speed: i.id.clone(),
+                            ..v.picked.clone()
+                        };
+                        let item = PopupMenuItem::new(i.label.clone()).checked(on);
+                        menu.item(item.on_click(move |_, _, cx| {
+                            let _ = me.update(cx, |r, cx| r.lecture_pace(p.clone(), cx));
+                        }))
+                    })
+                }),
+        )
     }
 
     /// 這堂念不出來時字幕下面那一行小字
@@ -775,6 +828,7 @@ impl Root {
                         .tooltip("重聽這句（R）")
                         .on_click(cx.listener(move |r, _, _, cx| r.lecture_seek(line, cx))),
                 )
+                .children(self.pace_menu(t, cx))
                 .child(
                     Button::new("seat-line-mute")
                         .small()

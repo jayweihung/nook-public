@@ -19,11 +19,15 @@ import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AudioEffect
 import android.os.Build
+import android.os.Process
 import android.os.SystemClock
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import kotlin.math.sqrt
 
 /** 還沒有麥克風權限時說的 */
@@ -70,16 +74,18 @@ private class Focus(private val am: AudioManager, usage: Int, lost: () -> Unit =
 fun othersListening(am: AudioManager) = am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION || am.activeRecordingConfigurations.isNotEmpty()
 
 /** 念稿的串流只有一個槽（App 的 Slot，Natasha 和上課老師共用），兩個喇叭一次只念一個，不然互搶變雜音 */
-private val SAY = java.util.concurrent.locks.ReentrantLock()
+private val SAY = ReentrantLock()
 /** 現在拿著 SAY 在念的 Speaker：別的要開口時，它若在暫停就先停掉，不然暫停會一直占著槽（#775 審查 808fbf6） */
 @Volatile private var sayHolder: Speaker? = null
+/** 上次拿的：收完就放掉 SAY，存著的可能還在放，別的要等它放完 */
+@Volatile private var sayLast: Speaker? = null
 
 /** 念稿放多大聲（1 是平常）。一直聊時她在念、麥克風有聲音就先小聲（common-voice 的 `Heard.less`，量過回音 0.1 秒內會小下去才會）：是她自己的回音就不用停 */
 @Volatile private var gain = 1f
 private fun soften(v: Float) { gain = v; sayHolder?.soft() }
 
 /** 這一塊的音量（0–1，s16le），給人物外圈亮 */
-private fun level(b: ByteArray, n: Int): Float {
+internal fun level(b: ByteArray, n: Int): Float {
     var sum = 0.0
     var count = 0
     var i = 0
@@ -330,7 +336,7 @@ class Talk(ctx: Context, private val am: AudioManager, private val line: Line, p
 }
 
 /**
- * 念稿：句子排隊，一句一句跟後端拿 L16 串流、邊拿邊放。[open] 要一句，回 `{"rate"}` 或 `{"error","busy"?,"login"?,"cut"?}`（cut 是被 [onStop] 放開的，不算失敗）；
+ * 念稿：句子排隊，一句一句跟後端拿 L16 串流、存一小段（[Play]）就邊拿邊放；前一句快放完時先拿下一句。[open] 要一句，回 `{"rate"}` 或 `{"error","busy"?,"login"?,"cut"?}`（cut 是被 [onStop] 放開的，不算失敗）；
  * [read] 接著讀 s16le 單聲道，0 是完了。stop() 之後排著的、念到一半的都丟掉。[onBusy]、[onFail]、[onLost] 在念稿執行緒或主執行緒叫：
  * onBusy 是念稿沒空、要重新登入，後面的句子不念；onFail 每次失敗都叫；onLost 是來電、別的 App 拿走聲音（預設不管，接著念）；
  * [onStop] 在 stop() 裡叫：正在等後端的那句（卡在 [open]、[read]）馬上放開，不擋下一句。只有這份拿著念稿的槽時才叫。
@@ -358,7 +364,28 @@ class Speaker(
     @Volatile var now = 0; private set
     /** 暫停中：喇叭停、念稿執行緒停在這句等，繼續從停的地方接著念 */
     @Volatile var paused = false; private set
+    /** 下面這些都拿著 [lock] 動。寫喇叭不會卡在裡面（WRITE_NON_BLOCKING），畫面執行緒叫 stop、pause 不用等 */
+    private val lock = ReentrantLock()
+    private val turn = lock.newCondition()
+    private val sound = Play()
     @Volatile private var track: AudioTrack? = null
+    private var pump: Thread? = null
+    private var closed = false
+    /** 喇叭在放（沒得放就歇著） */
+    @Volatile private var going = false
+    /** 正在拿的那句 */
+    private var asking: Part? = null
+    /** 交給喇叭的那一塊、寫到哪 */
+    private var out = ByteArray(0)
+    private var outAt = 0
+    private var volume = -1f
+    /** 喇叭上次往前走是什麼時候、走到哪；上次沒得放是什麼時候 */
+    private var movedAt = 0L
+    private var head = 0
+    @Volatile private var dry = 0L
+    private var told = 0
+    /** 還有沒放完的 */
+    private val busy get() = lock.withLock { going || !sound.idle }
     /** 一直聊的時候音訊焦點由 [Talk] 拿著，這裡再拿會把它擠掉；聲音也走通話那條路，回音才消得掉 */
     @Volatile var kept = false
     private var usage = 0
@@ -367,37 +394,46 @@ class Speaker(
     val speaking get() = pending.get() > 0
     /** 這句跟後端要了、聲音還沒來：從什麼時候等起，沒在等是 0 */
     @Volatile private var asked = 0L
-    /** 聲音還在準備：等了幾秒，不到 2 秒是 0（不用說） */
-    val prep get() = asked.takeIf { it > 0 && speaking && !paused }?.let { ((SystemClock.uptimeMillis() - it) / 1000).toInt() }?.takeIf { it >= 2 } ?: 0
+    /** 聲音還在準備：等了幾秒，不到 2 秒是 0（不用說）；前一句還在放的不算等 */
+    val prep get() = asked.takeIf { it > 0 && speaking && !paused && !going }?.let { ((SystemClock.uptimeMillis() - maxOf(it, dry)) / 1000).toInt() }?.takeIf { it >= 2 } ?: 0
 
     fun say(text: String, tag: Int = 0) {
         val r = round.get()
         pending.incrementAndGet()
         worker.execute {
             try {
-                val go = { if (r == round.get()) { words = text; now = tag; play(text, r) } }
+                val go = { if (r == round.get()) play(Part(tag, text), r) }
                 if (r == round.get()) {
                     if (shared) {
                         // 等槽：拿著的在暫停就停掉它（暫停不能一直占著）；等的時候自己被停掉就不等了
-                        while (!SAY.tryLock(100, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        while (!SAY.tryLock(100, TimeUnit.MILLISECONDS)) {
                             if (r != round.get()) return@execute
                             sayHolder?.takeIf { it !== this && it.paused }?.stop()
                         }
-                        try { sayHolder = this; go() } finally { sayHolder = null; SAY.unlock() }
+                        try {
+                            while (r == round.get()) {
+                                val l = sayLast?.takeIf { it !== this && it.busy } ?: break
+                                if (l.paused) l.stop()
+                                Thread.sleep(20)
+                            }
+                            sayHolder = this; sayLast = this; go()
+                        } finally { sayHolder = null; SAY.unlock() }
                     } else go()
                 }
             }
             // AudioTrack 建不起來（原生的用完了）、寫的時候壞掉：這句不念，不能讓例外在執行緒裡把整個 App 帶走
             catch (e: Exception) { note("念不出來", e); onFail(JSONObject().put("error", e.message ?: "播放器壞了")) }
-            finally { if (pending.decrementAndGet() == 0) { focus.drop(); now = 0 }; level = 0f; words = ""; asked = 0 }
+            finally { asked = 0; if (pending.decrementAndGet() == 0) focus.drop(); lock.withLock { asking = null; show(); if (!speaking) tell() } }
         }
     }
 
     /** 暫停／繼續（還沒念的照排，不丟） */
-    fun pause(on: Boolean) {
+    fun pause(on: Boolean) = lock.withLock {
         paused = on
-        track?.let { runCatching { if (on) it.pause() else it.play() } }
         if (on) level = 0f
+        if (going) track?.let { runCatching { if (on) it.pause() else it.play() } }
+        movedAt = SystemClock.uptimeMillis()
+        turn.signalAll()
     }
 
     /** 照 [gain] 放：系統會滑過去，不會喀一聲。一直聊只管念稿那個槽的 */
@@ -405,25 +441,32 @@ class Speaker(
 
     fun stop() {
         round.incrementAndGet()
-        paused = false
+        lock.withLock {
+            paused = false
+            track?.let { runCatching { it.pause(); it.flush() } }
+            still()
+            sound.clear()
+            level = 0f
+        }
         if (shared && sayHolder === this) onStop()
-        track?.let { runCatching { it.pause(); it.flush() } }
-        level = 0f
     }
 
-    /** 重建（換外觀、深淺色）時叫：原生的 AudioTrack 要 release，不然每次漏一個；排在 worker 上，正在念的那句停了才放 */
+    /** 重建（換外觀、深淺色）時叫：原生的 AudioTrack 要 release，不然每次漏一個 */
     fun close() {
         stop()
-        runCatching { worker.execute { track?.release(); track = null } }
+        if (sayLast === this) sayLast = null
+        lock.withLock { closed = true; turn.signalAll() } // 放聲音那條自己 release
         worker.shutdown()
     }
 
-    private fun play(text: String, r: Int) {
+    private fun play(p: Part, r: Int) {
+        lock.withLock { asking = p; show() }
         asked = SystemClock.uptimeMillis()
-        val j = JSONObject(open(text))
+        val j = JSONObject(open(p.words))
         if (!j.has("rate")) {
             asked = 0
             if (j.optBoolean("cut")) return
+            settle(r) // 前面念得出來的先放完再說
             // 已經停掉的那句出錯不算（登入過期除外）：不然 round+1 會把接著排的句子（暫停後繼續）一起取消
             if (r != round.get() && !j.optBoolean("login")) return
             note("念不出來：" + j.optString("error"), null)
@@ -434,52 +477,128 @@ class Speaker(
         val rate = j.getInt("rate")
         if (!kept && !focus.take()) onLost() // 排著的句子念完才放（say 的 finally）
         val use = if (kept && am.mode == AudioManager.MODE_IN_COMMUNICATION) AudioAttributes.USAGE_VOICE_COMMUNICATION else AudioAttributes.USAGE_ASSISTANT
-        val t = track?.takeIf { it.sampleRate == rate && usage == use } ?: run {
+        if (track?.sampleRate != rate || usage != use) {
+            settle(r)
+            if (r != round.get()) return
+            speaker(rate, use)
+        }
+        try {
+            val b = ByteArray(8193)
+            val tmp = ByteArray(8192)
+            var have = 0 // 上一塊剩一個 byte（s16 兩個一組）
+            while (r == round.get()) {
+                // 存夠了就先不拿（暫停時也會停在這裡）
+                lock.withLock { while (r == round.get() && sound.secs >= AHEAD_S) turn.await(50, TimeUnit.MILLISECONDS) }
+                val n = read(tmp)
+                asked = 0
+                if (n <= 0) break
+                System.arraycopy(tmp, 0, b, have, n)
+                val total = have + n
+                val even = total - total % 2
+                // 停掉的不排：拿著鎖看，不然 stop 剛清掉又排進去，會再放出一段
+                lock.withLock { if (r == round.get() && track != null) { sound.feed(p, b, even); turn.signalAll() } }
+                have = total % 2
+                if (have == 1) b[0] = b[total - 1]
+            }
+        } finally { lock.withLock { sound.fed(); turn.signalAll() } }
+        // 後面沒有排著的才等它放完；有就先去拿，兩句中間才不會空一段
+        settle(r) { pending.get() == 1 }
+    }
+
+    /** 等存著的放完；停掉就不等了 */
+    private fun settle(r: Int, on: () -> Boolean = { true }) { while (r == round.get() && busy && on()) Thread.sleep(20) }
+
+    /** 換一個喇叭（取樣率、用途不一樣，或還沒有） */
+    private fun speaker(rate: Int, use: Int) {
+        // 多留一點：放聲音那條晚一下輪到也不會斷
+        val size = maxOf(AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT), rate / 10 * 2)
+        lock.withLock {
             track?.release()
-            usage = use
-            AudioTrack.Builder()
+            track = null
+            if (closed) return
+            track = AudioTrack.Builder()
                 .setAudioAttributes(AudioAttributes.Builder().setUsage(use).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
                 .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                 .setTransferMode(AudioTrack.MODE_STREAM)
-                .build().also { track = it }
-        }
-        hold(r)
-        soft()
-        t.play()
-        val b = ByteArray(8193)
-        val tmp = ByteArray(8192)
-        var have = 0 // 上一塊剩一個 byte（s16 兩個一組）
-        while (r == round.get()) {
-            hold(r)
-            val n = read(tmp)
-            asked = 0
-            if (n <= 0) break
-            System.arraycopy(tmp, 0, b, have, n)
-            val total = have + n
-            val even = total - total % 2
-            if (even > 0) { level = level(b, even); put(t, b, even, r) }
-            have = total % 2
-            if (have == 1) b[0] = b[total - 1]
-        }
-        hold(r)
-        // 串流模式的 stop 會把寫進去的放完；被插話就直接丟
-        if (r == round.get()) t.stop() else { t.pause(); t.flush() }
-    }
-
-    /** 整塊寫進去。寫到一半被暫停時 write 會提早回、只寫了一部分：剩的等繼續再寫，不然接著念會漏字 */
-    private fun put(t: AudioTrack, b: ByteArray, n: Int, r: Int) {
-        var at = 0
-        var none = 0
-        while (at < n && r == round.get()) {
-            val w = t.write(b, at, n - at)
-            if (w < 0) return
-            at += w
-            hold(r)
-            // 沒暫停卻一直寫不進去（喇叭出事）：1 秒就算了，不卡住後面的
-            if (w > 0) none = 0 else if (++none > 50) return else Thread.sleep(20)
+                .setBufferSizeInBytes(size)
+                .build()
+            usage = use
+            sound.rate = rate
+            out = ByteArray(rate / 50 * 2) // 0.02 秒一塊
+            still()
+            pump = pump ?: Thread(::run, "voice-out").apply { start() }
         }
     }
 
-    /** 暫停時停在這裡等（停掉、插話就放開） */
-    private fun hold(r: Int) { while (paused && r == round.get()) Thread.sleep(50) }
+    /** 放聲音的執行緒：有得放才醒 */
+    private fun run() {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+        lock.withLock {
+            while (!closed) {
+                val more = try { step() } catch (e: Exception) { broke(e); false }
+                if (more) turn.await(5, TimeUnit.MILLISECONDS) else turn.await()
+            }
+            track?.release()
+            track = null
+        }
+    }
+
+    /** 喇叭有空位就補，看它放到哪。回還要不要再來（沒得放、暫停中就不用） */
+    private fun step(): Boolean {
+        val t = track ?: return false
+        if (paused) return false
+        val at = SystemClock.uptimeMillis()
+        if (!going) {
+            if (!sound.ready) return false
+            going = true
+            movedAt = at
+            t.play()
+        }
+        // 換句時沒有人拿著 SAY，soften 叫不到
+        if (shared && volume != gain) { volume = gain; soft() }
+        // 沒得放也補靜音，剩下的才推得到喇叭；都聽完了就歇著
+        do {
+            if (outAt == out.size) { sound.fill(out); outAt = 0 }
+            val w = t.write(out, outAt, out.size - outAt, AudioTrack.WRITE_NON_BLOCKING)
+            if (w < 0) { broke(null); return false }
+            outAt += w
+        } while (outAt == out.size)
+        val h = t.playbackHeadPosition
+        if (h != head) { head = h; movedAt = at }
+        // 沒暫停卻一直不動（喇叭出事）：不卡住後面的
+        else if (at - movedAt > 2000) { broke(null); return false }
+        sound.heard(h)
+        if (sound.idle) { t.pause(); t.flush(); still() }
+        show()
+        return going
+    }
+
+    /** 喇叭歇著，下次從頭數 */
+    private fun still() { going = false; outAt = out.size; head = 0; volume = -1f; dry = SystemClock.uptimeMillis(); sound.rest() }
+
+    /** 喇叭壞了：這句剩下的不念，下一句換一個新的 */
+    private fun broke(e: Exception?) {
+        note("喇叭沒在放，這句不念了", e)
+        track?.release()
+        track = null
+        still()
+        sound.clear()
+        level = 0f
+    }
+
+    /** 畫面要的照喇叭真的放到哪裡，不是收到哪裡 */
+    private fun show() {
+        val p = sound.now ?: asking
+        words = p?.words ?: ""
+        if (p != null) now = p.tag else if (!speaking) now = 0
+        level = if (going && !paused) sound.level else 0f
+    }
+
+    /** 念到一半等過聲音的記一筆（只有次數） */
+    private fun tell() { if (sound.gaps > told) note("念稿：念到一半等聲音 ${sound.gaps - told} 次", null); told = sound.gaps }
+
+    private companion object {
+        /** 最多先存這麼多秒，再多就等放掉一些才拿 */
+        const val AHEAD_S = 2f
+    }
 }

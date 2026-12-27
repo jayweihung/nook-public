@@ -468,7 +468,7 @@ public final class NativeNook {
     public static native String spot(String url);
     /** 她以前的一則回答切成念稿的句子（[[句子,原文從哪,到哪,語氣|null]]，跟念新回答同一套切法），不連網、不動正在念的那輪；moods 是那則的 "moods" 原樣 JSON */
     public static native String natashaSentences(String body, String moods);
-    /** Natasha 的口音和語調（#1259）：pick 空的只看現在的，「us/gentle」是換。
+    /** Natasha 的口音、語調、快慢（#1259、#1294；快慢老師也一樣）：pick 空的只看現在的，「us/gentle/0.9」是換。
      *  {"label","accents":[{"id","label"}],"tones","accent","tone","new","fell":字|null,"sample"}；沒得選是 {} */
     public static native String natashaVoice(String pick);
     /** Natasha 對話串（舊的在前），here 那一頁的那一串（#870）：{"lines":[{"mine","body","fig":有圖,"key":拿圖用的,"what":圖說,"link":圖說點了去哪,"paint":自己有淺色底，不用墊黑板色}],"job":還在寫的那輪|null,"topic","label"} */

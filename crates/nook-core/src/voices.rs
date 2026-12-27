@@ -1,7 +1,7 @@
-//! Natasha 的口音和語調（#1259）：能選哪些、上次選的都由後端給（`chief?fields=voice`），電腦、手機、QuarkTech 同一份。
+//! Natasha 的口音和語調（#1259）、她和每位老師念多快（#1294）：能選哪些、上次選的都由後端給（`chief?fields=voice`），電腦、手機、QuarkTech 同一份。
 //!
 //! App 只挑清單裡有的；沒清單（舊的後端、念稿還沒做好）就不出選單，照原本的聲音。
-//! 選的跟著下一句念稿記到帳號（`remember`），不另外打一支。老師的聲音不受影響。
+//! 選的跟著她下一句念稿記到帳號（`remember`），不另外打一支。老師的聲音只跟著快慢變。
 
 use serde::{Deserialize, Serialize};
 use std::sync::MutexGuard;
@@ -12,19 +12,26 @@ use crate::api::{lenient, Client};
 /// 照原本的聲音、照平常的語調
 const DEFAULT: &str = "default";
 const PLAIN: &str = "plain";
+/// 照平常的快慢
+const EVEN: &str = "1";
 
 /// 選了、她沒在念的時候，用新的聲音念這句給他聽（中英都有：口音聽英文，中文照她原本的）
 pub const SAMPLE: &str =
     "Hi, this is how I'll sound from now on. Shall we keep going? 接下來我就用這個聲音跟你聊。";
 
+/// 她的念稿送來時小聲了三成（跟老師一樣大聲，#1294）：嘴巴、抬眉照音量動的乘回來，出聲的不乘
+pub const MOUTH: f32 = 1.4;
+
 /// 記到帳號但不用出聲時念的：越短越好
 const QUIET: &str = "Hi.";
 
-/// 選的那一種：口音和語調的 id
+/// 選的那一種：口音、語調、快慢的 id
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct Pick {
     pub accent: String,
     pub tone: String,
+    pub speed: String,
 }
 
 impl Default for Pick {
@@ -32,36 +39,47 @@ impl Default for Pick {
         Pick {
             accent: DEFAULT.into(),
             tone: PLAIN.into(),
+            speed: EVEN.into(),
         }
     }
 }
 
 /// 排著的一句要用的聲音：選的那種，和是第幾次選的。
-/// 寫成字是 `natasha/us/gentle/3`：喇叭念過的照這個分開存，所以每選一次就重新要一次聲音。不然換回剛試過的，
+/// 寫成字是 `natasha/us/gentle/0.9/3`，老師是 `tutor/ko/0.9/3`：喇叭念過的照這個分開存，所以每選一次就重新要一次聲音。不然換回剛試過的，
 /// 放的是存著的，後端收不到最後選的，那時退回原本聲音的那句也會一直當成選的放。老師的 id 沒有斜線
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Voiced {
+    /// 哪位老師；None 是 Natasha
+    pub(crate) who: Option<String>,
     pick: Pick,
     turn: u32,
 }
 
 impl Voiced {
     pub(crate) fn parse(s: &str) -> Option<Voiced> {
-        let mut p = s.strip_prefix("natasha/")?.split('/');
-        let mut next = || p.next().map(str::to_owned);
-        let (accent, tone) = (next()?, next()?);
-        let turn = next()?.parse().ok()?;
+        let p: Vec<&str> = s.split('/').collect();
+        let (who, accent, tone, speed, turn) = match p[..] {
+            ["natasha", accent, tone, speed, turn] => (None, accent, tone, speed, turn),
+            ["tutor", who, speed, turn] => (Some(who.into()), DEFAULT, PLAIN, speed, turn),
+            _ => return None,
+        };
         Some(Voiced {
-            pick: Pick { accent, tone },
-            turn,
+            who,
+            pick: Pick {
+                accent: accent.into(),
+                tone: tone.into(),
+                speed: speed.into(),
+            },
+            turn: turn.parse().ok()?,
         })
     }
 
     fn key(&self) -> String {
-        format!(
-            "natasha/{}/{}/{}",
-            self.pick.accent, self.pick.tone, self.turn
-        )
+        let (p, turn) = (&self.pick, self.turn);
+        match &self.who {
+            Some(w) => format!("tutor/{w}/{}/{turn}", p.speed),
+            None => format!("natasha/{}/{}/{}/{turn}", p.accent, p.tone, p.speed),
+        }
     }
 }
 
@@ -79,6 +97,8 @@ pub struct Voices {
     pub accents: Vec<Item>,
     #[serde(default, deserialize_with = "lenient")]
     pub tones: Vec<Item>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub speeds: Vec<Item>,
     #[serde(default)]
     pub picked: Pick,
 }
@@ -86,46 +106,60 @@ pub struct Voices {
 impl Voices {
     /// 有得選才出選單
     fn any(&self) -> bool {
-        self.accents.len() > 1 || self.tones.len() > 1
+        [&self.accents, &self.tones, &self.speeds]
+            .iter()
+            .any(|l| l.len() > 1)
     }
 
     /// 清單裡沒有的換回預設
     fn fit(&self, p: Pick) -> Pick {
-        let has = |l: &[Item], id: &str| l.iter().any(|i| i.id == id);
+        let fit = |l: &[Item], id: String, d: String| match l.iter().any(|i| i.id == id) {
+            true => id,
+            false => d,
+        };
         let d = Pick::default();
         Pick {
-            accent: if has(&self.accents, &p.accent) {
-                p.accent
-            } else {
-                d.accent
-            },
-            tone: if has(&self.tones, &p.tone) {
-                p.tone
-            } else {
-                d.tone
-            },
+            accent: fit(&self.accents, p.accent, d.accent),
+            tone: fit(&self.tones, p.tone, d.tone),
+            speed: fit(&self.speeds, p.speed, d.speed),
         }
     }
 
-    /// 選單鈕上的字：跟平常一樣的不寫；都是平常的就寫「原本的聲音」
-    pub fn label(&self) -> String {
-        let name = |l: &[Item], id: &str| l.iter().find(|i| i.id == id).map(|i| i.label.clone());
-        let d = Pick::default();
-        let p = &self.picked;
-        let words: Vec<String> = [
+    /// 選了哪種聲音；都是平常的是空的
+    fn sound(&self) -> Vec<String> {
+        let (d, p) = (Pick::default(), &self.picked);
+        [
             (p.accent != d.accent).then(|| name(&self.accents, &p.accent)),
             (p.tone != d.tone).then(|| name(&self.tones, &p.tone)),
         ]
         .into_iter()
         .flatten()
         .flatten()
-        .collect();
+        .collect()
+    }
+
+    /// 選單鈕上的字：跟平常一樣的不寫；都是平常的就寫「原本的聲音」
+    pub fn label(&self) -> String {
+        let mut words = self.sound();
+        if self.picked.speed != EVEN {
+            words.extend(name(&self.speeds, &self.picked.speed));
+        }
         if words.is_empty() {
             "原本的聲音".into()
         } else {
             words.join("・")
         }
     }
+
+    /// 老師那邊的鈕：只選得到快慢。沒得選是 None
+    pub fn pace(&self) -> Option<String> {
+        let now = name(&self.speeds, &self.picked.speed)?;
+        (self.speeds.len() > 1).then(|| format!("語速：{now}"))
+    }
+}
+
+fn name(l: &[Item], id: &str) -> Option<String> {
+    l.iter().find(|i| i.id == id).map(|i| i.label.clone())
 }
 
 /// [`Client`] 帶著的那份
@@ -167,17 +201,24 @@ impl Voice {
 
     fn said(&self) -> Voiced {
         Voiced {
+            who: None,
             pick: self.picked(),
             turn: self.turn,
         }
     }
 
-    /// 照 `s` 念的那句要多帶什麼；回這句是不是順便請後端記下來
+    /// 照 `s` 念的那句要多帶什麼；回這句是不是順便請後端記下來。老師的只帶快慢，不記
     pub(crate) fn ask(&self, s: &Voiced, body: &mut serde_json::Value) -> bool {
-        let (p, keep) = (&s.pick, self.unsaved && *s == self.said());
-        if keep || *p != Pick::default() {
+        let (p, d) = (&s.pick, Pick::default());
+        let keep = self.unsaved && *s == self.said();
+        if keep || s.who.is_none() && (&p.accent, &p.tone) != (&d.accent, &d.tone) {
             body["accent"] = p.accent.as_str().into();
             body["tone"] = p.tone.as_str().into();
+        }
+        // 舊的後端沒有清單，不認得這一項
+        let some = (self.got.as_ref()).is_some_and(|v| !v.speeds.is_empty());
+        if keep && some || p.speed != d.speed {
+            body["speed"] = p.speed.as_str().into();
         }
         if keep {
             body["remember"] = true.into();
@@ -214,18 +255,30 @@ impl Client {
         self.voice().said()
     }
 
+    /// 老師念的那句：照現在選的快慢
+    pub(crate) fn taught(&self, tutor: &str) -> Voiced {
+        Voiced {
+            who: Some(tutor.into()),
+            ..self.her_pick()
+        }
+    }
+
+    /// 老師的聲音，給 [`Client::tts_as`] 當 `tutor`：念過的照快慢分開存。還不知道選了什麼就先給老師的 id
+    pub fn tutor_voice(&self, tutor: &str) -> String {
+        let v = self.voice();
+        let who = Some(tutor.to_owned());
+        let said = v.got.is_some().then(|| Voiced { who, ..v.said() }.key());
+        said.unwrap_or_else(|| tutor.into())
+    }
+
     /// 選單要的：清單和現在選的；沒得選是 None
     pub fn voices(&self) -> Option<Voices> {
         self.voice().got.clone().filter(Voices::any)
     }
 
     /// 他選了一種（清單裡沒有的不收）：下一句開始用，順便記到帳號。跟現在一樣回 false
-    pub fn pick_voice(&self, accent: &str, tone: &str) -> bool {
+    pub fn pick_voice(&self, p: Pick) -> bool {
         let mut v = self.voice();
-        let p = Pick {
-            accent: accent.into(),
-            tone: tone.into(),
-        };
         let Some(got) = v.got.as_mut() else {
             return false;
         };
@@ -255,17 +308,31 @@ impl Client {
     pub fn voice_fell(&self) -> Option<String> {
         let v = self.voice();
         let got = v.got.as_ref().filter(|_| v.fell)?;
-        Some(format!("「{}」現在念不出來，先用原本的聲音", got.label()))
+        // 只選了快慢的話不會有另一種聲音
+        let what = Some(got.sound().join("・")).filter(|s| !s.is_empty());
+        let what = what.unwrap_or_else(|| "原本的聲音".into());
+        Some(format!("「{what}」現在念不出來，先用原本的聲音"))
     }
 }
 
 #[cfg(test)]
 mod tests {
 
+    use super::Pick;
     use crate::api::tests::{client, reply, serve_many};
 
     const LIST: &str = r#""accents":[{"id":"default","label":"原本"},{"id":"us","label":"美式"},{"id":"uk","label":"英式"}],
         "tones":[{"id":"plain","label":"平常"},{"id":"gentle","label":"溫柔"}]"#;
+
+    const SPEEDS: &str = r#""speeds":[{"id":"0.8","label":"慢"},{"id":"0.9","label":"稍慢"},{"id":"1","label":"平常"},{"id":"1.15","label":"稍快"}]"#;
+
+    fn pick(accent: &str, tone: &str) -> Pick {
+        Pick {
+            accent: accent.into(),
+            tone: tone.into(),
+            ..Pick::default()
+        }
+    }
 
     const DEF: &str = r#"{"accent":"default","tone":"plain"}"#;
 
@@ -293,14 +360,14 @@ mod tests {
         ]);
         let c = client(&base);
         assert!(c.voices().is_none(), "還沒拿到清單不出選單");
-        assert!(!c.pick_voice("uk", "plain"));
+        assert!(!c.pick_voice(pick("uk", "plain")));
         c.chat(None).unwrap();
         assert_eq!(c.voices().unwrap().label(), "美式");
         let old = c.her_voice();
         c.tts_as(Some(&old), "a").unwrap();
-        assert!(!c.pick_voice("fr", "plain"), "清單沒有的不收");
-        assert!(!c.pick_voice("us", "plain"), "沒換");
-        assert!(c.pick_voice("uk", "gentle"));
+        assert!(!c.pick_voice(pick("fr", "plain")), "清單沒有的不收");
+        assert!(!c.pick_voice(pick("us", "plain")), "沒換");
+        assert!(c.pick_voice(pick("uk", "gentle")));
         c.tts_as(Some(&c.her_voice()), "b").unwrap();
         assert_eq!(
             c.voice_fell().as_deref(),
@@ -309,7 +376,7 @@ mod tests {
         c.tts("c").unwrap();
         assert_eq!(c.voice_fell(), None);
         // 換之前排的那句照排的時候的念，不會把新選的當成記好了
-        assert!(c.pick_voice("default", "plain"));
+        assert!(c.pick_voice(pick("default", "plain")));
         c.tts_as(Some(&old), "d").unwrap();
         c.tts("e").unwrap();
         let b: Vec<_> = h.join().unwrap().iter().skip(1).map(|h| body(h)).collect();
@@ -324,6 +391,7 @@ mod tests {
         assert_eq!(got(3), want("us", "plain", false));
         assert_eq!(got(4), want("default", "plain", true), "換回原本也要記");
         assert!(b.iter().all(|b| b.get("voice").is_none()));
+        assert!(b.iter().all(|b| b.get("speed").is_none()), "沒給清單的不帶");
     }
 
     /// 喇叭把念過的照這個字存：換回剛試過的也要是新的字，後端才收得到最後選的
@@ -332,14 +400,14 @@ mod tests {
         let (base, h) = serve_many(vec![chief(DEF), pcm(""), pcm(""), pcm("")]);
         let c = client(&base);
         c.chat(None).unwrap();
-        assert!(c.pick_voice("us", "plain"));
+        assert!(c.pick_voice(pick("us", "plain")));
         let us = c.her_voice();
         c.tts_as(Some(&us), "a").unwrap();
-        assert!(c.pick_voice("uk", "plain"));
+        assert!(c.pick_voice(pick("uk", "plain")));
         let uk = c.her_voice();
         c.keep_voice();
         c.keep_voice();
-        assert!(c.pick_voice("us", "plain"));
+        assert!(c.pick_voice(pick("us", "plain")));
         assert_ne!(c.her_voice(), us, "一樣的話喇叭放存著的，沒去要");
         // 第一次選美式時排的那句晚到：不會當成這次的記好了
         assert!(c.voice().unsaved);
@@ -368,6 +436,57 @@ mod tests {
         assert_eq!(body(&heads[1])["tone"], "plain", "不認得的照平常");
         assert_eq!(body(&heads[2])["voice"], "tutor.ko");
         assert!(body(&heads[2]).get("accent").is_none());
+    }
+
+    /// 快慢（#1294）：她和老師同一個；老師只帶快慢、不記，記的那次由她帶
+    // mutation：ask 不帶 speed、老師也帶 remember、key 少了快慢 → 各有一行不對
+    #[test]
+    fn 語速她和老師一起變_記到帳號_念過的分開存() {
+        let b = format!(
+            r#"{{"voice":{{{LIST},{SPEEDS},"picked":{{"accent":"us","tone":"plain","speed":"0.9"}}}}}}"#
+        );
+        let mut all = vec![reply("200 OK", "", b.as_bytes())];
+        all.extend((0..6).map(|_| pcm("")));
+        let (base, h) = serve_many(all);
+        let c = client(&base);
+        assert_eq!(c.tutor_voice("ko"), "ko", "還沒問過上次選的");
+        c.tts_as(Some("ko"), "a").unwrap();
+        let v = c.voices().unwrap();
+        assert_eq!(v.label(), "美式・稍慢");
+        assert_eq!(v.pace().as_deref(), Some("語速：稍慢"));
+        let was = c.tutor_voice("ko");
+        let to = |speed: &str| Pick {
+            speed: speed.into(),
+            ..pick("us", "plain")
+        };
+        assert!(!c.pick_voice(to("3")), "清單沒有的不收");
+        assert!(c.pick_voice(to("1.15")));
+        assert_ne!(c.tutor_voice("ko"), was, "一樣的話放的是存著的，聽不出有變");
+        c.tts_as(Some(&c.tutor_voice("ko")), "b").unwrap();
+        c.keep_voice();
+        c.keep_voice();
+        c.tts("c").unwrap();
+        assert!(c.pick_voice(to("1")));
+        c.tts_as(Some(&c.tutor_voice("ko")), "d").unwrap();
+        c.keep_voice();
+        assert_eq!(c.voices().unwrap().label(), "美式");
+        let b: Vec<_> = h.join().unwrap().iter().skip(1).map(|h| body(h)).collect();
+        let got: Vec<_> = (b.iter())
+            .map(|b| {
+                let s = |k: &str| b[k].as_str().unwrap_or("-").to_owned();
+                (s("voice"), s("accent"), s("speed"), b["remember"] == true)
+            })
+            .collect();
+        let want = [
+            ("tutor.ko", "-", "0.9", false),
+            ("tutor.ko", "-", "1.15", false),
+            ("-", "us", "1.15", true),
+            ("-", "us", "1.15", false),
+            ("tutor.ko", "-", "-", false),
+            ("-", "us", "1", true),
+        ];
+        let want = want.map(|(v, a, s, r)| (v.to_owned(), a.to_owned(), s.to_owned(), r));
+        assert_eq!(got, want);
     }
 
     #[test]

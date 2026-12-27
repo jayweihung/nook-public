@@ -6,6 +6,7 @@ use super::*;
 use nook_core::chat::{stay::FIRM, Slips};
 use nook_core::natasha::HearAt;
 use nook_core::open_mic::{self, By, Now, Start};
+use nook_core::voices::MOUTH;
 
 /// 別的聲音停多久才接著聽
 const QUIET: Duration = Duration::from_secs(2);
@@ -464,7 +465,8 @@ impl Root {
     /// 正在出聲的多大聲：她在念是她的，其他是麥克風
     pub(crate) fn chat_level(&self, w: With) -> f32 {
         if self.chat_hers(w) == Hers::Speaking {
-            return self.chat_speaker(w).map_or(0., Speaker::level);
+            let k = if w == With::Natasha { MOUTH } else { 1. };
+            return self.chat_speaker(w).map_or(0., Speaker::level) * k;
         }
         let rec = match w {
             With::Natasha => self.natasha.rec.as_ref(),

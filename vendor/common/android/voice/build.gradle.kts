@@ -18,3 +18,6 @@ android {
 kotlin {
     compilerOptions { jvmTarget = JvmTarget.JVM_17 }
 }
+
+// 在 App 裡跑：gradlew :voice:testDebugUnitTest（不用模擬器）
+dependencies { testImplementation("junit:junit:4.13.2") }

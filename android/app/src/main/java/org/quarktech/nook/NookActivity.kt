@@ -3327,8 +3327,9 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         v.text = j.optString("label"); v.contentDescription = "Natasha 的聲音：${j.optString("label")}"
     }
 
-    private fun voiceMenu(at: View) = android.widget.PopupMenu(this, at).run {
-        val j = JSONObject(NativeNook.natashaVoice("")); val on = j.optString("accent") to j.optString("tone")
+    /** [paced]：老師那邊只選得到快慢，選了叫它 */
+    internal fun voiceMenu(at: View, paced: (() -> Unit)? = null) = android.widget.PopupMenu(this, at).run {
+        val j = JSONObject(NativeNook.natashaVoice("")); val (accent, tone, speed) = listOf("accent", "tone", "speed").map(j::optString)
         val picks = ArrayList<String>()
         fun part(name: String, key: String, now: String, to: (String) -> String) {
             val a = j.optJSONArray(key)?.takeIf { it.length() > 1 } ?: return
@@ -3340,9 +3341,17 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             menu.findItem(-1 - g).isCheckable = false
         }
         menu.setGroupDividerEnabled(true)
-        part("口音（說英文時）", "accents", on.first) { "$it/${on.second}" }
-        part("語調", "tones", on.second) { "${on.first}/$it" }
-        setOnMenuItemClickListener { m -> picks.getOrNull(m.itemId)?.let(::voiceTo); true }
+        if (paced == null) {
+            part("口音（說英文時）", "accents", accent) { "$it/$tone/$speed" }
+            part("語調", "tones", tone) { "$accent/$it/$speed" }
+        }
+        part(if (paced == null) "語速（老師也一樣）" else "語速（Natasha 也一樣）", "speeds", speed) { "$accent/$tone/$it" }
+        setOnMenuItemClickListener { m ->
+            val to = picks.getOrNull(m.itemId) ?: return@setOnMenuItemClickListener true
+            if (paced == null) voiceTo(to)
+            else if (JSONObject(NativeNook.natashaVoice(to)).optBoolean("new")) { Thread { NativeNook.natashaVoice("keep") }.start(); voiceFill(); paced() }
+            true
+        }
         show()
     }
 
@@ -3874,8 +3883,8 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             else -> "idle"
         }
     }
-    /** 正在出聲的多大聲：她在念是她的，其他是麥克風 */
-    private fun natLoud() = if (speaker.speaking && !speaker.paused) speaker.level else rec?.level ?: talk?.level ?: 0f
+    /** 正在出聲的多大聲：她在念是她的（1.4 同核心的 voices::MOUTH），其他是麥克風 */
+    private fun natLoud() = if (speaker.speaking && !speaker.paused) speaker.level * 1.4f else rec?.level ?: talk?.level ?: 0f
 
     /** 聊天列左邊的聲波：每條多高由核心算（同電腦版） */
     private inner class Waves(private val who: Boolean) : View(this) {

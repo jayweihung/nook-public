@@ -864,12 +864,15 @@ impl Client {
     /// 還沒有聲音、GPU 用不了都回 503，名冊外 422，每分鐘超過 30 句 429）
     pub fn tts_as(&self, tutor: Option<&str>, text: &str) -> Result<(u32, Box<dyn Read + Send>)> {
         let mut body = serde_json::json!({ "text": text, "wake": true, "stream": true });
-        // 她的聲音照選的口音、語調；老師的照舊
-        let hers = tutor.map_or_else(|| Some(self.her_pick()), Voiced::parse);
-        if let (Some(t), None) = (tutor, &hers) {
+        // 她的聲音照選的口音、語調、快慢；老師的只照快慢
+        let said = match tutor {
+            None => self.her_pick(),
+            Some(t) => Voiced::parse(t).unwrap_or_else(|| self.taught(t)),
+        };
+        if let Some(t) = &said.who {
             body["voice"] = format!("tutor.{t}").into();
         }
-        let keep = (hers.as_ref()).is_some_and(|p| self.voice().ask(p, &mut body));
+        let keep = self.voice().ask(&said, &mut body);
         let auth = self.bearer()?;
         let ask = |agent: &ureq::Agent, wait| -> Result<Response<Body>> {
             Ok(agent
@@ -894,9 +897,7 @@ impl Client {
         let resp = check(resp)?;
         self.voice().woke = Some(Instant::now());
         let h = |k| resp.headers().get(k).and_then(|v| v.to_str().ok());
-        if let Some(p) = &hers {
-            (self.voice()).answered(p, keep, h("x-voice-fallback").is_some_and(|v| v == "1"));
-        }
+        (self.voice()).answered(&said, keep, h("x-voice-fallback").is_some_and(|v| v == "1"));
         if !h("content-type").is_some_and(|t| t.starts_with("audio/L16")) {
             return Err(ApiError::Parse("念稿回的不是 audio/L16".into()));
         }

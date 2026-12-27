@@ -29,37 +29,61 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 線性內插換取樣率，一段一段接（上一段最後一個樣本留著接下一段）
+/// 換取樣率，一段一段接（上一段最後幾個樣本留著接下一段）。照頻率算，不用直線連：直線連 24kHz→48kHz 時，
+/// ㄙ、ㄕ 這種高音會多出一份差不多大聲的雜音，聽起來沙沙的
 struct Resample {
     step: f64,
+    /// 下一個樣本在 `had` 的哪裡
     pos: f64,
-    last: f32,
+    had: Vec<f32>,
+    /// 落在兩個樣本中間的哪裡（[`PHASES`] 等分），前後各 [`SIDE`] 個樣本各占多少
+    taps: Vec<[f32; SIDE * 2]>,
 }
+
+/// 前後各看幾個樣本、兩個樣本中間分幾份
+const SIDE: usize = 16;
+const PHASES: usize = 512;
 
 impl Resample {
     fn new(from: u32, to: u32) -> Resample {
+        use std::f64::consts::PI;
+        // 變低時先濾掉放不下的高音
+        let cut = (to as f64 / from as f64).min(1.0);
+        let taps = (0..PHASES).map(|p| {
+            let one = |i: usize| {
+                let x = i as f64 - (SIDE - 1) as f64 - p as f64 / PHASES as f64;
+                let a = PI * x * cut;
+                let sinc = if a == 0.0 { 1.0 } else { a.sin() / a };
+                sinc * (0.5 + 0.5 * (PI * x / (SIDE + 1) as f64).cos())
+            };
+            let all: f64 = (0..SIDE * 2).map(one).sum();
+            std::array::from_fn(|i| (one(i) / all) as f32)
+        });
         Resample {
             step: from as f64 / to as f64,
-            pos: 1.0,
-            last: 0.0,
+            pos: SIDE as f64,
+            had: vec![0.0; SIDE],
+            taps: taps.collect(),
         }
     }
 
     fn run(&mut self, input: &[f32], out: &mut Vec<f32>) {
-        let n = input.len();
-        // 位置 0 是上一段的最後一個，1..=n 是這一段
-        let at = |i: usize| if i == 0 { self.last } else { input[i - 1] };
-        while self.pos < n as f64 {
-            let i = self.pos as usize;
-            let f = (self.pos - i as f64) as f32;
-            let (a, b) = (at(i), at(i + 1));
-            out.push(a + (b - a) * f);
+        self.had.extend_from_slice(input);
+        while self.pos as usize + SIDE < self.had.len() {
+            let mid = self.pos as usize;
+            let taps = &self.taps[((self.pos - mid as f64) * PHASES as f64) as usize];
+            let near = &self.had[mid + 1 - SIDE..=mid + SIDE];
+            out.push(near.iter().zip(taps).map(|(a, b)| a * b).sum());
             self.pos += self.step;
         }
-        self.pos -= n as f64;
-        if let Some(&l) = input.last() {
-            self.last = l;
-        }
+        let old = (self.pos as usize - SIDE).min(self.had.len());
+        self.had.drain(..old);
+        self.pos -= old as f64;
+    }
+
+    /// 收完了：最後那幾個樣本也放出去
+    fn end(&mut self, out: &mut Vec<f32>) {
+        self.run(&[0.0; SIDE], out);
     }
 }
 
@@ -85,10 +109,24 @@ struct Play {
     /// 要小聲幾成（0 是平常，一直聊的麥克風給的）、放到這個樣本時小了幾成
     less: f32,
     soft: f32,
+    /// 最後那句還在收；先存著，還沒開始放（[`LEAD_S`]）；念到一半沒聲音可放幾次
+    more: bool,
+    hold: bool,
+    gaps: u32,
+    /// 上一個真的放出去的樣本、停的地方還沒滑完的、開頭滑上來滑到幾成
+    last: f32,
+    tail: f32,
+    rise: f32,
 }
+
+/// 停住和再開始的地方用這麼久滑過去
+const EDGE_S: f32 = 0.005;
 
 /// 變小聲、放回來都用這麼久滑過去，不會喀一聲
 const SLIDE_S: f32 = 0.01;
+
+/// 一句剛開始、念到一半聲音晚到了：先存這麼久再放，不會一個字一個字斷；整句收完了就不等
+const LEAD_S: f32 = 0.3;
 
 /// [`Tap`] 最多積幾個（48kHz 約 2 秒）：沒人來拿就丟
 const TAP_MAX: usize = 96_000;
@@ -101,8 +139,45 @@ impl Play {
             tap: self.tap.take(),
             less: self.less,
             soft: self.soft,
+            gaps: self.gaps,
+            last: self.last,
+            tail: self.tail,
+            rise: self.rise,
             ..Play::default()
         };
+    }
+
+    /// 還在收的那句又來一塊
+    fn feed(&mut self, tag: u64, s: &[f32]) {
+        if !self.more {
+            (self.more, self.hold) = (true, self.is_empty());
+        }
+        self.push(tag, s);
+    }
+
+    /// 那句收完了（或不收了）
+    fn fed(&mut self) {
+        (self.more, self.hold) = (false, false);
+    }
+
+    /// 真的放出去的那個樣本：停住、晚到、停掉的地方滑下去，再開始滑上來，不會喀一聲
+    fn sound(&mut self) -> f32 {
+        let step = 1.0 / (self.rate.max(8000) as f32 * EDGE_S);
+        let s = self.pop();
+        if s.is_none() && self.rise > 0.0 {
+            (self.tail, self.rise) = (self.last, 0.0);
+        }
+        self.tail *= 1.0 - step * 4.0;
+        if self.tail.abs() < 1e-4 {
+            self.tail = 0.0;
+        }
+        self.last = self.tail;
+        if let Some(s) = s {
+            self.rise = (self.rise + step).min(1.0);
+            self.last += s * self.rise;
+        }
+        self.last = self.last.clamp(-1.0, 1.0);
+        self.last
     }
 
     fn push(&mut self, tag: u64, s: &[f32]) {
@@ -130,8 +205,21 @@ impl Play {
         if self.paused {
             return None;
         }
+        if self.hold {
+            let have: usize = self.parts.iter().map(|p| p.1.len()).sum();
+            if (have as f32) < self.rate as f32 * LEAD_S {
+                return None;
+            }
+            self.hold = false;
+        }
         loop {
-            let (_, b) = self.parts.front_mut()?;
+            let Some((_, b)) = self.parts.front_mut() else {
+                if self.more {
+                    self.hold = true;
+                    self.gaps += 1;
+                }
+                return None;
+            };
             if let Some(s) = b.pop_front() {
                 self.played += 1;
                 return Some(s);
@@ -287,6 +375,12 @@ impl Speaker {
                     q.push(tag, s);
                 }
             };
+            let feed = |r: u64, tag: u64, s: &[f32]| {
+                let mut q = lock(&queue);
+                if r == round.load(Ordering::SeqCst) {
+                    q.feed(tag, s);
+                }
+            };
             while let Some(cmd) = next.take().or_else(|| rx.recv().ok()) {
                 let r = match &cmd {
                     Cmd::Say(r, _, _, _) | Cmd::Pcm(r, _, _) => *r,
@@ -369,6 +463,14 @@ impl Speaker {
                             Ok(Piece::Fail(e)) => return Err(e),
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
                             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                if let Some(rs) = &mut rs {
+                                    buf.clear();
+                                    rs.end(&mut buf);
+                                    if let Some(a) = all.as_mut() {
+                                        a.extend_from_slice(&buf);
+                                    }
+                                    feed(r, tag, &buf);
+                                }
                                 if let (Some(k), Some(all)) = (key, all) {
                                     if said.len() >= SAID_MAX {
                                         said.pop_front();
@@ -404,9 +506,10 @@ impl Speaker {
                         if let Some(a) = all.as_mut() {
                             a.extend_from_slice(&buf);
                         }
-                        put(r, tag, &buf);
+                        feed(r, tag, &buf);
                     }
                 })();
+                lock(&queue).fed();
                 // 已經停掉的那句出錯不算：不然它會把接著排的句子（暫停後繼續）一起取消
                 // （拿著鎖看：跟 stop 清掉它的那下不會錯過）
                 let mut error = lock(&error);
@@ -536,6 +639,11 @@ impl Speaker {
         }
     }
 
+    /// 念到一半聲音晚到、停下來等的，到現在幾次：0 才是從頭到尾順的
+    pub fn gaps(&self) -> u32 {
+        lock(&self.queue).gaps
+    }
+
     pub fn take_error(&self) -> Option<Option<String>> {
         lock(&self.error).take()
     }
@@ -606,7 +714,7 @@ fn output_stream(
                     let mut q = lock(&q);
                     let to = (since.elapsed().as_secs_f64() * 48_000.0) as usize;
                     for _ in played..to {
-                        q.pop();
+                        q.sound();
                     }
                     played = to;
                 }
@@ -635,8 +743,113 @@ mod tests {
         }
         assert_eq!(one.len(), parts.len());
         assert!(one.iter().zip(&parts).all(|(a, b)| (a - b).abs() < 1e-6));
-        // 24k → 48k 約兩倍
-        assert!((one.len() as i64 - 480).abs() <= 2);
+        // 24k → 48k 兩倍，收完了一個都不少
+        r.end(&mut parts);
+        assert_eq!(parts.len(), 480);
+    }
+
+    // mutation：換成兩點連直線 → 多出來的那份跟原本差不多大聲
+    #[test]
+    fn 高音換取樣率後不會多出雜音() {
+        use std::f64::consts::PI;
+        for (to, hz, ghost) in [(48_000, 8000.0, 16_000.0), (44_100, 9000.0, 15_000.0)] {
+            let x: Vec<f32> = (0..24_000)
+                .map(|i| (i as f64 / 24_000.0 * hz * 2.0 * PI).sin() as f32 * 0.5)
+                .collect();
+            let mut y = Vec::new();
+            Resample::new(24_000, to).run(&x, &mut y);
+            let y = &y[1000..];
+            let loud = |hz: f64| {
+                let (mut c, mut s) = (0.0, 0.0);
+                for (i, &v) in y.iter().enumerate() {
+                    let a = i as f64 / to as f64 * hz * 2.0 * PI;
+                    (c, s) = (c + v as f64 * a.cos(), s + v as f64 * a.sin());
+                }
+                c.hypot(s) * 2.0 / y.len() as f64
+            };
+            assert!((loud(hz) - 0.5).abs() < 0.02, "{to}：原本的 {}", loud(hz));
+            assert!(loud(ghost) < 0.005, "{to}：多出來的 {}", loud(ghost));
+        }
+    }
+
+    /// 一塊一塊來（每塊幾秒、隔幾毫秒到），整句放出去的
+    fn heard(parts: &[(f32, usize)]) -> (Vec<f32>, u32) {
+        let mut q = Play {
+            rate: 48_000,
+            ..Play::default()
+        };
+        let wave = |at: usize, n: usize| -> Vec<f32> {
+            (at..at + n)
+                .map(|i| (i as f32 * 0.03).cos() * 0.8)
+                .collect()
+        };
+        let (mut out, mut at) = (Vec::new(), 0);
+        for &(secs, wait) in parts {
+            (0..wait * 48).for_each(|_| out.push(q.sound()));
+            let n = (secs * 48_000.0) as usize;
+            q.feed(1, &wave(at, n));
+            at += n;
+        }
+        q.fed();
+        while !q.is_empty() {
+            out.push(q.sound());
+        }
+        (0..2000).for_each(|_| out.push(q.sound()));
+        (out, q.gaps)
+    }
+
+    fn jump(s: &[f32]) -> f32 {
+        s.windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    // mutation：feed 不設 hold（一來就放）→ 斷一次；sound 直接回 pop → 喀一聲
+    #[test]
+    fn 第二塊晚一點到也不斷_真的晚到就滑下去_不喀一聲() {
+        // 量到的：第一塊 0.17 秒，第二塊晚到 0.25 秒
+        let (s, gaps) = heard(&[(0.17, 0), (0.4, 250), (0.4, 100), (0.4, 100)]);
+        assert_eq!(gaps, 0);
+        assert!(jump(&s) < 0.03, "{}", jump(&s));
+        // 真的停了 1 秒：斷一次，接回來前先存一段
+        let (s, gaps) = heard(&[(0.4, 0), (0.1, 1000), (0.1, 90), (0.4, 90)]);
+        assert_eq!(gaps, 1);
+        assert!(jump(&s) < 0.03, "{}", jump(&s));
+        assert_eq!(s[s.len() - 1], 0.0);
+    }
+
+    // 短句不到 0.3 秒，收完了就放
+    #[test]
+    fn 很短的一句收完就放() {
+        let (s, gaps) = heard(&[(0.1, 0)]);
+        assert!(gaps == 0 && s.len() < 4800 + 2001);
+    }
+
+    // mutation：clear 不留 last、rise → 停的時候喀一聲
+    #[test]
+    fn 停和暫停和接下一句都不喀一聲() {
+        let mut q = Play {
+            rate: 48_000,
+            ..Play::default()
+        };
+        let mut out = Vec::new();
+        let mut run = |q: &mut Play, n: usize| (0..n).for_each(|_| out.push(q.sound()));
+        q.push(1, &[0.8; 9600]);
+        run(&mut q, 2000);
+        q.paused = true;
+        run(&mut q, 50);
+        q.paused = false;
+        run(&mut q, 2000);
+        q.clear();
+        run(&mut q, 20);
+        q.push(2, &[-0.8; 2000]);
+        run(&mut q, 1500);
+        q.paused = true;
+        run(&mut q, 5);
+        q.clear();
+        run(&mut q, 4000);
+        assert!(jump(&out) < 0.03, "{}", jump(&out));
+        assert!(out.iter().all(|v| v.abs() <= 1.0) && out[out.len() - 1].abs() < 1e-4);
     }
 
     // mutation：Drop 不看號碼 → 新的那份拿不到她的聲音，整場不能插話
@@ -687,6 +900,52 @@ mod tests {
         assert!((all[1159] - 1.0).abs() < 1e-3, "聊完就還原");
         assert!(all.windows(2).all(|w| (w[1] - w[0]).abs() < 0.0025));
         assert_eq!(tap.take().0, all, "給回音消除的是真的放出去的");
+    }
+
+    /// 一塊一塊來的聲音：先給第一塊，隔一下再給第二塊
+    struct Late(Vec<Vec<u8>>, Duration);
+
+    impl Read for Late {
+        fn read(&mut self, to: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            std::thread::sleep(self.1);
+            let b = self.0.remove(0);
+            to[..b.len()].copy_from_slice(&b);
+            Ok(b.len())
+        }
+    }
+
+    /// 經過 [`Speaker`] 念的：`secs` 秒的聲音分兩塊、隔 0.15 秒來。回放出去幾個樣本、斷幾次、第一塊到了有沒有先等
+    fn said(secs: f32) -> (usize, u32, bool) {
+        let one = vec![0u8; (24_000.0 * secs / 2.0) as usize * 2];
+        let wait = Duration::from_millis(150);
+        let open = move |_: Option<&str>, _: &str| -> Got {
+            Ok((24_000, Box::new(Late(vec![one.clone(); 2], wait))))
+        };
+        let s = Speaker::new(Box::new(open), true);
+        s.say_tag(1, "一".into());
+        let until = Instant::now() + Duration::from_secs(5);
+        while s.now().is_none() {
+            assert!(Instant::now() < until, "沒有收到");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        let held = lock(&s.queue).played == 0;
+        while s.speaking() {
+            assert!(Instant::now() < until, "一直沒放完");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let n = lock(&s.queue).played;
+        (n, s.gaps(), held)
+    }
+
+    // mutation：念完不叫 fed → 短的那句一直沒放完；feed 換成 put（沒先存）→ 沒有等、中間斷一次；收完不叫 rs.end → 少幾個樣本
+    #[test]
+    fn 念出來的先存一下_短的一句也放得完_一個樣本都不少() {
+        assert_eq!(said(0.1), (4_800, 0, true));
+        assert_eq!(said(0.2), (9_600, 0, true));
     }
 
     // mutation：put 不看 round → 停了又排進去一段，還在念

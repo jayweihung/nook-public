@@ -1992,12 +1992,12 @@ impl Root {
         }
     }
 
-    /// 換她的口音、語調（#1259）：正在念就用新的從這句重念，沒在念就念一句試聽；在等她回的時候下一句就聽得到
-    fn natasha_voice(&mut self, accent: &str, tone: &str, cx: &mut Context<Self>) {
+    /// 換她的口音、語調、快慢（#1259、#1294）：正在念就用新的從這句重念，沒在念就念一句試聽；在等她回的時候下一句就聽得到
+    fn natasha_voice(&mut self, pick: Pick, cx: &mut Context<Self>) {
         let Some(api) = self.natasha_api() else {
             return;
         };
-        if !api.pick_voice(accent, tone) {
+        if !api.pick_voice(pick) {
             return;
         }
         cx.notify();
@@ -2025,7 +2025,7 @@ impl Root {
     }
 
     /// 這時不出聲：選的先記到帳號
-    fn keep_voice(api: Arc<Client>, cx: &mut Context<Self>) {
+    pub(crate) fn keep_voice(api: Arc<Client>, cx: &mut Context<Self>) {
         cx.background_executor()
             .spawn(async move { api.keep_voice() })
             .detach();
@@ -2042,7 +2042,7 @@ impl Root {
             .icon(Lucide::Volume2)
             .label(v.label())
             .dropdown_caret(true)
-            .tooltip("Natasha 的口音和語調")
+            .tooltip("Natasha 的口音、語調和語速")
             .text_color(rgb(t.muted))
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
                 let on = &v.picked;
@@ -2054,9 +2054,14 @@ impl Root {
                     tone: i.id.clone(),
                     ..on.clone()
                 });
-                let groups: [(_, Vec<Pick>, _); 2] = [
+                let speeds = v.speeds.iter().map(|i| Pick {
+                    speed: i.id.clone(),
+                    ..on.clone()
+                });
+                let groups: [(_, Vec<Pick>, _); 3] = [
                     ("口音（說英文時）", accents.collect(), &v.accents),
                     ("語調", tones.collect(), &v.tones),
+                    ("語速（老師也一樣）", speeds.collect(), &v.speeds),
                 ];
                 for (name, picks, items) in groups {
                     if items.len() < 2 {
@@ -2072,9 +2077,7 @@ impl Root {
                             PopupMenuItem::new(i.label.clone())
                                 .checked(p == *on)
                                 .on_click(move |_, _, cx| {
-                                    let _ = me.update(cx, |r, cx| {
-                                        r.natasha_voice(&p.accent, &p.tone, cx)
-                                    });
+                                    let _ = me.update(cx, |r, cx| r.natasha_voice(p.clone(), cx));
                                 }),
                         );
                     }

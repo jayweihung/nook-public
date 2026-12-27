@@ -19,6 +19,7 @@ use nook_core::natasha::{
 use nook_core::reader::At;
 use nook_core::slot::{self, Slot};
 use nook_core::typing;
+use nook_core::voices::Pick;
 use nook_draw::avatar::file::{self as model_file, Fetch, No};
 use serde_json::{json, Value};
 
@@ -652,19 +653,27 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaStarters<'l>(
     })
 }
 
-/// 口音和語調的選單（#1259）；`pick` 是「口音/語調」就先換，「keep」是不出聲、先記到帳號（會連線，不能在主執行緒叫），`new` 是真的換了。沒得選（後端沒給清單）是 {}
+/// 口音、語調、快慢的選單（#1259、#1294）；`pick` 是「口音/語調/快慢」就先換，「keep」是不出聲、先記到帳號（會連線，不能在主執行緒叫），`new` 是真的換了。沒得選（後端沒給清單）是 {}
 fn voice(pick: &str) -> Value {
     let Ok(a) = api() else { return json!({}) };
     if pick == "keep" {
         a.keep_voice();
     }
-    let new = (pick.split_once('/')).is_some_and(|(accent, tone)| a.pick_voice(accent, tone));
+    let new = match pick.split('/').collect::<Vec<_>>()[..] {
+        [accent, tone, speed] => a.pick_voice(Pick {
+            accent: accent.into(),
+            tone: tone.into(),
+            speed: speed.into(),
+        }),
+        _ => false,
+    };
     let Some(v) = a.voices() else {
         return json!({});
     };
     json!({
         "label": v.label(), "accents": v.accents, "tones": v.tones,
         "accent": v.picked.accent, "tone": v.picked.tone,
+        "speeds": v.speeds, "speed": v.picked.speed, "pace": v.pace(),
         "new": new, "fell": a.voice_fell(), "sample": nook_core::voices::SAMPLE,
     })
 }

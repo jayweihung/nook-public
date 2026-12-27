@@ -2976,9 +2976,9 @@ pub(crate) mod tests {
             )
         };
         let (base, h) = serve_many(vec![
-            pcm.clone(),
-            // 她第一次念之前先問上次選的口音（#1259）
+            // 第一次念之前先問上次選的口音、快慢（#1259、#1294）
             reply("200 OK", "", b"{}"),
+            pcm.clone(),
             pcm,
             busy(br#"{"detail":{"reason":"no_voice","message":"x"}}"#),
             busy(br#"{"detail":{"reason":"gpu_down","message":"x"}}"#),
@@ -3000,12 +3000,12 @@ pub(crate) mod tests {
             serde_json::from_str(heads[i].rsplit("\r\n").next().unwrap()).unwrap()
         };
         assert!(
-            heads[0].starts_with("post /knowledge/agents/say "),
+            heads[1].starts_with("post /knowledge/agents/say "),
             "{}",
-            heads[0]
+            heads[1]
         );
-        assert_eq!(body(0)["voice"], "tutor.ko");
-        assert_eq!(body(0)["text"], "안녕");
+        assert_eq!(body(1)["voice"], "tutor.ko");
+        assert_eq!(body(1)["text"], "안녕");
         assert!(body(2).get("voice").is_none(), "Natasha 照舊不帶 voice");
     }
 
