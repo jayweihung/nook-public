@@ -22,7 +22,7 @@ use gpui_kit::{
     div, img, linear_color_stop, linear_gradient, prelude::*, rgb, rgba, Anchor, AnyElement, App,
     Bounds, Context, Div, Entity, Focusable, Hsla, ImageSource, KeyDownEvent, KeyUpEvent,
     MouseButton, MouseDownEvent, PathPromptOptions, Pixels, PlatformInput, RenderImage,
-    ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
+    ScrollEvent, ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::chat::stay::{self, Move, Place, Stay};
@@ -110,6 +110,8 @@ pub struct Natasha {
     feels: Vec<Option<String>>,
     /// 她念的時候使用者自己捲走了：不再跟著念到的那句捲，下一則、按上下句再跟
     away: bool,
+    /// 最後一下滾輪是往上：剛離開底下一兩點時不當成「回到最下面」（[`at_bottom`]）
+    up: bool,
     /// 念稿列的句子是換串前那一串的：念完就收起來
     stray: bool,
     /// 上一次 tick 時有沒有在念（含暫停）：變了要重畫，人物關著時沒有新的一幀會帶到念稿列
@@ -325,6 +327,12 @@ impl Natasha {
         self.closing = false;
         self.notes_for = None;
     }
+}
+
+/// 對話算不算在最下面（離底 `below`、總共能捲 `room`）。最後一下滾輪往上的不算：觸控板慢慢捲一次不到兩點，
+/// 當成到底的話，她在念或寫時會一直被拉回去。不夠長、捲不動的照算
+fn at_bottom(below: Pixels, room: Pixels, up: bool) -> bool {
+    below < px(2.) && !(up && room > px(0.) && below > px(0.))
 }
 
 /// 現在幾秒（unix）：接著聊的 30 分鐘照這個算
@@ -2539,7 +2547,13 @@ impl Root {
                 .as_ref()
                 .is_some_and(|s| s.speaking() || s.paused())
         });
-        let wheel = cx.listener(|r, _, _, _| r.natasha.away = true);
+        let wheel = cx.listener(|r, e: &ScrollEvent, window, _| {
+            r.natasha.away = true;
+            let y = e.delta.pixel_delta(window.line_height()).y;
+            if y != Pixels::ZERO {
+                r.natasha.up = y > Pixels::ZERO; // 觸控板停住、橫著滑的那幾下是 0：不算往下
+            }
+        });
         // 在對話串裡選字：不是 Wiki 頁上選的
         let unpick = cx.listener(|r, e, window, cx| {
             r.wiki_unpick();
@@ -2951,9 +2965,9 @@ impl Root {
     fn natasha_back(&mut self) {
         let last = self.natasha.lines.lines().len().saturating_sub(1);
         let n = &self.natasha;
-        let below = n.scroll.max_offset().y + n.scroll.offset().y;
+        let room = n.scroll.max_offset().y;
         let lit = n.goto.is_some_and(|(_, at)| at.elapsed() < GOTO_LIT);
-        if n.away && below < px(2.) && !lit {
+        if n.away && at_bottom(room + n.scroll.offset().y, room, n.up) && !lit {
             self.natasha.away = self.natasha_reading().is_some_and(|(line, _)| line < last);
         }
     }
@@ -3454,6 +3468,16 @@ impl SayBar<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn 慢慢往上捲一點點不當成回到最下面() {
+        let at = |below: f32, room: f32, up| super::at_bottom(px(below), px(room), up);
+        assert!(!at(1., 500., true)); // 觸控板往上一點
+        assert!(at(1., 500., false)); // 往下捲到差一點
+        assert!(at(0., 500., true)); // 往上推但沒動（已經在底、放手的慣性）
+        assert!(at(0., 0., true)); // 話還不夠長，捲不動
+        assert!(!at(30., 500., false));
+    }
+
     use super::*;
 
     #[test]

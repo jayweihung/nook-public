@@ -220,7 +220,9 @@ pub fn fetch_lesson() -> Value {
     let Some((n, key)) = lock(&MAP).want.clone() else {
         return view();
     };
-    crate::journey::llm_mark(&key);
+    if !lock(&MAP).tour.review {
+        crate::journey::llm_mark(&key);
+    }
     let got = api().and_then(|a| a.llm_lesson(&key));
     if let Err(ApiError::Unauthorized) = got {
         return api_err(ApiError::Unauthorized);
@@ -249,7 +251,7 @@ fn took(n: u64, key: &str, got: Result<Option<Lesson>, ApiError>) {
     crate::journey::llm_more(labs);
 }
 
-/// 不連網的操作：open（`key` 那課，接著叫 mapLesson）、close（回全圖；stale 是要再拿一次全圖）、
+/// 不連網的操作：open（`key` 那課，接著叫 mapLesson）、review（同 open，從「今天再考」來的，不記成看到這課）、close（回全圖；stale 是要再拿一次全圖）、
 /// redo（`key` 那題今天再考，之前答的不算）、bpe（a＝走到第幾步）、reset-desk（設計台回這課的起點）、answered（答了一題）
 fn act(what: &str, key: &str, a: i32) -> Value {
     if what == "redo" {
@@ -260,7 +262,7 @@ fn act(what: &str, key: &str, a: i32) -> Value {
         let mut g = lock(&MAP);
         let g = &mut *g;
         match what {
-            "open" if !key.is_empty() => {
+            "open" | "review" if !key.is_empty() => {
                 let fresh = g.tour.open.as_deref() != Some(key);
                 if fresh {
                     g.bpe = 0;
@@ -269,6 +271,7 @@ fn act(what: &str, key: &str, a: i32) -> Value {
                 crate::llm::with_desk(|d| g.tour.hold(d));
                 g.stale = true;
                 let n = g.tour.ask_lesson(key);
+                g.tour.review |= what == "review";
                 g.want = Some((n, key.to_owned()));
                 fresh
             }
@@ -426,6 +429,25 @@ mod tests {
         let v = view();
         assert_eq!(v["open"], "attention");
         assert_eq!(v["lesson_at"], "wait", "{v}");
+        forget();
+    }
+
+    /// 從「今天再考」進一課不記成看到這課（「下一課」不動）；再試一次也一樣，換一課才照記
+    #[test]
+    fn 再考不動下一課() {
+        let _g = crate::test_global();
+        forget();
+        got_map(Some(nook_core::llm::map::sample()));
+        let mark = |what, key| {
+            act(what, key, 0);
+            !lock(&MAP).tour.review
+        };
+        assert!(!mark("review", "tokens"));
+        assert!(!mark("open", "tokens"), "再試一次");
+        assert!(mark("open", "attention"), "按下一課");
+        act("review", "tokens", 0);
+        act("close", "", 0);
+        assert!(mark("open", "tokens"), "回全圖自己點進來");
         forget();
     }
 

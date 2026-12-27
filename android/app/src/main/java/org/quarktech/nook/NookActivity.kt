@@ -757,7 +757,7 @@ class NookActivity : Activity() {
         saveBookOf?.let { out.putString("saveBookOf", it.toString()) }
         wiki?.optString("slug")?.let { out.putString("wiki", it) }
         out.putFloat("wikiY", wikiBackTo ?: wikiWeb?.let { it.scrollY / wikiFull(it) } ?: 0f)
-        out.putStringArrayList("wikiTrail", wikiTrail); out.putInt("wikiFrom", wikiFrom); out.putInt("wikiFromAt", wikiFromAt)
+        out.putStringArrayList("wikiTrail", wikiTrail); out.putStringArrayList("wikiSpots", ArrayList(wikiTrail.map { "${wikiSpots[it] ?: 0f}" })); out.putInt("wikiFrom", wikiFrom); out.putInt("wikiFromAt", wikiFromAt)
         out.putInt("study", study)
     }
 
@@ -862,6 +862,7 @@ class NookActivity : Activity() {
             if (at != null) {
                 keepTab = true
                 at.getStringArrayList("wikiTrail")?.let(wikiTrail::addAll)
+                at.getStringArrayList("wikiSpots")?.let { l -> wikiTrail.zip(l) { s, y -> y.toFloatOrNull()?.let { wikiSpots[s] = it } } } // 返回也回到那頁看到的地方
                 at.getString("wiki")?.let { openWiki(it, false); wikiBackTo = at.getFloat("wikiY").takeIf { y -> y > 0f } }
                 at.getString("book")?.let { readFull = at.getBoolean("readFull"); openBook(JSONObject(it), at.getString("bookFrom")); if (b == null) bookBack = reading?.optLong("id") }
                 at.getInt("tab", -1).takeIf { it in ORDER && it != 5 && it != 6 && it != tab }?.let(::goTab)

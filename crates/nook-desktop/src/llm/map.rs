@@ -3,10 +3,16 @@
 //! 全圖、課、狀態、每課撥過的設計台都在 `nook_core::llm::map`（手機同一份）；題目和判題沿用學習路（chip/journey.rs）。
 //! 後端還沒有全圖就照舊畫設計台和六站學習路；設計台從全圖、課頁都進得去，六站在設計台那頁。
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Icon, Sizable};
-use gpui_kit::{div, prelude::*, rgb, AnyElement, Context, Div, FontWeight, SharedString};
+use gpui_kit::{
+    canvas, div, prelude::*, rgb, AnyElement, App, Bounds, Context, Div, FontWeight, Pixels,
+    SharedString, Window,
+};
 use nook_core::journey::LLM;
 use nook_core::llm::code::Code;
 use nook_core::llm::map::{Bpe, Fetch, Lesson, Make, Map, Tour};
@@ -38,6 +44,8 @@ pub(crate) struct Panel {
     /// 全圖、課頁各捲各的：回全圖還在原來的地方
     scroll: gpui_kit::ScrollHandle,
     lesson_scroll: gpui_kit::ScrollHandle,
+    /// 從「今天再考」點進來的那題：課畫出來時捲到它，捲過就清掉
+    due: Rc<RefCell<Option<String>>>,
 }
 
 /// 一段：說明字
@@ -100,10 +108,21 @@ impl Root {
 
     /// 開一課：拿內容；後端記下看到這課（下次從這接）
     pub(crate) fn map_open(&mut self, key: String, cx: &mut Context<Self>) {
+        self.map_enter(key, None, true, cx);
+    }
+
+    /// 關掉 App 再開，接回剛剛開著的課：不是又看到這課，「下一課」不動
+    pub(crate) fn map_back(&mut self, key: String, cx: &mut Context<Self>) {
+        self.map_enter(key, None, false, cx);
+    }
+
+    /// `lab`：從「今天再考」來的，課畫出來就捲到那題；`seen`：記成看到這課
+    fn map_enter(&mut self, key: String, lab: Option<String>, seen: bool, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         let p = &mut self.llm.map;
         if p.tour.open.as_deref() != Some(key.as_str()) {
             p.bpe = 0;
+            p.due.take();
             self.llm.jr.more.clear();
             (p.lesson_scroll).set_offset(gpui_kit::point(px(0.), px(0.)));
         }
@@ -112,6 +131,11 @@ impl Root {
         p.tour.hold(&self.llm.desk);
         (p.desk, p.stale) = (false, true);
         let n = p.tour.ask_lesson(&key);
+        p.tour.review |= !seen;
+        if lab.is_some() {
+            p.due.replace(lab);
+        }
+        let mark = !p.tour.review;
         let w = self.wait(LESSON_KEY, cx);
         cx.notify();
         let (k, at) = (key.clone(), key.clone());
@@ -139,6 +163,9 @@ impl Root {
             });
         })
         .detach();
+        if !mark {
+            return;
+        }
         // 沒記成不吵：下次照後端記到的
         self.jr_send(
             Jr::Llm,
@@ -325,7 +352,7 @@ impl Root {
                     ui::chip(("llm-again", i), q, false, t).on_click(cx.listener(
                         move |r, _, _, cx| {
                             r.llm.jr.study.redo(std::slice::from_ref(&lab));
-                            r.map_open(lesson.clone(), cx);
+                            r.map_enter(lesson.clone(), Some(lab.clone()), false, cx);
                         },
                     ))
                 }))
@@ -592,7 +619,25 @@ impl Root {
                 .child(ui::heading("題目"))
                 .children(l.labs.iter().map(|x| {
                     let again = due.contains(&x.id.as_str());
-                    self.jr_lab(Jr::Llm, x, again, t, cx)
+                    let p = &self.llm.map;
+                    let go = (p.due.borrow().as_ref() == Some(&x.id))
+                        .then(|| (p.due.clone(), p.lesson_scroll.clone()));
+                    (div().relative())
+                        .children(go.map(|(due, page)| {
+                            let look =
+                                move |at: Bounds<Pixels>, window: &mut Window, _: &mut App| {
+                                    if due.take().is_some() {
+                                        window.on_next_frame(move |window, _| {
+                                            let mut to = page.offset();
+                                            to.y -= at.top() - page.bounds().top() - px(16.);
+                                            page.set_offset(to);
+                                            window.refresh();
+                                        });
+                                    }
+                                };
+                            canvas(look, |_, _, _, _| {}).absolute().inset_0()
+                        }))
+                        .child(self.jr_lab(Jr::Llm, x, again, t, cx))
                 }))
         });
         let terms = (!l.terms.is_empty()).then(|| {

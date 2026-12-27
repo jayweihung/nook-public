@@ -22,6 +22,8 @@ pub(crate) struct Last {
     /// Wiki 的頁、那一段的錨點、返回的清單
     wiki: Option<(String, Option<String>)>,
     trail: Vec<String>,
+    /// 返回清單裡的頁離開時捲到哪一塊、往下多少
+    spots: Vec<(String, usize, f32)>,
     tutor: Option<String>,
     episode: Option<String>,
     study: crate::study::Tab,
@@ -146,6 +148,11 @@ impl Root {
                 } else {
                     Vec::new()
                 },
+                spots: if wiki.is_some() {
+                    self.wiki_spots()
+                } else {
+                    Vec::new()
+                },
                 wiki,
                 tutor: (self.classroom.seat.as_ref()).map(|s| s.tutor.clone()),
                 episode: self.media_at().map(|(id, ..)| id),
@@ -210,7 +217,7 @@ impl Root {
             Section::Wiki if l.wiki.is_some() => {
                 self.section = page;
                 let (slug, anchor) = l.wiki.expect("剛看過");
-                self.wiki_back_to(slug, anchor, l.trail, cx);
+                self.wiki_back_to(slug, anchor, (l.trail, l.spots), cx);
             }
             Section::Classroom => {
                 self.go(page, cx);
@@ -239,7 +246,7 @@ impl Root {
             Section::Llm => {
                 self.go(page, cx);
                 if let Some(k) = l.llm.0 {
-                    self.map_open(k, cx);
+                    self.map_back(k, cx);
                 }
                 self.llm.code.want = l.llm.1;
             }

@@ -95,6 +95,8 @@ pub(crate) struct LocalWiki {
     tree_at: TreeAt,
     page: Option<Shown>,
     trail: Vec<String>,
+    /// 開一頁之前的返回清單；從搜尋結果點的還有那時的 [`Hits::left`]：開不了就回到那時
+    undo: Option<(Vec<String>, Option<bool>)>,
     /// 返回清單裡每頁離開時停在哪（第幾塊、往下多少）
     spots: HashMap<String, (usize, gpui_kit::Pixels)>,
     /// 正在返回：頁好了停在這裡
@@ -168,6 +170,7 @@ impl LocalWiki {
             tree_at: TreeAt::default(),
             page: None,
             trail: Vec::new(),
+            undo: None,
             spots: HashMap::new(),
             spot: None,
             query: None,
@@ -284,7 +287,10 @@ impl LocalWiki {
 
     /// 開一頁；push：現在這頁放進返回的清單
     pub(crate) fn show(&mut self, slug: String, push: bool, cx: &mut Context<Self>) {
-        if push && !self.hits.left() {
+        let left = self.hits.left();
+        let over = self.hits.now.is_some().then_some(left);
+        self.undo = Some((self.trail.clone(), over));
+        if push && !left {
             if let Some(cur) = self.page.as_ref().filter(|p| p.slug != slug) {
                 let s = cur.slug.clone();
                 match self.tall.spot(&self.scroll) {
@@ -379,8 +385,18 @@ impl LocalWiki {
                             me.tall.go_spot(i, down);
                         }
                         me.page = Some(p);
+                        me.undo = None;
                     }
-                    Err(e) => me.note = Some(e.into()),
+                    Err(e) => {
+                        me.note = Some(e.into());
+                        // 還在原來那頁：返回清單回到點之前，從搜尋結果點的就留在結果
+                        if let Some((trail, over)) = me.undo.take().filter(|_| !stay) {
+                            me.trail = trail;
+                            if let Some(left) = over {
+                                me.hits.failed(left);
+                            }
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -395,6 +411,7 @@ impl LocalWiki {
             self.seq += 1;
             self.nav += 1;
             self.find_seed = None;
+            self.note = None;
             return cx.notify();
         }
         if let Some(s) = self.trail.pop() {
@@ -608,6 +625,7 @@ impl LocalWiki {
         self.nav += 1;
         self.open.clear();
         self.trail.clear();
+        self.undo = None;
         self.spots.clear();
         self.page = None;
         self.hits = Default::default();

@@ -71,7 +71,8 @@ const BAD: [&str; 2] = ["打不開這頁", "搜尋不到"];
 enum Again {
     #[default]
     Start,
-    Page(String),
+    /// 哪頁、是不是按返回開的
+    Page(String, bool),
     Search,
 }
 
@@ -924,9 +925,15 @@ impl Root {
         match self.wiki.again.clone() {
             Again::Start => self.wiki_start(cx),
             Again::Search => self.wiki_search(cx),
-            Again::Page(slug) => {
+            // 返回沒開成的再返回一次，捲到上次那裡；點連結沒開成的照樣把現在這頁放進返回清單
+            Again::Page(slug, back) => {
                 let pos = self.wiki.read.resume.take();
-                self.open_wiki(slug, false, cx);
+                if back {
+                    self.wiki.trail.pop_if(|s| *s == slug); // 開不了時放回去的
+                    self.wiki_return(slug, cx);
+                } else {
+                    self.open_wiki(slug, true, cx);
+                }
                 self.wiki.read.resume = pos;
             }
         }
@@ -968,16 +975,27 @@ impl Root {
         &self.wiki.trail
     }
 
+    /// 返回清單裡每頁離開時看到哪
+    pub(crate) fn wiki_spots(&self) -> Vec<(String, usize, f32)> {
+        let w = &self.wiki;
+        (w.trail.iter())
+            .filter_map(|s| w.spots.get(s).map(|(i, y)| (s.clone(), *i, f32::from(*y))))
+            .collect()
+    }
+
     /// 開 App：回到上次那頁那段，返回也照舊；那頁不在了就開首頁
     pub(crate) fn wiki_back_to(
         &mut self,
         path: String,
         anchor: Option<String>,
-        trail: Vec<String>,
+        (trail, spots): (Vec<String>, Vec<(String, usize, f32)>),
         cx: &mut Context<Self>,
     ) {
         self.open_wiki(path.clone(), false, cx);
         self.wiki.trail = trail;
+        self.wiki.spots = (spots.into_iter())
+            .map(|(s, i, y)| (s, (i, px(y))))
+            .collect();
         self.wiki.hits = Default::default();
         self.wiki_resume(nook_core::wiki_read::Position { path, anchor });
     }
@@ -1028,7 +1046,7 @@ impl Root {
         self.wiki_leave_resume();
         self.wiki_load_index(cx);
         self.wiki_load_read(cx);
-        let seq = self.wiki_begin(Again::Page(slug.clone()), cx);
+        let seq = self.wiki_begin(Again::Page(slug.clone(), false), cx);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -1183,10 +1201,16 @@ impl Root {
             return cx.notify();
         }
         if let Some(s) = self.wiki.trail.pop() {
-            self.open_wiki(s.clone(), false, cx);
-            self.wiki.read.back = self.wiki.spots.get(&s).copied();
-            self.wiki.back = Some(s);
+            self.wiki_return(s, cx);
         }
+    }
+
+    /// 開返回清單拿出來的那頁，捲到離開時那裡
+    fn wiki_return(&mut self, slug: String, cx: &mut Context<Self>) {
+        self.open_wiki(slug.clone(), false, cx);
+        self.wiki.again = Again::Page(slug.clone(), true);
+        self.wiki.read.back = self.wiki.spots.get(&slug).copied();
+        self.wiki.back = Some(slug);
     }
 
     fn wiki_search(&mut self, cx: &mut Context<Self>) {

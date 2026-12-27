@@ -1,5 +1,6 @@
 package org.quarktech.nook
 
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.view.Gravity
 import android.view.View
@@ -27,6 +28,8 @@ internal class LlmMap(
 ) {
     /** mapView 回的 */
     private var v = JSONObject()
+    /** 從「今天再考」點進來的那題：課畫出來時捲到它，捲過就清掉 */
+    private var due: String? = null
     /** 哪一天問過：開著過夜，隔天要再考的題才會出來 */
     private var asked: LocalDate? = null
     /** 從全圖（課頁）切到設計台那頁 */
@@ -62,7 +65,7 @@ internal class LlmMap(
     fun restore(s: String) {
         if (s == at()) return
         val key = s.substringAfter(':')
-        if (s.startsWith("code:")) code.want = key else open(key)
+        if (s.startsWith("code:")) code.want = key else open(key, seen = false)
     }
 
     fun reset() { epoch++; v = JSONObject(); asked = null; deskOn = false; code.reset() }
@@ -102,10 +105,11 @@ internal class LlmMap(
         ask({ n == loads }) { NativeNook.mapLoad() }
     }
 
-    /** 開一課：拿內容，後端記下看到這課 */
-    private fun open(key: String) {
+    /** 開一課：拿內容，後端記下看到這課。[lab]：從「今天再考」來，直接捲到那題。[seen] 是 false（再考、關掉再開接回來）：「下一課」不動 */
+    private fun open(key: String, lab: String? = null, seen: Boolean = lab == null) {
         code.want = null
-        v = JSONObject(NativeNook.mapDo("open", key, 0))
+        if (lab != null || str(v, "open") != key) due = lab
+        v = JSONObject(NativeNook.mapDo(if (seen) "open" else "review", key, 0))
         deskOn = false
         act.scrolledTo.remove(LESSON_KEY); act.wait(LESSON_KEY)
         act.render(); act.syncBack()
@@ -177,7 +181,7 @@ internal class LlmMap(
         if (due.isNotEmpty()) {
             card.put(muted(m.optString("again")), 12)
             card.put(act.sideRow(due.map { d ->
-                act.soft(d.optString("label")) { v = JSONObject(NativeNook.mapDo("redo", d.optString("lab"), 0)); open(d.optString("lesson")) }
+                act.soft(d.optString("label")) { v = JSONObject(NativeNook.mapDo("redo", d.optString("lab"), 0)); open(d.optString("lesson"), d.optString("lab")) }
             }, 0, 6), 2)
         }
         if (v.optString("map_at") == "fail") card.put(LinearLayout(act).apply {
@@ -317,7 +321,7 @@ internal class LlmMap(
         str(l, "keep")?.let { step(left, 4, "留下的", text(it, 15f, col(R.color.fg))) }
         val labs = objs(l.optJSONArray("labs"))
         if (labs.isNotEmpty()) head(right, "題目")
-        labs.forEach { right.put(journey.lab(it), 10) }
+        labs.forEach { right.put(journey.lab(it).apply { tag = "lab-" + it.optString("id") }, 10) }
         val terms = objs(l.optJSONArray("terms"))
         if (terms.isNotEmpty()) head(right, "名詞")
         terms.forEach { t ->
@@ -340,10 +344,15 @@ internal class LlmMap(
             l.optJSONObject("prev")?.let { p -> act.soft("上一課：" + p.optString("title")) { open(p.optString("key")) } },
             l.optJSONObject("next")?.let { n -> act.button("下一課：" + n.optString("title"), true) { open(n.optString("key")) } },
         )
-        nav.forEach { right.put(it, 10, WRAP_CONTENT) }
-        right.put(act.soft("請 Natasha 講這課") { NativeNook.mapAsk()?.let { act.natGo(); act.natAsk(it) } }, 10, WRAP_CONTENT)
-        val body = if (two) act.narrow(sides(left, right), 1100) else act.narrow(left)
-        return act.keepPage(LESSON_KEY, *listOfNotNull(bar, state, body).toTypedArray())
+        // 兩欄一起捲、長短不一：這排放兩欄底下，讀到哪一欄的底都看得到
+        val foot = if (two) column().apply { setPadding(dp(24), 0, dp(24), dp(24)) } else left
+        nav.forEach { foot.put(it, 10, WRAP_CONTENT) }
+        foot.put(act.soft("請 Natasha 講這課") { NativeNook.mapAsk()?.let { act.natGo(); act.natAsk(it) } }, 10, WRAP_CONTENT)
+        val body = if (two) act.narrow(stack().apply { put(sides(left, right)); put(foot) }, 1100) else act.narrow(left)
+        return act.keepPage(LESSON_KEY, *listOfNotNull(bar, state, body).toTypedArray()).apply {
+            val to = due?.let { findViewWithTag<View>("lab-$it") } ?: return@apply
+            post { if (due != null) { due = null; scrollTo(0, Rect().also { offsetDescendantRectToMyCoords(to, it) }.top - dp(12)) } }
+        }
     }
 
     /** 自己做：設計台照這課擺好（撥過的留著）、BPE 一步一步合、注意力看設計台推論那組；別的只有說明 */

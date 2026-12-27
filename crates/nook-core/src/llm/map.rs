@@ -852,6 +852,8 @@ pub struct Tour {
     pub open: Option<String>,
     pub lesson: Option<Lesson>,
     pub lesson_at: Fetch,
+    /// 開著的課是從「今天再考」進來、或關掉 App 再開接回來的：不記成看到這課（「下一課」留在原來的地方）
+    pub review: bool,
     /// 每課撥過的設計台（#107）：再進同一課照撥過的擺，不回到起點
     desks: HashMap<String, Desk>,
     /// 設計台現在是哪一課擺的
@@ -894,6 +896,8 @@ impl Tour {
         if self.lesson.as_ref().is_none_or(|l| l.key != key) {
             self.lesson = None;
         }
+        // 同一課再試一次還是照原來怎麼進來的
+        self.review &= self.open.as_deref() == Some(key);
         self.open = Some(key.to_owned());
         self.lesson_at = Fetch::Wait;
         self.lessons
@@ -957,8 +961,6 @@ impl Tour {
         };
         let l = self.lesson.as_ref().filter(|l| l.key == key);
         let map = self.map.as_ref();
-        let rail = map.map(|m| m.rail_of(key)).unwrap_or_default();
-        let at = rail.iter().position(|b| b.key == key);
         let pick = |want: Option<&String>, back: bool| -> Option<Near> {
             // 後端說的那課不在全圖上：信後端
             if let Some(w) = want.filter(|w| !w.is_empty()) {
@@ -969,11 +971,14 @@ impl Tour {
                     });
                 }
             }
-            let from = match (want.filter(|w| !w.is_empty()), at) {
-                (Some(w), _) => rail.iter().position(|b| &b.key == w)?,
-                (None, Some(i)) if back => i.checked_sub(1)?,
-                (None, Some(i)) => i + 1,
-                (None, None) => return None,
+            // 後端給的可以在下一站（6.2 的下一課是「定規格」）：照它那條軌找
+            let want = want.filter(|w| !w.is_empty()).map(String::as_str);
+            let rail = map.map(|m| m.rail_of(want.unwrap_or(key)))?;
+            let at = rail.iter().position(|b| b.key == want.unwrap_or(key))?;
+            let from = match want {
+                Some(_) => at,
+                None if back => at.checked_sub(1)?,
+                None => at + 1,
             };
             let ok = |b: &&Brief| b.ready && b.key != key;
             let got = if back {
@@ -1346,6 +1351,11 @@ mod tests {
             ("math-3".into(), None),
             "math-5 還沒好，也不跳到程式設計"
         );
+        // 後端給的在下一站：照後端跨過去，回來也一樣
+        let (_, n) = tour("stack", None, Some("spec")).near();
+        assert_eq!(n.unwrap().title, "定規格");
+        let (p, _) = tour("spec", Some("stack"), None).near();
+        assert_eq!(p.unwrap().key, "stack");
         // 後端給的不在全圖上：信後端
         let (_, n) = tour("math-4", None, Some("math-9")).near();
         assert_eq!(n.unwrap().key, "math-9");

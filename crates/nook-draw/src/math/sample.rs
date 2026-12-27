@@ -40,10 +40,10 @@ const SEED: u64 = 1210;
 const U_HI: f64 = 0.999;
 const SIDE: f64 = 10.0;
 /// 尺的上緣和高
-const RULE_Y: f64 = 44.0;
+const RULE_Y: f64 = 50.0;
 const RULE_H: f64 = 44.0;
 const ROW: f64 = 22.0;
-const ROWS_Y: f64 = 128.0;
+const ROWS_Y: f64 = 134.0;
 const BAR_BASE: f64 = 150.0;
 const BAR_H: f64 = 110.0;
 
@@ -112,7 +112,7 @@ impl Sample {
     pub(super) fn new() -> Sample {
         Sample {
             set: 0,
-            u: 0.65,
+            u: 0.3, // 不放 0.65、0.9：課文和第一題就在問那兩個
             temp: 1.0,
             k: K_MAX,
             p: 1.0,
@@ -515,7 +515,9 @@ mod tests {
     #[test]
     fn lesson_numbers() {
         let mut m = new();
-        assert_eq!(m.parts()[0].lines[0].value, "麵"); // u＝0.65 是第 2 個
+        assert_eq!(m.parts()[0].lines[0].value, "飯"); // 一打開不先寫出題目的答案
+        m.set("u", 0.65);
+        assert_eq!(m.parts()[0].lines[0].value, "麵");
         m.set("p", 0.75);
         assert_eq!(m.parts()[1].lines[0].value, "2 個（共 3）");
         assert_eq!(m.parts()[1].lines[1].value, "飯 0.625、麵 0.375");
