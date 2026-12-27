@@ -65,6 +65,8 @@ fn newer(v: &AppRelease, build: &str) -> bool {
 
 /// 開著 App 時多久自己查一次新版
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// 還在問有沒有新版：等太久時換一句（見畫的地方）
+const CHECKING: &str = "查新版中…";
 
 /// 快速鍵：按什麼、做什麼（全域的同 main.rs 的 bind_keys，書裡的同 reader.js）
 fn keys() -> [(String, &'static str); 13] {
@@ -354,7 +356,8 @@ impl Root {
         };
         self.settings.checked = Some(Instant::now());
         self.settings.up = None;
-        self.settings.note = Some("查新版中…".into());
+        self.settings.note = Some(CHECKING.into());
+        let n = self.wait("update", cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
@@ -363,7 +366,7 @@ impl Root {
                 .spawn(async move { a.app_latest(platform) })
                 .await;
             let _ = this.update(cx, |r, cx| {
-                if !r.same_api(&api) || r.settings.got.is_some() {
+                if !r.same_api(&api) || !r.newest("update", n) || r.settings.got.is_some() {
                     return;
                 }
                 r.settings.note = Some(match got {
@@ -803,7 +806,13 @@ impl Root {
             return d.child("登入後才查得到新版");
         }
         let Some(v) = &s.up else {
-            return d.children(s.note.clone()).child(
+            let slow = s.note.as_deref() == Some(CHECKING) && self.waits.late("update");
+            let note = if slow {
+                Some("查新版比平常久，還在等…".into())
+            } else {
+                s.note.clone()
+            };
+            return d.children(note).child(
                 Button::new("update-check")
                     .small()
                     .label("再查一次")

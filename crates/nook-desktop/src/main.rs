@@ -1668,7 +1668,8 @@ impl Root {
     fn mine_seen(&self, m: &Mine) -> Vec<String> {
         let mut out = vec!["我的劃線".to_owned()];
         out.extend(m.items.iter().map(|a| {
-            let mut s = format!("《{}》{}", mine_title(a), a.selected_text);
+            let page = reader::note_page(a).map_or(String::new(), |p| p + "：");
+            let mut s = format!("《{}》{page}{}", mine_title(a), a.selected_text);
             if let Some(n) = a.note.as_deref().filter(|n| !n.trim().is_empty()) {
                 s += &format!("（筆記：{n}）");
             }
@@ -1727,6 +1728,8 @@ impl Root {
                 .ok()
                 .map(|d| d.with_timezone(&chrono::Local).format("%m/%d").to_string())
                 .or_else(|| nook_core::media::date_short(&a.created_at));
+            let at = [reader::note_page(a), day].into_iter().flatten();
+            let meta = Some(at.collect::<Vec<_>>().join(" · ")).filter(|s| !s.is_empty());
             div()
                 .id(("note", i))
                 .flex()
@@ -1779,7 +1782,7 @@ impl Root {
                                 .child(div().flex_1().min_w_0().child(n))
                         })),
                 )
-                .children(day.map(|d| {
+                .children(meta.map(|d| {
                     div()
                         .flex_none()
                         .text_size(tx(12.))
@@ -2636,7 +2639,12 @@ impl Render for Root {
                         })
                         // 開著 Natasha、視窗窄時放不下：搜尋框那組換到下一行，不要把框壓扁
                         .when_some(shelf_bar.or(catalog_bar), |d, bar| {
-                            d.w_full().flex_wrap().children(bar)
+                            // 包成一組：不然只有最後一兩顆鈕自己掉下去
+                            d.w_full().flex_wrap().child(
+                                (div().flex_grow(1.).flex().items_center().justify_end())
+                                    .gap(px(8.))
+                                    .children(bar),
+                            )
                         }),
                 ),
             })

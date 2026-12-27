@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use ureq::http::Response;
 use ureq::Body;
 
@@ -22,6 +22,10 @@ pub const SITE: &str = "https://www.quarktech.org";
 pub const MAX_BOOK_BYTES: u64 = 300 * 1024 * 1024;
 /// 大檔整段收完的上限：300MB 在 2 小時內＝每秒約 42KB，慢的手機網路也下得完；斷在半路也不會永遠等
 pub(crate) const BIG_BODY: Duration = Duration::from_secs(2 * 3600);
+/// 下載到一半，這麼久一個位元組都沒來就當斷線：畫面才有「再試一次」，不用等到整段的上限
+const STALL: Duration = Duration::from_secs(30);
+/// 下載到一半停了這麼久，進度那句就說一聲（這時還在等）
+const QUIET: Duration = Duration::from_secs(8);
 /// 沒另外寫的，內容整段收完的上限
 const BODY: Duration = Duration::from_secs(15 * 60);
 /// JSON 整段收完的上限：卡在半路就當斷線重拿，畫面才不會一直「讀取中」
@@ -974,7 +978,7 @@ impl Client {
         let fmt = book_format(&resp).ok_or_else(|| ApiError::Parse("書檔不是 pdf/epub".into()))?;
         seen.all
             .store(resp.body().content_length().unwrap_or(0), Ordering::Relaxed);
-        copy_limited(resp, &mut Counting(dest, &seen.got), max_bytes)?;
+        copy_limited(resp, &mut Counting(dest, seen), max_bytes)?;
         Ok(fmt)
     }
 
@@ -1567,29 +1571,38 @@ impl<W: Write> Write for Hashing<'_, W> {
 pub struct Got {
     got: AtomicU64,
     all: AtomicU64,
+    /// 上次收到東西的時候
+    last: Mutex<Option<Instant>>,
 }
 
 impl Got {
-    /// 「下載中… 12 / 80 MB」；還沒開始收是 None。不知道全部多大（或後端壓縮過、對不起來）就只寫收了多少
+    /// 「下載中… 12 / 80 MB」；還沒開始收是 None。不知道全部多大（或後端壓縮過、對不起來）就只寫收了多少。
+    /// 停了 [`QUIET`] 沒收到東西就在後面說一聲
     pub fn line(&self) -> Option<String> {
         let mb = |n: u64| n.div_ceil(1_000_000);
         let (got, all) = (
             self.got.load(Ordering::Relaxed),
             self.all.load(Ordering::Relaxed),
         );
+        let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let quiet = match last.is_some_and(|t| t.elapsed() >= QUIET) {
+            true => "，停住了，還在等…",
+            false => "",
+        };
         (got > 0).then(|| match all >= got {
-            true => format!("下載中… {} / {} MB", mb(got), mb(all)),
-            false => format!("下載中… {} MB", mb(got)),
+            true => format!("下載中… {} / {} MB{quiet}", mb(got), mb(all)),
+            false => format!("下載中… {} MB{quiet}", mb(got)),
         })
     }
 }
 
-struct Counting<'a, W>(&'a mut W, &'a AtomicU64);
+struct Counting<'a, W>(&'a mut W, &'a Got);
 
 impl<W: Write> Write for Counting<'_, W> {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
         let n = self.0.write(b)?;
-        self.1.fetch_add(n as u64, Ordering::Relaxed);
+        self.1.got.fetch_add(n as u64, Ordering::Relaxed);
+        *self.1.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         Ok(n)
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1597,20 +1610,57 @@ impl<W: Write> Write for Counting<'_, W> {
     }
 }
 
-pub(crate) fn copy_limited(
-    mut resp: Response<Body>,
+pub(crate) fn copy_limited(resp: Response<Body>, dest: &mut impl Write, max: u64) -> Result<u64> {
+    copy_until(resp, dest, max, STALL)
+}
+
+/// 讀在另一條執行緒：ureq 只有「整段收完」的上限，停在半路時讀的那下醒不過來。
+/// 放棄之後那條等連線斷掉（或又收到東西）就自己結束，不會再寫進 `dest`
+fn copy_until(
+    resp: Response<Body>,
     dest: &mut impl Write,
     max: u64,
+    stall: Duration,
 ) -> Result<u64> {
     if resp.body().content_length().is_some_and(|n| n > max) {
         return Err(ApiError::TooLarge(max));
     }
-    let mut r = resp.body_mut().as_reader().take(max + 1);
-    let n = std::io::copy(&mut r, dest).map_err(|e| ApiError::from(ureq::Error::from(e)))?;
-    if n > max {
-        return Err(ApiError::TooLarge(max));
+    let io = |e: std::io::Error| ApiError::from(ureq::Error::from(e));
+    let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(4);
+    let mut r = resp.into_body().into_reader().take(max + 1);
+    std::thread::Builder::new()
+        .name("nook-download".into())
+        .spawn(move || loop {
+            let mut buf = vec![0; 64 * 1024];
+            let got = match r.read(&mut buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                got => got,
+            };
+            let last = !matches!(got, Ok(n) if n > 0);
+            let sent = tx.send(got.map(|n| {
+                buf.truncate(n);
+                buf
+            }));
+            if last || sent.is_err() {
+                return;
+            }
+        })
+        .map_err(io)?;
+    let mut n = 0;
+    loop {
+        // 讀的那條一定先送結尾（空的）或錯誤才走；沒送就不見是它當掉，也當斷線
+        let part = (rx.recv_timeout(stall))
+            .map_err(|_| ApiError::Network("收到一半停住了，檢查網路".into()))?
+            .map_err(io)?;
+        if part.is_empty() {
+            return Ok(n);
+        }
+        n += part.len() as u64;
+        dest.write_all(&part).map_err(io)?;
+        if n > max {
+            return Err(ApiError::TooLarge(max));
+        }
     }
-    Ok(n)
 }
 
 #[cfg(test)]
@@ -2977,6 +3027,7 @@ pub(crate) mod tests {
         let g = |got: u64, all: u64| Got {
             got: got.into(),
             all: all.into(),
+            ..Default::default()
         };
         assert_eq!(
             g(12_300_000, 80_000_000).line().unwrap(),
@@ -2984,6 +3035,38 @@ pub(crate) mod tests {
         );
         assert_eq!(g(12_300_000, 0).line().unwrap(), "下載中… 13 MB");
         assert_eq!(g(12_300_000, 4_000_000).line().unwrap(), "下載中… 13 MB");
+        // 停一陣子就說；又收到就拿掉
+        let slow = g(2_000_000, 43_000_000);
+        *slow.last.lock().unwrap() = Instant::now().checked_sub(QUIET);
+        assert_eq!(slow.line().unwrap(), "下載中… 2 / 43 MB，停住了，還在等…");
+        Counting(&mut Vec::new(), &slow).write_all(b"x").unwrap();
+        assert_eq!(slow.line().unwrap(), "下載中… 3 / 43 MB");
+    }
+
+    /// 收到一半就不再送、連線也不斷：不能一直等，要回錯誤（畫面才有「再試一次」）
+    #[test]
+    fn 下載_停在半路會放棄() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let h = thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut head = [0; 4096];
+            let _ = s.read(&mut head).unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n%PDF-1.7")
+                .unwrap();
+            let _ = wait.recv();
+        });
+        let mut out = Vec::new();
+        let resp = client(&base).get_big("/x").unwrap();
+        let got = copy_until(resp, &mut out, 1000, Duration::from_millis(300));
+        assert!(
+            matches!(&got, Err(ApiError::Network(w)) if w.contains("停住")),
+            "{got:?}"
+        );
+        assert_eq!(out, b"%PDF-1.7");
+        drop(done);
+        h.join().unwrap();
     }
 
     #[test]

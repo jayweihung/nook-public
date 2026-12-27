@@ -492,6 +492,14 @@ pub fn note_at(a: &Annotation) -> Option<(BookKind, At)> {
     location_at(&a.location)
 }
 
+/// 劃線清單上寫的位置：「第 9 頁」；EPUB 沒有頁碼，不寫
+pub fn note_page(a: &Annotation) -> Option<String> {
+    match note_at(a)?.1 {
+        At::Page(p) => Some(format!("第 {p} 頁")),
+        _ => None,
+    }
+}
+
 /// 劃線的 location 欄位 → 在哪裡（[`note_at`] 的本體；Android 從清單點進來只帶這個字串）
 pub fn location_at(location: &str) -> Option<(BookKind, At)> {
     if location.starts_with("epubcfi(") {
@@ -1253,6 +1261,8 @@ mod tests {
         );
         // 純頁碼 "12" 是網頁版舊書籤的寫法，跟劃線共用同一個解析，算第 12 頁
         assert_eq!(note_at(&note(3, "12")), Some((BookKind::Pdf, At::Page(12))));
+        assert_eq!(note_page(&note(3, "12")).as_deref(), Some("第 12 頁"));
+        assert_eq!(note_page(&note(1, cfi)), None);
         for bad in [r#"{"page":0}"#, r#"{"page":-1}"#, "0", "javascript:x"] {
             assert_eq!(note_at(&note(3, bad)), None, "{bad}");
         }

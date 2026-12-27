@@ -332,6 +332,7 @@ impl Root {
                 .flex_grow(1.)
                 .flex_shrink_0()
                 .flex_basis(px(136.))
+                .min_w(px(136.)) // 沒寫的話整組會少算這一段，蓋到左邊的分頁
                 .max_w(px(240.))
                 .child(
                     Input::new(&q)

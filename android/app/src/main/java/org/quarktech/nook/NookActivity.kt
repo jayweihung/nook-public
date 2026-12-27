@@ -1682,7 +1682,8 @@ class NookActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             addView(text(a.optString("text"), 16f, col(R.color.fg)).apply { maxLines = 4; ellipsize = TextUtils.TruncateAt.END; setLineSpacing(0f, 1.2f) })
             if (!a.isNull("note")) addView(text(a.optString("note"), 14f, col(R.color.muted)).apply { setPadding(0, dp(6), 0, 0) })
-            addView(text(a.optString("title"), 12f, col(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(8), 0, 0) })
+            // 頁碼放前面：書名太長時收掉的是書名
+            addView(text(listOfNotNull(str(a, "page"), a.optString("title")).joinToString(" · "), 12f, col(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(8), 0, 0) })
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         val kind = if (a.isNull("kind") || a.isNull("book")) null else a.optString("kind")
         if (kind != null) {

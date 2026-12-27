@@ -719,8 +719,8 @@ fn links_js(page: Option<u32>) -> Option<String> {
 /// 我的劃線一次拿幾筆（同桌面）
 const MINE_PAGE: u32 = 50;
 
-/// 我的劃線（跨書，新的在前）：`{"items":[{"book","title","kind","location","text","note","rgb"}],"more":bool}`。
-/// kind 是 null 的（認不得位置）列出來但點不開
+/// 我的劃線（跨書，新的在前）：`{"items":[{"book","title","kind","location","text","note","rgb","page"}],"more":bool}`。
+/// page 是「第 9 頁」，EPUB 沒有頁碼是 null；kind 是 null 的（認不得位置）列出來但點不開
 pub fn mine(offset: u32) -> Value {
     match api().and_then(|a| a.all_annotations(None, MINE_PAGE, offset)) {
         Ok(list) => {
@@ -735,6 +735,7 @@ pub fn mine(offset: u32) -> Value {
                         "text": a.selected_text,
                         "note": a.note.as_deref().filter(|n| !n.is_empty()),
                         "rgb": format!("#{:06x}", reader::color_rgb(&a.color)),
+                        "page": reader::note_page(a),
                     })
                 })
                 .collect();
@@ -1932,6 +1933,7 @@ mod tests {
             ),
             "{m}"
         );
+        assert_eq!(it["page"], "第 9 頁");
         assert_eq!(
             reader::location_at(it["location"].as_str().unwrap()),
             Some((BookKind::Pdf, At::Page(9)))

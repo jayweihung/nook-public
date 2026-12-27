@@ -104,7 +104,7 @@ public final class NativeNook {
     public static native String fetchLine(long id);
     /** 下載（快取沒有的話）、拿位置和劃線：{"url":閱讀器網址}；from 是我的劃線那筆的 location（null 從上次位置開） */
     public static native String openBook(long id, String kind, String from);
-    /** 我的劃線：{"items":[{"book","title","kind","location","text","note","rgb"}],"more"} */
+    /** 我的劃線：{"items":[{"book","title","kind","location","text","note","rgb","page"}],"more"} */
     public static native String mine(long offset);
     /** 熱門頁（熱門、影片、報告、播影片、聽歌）的動作：{"op",…,"tz"} → 整頁要畫的，欄位見 nook-jni trend.rs 的 view；{"error","login"}。
      *  op 是 load、flush、run、extra 的會連網，其他不連網（UI 執行緒可叫）。回的 "push" 是 true 就排一次 flush */

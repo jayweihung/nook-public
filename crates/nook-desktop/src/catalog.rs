@@ -354,10 +354,13 @@ impl Root {
             }
         };
         vec![
-            div().flex_1().into_any_element(),
             div()
-                .w(px(240.))
-                .flex_none()
+                // 跟書架的搜尋框一樣：開著 Natasha 時縮一點
+                .flex_grow(1.)
+                .flex_shrink_0()
+                .flex_basis(px(136.))
+                .min_w(px(136.)) // 沒寫的話整組會少算這一段，蓋到左邊的分頁
+                .max_w(px(240.))
                 .child(
                     Input::new(&q)
                         .small()
