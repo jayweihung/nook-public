@@ -211,13 +211,19 @@ internal class LlmCode(private val act: NookActivity) {
         d.pad(stack().also { sheet = it; paint(o) }, 4)
         val blanks = objs(h.getJSONArray("blanks"))
         if (h.getJSONArray("lines").length() > 0) return
+        val lines = objs(h.getJSONArray("pieces")).joinToString("") { p -> p.optInt("hole", -1).let { if (it < 0) p.optString("text") else num(it) } }.lines()
+        // 符號排在正在打的那格上面：放下面會被鍵盤蓋住
+        val bar = keys()
         blanks.forEachIndexed { i, b ->
             val opts = strs(b.optJSONArray("options"))
             d.pad(text(num(i) + " " + b.optString("hint"), 14f, col(R.color.fg)), 12)
+            // 程式長、鍵盤開著時上面的程式捲出去了：這格在哪一行跟著寫
+            lines.indexOfFirst { num(i) in it }.takeIf { it >= 0 }?.let { n -> d.pad(scrollX(muted("第 ${n + 1} 行  ${lines[n].trim()}").apply { typeface = Typeface.MONOSPACE }), 4) }
             if (opts.isEmpty()) {
-                d.pad(typing(i, b.optString("value")), 4)
-                // 符號排在最後一個要打字的那格下面：鍵盤開著也看得到
-                if (i == blanks.indexOfLast { it.getJSONArray("options").length() == 0 }) d.addView(keys(), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+                if (cell == null) d.addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(6) })
+                d.pad(typing(i, b.optString("value")) { x ->
+                    if (d.indexOfChild(bar) != d.indexOfChild(x) - 1) { d.removeView(bar); d.addView(bar, d.indexOfChild(x)) }
+                }, 4)
             }
             else opts.forEach { opt ->
                 val on = opt == b.optString("value")
@@ -229,7 +235,7 @@ internal class LlmCode(private val act: NookActivity) {
     private fun num(i: Int) = ('①' + i).toString()
 
     /** 一格：打的字直接進上面的程式 */
-    private fun typing(i: Int, now: String) = EditText(act).apply {
+    private fun typing(i: Int, now: String, on: (View) -> Unit) = EditText(act).apply {
         typeface = Typeface.MONOSPACE; textSize = 14f; setTextColor(col(R.color.fg)); isSingleLine = true; minHeight = dp(44)
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
@@ -239,7 +245,7 @@ internal class LlmCode(private val act: NookActivity) {
         filters = arrayOf(android.text.InputFilter.LengthFilter(200))
         setText(now)
         if (cell == null) cell = this
-        setOnFocusChangeListener { x, on -> if (on) cell = x as EditText }
+        setOnFocusChangeListener { x, has -> if (has) { cell = x as EditText; on(x) } }
         addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
             override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}

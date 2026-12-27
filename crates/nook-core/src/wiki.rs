@@ -245,9 +245,9 @@ impl Hit {
         (!names.is_empty()).then(|| names.join(" › "))
     }
 
-    /// 摘要拿掉 markdown 記號：標題的 `##`、引用的 `>`（兩邊有英數的是比大小，留著）、連結和粗體
+    /// 摘要拿掉數學式和 markdown 的記號：標題的 `##`、引用的 `>`（兩邊有英數的是比大小，留著）、連結和粗體
     pub fn excerpt(&self) -> Option<String> {
-        let s = self.snippet.as_deref()?;
+        let s = crate::math::brief(self.snippet.as_deref()?);
         let words: Vec<&str> = s.split_whitespace().collect();
         let ascii = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '$');
         let kept: Vec<&str> = (words.iter().enumerate())
@@ -2331,6 +2331,15 @@ mod tests {
         assert_eq!(clean("當 a > b 時").unwrap(), "當 a > b 時");
         assert_eq!(clean("C# 和 #標籤").unwrap(), "C# 和 #標籤");
         assert_eq!(clean("## >"), None);
+        // 摘要從公式中間切開：真的從正式站拿到的樣子
+        assert_eq!(
+            clean(r"的 vin。 $$ -v_1 + v_{in} = 0 $$ $$ v_{in} = R_F\, i $$ 第二步，$i_d$ 是 $\frac{V}{R}$，付 $20 $$ \fra").unwrap(),
+            "的 vin。 −v₁ + vᵢₙ = 0 v_in = R_F i 第二步，i_d 是 …，付 $20 …"
+        );
+        assert_eq!(
+            clean(r"…k\Omega}$$ 第三步： $$i_d = \frac{v_i}{r_d+R} = \frac{0.1\sin").unwrap(),
+            "… 第三步： …"
+        );
     }
 
     #[test]

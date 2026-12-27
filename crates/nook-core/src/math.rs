@@ -627,6 +627,35 @@ impl ttf_parser::OutlineBuilder for Outline {
 
 // ---- 簡單的式子換成 Unicode ----
 
+/// 搜尋摘要那種切下來的一小段：換得了的換成 Unicode，沒有指令的留原文，其他的寫「…」；頭尾被切掉一半的 `$$` 也是「…」
+pub fn brief(md: &str) -> String {
+    let cmd =
+        |s: &str| (s.as_bytes().windows(2)).any(|w| w[0] == b'\\' && w[1].is_ascii_alphabetic());
+    let (mut out, mut rest) = (String::new(), md);
+    // 第一個 $$ 前面就有指令、又沒有 $：前半條被切掉了，這個是收尾
+    if let Some((head, tail)) = md.split_once("$$") {
+        if !head.contains('$') && cmd(head) {
+            out.push('…');
+            rest = tail;
+        }
+    }
+    let mut at = 0;
+    for f in find(rest) {
+        out.push_str(&rest[at..f.start]);
+        let tex = clean(&rest[f.start + f.fence..f.end - f.fence]);
+        // 沒有指令的（`R_F\, i`）原文就看得懂，只拿掉大括號和間距
+        let raw = || (!cmd(&tex)).then(|| tex.replace("\\,", "").replace(['{', '}', '\\'], ""));
+        out.push_str(
+            &unicode(&tex)
+                .or_else(raw)
+                .map_or("…".into(), |t| escape_text(&t)),
+        );
+        at = f.end;
+    }
+    let (tail, cut) = (rest[at..].split_once("$$")).map_or((&rest[at..], ""), |(t, _)| (t, "…"));
+    out + tail + cut
+}
+
 /// 換得了才回；有分數、根號、總和、粗體、帽子、沒有上下標字的都回 None（改畫圖）
 pub fn unicode(tex: &str) -> Option<String> {
     if tex.len() > 200 {

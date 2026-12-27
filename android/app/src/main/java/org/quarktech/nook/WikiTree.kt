@@ -19,6 +19,8 @@ internal class WikiTree(private val act: NookActivity) {
     /** 還沒拿到是 null */
     private var rows: JSONArray? = null
     private var here = ""
+    /** 已經捲到過的那頁：換一頁才捲一次，自己捲開不拉回來（同桌面） */
+    private var seen = ""
     private var loading = false
     /** 登出一次加一：上一個帳號送出的回來就丟掉 */
     private var epoch = 0
@@ -63,7 +65,7 @@ internal class WikiTree(private val act: NookActivity) {
         }
     }
 
-    fun reset() { epoch++; rows = null; old = false; loading = false; note = null; here = "" }
+    fun reset() { epoch++; rows = null; old = false; loading = false; note = null; here = ""; seen = "" }
 
     /** now 是開著的那頁（標出來，它的資料夾已經展開） */
     fun view(now: String, top: View): View {
@@ -72,8 +74,19 @@ internal class WikiTree(private val act: NookActivity) {
         if (rows != null) rows("")
         adapter.notifyDataSetChanged()
         (list.parent as? ViewGroup)?.removeView(list)
+        list.post { follow() }
         // 畫面會把底部的系統列加在最外層的內距上，外面包一層
         return LinearLayout(act).apply { addView(list, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)) }
+    }
+
+    /** 從搜尋、連結開的頁，那一列可能在好幾畫面下面：捲到看得到的地方；本來就看得到就不動 */
+    private fun follow() {
+        if (here == seen || list.height == 0) return
+        val i = (0 until adapter.count).firstOrNull { adapter.getItem(it).getString("slug") == here } ?: return // 樹還沒到，到了會再畫一次
+        seen = here
+        val at = i + list.headerViewsCount
+        val v = list.getChildAt(at - list.firstVisiblePosition)
+        if (v == null || v.top < 0 || v.bottom > list.height) list.setSelectionFromTop(at, list.height / 3)
     }
 
     private val adapter = object : BaseAdapter() {
