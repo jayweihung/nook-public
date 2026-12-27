@@ -33,6 +33,13 @@ const STEPS: [(&str, &str, &str); 7] = [
 ];
 const ROUTE: usize = 5;
 
+/// `stage-route.gds` 是流程的第幾站、那站的名字；不是這種檔就沒有
+pub(crate) fn stage_of(file: &str) -> Option<(usize, &'static str)> {
+    let id = file.strip_prefix("stage-")?.strip_suffix(".gds")?;
+    let i = STEPS.iter().position(|s| s.0 == id)?;
+    Some((i, STEPS[i].1))
+}
+
 fn step_name(id: &str) -> &str {
     (STEPS.iter().find(|s| s.0 == id)).map_or(id, |s| s.1)
 }

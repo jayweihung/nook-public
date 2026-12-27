@@ -34,6 +34,7 @@ use nook_core::seat::{
 
 use crate::bigfig::BigFig;
 use crate::deep::{self, Deep};
+use crate::figs::Figs;
 use crate::media::BLEED;
 use crate::natasha::{reveal, Chatting, With};
 use crate::spin;
@@ -78,8 +79,8 @@ pub(crate) struct Seat {
     painting: HashSet<String>,
     /// 舉手問老師（#643）：這張問過的、正在盯的（規則在 nook_core::hand）
     pub(crate) hand: Hand,
-    /// 老師回答裡畫的圖（哪一題 → 圖）
-    pub(crate) hand_figs: HashMap<i64, Arc<Image>>,
+    /// 老師回答裡的圖
+    pub(crate) hand_figs: Figs,
     /// 舉手的輸入框（換張也留著）
     pub(crate) hand_q: Option<Entity<InputState>>,
     pub(crate) _hand_sub: Option<Subscription>,
@@ -145,16 +146,6 @@ impl Seat {
     fn lecturing(&self) -> bool {
         !self.paused && self.slide().is_some_and(|x| !lecture_lines(x).is_empty())
     }
-
-    /// 舉手讀回來、答完：老師畫的圖先備好（已經有的不重做）
-    pub(crate) fn draw_hand_figs(&mut self) {
-        for a in &self.hand.asks {
-            let svg = a.figure.as_ref().and_then(|f| f.svg.as_ref());
-            if let Some(svg) = svg.filter(|_| !self.hand_figs.contains_key(&a.id)) {
-                self.hand_figs.insert(a.id, svg_image(svg));
-            }
-        }
-    }
 }
 
 /// 黑板多寬以上，畫好的點陣圖放在字的右邊
@@ -164,25 +155,30 @@ const PAINT_WIDE: f32 = 800.;
 /// 黑板、回答裡的圖最高多少
 pub(crate) const FIG_H: f32 = 440.;
 
-fn svg_image(svg: &str) -> Arc<Image> {
+pub(crate) fn svg_image(svg: &str) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into()))
 }
 
-/// 後端照黑板的粉筆色畫的圖（黑板上的、老師回答裡的）：淺色主題墊一塊深色；
-/// 流程圖是 App 自己畫的、有白底（nook_core::hand 的 drawn），畫好的點陣圖也有自己的底，不墊
-pub(crate) fn fig_view(f: &Arc<Image>, tall: f32, t: &Tokens) -> gpui_kit::Div {
-    let own = f.format != ImageFormat::Svg
-        || String::from_utf8_lossy(f.bytes()).contains("nook-mermaid-");
-    div()
-        .when(!t.dark && !own, |d| {
-            d.bg(rgb(CHALKBOARD))
-                .rounded(px(crate::ui::CARD_R))
-                .p(px(16.))
-        })
-        .child(fit(ImageSource::Image(f.clone()), tall))
+/// 後端照黑板的粉筆色畫、沒有底的圖（黑板上的、回答裡的）。
+/// 流程圖是 App 自己畫的、有白底（nook_core::hand 的 drawn），畫好的點陣圖也有自己的底，都不算
+pub(crate) fn chalky(f: &Image) -> bool {
+    f.format == ImageFormat::Svg && !String::from_utf8_lossy(f.bytes()).contains("nook-mermaid-")
 }
 
-fn fit(src: ImageSource, tall: f32) -> gpui_kit::Img {
+/// 圖的底：粉筆色的在淺色主題墊一塊深色
+pub(crate) fn fig_back(f: &Image, t: &Tokens) -> gpui_kit::Div {
+    div().when(!t.dark && chalky(f), |d| {
+        d.bg(rgb(CHALKBOARD))
+            .rounded(px(crate::ui::CARD_R))
+            .p(px(16.))
+    })
+}
+
+fn fig_view(f: &Arc<Image>, tall: f32, t: &Tokens) -> gpui_kit::Div {
+    fig_back(f, t).child(fit(ImageSource::Image(f.clone()), tall))
+}
+
+pub(crate) fn fit(src: ImageSource, tall: f32) -> gpui_kit::Img {
     img(src)
         .max_h(px(tall))
         .w_full()
@@ -929,7 +925,11 @@ impl Root {
             return;
         };
         let answer = s.pick(pick);
+        let ok = (s.slide().and_then(|x| x.quiz.as_ref())).map(|q| q.answer == pick);
         let tutor = s.tutor.clone();
+        if let (Some(_), Some(ok)) = (&answer, ok) {
+            self.teacher_react(ok);
+        }
         cx.notify();
         if let (Some(a), Some(api)) = (answer, self.api.clone()) {
             self.seat_write(api, tutor, false, cx, move |c, t| c.lesson_answer(t, &a));
@@ -1340,7 +1340,7 @@ impl Root {
             let big = f.clone();
             (board_pic(f, tall).id("board-fig").cursor_pointer())
                 .tooltip(|w, cx| Tooltip::new("點一下放大").build(w, cx))
-                .on_click(move |_, _, cx| cx.set_global(BigFig(Some(big.clone()))))
+                .on_click(move |_, _, cx| cx.set_global(BigFig(Some(big.clone()), false)))
         };
         if let Some(p) = paint.filter(|_| width >= PAINT_BESIDE) {
             // 夠寬：畫好的圖放在字的右邊，跟標題、要點同一眼看完；還沒到先留位子

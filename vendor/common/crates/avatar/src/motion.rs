@@ -45,10 +45,22 @@ pub enum Mood {
     Emphasis,
     /// 推導、舉例前想一下
     Thinking,
+    /// 鼓勵：「再試一次」「快到了」
+    Encourage,
+    /// 讚許、答對
+    Praise,
+    /// 惋惜、答錯：不是嘲笑
+    Regret,
+    /// 恍然大悟
+    Aha,
+    /// 為難
+    Awkward,
+    /// 忍笑
+    Amused,
 }
 
 impl Mood {
-    pub const ALL: [Mood; 9] = [
+    pub const ALL: [Mood; 15] = [
         Mood::Happy,
         Mood::Playful,
         Mood::Serious,
@@ -58,6 +70,12 @@ impl Mood {
         Mood::Curious,
         Mood::Emphasis,
         Mood::Thinking,
+        Mood::Encourage,
+        Mood::Praise,
+        Mood::Regret,
+        Mood::Aha,
+        Mood::Awkward,
+        Mood::Amused,
     ];
 
     /// 後端的字 → Mood；不認得的回 None（照原本的臉）
@@ -72,6 +90,12 @@ impl Mood {
             "curious" => Mood::Curious,
             "emphasis" => Mood::Emphasis,
             "thinking" => Mood::Thinking,
+            "encourage" => Mood::Encourage,
+            "praise" => Mood::Praise,
+            "regret" => Mood::Regret,
+            "aha" => Mood::Aha,
+            "awkward" => Mood::Awkward,
+            "amused" => Mood::Amused,
             _ => return None,
         })
     }
@@ -148,15 +172,33 @@ pub fn blink_at(t: f64, next: f64, rand: impl FnOnce() -> f64) -> (f64, f64) {
     }
 }
 
-/// 眨眼要再闔多少：心情已經把眼睛瞇起來的部分不重複加，兩個疊起來眼皮會拉過頭、眼線碎掉
-pub fn lid_weight(lid: f64, faces: &Faces) -> f64 {
-    let shut = PARTS
-        .iter()
-        .zip(faces)
-        .filter(|(p, _)| matches!(**p, "Fcl_EYE_Joy" | "Fcl_EYE_Joy_R" | "Fcl_EYE_Close"))
-        .fold(0.0_f64, |m, (_, w)| m.max(*w));
-    lid * (1.0 - shut).clamp(0.0, 1.0)
+/// 闔眼的零件同一隻眼加起來不超過 1（超過眼皮拉過頭、眼線碎掉）：兩眼的先算，單眼的只能用剩下的；
+/// 回傳眨眼還能再闔多少
+pub fn fit_lids(lid: f64, faces: &mut Faces) -> f64 {
+    let at = |n: &str| PARTS.iter().position(|p| *p == n);
+    let sum = |f: &Faces, names: &[&str]| -> f64 {
+        names.iter().filter_map(|n| at(n)).map(|i| f[i]).sum()
+    };
+    // 闔同一批眼皮的零件超過 room 就等比例縮
+    let mut fit = |names: &[&str], room: f64| {
+        let total = sum(faces, names);
+        if total > room {
+            for i in names.iter().filter_map(|n| at(n)) {
+                faces[i] *= room.max(0.0) / total;
+            }
+        }
+        total.min(room.max(0.0))
+    };
+    let both = fit(&BOTH_EYES, 1.0);
+    let left = fit(&LEFT_EYE, 1.0 - both);
+    let right = fit(&RIGHT_EYE, 1.0 - both);
+    lid * (1.0 - both - left.max(right)).clamp(0.0, 1.0)
 }
+
+/// 會闔眼皮的零件：兩眼一起的、只有一眼的
+const BOTH_EYES: [&str; 2] = ["Fcl_EYE_Joy", "Fcl_EYE_Close"];
+const LEFT_EYE: [&str; 1] = ["Fcl_EYE_Joy_L"];
+const RIGHT_EYE: [&str; 2] = ["Fcl_EYE_Joy_R", "Fcl_EYE_Close_R"];
 
 /// 頭與脊椎（弧度）
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -221,7 +263,7 @@ pub fn pose_at(state: AvatarState, t: f64) -> Pose {
 
 /// 表情用到的零件。relaxed 是 VRM 內建表情（整張臉，只在閒著、聽的時候用）；其他是 VRoid 臉上分開的
 /// 眉（BRW）、眼（EYE）、嘴（MTH）變形：心情做在眉眼，嘴讓給嘴型。模型沒有的零件不會動。
-pub const PARTS: [&str; 19] = [
+pub const PARTS: [&str; 25] = [
     "relaxed",
     "Fcl_BRW_Angry",
     "Fcl_BRW_Fun",
@@ -241,6 +283,12 @@ pub const PARTS: [&str; 19] = [
     "Fcl_MTH_Small",
     "Fcl_MTH_Sorrow",
     "Fcl_MTH_Surprised",
+    "Fcl_EYE_Joy_L",
+    "Fcl_EYE_Close_R",
+    "Fcl_MTH_Joy",
+    "Fcl_MTH_Up",
+    "Fcl_MTH_Down",
+    "Fcl_MTH_Large",
 ];
 /// 每個零件的權重，順序照 [`PARTS`]
 pub type Faces = [f64; PARTS.len()];
@@ -248,10 +296,283 @@ pub type Faces = [f64; PARTS.len()];
 /// 驚訝只撐這麼久（秒），之後收到剩一點
 const SURPRISE_S: f64 = 1.2;
 
+/// 每種語氣幾個變化：同一種語氣連著兩句不長一樣（2026-12-27 站長：「表情要更豐富」）
+pub const VARIANTS: u8 = 3;
+
+type Parts = &'static [(&'static str, f64)];
+
+/// 一種語氣某個變化的臉。變化 0 是 #1043 驗過的那一張
+fn face(mood: Mood, variant: u8) -> Parts {
+    let v: [Parts; VARIANTS as usize] = match mood {
+        Mood::Happy => [
+            &[
+                ("Fcl_BRW_Joy", 0.7),
+                // 笑瞇成彎彎的：人物很小，只瞇一半跟平常分不出來
+                ("Fcl_EYE_Joy", 0.9),
+                ("Fcl_MTH_Fun", 0.8),
+            ],
+            // 睜著眼、嘴咧開笑
+            &[
+                ("Fcl_BRW_Joy", 1.0),
+                ("Fcl_EYE_Spread", 0.35),
+                ("Fcl_MTH_Joy", 0.7),
+            ],
+            // 眼睛全瞇、嘴角上揚
+            &[
+                ("Fcl_BRW_Fun", 0.5),
+                ("Fcl_EYE_Joy", 1.0),
+                ("Fcl_MTH_Up", 0.6),
+                ("Fcl_MTH_Fun", 0.5),
+            ],
+        ],
+        Mood::Playful => [
+            &[
+                ("Fcl_BRW_Fun", 0.8),
+                ("Fcl_EYE_Joy_R", 0.85),
+                ("Fcl_MTH_Fun", 0.9),
+            ],
+            // 換另一眼
+            &[
+                ("Fcl_BRW_Fun", 0.9),
+                ("Fcl_EYE_Joy_L", 0.85),
+                ("Fcl_MTH_Fun", 0.7),
+                ("Fcl_MTH_Up", 0.4),
+            ],
+            // 挑眉壞笑
+            &[
+                ("Fcl_BRW_Surprised", 0.6),
+                ("Fcl_EYE_Fun", 0.8),
+                ("Fcl_MTH_Joy", 0.5),
+            ],
+        ],
+        Mood::Serious => [
+            &[
+                ("Fcl_BRW_Angry", 1.0),
+                ("Fcl_EYE_Angry", 1.0),
+                ("Fcl_EYE_Close", 0.3),
+                ("Fcl_MTH_Angry", 0.7),
+            ],
+            &[
+                ("Fcl_BRW_Angry", 0.7),
+                ("Fcl_EYE_Angry", 0.6),
+                ("Fcl_MTH_Small", 0.8),
+            ],
+            &[
+                ("Fcl_BRW_Angry", 0.85),
+                ("Fcl_EYE_Close", 0.45),
+                ("Fcl_MTH_Down", 0.6),
+            ],
+        ],
+        Mood::Worried => [
+            &[
+                ("Fcl_BRW_Sorrow", 1.0),
+                ("Fcl_EYE_Sorrow", 0.9),
+                ("Fcl_MTH_Sorrow", 1.0),
+            ],
+            &[
+                ("Fcl_BRW_Sorrow", 1.0),
+                ("Fcl_EYE_Spread", 0.4),
+                ("Fcl_MTH_Small", 0.8),
+            ],
+            &[
+                ("Fcl_BRW_Sorrow", 0.8),
+                ("Fcl_EYE_Close", 0.35),
+                ("Fcl_MTH_Down", 0.8),
+            ],
+        ],
+        Mood::Surprised => [
+            &[
+                ("Fcl_BRW_Surprised", 1.0),
+                ("Fcl_EYE_Surprised", 1.0),
+                ("Fcl_EYE_Spread", 1.0),
+                // 張一點嘴：手機上只靠眼睛看不出來；講話的嘴型一來就讓開
+                ("Fcl_MTH_Surprised", 0.8),
+            ],
+            &[
+                ("Fcl_BRW_Surprised", 1.0),
+                ("Fcl_EYE_Surprised", 0.9),
+                ("Fcl_MTH_Small", 0.9),
+            ],
+            // 又驚又喜
+            &[
+                ("Fcl_BRW_Surprised", 1.0),
+                ("Fcl_EYE_Surprised", 0.95),
+                ("Fcl_MTH_Joy", 0.6),
+            ],
+        ],
+        Mood::Gentle => [
+            &[
+                ("Fcl_BRW_Sorrow", 0.4),
+                // 眼皮放下一大半：手機上只靠眉毛看不出來
+                ("Fcl_EYE_Close", 0.55),
+                ("Fcl_MTH_Fun", 1.0),
+            ],
+            &[
+                ("Fcl_BRW_Joy", 0.35),
+                ("Fcl_EYE_Joy", 0.5),
+                ("Fcl_MTH_Fun", 0.7),
+            ],
+            &[
+                ("Fcl_BRW_Sorrow", 0.55),
+                ("Fcl_EYE_Sorrow", 0.3),
+                ("Fcl_MTH_Up", 0.6),
+            ],
+        ],
+        Mood::Curious => [
+            &[("Fcl_BRW_Surprised", 0.85), ("Fcl_EYE_Spread", 0.5)],
+            &[
+                ("Fcl_BRW_Fun", 0.7),
+                ("Fcl_EYE_Spread", 0.8),
+                ("Fcl_MTH_Small", 0.7),
+            ],
+            &[
+                ("Fcl_BRW_Surprised", 0.7),
+                ("Fcl_EYE_Fun", 0.4),
+                ("Fcl_MTH_Up", 0.5),
+            ],
+        ],
+        Mood::Emphasis => [
+            &[
+                ("Fcl_BRW_Surprised", 1.0),
+                ("Fcl_EYE_Spread", 1.0),
+                ("Fcl_EYE_Surprised", 0.55),
+            ],
+            &[
+                ("Fcl_BRW_Angry", 0.55),
+                ("Fcl_EYE_Spread", 0.9),
+                ("Fcl_MTH_Large", 0.4),
+            ],
+            &[("Fcl_BRW_Surprised", 0.9), ("Fcl_EYE_Spread", 0.6)],
+        ],
+        Mood::Thinking => [
+            &[
+                ("Fcl_BRW_Sorrow", 0.25),
+                ("Fcl_EYE_Sorrow", 0.15),
+                ("Fcl_MTH_Small", 0.6),
+            ],
+            &[("Fcl_BRW_Fun", 0.3), ("Fcl_MTH_Small", 0.9)],
+            &[
+                ("Fcl_BRW_Surprised", 0.5),
+                ("Fcl_EYE_Close", 0.3),
+                ("Fcl_MTH_Down", 0.4),
+            ],
+        ],
+        Mood::Encourage => [
+            &[
+                ("Fcl_BRW_Joy", 0.8),
+                ("Fcl_EYE_Spread", 0.6),
+                ("Fcl_MTH_Fun", 1.0),
+            ],
+            // 眨一眼：你可以的
+            &[
+                ("Fcl_BRW_Joy", 0.7),
+                ("Fcl_EYE_Close_R", 0.9),
+                ("Fcl_MTH_Joy", 0.5),
+            ],
+            &[
+                ("Fcl_BRW_Fun", 0.7),
+                ("Fcl_EYE_Joy", 0.45),
+                ("Fcl_MTH_Joy", 0.45),
+            ],
+        ],
+        Mood::Praise => [
+            &[
+                ("Fcl_BRW_Joy", 1.0),
+                ("Fcl_EYE_Joy", 1.0),
+                ("Fcl_MTH_Joy", 0.9),
+            ],
+            &[
+                ("Fcl_BRW_Surprised", 0.7),
+                ("Fcl_EYE_Spread", 0.8),
+                ("Fcl_MTH_Joy", 0.85),
+            ],
+            &[
+                ("Fcl_BRW_Joy", 0.9),
+                ("Fcl_EYE_Close_R", 1.0),
+                ("Fcl_MTH_Joy", 0.7),
+            ],
+        ],
+        // 惋惜：眉毛下垂但嘴不往下撇到底、帶一點笑，不能像嘲笑也不像在哭
+        Mood::Regret => [
+            &[
+                ("Fcl_BRW_Sorrow", 0.8),
+                ("Fcl_EYE_Close", 0.6),
+                ("Fcl_MTH_Small", 0.7),
+            ],
+            &[
+                ("Fcl_BRW_Sorrow", 0.9),
+                ("Fcl_EYE_Sorrow", 0.6),
+                ("Fcl_MTH_Fun", 0.35),
+            ],
+            &[
+                ("Fcl_BRW_Sorrow", 0.65),
+                ("Fcl_EYE_Close", 0.65),
+                ("Fcl_MTH_Down", 0.3),
+            ],
+        ],
+        Mood::Aha => [
+            &[
+                ("Fcl_BRW_Surprised", 1.0),
+                ("Fcl_EYE_Spread", 1.0),
+                ("Fcl_MTH_Joy", 0.8),
+            ],
+            &[
+                ("Fcl_BRW_Joy", 0.9),
+                ("Fcl_EYE_Surprised", 0.6),
+                ("Fcl_MTH_Large", 0.6),
+            ],
+            &[
+                ("Fcl_BRW_Surprised", 0.9),
+                ("Fcl_EYE_Joy", 0.6),
+                ("Fcl_MTH_Joy", 0.7),
+            ],
+        ],
+        Mood::Awkward => [
+            &[
+                ("Fcl_BRW_Sorrow", 0.9),
+                ("Fcl_EYE_Joy", 0.7),
+                ("Fcl_MTH_Small", 0.8),
+            ],
+            &[
+                ("Fcl_BRW_Sorrow", 0.7),
+                ("Fcl_EYE_Close_R", 0.5),
+                ("Fcl_MTH_Down", 0.7),
+            ],
+            &[
+                ("Fcl_BRW_Sorrow", 1.0),
+                ("Fcl_EYE_Spread", 0.6),
+                ("Fcl_MTH_Up", 0.7),
+            ],
+        ],
+        Mood::Amused => [
+            // 抿著嘴笑、眼睛彎
+            &[
+                ("Fcl_EYE_Joy", 0.8),
+                ("Fcl_MTH_Small", 0.9),
+                ("Fcl_MTH_Up", 0.7),
+            ],
+            &[
+                ("Fcl_BRW_Fun", 0.6),
+                ("Fcl_EYE_Fun", 0.9),
+                ("Fcl_MTH_Small", 0.7),
+            ],
+            &[
+                ("Fcl_BRW_Sorrow", 0.3),
+                ("Fcl_EYE_Joy_R", 1.0),
+                ("Fcl_MTH_Up", 0.9),
+            ],
+        ],
+    };
+    v[usize::from(variant % VARIANTS)]
+}
+
+/// 眨一眼只眨這麼久（秒）：整句閉著一隻眼像睡著
+const WINK_S: f64 = 0.9;
+
 /// 心情 → 零件。沒在講話：嘴角帶一點笑。since＝這個語氣開始幾秒了
-pub fn mood_faces(mood: Option<Mood>, state: AvatarState, since: f64) -> Faces {
+pub fn mood_faces(mood: Option<Mood>, variant: u8, state: AvatarState, since: f64) -> Faces {
     let mut f = Faces::default();
-    let parts: &[(&str, f64)] = if matches!(state, AvatarState::Idle | AvatarState::Listening) {
+    let parts: Parts = if matches!(state, AvatarState::Idle | AvatarState::Listening) {
         &[("relaxed", 0.25)]
     } else if state == AvatarState::Interrupted {
         // 「嗯？你說」：眉毛抬起、眼睛睜開、嘴收小
@@ -262,52 +583,7 @@ pub fn mood_faces(mood: Option<Mood>, state: AvatarState, since: f64) -> Faces {
         ]
     } else {
         match mood {
-            Some(Mood::Happy) => &[
-                ("Fcl_BRW_Joy", 0.7),
-                // 笑瞇成彎彎的：人物很小，只瞇一半跟平常分不出來
-                ("Fcl_EYE_Joy", 0.9),
-                ("Fcl_MTH_Fun", 0.8),
-            ],
-            Some(Mood::Playful) => &[
-                ("Fcl_BRW_Fun", 0.8),
-                ("Fcl_EYE_Joy_R", 0.85),
-                ("Fcl_MTH_Fun", 0.9),
-            ],
-            Some(Mood::Serious) => &[
-                ("Fcl_BRW_Angry", 1.0),
-                ("Fcl_EYE_Angry", 1.0),
-                ("Fcl_EYE_Close", 0.3),
-                ("Fcl_MTH_Angry", 0.7),
-            ],
-            Some(Mood::Worried) => &[
-                ("Fcl_BRW_Sorrow", 1.0),
-                ("Fcl_EYE_Sorrow", 0.9),
-                ("Fcl_MTH_Sorrow", 1.0),
-            ],
-            Some(Mood::Surprised) => &[
-                ("Fcl_BRW_Surprised", 1.0),
-                ("Fcl_EYE_Surprised", 1.0),
-                ("Fcl_EYE_Spread", 1.0),
-                // 張一點嘴：手機上只靠眼睛看不出來；講話的嘴型一來就讓開
-                ("Fcl_MTH_Surprised", 0.8),
-            ],
-            Some(Mood::Gentle) => &[
-                ("Fcl_BRW_Sorrow", 0.4),
-                // 眼皮放下一大半：手機上只靠眉毛看不出來
-                ("Fcl_EYE_Close", 0.55),
-                ("Fcl_MTH_Fun", 1.0),
-            ],
-            Some(Mood::Curious) => &[("Fcl_BRW_Surprised", 0.85), ("Fcl_EYE_Spread", 0.5)],
-            Some(Mood::Emphasis) => &[
-                ("Fcl_BRW_Surprised", 1.0),
-                ("Fcl_EYE_Spread", 1.0),
-                ("Fcl_EYE_Surprised", 0.55),
-            ],
-            Some(Mood::Thinking) => &[
-                ("Fcl_BRW_Sorrow", 0.25),
-                ("Fcl_EYE_Sorrow", 0.15),
-                ("Fcl_MTH_Small", 0.6),
-            ],
+            Some(m) => face(m, variant),
             // 送出到第一個字之間還沒有語氣：手機上人物很小，要抬眉才看得出在想
             None if state == AvatarState::Thinking => {
                 &[("Fcl_BRW_Surprised", 0.6), ("Fcl_MTH_Small", 0.9)]
@@ -324,12 +600,31 @@ pub fn mood_faces(mood: Option<Mood>, state: AvatarState, since: f64) -> Faces {
         };
     for (name, w) in parts {
         if let Some(i) = PARTS.iter().position(|p| p == name) {
-            f[i] = w * fade;
+            let done = *name == "Fcl_EYE_Close_R" && since > WINK_S;
+            f[i] = if done { 0.0 } else { w * fade };
         }
     }
     f
 }
 
+/// 沒標語氣的句子從標點和字猜一個輕的反應（畫的時候打折），不要整段呆臉
+pub fn guess_mood(words: &str) -> Option<Mood> {
+    let end = words
+        .trim_end_matches(|c: char| c.is_whitespace() || "」』）)\"'".contains(c))
+        .chars()
+        .last()?;
+    if words.contains("哈哈") {
+        Some(Mood::Happy)
+    } else if words.contains("可惜") || words.contains("抱歉") {
+        Some(Mood::Regret)
+    } else if matches!(end, '？' | '?') {
+        Some(Mood::Curious)
+    } else if matches!(end, '！' | '!') {
+        Some(Mood::Emphasis)
+    } else {
+        None
+    }
+}
 /// 嘴的零件讓給嘴型：嘴張多大（open 0–1），心情的嘴就收多少
 pub fn part_weight(name: &str, w: f64, open: f64) -> f64 {
     if name.starts_with("Fcl_MTH_") {
@@ -366,8 +661,103 @@ pub fn loudness(level: f32) -> f32 {
     }
 }
 
+/// 一種語氣某個變化的頭、身體、眼睛，和開頭點頭（秒數, 幾下, 多深）。變化 0 是 #1043 驗過的那一套
+fn moves(mood: Mood, variant: u8) -> (Gesture, (f64, f64, f64)) {
+    let g = |neck_x, neck_y, neck_z, spine_x, eye_yaw, eye_up| Gesture {
+        neck_x,
+        neck_y,
+        neck_z,
+        spine_x,
+        eye_yaw,
+        eye_up,
+    };
+    let still = (0.0, 0.0, 0.0);
+    let v: [(Gesture, (f64, f64, f64)); VARIANTS as usize] = match mood {
+        Mood::Happy => [
+            (g(-0.05, 0.0, 0.0, 0.0, 0.0, 0.0), still),
+            (g(-0.03, 0.0, 0.14, 0.03, 0.0, 0.0), still),
+            (g(-0.08, 0.0, -0.1, 0.0, 0.0, 0.0), (0.7, 2.0, 0.12)),
+        ],
+        // 歪頭再斜著臉看：跟 gentle 的歪頭慢點分開
+        Mood::Playful => [
+            (g(-0.07, -0.2, 0.17, 0.0, 0.0, 0.0), still),
+            (g(-0.05, 0.2, -0.17, 0.0, -0.4, 0.0), still),
+            (g(0.04, -0.12, 0.12, 0.07, 0.3, 0.0), still),
+        ],
+        Mood::Serious => [
+            (g(0.22, 0.0, 0.0, 0.05, 0.0, 0.0), still),
+            (g(0.1, 0.0, 0.0, 0.11, 0.0, 0.0), still),
+            (g(0.15, 0.12, -0.05, 0.02, -0.3, 0.0), (0.8, 1.0, 0.1)),
+        ],
+        Mood::Worried => [
+            (g(0.2, 0.0, -0.14, 0.0, 0.0, -0.25), still),
+            (g(0.08, 0.0, 0.18, 0.04, 0.0, 0.0), still),
+            (g(0.18, 0.15, -0.06, -0.03, -0.3, -0.35), still),
+        ],
+        // 抬下巴、身體往後縮（跟 emphasis 往前相反）
+        Mood::Surprised => [
+            (g(-0.12, 0.0, 0.0, -0.04, 0.0, 0.0), still),
+            (g(-0.08, 0.0, 0.14, -0.08, 0.0, 0.0), still),
+            (g(-0.14, 0.0, -0.08, 0.06, 0.0, 0.0), still),
+        ],
+        // 頭歪著、慢慢點（點在 gesture）
+        Mood::Gentle => [
+            (g(0.06, 0.0, 0.22, 0.0, 0.0, 0.0), still),
+            (g(0.04, 0.0, -0.2, 0.03, 0.0, 0.0), still),
+            (g(0.08, 0.1, 0.12, 0.08, 0.0, 0.0), still),
+        ],
+        Mood::Curious => [
+            (g(-0.04, 0.0, -0.24, 0.05, 0.0, 0.0), still),
+            (g(-0.06, 0.0, 0.22, 0.07, 0.0, 0.0), still),
+            (g(0.02, -0.15, -0.14, 0.12, 0.0, 0.2), still),
+        ],
+        // 點完身體留在往前一點
+        Mood::Emphasis => [
+            (g(-0.05, 0.0, 0.0, 0.16, 0.0, 0.0), (0.6, 1.0, 0.22)),
+            (g(-0.03, 0.0, 0.0, 0.1, 0.0, 0.0), (0.8, 2.0, 0.17)),
+            (g(-0.1, 0.0, 0.07, 0.12, 0.0, 0.0), (0.5, 1.0, 0.18)),
+        ],
+        Mood::Thinking => [
+            (g(0.0, 0.28, 0.08, 0.0, 1.2, 0.6), still),
+            (g(-0.02, -0.28, -0.08, 0.0, -1.2, 0.6), still),
+            (g(0.12, 0.12, 0.14, 0.0, 0.5, -0.4), still),
+        ],
+        Mood::Encourage => [
+            (g(-0.02, 0.0, 0.08, 0.1, 0.0, 0.0), (0.9, 2.0, 0.18)),
+            (g(-0.05, -0.1, 0.14, 0.07, 0.0, 0.0), (0.5, 1.0, 0.16)),
+            (g(-0.03, 0.0, -0.08, 0.13, 0.0, 0.0), (1.1, 2.0, 0.15)),
+        ],
+        Mood::Praise => [
+            (g(-0.05, 0.0, 0.0, 0.08, 0.0, 0.0), (1.0, 3.0, 0.2)),
+            (g(-0.12, 0.0, 0.12, -0.02, 0.0, 0.0), (0.7, 2.0, 0.18)),
+            (g(-0.04, -0.14, 0.16, 0.06, 0.0, 0.0), (0.6, 1.0, 0.22)),
+        ],
+        Mood::Regret => [
+            (g(0.14, 0.0, 0.14, 0.03, 0.0, -0.2), still),
+            (g(0.08, 0.1, -0.16, 0.05, 0.0, 0.0), still),
+            (g(0.2, -0.08, 0.08, 0.0, 0.0, 0.0), still),
+        ],
+        Mood::Aha => [
+            (g(-0.14, 0.0, 0.0, 0.08, 0.0, 0.3), (0.45, 1.0, 0.24)),
+            (g(-0.1, 0.0, -0.14, 0.04, 0.0, 0.4), still),
+            (g(-0.08, 0.0, 0.1, 0.14, 0.0, 0.0), (0.8, 2.0, 0.16)),
+        ],
+        Mood::Awkward => [
+            (g(0.06, -0.18, 0.14, -0.03, -0.6, -0.2), still),
+            (g(0.04, 0.2, -0.12, -0.05, 0.7, -0.2), still),
+            (g(-0.03, 0.0, 0.2, -0.04, 0.6, 0.35), still),
+        ],
+        Mood::Amused => [
+            (g(0.1, -0.14, 0.1, -0.02, 0.4, 0.0), still),
+            (g(0.14, 0.1, -0.1, 0.0, -0.3, 0.0), (0.8, 3.0, 0.07)),
+            (g(-0.06, 0.16, 0.14, -0.05, -0.5, 0.0), still),
+        ],
+    };
+    v[usize::from(variant % VARIANTS)]
+}
+
 /// 講話照心情動；聽、想、被插話各有固定的姿勢。since＝這個語氣開始幾秒了：點頭是開頭做一次（gentle 兩下、慢慢的）
-pub fn gesture(mood: Option<Mood>, state: AvatarState, since: f64) -> Gesture {
+pub fn gesture(mood: Option<Mood>, variant: u8, state: AvatarState, since: f64) -> Gesture {
     let g = Gesture::default();
     if state == AvatarState::Interrupted {
         return Gesture {
@@ -398,67 +788,17 @@ pub fn gesture(mood: Option<Mood>, state: AvatarState, since: f64) -> Gesture {
         AvatarState::Speaking => {}
         _ => return g,
     }
+    let Some(mood) = mood else { return g };
+    let (mut to, (len, times, deep)) = moves(mood, variant);
     // 在 [0, len] 秒裡點 times 下
-    let nod = |len: f64, times: f64, deep: f64| {
-        if since < len {
-            (since / len * times * std::f64::consts::PI).sin().abs() * deep
-        } else {
-            0.0
-        }
-    };
-    match mood {
-        Some(Mood::Happy) => Gesture { neck_x: -0.05, ..g },
-        // 歪頭再斜著臉看：跟 gentle 的歪頭慢點分開
-        Some(Mood::Playful) => Gesture {
-            neck_x: -0.07,
-            neck_y: -0.2,
-            neck_z: 0.17,
-            ..g
-        },
-        Some(Mood::Serious) => Gesture {
-            neck_x: 0.22,
-            spine_x: 0.05,
-            ..g
-        },
-        Some(Mood::Worried) => Gesture {
-            neck_x: 0.2,
-            neck_z: -0.14,
-            eye_up: -0.25,
-            ..g
-        },
-        // 抬下巴、身體往後縮（跟 emphasis 往前相反）
-        Some(Mood::Surprised) => Gesture {
-            neck_x: -0.12,
-            spine_x: -0.04,
-            ..g
-        },
-        // 頭歪著、慢慢點，講多久點多久
-        Some(Mood::Gentle) => Gesture {
-            neck_x: 0.06 + (since * 2.2).sin().max(0.0) * 0.12,
-            neck_z: 0.22,
-            ..g
-        },
-        Some(Mood::Curious) => Gesture {
-            neck_x: -0.04,
-            neck_z: -0.24,
-            spine_x: 0.05,
-            ..g
-        },
-        Some(Mood::Emphasis) => Gesture {
-            // 點完身體留在往前一點
-            neck_x: nod(0.6, 1.0, 0.22) - 0.05,
-            spine_x: 0.16,
-            ..g
-        },
-        Some(Mood::Thinking) => Gesture {
-            neck_y: 0.28,
-            neck_z: 0.08,
-            eye_yaw: 1.2,
-            eye_up: 0.6,
-            ..g
-        },
-        None => g,
+    if since < len {
+        to.neck_x += (since / len * times * std::f64::consts::PI).sin().abs() * deep;
     }
+    // 溫柔是講多久、慢慢點多久
+    if mood == Mood::Gentle {
+        to.neck_x += (since * 2.2).sin().max(0.0) * 0.12;
+    }
+    to
 }
 
 /// 表情不要一下跳過去：每幀往目標靠近（約 0.2 秒到位）
@@ -624,10 +964,11 @@ mod tests {
         assert!((blink_at(1.075, 1.0, || 0.5).0 - 1.0).abs() < 0.05);
         assert_eq!(blink_at(1.2, 1.0, || 0.5), (0.0, 1.2 + 4.0));
         // 平常整個闔上；笑瞇眼時只補剩下的那一點
-        let speaking = |m| mood_faces(Some(m), AvatarState::Speaking, 0.0);
-        assert_eq!(lid_weight(1.0, &Faces::default()), 1.0);
-        assert!(lid_weight(1.0, &speaking(Mood::Happy)) < 0.15);
-        assert!(lid_weight(1.0, &speaking(Mood::Playful)) < 0.2);
+        let speaking = |m| mood_faces(Some(m), 0, AvatarState::Speaking, 0.0);
+        let lid = |mut f: Faces| fit_lids(1.0, &mut f);
+        assert_eq!(lid(Faces::default()), 1.0);
+        assert!(lid(speaking(Mood::Happy)) < 0.15);
+        assert!(lid(speaking(Mood::Playful)) < 0.2);
     }
 
     // mutation：在想時眼睛沒往旁 / 在聽沒點頭 → 紅
@@ -635,11 +976,11 @@ mod tests {
     fn body_language() {
         assert_eq!(AvatarState::parse("interrupted"), AvatarState::Interrupted);
         let cut = AvatarState::Interrupted;
-        assert!(gesture(Some(Mood::Happy), cut, 0.1).spine_x < 0.0);
+        assert!(gesture(Some(Mood::Happy), 0, cut, 0.1).spine_x < 0.0);
         // 被插話用自己的臉，不留剛剛的心情
         assert_eq!(
-            mood_faces(Some(Mood::Happy), cut, 0.1),
-            mood_faces(None, cut, 9.0)
+            mood_faces(Some(Mood::Happy), 0, cut, 0.1),
+            mood_faces(None, 0, cut, 9.0)
         );
         assert_eq!(
             (loudness(0.01), loudness(f32::NAN), loudness(9.0)),
@@ -653,7 +994,7 @@ mod tests {
     // mutation：心情沒對到表情 / 兩種語氣長一樣 / 沒在講還掛著擔心的臉 / 表情一下跳過去 → 紅
     #[test]
     fn mood_to_faces() {
-        let speaking = |m| mood_faces(Some(m), AvatarState::Speaking, 0.0);
+        let speaking = |m| mood_faces(Some(m), 0, AvatarState::Speaking, 0.0);
         let part = |f: Faces, n: &str| f[PARTS.iter().position(|p| *p == n).unwrap()];
         for (i, a) in Mood::ALL.iter().enumerate() {
             assert_ne!(speaking(*a), Faces::default(), "{a:?}");
@@ -664,10 +1005,10 @@ mod tests {
         assert!(part(speaking(Mood::Happy), "Fcl_EYE_Joy") > 0.7);
         assert!(part(speaking(Mood::Worried), "Fcl_BRW_Sorrow") > 0.5);
         assert_eq!(
-            mood_faces(Some(Mood::Worried), AvatarState::Idle, 0.0),
-            mood_faces(None, AvatarState::Idle, 0.0)
+            mood_faces(Some(Mood::Worried), 0, AvatarState::Idle, 0.0),
+            mood_faces(None, 0, AvatarState::Idle, 0.0)
         );
-        let late = mood_faces(Some(Mood::Surprised), AvatarState::Speaking, 2.0);
+        let late = mood_faces(Some(Mood::Surprised), 0, AvatarState::Speaking, 2.0);
         assert!(
             part(late, "Fcl_EYE_Surprised") < part(speaking(Mood::Surprised), "Fcl_EYE_Surprised")
         );
@@ -688,7 +1029,7 @@ mod tests {
     // mutation：沒講話也做動作 / 點頭停不下來 / 好奇跟開玩笑歪同一邊 → 紅
     #[test]
     fn gestures() {
-        let at = |m, t| gesture(Some(m), AvatarState::Speaking, t);
+        let at = |m, t| gesture(Some(m), 0, AvatarState::Speaking, t);
         assert!(at(Mood::Emphasis, 0.3).neck_x > 0.15);
         assert!(at(Mood::Emphasis, 1.0).neck_x < 0.05);
         // 手機上分得出來的那幾樣：認真低頭、重點身體往前、溫柔歪頭
@@ -698,9 +1039,34 @@ mod tests {
         assert!(at(Mood::Curious, 1.0).neck_z * at(Mood::Playful, 1.0).neck_z < 0.0);
         assert!(at(Mood::Thinking, 1.0).eye_yaw > 0.3);
         assert_eq!(
-            gesture(Some(Mood::Curious), AvatarState::Idle, 0.3),
+            gesture(Some(Mood::Curious), 0, AvatarState::Idle, 0.3),
             Gesture::default()
         );
+    }
+
+    // mutation：單眼的零件沒算進去、笑瞇眼上再疊眨一眼 → 同一隻眼超過 1 → 紅
+    #[test]
+    fn no_eye_closes_past_shut() {
+        let at = |n: &str| PARTS.iter().position(|p| *p == n).unwrap();
+        let wink = at("Fcl_EYE_Close_R");
+        for m in Mood::ALL {
+            for v in 0..VARIANTS {
+                // 習慣動作的眨一眼疊在任何一張臉上
+                for extra in [0.0, 1.0] {
+                    let mut f = mood_faces(Some(m), v, AvatarState::Speaking, 0.3);
+                    f[wink] = f[wink].max(extra);
+                    let blink = fit_lids(1.0, &mut f);
+                    for side in [&LEFT_EYE[..], &RIGHT_EYE[..]] {
+                        let shut: f64 = BOTH_EYES.iter().chain(side).map(|n| f[at(n)]).sum();
+                        assert!(
+                            shut + blink <= 1.0 + 1e-9,
+                            "{m:?}{v} {extra} {}",
+                            shut + blink
+                        );
+                    }
+                }
+            }
+        }
     }
 
     // mutation：零件或嘴型的名字打錯（模型裡叫不到、臉不會動） → 紅
@@ -709,12 +1075,52 @@ mod tests {
         // 三個 VRoid 模型臉上有的變形（用得到的那幾類）
         let vroid = "BRW_Angry BRW_Fun BRW_Joy BRW_Sorrow BRW_Surprised EYE_Angry EYE_Close \
             EYE_Fun EYE_Joy EYE_Joy_R EYE_Sorrow EYE_Spread EYE_Surprised MTH_Angry MTH_Fun \
-            MTH_Small MTH_Sorrow MTH_Surprised";
+            MTH_Small MTH_Sorrow MTH_Surprised EYE_Joy_L EYE_Close_R MTH_Joy MTH_Up MTH_Down MTH_Large";
         for p in PARTS.iter().filter(|p| **p != "relaxed") {
             let short = p.strip_prefix("Fcl_").unwrap();
             assert!(vroid.split_whitespace().any(|n| n == short), "{p}");
         }
+        // 臉上寫的每個名字都要在 PARTS：打錯或漏列不會報錯、只是不會動
+        for m in Mood::ALL {
+            for v in 0..VARIANTS {
+                for (name, _) in face(m, v) {
+                    assert!(PARTS.contains(name), "{m:?}{v} {name}");
+                }
+            }
+        }
         assert_eq!(MOUTHS.map(Mouth::preset), ["aa", "ih", "ou", "ee", "oh"]);
+    }
+
+    // mutation：變化是同一張臉、兩種語氣的某個變化撞臉 → 紅
+    #[test]
+    fn every_mood_has_distinct_variants() {
+        let look = |m, v| {
+            let s = AvatarState::Speaking;
+            (mood_faces(Some(m), v, s, 0.3), gesture(Some(m), v, s, 0.3))
+        };
+        let all: Vec<_> = Mood::ALL
+            .into_iter()
+            .flat_map(|m| (0..VARIANTS).map(move |v| (m, v)))
+            .collect();
+        for (i, &(a, va)) in all.iter().enumerate() {
+            for &(b, vb) in &all[i + 1..] {
+                assert_ne!(look(a, va), look(b, vb), "{a:?}{va} {b:?}{vb}");
+            }
+        }
+        // 反應要有看得出來的幅度：每個變化的臉至少有一個零件開到一半
+        for &(m, v) in &all {
+            assert!(look(m, v).0.iter().any(|w| *w >= 0.5), "{m:?}{v}");
+        }
+    }
+
+    // mutation：問句、驚嘆沒反應，或平常的句子也亂擠表情 → 紅
+    #[test]
+    fn plain_sentences_still_react() {
+        assert_eq!(guess_mood("你覺得呢？"), Some(Mood::Curious));
+        assert_eq!(guess_mood("注意！"), Some(Mood::Emphasis));
+        assert_eq!(guess_mood("哈哈，對啊。"), Some(Mood::Happy));
+        assert_eq!(guess_mood("這一章講三件事。"), None);
+        assert_eq!(guess_mood(""), None);
     }
 
     // 後端給的九個字都認得；多加了要改這裡和對照表
@@ -722,8 +1128,11 @@ mod tests {
     fn parses_backend_moods() {
         let words = "happy playful serious worried surprised gentle curious emphasis thinking";
         let got: Vec<_> = words.split(' ').filter_map(Mood::parse).collect();
-        assert_eq!(got, Mood::ALL);
+        assert_eq!(got, Mood::ALL[..9]);
         assert_eq!(Mood::parse("angry"), None);
+        let new = "encourage praise regret aha awkward amused";
+        let got: Vec<_> = new.split(' ').filter_map(Mood::parse).collect();
+        assert_eq!(got, Mood::ALL[9..]);
     }
 
     // mutation：講話時也看內容 / 沒內容也轉 / 方向反了 → 紅

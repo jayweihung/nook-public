@@ -11,9 +11,10 @@ use gpui_kit::{rgb, Hsla, RenderImage};
 use nook_core::api::Client;
 use nook_core::avatar_file;
 use nook_core::look::Figure;
+use nook_core::natasha::avatar_key;
 use nook_draw::avatar::file::{self as model_file, Fetch, No};
 use nook_draw::avatar::render::{Offscreen, RenderError};
-use nook_draw::avatar::{Avatar, AvatarInput, AvatarState};
+use nook_draw::avatar::{Avatar, AvatarInput, AvatarState, Mood};
 
 use crate::theme::{self, Tokens};
 
@@ -92,6 +93,8 @@ pub struct Stage {
     status: Arc<Mutex<Status>>,
     visible: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    /// 下一幀要演的反應
+    react: Arc<Mutex<Option<Mood>>>,
 }
 
 impl Drop for Stage {
@@ -118,7 +121,9 @@ impl Stage {
             status: Arc::new(Mutex::new(Status::Loading)),
             visible: Arc::new(AtomicBool::new(true)),
             stop: Arc::default(),
+            react: Arc::default(),
         };
+        let react = s.react.clone();
         let (input, frame, count, status, visible, stop) = (
             s.input.clone(),
             s.frame.clone(),
@@ -131,6 +136,7 @@ impl Stage {
             let ready = (|| {
                 let dir = model_dir().ok_or("沒有放模型的資料夾")?;
                 let name = avatar_file::file_name(tutor.as_deref());
+                let who = avatar_key(tutor.as_deref());
                 let fetch: Fetch = Arc::new(move |have| {
                     avatar_file::fetch(&api, tutor.as_deref(), have)
                         .map_err(|e| e.map_or(No::Refused, No::Lost))
@@ -139,7 +145,8 @@ impl Stage {
                     No::Refused => avatar_file::REFUSED.to_string(),
                     No::Lost(e) => e,
                 })?;
-                let avatar = Avatar::load(&bytes).map_err(|e| format!("模型讀不了：{e}"))?;
+                let mut avatar = Avatar::load(&bytes).map_err(|e| format!("模型讀不了：{e}"))?;
+                avatar.set_persona(&who);
                 let h = fine();
                 let gpu = canvas(&avatar, h).map_err(|e| format!("GPU 起不來：{e}"))?;
                 Ok::<_, String>((avatar, gpu, h))
@@ -166,6 +173,9 @@ impl Stage {
                     if let Ok(g) = canvas(&avatar, h) {
                         gpu = g;
                     }
+                }
+                if let Some(mood) = lock(&react).take() {
+                    avatar.react(mood);
                 }
                 let inp = lock(&input).clone();
                 let fps = match inp.state {
@@ -196,6 +206,11 @@ impl Stage {
 
     pub fn set(&self, f: impl FnOnce(&mut AvatarInput)) {
         f(&mut lock(&self.input));
+    }
+
+    /// 他答了題：馬上演一下，不用在講話
+    pub fn answered(&self, ok: bool) {
+        *lock(&self.react) = Some(if ok { Mood::Praise } else { Mood::Regret });
     }
 
     pub fn visible(&self, v: bool) {

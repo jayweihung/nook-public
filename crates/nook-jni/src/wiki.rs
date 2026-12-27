@@ -1040,7 +1040,8 @@ pub fn start() -> Value {
 
 /// 每 5 秒（Kotlin 排）：scroll、height 是頁的 CSS px；active 是最近 3 分鐘動過、App 在前面；seen 是看得到這頁
 /// （切走、看清單、複習卡時是 false，累計的先送）；hold 是剛接回還沒自己動過（不存位置）。`{}` 或 `{"login":true}`
-pub fn tick(scroll: f32, height: f32, active: bool, seen: bool, hold: bool) -> Value {
+/// slug 是量的那時畫面上那頁：剛換頁時量到的還是上一頁的，不能記到新的這頁
+pub fn tick(slug: &str, scroll: f32, height: f32, active: bool, seen: bool, hold: bool) -> Value {
     let got = with(|s| {
         let p = s.page.as_ref()?;
         let path = p.slug.clone();
@@ -1056,10 +1057,11 @@ pub fn tick(scroll: f32, height: f32, active: bool, seen: bool, hold: bool) -> V
             anchor: anchor_at(&s.marks, scroll, height),
             path,
         };
-        let save = (seen && !hold && s.saved.as_ref() != Some(&now)).then(|| {
-            s.saved = Some(now.clone());
-            now
-        });
+        let save =
+            (seen && !hold && now.path == slug && s.saved.as_ref() != Some(&now)).then(|| {
+                s.saved = Some(now.clone());
+                now
+            });
         Some((sent, save))
     });
     let Some((sent, save)) = got else {
@@ -1156,14 +1158,17 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_wikiStart<'l>(
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_wikiTick<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
+    slug: JString<'l>,
     scroll: jfloat,
     height: jfloat,
     active: jboolean,
     seen: jboolean,
     hold: jboolean,
 ) -> jstring {
-    call(env, |_| {
+    call(env, |env| {
+        let slug = string(env, &slug)?;
         Ok(text(tick(
+            &slug,
             scroll,
             height,
             active != 0,
@@ -1412,13 +1417,15 @@ mod tests {
         let v = start();
         assert_eq!((&v["slug"], &v["jump"]), (&json!("fin/ma"), &json!("s2")));
         // 剛接回、還沒動：不存；位置沒變也不存；5 秒一次，累計不到 30 秒不送
-        assert_eq!(tick(0., 1000., true, true, true), json!({}));
-        assert_eq!(tick(900., 1000., true, true, false), json!({}));
+        assert_eq!(tick("fin/ma", 0., 1000., true, true, true), json!({}));
+        assert_eq!(tick("fin/ma", 900., 1000., true, true, false), json!({}));
+        // 量的時候畫面上還是別頁：不記到這頁
+        assert_eq!(tick("a", 800., 1000., false, true, false), json!({}));
         // 捲回甲（頁很短，甲在八成多）：存；第 6 次（30 秒）送閱讀時間
         for _ in 0..3 {
-            tick(800., 1000., true, true, false);
+            tick("fin/ma", 800., 1000., true, true, false);
         }
-        tick(800., 1000., true, true, false);
+        tick("fin/ma", 800., 1000., true, true, false);
         let reqs = h.join().unwrap();
         assert!(
             reqs[0].starts_with("GET /knowledge/wiki/progress"),
@@ -1437,7 +1444,7 @@ mod tests {
             "{reqs:?}"
         );
         crate::set_token("http://127.0.0.1:9", None).unwrap();
-        assert_eq!(tick(0., 1000., true, false, false), json!({})); // 登出：沒有頁，不連網
+        assert_eq!(tick("fin/ma", 0., 1000., true, false, false), json!({})); // 登出：沒有頁，不連網
     }
 
     #[test]

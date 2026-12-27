@@ -2,13 +2,17 @@
 
 use std::sync::Arc;
 
-use gpui_kit::{div, img, prelude::*, AnyElement, App, Global, Image, KeyDownEvent, ObjectFit};
+use gpui_kit::{
+    div, img, prelude::*, rgb, AnyElement, App, Global, Image, KeyDownEvent, ObjectFit,
+};
+use nook_core::look::CHALKBOARD;
 
 use crate::theme::px;
+use crate::ui::CARD_R;
 
-/// 正在放大看的那張；None 是沒開
+/// 正在放大看的那張；None 是沒開。true：粉筆色、沒有底的圖，墊黑板那塊深色才看得清楚
 #[derive(Default)]
-pub(crate) struct BigFig(pub(crate) Option<Arc<Image>>);
+pub(crate) struct BigFig(pub(crate) Option<Arc<Image>>, pub(crate) bool);
 
 impl Global for BigFig {}
 
@@ -16,7 +20,7 @@ impl Global for BigFig {}
 pub(crate) fn key(ev: &KeyDownEvent, cx: &mut App) -> bool {
     let open = ev.keystroke.key == "escape" && shown(cx).is_some();
     if open {
-        cx.set_global(BigFig(None));
+        cx.set_global(BigFig::default());
     }
     open
 }
@@ -27,17 +31,25 @@ fn shown(cx: &App) -> Option<Arc<Image>> {
 
 pub(crate) fn view(cx: &App) -> Option<AnyElement> {
     let fig = shown(cx)?;
+    let chalk = cx.global::<BigFig>().1;
     Some(
         div()
             .id("big-fig")
             .absolute()
             .inset_0()
             .occlude()
-            .p(px(24.))
             .bg(gpui_kit::black().opacity(0.6))
             .cursor_pointer()
-            .on_click(|_, _, cx| cx.set_global(BigFig(None)))
-            .child(img(fig).size_full().object_fit(ObjectFit::Contain))
+            .on_click(|_, _, cx| cx.set_global(BigFig::default()))
+            .when(chalk, |d| {
+                let back = div().absolute().inset(px(24.));
+                d.child(back.bg(rgb(CHALKBOARD)).rounded(px(CARD_R)))
+            })
+            // 外面這層先定好多大：直接放的話 gpui 照圖的寬算高，直的圖（書頁）下半截會跑出畫面
+            .child(
+                (div().absolute().inset(px(if chalk { 40. } else { 24. })))
+                    .child((img(fig).absolute().size_full()).object_fit(ObjectFit::Contain)),
+            )
             .into_any_element(),
     )
 }

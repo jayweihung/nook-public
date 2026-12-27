@@ -486,6 +486,9 @@ pub struct Line {
         deserialize_with = "crate::api::lenient"
     )]
     pub pictures: Vec<Picture>,
+    /// 她這則畫的、從書或 Wiki 拿的那張圖（#778），畫在字的下面
+    #[serde(default, deserialize_with = "crate::hand::drawn")]
+    pub figure: Option<crate::lesson::Figure>,
 }
 
 impl crate::thread::Row for Line {
@@ -569,6 +572,9 @@ pub struct Live {
     /// 這份是第幾版：帶著它再問，後端等到有新的才回（[`crate::typing::hold`]）；不會等的後端沒有
     #[serde(default)]
     pub rev: Option<String>,
+    /// 寫到這裡的圖（#778）：畫完整了才有，後面的字接著長
+    #[serde(default, deserialize_with = "crate::hand::drawn")]
+    pub figure: Option<crate::lesson::Figure>,
 }
 
 /// 後端寫好的一句（「暫停中，約…恢復」），照著顯示；reason、until 畫面用不到不收
@@ -890,6 +896,17 @@ fn no_voice(mut resp: Response<Body>) -> Result<Response<Body>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn 邊寫邊送的圖_沒有這欄和null都是沒圖() {
+        let live = |s: &str| serde_json::from_str::<Live>(s).unwrap().figure;
+        assert_eq!(live(r#"{"status":"running","partial":"在"}"#), None);
+        assert_eq!(live(r#"{"status":"running","figure":null}"#), None);
+        let wiki = r#"{"status":"running","figure":{"tool":"wiki","svg":"<svg viewBox=\"0 0 4 3\"></svg>","link":"wiki:a"}}"#;
+        assert!(live(wiki).unwrap().shown());
+        let line = r#"{"id":1,"from":"manager.chief","body":"字"}"#;
+        assert_eq!(serde_json::from_str::<Line>(line).unwrap().figure, None);
+    }
+
     /// 她連著回的幾則後端接成一則：找第二則的 id 也找得到這則（#1211 到對話裡看前後）
     #[test]
     fn 接成一則的_其他_id_也找得到() {
@@ -1177,6 +1194,7 @@ mod tests {
             sources: Vec::new(),
             moods: Vec::new(),
             pictures: Vec::new(),
+            figure: None,
         };
         assert!(no_reply(&[l("jay")], ""));
         assert!(no_reply(&[], " "));

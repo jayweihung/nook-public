@@ -46,7 +46,7 @@ pub(crate) struct Sim {
     fetching: Option<String>,
     /// `fetching` 是在等 Yosys 合成（可能好幾十秒），不是下載
     synthing: bool,
-    /// `fetching` 是開著哪個檔時按的：換到別的檔，分頁列就不寫「準備中」
+    /// `fetching`、`follow` 是開著哪個檔時按的：換到別的檔，分頁列就不寫「準備中」「在跑」
     fetch_at: Option<PathBuf>,
     /// `note` 是開著哪個檔時寫的：換了檔，分頁列就不再寫它
     note_at: Option<PathBuf>,
@@ -54,6 +54,8 @@ pub(crate) struct Sim {
     pub(super) starting: bool,
     /// 這次在這裡送的那筆：跑完自動打開波形、失敗自動展開 log
     follow: Option<String>,
+    /// 按跑模擬時在同一個檔的哪個分頁：換去說明、改數值、動手題，跑完就不帶他離開
+    follow_tab: Option<super::tabs::Tab>,
     /// 歷史全部列出（不然只列最近幾筆）
     more: bool,
     pub(super) note: Option<SharedString>,
@@ -262,8 +264,10 @@ impl Root {
         if self.chip.sim.starting {
             return;
         }
+        self.last_step();
         self.chip.sim.starting = true;
-        self.chip.sim.note = None;
+        self.chip.sim.fetch_at = self.chip.cur.as_ref().map(|d| d.path().to_owned());
+        self.chip.sim.follow_tab = Some(self.chip_tab_now());
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (a, n) = (api.clone(), name.clone());
@@ -290,7 +294,7 @@ impl Root {
                         s.log = None;
                         r.sim_log(id, cx);
                     }
-                    Err(e) => s.note = Some(eda::error_text(&e).into()),
+                    Err(e) => r.sim_note(eda::error_text(&e), cx),
                 }
                 cx.notify();
             });
@@ -298,7 +302,8 @@ impl Root {
         .detach();
     }
 
-    /// 這裡送的那筆結束了：完成就打開波形（合成就展開看元件統計），沒跑成就展開 log；之後不再管它
+    /// 這裡送的那筆結束了：還停在按的那個檔、那個分頁就打開波形（合成就展開看元件統計），沒跑成就展開 log；之後不再管它。
+    /// 中間換到別的檔（或正在打開別的）：只更新左欄的紀錄，不蓋掉他正在看的
     fn sim_follow(&mut self, cx: &mut Context<Self>) {
         let s = &self.chip.sim;
         let Some(run) = (s.follow.as_ref())
@@ -308,12 +313,17 @@ impl Root {
         else {
             return;
         };
+        let free = s.fetch_at.as_deref() == self.chip.cur.as_ref().map(|d| d.path())
+            && s.follow_tab == Some(self.chip_tab_now())
+            && s.fetching.is_none()
+            && self.chip.ex.fetching.is_none()
+            && !self.chip.loading;
         self.chip.sim.follow = None;
-        if run.wave().is_some() && self.chip.sim.fetching.is_none() && !self.chip.loading {
+        if run.wave().is_some() && free {
             self.sim_wave(run, cx);
-        } else if run.scope() && self.chip.sim.fetching.is_none() && !self.chip.loading {
+        } else if run.scope() && free {
             self.sim_scope(run, cx);
-        } else if run.netlist() && self.chip.sim.fetching.is_none() && !self.chip.loading {
+        } else if run.netlist() && free {
             self.sim_sch(run.design.clone(), Some(run), cx);
         } else if (run.broken() || run.flow == "yosys") && self.chip.sim.log.is_none() {
             self.sim_log(run.id, cx);
@@ -1044,6 +1054,18 @@ impl Root {
         .detach();
     }
 
+    /// 他按了另一步（換分頁、電路圖、跑模擬）：前一步還在路上的、沒弄成的都收掉，只算最後按的
+    pub(super) fn last_step(&mut self) {
+        self.give_up("ex-open");
+        self.give_up("sim-open");
+        self.chip.ex.fetching = None;
+        self.chip.ex.bad = None;
+        let s = &mut self.chip.sim;
+        s.fetching = None;
+        s.fetch_at = None;
+        s.note = None;
+    }
+
     /// 開著檔的時候左欄看不到：分頁列右邊寫模擬機正在做什麼、哪裡沒成（true）
     pub(super) fn sim_doing(&self) -> Option<(SharedString, bool)> {
         let s = &self.chip.sim;
@@ -1052,8 +1074,19 @@ impl Root {
         if let Some(e) = s.note.as_ref().filter(|_| s.note_at.as_deref() == cur) {
             return Some((e.clone(), true));
         }
-        (s.fetching.as_ref()).filter(|_| s.fetch_at.as_deref() == cur)?;
-        let doing = if s.synthing {
+        if s.fetch_at.as_deref() != cur {
+            return None;
+        }
+        let doing = if s.fetching.is_none() {
+            if !s.starting && s.follow.is_none() {
+                return None;
+            }
+            if s.follow_tab == Some(self.chip_tab_now()) {
+                "在跑，好了會自己打開…"
+            } else {
+                "在跑，好了在左邊的紀錄打開"
+            }
+        } else if s.synthing {
             "準備電路圖，沒合成過的要等幾秒…"
         } else {
             "下載中…"
@@ -1075,6 +1108,10 @@ impl Root {
         }
         if self.chip.sim.pick.as_deref() != Some(design.as_str()) {
             self.sim_pick(design.clone(), cx);
+        }
+        // 有給哪一筆的也可能是跑完自己開的，不是他按的
+        if run.is_none() {
+            self.last_step();
         }
         let s = &mut self.chip.sim;
         s.fetching = Some(run.as_ref().map_or(&design, |r| &r.id).clone());

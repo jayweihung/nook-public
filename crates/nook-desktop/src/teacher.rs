@@ -58,6 +58,13 @@ impl Root {
             && !failed
     }
 
+    /// 他答了題：老師替他高興或可惜一下，沒在講話也演
+    pub(crate) fn teacher_react(&self, ok: bool) {
+        if let Some(x) = &self.classroom.teacher {
+            x.stage.answered(ok);
+        }
+    }
+
     /// 老師剛念的兩句（一直聊：聽到的是老師自己就不要）
     pub(crate) fn teacher_words(&self) -> String {
         let Some(s) = self.classroom.seat.as_ref() else {

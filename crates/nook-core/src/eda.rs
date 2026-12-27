@@ -768,13 +768,7 @@ impl Example {
             .iter()
             .map(|&(key, label, exts)| {
                 let info = self.steps.get(key);
-                let hits: Vec<usize> = (self.files.iter().enumerate())
-                    .filter(|(_, f)| match info {
-                        Some(s) => s.state != "skip" && s.files.contains(&f.name),
-                        None => exts.contains(&ext(&f.name).as_str()),
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
+                let hits = self.step_files(key, exts);
                 // 沒 open 的：不是 testbench 的先，再照這步副檔名的順序（模型先 .cpp，不先挑它的 _model.vcd）
                 let rank = |i: usize| {
                     let n = &self.files[i].name;
@@ -807,6 +801,39 @@ impl Example {
                     run,
                     why,
                 }
+            })
+            .collect()
+    }
+
+    /// 這一步的檔：後端有分就照它，沒分照副檔名
+    fn step_files(&self, key: &str, exts: &[&str]) -> Vec<usize> {
+        let info = self.steps.get(key);
+        (self.files.iter().enumerate())
+            .filter(|(_, f)| match info {
+                Some(s) => s.state != "skip" && s.files.contains(&f.name),
+                None => exts.contains(&ext(&f.name).as_str()),
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// 跟 `file` 同一步的檔（六站的版圖、三種大小的元件、程式和它的測試台）：第幾個檔、畫面上的名字、是不是它。
+    /// 只有一個檔就給空的，不用選。版圖照流程先後排，其他照後端給的
+    pub fn beside(&self, file: &str) -> Vec<(usize, String, bool)> {
+        let all = (STEPS.iter())
+            .map(|(k, _, x)| self.step_files(k, x))
+            .find(|v| v.iter().any(|&i| self.files[i].name == file));
+        let mut all = all.filter(|v| v.len() > 1).unwrap_or_default();
+        all.sort_by_key(|&i| crate::flow::stage_of(&self.files[i].name).map_or(0, |s| s.0));
+        (all.into_iter())
+            .map(|i| {
+                let n = &self.files[i].name;
+                let label = match crate::flow::stage_of(n) {
+                    Some((_, l)) => l.to_owned(),
+                    // sky130_fd_sc_hd__inv_1.gds：前面那段是元件庫，每個都一樣
+                    None => n.rsplit_once("__").map_or(n.as_str(), |x| x.1).to_owned(),
+                };
+                (i, label, n == file)
             })
             .collect()
     }
@@ -2653,6 +2680,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.steps()[0].file, Some(1));
+    }
+
+    #[test]
+    fn 同一步的其他檔都選得到() {
+        let x: Example = serde_json::from_str(
+            r#"{"id":"f","files":[{"name":"fifo.v"},{"name":"fifo_tb.v"},{"name":"fifo_tb.vcd"},
+                  {"name":"stage-signoff.gds"},{"name":"stage-power.gds"},{"name":"stage-floorplan.gds"}],
+                "steps":{"rtl":{"state":"ok","files":["fifo.v","fifo_tb.v"]},"wave":{"state":"ok","files":["fifo_tb.vcd"]},
+                         "layout":{"state":"ok","files":["stage-signoff.gds","stage-power.gds","stage-floorplan.gds"]}}}"#,
+        )
+        .unwrap();
+        let of = |x: &Example, f: &str| -> Vec<(usize, String)> {
+            (x.beside(f).into_iter())
+                .map(|(i, l, on)| (i, if on { format!("[{l}]") } else { l }))
+                .collect()
+        };
+        let named = |v: &[(usize, &str)]| -> Vec<(usize, String)> {
+            v.iter().map(|(i, l)| (*i, l.to_string())).collect()
+        };
+        // 版圖照流程排，寫站名；程式和測試台寫檔名
+        assert_eq!(
+            of(&x, "stage-power.gds"),
+            named(&[(5, "版面"), (4, "[電源網]"), (3, "簽核")])
+        );
+        assert_eq!(
+            of(&x, "fifo_tb.v"),
+            named(&[(0, "fifo.v"), (1, "[fifo_tb.v]")])
+        );
+        // 只有一個檔的、不是它的檔：不用選
+        assert!(x.beside("fifo_tb.vcd").is_empty() && x.beside("netlist.json").is_empty());
+        // 元件庫的三種大小：前面一樣的那段不寫；後端沒分的照副檔名
+        let c = ex_files(&["sky130_fd_sc_hd__a21o_1.gds", "sky130_fd_sc_hd__a21o_4.gds"]);
+        assert_eq!(
+            of(&c, "sky130_fd_sc_hd__a21o_4.gds"),
+            named(&[(0, "a21o_1.gds"), (1, "[a21o_4.gds]")])
+        );
     }
 
     #[test]

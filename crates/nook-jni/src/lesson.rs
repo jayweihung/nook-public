@@ -5,6 +5,7 @@
 //! 換帳號：開課那刻的連線跟著這一堂走（寫入只用它），登出、換金鑰就整堂丟掉，所以還沒送的不會寫到新帳號。
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -16,9 +17,10 @@ use nook_core::cache::BookKind;
 use nook_core::hand::{self, Hand};
 use nook_core::lesson::{
     end_words, lecture_lines, lecture_marks, line_ms, seg_of, segments, skill_words, streak_parts,
-    tpe_day, with_today, Answer, Prop, SelfGrade, Slide,
+    tpe_day, with_today, Answer, Figure, Prop, SelfGrade, Slide,
 };
 use nook_core::seat::{self, Seat};
+use nook_core::spot;
 use resvg::{tiny_skia, usvg};
 use serde_json::{json, Value};
 
@@ -221,17 +223,22 @@ impl Sitting {
         let asks: Vec<Value> = (h.asks.iter())
             .map(|a| {
                 let running = a.running();
-                json!({
+                let x = json!({
                     "q": a.question, "quote": a.quote, "words": a.words(now), "sources": a.sources, "running": running, "waiting": a.waiting(), "forward": a.forward_line(),
                     // 沒答上來、不盯了：字淡一點
                     "dim": a.error.is_some() || (!running && a.answer.is_none()),
-                    // 老師畫的圖：有就拿 id 叫 [`hand_figure`]；畫不出來寫 figLine
-                    "id": a.id, "fig": a.figure.as_ref().is_some_and(|f| f.svg.is_some()), "figLine": a.figure_line(),
-                })
+                    // 老師畫的圖：有就拿 key 叫 [`hand_figure`]；畫不出來寫 figLine
+                    "id": a.id, "figLine": a.figure_line(),
+                });
+                with_fig(x, a.figure.as_ref())
             })
             .collect();
         // 最新答完的那題有延伸問題：點了直接問
-        let follow = h.asks.last().map(|a| a.follow()).unwrap_or_default();
+        let mut follow = h.asks.last().map(|a| a.follow()).unwrap_or_default();
+        // 後面接每張都有的那幾句；老師在答時收起來
+        if !h.asking && !h.queued() && !h.asks.last().is_some_and(|a| a.running()) {
+            follow.extend(hand::starters(&self.seat).iter().map(|s| s.to_string()));
+        }
         let key = hand::slide_key(self.seat.lesson_id(), slide);
         v["hand"] = json!({
             "asks": asks, "follow": follow, // 排著的下一題還沒送出去也算在答
@@ -713,13 +720,59 @@ fn depth(n: usize) -> Option<Vec<u8>> {
     paint(no, &url)
 }
 
-/// 舉手那題（id）的回答裡老師畫的圖，同 [`figure`]
-pub fn hand_figure(id: i64, w: u32, h: u32) -> Option<Vec<u8>> {
-    let svg = (lock(&SEAT).as_ref()).and_then(|s| {
-        let a = s.hand.asks.iter().find(|a| a.id == id)?;
-        a.figure.as_ref()?.svg.clone()
-    })?;
-    draw(&svg, w, h)
+/// 舉手那幾題的回答裡 key（[`fig_key`]）那張圖，同 [`answer_pic`]
+pub fn hand_figure(key: i64, w: u32, h: u32) -> Option<Vec<u8>> {
+    let (no, f) = {
+        let g = lock(&SEAT);
+        let s = g.as_ref()?;
+        let mut figs = s.hand.asks.iter().filter_map(|a| a.figure.as_ref());
+        (s.no, figs.find(|f| fig_key(f) == key)?.clone())
+    };
+    answer_pic(&f, w, h, |url| kept(no, url, |api| original(api, url)))
+}
+
+/// 哪一張圖：邊寫邊送時同一則會換成第二張，寫完存好又換一個 id，所以照圖的內容認
+pub(crate) fn fig_key(f: &Figure) -> i64 {
+    let mut h = std::hash::DefaultHasher::new();
+    (&f.svg, &f.url).hash(&mut h);
+    h.finish() as i64
+}
+
+/// 回答裡的圖給畫面的那幾欄，老師和 Natasha 同一份：`"fig"`，有圖才有 `"key"` 拿圖用的、`"what"` 圖說、`"link"` 點圖說去哪（App 認得的才給）、
+/// `"paint"` 是自己有淺色底的（書的原圖、結構圖）；其他的是粉筆色、底透明，要墊黑板色
+pub(crate) fn with_fig(mut x: Value, f: Option<&Figure>) -> Value {
+    let f = f.filter(|f| f.shown());
+    x["fig"] = json!(f.is_some());
+    if let Some(f) = f {
+        x["key"] = json!(fig_key(f));
+        x["what"] = json!(f.what);
+        x["link"] = json!(f.link.as_ref().filter(|l| spot::parse(l).is_some()));
+        x["paint"] = json!(match f.svg {
+            Some(_) => f.tool == "diagram",
+            None => f.tool != "wiki",
+        });
+    }
+    x
+}
+
+/// 回答裡的一張圖（要畫、要連網，不要在 UI 執行緒叫），老師和 Natasha 同一支：svg 畫進 w×h 像素；
+/// 只有網址的用 `get` 拿原檔。空的是沒有這張、畫不出來，None 是這次拿不到（再拿也許就有）
+pub(crate) fn answer_pic(
+    f: &Figure,
+    w: u32,
+    h: u32,
+    get: impl FnOnce(&str) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    match (&f.svg, &f.url) {
+        (Some(svg), _) => Some(draw(svg, w, h).unwrap_or_default()),
+        (None, Some(url)) => get(url),
+        (None, None) => Some(vec![]),
+    }
+}
+
+/// [`answer_pic`] 的原檔：後端說沒有那張是空的，連不上、還在切是 None
+pub(crate) fn original(api: &Client, url: &str) -> Option<Vec<u8>> {
+    api.answer_figure(url).ok().map(Option::unwrap_or_default)
 }
 
 fn draw(svg: &str, w: u32, h: u32) -> Option<Vec<u8>> {
@@ -873,13 +926,13 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonDepth<'l>(
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonHandFigure<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
-    id: jlong,
+    key: jlong,
     w: jint,
     h: jint,
 ) -> jbyteArray {
     guard(&mut env, std::ptr::null_mut(), |env| {
         let u = |x: jint| u32::try_from(x).unwrap_or(0);
-        Ok(match hand_figure(id, u(w), u(h)) {
+        Ok(match hand_figure(key, u(w), u(h)) {
             Some(b) => env.byte_array_from_slice(&b)?.into_raw(),
             None => std::ptr::null_mut(),
         })
@@ -958,8 +1011,10 @@ mod tests {
                 } else if line.contains("/asks?") {
                     (
                         "200 OK",
-                        r#"{"asks":[{"id":3,"question":"舊的","answer":"舊答"}]}"#.into(),
+                        r#"{"asks":[{"id":3,"question":"舊的","answer":"舊答","figure":{"tool":"book","url":"/api/knowledge/document/1/figure?n=7","what":"正反器｜《書》第 5 頁","link":"book:1#p=5"}}]}"#.into(),
                     )
+                } else if line.contains("/figure?n=7") {
+                    ("200 OK", "GIF89a".into())
                 } else if line.contains("/lesson") {
                     ("200 OK", LESSON.into())
                 } else {
@@ -1109,11 +1164,17 @@ mod tests {
             (&json!(0), &Value::Null)
         );
         let v = hand();
+        let key = |v: &Value, i: usize| v["hand"]["asks"][i]["key"].as_i64().unwrap();
         assert_eq!(v["handSay"], json!([]), "以前答過的不念");
         assert_eq!(
             v["hand"]["asks"],
             json!([{"q": "舊的", "quote": null, "words": "舊答", "sources": [], "running": false, "waiting": false, "dim": false, "forward": null,
-                "id": 3, "fig": false, "figLine": null}])
+                "id": 3, "fig": true, "key": key(&v, 0), "figLine": null, "what": "正反器｜《書》第 5 頁", "link": "book:1#p=5", "paint": true}])
+        );
+        assert_eq!(
+            hand_figure(key(&v, 0), 40, 40).unwrap(),
+            b"GIF89a",
+            "書的圖拿原檔"
         );
         assert_eq!(
             (&v["hand"]["lost"], &v["handIn"]),
@@ -1150,9 +1211,13 @@ mod tests {
         assert_eq!(grown["hand"]["asks"][1]["words"], "因為熱");
         assert_eq!(v["hand"]["asks"][1]["forward"], "轉給韓文老師：問的是助詞");
         assert_eq!(v["hand"]["asks"][1]["fig"], true);
-        assert!(hand_figure(5, 40, 40).unwrap().starts_with(b"\x89PNG"));
-        assert!(hand_figure(3, 40, 40).is_none(), "那題沒有圖");
-        assert_eq!(v["hand"]["follow"], json!(["那冷呢"]));
+        assert!(hand_figure(key(&v, 1), 40, 40)
+            .unwrap()
+            .starts_with(b"\x89PNG"));
+        assert!(hand_figure(9, 40, 40).is_none(), "沒有那張");
+        // 延伸問題後面接每張都有的那幾句
+        let more = v["hand"]["follow"].as_array().unwrap();
+        assert_eq!((more.len(), &more[0]), (4, &json!("那冷呢")));
         assert_eq!(v["handSay"], json!(["因為熱"]), "剛答完的念");
         assert_eq!(v["handFeels"], json!(["happy"]));
         assert_eq!(v["handFirst"], true);

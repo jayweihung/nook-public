@@ -110,6 +110,16 @@ pub fn thumb(bytes: &[u8]) -> Option<Thumb> {
     small(&decode(bytes)?.0)
 }
 
+/// 後端給的圖，照原本的大小（回答裡書的圖，放大要看得清楚）
+pub fn whole(bytes: Vec<u8>) -> Option<Thumb> {
+    let (w, h) = open(&bytes)?.0.dimensions();
+    Some(Thumb {
+        image: crate::library::cover(bytes)?,
+        w: w as f32,
+        h: h as f32,
+    })
+}
+
 /// 只讀檔頭：解開後太大的在這裡就擋掉
 fn open(bytes: &[u8]) -> Option<(impl ImageDecoder + '_, Kind)> {
     let r = ImageReader::new(Cursor::new(bytes))

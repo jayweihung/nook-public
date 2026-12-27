@@ -965,6 +965,12 @@ fn view_of(g: &mut Chip) -> Value {
         "credit": ex.map(|e| { let c = e.credit(); json!({ "line": c.line(), "url": c.url }) }),
         "files": ex.map(|e| e.files.iter().map(|f| json!({ "name": f.name, "kind": kind_of(&f.name) })).collect::<Vec<_>>()),
         "steps": ex.map(steps_json),
+        // 同一步不只一個檔（六站的版圖、程式和測試台）：五步底下再一排
+        "beside": ex.map(|e| {
+            (e.beside(&name).into_iter())
+                .map(|(file, label, on)| json!({ "file": file, "label": label, "on": on }))
+                .collect::<Vec<_>>()
+        }),
         "labs": ex.is_some_and(|e| Drill::new(e, None).is_some()),
         "drill": ex.map(|e| journey::drill_view(&e.id, &name)),
         "sweep": sweep::json(g.sweep.as_ref(), d, ex),

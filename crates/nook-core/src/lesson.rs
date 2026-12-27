@@ -227,6 +227,39 @@ pub struct Figure {
     pub depth: Option<String>,
     #[serde(default)]
     pub what: Option<String>,
+    /// 回答裡的圖從哪來：`book:12#p=153`、`wiki:<slug>`（[`crate::spot`]），點圖說就去那裡
+    #[serde(default)]
+    pub link: Option<String>,
+}
+
+impl Figure {
+    /// 回答裡這張 App 看得到：自己畫得出來，或是拿得到原圖
+    pub fn shown(&self) -> bool {
+        self.svg.is_some() || self.url.as_deref().is_some_and(|u| answer_url(u).is_some())
+    }
+}
+
+/// 回答裡的原圖只從這兩種網址拿：`/static/…`、自己書裡的一張圖或一頁
+/// `/api/knowledge/document/<id>/figure?n=|page=`（知道頁碼時是 `n=…&page=…`；
+/// 前面的 `/api` 後端可能不寫）。true：要登入
+fn answer_url(url: &str) -> Option<bool> {
+    let num = |s: &str| (1..=9).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    if url.starts_with("/static/") {
+        return Some(false);
+    }
+    let (id, q) = (url.strip_prefix("/api").unwrap_or(url))
+        .strip_prefix("/knowledge/document/")?
+        .split_once("/figure?")?;
+    let ok = match q.split_once('&') {
+        Some((n, page)) => {
+            n.strip_prefix("n=").is_some_and(num) && page.strip_prefix("page=").is_some_and(num)
+        }
+        None => q
+            .strip_prefix("n=")
+            .or_else(|| q.strip_prefix("page="))
+            .is_some_and(num),
+    };
+    (num(id) && ok).then_some(true)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1238,6 +1271,8 @@ pub fn skill_words(e: &LessonEnd) -> Vec<(String, bool)> {
 
 /// 黑板上的圖最多多大（後端出處頁的 svg）
 const MAX_FIGURE_BYTES: u64 = 2 * 1024 * 1024;
+/// 書裡的一張圖、一整頁
+const MAX_BOOK_FIGURE_BYTES: u64 = 8 * 1024 * 1024;
 /// 立體模型：跟後端收檔、nook_draw::avatar::prop 讀檔的上限同一組
 const MAX_PROP_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -1395,6 +1430,35 @@ impl Client {
     /// 黑板上畫好的點陣圖（[`Figure::url`]）：只拿自己後端的 `/static/…`，不帶金鑰
     pub fn lesson_paint(&self, url: &str) -> Result<Vec<u8>> {
         self.own_static(url, MAX_FIGURE_BYTES)
+    }
+
+    /// 回答裡的原圖（[`Figure::url`]）。書的圖後端要當場切：還沒好（503）等一下再拿，最多三次；
+    /// 沒有那張、不是圖檔是 None
+    pub fn answer_figure(&self, url: &str) -> Result<Option<Vec<u8>>> {
+        let mut left = 3;
+        let got = loop {
+            left -= 1;
+            let got = match answer_url(url) {
+                None => return Err(ApiError::Insecure),
+                Some(false) => self.lesson_paint(url),
+                // 後端寫的是它自己的路徑；對外的站上 /knowledge 直接在最上層，沒有 /api
+                Some(true) => self
+                    .get(url.strip_prefix("/api").unwrap_or(url), &[])
+                    .and_then(|resp| {
+                        let mut out = Vec::new();
+                        copy_limited(resp, &mut out, MAX_BOOK_FIGURE_BYTES)?;
+                        Ok(out)
+                    }),
+            };
+            match got {
+                Err(ApiError::Http(503)) if left > 0 => {
+                    std::thread::sleep(std::time::Duration::from_secs(2))
+                }
+                Err(ApiError::Http(404)) => return Ok(None),
+                got => break got?,
+            }
+        };
+        Ok(crate::picture::raster(&got).then_some(got))
     }
 
     /// 立體模型（[`Prop::url`]）：跟 [`Client::lesson_paint`] 一樣只拿自己後端的，只是檔大一點
@@ -1593,11 +1657,48 @@ mod tests {
     }
 
     #[test]
+    fn 書裡的圖_後端給的網址去掉_api_再拿_要帶金鑰() {
+        use crate::api::tests::{client, reply, serve_many};
+        let (base, h) = serve_many(vec![reply("200 OK", "", b"\x89PNG\r\n\x1a\n0000")]);
+        let got = client(&base).answer_figure("/api/knowledge/document/7/figure?page=153");
+        assert!(got.unwrap().is_some());
+        let sent = h.join().unwrap().remove(0).to_lowercase();
+        assert!(
+            sent.starts_with("get /knowledge/document/7/figure?page=153 "),
+            "{sent}"
+        );
+        assert!(sent.contains("authorization"), "{sent}");
+    }
+
+    #[test]
     fn 畫好的圖只跟自己的後端拿_不帶金鑰() {
         use crate::api::tests::{client, reply, serve_many};
         let (base, h) = serve_many(vec![reply("200 OK", "", b"RIFF")]);
         let c = client(&base);
         assert_eq!(c.lesson_paint("/static/a.webp").unwrap(), b"RIFF");
+        for bad in [
+            "https://x.example/a.png",
+            "/api/knowledge/document/7",
+            "/api/api/knowledge/document/7/figure?n=1",
+            "/knowledge/document/7/file?n=1",
+            "/api/knowledge/document/../auth/figure?n=1",
+            "/api/knowledge/document/7/figure?n=1&x=2",
+            "/api/knowledge/document/7/figure?page=",
+            "/api/knowledge/document/7/figure?n=1&page=",
+            "/api/knowledge/document/7/figure?n=1&page=2&x=3",
+            "/api/knowledge/document/7/figure?page=2&page=2",
+        ] {
+            assert_eq!(answer_url(bad), None, "{bad}");
+        }
+        for (ok, login) in [
+            ("/static/a.png", false),
+            ("/api/knowledge/document/7/figure?n=5042", true),
+            ("/api/knowledge/document/7/figure?page=153", true),
+            ("/api/knowledge/document/7/figure?n=5042&page=153", true),
+            ("/knowledge/document/7/figure?n=5042&page=153", true),
+        ] {
+            assert_eq!(answer_url(ok), Some(login));
+        }
         for bad in ["https://x.example/a.webp", "//x.example/a", "/api/a", ""] {
             assert!(
                 matches!(c.lesson_paint(bad), Err(ApiError::Insecure)),

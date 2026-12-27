@@ -64,8 +64,11 @@ internal const val TYPE_MS = 50L
 /** 旁邊那欄 Natasha 的寬；螢幕至少這麼寬，她才放得到每一頁旁邊（這頁還留 360，跟一支手機一樣寬） */
 internal const val NAT_W = 360
 internal const val DOCK_MIN = 720
-/** Natasha 浮在那頁下面時佔多高 */
-internal const val SHEET = .56f
+/** Natasha 浮在那頁下面時佔多高：先給七成放得下圖，他拉過就照他的（[NookActivity.natTall]）；正在看影片時留一半給影片 */
+internal const val SHEET = .72f
+internal const val SHEET_VIDEO = .56f
+internal const val SHEET_MIN = .5f
+internal const val SHEET_MAX = .94f
 
 internal fun NookActivity.icon(res: Int, c: Int, size: Int = 20) = ImageView(this).apply {
     setImageResource(res); imageTintList = ColorStateList.valueOf(c)
@@ -211,10 +214,14 @@ internal fun NookActivity.keepPage(key: String, vararg views: View) = scrollPage
 /** 網頁型的頁：頁首蓋在最上面，跟著網頁捲走。網頁自己上面要空出 headCss 這麼高。Natasha 浮著時只到她上面，頁尾才捲得出來 */
 internal fun NookActivity.webPage(w: WebView, head: View) = object : FrameLayout(this) {
     override fun onMeasure(w: Int, h: Int) {
-        setPadding(0, 0, 0, if (natSheet) (View.MeasureSpec.getSize(h) * SHEET).toInt() else 0)
+        setPadding(0, 0, 0, if (natSheet) (View.MeasureSpec.getSize(h) * natTall).toInt() else 0)
         super.onMeasure(w, h)
     }
+    // 頁首照自己的高度排、超出的跟著捲：Natasha 拉高、只剩一小截時才不會把裡面的按鈕壓扁
+    override fun measureChildWithMargins(v: View, w: Int, usedW: Int, h: Int, usedH: Int) =
+        super.measureChildWithMargins(v, w, usedW, if (v === head) View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED) else h, usedH)
 }.apply {
+    natUnder = this
     (w.parent as? ViewGroup)?.removeView(w)
     addView(w, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
     head.setBackgroundColor(col(R.color.bg))

@@ -55,7 +55,12 @@ fn open(path: &str, w: i32, h: i32) -> Value {
                 Err(e) => return fail(format!("讀不到模型檔：{e}")),
             };
             match Avatar::load(&bytes) {
-                Ok(a) => a,
+                Ok(mut a) => {
+                    // 檔名就是人物 id（tutor.math.vrm）：個性照它
+                    let id = std::path::Path::new(path).file_stem();
+                    a.set_persona(&id.unwrap_or_default().to_string_lossy());
+                    a
+                }
                 Err(e) => return fail(format!("模型讀不進來：{e}")),
             }
         }
@@ -204,6 +209,22 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_avatarDraw<'l>(
                 Ok(JNI_FALSE)
             }
         }
+    })
+}
+
+/// 馬上演一下（praise、regret…），不用在講話；不認得的字、還沒開人物就不做
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_avatarReact<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    mood: JString<'l>,
+) {
+    guard(&mut env, (), |env| {
+        let mood = Mood::parse(&string(env, &mood)?);
+        if let (Some(m), Some(l)) = (mood, av().as_mut()) {
+            l.avatar.react(m);
+        }
+        Ok(())
     })
 }
 

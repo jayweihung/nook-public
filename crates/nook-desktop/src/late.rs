@@ -58,6 +58,11 @@ impl Root {
         n
     }
 
+    /// 不等了：還在路上的那次回來也丟掉
+    pub(crate) fn give_up(&mut self, key: &'static str) {
+        self.waits.start(key);
+    }
+
     /// 還是最後一次的：不是就丟掉
     pub(crate) fn newest(&self, key: &str, n: u64) -> bool {
         self.waits.newest(key, n)

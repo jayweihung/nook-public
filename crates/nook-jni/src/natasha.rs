@@ -1,37 +1,34 @@
 //! Natasha（第 5 步，Android）：跟桌面同一批 /knowledge/agents API、同一份切句（nook_core::natasha）。
 //! context 的書（哪本、哪頁、選的字）由這裡照開著的書補上，Kotlin 只說在哪個畫面；錄音、播放、畫面在 Kotlin。
 
-use std::io::Read;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use jni::objects::{JByteArray, JClass, JLongArray, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
-use nook_core::api::ApiError;
+use nook_core::api::{ApiError, Client};
 use nook_core::avatar_file;
 use nook_core::ear::Ear;
+use nook_core::lesson::Figure;
 use nook_core::natasha::{
     self, BookAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
 };
 use nook_core::reader::At;
+use nook_core::slot::{self, Slot};
 use nook_core::typing;
 use nook_draw::avatar::file::{self as model_file, Fetch, No};
 use serde_json::{json, Value};
 
-use crate::{api, api_err, call, fail, guard, open, opt_string, string, text};
+use crate::lesson::{fig_key, with_fig};
+use crate::{api, api_err, call, fail, guard, lock, open, opt_string, string, text};
 
 /// 切到哪了（新的一輪、插話、登出時重來）
 static SPEECH: Mutex<Option<Speech>> = Mutex::new(None);
-/// 正在念的那句（Kotlin 的念稿執行緒一次只讀一句）：收聲音的在自己的執行緒，停掉時不用等它（#1253）
-static TTS: Mutex<Option<Sound>> = Mutex::new(None);
-/// 停掉一次加一：等聲音的那條看到就不等了
-static TTS_CUT: AtomicU64 = AtomicU64::new(0);
-/// 隔多久看一次停了沒、斷了多久沒有新的聲音就放掉這句
-const TTS_LOOK: Duration = Duration::from_millis(50);
-const TTS_STALL: Duration = Duration::from_secs(15);
+/// 正在念的那句（Kotlin 的念稿執行緒一次只讀一句）：common 的那份，停掉時不用等後端（#1253）
+static TTS: Slot = Slot::new();
 /// 對話串在哪一串（[`Seeing::topic`]，#870）：chat、say 記，finish 照它拿回存好的那串
 static TOPIC: Mutex<Option<String>> = Mutex::new(None);
 /// forget 一次加一：讀網路時不拿著鎖（forget 不用等），讀完看這個決定放不放回去（審查 a25f480）
@@ -39,16 +36,6 @@ static TTS_ROUND: AtomicU64 = AtomicU64::new(0);
 
 fn speech() -> MutexGuard<'static, Option<Speech>> {
     SPEECH.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// 一句的聲音：一段一段到的，和拿了還沒讀完的
-struct Sound {
-    more: Receiver<Vec<u8>>,
-    left: Vec<u8>,
-}
-
-fn tts_now() -> MutexGuard<'static, Option<Sound>> {
-    TTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 登出、換人：切句和念到一半的都丟掉，一直聊也結束
@@ -63,22 +50,85 @@ fn hush() {
     let mut sp = speech();
     *sp = None;
     *TOPIC.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    // 先清再加：讀到一半的那條讀完看到新的一輪就不放回去（資安審查 bd78532）
-    *tts_now() = None;
     TTS_ROUND.fetch_add(1, Ordering::SeqCst);
     tts_stop();
 }
 
 /// 這句不念了：在等聲音的馬上放開，後端卡住也不擋下一句
 pub fn tts_stop() {
-    TTS_CUT.fetch_add(1, Ordering::SeqCst);
+    TTS.stop();
+}
+
+/// 她回答裡的圖（#778）：給過畫面的那幾張、拿過的原圖（網址 → 檔，新的在後）。
+/// 捲回來、點開放大都不用再抓。哪個帳號拿的就只給那個帳號
+struct Figures {
+    api: Arc<Client>,
+    figs: HashMap<i64, Figure>,
+    got: Vec<(String, Vec<u8>)>,
+}
+static FIGURES: Mutex<Option<Figures>> = Mutex::new(None);
+/// 原圖最多留這麼多（一張書頁可以到 8 MB）
+const FIGURES_MAX: usize = 32 * 1024 * 1024;
+
+/// 現在登入的還是 `api` 才看得到那份；不是（登出、換帳號）是 None，晚回來的就不寫進別人的
+fn figures(api: &Client) -> Option<MutexGuard<'static, Option<Figures>>> {
+    // 先拿這把再看帳號：[`drop_figures`] 是換完帳號才清，怎麼交錯都不會留下上一個的
+    let g = lock(&FIGURES);
+    self::api().ok()?.same_login(api).then_some(g)
+}
+
+/// 登出、換帳號：圖都丟掉（API 換好之後才叫）
+pub(crate) fn drop_figures() {
+    *lock(&FIGURES) = None;
+}
+
+/// 給畫面的圖先記著，畫面照 key 來拿（[`figure`]）
+fn keep<'a>(api: &Arc<Client>, new: impl Iterator<Item = &'a Figure>) {
+    let Some(mut g) = figures(api) else { return };
+    let f = match g.take() {
+        Some(f) if f.api.same_login(api) => f,
+        _ => Figures {
+            api: api.clone(),
+            figs: HashMap::new(),
+            got: vec![],
+        },
+    };
+    let f = g.insert(f);
+    f.figs.extend(new.map(|f| (fig_key(f), f.clone())));
+}
+
+/// 對話串給畫面，圖先記著
+fn shown(api: &Arc<Client>, chat: &[Line]) -> Value {
+    keep(api, chat.iter().filter_map(|l| l.figure.as_ref()));
+    lines(chat)
+}
+
+/// 她回答裡 key（[`fig_key`]）那張圖，同 [`crate::lesson::answer_pic`]
+pub fn figure(key: i64, w: u32, h: u32) -> Option<Vec<u8>> {
+    let api = api().ok()?;
+    let f = figures(&api)?.as_ref()?.figs.get(&key)?.clone();
+    crate::lesson::answer_pic(&f, w, h, |url| {
+        if let Some((_, b)) = (figures(&api)?.as_ref()?.got.iter()).find(|(u, _)| u == url) {
+            return Some(b.clone());
+        }
+        let b = crate::lesson::original(&api, url)?;
+        let mut g = figures(&api)?;
+        let got = &mut g.as_mut()?.got;
+        got.retain(|(u, _)| u != url);
+        got.push((url.into(), b.clone()));
+        while got.len() > 1 && got.iter().map(|(_, b)| b.len()).sum::<usize>() > FIGURES_MAX {
+            got.remove(0);
+        }
+        Some(b)
+    })
 }
 
 fn lines(chat: &[Line]) -> Value {
     chat.iter()
         .map(|l| {
-            json!({ "id": l.id, "ids": l.ids, "mine": !l.hers(), "body": l.body, "sources": l.sources, "moods": l.moods,
-            "pictures": l.pictures.iter().map(|p| p.id).collect::<Vec<_>>() })
+            let x = json!({ "id": l.id, "ids": l.ids, "mine": !l.hers(), "body": l.body, "sources": l.sources, "moods": l.moods,
+            "pictures": l.pictures.iter().map(|p| p.id).collect::<Vec<_>>() });
+            with_fig(x, l.figure.as_ref())
         })
         .collect()
 }
@@ -288,14 +338,14 @@ fn now_topic() -> Option<String> {
     TOPIC.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// 打開、換頁時：這一頁那一串（#870）`{"lines":[{"mine","body"}],"job":還在寫的那輪|null,"topic","label"}`
+/// 打開、換頁時：這一頁那一串（#870）`{"lines":[{"mine","body","fig":有圖,"key","what","link","paint"}],"job":還在寫的那輪|null,"topic","label"}`
 pub fn chat(here: &str) -> Value {
     let here: Value = serde_json::from_str(here).unwrap_or(Value::Null);
     let t = seeing_of(&here, false).fit().topic();
     set_topic(t.clone());
-    match api().and_then(|a| a.chat(t.as_deref())) {
-        Ok(c) => json!({
-            "lines": lines(&c.chat),
+    match api().and_then(|a| Ok((a.chat(t.as_deref())?, a))) {
+        Ok((c, a)) => json!({
+            "lines": shown(&a, &c.chat),
             "job": c.live.and_then(|l| l.job),
             "label": label(t.as_deref()),
             "topic": t,
@@ -308,8 +358,8 @@ pub fn chat(here: &str) -> Value {
 /// 舊的在前：`{"lines"}`；那則不在這一串 lines 是空的。Kotlin 照 id 排進對話（已經有的不再放）
 pub fn around(topic: &str, id: i64) -> Value {
     let topic = Some(topic).filter(|t| !t.is_empty());
-    match api().and_then(|a| a.chat_around(topic, id)) {
-        Ok(rows) => json!({ "lines": lines(&rows) }),
+    match api().and_then(|a| Ok((a.chat_around(topic, id)?, a))) {
+        Ok((rows, a)) => json!({ "lines": shown(&a, &rows) }),
         Err(e) => api_err(e),
     }
 }
@@ -354,16 +404,17 @@ fn live_view(l: &Live, say: Value) -> Value {
         "mood": l.moods.last().and_then(|m| m.mood.as_deref()),
         "looking": l.looking(),
         "say": say,
+        "figure": l.figure.as_ref().filter(|f| f.shown()).map(|f| with_fig(json!({}), Some(f))),
     })
 }
 
-/// 寫到哪：`{"writing","partial","mood","looking","doing","held","rev","next","say":[新寫完、可以念的句子（[`feed`]）]}`；
+/// 寫到哪：`{"writing","partial","mood","looking","doing","held","rev","next","figure":先交的圖（欄位同對話串那則）|null,"say":[新寫完、可以念的句子（[`feed`]）]}`；
 /// 帶上次的 rev 問，後端等到有新的才回，next 毫秒後再問；writing 是 false 就叫 finish 收尾（最後幾個字等 finish 拿存好的那則再念）
 pub fn live(job: i64, rev: Option<&str>) -> Value {
     let round = TTS_ROUND.load(Ordering::SeqCst);
     let asked = Instant::now();
-    match api().and_then(|a| a.live(job, rev)) {
-        Ok(l) => {
+    match api().and_then(|a| Ok((a.live(job, rev)?, a))) {
+        Ok((l, a)) => {
             let mut sp = speech();
             let say = if TTS_ROUND.load(Ordering::SeqCst) == round {
                 let sp = sp.get_or_insert_with(Speech::default);
@@ -373,6 +424,7 @@ pub fn live(job: i64, rev: Option<&str>) -> Value {
             };
             drop(sp);
             let mut v = live_view(&l, say);
+            keep(&a, l.figure.iter());
             let took = asked.elapsed().as_millis() as u64;
             v["next"] = json!(typing::ask_again(rev, l.rev.as_deref(), took));
             v
@@ -399,7 +451,7 @@ pub fn finish(job: i64) -> Value {
             *speech() = None;
             let note = natasha::no_reply(&c.chat, &tail).then_some(natasha::NO_REPLY);
             let reply = last.map_or("", |l| l.body.as_str());
-            json!({ "lines": lines(&c.chat), "say": say, "note": note, "reply": reply })
+            json!({ "lines": shown(&api, &c.chat), "say": say, "note": note, "reply": reply })
         }
         Err(e) => api_err(e),
     }
@@ -460,48 +512,10 @@ pub fn tts(tutor: Option<&str>, text: &str) -> Value {
     tts_open(move || api().and_then(|a| a.tts_as(tutor.as_deref(), &text)))
 }
 
-type Opened = Result<(u32, Box<dyn Read + Send>), ApiError>;
-
-fn tts_open(open: impl FnOnce() -> Opened + Send + 'static) -> Value {
-    let cut = TTS_CUT.load(Ordering::SeqCst);
-    *tts_now() = None;
-    let (head, opened) = mpsc::channel();
-    let (tx, more) = mpsc::channel();
-    // 一句 ≤200 字，全收下來也只有一兩 MB：先收著，暫停很久也不會斷
-    std::thread::spawn(move || {
-        let mut r = match open() {
-            Ok((rate, r)) => {
-                let _ = head.send(Ok(rate));
-                r
-            }
-            Err(e) => {
-                let _ = head.send(Err(e));
-                return;
-            }
-        };
-        let mut b = vec![0; 8192];
-        // 停掉的那句沒人收了，這條也就結束
-        while let Ok(n @ 1..) = r.read(&mut b) {
-            if tx.send(b[..n].to_vec()).is_err() {
-                return;
-            }
-        }
-    });
-    let got = loop {
-        match opened.recv_timeout(TTS_LOOK) {
-            Ok(x) => break x,
-            Err(RecvTimeoutError::Timeout) if TTS_CUT.load(Ordering::SeqCst) == cut => {}
-            Err(_) => return json!({ "error": "停了", "cut": true }),
-        }
-    };
-    match got {
-        Ok(rate) => {
-            *tts_now() = Some(Sound {
-                more,
-                left: Vec::new(),
-            });
-            json!({ "rate": rate })
-        }
+fn tts_open(open: impl FnOnce() -> Result<(u32, slot::Sound), ApiError> + Send + 'static) -> Value {
+    match TTS.open(open) {
+        Ok(Some(rate)) => json!({ "rate": rate }),
+        Ok(None) => json!({ "error": "停了", "cut": true }),
         Err(ApiError::Http(503)) => json!({ "error": "現在念不出來，看字就好", "busy": true }),
         Err(ApiError::Refused(503, _)) => {
             json!({ "error": "這位老師還沒有聲音，看字就好", "busy": true })
@@ -512,31 +526,6 @@ fn tts_open(open: impl FnOnce() -> Opened + Send + 'static) -> Value {
         Err(ApiError::Http(429)) => json!({ "error": "念太多句了，等一分鐘", "busy": true }),
         Err(e) => api_err(e),
     }
-}
-
-/// 讀進 buf：讀到幾個 byte，0 是念完（或被停了、斷了）
-pub fn tts_read(buf: &mut [u8]) -> usize {
-    let cut = TTS_CUT.load(Ordering::SeqCst);
-    let Some(mut s) = tts_now().take() else {
-        return 0;
-    };
-    let asked = Instant::now();
-    while s.left.is_empty() {
-        match s.more.recv_timeout(TTS_LOOK) {
-            Ok(b) => s.left = b,
-            Err(RecvTimeoutError::Timeout)
-                if TTS_CUT.load(Ordering::SeqCst) == cut && asked.elapsed() < TTS_STALL => {}
-            Err(_) => return 0,
-        }
-    }
-    let n = s.left.len().min(buf.len());
-    buf[..n].copy_from_slice(&s.left[..n]);
-    s.left.drain(..n);
-    // 讀的時候停掉的就不放回去（資安審查 bd78532）
-    if TTS_CUT.load(Ordering::SeqCst) == cut {
-        *tts_now() = Some(s);
-    }
-    n
 }
 
 /// 登入的人在用的模型下載；登出就停、換一個新的
@@ -722,6 +711,24 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaPicture<'l>(
     })
 }
 
+/// 她回答裡的圖：沒有這張、畫不出來回空的陣列，這次拿不到回 null（下次再拿）
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaFigure<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    key: jlong,
+    w: jint,
+    h: jint,
+) -> jbyteArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let u = |x: jint| u32::try_from(x).unwrap_or(0);
+        Ok(match figure(key, u(w), u(h)) {
+            Some(b) => env.byte_array_from_slice(&b)?.into_raw(),
+            None => std::ptr::null_mut(),
+        })
+    })
+}
+
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaLive<'l>(
     env: JNIEnv<'l>,
@@ -901,7 +908,7 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaTtsRead<'l>(
     guard(&mut env, 0, |env| {
         let len = env.get_array_length(&buf)? as usize;
         let mut b = vec![0u8; len];
-        let n = tts_read(&mut b);
+        let n = TTS.read(&mut b);
         // jbyte 是 i8
         let s: Vec<i8> = b[..n].iter().map(|&x| x as i8).collect();
         env.set_byte_array_region(&buf, 0, &s)?;
@@ -954,6 +961,8 @@ mod tests {
     }
 
     use super::*;
+    use std::io::Read;
+    use std::time::Duration;
 
     /// 給幾段聲音，之後就卡住不動（後端卡住、網路斷在半路）
     struct Stuck(Vec<Vec<u8>>);
@@ -994,17 +1003,28 @@ mod tests {
             tts_open(|| Ok((24000, Box::new(Stuck(vec![vec![1; 4]])))))["rate"],
             24000
         );
-        assert_eq!(tts_read(&mut b), 4);
+        assert_eq!(TTS.read(&mut b), 4);
         let (t, h) = (Instant::now(), halt());
-        assert_eq!(tts_read(&mut b), 0);
+        assert_eq!(TTS.read(&mut b), 0);
         quick(t);
         h.join().unwrap();
         // 下一句照念到完，一段比 buf 長的分幾次給
         let v = tts_open(|| Ok((24000, Box::new(std::io::Cursor::new(vec![7; 11])))));
         assert_eq!(v["rate"], 24000);
         let got: Vec<_> =
-            std::iter::from_fn(|| Some(tts_read(&mut b)).filter(|n| *n > 0)).collect();
+            std::iter::from_fn(|| Some(TTS.read(&mut b)).filter(|n| *n > 0)).collect();
         assert_eq!(got, [8, 3]);
+    }
+
+    /// 念到一半登出：手上那句的聲音也丟掉，換人登入不會接著念
+    #[test]
+    fn 登出_念到一半的不再出聲() {
+        let _g = crate::test_global();
+        let mut b = [0; 4];
+        tts_open(|| Ok((24000, Box::new(std::io::Cursor::new(vec![7; 40])))));
+        assert_eq!(TTS.read(&mut b), 4);
+        forget();
+        assert_eq!(TTS.read(&mut b), 0);
     }
 
     /// 字幕框那則不在拿回來的對話裡（#1211）：拿前後那段，照 id 排；不在這串是空的；登入過期照說
@@ -1061,6 +1081,135 @@ mod tests {
         assert!(h.contains("fields=chat&around=5&topic=media:v1 "), "{h}");
         assert!(!heads[1].contains("topic="), "{}", heads[1]);
         crate::set_token(&site, None).unwrap();
+    }
+
+    /// 五種：自己畫的、書的（原檔，拿過就不再抓）、書說沒有那張、svg 沒過檢查、沒有圖；換帳號整份丟
+    #[test]
+    fn 回答裡的圖_有的才給_壞的只留文字_換帳號清掉() {
+        use std::io::{Read, Write};
+        let _g = crate::test_global();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", l.local_addr().unwrap());
+        let book = |n: i64| format!("/api/knowledge/document/1/figure?n={n}");
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 2"><rect width="4" height="2"/></svg>"#;
+        let line = |id: i64, f: Value| json!({"id": id, "from": "manager.chief", "body": "答", "figure": f});
+        let chat = json!({ "chat": [
+            line(1, json!({"tool": "wave", "svg": svg, "what": "波形", "link": "https://x.example/"})),
+            line(2, json!({"tool": "book", "url": book(7), "what": "第 5 頁", "link": "book:1#p=5"})),
+            line(3, json!({"tool": "book", "url": book(404)})),
+            line(4, json!({"tool": "plot", "svg": "<svg onload=\"x\"/>"})),
+            line(5, json!({"tool": "book", "url": "https://x.example/a.png"})),
+            line(6, Value::Null),
+            line(7, json!({"tool": "book", "url": book(500)})),
+            {"id": 8, "from": "manager.chief", "body": "沒帶這欄"},
+            line(9, json!({"tool": "wiki", "svg": svg, "link": "wiki:index"})),
+            line(10, json!({"tool": "diagram", "src": "flowchart LR\n A --> B"})),
+        ]})
+        .to_string();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let seen = log.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let (mut req, mut buf) = (Vec::new(), [0; 8192]);
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut buf).unwrap();
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let req = String::from_utf8_lossy(&req);
+                let (code, body) = match req.lines().next().unwrap_or("") {
+                    r if r.contains("figure?n=7 ") => (200, "GIF89a"),
+                    r if r.contains("figure?n=404") => (404, "{}"),
+                    r if r.contains("figure?") => (500, "{}"),
+                    _ => (200, chat.as_str()),
+                };
+                if let Some((_, n)) = req.lines().next().unwrap_or("").split_once("figure?n=") {
+                    lock(&seen).push(n.split(' ').next().unwrap_or("").to_owned());
+                }
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        crate::set_token(&site, Some("a".into())).unwrap();
+        let v = super::chat("{}");
+        let l = v["lines"].as_array().unwrap();
+        let fig: Vec<bool> = l.iter().map(|l| l["fig"].as_bool().unwrap()).collect();
+        assert_eq!(
+            fig,
+            [true, true, true, false, false, false, true, false, true, true]
+        );
+        assert_eq!(
+            (&l[0]["what"], &l[0]["link"], &l[0]["paint"]),
+            (&json!("波形"), &Value::Null, &json!(false)),
+            "外面的網址不做成連結"
+        );
+        assert_eq!(
+            (&l[1]["what"], &l[1]["link"], &l[1]["paint"]),
+            (&json!("第 5 頁"), &json!("book:1#p=5"), &json!(true))
+        );
+        assert!(l[3].get("what").is_none(), "畫不出來：只留文字");
+        assert_eq!(l[8]["paint"], false, "Wiki 的圖是粉筆色，要墊深色底");
+        assert_eq!(l[9]["paint"], true, "結構圖自己有底");
+        // 畫面照給它的 key 來拿；沒有圖的那則沒有 key
+        let key: Vec<i64> = l.iter().map(|l| l["key"].as_i64().unwrap_or(0)).collect();
+        let figure = |id: usize, w, h| super::figure(key[id - 1], w, h);
+        assert!(figure(1, 40, 40).unwrap().starts_with(b"\x89PNG"));
+        assert_eq!(figure(2, 40, 40).unwrap(), b"GIF89a");
+        assert_eq!(figure(2, 90, 90).unwrap(), b"GIF89a");
+        assert_eq!(figure(3, 40, 40).unwrap(), b"", "後端說沒有那張");
+        assert_eq!(figure(7, 40, 40), None, "這次拿不到，下次再拿");
+        assert_eq!(figure(7, 40, 40), None);
+        assert_eq!(figure(6, 40, 40), None);
+        assert_eq!(*lock(&log), ["7", "404", "500", "500"], "拿過的不再抓");
+        // Activity 重建時同一把再設一次：留著；換帳號、登出：丟掉
+        crate::set_token(&site, Some("a".into())).unwrap();
+        assert!(figure(2, 40, 40).is_some());
+        let old = api().unwrap();
+        crate::set_token(&site, Some("b".into())).unwrap();
+        assert!(lock(&FIGURES).is_none() && figure(1, 40, 40).is_none());
+        // 上一個帳號的對話串晚回來：不放
+        let chat = old.chat(None).unwrap().chat;
+        shown(&old, &chat);
+        assert!(lock(&FIGURES).is_none());
+        crate::set_token(&site, None).unwrap();
+        assert!(figure(1, 40, 40).is_none());
+    }
+
+    /// 邊寫邊送：先交的圖和存好的那則是同一把 key（不用重抓），換成第二張 key 就不同；沒有圖、壞的都是 null
+    #[test]
+    fn 寫到一半先交的圖_跟存好的同一把_換了一張就不同() {
+        let svg = |n| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 2"><rect width="{n}" height="2"/></svg>"#
+            )
+        };
+        let live = |x: Value| {
+            let mut v = json!({"status": "writing", "partial": "字"});
+            v.as_object_mut()
+                .unwrap()
+                .extend(x.as_object().unwrap().clone());
+            live_view(&serde_json::from_value(v).unwrap(), Value::Null)["figure"].take()
+        };
+        let one = json!({"tool": "wave", "svg": svg(2), "what": "波形"});
+        let a = live(json!({ "figure": one }));
+        assert_eq!((&a["fig"], &a["what"]), (&json!(true), &json!("波形")));
+        let b = live(json!({"figure": {"tool": "wave", "svg": svg(3)}}));
+        assert!(a["key"].is_i64() && a["key"] != b["key"]);
+        let done: Vec<Line> = serde_json::from_value(
+            json!([{"id": 9, "from": "manager.chief", "body": "字", "figure": one}]),
+        )
+        .unwrap();
+        assert_eq!(lines(&done)[0]["key"], a["key"]);
+        for none in [
+            json!({}),
+            json!({"figure": null}),
+            json!({"figure": {"tool": "plot"}}),
+        ] {
+            assert_eq!(live(none), Value::Null);
+        }
     }
 
     #[test]

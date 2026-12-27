@@ -43,6 +43,7 @@ use nook_core::{api::TrendRow, media, trend};
 use nook_draw::avatar::wave::{Wave, BARS, FLOOR};
 use nook_draw::avatar::{AvatarState, Mood};
 
+use crate::figs::{Drawing, Figs};
 use crate::lesson::SAID_BG;
 use crate::picture::{self, Raw, Seen, Shot, Thumb};
 use crate::stage::{self, Stage};
@@ -90,6 +91,8 @@ pub struct Natasha {
     /// 她正在回的那一輪
     job: Option<i64>,
     partial: String,
+    /// 這一輪寫到現在的圖，跟著 partial 換、清
+    drawing: Drawing,
     /// 邊寫邊出字：partial 已經顯示到第幾個 byte（[`Root::typing_tick`]）
     typed: usize,
     /// 這句是什麼時候送的、她最近回報的進度：還沒有字時寫她在做什麼、過了幾秒
@@ -158,6 +161,8 @@ pub struct Natasha {
     wait: bool,
     /// 對話串裡附過的圖。剛送出、還沒拿到後端 id 的用負的暫時編號
     pictures: HashMap<i64, Seen>,
+    /// 她回答裡的圖（#778）
+    pub(crate) figs: Figs,
     /// 使用者放行給她看的那一個本機檔（換檔、關 App 就要再按）
     local_ok: Option<PathBuf>,
     input: Option<Entity<InputState>>,
@@ -1348,6 +1353,22 @@ impl Root {
         let sending = |id| (outbox.iter().chain(unsent)).any(|o| o.id == id);
         n.lines.merge(topic, rows, sending);
         (n.pictures).retain(|_, p| !matches!(p, Seen::Missed));
+        n.figs.again();
+    }
+
+    /// 她回答裡的圖備好，回還要拿的網址（[`Self::figs_ready`]）：對話裡的新的在前，再來是開著的這集問過的
+    pub(crate) fn natasha_want(&mut self) -> Vec<String> {
+        let n = &mut self.natasha;
+        let lines = n.lines.lines().iter().rev();
+        let lines = lines.filter_map(|l| Some((l.id, l.figure.as_ref()?)));
+        let all = n.drawing.all().chain(lines);
+        n.figs.ready(all.chain(self.media.asked_figs()))
+    }
+
+    /// 對話裡 `id` 那則回答的圖
+    pub(crate) fn natasha_fig(&self, id: i64) -> Option<(i64, &nook_core::lesson::Figure)> {
+        let l = self.natasha.lines.lines().iter().find(|l| l.has(id))?;
+        Some((l.id, l.figure.as_ref()?))
     }
 
     /// 對話串裡附過、還沒拿的圖：背景一張一張拿
@@ -1457,6 +1478,7 @@ impl Root {
             sources: Vec::new(),
             moods: Vec::new(),
             pictures: (0..shots.len()).map(|i| Picture { id: temp(i) }).collect(),
+            figure: None,
         });
         n.lines.spoke(now_secs());
         if !n.waiting() {
@@ -1614,10 +1636,12 @@ impl Root {
                     sources: Vec::new(),
                     moods: Vec::new(),
                     pictures: Vec::new(),
+                    figure: (self.natasha.drawing.now(&self.natasha.figs)).map(|(_, f)| f.clone()),
                 });
             }
         }
         self.natasha.partial.clear();
+        self.natasha.drawing = Drawing::default();
         self.natasha.live = None;
         let n = &mut self.natasha;
         n.asked = n.jobs.front().map(|q| q.asked);
@@ -1652,6 +1676,7 @@ impl Root {
         let n = &mut self.natasha;
         n.job = Some(job);
         n.partial.clear();
+        n.drawing = Drawing::default();
         n.typed = 0;
         n.live = None;
         // 接回還在寫的那一輪：從現在算起
@@ -1748,10 +1773,13 @@ impl Root {
         .detach();
     }
 
-    fn natasha_live(&mut self, l: Live, done: bool, cx: &mut Context<Self>) {
+    fn natasha_live(&mut self, mut l: Live, done: bool, cx: &mut Context<Self>) {
         let n = &mut self.natasha;
         if !l.partial.is_empty() {
             n.partial.clone_from(&l.partial);
+        }
+        if let Some(job) = n.job {
+            n.drawing.add(job, l.figure.take());
         }
         n.live = Some(l.clone());
         n.mood = l.moods.last().and_then(|m| m.mood.clone());
@@ -2161,6 +2189,7 @@ impl Root {
         }
         let n = &mut self.natasha;
         n.partial.clear();
+        n.drawing = Drawing::default();
         n.live = None;
         n.asked = n.jobs.front().map(|q| q.asked);
         if !n.away && self.natasha_reading().is_none() {
@@ -2464,6 +2493,13 @@ impl Root {
         }
     }
 
+    /// 他答了動手題：她替他高興或可惜一下，沒在講話也演
+    pub(crate) fn natasha_react(&self, ok: bool) {
+        if let Some(s) = &self.natasha.stage {
+            s.answered(ok);
+        }
+    }
+
     /// 右下角的人物：說話時背後的光跟著音量亮。不畫、設定關了就沒有
     fn natasha_figure(&mut self, t: &Tokens, window: &mut Window) -> Option<gpui_kit::Div> {
         let loud = self.chat_glow(With::Natasha);
@@ -2596,82 +2632,106 @@ impl Root {
         let mut heads: Vec<(usize, AnyElement)> = (self.natasha.lines.parts().iter().enumerate())
             .filter_map(|(p, part)| Some((part.from, self.natasha_part(p, part, t, cx)?)))
             .collect();
-        let mut bubble =
-            |i: usize, body: &str, hers: bool, src: Option<&[Source]>, redo: bool, lit: bool| {
-                let sources = src.map(<[Source]>::to_vec);
-                // 還在寫的那則：連結等存好、出處核過才開
-                let writing = i == written;
-                let again = redo.then(|| {
-                    let me = me.clone();
-                    Button::new(("natasha-replay", i))
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::Play)
-                        .label(if reading == Some(i) {
-                            "念這則中"
-                        } else {
-                            "再念一次"
-                        })
-                        .tooltip("從頭念這則，念稿列可上一句、下一句")
-                        .on_click(move |_, _, cx| {
-                            let _ = me.update(cx, |r, cx| r.natasha_replay(i, cx));
-                        })
-                });
+        // 圖晚到時不能動的：跟著捲的由 keep_up 顧，重念以前那則是那則，自己捲走了是畫面中間以下
+        let pin = |i: usize| match &said {
+            _ if !follow => Some(0.5),
+            Some((line, _)) if *line != newest && i < *line => Some(f32::INFINITY),
+            _ => None,
+        };
+        let figs = &self.natasha.figs;
+        let mut bubble = |i: usize,
+                          body: &str,
+                          hers: bool,
+                          src: Option<&[Source]>,
+                          fig: Option<(i64, &nook_core::lesson::Figure)>,
+                          redo: bool,
+                          lit: bool| {
+            let fig = fig.and_then(|(id, f)| {
+                figs.view(
+                    id,
+                    f,
+                    (w - 32.).min(820.),
+                    pin(i).map(|at| (scroll, at)),
+                    t,
+                    cx,
+                )
+            });
+            let sources = src.map(<[Source]>::to_vec);
+            // 還在寫的那則：連結等存好、出處核過才開
+            let writing = i == written;
+            let again = redo.then(|| {
                 let me = me.clone();
-                let said = said.as_ref().filter(|(line, _)| *line == i);
-                let said = said.map(|(_, at)| at.clone());
-                let from = said.as_ref().filter(|_| i == newest && follow);
-                let from = from.map(|at| at.start);
-                let md = said_view(("natasha-md", i), body, said, t.accent, follow, window, cx);
-                let scroll = scroll.clone();
-                if let Some(from) = from {
-                    keep_up(Some((md.clone(), from)), scroll.clone(), window);
-                }
-                let text = TextView::new(&md)
-                    .selectable(true)
-                    .stream_fade(writing)
-                    .on_reveal(move |line, window, _| reveal(line, &scroll, window))
-                    .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
-                    // 模型寫的網址，不在出處裡的畫成一般字
-                    .link(move |l, _| {
-                        let ok = !writing && sources.as_ref().is_none_or(|s| opens(&l.url, s));
-                        ok.then(|| l.clone())
+                Button::new(("natasha-replay", i))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Play)
+                    .label(if reading == Some(i) {
+                        "念這則中"
+                    } else {
+                        "再念一次"
                     })
-                    .on_link_click(move |url, _, window, cx| {
-                        let url = url.to_string();
-                        let _ = me.update(cx, |r, cx| r.natasha_link(&url, window, cx));
-                    });
-                div()
-                    .flex()
-                    .flex_col()
-                    .map(|d| if hers { d.items_start() } else { d.items_end() })
-                    .child(
-                        div()
-                            .max_w(px((w * 0.85).min(820.)))
-                            .px(px(14.))
-                            .py(px(9.))
-                            .rounded(px(16.))
-                            // 字幕框跳過來的那則：框起來幾秒
-                            .when(lit, |d| d.border_2().border_color(rgb(t.accent)))
-                            // 她的：跟卡片同一個底和細邊，不另外調一個灰
-                            .when(hers && !t.dark, |d| d.shadow(ui::hairline(t)))
-                            .bg(if hers {
-                                ui::tint(
-                                    if t.dark {
-                                        mix(t.card, t.fg, 0.05)
-                                    } else {
-                                        t.card
-                                    },
-                                    0xf0,
-                                )
-                            } else {
-                                ui::tint(mix(t.card, t.accent, 0.28), 0xf0)
-                            })
-                            .text_size(tx(14.))
-                            .child(text),
-                    )
-                    .children(again)
-            };
+                    .tooltip("從頭念這則，念稿列可上一句、下一句")
+                    .on_click(move |_, _, cx| {
+                        let _ = me.update(cx, |r, cx| r.natasha_replay(i, cx));
+                    })
+            });
+            let me = me.clone();
+            let said = said.as_ref().filter(|(line, _)| *line == i);
+            let said = said.map(|(_, at)| at.clone());
+            let from = said.as_ref().filter(|_| i == newest && follow);
+            let from = from.map(|at| at.start);
+            let md = said_view(("natasha-md", i), body, said, t.accent, follow, window, cx);
+            let scroll = scroll.clone();
+            if let Some(from) = from {
+                keep_up(Some((md.clone(), from)), scroll.clone(), window);
+            }
+            let text = TextView::new(&md)
+                .selectable(true)
+                .stream_fade(writing)
+                .on_reveal(move |line, window, _| reveal(line, &scroll, window))
+                .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
+                // 模型寫的網址，不在出處裡的畫成一般字
+                .link(move |l, _| {
+                    let ok = !writing && sources.as_ref().is_none_or(|s| opens(&l.url, s));
+                    ok.then(|| l.clone())
+                })
+                .on_link_click(move |url, _, window, cx| {
+                    let url = url.to_string();
+                    let _ = me.update(cx, |r, cx| r.natasha_link(&url, window, cx));
+                });
+            div()
+                .flex()
+                .flex_col()
+                .map(|d| if hers { d.items_start() } else { d.items_end() })
+                .child(
+                    div()
+                        .max_w(px((w * 0.85).min(820.)))
+                        .px(px(14.))
+                        .py(px(9.))
+                        .rounded(px(16.))
+                        // 字幕框跳過來的那則：框起來幾秒
+                        .when(lit, |d| d.border_2().border_color(rgb(t.accent)))
+                        // 她的：跟卡片同一個底和細邊，不另外調一個灰
+                        .when(hers && !t.dark, |d| d.shadow(ui::hairline(t)))
+                        .bg(if hers {
+                            ui::tint(
+                                if t.dark {
+                                    mix(t.card, t.fg, 0.05)
+                                } else {
+                                    t.card
+                                },
+                                0xf0,
+                            )
+                        } else {
+                            ui::tint(mix(t.card, t.accent, 0.28), 0xf0)
+                        })
+                        .text_size(tx(14.))
+                        .child(text),
+                )
+                // 圖用整個寬度，不縮在字的泡泡裡
+                .children(fig.map(|f| f.max_w(px(820.)).mt(px(6.))))
+                .children(again)
+        };
         let n = &self.natasha;
         let mut list = div()
             .id("natasha-chat")
@@ -2741,6 +2801,7 @@ impl Root {
                 body.as_deref().unwrap_or(&l.body),
                 l.hers(),
                 (l.from != ME).then_some(&l.sources[..]),
+                l.figure.as_ref().map(|f| (l.id, f)),
                 can_replay && l.hers(),
                 lit,
             ));
@@ -2749,7 +2810,15 @@ impl Root {
         // 寫完到存好的那則拿回來之間，片段先留著，不閃
         if !n.partial.is_empty() {
             let body = typing::tidy(&n.partial, n.typed);
-            list = list.child(bubble(end, &body, true, Some(&[]), false, false));
+            list = list.child(bubble(
+                end,
+                &body,
+                true,
+                Some(&[]),
+                n.drawing.now(&n.figs),
+                false,
+                false,
+            ));
         } else if n.waiting() {
             let secs = n.asked.map_or(0, |t| t.elapsed().as_secs());
             let line = Live::waiting(n.live.as_ref(), secs);
@@ -3035,6 +3104,7 @@ impl Root {
             self.natasha_wake();
         }
         self.natasha_pictures(cx);
+        self.figs_ready(With::Natasha, cx);
         if let Some(s) = &self.natasha.stage {
             s.visible(true);
         }

@@ -77,6 +77,7 @@ pub(super) struct Read {
     /// 難度地圖點的那本
     picked: Option<String>,
     deck: Option<Deck>,
+    deck_note: Option<SharedString>,
     /// 複習卡是哪一天拿的
     deck_day: i64,
     flipped: bool,
@@ -337,18 +338,24 @@ impl Root {
     }
 
     fn wiki_load_deck(&mut self, cx: &mut Context<Self>) {
+        let n = self.wait("wiki-deck", cx);
+        self.wiki.read.deck_note = None;
         self.wiki_ask(
             |a| a.wiki_review(),
-            |r, res, _| match res {
-                Ok(d) => {
-                    r.wiki.read.deck = Some(d);
-                    r.wiki.read.deck_day = today();
+            move |r, res, _| {
+                // 又去拿了、或等的時候評過分：這份是舊的，蓋上去評過的會再出來
+                if !r.newest("wiki-deck", n) {
+                    return;
                 }
-                // 開 Wiki 時順便拿的，沒打開複習就不吵
-                Err(e) if r.wiki.panel == Some(Panel::Review) => {
-                    r.wiki.note = Some(format!("拿不到複習卡：{e}").into());
+                let read = &mut r.wiki.read;
+                match res {
+                    Ok(d) => {
+                        read.deck = Some(d);
+                        read.deck_day = today();
+                        read.flipped = false;
+                    }
+                    Err(e) => read.deck_note = Some(format!("拿不到複習卡：{e}").into()),
                 }
-                Err(_) => {}
             },
             cx,
         );
@@ -595,6 +602,7 @@ impl Root {
         read.flipped = false;
         read.retired = (g == Grade::Retire).then(|| (c.clone(), Retired::Waiting));
         self.wiki.note = None;
+        self.wait("wiki-deck", cx); // 還在路上的那份不算了
         cx.notify();
         let (key, get) = (c.key.clone(), c.key);
         self.wiki_ask(
@@ -722,7 +730,18 @@ impl Root {
         let read = &self.wiki.read;
         let muted = |s: String| div().text_color(rgb(t.muted)).child(s);
         let Some(deck) = &read.deck else {
-            return div().into_any_element();
+            let line = match &read.deck_note {
+                Some(n) => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .text_color(rgb(t.muted))
+                    .child(n.clone())
+                    .child(late::retry("wiki-deck", cx, Self::wiki_load_deck)),
+                None => (self.late("wiki-deck", t, cx, Self::wiki_load_deck))
+                    .unwrap_or_else(|| div().text_color(rgb(t.muted)).child("載入中…")),
+            };
+            return line.into_any_element();
         };
         // 剛移出的那張：寫出是哪張，按錯了可以復原
         let undo = read.retired.as_ref().map(|(c, _)| {
@@ -752,7 +771,17 @@ impl Root {
                         .on_click(cx.listener(|r, _, _, cx| r.wiki_undo(cx))),
                 )
         });
-        let col = div().flex().flex_col().gap(px(12.)).children(undo);
+        // 手上有舊的、新的沒拿到
+        let old = read.deck_note.clone().map(|n| {
+            let n = div().text_size(tx(13.)).child(n);
+            n.text_color(rgb(t.muted))
+        });
+        let col = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .children(old)
+            .children(undo);
         let Some(c) = deck.cards.first() else {
             let (title, hint) = if deck.pool == 0 {
                 (

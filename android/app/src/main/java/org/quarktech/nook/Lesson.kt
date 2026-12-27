@@ -6,7 +6,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Rect
-import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.net.Uri
@@ -17,7 +16,6 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.Window
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -39,8 +37,6 @@ import org.quarktech.voice.plugged
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
-/** 後端的圖照黑板的粉筆色畫好了：淺色主題時墊在圖底下的深色（同 nook-core look.rs 的 CHALKBOARD） */
-private const val CHALKBOARD = 0xFF12202B.toInt()
 /** 要點一行一行寫出來：一行多久 */
 private const val WRITE_MS = 350L
 /** 翻頁、作答多久後存進度（連翻只存最後一次） */
@@ -106,8 +102,11 @@ internal class Lesson(private val act: NookActivity) {
     private var spinNo = 0
     /** 這張（第幾張）的立體模型；開不出來也記著，重畫黑板時不用再試，翻到別張再翻回來才再拿 */
     private var spin: Pair<Int, Spin?>? = null
-    /** 這張問過的題裡老師畫的圖（第幾題、多寬 → 圖；畫不出來是 null）：老師邊寫邊重畫時不用再畫一次 */
-    private val askPics = HashMap<String, Bitmap?>()
+    /** 這張問過的題裡的圖：老師邊寫邊重畫時不用再畫一次 */
+    private val askFigs = Figs(act, "老師畫的圖", "（圖：畫不出來）", NativeNook::lessonHandFigure, { figSize(false).second }) { v, put ->
+        val m = main
+        if (m == null) put() else { handTouch = false; keepBelow(m, v, m.scrollY + m.height / 3, put) }
+    }
     /** 舉手區（#643）：老師邊寫邊更新只重畫問過的那幾題；輸入列不動（焦點、打到一半的字都留著） */
     private var handBox: LinearLayout? = null
     /** 延伸問題那一排（內螢幕）；外螢幕接在問過的題下面，是 null */
@@ -212,7 +211,7 @@ internal class Lesson(private val act: NookActivity) {
         return if (v.optBoolean("paused")) v else NativeNook.lessonDo("pause", 0)?.let(::JSONObject) ?: v
     }
 
-    private fun begin(id: String?) { act.teacherOff(null); epoch++; hears++; film?.dismiss(); quiet(save, again, poll, talk, handTick, handLoop); hush(); handStepped = 0; rec?.stop(true); rec = null; hearing = false; mute = null; wait = false; resume = false; spots.clear(); askRich.clear(); marked = null; handFollow = false; hearNext = false; still = false; tutor = id; j = null; note = null; pic = null; deep = null; spin = null; askPics.clear(); drawnAt = -1; answer.clear(); hushed = false; handNote = null; handPlugged = null; handQ?.setText("") }
+    private fun begin(id: String?) { act.teacherOff(null); epoch++; hears++; film?.dismiss(); quiet(save, again, poll, talk, handTick, handLoop); hush(); handStepped = 0; rec?.stop(true); rec = null; hearing = false; mute = null; wait = false; resume = false; spots.clear(); askRich.clear(); marked = null; handFollow = false; hearNext = false; still = false; tutor = id; j = null; note = null; pic = null; deep = null; spin = null; askFigs.forget(); askFigs.close(); drawnAt = -1; answer.clear(); hushed = false; handNote = null; handPlugged = null; handQ?.setText("") }
 
     fun close() {
         begin(null)
@@ -289,7 +288,9 @@ internal class Lesson(private val act: NookActivity) {
 
     private fun pick(i: Int) {
         tap("pick", i)
-        say(j?.optJSONObject("explain")?.let(::verdict) ?: return)
+        val x = j?.optJSONObject("explain") ?: return
+        say(verdict(x))
+        if (x.has("ok")) act.avAnswered(x.optBoolean("ok"))
     }
 
     @Suppress("DEPRECATION") // 換張、答對沒是按了才變的，念一次就好
@@ -797,7 +798,7 @@ internal class Lesson(private val act: NookActivity) {
                 r.fill(body, a.optString("words"), c); addView(body); askRich[id] = a.optString("words") to r
                 if (running) handLive = { x -> x.optString("words").let { r.fill(body, it, c); askRich[id] = it to r }; if (marked?.first == id) marked = null }
             }
-            if (a.optBoolean("fig")) askFigure(this, a.optLong("id"), v.optInt("at"))
+            if (a.optBoolean("fig")) addView(askFigs.view(a))
             str(a, "figLine")?.let { addView(text(it, 12f, col(R.color.muted))) }
         })
         // 最新答完那題的延伸問題：橫著一排，點了直接問
@@ -905,7 +906,7 @@ internal class Lesson(private val act: NookActivity) {
         val keep = if (at == drawnAt) main?.scrollY ?: 0 else 0
         val fresh = at != drawnAt
         if (fresh && spin?.second == null) spin = null
-        if (fresh) askPics.clear()
+        if (fresh) askFigs.forget()
         drawnAt = at; main = null; words = null; ctl = null; handBox = null; answerBox = null; handGo = null; handMic = null; handTip = null; askRich.clear(); marked = null
         if (fresh) { if (answering) hush(); handFollow = false; wait = false; resume = false; handNote = null }
         if (rec != null) act.ui.post { micSeen() } // 這張沒有舉手區就關
@@ -1135,26 +1136,11 @@ internal class Lesson(private val act: NookActivity) {
         film?.dismiss()
         val video = VideoView(act)
         val hint = text("動畫載入中…", 15f, Color.WHITE) // 拿不到時系統會先重試約 30 秒，才說失敗
-        val page = LinearLayout(act).apply {
-            orientation = LinearLayout.VERTICAL
-            setOnApplyWindowInsetsListener { v, i -> v.setPadding(i.systemWindowInsetLeft, i.systemWindowInsetTop, i.systemWindowInsetRight, i.systemWindowInsetBottom); i }
-            addView(LinearLayout(act).apply {
-                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(8), dp(16), dp(8))
-                addView(act.iconButton(R.drawable.ic_x, "關掉動畫", Color.WHITE) { film?.dismiss() })
-                addView(text(a.optString("caption"), 15f, Color.WHITE), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            })
-            addView(FrameLayout(act).apply {
-                addView(video, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
-                addView(hint, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
-            }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        val body = FrameLayout(act).apply {
+            addView(video, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
+            addView(hint, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
         }
-        val d = Dialog(act, android.R.style.Theme_Black_NoTitleBar).apply {
-            requestWindowFeature(Window.FEATURE_NO_TITLE)
-            setContentView(page)
-            window?.setBackgroundDrawable(ColorDrawable(Color.BLACK))
-            window?.setLayout(MATCH_PARENT, MATCH_PARENT)
-            setOnDismissListener { video.stopPlayback(); if (film === this) film = null }
-        }
+        val d = fullPage(act, a.optString("caption"), "關掉動畫", body) { video.stopPlayback(); if (film === it) film = null }
         film = d
         video.setAudioFocusRequest(AudioManager.AUDIOFOCUS_NONE) // 沒有聲音，不搶老師念稿、音樂的
         // 網址有簽章，不寫 log
@@ -1226,20 +1212,6 @@ internal class Lesson(private val act: NookActivity) {
                 if (act.isDestroyed || e != epoch || drawnAt != at || no != deepNo) return@post
                 deep = at to d; img.deep = d
             }
-        }
-    }
-
-    /** 老師在回答裡畫的圖，畫在那題的字下面（同黑板的圖） */
-    private fun askFigure(b: LinearLayout, id: Long, at: Int) {
-        val (w, tall) = figSize(act.roomW >= 800)
-        val key = "$id/$w/$tall"
-        val lost = "（圖：畫不出來）"
-        val img = figView("老師畫的圖", tall)
-        b.addView(img, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        if (askPics.containsKey(key)) return askPics[key]?.let(img::setImageBitmap) ?: figLost(img, lost, col(R.color.muted))
-        figDraw(img, { NativeNook.lessonHandFigure(id, w, tall) }) { got ->
-            if (drawnAt == at) askPics[key] = got
-            if (got == null) figLost(img, lost, col(R.color.muted))
         }
     }
 

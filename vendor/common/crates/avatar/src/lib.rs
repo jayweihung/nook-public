@@ -7,6 +7,7 @@ use glam::{EulerRot, Mat4, Quat, Vec3};
 pub mod file;
 pub mod model;
 pub mod motion;
+pub mod persona;
 pub mod pose;
 pub mod prop;
 pub mod render;
@@ -37,6 +38,20 @@ pub struct Frame {
     pub morph: Vec<Vec<f32>>,
     pub head_y: f32,
 }
+
+/// [`Avatar::react`] 演多久（秒）
+const REACT_S: f64 = 2.0;
+/// 沒標語氣、從字猜到的反應打幾折
+const GUESSED: f64 = 0.65;
+/// 音量比最近的平均大這麼多，當成重點字
+const BEAT_OVER: f32 = 0.22;
+/// 兩次重點至少隔多久、一次多長（秒）
+const BEAT_GAP: f64 = 0.9;
+const BEAT_S: f64 = 0.35;
+/// 安靜多久算停頓
+const PAUSE_S: f64 = 0.18;
+/// 每幾句做一次習慣動作
+const HABIT_EVERY: u32 = 3;
 
 /// 一小步最長幾秒
 const STEP: f64 = 1.0 / 60.0;
@@ -72,6 +87,21 @@ pub struct Avatar {
     carry: motion::Pose,
     /// 嘴現在的形和張多大
     mouth: (motion::Mouth, f64),
+    persona: persona::Persona,
+    /// 每種語氣出現過幾次（輪變化用），和現在這個變化
+    seen: [u8; Mood::ALL.len()],
+    variant: u8,
+    /// 正在演的反應和它結束的時間
+    react: Option<(Mood, f64)>,
+    /// 最近的平均音量、上一個重點的時間
+    loud_avg: f64,
+    beat_at: f64,
+    /// 安靜了多久、停頓時眼睛往哪邊
+    quiet: f64,
+    aside: f64,
+    /// 念到第幾句、習慣動作什麼時候開始
+    sentences: u32,
+    habit_at: f64,
 }
 
 fn euler(x: f64, y: f64, z: f64) -> Quat {
@@ -110,9 +140,32 @@ impl Avatar {
             carry: Default::default(),
             mouth: (motion::Mouth::Aa, 0.0),
             seed: 0x9E37_79B9_7F4A_7C15,
+            persona: Default::default(),
+            seen: Default::default(),
+            variant: 0,
+            react: None,
+            loud_avg: 0.0,
+            beat_at: -BEAT_GAP,
+            quiet: 0.0,
+            aside: 1.0,
+            sentences: 0,
+            habit_at: -persona::HABIT_S,
             springs: spring::State::new(&model.springs, model.nodes.len()),
             model,
         })
+    }
+
+    /// 換人時叫一次（id 例：`tutor.math`、`manager.chief`）：幅度和習慣動作照 [`persona`]
+    pub fn set_persona(&mut self, id: &str) {
+        self.persona = persona::persona(id);
+    }
+
+    /// 馬上演一下這個語氣（約 2 秒），不用在講話：答對 [`Mood::Praise`]、答錯 [`Mood::Regret`]。
+    /// 她在講話時嘴照念、臉和頭換成這個反應
+    pub fn react(&mut self, mood: Mood) {
+        self.react = Some((mood, self.t + REACT_S));
+        // 同一種連叫兩次也重新點頭、重新眨
+        self.mood = None;
     }
 
     fn rand(&mut self) -> f64 {
@@ -146,15 +199,92 @@ impl Avatar {
     fn step(&mut self, input: &AvatarInput, dt: f64) -> (Vec<Mat4>, Vec<(&'static str, f32)>) {
         self.t += dt;
         let t = self.t;
-        if input.words != self.words || input.mood != self.mood {
-            self.mood = input.mood;
-            self.mood_since = t;
-        }
-        if input.words != self.words {
+        let new_words = input.words != self.words;
+        if new_words {
             self.words.clone_from(&input.words);
             self.since = t;
+            if input.state == AvatarState::Speaking && !input.words.is_empty() {
+                self.sentences = self.sentences.wrapping_add(1);
+                if self.sentences % HABIT_EVERY == 2 {
+                    self.habit_at = t;
+                }
+            }
         }
-        let want = motion::gesture(input.mood, input.state, t - self.mood_since);
+        self.react = self.react.filter(|(_, until)| t < *until);
+        // 這一幀演什麼：反應 → 後端標的語氣 → 沒標的從字猜（打折）
+        let (mood, as_state, strength) = match self.react {
+            Some((m, _)) => (Some(m), AvatarState::Speaking, 1.0),
+            None if input.mood.is_none() && input.state == AvatarState::Speaking => {
+                (motion::guess_mood(&input.words), input.state, GUESSED)
+            }
+            None => (input.mood, input.state, 1.0),
+        };
+        if new_words || mood != self.mood {
+            self.mood = mood;
+            self.mood_since = t;
+            if let Some(i) = mood.and_then(|m| Mood::ALL.iter().position(|a| *a == m)) {
+                self.variant = (self.persona.start + self.seen[i]) % motion::VARIANTS;
+                self.seen[i] = (self.seen[i] + 1) % motion::VARIANTS;
+            }
+        }
+        // 重點字（音量突然大）抬眉點頭，停頓時眨眼、眼睛換邊；只在講話時
+        let speaking = input.state == AvatarState::Speaking;
+        let loud = if speaking {
+            f64::from(motion::loudness(input.level))
+        } else {
+            0.0
+        };
+        // 開頭的點頭還在做就不疊
+        if loud > self.loud_avg + f64::from(BEAT_OVER)
+            && t - self.beat_at > BEAT_GAP
+            && t - self.mood_since > 0.8
+        {
+            self.beat_at = t;
+        }
+        self.loud_avg = motion::ease(self.loud_avg, loud, dt * 0.15);
+        let beat = if speaking && t - self.beat_at < BEAT_S {
+            ((t - self.beat_at) / BEAT_S * std::f64::consts::PI).sin()
+        } else {
+            0.0
+        };
+        let quiet = if speaking && loud == 0.0 {
+            self.quiet + dt
+        } else {
+            0.0
+        };
+        if self.quiet < PAUSE_S && quiet >= PAUSE_S {
+            self.blink_next = t;
+            self.aside = -self.aside;
+        }
+        self.quiet = quiet;
+        let (habit, wink) = persona::habit(self.persona.habit, t - self.habit_at);
+        let amp = self.persona.amp * strength;
+        let mut want = motion::gesture(mood, self.variant, as_state, t - self.mood_since);
+        // 在聽時歪頭的那邊偶爾換一下
+        if as_state == AvatarState::Listening && (t / 6.0) as u64 % 2 == 1 {
+            want.neck_z = -want.neck_z;
+        }
+        want.neck_x = want.neck_x * amp + habit.neck_x + beat * 0.07;
+        want.neck_y *= amp;
+        want.neck_z = want.neck_z * amp + habit.neck_z;
+        want.spine_x = want.spine_x * amp + habit.spine_x;
+        want.eye_yaw += habit.eye_yaw;
+        if quiet >= PAUSE_S {
+            want.eye_yaw += 0.35 * self.aside;
+        }
+        want.eye_up += habit.eye_up;
+        // 閒著時偶爾歪一下頭、不要像照片
+        if as_state == AvatarState::Idle {
+            let k = t % 9.0;
+            if k > 6.0 && k < 8.0 {
+                let side = if ((t / 9.0) as u64).is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                want.neck_z += 0.09 * side;
+            }
+        }
         let g = &mut self.gesture;
         // 點頭本身就是一條曲線，不再追一次（追了會變淺）
         g.neck_x = motion::ease(g.neck_x, want.neck_x, dt * 2.0);
@@ -267,16 +397,32 @@ impl Avatar {
             motion::ease(self.mouth.1, target, dt * MOUTH_RELEASE)
         };
         let open = self.mouth.1;
-        let mut want = motion::mood_faces(input.mood, input.state, t - self.mood_since);
-        if let Some(i) = motion::PARTS.iter().position(|p| *p == "Fcl_BRW_Surprised") {
-            want[i] += self.hear * motion::HEAR_BROW;
+        let mut want = motion::mood_faces(mood, self.variant, as_state, t - self.mood_since);
+        let face = self.persona.face * strength;
+        for w in &mut want {
+            *w = (*w * face).min(1.0);
+        }
+        let part = |n: &str| motion::PARTS.iter().position(|p| *p == n);
+        if let Some(i) = part("Fcl_BRW_Surprised") {
+            want[i] = (want[i] + self.hear * motion::HEAR_BROW + beat * 0.45).min(1.0);
+        }
+        // 聽到一段點頭時嘴收小，像在「嗯」
+        if let Some(i) = part("Fcl_MTH_Small") {
+            if input.state == AvatarState::Listening && p.neck_x > 0.04 {
+                want[i] = 0.8;
+            }
+        }
+        if let Some(i) = part("Fcl_EYE_Close_R") {
+            want[i] = want[i].max(wink);
         }
         for (f, w) in self.faces.iter_mut().zip(want) {
             *f = motion::ease(*f, w, dt);
         }
-        let mut faces = vec![("blink", motion::lid_weight(lid, &self.faces) as f32)];
+        let mut shown = self.faces;
+        let blink = motion::fit_lids(lid, &mut shown);
+        let mut faces = vec![("blink", blink as f32)];
         for (i, name) in motion::PARTS.iter().enumerate() {
-            faces.push((name, motion::part_weight(name, self.faces[i], open) as f32));
+            faces.push((name, motion::part_weight(name, shown[i], open) as f32));
         }
         if open > 0.01 {
             faces.push((self.mouth.0.preset(), open as f32 * 0.8));
@@ -378,7 +524,10 @@ mod tests {
     #[test]
     fn thinking_shows_on_the_face_and_moves() {
         let t = AvatarState::Thinking;
-        assert_ne!(motion::mood_faces(None, t, 0.0), motion::Faces::default());
+        assert_ne!(
+            motion::mood_faces(None, 0, t, 0.0),
+            motion::Faces::default()
+        );
         let (a, b) = (motion::pose_at(t, 1.4), motion::pose_at(t, 4.3));
         assert!(a.neck_z > 0.1 && b.neck_z < -0.1);
     }
@@ -438,7 +587,7 @@ mod tests {
         };
         a.update(&input, 0.018);
         // 一步：追的比例是 0.018 × 10
-        let want = motion::gesture(input.mood, input.state, 0.0).neck_z * 0.18;
+        let want = motion::gesture(input.mood, 0, input.state, 0.0).neck_z * 0.18;
         assert!((a.gesture.neck_z - want).abs() < 1e-9);
     }
 
@@ -479,5 +628,96 @@ mod tests {
         assert!(turn(Mood::Playful).1 < -0.1);
         assert!(turn(Mood::Worried).0 > 0.08);
         assert!(turn(Mood::Thinking).1 > 0.15);
+    }
+
+    fn input(state: AvatarState, mood: Option<Mood>, words: &str, level: f32) -> AvatarInput {
+        AvatarInput {
+            state,
+            mood,
+            level,
+            words: words.into(),
+            look_at: None,
+            pointing: false,
+        }
+    }
+
+    // mutation：同一種語氣每句都同一個變化、或連兩次重複 → 紅
+    #[test]
+    fn same_mood_takes_turns() {
+        let mut a = avatar();
+        let got: Vec<u8> = ["一", "二", "三", "四"]
+            .iter()
+            .map(|w| {
+                say(&mut a, Some(Mood::Happy), w, 3);
+                a.variant
+            })
+            .collect();
+        assert_eq!(got, [0, 1, 2, 0]);
+    }
+
+    // mutation：react 要講話中才演、演完不收 → 紅
+    #[test]
+    fn react_plays_without_speaking_then_ends() {
+        let smile = motion::PARTS
+            .iter()
+            .position(|p| *p == "Fcl_MTH_Joy")
+            .unwrap();
+        let mut a = avatar();
+        let idle = input(AvatarState::Idle, None, "", 0.0);
+        a.react(Mood::Praise);
+        for _ in 0..15 {
+            a.update(&idle, 1.0 / 30.0);
+        }
+        assert!(a.faces[smile] > 0.5, "{}", a.faces[smile]);
+        for _ in 0..90 {
+            a.update(&idle, 1.0 / 30.0);
+        }
+        assert!(a.faces[smile] < 0.01, "{}", a.faces[smile]);
+        // 同一種連叫兩次：第二次重新開始、換下一個變化
+        a.react(Mood::Praise);
+        a.update(&idle, 1.0 / 30.0);
+        let first = a.variant;
+        a.react(Mood::Praise);
+        a.update(&idle, 1.0 / 30.0);
+        assert_ne!(a.variant, first);
+    }
+
+    // mutation：音量突然大沒抬眉、停頓沒眨眼 → 紅
+    #[test]
+    fn loud_word_lifts_brows_and_pause_blinks() {
+        let brow = motion::PARTS
+            .iter()
+            .position(|p| *p == "Fcl_BRW_Surprised")
+            .unwrap();
+        let mut a = avatar();
+        let mut said = input(AvatarState::Speaking, None, "一句話", 0.05);
+        for _ in 0..60 {
+            a.update(&said, 1.0 / 30.0);
+        }
+        let calm = a.faces[brow];
+        said.level = 0.3;
+        for _ in 0..5 {
+            a.update(&said, 1.0 / 30.0);
+        }
+        assert!(a.faces[brow] > calm + 0.2, "{calm} {}", a.faces[brow]);
+        said.level = 0.0;
+        a.blink_next = a.t + 10.0;
+        for _ in 0..7 {
+            a.update(&said, 1.0 / 30.0);
+        }
+        // 停頓一到就眨：下一次眨眼不再是十秒後
+        assert!(a.blink_next - a.t < 1.0, "{}", a.blink_next - a.t);
+    }
+
+    // mutation：set_persona 沒改幅度 → 紅
+    #[test]
+    fn persona_changes_how_big() {
+        let tilt = |id: &str| {
+            let mut a = avatar();
+            a.set_persona(id);
+            say(&mut a, Some(Mood::Curious), "一", 30);
+            a.gesture.neck_z.abs()
+        };
+        assert!(tilt("tutor.psych") < tilt("tutor.music"));
     }
 }

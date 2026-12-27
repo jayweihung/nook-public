@@ -69,7 +69,8 @@ pub(crate) const SIDEBAR: Pane = Pane {
 };
 pub(crate) const NATASHA: Pane = Pane {
     key: "natasha",
-    def: 320.,
+    // 回答裡有圖：320 時橫的電路圖字小到看不清
+    def: 440.,
     min: 260.,
     max: 720.,
     share: 0.4,

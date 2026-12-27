@@ -568,12 +568,20 @@ pub fn answer(ex: &str, lab: &str, pick: i32, fill: Option<&str>) -> Value {
         g.tries += 1;
         (ex, l, g.tries)
     };
-    send(
+    let mut right = None;
+    let mut v = send(
         line,
         |c| c.eda_answer(&ex, &lab.id, a),
-        |g, n, v| g.got(me, n, &lab, a, v),
+        |g, n, v| {
+            right = Some(v.ok);
+            g.got(me, n, &lab, a, v)
+        },
         |e| json!({ "error": not_sent(&e), "login": matches!(e, ApiError::Unauthorized) }),
-    )
+    );
+    if let Some(ok) = right {
+        v["right"] = json!(ok); // 這次答得對不對：人物演一下
+    }
+    v
 }
 
 /// 後段流程的圖：最慢的路、時脈樹、擁擠圖（畫法在 nook_draw::flow），回多高和圖元

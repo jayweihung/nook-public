@@ -36,6 +36,31 @@ fn kind(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// 檔頭是 PNG、JPEG、WebP、GIF
+pub fn raster(b: &[u8]) -> bool {
+    matches!(
+        b,
+        [0x89, b'P', b'N', b'G', ..]
+            | [0xff, 0xd8, 0xff, ..]
+            | [
+                b'R',
+                b'I',
+                b'F',
+                b'F',
+                _,
+                _,
+                _,
+                _,
+                b'W',
+                b'E',
+                b'B',
+                b'P',
+                ..
+            ]
+            | [b'G', b'I', b'F', b'8', ..]
+    )
+}
+
 impl Client {
     /// 上傳一張（PNG 或 JPEG）→ id。後端不收的原因照原話回
     pub fn send_picture(&self, bytes: &[u8]) -> Result<i64> {

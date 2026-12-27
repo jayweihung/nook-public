@@ -60,7 +60,7 @@ internal class Review(private val act: NookActivity) {
                 if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
                 if (j.has("grades")) { doc = j; flipped = false; note = j.optString("note").takeIf { !j.isNull("note") } }
                 else note = "拿不到複習卡：" + j.optString("error")
-                act.render()
+                act.refresh()
             }
         }
     }

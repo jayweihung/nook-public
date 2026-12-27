@@ -250,6 +250,30 @@ pub fn slide_text(seat: &Seat) -> String {
     js_slice(&all, 2000).to_owned()
 }
 
+/// 這一張點了就問老師的幾句（電腦和手機同一份，同 [`crate::natasha::starters`]）。題目還沒答只給不破答案的；沒有板書是空的
+pub fn starters(seat: &Seat) -> &'static [&'static str] {
+    let Some(s) = seat.slide() else {
+        return &[];
+    };
+    let open = match &s.quiz {
+        Some(_) => seat.state.picked.contains_key(&seat.at),
+        None => seat.opened(),
+    };
+    match s.quiz.is_some() || s.ask.is_some() {
+        false => &["我聽不懂，換個說法講", "舉一個例子", "出一題讓我練"],
+        true if open => &[
+            "為什麼是這個答案？",
+            "我聽不懂，換個說法講",
+            "再出一題類似的讓我練",
+        ],
+        true => &[
+            "給我一點提示，先不要說答案",
+            "這一題在考什麼？",
+            "題目裡的詞是什麼意思？",
+        ],
+    }
+}
+
 /// 額度恢復的時間（台北）：今天「14:05」、明天「明天 14:05」、其他「12/22 14:05」（同網頁 holdClock）
 pub fn hold_clock(iso: &str, now_ms: i64) -> Option<String> {
     let at = crate::trend::iso_ms(iso)? / 1000 + 8 * 3600;
@@ -361,8 +385,7 @@ impl Ask {
 
     /// 老師畫了圖但 App 畫不出來（只有來源的那幾種、svg 沒過檢查）：回答下面寫這一行
     pub fn figure_line(&self) -> Option<&'static str> {
-        (self.figure.as_ref()?.svg.is_none())
-            .then_some("（老師畫了一張圖，App 畫不出來，請到網頁上看）")
+        (!self.figure.as_ref()?.shown()).then_some("（老師畫了一張圖，App 畫不出來）")
     }
 
     /// 老師寫到一半、已經顯示出來的字
@@ -940,6 +963,7 @@ mod tests {
                 url: None,
                 depth: None,
                 what: Some("時脈".into()),
+                link: None,
             }),
             anim: Some(Anim {
                 id: 1,
@@ -958,6 +982,32 @@ mod tests {
             t.chars().take(60).collect::<String>()
         );
         assert_eq!(t.chars().count(), 2000);
+    }
+
+    #[test]
+    fn 點了就問的幾句_沒作答前不破答案() {
+        let hint = "給我一點提示，先不要說答案";
+        assert!(starters(&Seat::default()).is_empty());
+        // 選擇題、練習題：選了、翻開了才問為什麼
+        let mut q = seat(slide());
+        assert_eq!(starters(&q)[0], hint);
+        q.state.picked.insert(0, 1);
+        assert_eq!(starters(&q)[0], "為什麼是這個答案？");
+        let mut d = seat(Slide {
+            quiz: None,
+            ask: Some("三張表？".into()),
+            ..slide()
+        });
+        assert_eq!(starters(&d)[0], hint);
+        d.reveal = true;
+        assert_eq!(starters(&d)[0], "為什麼是這個答案？");
+        // 講解的那張
+        let p = seat(Slide {
+            quiz: None,
+            ask: None,
+            ..slide()
+        });
+        assert_eq!(starters(&p).last(), Some(&"出一題讓我練"));
     }
 
     #[test]

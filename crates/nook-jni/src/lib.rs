@@ -20,6 +20,7 @@ use nook_core::api::{
 };
 use nook_core::cache::{BookCache, BookKind};
 use nook_core::look::{self, Look};
+pub(crate) use nook_core::picture::raster;
 use nook_core::place::{self, Keep};
 use nook_core::reader::{self, At, BookReply, Msg, NoteChange, Start};
 use nook_core::shelf::{self, Filter, Sort};
@@ -187,6 +188,7 @@ pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
         llm_map::forget();
         llm_code::forget();
         lesson::forget(); // 同一把再設一次（Activity 重建）時，上到一半的課留著
+        natasha::drop_figures();
     }
     if out {
         natasha::stop_models();
@@ -360,31 +362,6 @@ pub fn shelf_pick(query: &str, f: &Filter, sort: &str) -> Value {
 /// 封面：只回 PNG、JPEG、WebP、GIF（看檔頭），其他（例如 SVG）和拿不到的都是 None
 pub fn cover(id: i64) -> Option<Vec<u8>> {
     api().ok()?.thumbnail(id).ok().filter(|b| raster(b))
-}
-
-/// 檔頭是 PNG、JPEG、WebP、GIF
-pub(crate) fn raster(b: &[u8]) -> bool {
-    matches!(
-        b,
-        [0x89, b'P', b'N', b'G', ..]
-            | [0xff, 0xd8, 0xff, ..]
-            | [
-                b'R',
-                b'I',
-                b'F',
-                b'F',
-                _,
-                _,
-                _,
-                _,
-                b'W',
-                b'E',
-                b'B',
-                b'P',
-                ..
-            ]
-            | [b'G', b'I', b'F', b'8', ..]
-    )
 }
 
 fn kind_of(f: BookFormat) -> BookKind {
@@ -888,6 +865,7 @@ pub fn sign_out() -> Option<String> {
     forget_shelf();
     let api = API.write().unwrap_or_else(|e| e.into_inner()).take();
     natasha::stop_models();
+    natasha::drop_figures();
     lesson::forget();
     journey::forget();
     llm::forget_train(); // 送去訓練那筆不再看；連網到一半的回來丟掉，不會把 last.json 寫回

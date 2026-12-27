@@ -30,6 +30,7 @@ use gpui_kit::{
 use nook_core::api::{ApiError, Client};
 use nook_core::asked;
 use nook_core::items::{Item, Pick};
+use nook_core::lesson::Figure;
 use nook_core::look;
 use nook_core::media::{
     self, Asset, ClozeLevel, Cue, Lesson, Loop, Playback, PlayerMsg, SavePlayback, Saver, Sentence,
@@ -37,6 +38,7 @@ use nook_core::media::{
 };
 use nook_core::natasha::VISIBLE_MAX;
 
+use crate::natasha::With;
 use crate::theme::{self, px, tx, Tokens};
 use crate::{askpick, late, now_ms, ui, web, Root, Section, OPENING};
 
@@ -260,6 +262,12 @@ pub struct Media {
 }
 
 impl Media {
+    /// 開著的這集問過的那幾則回答的圖。記成負的：跟對話裡同一則（可能接了好幾則）各記各的
+    pub(crate) fn asked_figs(&self) -> impl Iterator<Item = (i64, &Figure)> {
+        let marks = self.player.iter().flat_map(|p| &p.asked);
+        marks.filter_map(|m| Some((-m.reply?, m.figure.as_ref()?)))
+    }
+
     /// 照來源、分類篩過的
     fn shown(&self) -> Vec<&Asset> {
         media::pick(
@@ -982,6 +990,7 @@ impl Root {
                 };
                 if p.seq == seq && p.asked != m {
                     p.set_asked(m);
+                    r.figs_ready(With::Natasha, cx);
                     cx.notify();
                 }
             });
@@ -2723,12 +2732,14 @@ impl Root {
         } else if p.mode == Mode::Dictation {
             self.dictation_view(p, t, cx)
         } else {
+            // 問答裡的圖要知道多寬；清單在畫的時候不能再問它
+            let w = theme::unpx(p.lines.viewport_bounds().size.width);
             ui::with_scrollbar(
                 "media-lines-bar",
                 &p.lines,
                 list(
                     p.lines.clone(),
-                    cx.processor(|r, i: usize, window, cx| r.cue_row(i, window, cx)),
+                    cx.processor(move |r, i: usize, window, cx| r.cue_row(i, w, window, cx)),
                 )
                 .size_full(),
             )
@@ -3303,7 +3314,13 @@ impl Root {
             .into_any_element()
     }
 
-    fn cue_row(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn cue_row(
+        &mut self,
+        i: usize,
+        w: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let t = theme::tokens(window);
         if self
             .media
@@ -3412,7 +3429,7 @@ impl Root {
                         })),
                 )
         });
-        let asked_box = asked_open.then(|| self.asked_box(i, t, cx));
+        let asked_box = asked_open.then(|| self.asked_box(i, w, t, cx));
         cue_line(("cue", i), on, past, start, t)
             .group("cue")
             // 廣告句留著但淡掉、斜體、標「廣告」（同網頁：藏起來時間會跳一段說不出為什麼）
@@ -3472,7 +3489,7 @@ impl Root {
 
     /// 展開的那句問過的問答：照時間排，最新的一則打開，舊的收成一行（點了打開）。
     /// 點框裡不算點這句（不跳過去），字選得起來
-    fn asked_box(&self, i: usize, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn asked_box(&self, i: usize, w: f32, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let Some(p) = self.media.player.as_ref() else {
             return div().into_any_element();
         };
@@ -3546,6 +3563,12 @@ impl Root {
                             .child("她有回，這版後端還沒給回答的內容；打開 Natasha 的對話看")
                             .into_any_element(),
                     })
+                    .children(m.reply.and_then(|id| {
+                        // 後端沒給圖時，她的對話拿回來過就用那則的
+                        let own = m.figure.as_ref().map(|f| (-id, f));
+                        let (id, f) = own.or_else(|| self.natasha_fig(id))?;
+                        self.natasha.figs.view(id, f, w, None, t, cx)
+                    }))
                     // 回答說「像剛剛講的」時要看前文：跳到對話裡那一刻
                     .child(if let Some(None) = p.asked_far.get(&id) {
                         div()

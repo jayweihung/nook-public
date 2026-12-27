@@ -126,7 +126,7 @@ impl Root {
     }
 
     /// 現在看的是哪個分頁
-    fn chip_tab_now(&self) -> Tab {
+    pub(super) fn chip_tab_now(&self) -> Tab {
         match self.drilling() {
             _ if self.chip.about => Tab::About,
             Some(d) => Tab::Labs(d.ex.clone()),
@@ -152,10 +152,12 @@ impl Root {
             Tab::About => self.chip.about = true,
             Tab::Wave(p) => {
                 self.chip.about = false;
+                self.last_step();
                 self.chip_open(p, cx);
             }
             Tab::Src(design, file) => {
                 self.chip.about = false;
+                self.last_step();
                 self.sim_src(design, file, None, cx);
             }
             Tab::Step(id, file) => {
@@ -223,43 +225,78 @@ impl Root {
             return None;
         }
         let now = self.chip_tab_now();
-        Some(
+        // 這一步不只一個檔：分頁列底下再一排，點了換
+        let beside = (now == Tab::Main)
+            .then(|| self.ex_beside(d.path()))
+            .filter(|v| !v.is_empty());
+        let more = beside.map(|v| {
             div()
                 .flex()
                 .flex_none()
-                .items_center()
+                .flex_wrap()
                 .gap(px(4.))
-                .pb(px(6.))
                 .mb(px(12.))
-                .border_b_1()
-                .border_color(rgb(t.line))
-                .children(list.into_iter().enumerate().map(|(i, (label, tab))| {
-                    let on = tab == now;
+                .children(v.into_iter().map(|(label, tab, on)| {
                     div()
-                        .id(("chip-tab", i))
-                        .px(px(10.))
-                        .py(px(4.))
+                        .id(SharedString::from(format!("chip-beside-{label}")))
+                        .px(px(8.))
+                        .py(px(2.))
                         .rounded(px(6.))
-                        .text_size(tx(13.))
+                        .text_size(tx(12.))
                         .cursor_pointer()
                         .text_color(rgb(if on { t.fg } else { t.muted }))
-                        .when(on, |d| d.bg(rgb(t.sel)).font_weight(FontWeight::MEDIUM))
-                        .when(!on, |d| d.hover(|d| d.text_color(rgb(t.fg))))
+                        .when(on, |d| d.bg(rgb(t.sel)))
+                        .when(!on, |d| {
+                            d.hover(|d| d.text_color(rgb(t.fg))).on_click(
+                                cx.listener(move |r, _, _, cx| r.chip_tab_go(tab.clone(), cx)),
+                            )
+                        })
                         .child(label)
-                        .on_click(cx.listener(move |r, _, _, cx| r.chip_tab_go(tab.clone(), cx)))
                 }))
-                .child(
-                    // 右邊只寫一件事：範例的另一步在下載 → 模擬、電路圖在準備或沒弄成 → 那一步沒下載成。
-                    // 左欄這時是訊號，只有這裡看得到。高度固定，換字時底下不跳
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(26.))
-                        .items_center()
-                        .justify_end()
-                        .child(self.tab_doing(d.path(), t, cx)),
-                )
+        });
+        let tabs = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .pb(px(6.))
+            .mb(px(if more.is_some() { 8. } else { 12. }))
+            .border_b_1()
+            .border_color(rgb(t.line))
+            .children(list.into_iter().enumerate().map(|(i, (label, tab))| {
+                let on = tab == now;
+                div()
+                    .id(("chip-tab", i))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .text_size(tx(13.))
+                    .cursor_pointer()
+                    .text_color(rgb(if on { t.fg } else { t.muted }))
+                    .when(on, |d| d.bg(rgb(t.sel)).font_weight(FontWeight::MEDIUM))
+                    .when(!on, |d| d.hover(|d| d.text_color(rgb(t.fg))))
+                    .child(label)
+                    .on_click(cx.listener(move |r, _, _, cx| r.chip_tab_go(tab.clone(), cx)))
+            }))
+            .child(
+                // 右邊只寫一件事：範例的另一步在下載 → 模擬、電路圖在準備或沒弄成 → 那一步沒下載成。
+                // 左欄這時是訊號，只有這裡看得到。高度固定，換字時底下不跳
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(26.))
+                    .items_center()
+                    .justify_end()
+                    .child(self.tab_doing(d.path(), t, cx)),
+            );
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .child(tabs)
+                .children(more)
                 .into_any_element(),
         )
     }

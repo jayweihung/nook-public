@@ -129,7 +129,7 @@ public final class NativeNook {
     /** 第一次進 Wiki：接回上次讀到的頁（別台讀的也接，不見了開首頁），同 wikiPage，多 "jump":"sN" 是上次那段。會連網 */
     public static native String wikiStart();
     /** 每 5 秒：捲到哪、整頁多高（CSS px）、最近 3 分鐘動過、看得到這頁、剛接回還沒動。存讀到哪、送閱讀時間；{} 或 {"login"}。會連網 */
-    public static native String wikiTick(float scroll, float height, boolean active, boolean seen, boolean hold);
+    public static native String wikiTick(String slug, float scroll, float height, boolean active, boolean seen, boolean hold);
     /** 先不提醒："next" 這本書的下一頁、"pre" 這頁的先修；回 {"strip","pre"}（同 wikiPage 裡的），不連網 */
     public static native String wikiQuiet(String what);
     /** 原書：捲到哪、整頁多高（CSS px）。{"book":{id,kind,title},"from":頁碼|null}、{"media","title"} 或 {"error"}。書摘頁第一次會連網拿原書目錄 */
@@ -461,8 +461,8 @@ public final class NativeNook {
 
     /** 轉到 yaw（左右）、pitch（上下）弧度畫一張 RGBA 進 out（side×side×4）；已經換掉是 false */
     public static native boolean propDraw(int no, float yaw, float pitch, java.nio.ByteBuffer out);
-    /** 舉手那題（id）的回答裡老師畫的圖，同 lessonFigure */
-    public static native byte[] lessonHandFigure(long id, int w, int h);
+    /** 舉手那幾題的回答裡 key 那張圖，同 natashaFigure */
+    public static native byte[] lessonHandFigure(long key, int w, int h);
     /** 她的回答切成幾塊（不連網，UI 執行緒可叫）：{"blocks":[{"text","spans":[[開始,結束,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]} */
     public static native String natashaRich(String md, int from, int to, String sources);
     public static native String spot(String url);
@@ -471,7 +471,7 @@ public final class NativeNook {
     /** Natasha 的口音和語調（#1259）：pick 空的只看現在的，「us/gentle」是換。
      *  {"label","accents":[{"id","label"}],"tones","accent","tone","new","fell":字|null,"sample"}；沒得選是 {} */
     public static native String natashaVoice(String pick);
-    /** Natasha 對話串（舊的在前），here 那一頁的那一串（#870）：{"lines":[{"mine","body"}],"job":還在寫的那輪|null,"topic","label"} */
+    /** Natasha 對話串（舊的在前），here 那一頁的那一串（#870）：{"lines":[{"mine","body","fig":有圖,"key":拿圖用的,"what":圖說,"link":圖說點了去哪,"paint":自己有淺色底，不用墊黑板色}],"job":還在寫的那輪|null,"topic","label"} */
     public static native String natashaChat(String here);
     /** 字幕框要找的那則不在拿回來的對話裡（#1211）：topic（空的是一般那串）那一串 id 前後那段，舊的在前：{"lines":[…]}（那則不在這串是空的）或 {"error","login"}。會連網 */
     public static native String natashaAround(String topic, long id);
@@ -485,7 +485,10 @@ public final class NativeNook {
     public static native String natashaSendPicture(byte[] image);
     /** 附過的圖；過期清掉的回空的陣列，這次拿不到回 null */
     public static native byte[] natashaPicture(long id);
-    /** 寫到哪：{"writing","partial","mood","looking","doing","held","rev","next","say":[可以念的句子]}；帶上次的 rev（會等到有新的才回），
+    /** 她回答裡的圖，key 是那則給的（會畫、會連網，拿過的留著）：svg 畫進 w×h 像素的 PNG，書和 Wiki 的原圖是原檔；
+     *  沒有這張、畫不出來回空的陣列，這次拿不到回 null */
+    public static native byte[] natashaFigure(long key, int w, int h);
+    /** 寫到哪：{"writing","partial","mood","looking","doing","held","rev","next","say":[可以念的句子],"figure":寫到一半先交的圖（欄位同對話串那則）|null}；帶上次的 rev（會等到有新的才回），
      *  next 毫秒後再問；writing 是 false 就叫 natashaFinish */
     public static native String natashaLive(long job, String rev);
     /** 還沒有字時那一行：在做什麼、過了幾秒；doing 是 null：剛送出。不連網 */
@@ -573,6 +576,9 @@ public final class NativeNook {
      * 走一步，把 21 條高度（0–1，中間是最新的）填進 out（長度 21）。每幀在 UI 執行緒叫
      */
     public static native void voiceBars(String state, float level, float[] out);
+    /** 人物馬上演一下（praise 答對、regret 答錯…），不用在講話；跟 avatarDraw 一樣在畫圖執行緒叫 */
+    public static native void avatarReact(String mood);
+
     /** 上次叫到現在每幀花多久，叫完重算：{"gpu","w","h","frames","p50","p95","gpu_p50","gpu_p95"}（毫秒）；還沒開是 null */
     public static native String avatarStats();
     /** 放掉 GPU 和模型（離開畫面、登出；signOut 也會放）。模型檔由呼叫端刪 */

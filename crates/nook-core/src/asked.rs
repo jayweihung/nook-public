@@ -22,6 +22,9 @@ pub struct Mark {
     pub reply: Option<i64>,
     /// 她回的內容；還沒回、舊後端沒給是 None
     pub answer: Option<String>,
+    /// 她那則的圖，畫在 answer 下面；後端沒給是 None
+    #[serde(deserialize_with = "crate::hand::drawn")]
+    pub figure: Option<crate::lesson::Figure>,
     /// 問的時候播到哪
     pub position_ms: Option<i64>,
     /// 他選的字（「講解這句」送的是那句字幕）；沒選是空的

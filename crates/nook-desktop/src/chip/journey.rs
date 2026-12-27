@@ -293,7 +293,9 @@ impl Root {
                 j.sending = None;
                 match got {
                     Ok(v) => {
+                        let ok = v.ok;
                         j.study.got(n, &lab, a, v);
+                        r.natasha_react(ok);
                         if w == Jr::Llm {
                             r.map_answered();
                             return;

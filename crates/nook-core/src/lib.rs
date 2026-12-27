@@ -11,7 +11,7 @@ pub mod changes;
 pub mod chat;
 pub mod chip_text;
 pub mod classroom;
-pub use common_voice::{ear, open_mic};
+pub use common_voice::{ear, open_mic, slot};
 pub mod eda;
 pub mod find;
 pub mod flow;

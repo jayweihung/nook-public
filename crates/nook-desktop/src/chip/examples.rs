@@ -56,11 +56,11 @@ pub(crate) struct Examples {
     /// 不照 pick：點了別的範例下載失敗時，pick 換了但畫面還是原來的檔
     shown: HashMap<PathBuf, String>,
     /// 正在下載的那個
-    fetching: Option<String>,
+    pub(super) fetching: Option<String>,
     /// 最後一次要開的（哪個檔、指到哪）：再試一次照它
     asked: Option<(Example, Option<InChip>)>,
     /// 沒打開的那個和原因：寫在它那一排、那張卡底下，不寫在離得遠的最上面
-    bad: Option<(String, SharedString)>,
+    pub(super) bad: Option<(String, SharedString)>,
     /// 讀不到清單
     note: Option<SharedString>,
     /// 按過標題收合、展開；None 照預設（沒開檔或正在看範例才展開）
@@ -497,12 +497,9 @@ impl Root {
             self.ex_pick_design(&ex, cx);
         }
         let id = ex.id.clone();
+        self.last_step();
         let e = &mut self.chip.ex;
         e.pick = Some(id.clone());
-        e.bad = None;
-        // 上一次模擬、電路圖沒弄成的那句收掉：分頁列右邊只寫最後按的這一步
-        self.chip.sim.note = None;
-        let e = &mut self.chip.ex;
         let Some(dir) = eda::dir() else {
             e.bad = Some((id, "找不到快取資料夾，存不了範例".into()));
             return cx.notify();
@@ -1352,6 +1349,17 @@ impl Root {
             v.insert(at.min(v.len()), c);
         }
         v
+    }
+
+    /// 跟開著的檔同一步的其他檔（見 [`Example::beside`]）：名字、點了去哪、是不是現在這個
+    pub(super) fn ex_beside(&self, path: &Path) -> Vec<(SharedString, Tab, bool)> {
+        let Some(x) = self.ex_of(path) else {
+            return Vec::new();
+        };
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        (x.beside(&name).into_iter())
+            .map(|(i, label, on)| (label.into(), Tab::Step(x.id.clone(), i), on))
+            .collect()
     }
 
     /// 開這個範例的第 `file` 個檔（分頁列點過來）

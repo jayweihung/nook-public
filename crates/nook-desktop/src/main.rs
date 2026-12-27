@@ -11,6 +11,7 @@ mod chart;
 mod chip;
 mod classroom;
 mod deep;
+mod figs;
 mod hand;
 mod icons;
 #[cfg(test)]

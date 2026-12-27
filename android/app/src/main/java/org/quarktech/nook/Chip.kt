@@ -378,11 +378,11 @@ internal class Chip(private val act: NookActivity) {
     }
 
     /** 五步一排：有檔的點了開（cur 是現在開的檔索引，null 是在清單上），缺的灰掉、點了說原因 */
-    private fun steps(id: String, st: JSONArray, cur: Int?, x0: Int, more: List<View> = emptyList()) = act.sideRow((0 until st.length()).map { k ->
+    private fun steps(id: String, st: JSONArray, cur: Int?, x0: Int, more: List<View> = emptyList(), same: List<Int> = emptyList()) = act.sideRow((0 until st.length()).map { k ->
         val s = st.getJSONObject(k)
         val f = s.optInt("file", -1)
         val label = "${k + 1} ${s.optString("label")}"
-        if (f != -1) act.chip(label, f == cur && drill == null && sweep == null && writing == null) { if (f != cur) open(id, f) else if (drill != null) labDo("lab-off") else if (sweep != null) labDo("sweep-off") else if (writing != null) labDo("write-off") }
+        if (f != -1) act.chip(label, (f == cur || f in same) && drill == null && sweep == null && writing == null) { if (f != cur) open(id, f) else if (drill != null) labDo("lab-off") else if (sweep != null) labDo("sweep-off") else if (writing != null) labDo("write-off") }
         else act.chip(label, false) { act.toast(s.optString("label") + "：" + s.optString("why")) }.apply {
             alpha = 0.45f; contentDescription = label + "，" + s.optString("why")
         }
@@ -449,6 +449,8 @@ internal class Chip(private val act: NookActivity) {
         // 範例的五步 SystemC 模型 → RTL → 波形 → 電路圖 → 版圖：點了換那一步的檔
         val ex = str(d, "example")
         val fs = d.optJSONArray("files")
+        val beside = d.optJSONArray("beside")?.let { b -> (0 until b.length()).map(b::getJSONObject) }.orEmpty()
+        val same = beside.map { it.optInt("file") }
         if (ex != null) d.optJSONArray("steps")?.let { st ->
             val cur = if (d.optString("file") == NETLIST) CIRCUIT
                 else (0 until (fs?.length() ?: 0)).firstOrNull { fs!!.getJSONObject(it).optString("name") == d.optString("file") } ?: -1
@@ -456,12 +458,17 @@ internal class Chip(private val act: NookActivity) {
                 if (d.isNull("sweep")) null else act.chip("改數值", sweep != null && drill == null) { if (sweep == null || drill != null) labDo("sweep-on") },
                 if (d.isNull("write")) null else act.chip("自己寫", writing != null && drill == null) { if (writing == null || drill != null) labDo("write-on") },
                 if (d.optBoolean("labs")) act.chip("動手題", drill != null) { if (drill == null) open(0) { NativeNook.chipLabs(ex, null) } } else null,
-            )))
+            ), same))
         }
         val (dr, sw) = drill to sweep
         val wr = writing?.takeIf { dr == null }
         // 做題、改數值、自己寫時把地方留給題目和波形
         val plain = dr == null && sw == null && wr == null
+        // 這一步不只一個檔（六站的版圖、程式和測試台）：再一排，點了換
+        if (plain && same.isNotEmpty()) root.addView(act.sideRow(beside.map { b ->
+            val f = b.optInt("file")
+            act.chip(b.optString("label"), b.optBoolean("on")) { if (!b.optBoolean("on")) open(ex!!, f) }
+        }, 8))
         if (plain) str(d, "look_at")?.let { s ->
             root.addView(text("看哪裡：$s", 13f, col(R.color.muted)).apply {
                 maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(16), dp(2), dp(16), dp(6))

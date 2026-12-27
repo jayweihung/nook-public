@@ -551,13 +551,13 @@ impl Text {
                 // 點圖：放大看；站內圖還沒拿到就不動
                 if let Some(u) = url.strip_prefix(wiki::BIG_URL) {
                     if let Some(f) = pics.get(u) {
-                        cx.set_global(BigFig(Some(f.clone())));
+                        cx.set_global(BigFig(Some(f.clone()), false));
                     }
                     return;
                 }
                 let n = url.strip_prefix(wiki::FIG_URL);
                 match n.and_then(|n| big.get(n.parse::<usize>().ok()?)) {
-                    Some(f) => cx.set_global(BigFig(Some(f.clone()))),
+                    Some(f) => cx.set_global(BigFig(Some(f.clone()), false)),
                     None => link(url.to_string(), cx),
                 }
             });

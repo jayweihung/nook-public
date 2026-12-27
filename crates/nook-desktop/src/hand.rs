@@ -12,8 +12,8 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{
-    div, prelude::*, rgb, AnyElement, Context, Focusable, FontWeight, Image, ImageSource,
-    MouseButton, ScrollHandle, Window,
+    div, prelude::*, rgb, AnyElement, Context, Focusable, FontWeight, ImageSource, MouseButton,
+    ScrollHandle, Window,
 };
 use nook_core::api::ApiError;
 use nook_core::chat::{go_on_only, hold_only};
@@ -22,6 +22,7 @@ use nook_core::lesson::lecture_lines;
 use nook_core::open_mic::{self, By};
 use nook_core::spot::opens;
 
+use crate::figs::Figs;
 use crate::lesson::Seat;
 use crate::natasha::{
     composer, composer_go, composer_row, hear, keep_up, prep_secs, reveal, said_view, talk_pill,
@@ -62,7 +63,7 @@ impl Root {
         }
         s.hand_retry = None;
         s.answer.clear();
-        s.hand_figs.clear();
+        s.hand_figs = Figs::default();
         // 換了張從頭看
         (s.page, s.follow, s.away) = Default::default();
         let tutor = s.tutor.clone();
@@ -84,7 +85,7 @@ impl Root {
                     Err(ApiError::Unauthorized) => return r.expired(),
                     Err(_) => s.hand.load_failed(&key),
                 }
-                s.draw_hand_figs();
+                r.figs_ready(With::Teacher, cx);
                 r.hand_tick(cx);
                 cx.notify();
             });
@@ -444,8 +445,8 @@ impl Root {
                     Err(_) => s.hand.status_failed(&key, id, now_ms()),
                 }
                 wait = s.hand.wait_ms(now_ms()).unwrap_or(0).min(TICK_MS);
-                s.draw_hand_figs();
                 let say = s.hand.take_say();
+                r.figs_ready(With::Teacher, cx);
                 r.hand_say(say, cx);
                 r.hand_go(cx);
                 cx.notify();
@@ -751,21 +752,18 @@ impl Root {
                         small(w, color)
                     })),
             );
+        // 卡片裡面多寬：兩邊共 76
+        let w =
+            crate::theme::unpx(s.page.bounds().size.width).min(crate::lesson::LINE_W + 48.) - 76.;
         let said = s.answer_spots.get(s.answer_at).filter(|_| s.answering);
         for (i, a) in h.asks.iter().enumerate() {
             let said = said.filter(|(id, _)| *id == a.id).map(|(_, at)| at.clone());
             let follow = (!s.away).then(|| s.page.clone());
-            d = d.child(ask_card(
-                i,
-                i + 1 == h.asks.len(),
-                a,
-                s.hand_figs.get(&a.id),
-                said,
-                follow,
-                t,
-                window,
-                cx,
-            ));
+            let last = i + 1 == h.asks.len();
+            // 正在念最新那題：keep_up 顧著那句，晚到的圖不另外往回捲
+            let pin = (said.is_none() || !last || s.away).then_some((&s.page, 0.5));
+            let fig = (a.figure.as_ref()).and_then(|f| s.hand_figs.view(a.id, f, w, pin, t, cx));
+            d = d.child(ask_card(i, last, a, fig, said, follow, t, window, cx));
         }
         // 念完了要再聽：在這裡從頭念；正在念的那一排在下面老師旁邊
         if !s.answering {
@@ -818,6 +816,14 @@ impl Root {
                             }))
                     })),
             );
+        }
+        // 點了就問：老師在答時收起來
+        if !h.asking && !h.queued() && !h.asks.last().is_some_and(|a| a.running()) {
+            let quick = nook_core::hand::starters(s).iter().enumerate();
+            d = d.child(ui::wrap().gap(px(8.)).children(quick.map(|(i, &q)| {
+                ui::chip(("hand-quick", i), q, false, t)
+                    .on_click(cx.listener(move |r, _, _, cx| r.hand_ask(q.into(), cx)))
+            })));
         }
         let talk = talk_pill("hand-talk", s.hand_rec.as_ref(), s.hand_hearing, t)
             .tooltip(|w, cx| {
@@ -884,7 +890,7 @@ fn ask_card(
     i: usize,
     last: bool,
     a: &Ask,
-    fig: Option<&Arc<Image>>,
+    fig: Option<gpui_kit::Div>,
     said: Option<Range<usize>>,
     page: Option<ScrollHandle>,
     t: &Tokens,
@@ -944,6 +950,6 @@ fn ask_card(
                         }),
                 )
         })
-        .children(fig.map(|f| crate::lesson::fig_view(f, crate::lesson::FIG_H, t)))
+        .children(fig)
         .children(a.figure_line().map(|w| small(w, t.muted)))
 }

@@ -149,7 +149,7 @@ internal class Journey(
         act.refresh()
         ask({ n == sends }, { NativeNook.journeyAnswer(ex, lab, pick, fill) }) { r ->
             sending = null
-            if (r.has("error")) failed[lab] = r.optString("error") else { j = JSONObject(NativeNook.journeyView(ex)); answered() }
+            if (r.has("error")) failed[lab] = r.optString("error") else { j = JSONObject(NativeNook.journeyView(ex)); if (r.has("right")) act.avAnswered(r.optBoolean("right")); answered() }
         }
     }
 
