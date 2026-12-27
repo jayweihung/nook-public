@@ -27,7 +27,6 @@ mod local_src;
 mod local_wiki;
 mod login;
 mod media;
-mod mic_busy;
 mod natasha;
 mod palette;
 mod picture;

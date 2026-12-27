@@ -1,12 +1,12 @@
 //! 一直聊要不要自己開始（#1260）。預設就聊，不用先按那顆；會開麥克風的都是他自己做的那一下。
-//! 電腦和手機都問 [`start`]，自己不另外判斷。
+//! QuarkTech 和 Nook、電腦和手機都問 [`start`]，自己不另外判斷。
 
 /// 他做了什麼
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum By {
-    /// 按「一直聊」
+    /// 按開始聊的那顆（麥克風、一直聊）
     Talk,
-    /// 按「講解這句」這類按鈕替他問的，或按著說話問的一句
+    /// 按「講解這句」、建議的問題這類按鈕替他問的，或按著說話問的
     Button,
     /// 打字送出
     Type,
@@ -19,7 +19,7 @@ pub enum By {
 /// 那一下的狀況
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Now {
-    /// 不能聊的地方：日報、開著自己電腦上的東西、沒登入
+    /// 不能聊的地方：日報、開著自己電腦上的東西、沒登入、沒有權限
     pub never: bool,
     /// 這次開著 App 按過「結束」（Natasha 和老師同一個；登出、再按一直聊就清掉）
     pub ended: bool,
@@ -41,9 +41,10 @@ pub enum Start {
     Busy,
 }
 
-pub const BUSY: &str = "別的 App 正在用麥克風，先不聽。要聊按一直聊";
+pub const BUSY: &str = "別的 App 正在用麥克風，先不聽。要聊就自己按開";
+
 /// 暫停中的聊天要接著聽時，別的 App 在用麥克風：整個結束
-pub const BUSY_BACK: &str = "別的 App 正在用麥克風，先結束聊天了。要聊按一直聊";
+pub const BUSY_BACK: &str = "別的 App 正在用麥克風，先結束聊天了。要聊就自己按開";
 
 pub fn start(by: By, now: Now) -> Start {
     let wants = match by {
@@ -102,7 +103,7 @@ mod tests {
         }
     }
 
-    /// 開會時不會把會議錄進去：按著說話那句照送，但不留著聽；只有他自己按一直聊照開
+    /// 開會時不會把會議錄進去：按著說話那句照送，但不留著聽；只有他自己按開始聊的那顆照開
     #[test]
     fn a_meeting_keeps_it_shut() {
         let now = Now { busy: true, ..OK };

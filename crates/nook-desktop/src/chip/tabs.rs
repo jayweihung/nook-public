@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{div, prelude::*, rgb, AnyElement, Context, FontWeight, SharedString};
 
 use super::{src, Doc};
@@ -33,6 +34,24 @@ pub(super) enum Tab {
     Write(String),
     /// 這個範例的動手題（範例的 id）：題目在旁邊，波形、板子照樣看得到
     Labs(String),
+}
+
+/// 分頁列右邊的一行字，太長截掉。`bad` 是沒弄成的原因：靠左（靠右的話截掉時會少掉開頭），停在上面看全文
+pub(super) fn one_line(text: SharedString, bad: bool, t: &Tokens) -> impl IntoElement {
+    let full = text.clone();
+    div()
+        .id("chip-doing")
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .text_size(tx(12.))
+        .text_color(rgb(if bad { t.warn } else { t.muted }))
+        .child(text)
+        .when(!bad, |d| d.text_right())
+        .when(bad, |d| {
+            d.pl(px(8.))
+                .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
+        })
 }
 
 impl Root {
@@ -229,19 +248,32 @@ impl Root {
                         .child(label)
                         .on_click(cx.listener(move |r, _, _, cx| r.chip_tab_go(tab.clone(), cx)))
                 }))
-                .child({
-                    let (text, bad) = self.sim_doing().unwrap_or(("Tab 切換".into(), false));
+                .child(
+                    // 右邊只寫一件事：範例的另一步在下載 → 模擬、電路圖在準備或沒弄成 → 那一步沒下載成。
+                    // 左欄這時是訊號，只有這裡看得到。高度固定，換字時底下不跳
                     div()
+                        .flex()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_right()
-                        .text_size(tx(12.))
-                        .text_color(rgb(if bad { t.warn } else { t.muted }))
-                        .child(text)
-                })
+                        .h(px(26.))
+                        .items_center()
+                        .justify_end()
+                        .child(self.tab_doing(d.path(), t, cx)),
+                )
                 .into_any_element(),
         )
+    }
+
+    fn tab_doing(&self, path: &std::path::Path, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(x) = self.ex_doing(path, t, cx) {
+            return x;
+        }
+        let sim = self.sim_doing();
+        if let Some(x) = (sim.is_none().then(|| self.ex_failed(path, t, cx))).flatten() {
+            return x;
+        }
+        let (text, bad) = sim.unwrap_or(("Tab 切換".into(), false));
+        one_line(text, bad, t).into_any_element()
     }
 
     /// 「說明」分頁的內容

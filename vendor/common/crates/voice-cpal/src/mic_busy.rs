@@ -2,12 +2,11 @@
 //! 會議的聲音會被當成他說的送出去。只看有沒有，不看是誰、不存。
 
 pub fn others_listening() -> bool {
-    // 閘門跑「開會中」用：有這個檔就算。正式版不認
-    #[cfg(debug_assertions)]
-    if std::env::var_os("NOOK_MEETING").is_some_and(|f| std::path::Path::new(&f).exists()) {
-        return true;
-    }
-    system()
+    // 測試「開會中」用：debug build 帶 `VOICE_MEETING=<檔>`，有這個檔就算（正式版不認）
+    let fake = cfg!(debug_assertions).then(|| std::env::var_os("VOICE_MEETING"));
+    fake.flatten()
+        .is_some_and(|f| std::path::Path::new(&f).exists())
+        || system()
 }
 
 /// Mac：問 CoreAudio 哪些程式正在收音，扣掉自己（14.2 起才有這份清單，更舊的查不到，當作沒有）
@@ -98,26 +97,41 @@ fn system() -> bool {
     })
 }
 
-/// Windows：系統記著每個程式最後一次用麥克風的起訖（工作列的麥克風圖示也看這個），還沒寫結束的就是正在用
+/// Windows：問每支麥克風上有哪些程式正在收音，扣掉自己。只看現在開著的：上次當掉的程式不會一直算在用
 #[cfg(windows)]
 fn system() -> bool {
-    use windows_registry::CURRENT_USER;
+    use windows::core::{Interface, Result};
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
 
-    const AT: &str = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
-    let me = std::env::current_exe().unwrap_or_default();
-    let me = me.to_string_lossy().replace('\\', "#");
-    [AT.to_owned(), format!(r"{AT}\NonPackaged")]
-        .iter()
-        .filter_map(|at| CURRENT_USER.open(at).ok())
-        .any(|k| {
-            let Ok(apps) = k.keys() else { return false };
-            apps.filter(|app| !app.eq_ignore_ascii_case(&me))
-                .filter_map(|app| k.open(app).ok())
-                .any(|app| {
-                    app.get_u64("LastUsedTimeStart").is_ok_and(|t| t > 0)
-                        && app.get_u64("LastUsedTimeStop").is_ok_and(|t| t == 0)
-                })
-        })
+    let me = std::process::id();
+    // SAFETY: 呼叫者那條執行緒開過 COM 的，再開一次沒有影響；拿到的都在這一層放掉
+    let mics = || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let mics = all.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+        (0..mics.GetCount()?)
+            .map(|i| mics.Item(i))
+            .collect::<Result<Vec<_>>>()
+    };
+    // SAFETY: 同上
+    let using = |app: IAudioSessionControl| unsafe {
+        Result::Ok(
+            app.GetState()? == AudioSessionStateActive
+                && app.cast::<IAudioSessionControl2>()?.GetProcessId()? != me,
+        )
+    };
+    // SAFETY: 同上
+    let used = |mic: &IMMDevice| unsafe {
+        let apps =
+            (mic.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)?).GetSessionEnumerator()?;
+        let n = apps.GetCount()?;
+        Result::Ok((0..n).any(|i| apps.GetSession(i).and_then(using).unwrap_or(false)))
+    };
+    // 一個程式、一支麥克風問不到，照樣看下一個
+    (mics().unwrap_or_default().iter()).any(|m| used(m).unwrap_or(false))
 }
 
 /// Linux 電腦版沒有麥克風

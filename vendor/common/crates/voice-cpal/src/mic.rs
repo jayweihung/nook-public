@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::echo::Echo;
+pub use crate::mic_busy::others_listening;
 use crate::out::{self, DeviceId};
 use crate::{input, lock, Speaker, Tap};
 use common_voice::ear::{Ear, Heard};

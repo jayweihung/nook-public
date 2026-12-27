@@ -266,7 +266,7 @@ impl Root {
             ended: self.chat_ended,
             voice: theme::look().voice,
             // 自己已經在聽就不用問
-            busy: !on && crate::mic_busy::others_listening(),
+            busy: !on && common_voice_cpal::mic::others_listening(),
             playing: self.others_loud(w) || w == With::Natasha && self.lecture_voiced(),
             other: self.chat_with(w.other()).is_some_and(|c| !c.paused()),
         };
@@ -605,7 +605,7 @@ impl Root {
             return self.chat_end(w, Some(why), cx);
         }
         // 暫停時他去開會了：不自己把麥克風打開
-        if crate::mic_busy::others_listening() {
+        if common_voice_cpal::mic::others_listening() {
             return self.chat_end(w, Some(open_mic::BUSY_BACK), cx);
         }
         let mic = self.chat_mic(w, &c.slips);

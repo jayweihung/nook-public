@@ -182,13 +182,13 @@ impl Decoded {
                 let v = if bad {
                     Val::X
                 } else {
-                    Val::Bus(r.text.clone())
+                    Val::Text(r.text.clone())
                 };
                 at.push((t(r.t0), v, &r.text));
                 // 至少一個時間單位寬，起始、停止這種一瞬間的才看得到
                 let end = t(r.t1).max(t(r.t0) + 1);
                 if items.get(i + 1).is_none_or(|n| t(n.t0) > end) {
-                    at.push((end, Val::Bus(String::new()), ""));
+                    at.push((end, Val::Text(String::new()), ""));
                 }
             }
             if !at.is_empty() {
@@ -230,7 +230,7 @@ impl Decoded {
                     width: 8,
                     value,
                     segs: (segs.into_iter())
-                        .filter(|s: &Seg| s.v != Val::Bus(String::new()))
+                        .filter(|s: &Seg| s.v != Val::Text(String::new()))
                         .collect(),
                 }
             })
@@ -393,8 +393,8 @@ mod tests {
         assert_eq!(
             r.segs,
             [
-                seg(20, 40, Val::Bus("H".into())),
-                seg(40, 60, Val::Bus("i".into())),
+                seg(20, 40, Val::Text("H".into())),
+                seg(40, 60, Val::Text("i".into())),
                 seg(80, 100, Val::X)
             ]
         );

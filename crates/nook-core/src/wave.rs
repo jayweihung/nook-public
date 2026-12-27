@@ -80,8 +80,10 @@ pub enum Val {
     X,
     /// 高阻；多位元要每一位都是 z
     Z,
-    /// 照那列的進位寫好（十六進位大寫、不含 0x、照位元寬補 0；見 [`Radix`]）；實數、字串照原樣
+    /// 照那列的進位寫好（十六進位大寫、不含 0x、照位元寬補 0；見 [`Radix`]）
     Bus(String),
+    /// 不是照進位寫的字（字串、實數、協定翻譯）：照原樣
+    Text(String),
     /// 太密
     Dense,
 }
@@ -93,7 +95,7 @@ impl Val {
             Val::Bit(b) => b.to_string(),
             Val::X => "x".into(),
             Val::Z => "z".into(),
-            Val::Bus(s) => s.clone(),
+            Val::Bus(s) | Val::Text(s) => s.clone(),
             Val::Dense => String::new(),
         }
     }
@@ -670,8 +672,8 @@ fn val(v: SignalValueRef, rx: Radix) -> Val {
         }
         // 事件（VCD 的 event）當成一個 1
         SignalValueRef::Event => Val::Bit(1),
-        SignalValueRef::String(s) => Val::Bus(s.to_string()),
-        SignalValueRef::Real(r) => Val::Bus(r.to_string()),
+        SignalValueRef::String(s) => Val::Text(s.to_string()),
+        SignalValueRef::Real(r) => Val::Text(r.to_string()),
     }
 }
 

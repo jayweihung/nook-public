@@ -1222,3 +1222,47 @@ fn pills_stay_below_legend_row_in_short_pane() {
         .collect();
     assert!(ticks.iter().all(|&y| y >= 16.0), "{ticks:?}");
 }
+
+/// 電腦版 4 宮格的 MACD／KD（圖區約 50px、值寫在資訊列）：第二顆膠囊放不進軸時不畫進圖區蓋最新的線
+#[test]
+fn hidden_dropped_pills_stay_out_of_short_pane() {
+    let o = ChartOptions {
+        dropped_pills_in_pane: true,
+        hide_dropped_pills: true,
+        ..Default::default()
+    };
+    let mut c = Chart::new(o, Box::new(FixedWidthMeasurer), 360.0, 40.0 + 26.0);
+    c.set_times(
+        (0..30)
+            .map(|i| HorzTime::parse_business_day(&format!("2026-01-{:02}", i + 1)).unwrap())
+            .collect(),
+    );
+    let flat = |v: f64| Line {
+        values: vec![Some(v); 30],
+        options: LineOptions::moving_average("#2196f3"),
+    };
+    c.set_lines(vec![flat(-0.5), flat(-0.47)]);
+    let pill = |label: &str, i| AxisPill {
+        label: label.into(),
+        color: "#2196f3".into(),
+        value: PillValue::Line(i),
+        emphasis: false,
+        outline_on: None,
+        format: None,
+    };
+    c.set_axis_pills(vec![pill("DIF", 0), pill("DEA", 1)]);
+    c.set_min_top_px(20.0);
+    c.fit_content();
+    let f = c.render();
+    let pw = f.layout.pane_width;
+    let labels: Vec<(&str, f64)> = (f.overlay.iter())
+        .filter_map(|p| match p {
+            Prim::Text { text, x, .. } if text == "DIF" || text == "DEA" => {
+                Some((text.as_str(), *x))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(labels.len(), 1, "{labels:?}");
+    assert!(labels[0].0 == "DIF" && labels[0].1 >= pw, "{labels:?} {pw}");
+}

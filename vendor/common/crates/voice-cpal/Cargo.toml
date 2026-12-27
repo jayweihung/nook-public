@@ -8,7 +8,7 @@ description = "電腦版的念稿播放和麥克風（cpal）；不連網，qt-a
 
 [features]
 # 說話鍵、一直聊；只念稿的 App 不開
-mic = ["dep:sonora-aec3", "dep:coreaudio-rs", "dep:objc2-audio-toolbox", "dep:windows"]
+mic = ["dep:sonora-aec3", "dep:coreaudio-rs", "dep:objc2-audio-toolbox", "dep:objc2-core-audio", "dep:objc2-core-foundation", "dep:windows"]
 
 [dependencies]
 common-voice = { path = "../voice" }
@@ -22,6 +22,9 @@ cpal = "=0.18.2"
 [target.'cfg(target_os = "macos")'.dependencies]
 coreaudio-rs = { version = "=0.14.2", optional = true }
 objc2-audio-toolbox = { version = "=0.3.2", optional = true }
+# 別的 App 在用麥克風時不自己開始聽（src/mic_busy.rs）
+objc2-core-audio = { version = "=0.3.2", optional = true }
+objc2-core-foundation = { version = "=0.3.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.62.2", optional = true, features = [

@@ -484,6 +484,8 @@ pub struct ChartOptions {
     /// App 用（網站沒有，預設 false）：pills_min_ticks 拿掉的膠囊改畫在圖區裡（標題照寫），右軸的從價格軸旁往左讓開
     /// K 棒、線、量柱、標記；不然那條價格線只剩一條沒標籤的虛線
     pub dropped_pills_in_pane: bool,
+    /// App 用（預設 false）：放不進價格軸的膠囊不畫進圖區。給值已經寫在資訊列的矮副圖：畫進去只會蓋住最新幾根線
+    pub hide_dropped_pills: bool,
     /// App 用（網站沒有，預設 false）：相鄰兩個刻度不能都被膠囊蓋住（每兩個看得到的刻度中間最多藏一個），不然從清單最後面拿掉膠囊。
     /// 膠囊擠在現價附近時，那一段至少還看得出一格多少（pills_min_ticks 只管總數，留下的常是最上最下幾個）
     pub pills_keep_alternate_ticks: bool,
@@ -593,6 +595,7 @@ impl Default for ChartOptions {
             pill_font_size: 10.0,
             price_labels_inside: false,
             dropped_pills_in_pane: false,
+            hide_dropped_pills: false,
         }
     }
 }
@@ -3617,7 +3620,7 @@ impl Chart {
                 self.measurer.as_ref(),
                 self.options.pill_font_size,
             );
-            if !self.options.dropped_pills_in_pane {
+            if !self.options.dropped_pills_in_pane || self.options.hide_dropped_pills {
                 dropped.clear();
             }
             if !left {

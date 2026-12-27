@@ -3536,7 +3536,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         // 剛才停的是 Nook 自己的影片就不用問；別的 App 在播就不搶
         if (chatLoudAt < chatPausedAt - 1000 && audio.isMusicActive) return chatEnd("別的 App 在播聲音，先結束聊天了")
         // 暫停時他去開會了：不自己把麥克風打開
-        if (micBusy()) return chatEnd("別的 App 正在用麥克風，先結束聊天了。要聊按一直聊")
+        if (micBusy()) return chatEnd("別的 App 正在用麥克風，先結束聊天了。要聊就自己按開")
         chatBackAt = SystemClock.uptimeMillis()
         chatOpen()
         chatUnhold()

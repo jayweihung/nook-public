@@ -96,6 +96,8 @@ pub enum Val {
     Z,
     /// 照那一列的進位寫好的字串（core 給：hex／dec／signed／bin）
     Bus(String),
+    /// 不是照進位寫的字（字串、實數、協定翻譯）：放不下就不寫，不動前面的 0
+    Text(String),
     /// 這一段太密，畫成一塊陰影
     Dense,
 }
@@ -187,6 +189,16 @@ fn clip_path(m: &dyn TextMeasurer, s: &str, f: &str, max: f64) -> String {
         }
     }
     clip(m, rest, f, max)
+}
+
+/// 照位元寬補的 0 拿掉（全是 0 留一位）
+fn no_leading_zeros(v: &str) -> &str {
+    let t = v.trim_start_matches('0');
+    if t.is_empty() && !v.is_empty() {
+        &v[v.len() - 1..]
+    } else {
+        t
+    }
 }
 
 pub(crate) fn clip(m: &dyn TextMeasurer, s: &str, f: &str, max: f64) -> String {
@@ -449,7 +461,9 @@ impl WaveView {
             let sw = x1 - x0;
             // 窄到不到 1.5 像素的非 1 位元段一律當太密（core 該先切好，這裡是保險）
             let v = match &s.v {
-                Val::Bus(_) | Val::X | Val::Z if sw < 1.5 && row.width > 1 => &Val::Dense,
+                Val::Bus(_) | Val::Text(_) | Val::X | Val::Z if sw < 1.5 && row.width > 1 => {
+                    &Val::Dense
+                }
                 v => v,
             };
             match v {
@@ -491,7 +505,7 @@ impl WaveView {
                         1.5,
                     ));
                 }
-                Val::Bus(hex) => {
+                Val::Bus(s) | Val::Text(s) => {
                     let sl = SLANT.min(sw / 2.0);
                     out.push(stroke(
                         vec![
@@ -508,9 +522,14 @@ impl WaveView {
                     ));
                     // 放得下才寫，不縮、不切半個字。字在中線上，斜邊在那裡幾乎不佔寬；
                     // 留白抓寬了，手機直立看整段時一位數的值會整排不見
-                    if m.measure(hex, f).width + 4.0 <= sw {
+                    let fits = |s: &str| m.measure(s, f).width + 4.0 <= sw;
+                    let short = match v {
+                        Val::Bus(_) => no_leading_zeros(s),
+                        _ => s,
+                    };
+                    if let Some(s) = [s.as_str(), short].into_iter().find(|s| fits(s)) {
                         out.push(text(
-                            hex.clone(),
+                            s.to_string(),
                             (x0 + x1) / 2.0,
                             mid + FONT_PX * 0.35,
                             col.fg,
@@ -652,6 +671,27 @@ mod tests {
         let t = texts(&ps);
         assert!(t.contains(&"a5") && !t.contains(&"ff"));
         assert!(t.contains(&"c"));
+        // 32 位元的 9 是「00000009」：放不下就去掉前面的 0；全 0 留一位；翻譯、字串不動
+        let v = view(vec![row(
+            "want",
+            32,
+            vec![
+                seg(0, 20, Val::Bus("00000009".into())),
+                seg(20, 40, Val::Bus("00000000".into())),
+                // 去掉 0 會變成「x0A」（波形裡 x 是未知）和「7」：放不下就不寫
+                seg(40, 68, Val::Text("0x0A".into())),
+                seg(68, 80, Val::Text("007".into())),
+                seg(80, 300, Val::Bus("0000000A".into())),
+            ],
+        )]);
+        let short = v.prims(LABEL_W + 1000.0, &C, &FixedWidthMeasurer);
+        let s = texts(&short);
+        assert!(s.contains(&"9") && s.contains(&"0"), "{s:?}");
+        assert!(s.contains(&"0000000A"), "放得下的不改");
+        assert!(
+            !s.iter().any(|x| ["x0A", "7", "0x0A", "007"].contains(x)),
+            "{s:?}"
+        );
         assert_eq!(strokes(&ps, "#ccaa00").len(), 1);
         assert!(t.contains(&"d[8]"), "多位元名字後面寫位元數");
     }

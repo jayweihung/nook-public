@@ -5558,8 +5558,6 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-avf-audio",
- "objc2-core-audio",
- "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-web-kit",
  "raw-window-handle",
@@ -5568,7 +5566,6 @@ dependencies = [
  "webview2-com",
  "windows 0.62.2",
  "windows-core 0.62.2",
- "windows-registry",
  "wry",
 ]
 

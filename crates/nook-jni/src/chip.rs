@@ -1418,6 +1418,7 @@ fn to_draw(v: cw::WaveView) -> dw::WaveView {
         cw::Val::X => dw::Val::X,
         cw::Val::Z => dw::Val::Z,
         cw::Val::Bus(s) => dw::Val::Bus(s),
+        cw::Val::Text(s) => dw::Val::Text(s),
         cw::Val::Dense => dw::Val::Dense,
     };
     dw::WaveView {

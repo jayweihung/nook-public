@@ -646,7 +646,7 @@ impl Example {
         self.sweep.as_ref().filter(|s| s.ok())
     }
 
-    /// `file` 這個波形的板子怎麼接：範例說好的那個檔，或自己撥的那幾次跑出來的（訊號名一樣）
+    /// `file` 這個波形的板子怎麼接：範例說好的那個檔，或另外跑出來的（自己撥、跑模擬；訊號名一樣）
     pub fn board_for(&self, file: &str) -> Option<crate::board::Spec> {
         let mut b = self.board.clone()?;
         if self.played(file) {
@@ -655,7 +655,7 @@ impl Example {
         Some(b)
     }
 
-    /// `file` 這個波形的狀態圖。自己撥的那幾次測試台不同，設計那層叫別的名字：只比訊號名
+    /// `file` 這個波形的狀態圖。另外跑出來的測試台可能不同，設計那層叫別的名字：只比訊號名
     pub fn fsm_for(&self, file: &str) -> Option<crate::fsm::Spec> {
         let mut f = self.fsm.clone()?;
         if self.played(file) {
@@ -665,9 +665,9 @@ impl Example {
         Some(f)
     }
 
-    /// 自己撥的那幾次跑出來的波形
+    /// 自己撥、跑模擬跑出來的波形，不是範例附的檔
     fn played(&self, file: &str) -> bool {
-        self.playable().is_some() && ["wave.fst", "wave.vcd"].contains(&file)
+        ["wave.fst", "wave.vcd"].contains(&file) && self.files.iter().all(|f| f.name != file)
     }
 
     /// 給 Natasha 的設計名：有登記的用設計名（後端讀得到原始碼），沒有的用標題，至少講得出在看什麼；
@@ -2499,6 +2499,20 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 跑模擬跑出來的波形也照範例的板子接；範例附的別種檔（SystemC 的波形）不算
+    #[test]
+    fn a_run_uses_the_example_board() {
+        let x: Example = serde_json::from_str(
+            r#"{"id":"seg","files":[{"name":"seg_tb.vcd"},{"name":"seg_model.vcd"}],
+                "board":{"wave":"seg_tb.vcd","parts":[{"kind":"seg7","sig":"Top.seg"}]}}"#,
+        )
+        .unwrap();
+        let wave = |f: &str| x.board_for(f).unwrap().wave;
+        assert_eq!(wave("wave.vcd"), "wave.vcd");
+        assert_eq!(wave("wave.fst"), "wave.fst");
+        assert_eq!(wave("seg_model.vcd"), "seg_tb.vcd");
+    }
 
     fn ex_files(names: &[&str]) -> Example {
         Example {

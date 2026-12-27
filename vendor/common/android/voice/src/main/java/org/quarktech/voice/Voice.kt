@@ -63,6 +63,10 @@ private class Focus(private val am: AudioManager, usage: Int, lost: () -> Unit =
     fun drop() { am.abandonAudioFocusRequest(req) }
 }
 
+/** 別的 App 正在用麥克風（開會、通話）：不自己開始聽、暫停的也不接著聽（電腦版 `mic::others_listening`）。
+ *  清單看不出是誰的：自己開著、剛關掉的時候不要問 */
+fun othersListening(am: AudioManager) = am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_IN_COMMUNICATION || am.activeRecordingConfigurations.isNotEmpty()
+
 /** 念稿的串流只有一個槽（App 的 Slot，Natasha 和上課老師共用），兩個喇叭一次只念一個，不然互搶變雜音 */
 private val SAY = java.util.concurrent.locks.ReentrantLock()
 /** 現在拿著 SAY 在念的 Speaker：別的要開口時，它若在暫停就先停掉，不然暫停會一直占著槽（#775 審查 808fbf6） */

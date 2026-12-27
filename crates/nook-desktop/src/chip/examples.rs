@@ -96,10 +96,20 @@ impl Root {
         (!moved).then_some(x)
     }
 
-    /// 開著的這個檔是哪個範例的（從範例打開過才認得）
+    /// 開著的這個檔是哪個範例的：從範例打開過的，或按「跑模擬」跑出來、設計就是那個範例的波形
+    /// （分頁、板子、動手題才不會一跑完就不見）
     pub(super) fn ex_of(&self, path: &Path) -> Option<&Example> {
         let e = &self.chip.ex;
-        e.get(e.shown.get(path)?)
+        match e.shown.get(path) {
+            Some(id) => e.get(id),
+            None => self.ex_of_design(self.sim_design_of_wave(path)?),
+        }
+    }
+
+    /// 用這個設計的範例；左欄點開的那個優先
+    fn ex_of_design(&self, design: &str) -> Option<&Example> {
+        let mine = |x: &&Example| x.design.as_deref() == Some(design);
+        (self.ex_picked().filter(mine)).or_else(|| self.chip.ex.known().find(mine))
     }
 
     /// 自己撥開關跑出來的波形，也算這個範例的
@@ -490,6 +500,9 @@ impl Root {
         let e = &mut self.chip.ex;
         e.pick = Some(id.clone());
         e.bad = None;
+        // 上一次模擬、電路圖沒弄成的那句收掉：分頁列右邊只寫最後按的這一步
+        self.chip.sim.note = None;
+        let e = &mut self.chip.ex;
         let Some(dir) = eda::dir() else {
             e.bad = Some((id, "找不到快取資料夾，存不了範例".into()));
             return cx.notify();
@@ -548,6 +561,8 @@ impl Root {
     /// 從「開過的」「返回」開回範例的檔：左邊清單點開的範例、選的設計跟著換
     pub(super) fn ex_follow(&mut self, path: &Path, cx: &mut Context<Self>) {
         let e = &mut self.chip.ex;
+        // 已經開了別的：剛才沒下載成的那句不算了
+        e.bad = None;
         let Some(id) = e.shown.get(path).filter(|id| e.pick.as_ref() != Some(id)) else {
             return;
         };
@@ -979,15 +994,50 @@ impl Root {
                 .gap(px(6.))
                 .text_size(tx(12.))
                 .child(div().text_color(rgb(t.warn)).child(why.clone()))
-                .child(
-                    Button::new(SharedString::from(format!("ex-bad-{card}-{id}")))
-                        .xsmall()
-                        .label("再試一次")
-                        .on_click(cx.listener(|r, _, _, cx| {
-                            cx.stop_propagation();
-                            r.ex_again(cx)
-                        })),
-                ),
+                .child(Self::ex_retry(format!("ex-bad-{card}-{id}"), cx)),
+        )
+    }
+
+    fn ex_retry(key: String, cx: &mut Context<Self>) -> Button {
+        Button::new(SharedString::from(key))
+            .xsmall()
+            .label("再試一次")
+            .on_click(cx.listener(|r, _, _, cx| {
+                cx.stop_propagation();
+                r.ex_again(cx)
+            }))
+    }
+
+    /// 開著的範例有另一步還在下載：分頁列右邊寫的
+    pub(super) fn ex_doing(
+        &self,
+        path: &Path,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let x = self.ex_here(path)?;
+        (self.chip.ex.fetching.as_ref() == Some(&x.id)).then(|| self.ex_waiting(t, cx))
+    }
+
+    /// 開著的範例剛才那一步沒下載成：分頁列右邊寫一行，太長的截掉，停在上面看全文
+    pub(super) fn ex_failed(
+        &self,
+        path: &Path,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let x = self.ex_here(path)?;
+        let (_, why) = self.chip.ex.bad.as_ref().filter(|b| b.0 == x.id)?;
+        Some(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap(px(6.))
+                .child(super::tabs::one_line(why.clone(), true, t))
+                .child(Self::ex_retry("ex-failed-again".into(), cx).flex_none())
+                .into_any_element(),
         )
     }
 
@@ -1228,7 +1278,7 @@ impl Root {
             return e.get(id).map(Cow::Borrowed);
         }
         let design = self.sim_design_of_wave(path)?;
-        let ex = e.known().find(|x| x.design.as_deref() == Some(design));
+        let ex = self.ex_of_design(design);
         let Some(g) = self.sim_design(design) else {
             return ex.map(Cow::Borrowed);
         };

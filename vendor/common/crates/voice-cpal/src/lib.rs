@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::io::Read;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,6 +18,8 @@ pub mod echo;
 mod input;
 #[cfg(feature = "mic")]
 pub mod mic;
+#[cfg(feature = "mic")]
+mod mic_busy;
 #[cfg_attr(target_os = "linux", path = "no_out.rs")]
 mod out;
 #[cfg(feature = "mic")]
@@ -147,11 +149,78 @@ enum Cmd {
 
 /// 跟後端拿一句的聲音（哪位老師、那一句）：取樣率和 s16le 單聲道，一路收一路放。每次要念才叫，連線那時才拿。
 /// 錯誤是給人看的原因；`None` 是 401，要走登入過期
-pub type Open = Box<dyn Fn(Option<&str>, &str) -> Got + Send>;
+/// 每句在自己的執行緒叫（前一句卡著也叫得到下一句），所以要 `Sync`
+pub type Open = Box<dyn Fn(Option<&str>, &str) -> Got + Send + Sync>;
 pub type Got = Result<(u32, Box<dyn Read + Send>), Option<String>>;
+
+/// 一句的聲音一塊一塊來：取樣率先到，再來是 s16le；送的那頭放掉就是收完了
+enum Piece {
+    Rate(u32),
+    Bytes(Vec<u8>),
+    Fail(Option<String>),
+}
+
+/// 等下一塊時多久看一次「停了沒」
+const LOOK: Duration = Duration::from_millis(20);
+
+/// 聲音來到一半這麼久沒有下一塊，就當它斷了
+const STALL: Duration = Duration::from_secs(15);
+/// 停掉的那句這麼久沒有下一塊，就不等它了：要重聽的重新拿
+const STALE: Duration = Duration::from_secs(3);
+
+/// 在自己的執行緒拿一句的聲音。沒人收了（這頭放掉）就在下一塊停；後端卡住時卡的是這條，不是念稿那條
+fn fetch(get: impl FnOnce() -> Got + Send + 'static) -> mpsc::Receiver<Piece> {
+    let (tx, rx) = mpsc::sync_channel(64);
+    std::thread::spawn(move || {
+        let mut body = match get() {
+            Ok((rate, body)) => {
+                if tx.send(Piece::Rate(rate)).is_err() {
+                    return;
+                }
+                body
+            }
+            Err(e) => {
+                let _ = tx.send(Piece::Fail(e));
+                return;
+            }
+        };
+        let mut raw = [0u8; 8192];
+        loop {
+            let piece = match body.read(&mut raw) {
+                Ok(0) => return,
+                Ok(n) => Piece::Bytes(raw[..n].to_vec()),
+                Err(e) => Piece::Fail(Some(format!("念稿斷了：{e}"))),
+            };
+            let end = matches!(piece, Piece::Fail(_));
+            if tx.send(piece).is_err() || end {
+                return;
+            }
+        }
+    });
+    rx
+}
 
 /// 第幾輪、那時的喇叭
 type Began = (u64, Option<out::DeviceId>);
+
+/// 這一輪排著還沒拿完的句數；停掉的那一輪不算（那句可能還卡在後端）
+#[derive(Default)]
+struct Waiting(u64, usize);
+
+impl Waiting {
+    fn add(&mut self, round: u64) {
+        if self.0 != round {
+            *self = Waiting(round, 0);
+        }
+        self.1 += 1;
+    }
+
+    fn done(&mut self, round: u64) {
+        if self.0 == round {
+            self.1 = self.1.saturating_sub(1);
+        }
+    }
+}
 
 /// 念稿：`say` 排一句，`stop` 全部停（插話）。`level` 是正在播的音量
 pub struct Speaker {
@@ -160,8 +229,7 @@ pub struct Speaker {
     round: Arc<AtomicU64>,
     queue: Arc<Mutex<Play>>,
     level: Arc<AtomicU32>,
-    /// 排著還沒拿完的句數
-    waiting: Arc<AtomicUsize>,
+    waiting: Arc<Mutex<Waiting>>,
     /// 念不出來的原因（503 這類），畫面拿走就清；裡面是 None 表示 401（要走登入過期）
     error: Arc<Mutex<Option<Option<String>>>>,
     /// 這一輪（[`Speaker::stop`] 之後算新的）的喇叭：[`Speaker::expect`] 那時的，沒叫就是排第一句時的
@@ -193,6 +261,7 @@ impl Speaker {
             s.waiting.clone(),
             s.error.clone(),
         );
+        let open = Arc::new(open);
         std::thread::spawn(move || {
             let mut out: Option<(Option<out::Stream>, u32)> = None;
             // 開著的是哪個喇叭
@@ -240,48 +309,69 @@ impl Speaker {
                         put(r, tag, &hit.1);
                         return Ok(());
                     }
-                    let (rate, mut body): (u32, Box<dyn Read + Send>) = match cmd {
-                        Cmd::Say(_, who, text, _) => open(who.as_deref(), &text)?,
-                        Cmd::Pcm(_, rate, pcm) => (rate, Box::new(std::io::Cursor::new(pcm))),
+                    let pieces = match cmd {
+                        Cmd::Say(_, who, text, _) => {
+                            let open = open.clone();
+                            fetch(move || open(who.as_deref(), &text))
+                        }
+                        Cmd::Pcm(_, rate, pcm) => {
+                            fetch(move || Ok((rate, Box::new(std::io::Cursor::new(pcm)))))
+                        }
                     };
-                    let mut rs = Resample::new(rate, rate_out);
-                    let mut raw = [0u8; 8192];
+                    // 取樣率到了才有
+                    let mut rs: Option<Resample> = None;
+                    let mut fed = Instant::now();
                     let mut odd: Option<u8> = None;
                     let mut pcm = Vec::new();
                     let mut buf = Vec::new();
                     // 存起來的聲音；超過 SAID_SECS 秒就不存
                     let mut all = Some(Vec::new());
                     loop {
-                        let n = body
-                            .read(&mut raw)
-                            .map_err(|e| Some(format!("念稿斷了：{e}")))?;
+                        let got = pieces.recv_timeout(LOOK);
                         let live = r == round.load(Ordering::SeqCst);
-                        if n == 0 {
-                            if let (Some(k), Some(all)) = (key, all) {
-                                if said.len() >= SAID_MAX {
-                                    said.pop_front();
-                                }
-                                said.push_back((k, all));
-                            }
-                            return Ok(());
+                        if live && rs.is_some() && got.is_err() && fed.elapsed() > STALL {
+                            return Err(Some("念稿停住了，先看字".into()));
                         }
                         // 被停掉的：還沒有下一個命令（暫停中）或下一個是同一句（繼續），就收完存起來給它播，
-                        // 後端反正在算；換了別句、Wiki 的聲音、太長存不了，就丟掉
+                        // 後端反正在算；換了別句、Wiki 的聲音、太長存不了、它自己卡住了，就丟掉
                         if !live {
                             if next.is_none() {
                                 next = rx.try_recv().ok();
                             }
                             let same = match (&next, &key) {
                                 (None, Some(_)) => true,
-                                (Some(Cmd::Say(_, w, t, _)), Some((kw, kt))) => w == kw && t == kt,
+                                (Some(Cmd::Say(_, w, t, _)), Some((kw, kt))) => {
+                                    w == kw && t == kt && fed.elapsed() < STALE
+                                }
                                 _ => false,
                             };
                             if !same || all.is_none() {
                                 return Ok(());
                             }
                         }
+                        let raw = match got {
+                            Ok(Piece::Bytes(b)) => b,
+                            Ok(Piece::Rate(rate)) => {
+                                rs = Some(Resample::new(rate, rate_out));
+                                fed = Instant::now();
+                                continue;
+                            }
+                            Ok(Piece::Fail(e)) => return Err(e),
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                if let (Some(k), Some(all)) = (key, all) {
+                                    if said.len() >= SAID_MAX {
+                                        said.pop_front();
+                                    }
+                                    said.push_back((k, all));
+                                }
+                                return Ok(());
+                            }
+                        };
+                        fed = Instant::now();
+                        let Some(rs) = &mut rs else { continue };
                         let mut bytes: Vec<u8> = odd.take().into_iter().collect();
-                        bytes.extend_from_slice(&raw[..n]);
+                        bytes.extend_from_slice(&raw);
                         if bytes.len() % 2 == 1 {
                             odd = bytes.pop();
                         }
@@ -317,7 +407,7 @@ impl Speaker {
                 }
                 drop(error);
                 // 原因放好了才算念完：看到不在念了才來拿原因的，不會撲空
-                waiting.fetch_sub(1, Ordering::SeqCst);
+                lock(&waiting).done(r);
             }
         });
         s
@@ -347,24 +437,21 @@ impl Speaker {
         self.expect();
         // 上課的一句可能超過念稿上限：切開排著念
         for part in common_voice::speech::chunks(&text) {
-            self.waiting.fetch_add(1, Ordering::SeqCst);
-            let cmd = Cmd::Say(self.round.load(Ordering::SeqCst), tutor.clone(), part, tag);
-            if self.tx.send(cmd).is_err() {
-                self.waiting.fetch_sub(1, Ordering::SeqCst);
-            }
+            self.send(|r| Cmd::Say(r, tutor.clone(), part, tag));
         }
     }
 
     /// 播一段解好的聲音（單聲道 s16le 位元組）；跟念稿排同一條
     pub fn play(&self, rate: u32, pcm: Vec<u8>) {
         self.expect();
-        self.waiting.fetch_add(1, Ordering::SeqCst);
-        if self
-            .tx
-            .send(Cmd::Pcm(self.round.load(Ordering::SeqCst), rate, pcm))
-            .is_err()
-        {
-            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        self.send(|r| Cmd::Pcm(r, rate, pcm));
+    }
+
+    fn send(&self, cmd: impl FnOnce(u64) -> Cmd) {
+        let r = self.round.load(Ordering::SeqCst);
+        lock(&self.waiting).add(r);
+        if self.tx.send(cmd(r)).is_err() {
+            lock(&self.waiting).done(r);
         }
     }
 
@@ -404,7 +491,9 @@ impl Speaker {
 
     /// 還有要念的（排著、正在拿、正在播）
     pub fn speaking(&self) -> bool {
-        self.waiting.load(Ordering::SeqCst) > 0 || !lock(&self.queue).is_empty()
+        let round = self.round.load(Ordering::SeqCst);
+        let more = matches!(*lock(&self.waiting), Waiting(r, n) if r == round && n > 0);
+        more || !lock(&self.queue).is_empty()
     }
 
     pub fn level(&self) -> f32 {
@@ -557,7 +646,7 @@ mod tests {
             }
             s.stop();
             // 等這句整個收完：停掉那下正在排的也排完了
-            while s.waiting.load(Ordering::SeqCst) > 0 {
+            while lock(&s.waiting).1 > 0 {
                 std::thread::yield_now();
             }
             assert_eq!(s.now(), None, "第 {i} 次");
@@ -651,18 +740,91 @@ mod tests {
         assert_eq!(s.take_error(), Some(Some("壞".into())));
     }
 
+    /// 先給一塊聲音、再也不來下一塊的後端
+    struct Stuck(bool);
+    impl Read for Stuck {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            b[..64].fill(9);
+            Ok(64)
+        }
+    }
+
+    // mutation：speaking 算到停掉那輪的句子 → 第一個等不到（App 就不跟下一題，字最後一次出來）；
+    // 念稿那條自己讀聲音 → 第二個等不到（新的一句沒聲音）
+    #[test]
+    fn 停掉的那句卡在後端_馬上算停了_下一句照念() {
+        for open_stuck in [false, true] {
+            let s = Speaker::new(
+                Box::new(move |_, t| match t {
+                    "卡住" if open_stuck => {
+                        std::thread::sleep(Duration::from_secs(60));
+                        Err(None)
+                    }
+                    "卡住" => Ok((48_000, Box::new(Stuck(false)))),
+                    _ => Ok((48_000, Box::new(std::io::Cursor::new(vec![9; 48_000])))),
+                }),
+                true,
+            );
+            s.say_tag(1, "卡住".into());
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(s.speaking());
+            s.stop();
+            assert!(!s.speaking());
+            s.say_tag(2, "下一句".into());
+            until(|| s.now() == Some(2));
+            until(|| !s.speaking());
+            assert_eq!(s.take_error(), None);
+        }
+    }
+
+    // 暫停按繼續（停掉再念同一句）：還在來的那份接著收，不再問一次後端
+    #[test]
+    fn 停了又念同一句_接著收那一份() {
+        struct Slow(usize);
+        impl Read for Slow {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(30));
+                self.0 += 1;
+                // 一塊約 0.04 秒
+                let n = if self.0 > 10 { 0 } else { 4096.min(b.len()) };
+                b[..n].fill(9);
+                Ok(n)
+            }
+        }
+        let asked = Arc::new(AtomicU64::new(0));
+        let n = asked.clone();
+        let s = Speaker::new(
+            Box::new(move |_, _| {
+                n.fetch_add(1, Ordering::SeqCst);
+                Ok((48_000, Box::new(Slow(0))))
+            }),
+            true,
+        );
+        s.say_tag(1, "同一句".into());
+        std::thread::sleep(Duration::from_millis(100));
+        s.stop();
+        s.say_tag(1, "同一句".into());
+        until(|| s.now() == Some(1));
+        until(|| !s.speaking());
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn 念一句標得出是哪句_停了後面的不去拿_念不出來說原因() {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let log = asked.clone();
         // 「後面」排進去了才讓「壞」失敗：不然機器快的時候，「後面」算在新的一輪
         let (queued, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
         let s = Speaker::new(
             Box::new(move |_, t| {
                 lock(&log).push(t.to_string());
                 match t {
                     "壞" => {
-                        let _ = wait.recv_timeout(Duration::from_secs(5));
+                        let _ = lock(&wait).recv_timeout(Duration::from_secs(5));
                         Err(Some("現在念不出來".into()))
                     }
                     // 半秒
