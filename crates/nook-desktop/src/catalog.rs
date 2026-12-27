@@ -174,7 +174,7 @@ impl Root {
                     ids
                 })
                 .unwrap_or_default();
-            // shortcut: 封面一次一張、不存磁碟（同書架）；書多了再一起改
+            // 一次一張；一天內拿過的在磁碟上，不連網
             for id in ids {
                 let a = api.clone();
                 let pic = cx

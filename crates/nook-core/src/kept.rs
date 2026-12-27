@@ -1,5 +1,5 @@
 //! 上次拿到的內容：開頁先放這份，後端回了再換新的。只有走 [`crate::api::Client::slot`] 的幾支會存
-//! （書架、影音清單和進度、教室、單字、Wiki 的分類樹、晶片的範例清單）；對話、劃線、搜尋字、Wiki 的內文不存。
+//! （書架、書的封面、影音清單和進度、教室、單字、Wiki 的分類樹、晶片的範例清單）；對話、劃線、搜尋字、Wiki 的內文不存。
 //!
 //! 放在書快取底下的 `last/`，跟著 [`crate::cache::BookCache::clear`] 一起清。檔名是「站台、金鑰、網址」的 sha256，
 //! 換了帳號就對不上舊的。
@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -38,6 +39,15 @@ impl Kept {
 
     pub(crate) fn get(&self, name: &str) -> Option<Vec<u8>> {
         fs::read(self.dir.join(name)).ok()
+    }
+
+    /// 存了多久；沒存過、時鐘調回去過都當很久
+    pub(crate) fn age(&self, name: &str) -> Duration {
+        fs::metadata(self.dir.join(name))
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .unwrap_or(Duration::MAX)
     }
 
     /// 存不了就算了：下次開頁照舊等後端
@@ -224,6 +234,66 @@ mod tests {
         assert_eq!(
             [0, 1, 2, 3, 4, 5, 6].map(tag),
             [None, a.clone(), a.clone(), a, None, None, None]
+        );
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// 封面：一天內不連網；過了帶 ETag 問，沒換（304）或後端壞掉用存的，換了換新的；別的金鑰、登出後都重拿
+    #[test]
+    fn 封面一天內不重抓_過了才問有沒有換() {
+        use crate::api::{tests::serve_many, ApiError, Client, Token};
+        use crate::cache::BookCache;
+        let d = std::env::temp_dir().join(format!("nook-kept-cover-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let books = BookCache::open(&d).unwrap();
+        let reply = |head: &str, b: &str| {
+            let n = b.len();
+            format!("HTTP/1.1 {head}\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n{b}")
+                .into_bytes()
+        };
+        let (base, h) = serve_many(vec![
+            reply("200 OK\r\nETag: \"a\"", "甲\n甲"),
+            reply("304 Not Modified", ""),
+            reply("500 X", ""),
+            reply("200 OK\r\nETag: \"b\"", "乙"),
+            reply("404 Not Found", ""),
+            reply("200 OK", "丙"),
+            reply("200 OK", "丁"),
+        ]);
+        let client =
+            |k: &str| (Client::new(&base, Some(Token(k.into()))).unwrap()).keep_in(books.kept());
+        let a = client("k1");
+        let pic = |c: &Client| c.thumbnail(3).map(|b| String::from_utf8(b).unwrap());
+        let day_later = || {
+            for f in fs::read_dir(d.join("last")).unwrap() {
+                let f = fs::File::options().append(true).open(f.unwrap().path());
+                let at = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
+                f.unwrap().set_modified(at).unwrap();
+            }
+        };
+        assert!(matches!(pic(&a.last()), Err(ApiError::Network(_))));
+        assert_eq!(pic(&a).unwrap(), "甲\n甲");
+        assert_eq!(pic(&client("k1")).unwrap(), "甲\n甲", "重開 App 不連網");
+        day_later();
+        assert_eq!(pic(&a).unwrap(), "甲\n甲", "304 用存的");
+        assert_eq!(pic(&a).unwrap(), "甲\n甲", "問過又可以放一天");
+        day_later();
+        assert_eq!(pic(&a).unwrap(), "甲\n甲", "後端壞掉用存的");
+        assert_eq!(pic(&a).unwrap(), "乙");
+        day_later();
+        assert!(matches!(pic(&a), Err(ApiError::Http(404))));
+        assert_eq!(pic(&client("k2")).unwrap(), "丙");
+        books.clear().unwrap();
+        assert_eq!(pic(&client("k1")).unwrap(), "丁");
+        let seen = h.join().unwrap();
+        let tag = |i: usize| {
+            let r = seen[i].to_lowercase();
+            (r.split("if-none-match: ").nth(1)).map(|t| t[..3].to_owned())
+        };
+        let [a, b] = ["\"a\"", "\"b\""].map(|t| Some(t.to_owned()));
+        assert_eq!(
+            [0, 1, 2, 3, 4, 5, 6].map(tag),
+            [None, a.clone(), a.clone(), a, b, None, None]
         );
         fs::remove_dir_all(&d).unwrap();
     }

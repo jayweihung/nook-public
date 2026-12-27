@@ -632,10 +632,14 @@ pub fn brief(md: &str) -> String {
     let cmd =
         |s: &str| (s.as_bytes().windows(2)).any(|w| w[0] == b'\\' && w[1].is_ascii_alphabetic());
     let (mut out, mut rest) = (String::new(), md);
-    // 第一個 $$ 前面就有指令、又沒有 $：前半條被切掉了，這個是收尾
+    // 後面接的是一般的字：這個 $$ 是收尾，前半條被切掉了
+    let text = |s: &str| {
+        let s = s.split('$').next().unwrap_or(s);
+        bare_cjk(s) && !cmd(s)
+    };
     if let Some((head, tail)) = md.split_once("$$") {
-        if !head.contains('$') && cmd(head) {
-            out.push('…');
+        if !head.contains(['$', '`']) && (cmd(head) || text(tail)) {
+            out.push_str(if cmd(head) { "…" } else { head });
             rest = tail;
         }
     }
@@ -652,8 +656,11 @@ pub fn brief(md: &str) -> String {
         );
         at = f.end;
     }
-    let (tail, cut) = (rest[at..].split_once("$$")).map_or((&rest[at..], ""), |(t, _)| (t, "…"));
-    out + tail + cut
+    // 剩下的 $$ 沒有成對：後面是公式的前半條才拿掉，一般的字（`$$` 是行程編號）留著
+    match rest[at..].split_once("$$") {
+        Some((head, tail)) if !text(tail) => out + head + "…",
+        _ => out + &rest[at..],
+    }
 }
 
 /// 換得了才回；有分數、根號、總和、粗體、帽子、沒有上下標字的都回 None（改畫圖）

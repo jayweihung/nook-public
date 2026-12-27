@@ -28,6 +28,8 @@ const BODY: Duration = Duration::from_secs(15 * 60);
 const JSON_BODY: Duration = Duration::from_secs(60);
 /// 縮圖下載上限
 const MAX_THUMB_BYTES: u64 = 10 * 1024 * 1024;
+/// 封面多久內不再問後端
+const COVER_FRESH: Duration = Duration::from_secs(24 * 3600);
 /// YouTube 縮圖（mqdefault 約 10 KB）
 const MAX_YT_THUMB_BYTES: u64 = 1024 * 1024;
 
@@ -998,11 +1000,61 @@ impl Client {
     }
 
     /// 封面圖（後端沒有就從書檔抽，外部網址會轉址過去；轉址一律不帶 Authorization，見 [`Client::new`]）
+    /// 存一天（後端的 max-age）：一天內不連網；過了帶 ETag 問有沒有換，沒換（304）或連不上用存的。
+    /// 存成「ETag、換行、圖」
     pub fn thumbnail(&self, id: i64) -> Result<Vec<u8>> {
-        let resp = self.get(&format!("/knowledge/documents/{id}/thumbnail"), &[])?;
-        let mut out = Vec::new();
-        copy_limited(resp, &mut out, MAX_THUMB_BYTES)?;
-        Ok(out)
+        let path = format!("/knowledge/documents/{id}/thumbnail");
+        let slot = self.slot(&path, &[])?;
+        let old = slot.as_ref().and_then(|(name, kept, _)| {
+            let b = kept.get(name)?;
+            let cut = b.iter().position(|c| *c == b'\n')?;
+            let tag = String::from_utf8(b[..cut].to_vec()).ok()?;
+            Some((tag, b[cut + 1..].to_vec(), kept.age(name)))
+        });
+        let old = match old {
+            Some((_, pic, age)) if self.only_kept || age < COVER_FRESH => return Ok(pic),
+            None if self.only_kept => return Err(ApiError::Network("沒有上次的內容".into())),
+            o => o.map(|(tag, pic, _)| (tag, pic)),
+        };
+        let keep = |tag: &str, pic: &[u8]| {
+            if let Some((name, kept, round)) = &slot {
+                kept.put(name, *round, &[tag.as_bytes(), b"\n", pic].concat());
+            }
+        };
+        let auth = self.bearer()?;
+        let got = again(|| {
+            let mut req = (self.agent.get(self.url(&path))).header("Authorization", &auth);
+            if let Some((tag, _)) = old.as_ref().filter(|(tag, _)| !tag.is_empty()) {
+                req = req.header("If-None-Match", tag);
+            }
+            req.call()
+        })
+        .and_then(|resp| {
+            if resp.status().as_u16() == 304 {
+                return Ok(None);
+            }
+            let resp = check(resp)?;
+            let tag = (resp.headers().get("etag"))
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            let mut pic = Vec::new();
+            copy_limited(resp, &mut pic, MAX_THUMB_BYTES)?;
+            Ok(Some((tag, pic)))
+        });
+        match (got, old) {
+            (Ok(Some((tag, pic))), _) => {
+                keep(&tag, &pic);
+                Ok(pic)
+            }
+            (Ok(None), Some((tag, pic))) => {
+                keep(&tag, &pic);
+                Ok(pic)
+            }
+            (Ok(None), None) => Err(ApiError::Http(304)),
+            (Err(ApiError::Network(_) | ApiError::Http(500..)), Some((_, pic))) => Ok(pic),
+            (Err(e), _) => Err(e),
+        }
     }
 
     pub fn get_progress(&self, id: i64) -> Result<Progress> {

@@ -768,7 +768,7 @@ impl Root {
             if !matches!(ok, Ok(true)) {
                 return;
             }
-            // shortcut: 封面每次開 App 都重拿、一次一張；書多了再存到磁碟、同時拿幾張
+            // 一次一張；一天內拿過的在磁碟上，不連網
             for id in ids {
                 let a = api.clone();
                 let pic = cx

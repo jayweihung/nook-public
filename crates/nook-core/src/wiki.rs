@@ -2340,6 +2340,15 @@ mod tests {
             clean(r"…k\Omega}$$ 第三步： $$i_d = \frac{v_i}{r_d+R} = \frac{0.1\sin").unwrap(),
             "… 第三步： …"
         );
+        // 前半條沒有指令、程式碼裡的 $$：後面的字都要在
+        assert_eq!(
+            clean("+ v_{in} = 0 $$ 第二步，後面的字 $$ x = 1 $$ 完").unwrap(),
+            "+ v_{in} = 0 第二步，後面的字 x = 1 完"
+        );
+        assert_eq!(
+            clean("用 `$$` 取得行程編號，後面還有字").unwrap(),
+            "用 $$ 取得行程編號，後面還有字"
+        );
     }
 
     #[test]
