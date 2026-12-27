@@ -99,7 +99,8 @@ const RUSH: usize = 22;
 /// 前面兩句還在聽：隔多久再送、最多幾次
 const AGAIN: Duration = Duration::from_millis(400);
 const TRIES: usize = 6;
-/// 聽寫那邊一時沒接上（[`Fail::Lost`]）：同一段聲音隔 [`RETRY`] 再試，最多試這麼久。
+/// 聽寫那邊一時沒接上（[`Fail::Lost`]）：同一段聲音隔 1、2、3、3… 個 [`RETRY`] 再試，最多試這麼久
+/// （後端一分鐘只收 30 次，馬上回失敗時不能一秒一次）。
 /// 上一句也沒接上就不等了，她才不會每次都停著
 const PATIENT: Duration = Duration::from_secs(12);
 const RETRY: Duration = Duration::from_secs(1);
@@ -965,6 +966,11 @@ impl Live {
         *self.chat() = None;
     }
 
+    /// 結束了沒有
+    pub fn over(&self) -> bool {
+        self.chat().is_none()
+    }
+
     /// 她的聲音上次叫之後最大放多大聲（RMS，已經照 [`Heard::less`] 小聲過的）；每次 [`Live::hear`] 之前叫。
     /// 不叫也能用，只是她漏進麥克風時每次都要變小聲才分得出來
     pub fn played(&self, v: f32) {
@@ -1010,7 +1016,8 @@ impl Live {
                 Ok(Some(t)) => break Ok(t),
                 Ok(None) if tries < TRIES => (Fail::Busy, AGAIN),
                 Err(Fail::Lost) if patient && start.elapsed() + RETRY < PATIENT => {
-                    (Fail::Lost, RETRY)
+                    let left = PATIENT - RETRY - start.elapsed().min(PATIENT - RETRY);
+                    (Fail::Lost, left.min(RETRY * tries.min(3) as u32))
                 }
                 Ok(None) => break Err(Fail::Busy),
                 Err(e) => break Err(e),
@@ -1400,7 +1407,7 @@ mod tests {
         let (said, tries) = say(u32::MAX);
         assert_eq!(said, lost());
         assert!(
-            (8..=12).contains(&tries) && t.elapsed() <= PATIENT,
+            tries == 6 && t.elapsed() > PATIENT - RETRY * 2 && t.elapsed() <= PATIENT,
             "{tries}"
         );
         // 還是不行：馬上說，她不會每次都停著等

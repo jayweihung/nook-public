@@ -58,7 +58,7 @@ fn now_ms() -> u64 {
 }
 
 /// 沒有這塊就開一塊新的，`id` 是新的那塊的；有了就照舊
-fn open(key: &str, id: &str) {
+pub fn open(key: &str, id: &str) {
     let mut d = desk();
     d.sides.entry(key.into()).or_insert_with(|| Side {
         pad: Pad::new(id, "p"),
@@ -66,8 +66,18 @@ fn open(key: &str, id: &str) {
     });
 }
 
+/// 動那塊板（App 從 Rust 寫字：測試、示範）；沒開過是 None
+pub fn pad<T>(key: &str, f: impl FnOnce(&mut Pad) -> T) -> Option<T> {
+    with(key, |s| f(&mut s.pad))
+}
+
+/// 問出一句了：「這句不帶」只管那一句
+pub fn asked(key: &str) {
+    with(key, |s| s.carry.asked());
+}
+
 /// 他按下送出、講完了：凍結這一刻的板子，回號碼；沒寫字、他關掉了是 0
-fn freeze(key: &str) -> i64 {
+pub fn freeze(key: &str) -> i64 {
     let mut d = desk();
     let Some(ink) = (d.sides.get(key)).and_then(|s| s.carry.freeze(&s.pad, now_ms())) else {
         return 0;

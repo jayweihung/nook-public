@@ -185,6 +185,11 @@ pub fn start() -> Result<(Pkce, TcpListener, String), String> {
     if no_login() {
         return Err("這次是用 NOOK_NO_LOGIN 開的，不能登入".into());
     }
+    ask()
+}
+
+/// 不看環境變數：同一個程式裡別的測試會設 NOOK_NO_LOGIN（swap.rs），誰先跑不一定
+fn ask() -> Result<(Pkce, TcpListener, String), String> {
     let p = Pkce::new();
     let l = qt_auth::listen_on(PORT).map_err(|e| e.to_string())?;
     let url = qt_auth::authorize_url_for(CLIENT, &site(), &p, &device());
@@ -207,7 +212,7 @@ mod tests {
 
     #[test]
     fn asks_for_nook_client() {
-        let (p, l, url) = start().unwrap();
+        let (p, l, url) = ask().unwrap();
         drop(l);
         assert!(url.contains("/api/v1/trend/link/authorize?client=nook&"));
         assert!(url.contains(&format!("state={}", p.state)));

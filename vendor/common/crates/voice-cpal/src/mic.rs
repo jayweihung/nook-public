@@ -31,6 +31,22 @@ type Call = fn(
 /// 現在用的麥克風和喇叭（[`sound`]），測試也換成假的
 type Sound = fn() -> [Option<DeviceId>; 2];
 
+/// 系統給的那幾樣，測試換成假的
+#[derive(Clone, Copy)]
+struct System {
+    call: Call,
+    plain: Plain,
+    sound: Sound,
+    muted: fn() -> Option<bool>,
+}
+
+const SYSTEM: System = System {
+    call: input::call,
+    plain: input_stream,
+    sound,
+    muted,
+};
+
 /// 開麥克風（[`input::open`]）；測試用檔案當麥克風時不開
 fn input_stream(
     buf: Arc<Mutex<Vec<f32>>>,
@@ -45,22 +61,99 @@ fn input_stream(
     input::open(buf, max, lost)
 }
 
-/// 從開麥克風到現在一點聲音都沒有：靜音鍵、權限沒開、選到收不到音的那支（蓋著的筆電內建麥克風），
-/// 系統照樣給一串 0。正常的麥克風再安靜也有底噪；有聲音進來過的就不算（有的耳機沒人講話時給的也是 0）
+/// 麥克風開著卻一點聲音都沒有：靜音鍵、權限沒開、選到收不到音的那支（蓋著的筆電內建麥克風）、USB 麥克風
+/// 自己當掉，系統照樣給一串 0。正常的麥克風再安靜也有底噪。聊到一半才變成這樣的也要說（#1318），
+/// 要不要算由 [`Talk::run`] 對照過再決定（[`Dead::gone`]）；沒人講話就送全 0 的耳機沒有底噪，不算壞
 #[derive(Default)]
 struct Dead {
     heard: bool,
+    /// 連著幾個都是 0
     n: usize,
+    said: bool,
+    floor: Floor,
+}
+
+/// 這支麥克風安靜時有沒有底噪：連著 1 秒小聲、又不是 0
+#[derive(Default)]
+struct Floor {
+    n: usize,
+    has: bool,
+}
+
+impl Floor {
+    fn hear(&mut self, pcm: &[i16]) {
+        if !pcm.is_empty() {
+            let low = pcm.iter().any(|s| s.unsigned_abs() > 1) && speech::rms(pcm) < LOUD;
+            self.n = if low { self.n + pcm.len() } else { 0 };
+            self.has |= self.n >= speech::LISTEN_RATE as usize;
+        }
+    }
 }
 
 impl Dead {
     /// 這麼久都是 0 才說
-    const S: usize = 2;
+    const S: Duration = Duration::from_secs(2);
 
+    /// 現在要不要說沒聲音
     fn hear(&mut self, pcm: &[i16]) -> bool {
-        self.heard |= pcm.iter().any(|s| s.unsigned_abs() > 1);
-        self.n += pcm.len();
-        !self.heard && self.n >= Self::S * speech::LISTEN_RATE as usize
+        self.floor.hear(pcm);
+        if pcm.iter().any(|s| s.unsigned_abs() > 1) {
+            self.alive();
+        } else {
+            self.n += pcm.len();
+        }
+        self.said |= !self.heard && self.still(Self::S);
+        self.said
+    }
+
+    /// 連著這麼久都是 0
+    fn still(&self, long: Duration) -> bool {
+        self.n as f32 >= long.as_secs_f32() * speech::LISTEN_RATE as f32
+    }
+
+    /// 麥克風是好的
+    fn alive(&mut self) {
+        (self.heard, self.said, self.n) = (true, false, 0);
+    }
+
+    /// 要不要重開試試。他按了靜音的不用：放開時這支就收得到
+    fn retry(&self, muted: bool, tries: &Tries) -> bool {
+        self.said && self.heard && !muted && tries.left()
+    }
+
+    /// 有過聲音，後來沒了：有聲音進來之前都算
+    fn gone(&mut self) {
+        self.said = true;
+    }
+}
+
+/// 這次聊天重開過麥克風幾次
+#[derive(Default)]
+struct Tries {
+    n: usize,
+    last: Option<Instant>,
+    /// 上次重開有用
+    helped: bool,
+}
+
+impl Tries {
+    /// 還能重開：沒用過，或上次重開有用；最多 [`TIMES`] 次
+    fn left(&self) -> bool {
+        self.n < TIMES && (self.last.is_none() || self.helped)
+    }
+
+    /// 有別支可以換時還值不值得重開：剛重開過又壞的就直接換
+    fn worth(&self) -> bool {
+        self.left() && self.last.is_none_or(|t| t.elapsed() > AGAIN)
+    }
+
+    fn again(&mut self) {
+        (self.n, self.last, self.helped) = (self.n + 1, Some(Instant::now()), false);
+    }
+
+    /// 有聲音：剛重開的話算它有用
+    fn heard(&mut self) {
+        self.helped |= self.last.is_some_and(|t| t.elapsed() < HELPED);
     }
 }
 
@@ -74,6 +167,24 @@ pub fn dead_note(name: &str) -> String {
     format!("「{name}」沒有聲音進來：看看是不是靜音了，或到系統的聲音設定換一支{ok}")
 }
 
+/// 沒有聲音進來時說為什麼：系統說它被按成靜音了就直接說，不知道的照 [`dead_note`]
+fn why_dead(name: &str, muted: Option<bool>) -> String {
+    match muted {
+        Some(true) => format!("「{name}」被按成靜音了：在麥克風上再按一下就會開"),
+        _ => dead_note(name),
+    }
+}
+
+/// 現在用的麥克風是不是被按成靜音；系統不知道、不是 Mac 是 `None`。
+/// 測試用檔案當麥克風時看 `<檔>.off` 裡寫什麼
+fn muted() -> Option<bool> {
+    let Some(mut off) = fake_mic() else {
+        return input::muted();
+    };
+    off.push(".off");
+    Some(std::fs::read_to_string(off).ok()? == "mute")
+}
+
 /// 系統選麥克風的那一頁；Linux 各家桌面不一樣，沒有
 pub const SOUND_SETTINGS: Option<&str> = if cfg!(target_os = "macos") {
     Some("x-apple.systempreferences:com.apple.Sound-Settings.extension?input")
@@ -84,7 +195,7 @@ pub const SOUND_SETTINGS: Option<&str> = if cfg!(target_os = "macos") {
 };
 
 /// 測試用：debug build 帶 `VOICE_MIC=<檔>` 就不開麥克風，改聽這個檔（16kHz 單聲道 s16le）。
-/// 讀完就刪，之後是安靜；再放一個就是再講一句
+/// 讀完就刪，之後是安靜（有一點底噪，跟真的一樣）；再放一個就是再講一句。有 `<檔>.off` 時像按了靜音，全是 0
 pub fn fake_mic() -> Option<std::ffi::OsString> {
     cfg!(debug_assertions).then(|| std::env::var_os("VOICE_MIC"))?
 }
@@ -95,13 +206,20 @@ fn play_file(path: std::path::PathBuf, buf: &Arc<Mutex<Vec<f32>>>) {
     std::thread::spawn(move || {
         let (since, mut fed) = (Instant::now(), 0);
         let mut said = VecDeque::new();
+        let mut off = path.clone().into_os_string();
+        off.push(".off");
+        let off = std::path::PathBuf::from(off);
         while let Some(b) = buf.upgrade() {
             if let (true, Ok(raw)) = (said.is_empty(), std::fs::read(&path)) {
                 let _ = std::fs::remove_file(&path);
                 said.extend((raw.as_chunks::<2>().0.iter()).map(|&b| i16::from_le_bytes(b)));
             }
             let to = (since.elapsed().as_secs_f64() * speech::LISTEN_RATE as f64) as usize;
-            let new = (fed..to).map(|_| said.pop_front().unwrap_or(0) as f32 / 32768.0);
+            let on = !off.exists();
+            let new = (fed..to).map(|i| {
+                let hiss = if i % 2 == 0 { 3 } else { -3 };
+                f32::from(said.pop_front().unwrap_or(hiss) * i16::from(on)) / 32768.0
+            });
             lock(&b).extend(new);
             fed = to;
             drop(b);
@@ -192,7 +310,7 @@ impl Recorder {
                     let b = std::mem::take(&mut *lock(&buf));
                     let mut s = speech::to_listen(&b, rate, ch);
                     if Dead::default().hear(&s) {
-                        return Err(dead_note(&name));
+                        return Err(why_dead(&name, muted()));
                     }
                     if tapped.load(Ordering::Relaxed) {
                         let r = ear.span(s.len());
@@ -306,19 +424,46 @@ const FAINT: f32 = 0.004;
 const OVER: f32 = 4.;
 const MUTED: &str = "系統的回音消除沒有給聲音";
 
-/// 收到這麼多不是 0 的（秒）才算有聲音，剛開的那一聲不算
+/// 收到這麼多有聲音的（秒）才算有聲音，剛開的那一聲不算
 const SOUND: f32 = 0.1;
+/// 比這小的不算聲音：靜音的麥克風過了通話收音不是剛好 0，剩一百萬分之一（Air 上量到 -119 dB）
+const NONE: f32 = 1.5 / 32768.;
 
-/// 通話收音剛開，還不知道有沒有在動
+/// 聊到一半通話收音變成全 0：對照的麥克風開了這麼久也是 0，就是麥克風自己沒聲音
+const BOTH: Duration = Duration::from_millis(1500);
+/// 對照過是好的（只是安靜，減光了）：這麼久以內不再開對照的
+const AGAIN: Duration = Duration::from_secs(30);
+/// 沒聲音時多久問一次系統是不是按到靜音
+const ASK: Duration = Duration::from_secs(1);
+/// 重開之後這麼快就有聲音，算重開有用，下次沒聲音可以再重開；一次聊天最多 [`TIMES`] 次
+const HELPED: Duration = Duration::from_secs(3);
+const TIMES: usize = 3;
+
+/// 通話收音剛開，還不知道有沒有在動；或聊到一半變成全 0，再查一次
 struct Fresh {
     since: Instant,
+    /// 聊到一半才查的
+    mid: bool,
     /// 送來過東西（0 也算）
     came: bool,
-    /// 幾個不是 0
+    /// 幾個有聲音的
     n: usize,
     side: Option<Side>,
     /// 對照的開過了（開不成就不再開）
     tried: bool,
+}
+
+impl Fresh {
+    fn new(mid: bool) -> Fresh {
+        Fresh {
+            since: Instant::now(),
+            mid,
+            came: mid,
+            n: 0,
+            side: None,
+            tried: false,
+        }
+    }
 }
 
 /// 對照用的一般麥克風：只看有沒有聲音，換過去之前不送聽寫。真的要換時，剛講的那段接過去
@@ -333,7 +478,10 @@ struct Side {
     /// 目前最安靜的那段（RMS）
     floor: f32,
     talked: f32,
+    /// 這次收到的有聲音；上次有聲音是什麼時候
     heard: bool,
+    last: Instant,
+    quiet: Floor,
 }
 
 impl Side {
@@ -353,6 +501,8 @@ impl Side {
             floor: LOUD,
             talked: 0.,
             heard: false,
+            last: Instant::now(),
+            quiet: Floor::default(),
         })
     }
 
@@ -361,7 +511,11 @@ impl Side {
         let new = whole(&self.buf, self.rate, self.ch);
         let one = self.rate as usize * self.ch.max(1);
         let pcm = speech::to_listen(&new, self.rate, self.ch);
-        self.heard |= pcm.iter().any(|s| s.unsigned_abs() > 1);
+        self.heard = pcm.iter().any(|s| s.unsigned_abs() > 1);
+        if self.heard {
+            self.last = Instant::now();
+        }
+        self.quiet.hear(&pcm);
         let long = new.len() as f32 / one.max(1) as f32;
         let loud = speech::rms(&pcm);
         if !pcm.is_empty() {
@@ -426,6 +580,8 @@ pub struct Talk {
     name: Arc<OnceLock<String>>,
     why: Arc<OnceLock<String>>,
     dead: Arc<AtomicBool>,
+    /// 沒聲音時系統說它有沒有被按成靜音（[`Talk::muted`]）
+    muted: Arc<Mutex<Option<bool>>>,
     seen: Seen,
     /// 她在念時也聽的那個喇叭：一有聲音先叫她小聲（[`common_voice::live::Heard::less`]，量過回音來得及小下去才會）
     her: Option<Arc<Mutex<Play>>>,
@@ -456,6 +612,7 @@ impl Talk {
             name: Arc::default(),
             why: Arc::default(),
             dead: Arc::default(),
+            muted: Arc::default(),
             seen: Seen::default(),
             her: None,
         };
@@ -465,7 +622,7 @@ impl Talk {
     /// 她在念的時候不聽；30 秒沒人講話、滿 30 分鐘自己停
     pub fn start() -> Talk {
         let (tx, t) = Talk::with(Live::new(false), false);
-        t.run(tx, None, Slips::default(), input::call, input_stream, sound);
+        t.run(tx, None, Slips::default(), SYSTEM);
         t
     }
 
@@ -482,9 +639,7 @@ impl Talk {
             tx,
             her.map(|s| (Echo::default(), Tap::new(s))),
             slips.clone(),
-            input::call,
-            input_stream,
-            sound,
+            SYSTEM,
         );
         t
     }
@@ -499,43 +654,43 @@ impl Talk {
         tx: mpsc::Sender<Mic>,
         mut echo: Option<(Echo, Tap)>,
         slips: Slips,
-        call: Call,
-        plain: Plain,
-        sound: Sound,
+        System {
+            call,
+            plain,
+            sound,
+            muted,
+        }: System,
     ) {
         let (live, hers) = (self.live.clone(), self.hers.clone());
         let (level, talking) = (self.level.clone(), self.talking.clone());
         let (barge, mic) = (self.barge.clone(), self.name.clone());
         let (still, raw) = (self.dead.clone(), self.raw.clone());
-        let why = self.why.clone();
+        let (why, mute) = (self.why.clone(), self.muted.clone());
         let soft = self.her.clone().map(Soft);
         std::thread::spawn(move || {
             let mut lost = Arc::new(AtomicBool::new(false));
             let mut buf = Arc::new(Mutex::new(Vec::new()));
             let gone = Arc::new(AtomicBool::new(false));
-            let mut got = None;
-            // 有聲音進來過就不用再看
-            let mut fresh = None;
-            if echo.is_some() && fake_mic().is_none() {
-                echo = None;
-                match call(buf.clone(), Arc::default(), lost.clone(), gone.clone()) {
-                    Ok(o) => {
-                        got = Some(Ok(o));
-                        fresh = Some(Fresh {
-                            since: Instant::now(),
-                            came: false,
-                            n: 0,
-                            side: None,
-                            tried: false,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = why.set(e);
-                        slips.broke();
+            // 通話收音要有聲音進來過才算好的；開不成就開一般的
+            let open = |by_call: bool, buf: &Arc<Mutex<Vec<f32>>>, lost: &Arc<AtomicBool>| {
+                if by_call {
+                    match call(buf.clone(), Arc::default(), lost.clone(), gone.clone()) {
+                        Ok(o) => return (Ok(o), Some(Fresh::new(false))),
+                        Err(e) => {
+                            let _ = why.set(e);
+                            slips.broke();
+                        }
                     }
                 }
+                (plain(buf.clone(), Arc::default(), lost.clone()), None)
+            };
+            let by_call = echo.is_some() && fake_mic().is_none();
+            if by_call {
+                echo = None;
             }
-            let got = got.unwrap_or_else(|| plain(buf.clone(), Arc::default(), lost.clone()));
+            let (got, mut fresh) = open(by_call, &buf, &lost);
+            // 現在用的是通話收音
+            let mut by_call = fresh.is_some();
             let (mut stream, mut rate, mut ch, name) = match got {
                 Ok(s) => s,
                 Err(e) => {
@@ -554,18 +709,22 @@ impl Talk {
             }
             let (born, mut look) = (SystemTime::now(), Instant::now());
             let mut came = Instant::now();
+            // 中途沒聲音重開過幾次；再對照要等到什麼時候
+            let (mut tries, mut again) = (Tries::default(), Instant::now());
+            // 上次問系統有沒有靜音
+            let mut asked = None::<Instant>;
             loop {
                 // 她自己的回音要在 0.1 秒內小下去才不會停：不多等
                 std::thread::sleep(Duration::from_millis(20));
                 let mut new = whole(&buf, rate, ch);
                 if let Some(f) = &mut fresh {
                     f.came |= !new.is_empty();
-                    f.n += new.iter().filter(|&&s| s != 0.0).count();
+                    f.n += new.iter().filter(|s| s.abs() > NONE).count();
                     if f.n as f32 >= rate as f32 * ch as f32 * SOUND {
-                        // 它連底噪也減掉，小到 [`Dead`] 會當成沒聲音
-                        (fresh, dead.heard) = (None, true);
-                    } else if !f.came && f.since.elapsed() > MUTE {
                         fresh = None;
+                        dead.alive();
+                    } else if !f.came && f.since.elapsed() > MUTE {
+                        (fresh, by_call) = (None, false);
                         let _ = why.set(STALLED.into());
                         slips.stalled();
                         // 先關掉，不要兩支一起開
@@ -581,16 +740,24 @@ impl Talk {
                         }
                         (dead, came) = (Dead::default(), Instant::now());
                         continue;
-                    } else if f.came && f.since.elapsed() > DOUBT {
+                    } else if f.came && (f.mid || f.since.elapsed() > DOUBT) {
                         if !std::mem::replace(&mut f.tried, true) {
                             f.side = Side::open(plain);
                         }
                         let hers = hers.load(Ordering::Relaxed) == 2;
                         let talked = f.side.as_mut().is_some_and(|s| s.hear(hers));
                         // 一般的有底噪：麥克風是好的，不要說它沒聲音
-                        dead.heard |= f.side.as_ref().is_some_and(|s| s.heard);
-                        if let Some(s) = f.side.take_if(|_| talked) {
-                            fresh = None;
+                        if f.side.as_ref().is_some_and(|s| s.heard) {
+                            dead.alive();
+                            again = Instant::now() + AGAIN;
+                        }
+                        dead.floor.has |= f.side.as_ref().is_some_and(|s| s.quiet.has);
+                        // 聊到一半的先重開試試，還是這樣、剛重開過又這樣才換
+                        let first = f.mid && tries.worth();
+                        if talked && first {
+                            dead.gone();
+                        } else if let Some(s) = f.side.take_if(|_| talked) {
+                            (fresh, by_call) = (None, false);
                             let _ = why.set(MUTED.into());
                             // 也可能是別的 App 在放聲音，被減光了：下次開麥克風再試
                             slips.stalled();
@@ -611,7 +778,75 @@ impl Talk {
                     slips.broke();
                 }
                 let mut pcm = speech::to_listen(&new, rate, ch);
-                still.store(dead.hear(&pcm), Ordering::Relaxed);
+                dead.hear(&pcm);
+                if dead.heard && dead.n == 0 && !pcm.is_empty() {
+                    tries.heard();
+                }
+                // 聊到一半變成全 0：通話收音可能只是減光了，對照一般的；一般的也是就是沒聲音。
+                // 沒聽過底噪的（安靜就送全 0 的耳機）分不出來，不說也不重開
+                match &fresh {
+                    Some(f) => {
+                        let since = match &f.side {
+                            Some(s) => s.last,
+                            None if f.mid => f.since,
+                            None => Instant::now(),
+                        };
+                        // 這支剛有聲音回來的不算：對照的可能慢一點才有
+                        if since.elapsed() > BOTH && dead.still(BOTH) {
+                            if dead.floor.has {
+                                dead.gone();
+                            } else if f.mid {
+                                fresh = None;
+                                again = Instant::now() + AGAIN;
+                            }
+                        }
+                    }
+                    None if by_call => {
+                        if dead.still(DOUBT) && Instant::now() > again {
+                            fresh = Some(Fresh::new(true));
+                        }
+                    }
+                    None if dead.floor.has && dead.still(Dead::S) => dead.gone(),
+                    None => {}
+                }
+                // 先問好再說沒聲音，畫面不會先寫一種又換一種
+                if !dead.said && !dead.still(Dead::S) {
+                    asked = None;
+                } else if asked.is_none_or(|t| t.elapsed() > ASK) {
+                    asked = Some(Instant::now());
+                    let off = muted();
+                    if off == Some(true) {
+                        dead.gone();
+                    }
+                    *lock(&mute) = off;
+                }
+                still.store(dead.said, Ordering::Relaxed);
+                // 重開一次：有的 USB 麥克風重開就好
+                let off = *lock(&mute) == Some(true);
+                if dead.retry(off, &tries) {
+                    if live.over() {
+                        break;
+                    }
+                    tries.again();
+                    // 又沒聲音就馬上再對照
+                    again = Instant::now();
+                    // 先關掉（對照的也是），不要兩支一起開
+                    drop((std::mem::replace(&mut stream, Box::new(())), fresh.take()));
+                    (buf, lost) = Default::default();
+                    let got;
+                    (got, fresh) = open(by_call, &buf, &lost);
+                    by_call = fresh.is_some();
+                    match got {
+                        Ok(o) => (stream, rate, ch, _) = o,
+                        Err(e) => {
+                            live.end();
+                            let _ = tx.send(Mic::Stopped(e));
+                            break;
+                        }
+                    }
+                    came = Instant::now();
+                    continue;
+                }
                 if let Some((e, tap)) = &mut echo {
                     let (far, far_rate) = tap.take();
                     room.mix(&far, far_rate, &mut pcm);
@@ -690,6 +925,16 @@ impl Talk {
     /// 開到現在一點聲音都沒進來
     pub fn dead(&self) -> bool {
         self.dead.load(Ordering::Relaxed)
+    }
+
+    /// 沒聲音時（[`Talk::dead`]）系統說它有沒有被按成靜音；不知道是 `None`
+    pub fn muted(&self) -> Option<bool> {
+        *lock(&self.muted)
+    }
+
+    /// 沒聲音時跟他說的：哪一支、是不是按到靜音、去哪裡看
+    pub fn dead_note(&self) -> String {
+        why_dead(self.name(), self.muted())
     }
 
     /// 她現在在做什麼：決定要不要聽
@@ -813,16 +1058,24 @@ mod tests {
         std::fs::remove_file(&f).unwrap();
     }
 
-    // mutation：不記 heard → 耳機講完安靜下來也算壞掉；門檻拿掉 → 剛開 0.1 秒就說沒聲音
+    // mutation：不記 heard → 聽到過的沒對照就算壞掉；門檻拿掉 → 剛開 0.1 秒就說沒聲音；alive 不清 said → 有聲音了還說沒有
     #[test]
-    fn 一直是零才算沒聲音_聽到過就不算() {
+    fn 一直是零才算沒聲音_聽到過的另外對照() {
         let (zero, one) = (vec![0i16; 1600], [0, -3]);
         let mut d = Dead::default();
         assert!((0..19).all(|_| !d.hear(&zero)));
         assert!(d.hear(&zero));
         assert!(!d.hear(&one));
         assert!((0..50).all(|_| !d.hear(&zero)));
+        assert!(d.still(Dead::S));
+        d.gone();
+        assert!(d.retry(false, &Tries::default()) && !d.retry(true, &Tries::default()));
+        assert!(d.hear(&zero) && !d.hear(&one) && !d.still(DOUBT));
+        for m in [None, Some(false)] {
+            assert_eq!(why_dead("Yeti", m), dead_note("Yeti"));
+        }
         assert!(dead_note("Yeti").starts_with("「Yeti」沒有聲音進來"));
+        assert!(why_dead("Yeti", Some(true)).starts_with("「Yeti」被按成靜音了"));
     }
 
     /// 會動到 [`OPEN`] 的一次跑一題
@@ -879,8 +1132,17 @@ mod tests {
         let (tx, t) = Talk::with(Live::open(true, &slips), false);
         t.hers(hers);
         let echo = Some((Echo::default(), Tap::new(&her)));
-        t.run(tx, echo, slips.clone(), call, plain, || [None, None]);
+        t.run(tx, echo, slips.clone(), fake(call, plain));
         (t, slips)
+    }
+
+    fn fake(call: Call, plain: Plain) -> System {
+        System {
+            call,
+            plain,
+            sound: || [None, None],
+            muted: || None,
+        }
     }
 
     /// 通話收音一格都沒送來，或他在講話它還是全 0：改用一般的麥克風接著聊，她念完才聽、寫得出為什麼。
@@ -940,6 +1202,310 @@ mod tests {
         closed();
     }
 
+    /// 聊到一半麥克風全是 0（#1318，Air 上的 USB 麥克風靜音了 85 秒，畫面還寫「開口就能插話」）：
+    /// 重開一次，還是沒有就說沒聲音；放開靜音又聽得到。只是安靜的不重開、不說
+    /// 沒人講話就送全 0 的耳機（6、7）不重開、不說；重開就好、又一直壞的（8）最多重開 3 次
+    // mutation：中途不查 → 1、2、4 不說沒聲音；不重開 → 0、3 一直沒聲音；不對照就說 → 5 紅；一直重開 → 1 開了好幾次；
+    // 不看底噪 → 6、7 紅；不限次數 → 8 紅
+    #[test]
+    fn 聊到一半沒聲音_重開_還是沒有就說() {
+        static OPENED: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+        /// 靜音了，過完通話收音剩這麼一點
+        const GONE: f32 = 1e-6;
+        fn nth(i: usize) -> usize {
+            OPENED[i].fetch_add(1, Ordering::SeqCst)
+        }
+        /// 第一次開的 1 秒後沒聲音；重開的照 `then`
+        fn first(
+            i: usize,
+            buf: Arc<Mutex<Vec<f32>>>,
+            then: fn(usize) -> f32,
+        ) -> Result<Opened, String> {
+            match nth(i) {
+                0 => feed_by(buf, |at| if at < 50 { 0.003 } else { GONE }),
+                _ => feed_by(buf, then),
+            }
+        }
+        /// 講 1 秒（收尾 0.2 秒小聲），停 3.3 秒全是 0；同一個人，兩支同時收到
+        fn talk(_: usize) -> f32 {
+            static T: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            match T.get_or_init(Instant::now).elapsed().as_millis() % 4500 {
+                0..1000 => 0.05,
+                1000..1200 => 0.003,
+                _ => 0.,
+            }
+        }
+        fn gated(i: usize, buf: Arc<Mutex<Vec<f32>>>) -> Result<Opened, String> {
+            nth(i);
+            feed_by(buf, talk)
+        }
+        let _one = lock(&ONE);
+        closed();
+        OPENED.iter().for_each(|n| n.store(0, Ordering::SeqCst));
+        let mute: Plain = |buf, _, _| feed(buf, 0);
+        let still: Plain = |buf, _, _| feed(buf, usize::MAX);
+        let voice: Plain = |buf, _, _| feed_by(buf, |_| 0.05);
+        let no_call: Call = |_, _, _, _| Err("這台沒有".into());
+        let she = Hers::Speaking;
+        let all = [
+            // 重開就好
+            run_with(|b, _, _, _| first(0, b, |_| 0.003), mute, she),
+            // 重開也沒有
+            run_with(|b, _, _, _| first(1, b, |_| GONE), mute, she),
+            // 重開也沒有，後來他放開靜音（重開快 3 秒後）
+            run_with(
+                |b, _, _, _| first(2, b, |at| if at < 130 { GONE } else { 0.003 }),
+                mute,
+                she,
+            ),
+            // 通話收音自己壞了，他在講：重開，照樣插得了話
+            run_with(|b, _, _, _| first(3, b, |_| 0.003), voice, Hers::Quiet),
+            // 一般的麥克風
+            run_with(no_call, |b, _, _| first(4, b, |_| 0.0), she),
+            // 只是安靜，減光了
+            run_with(|b, _, _, _| first(5, b, |_| 0.003), still, she),
+            // 沒人講話就送全 0 的耳機：講 1 秒停 3 秒多
+            run_with(
+                |b, _, _, _| gated(6, b),
+                |b, _, _| feed_by(b, talk),
+                Hers::Quiet,
+            ),
+            run_with(no_call, |b, _, _| gated(7, b), Hers::Quiet),
+            // 重開就好，0.3 秒後又壞
+            run_with(
+                no_call,
+                |b, _, _| first(8, b, |at| if at < 15 { 0.003 } else { 0. }),
+                she,
+            ),
+        ];
+        let dead = || all.each_ref().map(|(t, _)| t.dead());
+        std::thread::sleep(Duration::from_millis(5500));
+        assert_eq!(
+            dead()[..6],
+            [false, true, true, false, true, false],
+            "重開之後"
+        );
+        // 安靜就全 0 的，每 0.1 秒看一次都沒說
+        for _ in 0..80 {
+            assert_eq!(dead()[6..8], [false, false]);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            dead()[..6],
+            [false, true, false, false, true, false],
+            "最後"
+        );
+        assert!(dead()[8], "一直壞的");
+        let opened = OPENED.each_ref().map(|n| n.load(Ordering::SeqCst));
+        assert_eq!(opened, [2, 2, 2, 2, 2, 1, 1, 1, 1 + TIMES]);
+        for (i, (t, slips)) in all.iter().enumerate() {
+            assert!(!matches!(t.next(), Some(Mic::Stopped(_))), "{i}");
+            let plain = [4, 7, 8].contains(&i);
+            assert_eq!(t.why(), if plain { "這台沒有" } else { "" }, "{i}");
+            assert_eq!(slips.for_good(), plain, "{i}");
+        }
+        drop(all);
+        closed();
+    }
+
+    // mutation：剛重開過也算值得 → 紅；沒用也再重開 → 紅；不限次數 → 紅
+    #[test]
+    fn 重開幾次() {
+        let mut t = Tries::default();
+        t.heard();
+        assert!(t.worth());
+        t.again();
+        assert!(!t.left(), "重開還沒用");
+        t.heard();
+        assert!(t.left() && !t.worth(), "剛重開過又壞：有別支就換");
+        t.last = Instant::now().checked_sub(AGAIN + HELPED);
+        assert!(t.worth(), "好了一陣子才又壞");
+        t.again();
+        t.last = Instant::now().checked_sub(HELPED);
+        t.heard();
+        assert!(!t.left(), "太久才有聲音，不是重開的功勞");
+        t.again();
+        t.heard();
+        assert!(t.n == TIMES && !t.left());
+    }
+
+    /// 重開後他放開靜音，通話收音和對照的那支差一點才都有聲音：不要再開一次，剛講的那句會少一截
+    // mutation：不看這支自己是不是一直 0 → 多開一次
+    #[test]
+    fn 放開靜音時兩支差一點回來_不再重開() {
+        static OPENED: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+        /// 重開的那一刻
+        static T: [OnceLock<Instant>; 4] = [const { OnceLock::new() }; 4];
+        fn since(i: usize) -> u128 {
+            T[i].get().map_or(0, |t| t.elapsed().as_millis())
+        }
+        /// 1 秒多起靜音，重開 `AT` 毫秒後才又有聲音
+        fn call<const I: usize, const AT: u128>(
+            buf: Arc<Mutex<Vec<f32>>>,
+        ) -> Result<Opened, String> {
+            if OPENED[I].fetch_add(1, Ordering::SeqCst) == 0 {
+                return feed_by(buf, |at| if at < 75 { 0.003 } else { 0. });
+            }
+            T[I].get_or_init(Instant::now);
+            feed_by(buf, |_| if since(I) >= AT { 0.003 } else { 0. })
+        }
+        fn side<const I: usize, const AT: u128>(
+            buf: Arc<Mutex<Vec<f32>>>,
+        ) -> Result<Opened, String> {
+            feed_by(buf, |_| if since(I) >= AT { 0.003 } else { 0. })
+        }
+        let _one = lock(&ONE);
+        closed();
+        let she = Hers::Speaking;
+        let all = [
+            run_with(
+                |b, _, _, _| call::<0, 2650>(b),
+                |b, _, _| side::<0, 2710>(b),
+                she,
+            ),
+            run_with(
+                |b, _, _, _| call::<1, 2800>(b),
+                |b, _, _| side::<1, 2860>(b),
+                she,
+            ),
+            run_with(
+                |b, _, _, _| call::<2, 2800>(b),
+                |b, _, _| side::<2, 3200>(b),
+                she,
+            ),
+            run_with(
+                |b, _, _, _| call::<3, 2800>(b),
+                |b, _, _| side::<3, 2800>(b),
+                she,
+            ),
+        ];
+        let until = Instant::now() + Duration::from_secs(10);
+        while T.iter().any(|t| t.get().is_none()) {
+            assert!(Instant::now() < until, "沒有重開");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(all.iter().all(|(t, _)| t.dead()), "靜音時");
+        std::thread::sleep(Duration::from_millis(3500));
+        assert!(all.iter().all(|(t, _)| !t.dead()), "放開之後");
+        let opened = OPENED.each_ref().map(|n| n.load(Ordering::SeqCst));
+        assert_eq!(opened, [2; 4]);
+        drop(all);
+        closed();
+    }
+
+    /// 通話收音重開後半秒又壞、他一直在講：馬上換一般的，不要再等 [`AGAIN`]
+    // mutation：先重開試試不看剛重開過 → 開三次以上；重開時不把 again 拿掉 → 聽不到他
+    #[test]
+    fn 重開又壞_他在講就換一般麥克風() {
+        static OPENED: AtomicUsize = AtomicUsize::new(0);
+        let _one = lock(&ONE);
+        closed();
+        let (t, _) = run_with(
+            |b, _, _, _| {
+                let n = match OPENED.fetch_add(1, Ordering::SeqCst) {
+                    0 => 50,
+                    _ => 25,
+                };
+                feed_by(b, move |at| if at < n { 0.003 } else { 0. })
+            },
+            |b, _, _| feed_by(b, |_| 0.05),
+            Hers::Quiet,
+        );
+        let until = Instant::now() + Duration::from_secs(10);
+        while t.why() != MUTED {
+            assert!(Instant::now() < until, "沒有換");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(OPENED.load(Ordering::SeqCst), 2);
+        assert!(t.level() > 0.0025 && !t.dead());
+        drop(t);
+        closed();
+    }
+
+    /// 只有對照的那支聽得到底噪，之後整支靜音：一樣要說、重開一次
+    // mutation：對照的有過聲音就一直算好 → 不說；對照的底噪不算 → 不說
+    #[test]
+    fn 對照著的時候才靜音也要說() {
+        static OPENED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+        let _one = lock(&ONE);
+        closed();
+        let (t, _) = run_with(
+            |b, _, _, _| {
+                let first = OPENED[0].fetch_add(1, Ordering::SeqCst) == 0;
+                // 一直很大聲，沒有連著 1 秒的底噪
+                feed_by(b, move |at| if first && at < 50 { 0.05 } else { 0. })
+            },
+            |b, _, _| {
+                let first = OPENED[1].fetch_add(1, Ordering::SeqCst) == 0;
+                feed_by(b, move |at| if first && at < 100 { 0.003 } else { 0. })
+            },
+            Hers::Speaking,
+        );
+        let until = Instant::now() + Duration::from_secs(10);
+        while !t.dead() {
+            assert!(Instant::now() < until, "沒有說");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(3000));
+        assert!(t.dead());
+        assert_eq!(OPENED[0].load(Ordering::SeqCst), 2);
+        drop(t);
+        closed();
+    }
+
+    /// 系統說按到靜音：沒聽過底噪也直接說、不重開。說沒聲音的同時他按了結束：不再開麥克風
+    // mutation：不看系統說的 → 第一段等不到；重開前不看結束了沒 → 第二段開兩次
+    #[test]
+    fn 按了靜音直接說_按了結束不重開() {
+        static OPENED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+        static LIVE: Mutex<Option<Arc<Live>>> = Mutex::new(None);
+        let _one = lock(&ONE);
+        closed();
+        let no_call: Call = |_, _, _, _| Err("這台沒有".into());
+        let open = |plain: Plain, muted: fn() -> Option<bool>| {
+            let (tx, t) = Talk::with(Live::open(false, &Slips::default()), false);
+            *lock(&LIVE) = Some(t.live.clone());
+            let os = System {
+                muted,
+                ..fake(no_call, plain)
+            };
+            t.run(tx, None, Slips::default(), os);
+            t
+        };
+        let t = open(
+            |b, _, _| {
+                OPENED[0].fetch_add(1, Ordering::SeqCst);
+                feed_by(b, |at| if at < 25 { 0.05 } else { 0. })
+            },
+            || Some(true),
+        );
+        std::thread::sleep(Duration::from_millis(4500));
+        assert!(t.dead() && t.dead_note().contains("被按成靜音了"));
+        assert_eq!(OPENED[0].load(Ordering::SeqCst), 1);
+        drop(t);
+        closed();
+        let t = open(
+            |b, _, _| {
+                OPENED[1].fetch_add(1, Ordering::SeqCst);
+                feed_by(b, |at| if at < 60 { 0.003 } else { 0. })
+            },
+            || {
+                if let Some(l) = &*lock(&LIVE) {
+                    l.end();
+                }
+                None
+            },
+        );
+        // 等它開起來、自己關掉（`t` 還留著）
+        std::thread::sleep(Duration::from_millis(500));
+        closed();
+        drop(t);
+        assert_eq!(OPENED[1].load(Ordering::SeqCst), 1);
+        *lock(&LIVE) = None;
+    }
+
     /// 換過去時他正在講：換之前講的那段也要送去聽寫
     // mutation：換過去不接 kept → 只剩後半句
     #[test]
@@ -985,6 +1551,8 @@ mod tests {
             floor: LOUD,
             talked: 0.,
             heard: false,
+            last: Instant::now(),
+            quiet: Floor::default(),
         };
         let put = |s: &mut Side, v: f32, hers: bool| {
             lock(&buf).extend((0..1600).map(|i| if i % 2 == 0 { v } else { -v }));
@@ -1038,7 +1606,7 @@ mod tests {
             Ok((Box::new(open), speech::LISTEN_RATE, 1, "測試".into()))
         };
         let plain: Plain = |_, _, _| Err("不會用到".into());
-        t.run(tx, echo, slips, call, plain, || [None, None]);
+        t.run(tx, echo, slips, fake(call, plain));
         let less = || lock(&her.queue).less;
         assert_eq!(less(), 0.0);
         let until = Instant::now() + Duration::from_secs(5);
@@ -1075,7 +1643,7 @@ mod tests {
             Ok((Box::new(open), speech::LISTEN_RATE, 1, "測試".into()))
         };
         let plain: Plain = |_, _, _| Err("不會用到".into());
-        t.run(tx, echo, slips, call, plain, || [None, None]);
+        t.run(tx, echo, slips, fake(call, plain));
         {
             let mut q = lock(&her.queue);
             q.rate = 48_000;
@@ -1151,7 +1719,16 @@ mod tests {
             } else {
                 |buf, _, _| feed(buf, usize::MAX)
             };
-            t.run(tx, None, slips, input::call, plain, sound);
+            t.run(
+                tx,
+                None,
+                slips,
+                System {
+                    plain,
+                    sound,
+                    ..SYSTEM
+                },
+            );
             let until = Instant::now() + Duration::from_secs(5);
             while t.level() == 0.0 {
                 assert!(Instant::now() < until, "沒有聲音");

@@ -216,8 +216,8 @@ impl Root {
         let held = self.chat_speaker(w).is_some_and(Speaker::paused);
         let on = self.chat_hers(w) == Hers::Speaking;
         let (firm, open) = (c.slips.firm(), !c.paused());
-        let she = w.she();
-        format!("插話 {she} 能={can} 停={held} 在念={on} 確認={firm} 聽={open}")
+        let (she, word) = (w.she(), self.chat_word(w, c).0);
+        format!("插話 {she} 能={can} 停={held} 在念={on} 寫={word} 確認={firm} 聽={open}")
     }
 
     /// 開始跟這一位說話（按說話鍵、一直聊）：跟另一位聊的結束、正在錄的不要，一句話不會送給兩個人
@@ -365,6 +365,7 @@ impl Root {
 
     /// 結束；`why` 是為什麼（按「結束」的不用說）。念到一半的停下來，還在寫的字照樣寫完
     pub(crate) fn chat_end(&mut self, w: With, why: Option<&str>, cx: &mut Context<Self>) {
+        self.chat_log(w, "結束，關麥克風");
         // 拔了耳機才結束的：還沒開口的也不念
         self.ears_check(cx);
         // 丟掉就關麥克風
@@ -553,12 +554,16 @@ impl Root {
         let Some(mic) = self.chat_with(w).and_then(|c| c.mic.as_ref()) else {
             return;
         };
-        let (cannot, why, dead) = (
-            mic.why().to_owned(),
-            voice::dead_note(mic.name()),
-            mic.dead(),
-        );
+        let (cannot, why, dead) = (mic.why().to_owned(), mic.dead_note(), mic.dead());
+        // 系統說有沒有按到靜音：分得出是他按的，還是麥克風自己沒聲音
+        let gone = match mic.muted() {
+            Some(true) => "麥克風沒有聲音（按了靜音）",
+            Some(false) => "麥克風沒有聲音（沒按靜音）",
+            None => "麥克風沒有聲音",
+        };
         if dead != (self.chat_noted(w) == Some(why.as_str())) {
+            let now = ["麥克風又有聲音了", gone][usize::from(dead)];
+            self.chat_log(w, now);
             self.chat_note(w, dead.then_some(why));
         }
         if let Some(say) = self.chat_with(w).and_then(|c| c.slips.note()) {
@@ -601,6 +606,7 @@ impl Root {
 
     /// 暫停：麥克風關掉，錄到一半的、還在聽寫的都不要，她停在念到的地方
     fn chat_pause(&mut self, w: With, cx: &mut Context<Self>) {
+        self.chat_log(w, "暫停，關麥克風");
         let topic = self.natasha.lines.topic().map(str::to_owned);
         let Some(c) = self.chat_slot(w) else { return };
         c.mic = None;
@@ -631,6 +637,7 @@ impl Root {
             c.at = Instant::now();
             c.mic = Some(mic);
         }
+        self.chat_log(w, "回來，開麥克風");
         self.chat_unhold(w);
         cx.notify();
     }
@@ -786,26 +793,19 @@ impl Root {
         }
     }
 
-    /// 一直聊的那一列（在輸入框上面，打字時也看得到）：現在輪到誰、換我說、結束
-    pub(crate) fn chat_bar(
-        &self,
-        w: With,
-        t: &Tokens,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let c = self.chat_with(w)?;
-        c.seen.mark();
+    /// 那一列寫什麼、要不要出「換我說」
+    fn chat_word(&self, w: With, c: &Chatting) -> (SharedString, bool) {
         let hers = self.chat_hers(w);
         let dead = c.mic.as_ref().is_some_and(Talk::dead);
-        let name = c.mic.as_ref().map_or("", Talk::name).to_owned();
         let other = w == With::Natasha && self.natasha.elsewhere();
         let wrote = self.chat_wrote(w);
         let she = w.she();
-        let (word, busy): (SharedString, bool) = match (&c.mic, hers) {
+        match (&c.mic, hers) {
             (None, _) if other => ("暫停中".into(), false),
             (None, _) if c.loud() => ("有別的聲音在播，停了再聽".into(), false),
             (None, _) => (stay::PAUSED.into(), false),
-            _ if dead => ("沒有聲音".into(), false),
+            // 她在念也不能寫「開口就能插話」：開口她聽不到，給「換我說」（#1318）
+            _ if dead => ("麥克風沒有聲音".into(), hers == Hers::Speaking),
             (Some(m), _) if m.talking() => ("在聽你說".into(), false),
             _ if c.turns.hearing() => ("在聽寫".into(), false),
             (Some(m), Hers::Speaking) if m.barge() && c.slips.firm() => {
@@ -822,7 +822,24 @@ impl Root {
                 ("換你說，沒有要問就接著講課".into(), false)
             }
             _ => ("換你說".into(), false),
-        };
+        }
+    }
+
+    /// 一直聊的那一列（在輸入框上面，打字時也看得到）：現在輪到誰、換我說、結束
+    pub(crate) fn chat_bar(
+        &self,
+        w: With,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let she = w.she();
+        let c = self.chat_with(w)?;
+        c.seen.mark();
+        let hers = self.chat_hers(w);
+        let dead = c.mic.as_ref().is_some_and(Talk::dead);
+        let name = c.mic.as_ref().map_or("", Talk::name).to_owned();
+        let other = w == With::Natasha && self.natasha.elsewhere();
+        let (word, busy) = self.chat_word(w, c);
         let deaf = (c.why.clone())
             .filter(|_| hers == Hers::Speaking && c.mic.as_ref().is_some_and(|m| !m.barge()))
             // 上面那行正寫著同一句：一句話只寫一處

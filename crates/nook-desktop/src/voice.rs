@@ -4,9 +4,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use common_voice_cpal::mic::{
-    can_barge, dead_note, frame, Mic, Recorder, Seen, Talk, SOUND_SETTINGS,
-};
+pub use common_voice_cpal::mic::{can_barge, frame, Mic, Recorder, Seen, Talk, SOUND_SETTINGS};
 use common_voice_cpal::mic::{devices, Devices};
 pub use common_voice_cpal::Speaker;
 use gpui_kit::Context;

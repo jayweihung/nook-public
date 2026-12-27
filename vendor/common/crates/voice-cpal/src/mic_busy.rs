@@ -9,6 +9,11 @@ pub fn others_listening() -> bool {
         || system()
 }
 
+/// 一直在收音、但不是在開會的系統程式：等人喊「嘿 Siri」的；「系統設定 › 聲音」那頁（要畫輸入音量，
+/// 開著就一直收）。整個 bundle id 一樣才算
+#[cfg(target_os = "macos")]
+const NOT_MEETING: [&str; 2] = ["com.apple.CoreSpeech", "com.apple.Sound-Settings.extension"];
+
 /// Mac：問 CoreAudio 哪些程式正在收音，扣掉自己（14.2 起才有這份清單，更舊的查不到，當作沒有）
 #[cfg(target_os = "macos")]
 fn system() -> bool {
@@ -87,13 +92,11 @@ fn system() -> bool {
         return false;
     }
     all.truncate(size as usize / 4);
-    // 等人喊「嘿 Siri」的那個系統程式：不是在開會，也不算
-    let siri = |p| name(p).is_some_and(|n| n == "com.apple.CoreSpeech");
     let me = std::process::id();
     all.into_iter().any(|p| {
         get(p, kAudioProcessPropertyIsRunningInput) == Some(1)
             && get(p, kAudioProcessPropertyPID).is_some_and(|pid| pid != me)
-            && !siri(p)
+            && !name(p).is_some_and(|n| NOT_MEETING.contains(&n.as_str()))
     })
 }
 

@@ -146,6 +146,13 @@ impl Chats {
         c.reply().map(|(of, text, done)| (&**t, of, text, done))
     }
 
+    /// 她寫到手寫板上的（[`Talk::board`]）：他最後問的那句的，不管在哪頁
+    pub fn board(&self) -> Option<&serde_json::Value> {
+        (self.talks.values())
+            .find(|c| c.sent() > 0 && c.sent() == self.sent.0)?
+            .board()
+    }
+
     /// 字長出來一點；回要不要重畫
     pub fn grow(&mut self, now: i64) -> bool {
         (self.talks.values_mut()).fold(false, |more, c| c.grow(now) | more)
@@ -482,6 +489,31 @@ mod tests {
         assert!(!c.writing(&b, 10));
         // 沒有這串：迴圈結束
         assert_eq!(c.next("x", 0), Next::Idle);
+    }
+
+    /// 在這頁帶著板子問，換頁、別頁又問：她寫到板上的只認最後問的那句
+    #[test]
+    fn the_board_follows_the_last_question_across_pages() {
+        let (a, b) = (place("a", "消息"), place("b", "大盤"));
+        let ink = |s: &str| json!({"id": s, "marks": []});
+        let mut c = Chats::default();
+        assert_eq!(c.board(), None);
+        for (p, job) in [(&a, 9), (&b, 10)] {
+            c.look(p, 0);
+            run(&mut c, &p.topic, 0, json!({"chat": [], "live": null}));
+            c.say(p, Ask::new("看", None).unwrap().with_board(1));
+            run(&mut c, &p.topic, 0, json!({"id": job, "job": job}));
+            assert_eq!(c.board(), None);
+            run(
+                &mut c,
+                &p.topic,
+                0,
+                json!({"chat": [], "live": {"job": job}}),
+            );
+            let l = json!({"status": "running", "partial": "", "board": ink(&p.topic)});
+            run(&mut c, &p.topic, 0, l);
+            assert_eq!(c.board(), Some(&ink(&p.topic)));
+        }
     }
 
     /// 有他的錢的頁：她在那裡回的，別頁不露

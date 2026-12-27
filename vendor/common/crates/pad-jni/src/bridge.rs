@@ -7,7 +7,7 @@ use jni::objects::{JFloatArray, JObject, JString};
 use jni::sys::{jboolean, jbyteArray, jfloat, jint, jlong};
 use jni::JNIEnv;
 
-use crate::{draw, freeze, open, pack, tool, with, Side};
+use crate::{asked, draw, freeze, open, pack, tool, with, Side};
 
 fn safe<T>(env: &mut JNIEnv, none: T, f: impl FnOnce(&mut JNIEnv) -> jni::errors::Result<T>) -> T {
     match catch_unwind(AssertUnwindSafe(|| f(&mut *env))) {
@@ -125,11 +125,14 @@ pub extern "system" fn Java_org_quarktech_pad_PadCore_setOff<'l>(
 /// 問出一句了：「這句不帶」只管那一句
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_pad_PadCore_asked<'l>(
-    env: JNIEnv<'l>,
+    mut env: JNIEnv<'l>,
     _: JObject<'l>,
     key: JString<'l>,
 ) {
-    on(env, &key, (), |s| s.carry.asked())
+    safe(&mut env, (), |env| {
+        asked(&text(env, &key)?);
+        Ok(())
+    })
 }
 
 /// 1 他寫了字、2 退得了、4 這句不帶；沒有這塊是 0

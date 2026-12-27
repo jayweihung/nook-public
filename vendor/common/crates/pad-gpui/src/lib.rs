@@ -9,6 +9,7 @@ use std::time::Instant;
 use common_chart::render::{PathOp, Prim};
 use common_pad::carry::Carry;
 use common_pad::{Ink, Pad, Tool};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     canvas, div, img, point, prelude::*, px, rgb, rgba, App, Bounds, Context, CursorStyle,
     DispatchPhase, Entity, EventEmitter, Image, ImageFormat, MouseButton, MouseDownEvent,
@@ -166,6 +167,7 @@ impl Board {
             .id(id)
             .role(gpui_kit::Role::Button)
             .aria_label(tip)
+            .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
             .flex_none()
             .size(px(28. * z))
             .rounded(px(7. * z))
@@ -181,7 +183,8 @@ impl Board {
             )
             .when(!off, |d| {
                 d.cursor_pointer()
-                    .hover(|d| d.bg(rgba(l.fg << 8 | 0x14)))
+                    .when(!on, |d| d.hover(|d| d.bg(rgba(l.fg << 8 | 0x14))))
+                    .active(|d| d.bg(rgba(l.fg << 8 | 0x24)))
                     .on_click(cx.listener(move |b, _, _, cx| {
                         b.full = false;
                         go(b, cx);
@@ -226,6 +229,15 @@ impl Board {
                 cx,
                 |b, _| b.tool = Tool::Eraser,
             ))
+            // 左邊挑工具，右邊動已經寫的
+            .child(
+                div()
+                    .flex_none()
+                    .mx(px(4. * z))
+                    .w(px(1.))
+                    .h(px(16. * z))
+                    .bg(rgba(l.fg << 8 | 0x24)),
+            )
             .child(self.key(
                 "pad-undo",
                 UNDO,
@@ -267,6 +279,7 @@ impl Board {
                     .when(!blank, |d| {
                         d.cursor_pointer()
                             .hover(|d| d.bg(rgba(l.fg << 8 | 0x14)))
+                            .active(|d| d.bg(rgba(l.fg << 8 | 0x24)))
                             .on_click(cx.listener(|b, _, _, cx| {
                                 b.carry.set_off(!b.carry.off());
                                 cx.notify();
@@ -366,11 +379,12 @@ fn spaced(who: &str) -> String {
     format!("{}{who}", if gap { " " } else { "" })
 }
 
-/// 按著時掛在視窗上聽：劃出板子外面、在別的元件上放開都收得到
+/// 按著時掛在視窗上聽：劃出板子外面、在別的元件上放開都收得到，而且只有板子收，底下的不會跟著動
 fn watch(me: &Entity<Board>, window: &mut Window) {
     let b = me.clone();
     window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
         if phase == DispatchPhase::Capture && b.read(cx).down {
+            cx.stop_propagation();
             let held = ev.pressed_button == Some(MouseButton::Left);
             b.update(cx, |b, cx| b.drag(ev.position, held, cx));
         }
@@ -378,6 +392,7 @@ fn watch(me: &Entity<Board>, window: &mut Window) {
     let b = me.clone();
     window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
         if phase == DispatchPhase::Capture && b.read(cx).down {
+            cx.stop_propagation();
             b.update(cx, |b, cx| b.lift(cx));
         }
     });

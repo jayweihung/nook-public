@@ -144,6 +144,8 @@ class PadView(ctx: Context, private val key: String, who: String, private val lo
         private val bar = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = look.muted; alpha = 110 }
         /** 捲到哪（像素） */
         private var top = 0f
+        /** 她寫的時候還沒排版：排好再捲過去 */
+        private var late = false
         /** 用過筆：之後手指只管捲，手掌碰到不會畫出東西 */
         private var stylus = false
         /** 在寫的那一指；-1 沒在寫 */
@@ -160,11 +162,13 @@ class PadView(ctx: Context, private val key: String, who: String, private val lo
             top = if (nw > 0) top.coerceIn(0f, most()) else 0f
             // 鍵盤出來、拖矮了：最後寫的那一行還看得到
             if (nh < oh) show(false)
+            if (late && nw > 0) { late = false; post { show(true) } }
             // 從邊邊寫起不要變成返回手勢（系統一邊最多讓 200dp）
             systemGestureExclusionRects = listOf(Rect(0, 0, nw, nh))
         }
 
         fun show(hers: Boolean) {
+            if (width == 0) late = late || hers
             if (width == 0 || hand >= 0) return
             // 她寫的放不下：板子先長高（照樣最多六成），不記成他拖的高度
             val more = if (hers) (PadCore.hersTall(key, w) * den).toInt() - height else 0

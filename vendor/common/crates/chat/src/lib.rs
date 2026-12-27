@@ -55,6 +55,18 @@ impl Source {
     }
 }
 
+/// 她寫到手寫板上的，後端給的原樣。印出來（Debug）只有幾個記號，不印她寫的字和公式（#1300）
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(transparent)]
+struct Board(Box<Value>);
+
+impl std::fmt::Debug for Board {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.0["marks"].as_array().map_or(0, Vec::len);
+        write!(f, "Board({n} 個記號)")
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Line {
     pub id: i64,
@@ -77,6 +89,12 @@ pub struct Line {
     /// 哪張任務卡（[`Line::result`] 才有）
     #[serde(default)]
     pub task: Option<i64>,
+    /// 他那句附的圖（[`Line::pictured`]）
+    #[serde(default)]
+    attachments: Option<Vec<Value>>,
+    /// 她那則寫到手寫板上的（[`Talk::board`]）
+    #[serde(default)]
+    board: Option<Board>,
 }
 
 impl Line {
@@ -92,6 +110,11 @@ impl Line {
     /// 他說的
     pub fn his(&self) -> bool {
         !self.hers() && !self.result()
+    }
+
+    /// 附了圖（手寫板）
+    pub fn pictured(&self) -> bool {
+        self.attachments.iter().flatten().next().is_some()
     }
 
     /// 能點的出處：只收 https
@@ -142,6 +165,9 @@ pub struct Live {
     /// 念到 partial 哪裡換什麼語氣（[`mood_at`]）
     #[serde(default)]
     moods: Option<Vec<MoodAt>>,
+    /// 她寫到手寫板上的，每次給整份（[`Talk::board`]）
+    #[serde(default)]
+    board: Option<Board>,
 }
 
 /// 人物的語氣從原文第 `at` 個字（不是 byte）起換成 `mood`，到下一筆為止；None 是平常的臉（#1043）
@@ -216,6 +242,7 @@ pub struct Ask {
     selection: Option<String>,
     topic: String,
     context: Value,
+    board: i64,
 }
 
 /// 頭尾空白拿掉、最多 `max` 個字；沒有字是 None
@@ -238,6 +265,7 @@ impl Ask {
             selection: selection.and_then(|s| cut(s, SAY_MAX)),
             topic: String::new(),
             context: Value::Null,
+            board: 0,
         })
     }
 
@@ -247,6 +275,16 @@ impl Ask {
             context,
             ..self
         }
+    }
+
+    /// 帶著手寫板問：App 自己編的號碼，送的時候照它找是哪一份。圖怎麼傳、板子長怎樣這裡不管
+    pub fn with_board(self, no: i64) -> Ask {
+        Ask { board: no, ..self }
+    }
+
+    /// 0：沒帶
+    pub fn board(&self) -> i64 {
+        self.board
     }
 
     pub fn text(&self) -> &str {
@@ -590,6 +628,8 @@ impl Talk {
                 self.lines.push(Line {
                     id: s.id,
                     body: a.as_ref().map(|a| a.text.clone()).unwrap_or_default(),
+                    // 讀回來前先當一張，畫面才寫得出這句帶了手寫板
+                    attachments: (a.as_ref().filter(|a| a.board != 0)).map(|_| vec![Value::Null]),
                     selection: a.and_then(|a| a.selection),
                     ..Line::default()
                 });
@@ -601,6 +641,7 @@ impl Talk {
                     if l.partial.len() > self.live.partial.len() {
                         (self.live.partial, self.live.moods) = (l.partial, l.moods);
                     }
+                    self.live.board = l.board.or(self.live.board.take());
                     return;
                 }
                 self.due = now
@@ -751,6 +792,15 @@ impl Talk {
         }
         let l = self.said()?;
         (l.hers() && l.id > self.sent).then_some((self.sent, &*l.body, true))
+    }
+
+    /// 她寫到手寫板上的（後端給的整段，App 交給板子）：只認他最後那句的，以前的回答重讀回來不算
+    pub fn board(&self) -> Option<&Value> {
+        if self.job.is_some() && self.sent != 0 {
+            return self.live.board.as_ref().map(|b| &*b.0);
+        }
+        let l = self.said().filter(|l| self.sent != 0 && l.id > self.sent)?;
+        l.board.as_ref().filter(|_| l.hers()).map(|b| &*b.0)
     }
 
     /// 人物現在的樣子：在送、還沒開口是在想，字在長是在講，額度用完在等就閒著
@@ -951,6 +1001,74 @@ mod tests {
                 _ => assert_eq!(now, 1_000, "{end}：要馬上整則"),
             }
         }
+    }
+
+    /// 印出來只有幾個記號：當機回報、錯誤訊息裡不會有她寫的字（#1300）
+    #[test]
+    fn printing_never_shows_what_she_drew() {
+        let b = json!({"id": "b1", "marks": [{"kind": "tex", "tex": "E=mc^2"}, {"kind": "text", "text": "密"}]});
+        let mut l = line(2, NATASHA, "看這裡");
+        l["board"] = b.clone();
+        let mut c = open(vec![line(1, "jay", "舊的"), l.clone()]);
+        say(&mut c, "這題？", 0, 11, Some(7));
+        let got = live(json!({"status": "running", "partial": "看", "board": b}));
+        let all = format!("{got:?} {:?}", chat(vec![l], None));
+        go(&mut c, got, 0);
+        assert!(c.board().is_some());
+        let all = format!("{all} {c:?}");
+        assert_eq!(all.matches("Board(2 個記號)").count(), 4, "{all}");
+        assert!(
+            !all.contains("mc^2") && !all.contains('密') && !all.contains("b1"),
+            "{all}"
+        );
+    }
+
+    /// 帶著手寫板問：號碼跟著那句走、不送給後端；她寫到板上的邊寫邊給，寫完、存好都還在；下一句、以前的回答不算
+    #[test]
+    fn what_she_drew_on_the_board_belongs_to_the_last_question() {
+        let drew = |n: i64| json!({"id": "b1", "marks": [{"kind": "text", "text": n.to_string()}]});
+        let hers = |id: i64, b: Value| {
+            let mut l = line(id, NATASHA, "看這裡");
+            l["board"] = b;
+            l
+        };
+        let mut c = open(vec![line(1, "jay", "舊的"), hers(2, drew(1))]);
+        assert_eq!(c.board(), None, "以前的回答不寫回板上");
+
+        let a = ask("這題？").with_board(3);
+        assert_eq!(a.board(), 3);
+        let body = Do::Say(a.clone()).call("").body.unwrap();
+        assert_eq!(body, Do::Say(ask("這題？")).call("").body.unwrap());
+        assert!(c.say(a.clone()));
+        let d = Do::Say(a);
+        let n = take(&mut c, 0, d.clone());
+        let id = 11;
+        c.got(n, &d, Ok(Got::Said(Said { id, job: Some(7) })), 0);
+        assert!(c.lines()[2].pictured() && !c.lines()[0].pictured());
+        let mut his = line(11, "jay", "這題？");
+        his["attachments"] = json!([{"id": 5}]);
+        go(&mut c, chat(vec![his.clone()], Some(7)), 0);
+        assert!(c.lines()[0].pictured());
+
+        let l = json!({"status": "running", "partial": "看", "board": drew(2)});
+        go(&mut c, live(l), 0);
+        assert_eq!(c.board(), Some(&drew(2)));
+        go(&mut c, live(json!({"status": "done"})), 2_000);
+        assert_eq!(c.board(), Some(&drew(2)), "收尾那次沒帶也不能不見");
+        go(&mut c, Got::Done, 2_000);
+        go(&mut c, chat(vec![his, hers(12, drew(4))], None), 2_000);
+        assert_eq!(c.board(), Some(&drew(4)));
+        say(&mut c, "下一句", 3_000, 13, Some(8));
+        assert_eq!(c.board(), None);
+        assert!(!c.lines().last().unwrap().pictured());
+
+        // 這次打開還沒問過：她還在寫的是以前那句的，也不寫回板上
+        let mut c = Talk::default();
+        assert!(c.look(0));
+        go(&mut c, chat(vec![line(1, "jay", "舊的")], Some(7)), 0);
+        let l = json!({"status": "running", "partial": "看", "board": drew(2)});
+        go(&mut c, live(l), 0);
+        assert_eq!(c.board(), None);
     }
 
     /// 還在長就收起來、她其實沒回：不留著半則

@@ -563,10 +563,14 @@ impl Pad {
     }
 
     /// 捲到哪才看得到剛寫的（`top`、`view` 是現在捲到哪、看得到多高）：
-    /// `hers` 是她剛寫的那些，不然是他最後寫的那一行。本來就看得到就不動；太高放不下先看上面
+    /// `hers` 是她剛寫的那些，不然是他最後寫的那一行。本來就看得到就不動；太高放不下，
+    /// 她的先看寫的字（圈只是指著他寫的），還是放不下就先看上面
     pub fn reveal(&self, w: f64, top: f64, view: f64, hers: bool) -> f64 {
         let area = if hers {
-            self.hers(w)
+            let words = self.marks.iter().filter(|m| !matches!(m, Mark::Circle(_)));
+            let words = words.map(|m| place(m, w)).reduce(|a, b| a.join(b));
+            let fits = self.hers_tall(w) <= view;
+            words.filter(|_| !fits).or_else(|| self.hers(w))
         } else {
             let last = self.strokes.last().and_then(Stroke::area);
             let line = last.map(|l| {
@@ -631,7 +635,9 @@ impl Pad {
                     let path = (0..=48)
                         .map(|i| {
                             let t = f64::from(i) / 48.0 * TAU;
-                            let (x, y) = (cx + a.w / 2.0 * t.cos(), cy + a.h / 2.0 * t.sin());
+                            // 比橢圓方一點（四次方），框住的字四個角不被線壓到
+                            let r = |v: f64| v.signum() * v.abs().sqrt();
+                            let (x, y) = (cx + a.w / 2.0 * r(t.cos()), cy + a.h / 2.0 * r(t.sin()));
                             if i == 0 {
                                 PathOp::MoveTo(x, y)
                             } else {
@@ -783,20 +789,24 @@ fn merge(mut boxes: Vec<Area>, same: impl Fn(&Area, &Area) -> bool) -> Vec<Area>
     }
 }
 
+/// 她圈的離板邊至少多遠（畫面像素），夠放半條線
+const RIM: f64 = 3.0;
+
 /// 她的記號在寬 `w` 的板子上實際畫在哪（畫面像素）。畫、擦、算高度、裁圖都看這一個
 fn place(m: &Mark, w: f64) -> Area {
     // 放不下就往左移
     let left = |x: f64, width: f64| (x * w).min(w - width).max(0.0);
     match m {
         Mark::Circle(a) => {
-            // 比框大一圈，不壓到字
+            // 比框大一圈，不壓到字；靠著板邊的收在板子裡，線不被切掉
             let (cx, cy) = ((a.x + a.w / 2.0) * w, (a.y + a.h / 2.0) * w);
             let (rx, ry) = (a.w * w * 0.6 + 4.0, a.h * w * 0.7 + 4.0);
+            let (x, y) = ((cx - rx).max(RIM), (cy - ry).max(RIM));
             Area {
-                x: cx - rx,
-                y: cy - ry,
-                w: rx * 2.0,
-                h: ry * 2.0,
+                x,
+                y,
+                w: ((cx + rx).min(w - RIM) - x).max(0.0),
+                h: cy + ry - y,
             }
         }
         Mark::Tex(t, Some(d)) => {
@@ -1321,6 +1331,32 @@ mod tests {
     }
 
     #[test]
+    fn 她圈靠著板邊的_線不被切掉也不壓到字() {
+        let mut p = Pad::new("b", "d");
+        let marks = json!([{"kind": "circle", "x": 0.06, "y": 0.06, "w": 0.88, "h": 0.2}]);
+        assert_eq!(p.set_marks(&marks), 1);
+        for w in [348.0, 900.0] {
+            for prim in p.prims(w, &INK) {
+                let Prim::Stroke { path, width, .. } = prim else {
+                    panic!("圈是線");
+                };
+                for op in path {
+                    let (PathOp::MoveTo(x, y) | PathOp::LineTo(x, y)) = op else {
+                        continue;
+                    };
+                    let r = width / 2.0;
+                    assert!(x >= r && x <= w - r && y >= r, "{w}：{x}, {y}");
+                    let inside = |v: f64, from: f64, to: f64| v > from * w && v < to * w;
+                    assert!(
+                        !(inside(x, 0.06, 0.94) && inside(y, 0.06, 0.26)),
+                        "{w}：{x}, {y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn 剛寫的捲得到() {
         let mut p = Pad::new("b", "p");
         assert_eq!(p.reveal(400.0, 30.0, 100.0, false), 30.0, "空的不動");
@@ -1334,7 +1370,15 @@ mod tests {
             {"kind": "text", "x": 0.1, "y": 1.5, "s": 0.05, "text": "這裡"}]);
         assert_eq!(p.set_marks(&marks), 2);
         let top = p.reveal(400.0, 0.0, 100.0, true);
-        assert!(top < 40.0, "放不下先看上面：{top}");
+        assert!(
+            top <= 600.0 && top + 100.0 >= 620.0,
+            "放不下先看她寫的字：{top}"
+        );
+        let circle = json!([{"kind": "circle", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.5}]);
+        let mut only = p.clone();
+        assert_eq!(only.set_marks(&circle), 1);
+        let top = only.reveal(400.0, 500.0, 100.0, true);
+        assert!(top < 40.0, "只有圈又放不下，先看上面：{top}");
         let tall = p.hers_tall(400.0);
         let top = p.reveal(400.0, 0.0, tall, true);
         assert_eq!(p.reveal(400.0, top, tall, true), top, "這麼高就放得下");

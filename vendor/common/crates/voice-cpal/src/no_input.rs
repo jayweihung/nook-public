@@ -10,6 +10,10 @@ pub fn now() -> Option<DeviceId> {
     None
 }
 
+pub fn muted() -> Option<bool> {
+    None
+}
+
 pub fn open(
     _: Arc<Mutex<Vec<f32>>>,
     _: Arc<AtomicUsize>,

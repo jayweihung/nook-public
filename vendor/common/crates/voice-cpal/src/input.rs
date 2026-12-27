@@ -16,6 +16,44 @@ pub fn now() -> Option<DeviceId> {
     cpal::default_host().default_input_device()?.id().ok()
 }
 
+/// 現在用的麥克風被按成靜音了沒（有的 USB 麥克風自己有靜音鍵，會告訴系統）；問不到是 `None`
+#[cfg(target_os = "macos")]
+pub fn muted() -> Option<bool> {
+    use objc2_core_audio::*;
+    use std::ptr::{null, NonNull};
+
+    let dev = coreaudio::audio_unit::macos_helpers::get_default_device_id(true)?;
+    // 有的整支一個開關，有的第一聲道才有
+    [kAudioObjectPropertyElementMain, 1]
+        .into_iter()
+        .find_map(|element| {
+            let mut at = AudioObjectPropertyAddress {
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioObjectPropertyScopeInput,
+                mElement: element,
+            };
+            let (mut size, mut v) = (4u32, 0u32);
+            // SAFETY: 都是這一層的變數，讀的是 4 個 byte 的值
+            let r = unsafe {
+                AudioObjectGetPropertyData(
+                    dev,
+                    NonNull::from(&mut at),
+                    0,
+                    null(),
+                    NonNull::from(&mut size),
+                    NonNull::from(&mut v).cast(),
+                )
+            };
+            (r == 0).then_some(v != 0)
+        })
+}
+
+/// Windows 還沒接：不知道
+#[cfg(not(target_os = "macos"))]
+pub fn muted() -> Option<bool> {
+    None
+}
+
 /// 收進 `buf`（最多 `max` 個），裝置不見了 `lost` 變 true。回麥克風、取樣率、聲道數、麥克風的名字。
 /// 裝置的預設格式只收 f32 和 i16，一律換成 f32
 pub fn open(
