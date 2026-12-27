@@ -344,7 +344,7 @@ pub fn shelf_domains() -> Value {
 }
 
 /// 在上次拿到的書上搜尋、篩選、排序（同桌面 shelf::pick）：
-/// `{"books":[{id,title,author,kind,percent,done,wiki:徽章的字,page:點徽章開的 wiki 頁}],"resume":[…最多 3 本],"total"}`；有搜尋或篩選時 resume 是空的
+/// `{"books":[{id,title,author,kind,percent,done,wiki:徽章的字,page:點徽章開的 wiki 頁}],"resume":[…最多 3 本],"total","reads":[{key,label,count}]（讀到哪那排，都沒讀過是空的）}`；有搜尋或篩選時 resume 是空的
 pub fn shelf_pick(query: &str, f: &Filter, sort: &str) -> Value {
     let sort = shelf::SORTS
         .iter()
@@ -356,6 +356,7 @@ pub fn shelf_pick(query: &str, f: &Filter, sort: &str) -> Value {
         "books": shelf::pick(&all, query, f, sort).into_iter().map(book_json).collect::<Vec<_>>(),
         "resume": if filtering { Vec::new() } else { shelf::continue_reading(&all, 3).into_iter().map(book_json).collect() },
         "total": all.len(),
+        "reads": shelf::read_counts(&all).into_iter().map(|(key, _, label, count)| json!({ "key": key, "label": label, "count": count })).collect::<Vec<_>>(),
     })
 }
 
@@ -1090,6 +1091,7 @@ fn book_filter(
         sub: (sub > 0).then_some(sub),
         level: some(opt_string(env, level)?),
         nature: some(opt_string(env, nature)?),
+        read: None,
     })
 }
 
@@ -1102,11 +1104,14 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_shelfPick<'l>(
     sub: jlong,
     level: JString<'l>,
     nature: JString<'l>,
+    read: JString<'l>,
     sort: JString<'l>,
 ) -> jstring {
     call(env, |env| {
-        let f = book_filter(env, domain, sub, &level, &nature)?;
+        let mut f = book_filter(env, domain, sub, &level, &nature)?;
         let (q, s) = (string(env, &query)?, string(env, &sort)?);
+        let read = string(env, &read)?;
+        f.read = shelf::READS.iter().find(|r| r.0 == read).map(|r| r.1);
         Ok(text(shelf_pick(&q, &f, &s)))
     })
 }
@@ -1493,6 +1498,25 @@ mod tests {
             ids(&shelf_pick("", &Filter::default(), "up"), "books"),
             [2, 3, 1]
         );
+        // 讀到哪：每一樣幾本，篩得出來
+        let n: Vec<_> = all["reads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["count"].as_i64().unwrap())
+            .collect();
+        assert_eq!(n, [1, 1, 1]);
+        for (read, want) in [
+            (shelf::Read::Reading, 1),
+            (shelf::Read::Done, 3),
+            (shelf::Read::Unread, 2),
+        ] {
+            let f = Filter {
+                read: Some(read),
+                ..Default::default()
+            };
+            assert_eq!(ids(&shelf_pick("", &f, "recent"), "books"), [want]);
+        }
         // 大領域 1 含子領域 11；有篩選時不放繼續閱讀
         let f = Filter {
             domain: Some(1),

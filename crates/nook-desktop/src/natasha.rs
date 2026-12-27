@@ -30,7 +30,7 @@ use nook_core::chat::turns::{Act, Turns};
 use nook_core::chat::{go_on_only, hold_only, Event, Hers, Said};
 use nook_core::look::{mix, Figure};
 use nook_core::natasha::{
-    self, BookAt, ChipAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
+    self, BookAt, ChipAt, HearAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
 };
 use nook_core::open_mic::{self, By};
 use nook_core::picture::{Picture, FITTING, MAX, NEED_WORDS, TOO_MANY};
@@ -88,6 +88,8 @@ pub struct Natasha {
     loads: u64,
     /// 載入中、錯誤、「現在聽不到」這類的一行
     note: Option<SharedString>,
+    /// 這一輪念不出來的說明。收尾、重拿對話串比它晚回來時不能拿掉，不然他只看到沒聲音、不知道為什麼
+    voiceless: Option<SharedString>,
     /// 她正在回的那一輪
     job: Option<i64>,
     partial: String,
@@ -244,9 +246,10 @@ impl Natasha {
             || self.jobs.iter().any(|q| is(&q.notes))
     }
 
-    /// 說明過時了。沒開始聽的原因留著給他看（[`Root::chat_auto`] 剛寫的），下次問或開始聊才拿掉
+    /// 說明過時了。沒開始聽的原因（[`Root::chat_auto`] 剛寫的）、念不出來留著給他看，下次問或開始聊才拿掉
     fn unnote(&mut self) {
-        self.note = (self.note.take()).filter(|s| s.as_ref() == open_mic::BUSY);
+        let keep = self.voiceless.as_ref();
+        self.note = (self.note.take()).filter(|s| s.as_ref() == open_mic::BUSY || Some(s) == keep);
     }
 
     /// 排一輪。說完那句拿到的、拿對話串看到後端還在寫的可能是同一輪（說的回應比對話串晚到）：
@@ -347,12 +350,13 @@ fn now_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// 放開之後：停錄、聽寫（連網，背景執行緒叫）。錯誤是給人看的一句，None 是登入過期
-pub(crate) fn hear(api: &Client, rec: Recorder) -> Result<String, Option<String>> {
+/// 放開之後：停錄、聽寫（連網，背景執行緒叫）。`at`：在看哪一頁。錯誤是給人看的一句，None 是登入過期
+pub(crate) fn hear(api: &Client, rec: Recorder, at: &HearAt) -> Result<String, Option<String>> {
     let pcm = rec.finish().map_err(Some)?;
-    match api.listen(&natasha::wav(&pcm)) {
+    match api.listen(&natasha::wav(&pcm), at) {
         Ok(t) if t.trim().is_empty() => Err(Some("沒聽到說什麼".into())),
         Ok(t) => Ok(t),
+        Err(ApiError::Refused(503, why)) => Err(Some(why)),
         Err(ApiError::Http(503)) => Err(Some("現在聽不到，用打字".into())),
         Err(ApiError::Network(_)) => Err(Some(natasha::LISTEN_LOST.into())),
         Err(ApiError::Http(413)) => Err(Some("太長了，一次說一句".into())),
@@ -583,6 +587,7 @@ impl Root {
         };
         // 老師的也先停：停了才刪，下載到一半的不會又寫回來
         self.classroom.teacher = None;
+        nook_core::chat::forget();
         stage::forget_model();
     }
 
@@ -1459,6 +1464,7 @@ impl Root {
         if let Some(s) = n.speaker.as_ref().filter(|_| n.elsewhere()) {
             s.pause(false);
         }
+        n.voiceless = None;
         n.unnote();
         n.unsent.clear();
         n.temp += 1;
@@ -1732,6 +1738,14 @@ impl Root {
                 if !l.writing() {
                     wrote = Some(l.clone());
                     fails = 0;
+                    // 收尾是另一次連線，回應可能掉在路上：已經寫好的先出字、先念，不等它
+                    let l = l.clone();
+                    let _ = this.update(cx, |r, cx| {
+                        if r.natasha.job == Some(job) && r.natasha.seq == seq {
+                            r.natasha_live(l, false, cx);
+                            cx.notify();
+                        }
+                    });
                     continue;
                 }
             }
@@ -2291,12 +2305,13 @@ impl Root {
         self.natasha.hearing = true;
         self.natasha.hears += 1;
         let (seq, hears) = (self.natasha.seq, self.natasha.hears);
+        let at = HearAt::natasha(self.seeing_of(false, cx));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let got = cx
                 .background_executor()
-                .spawn(async move { hear(&a, rec) })
+                .spawn(async move { hear(&a, rec, &at) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if !r.same_api(&api) || r.natasha.hears != hears {
@@ -2411,6 +2426,7 @@ impl Root {
                 return self.expired();
             }
             n.note = e.map(Into::into);
+            n.voiceless.clone_from(&n.note);
             changed = true;
         }
         let look = (self.reading.is_some() || self.section == Section::Media)
@@ -3578,6 +3594,24 @@ mod tests {
         n.finished(10);
         n.queue(10, None, None);
         assert!(n.jobs.is_empty());
+    }
+
+    /// 她寫完就先念，念不出來可能比收尾的回應早到：收尾、重拿對話串成功都不能把說明拿掉
+    #[test]
+    fn 念不出來的說明_收尾回來還在_下次問才拿掉() {
+        let why: SharedString = "現在念不出來，看字就好".into();
+        let mut n = Natasha {
+            note: Some(why.clone()),
+            voiceless: Some(why.clone()),
+            ..Default::default()
+        };
+        n.unnote();
+        n.unnote();
+        assert_eq!(n.note, Some(why));
+        // 別的說明（斷線、載入中）成功了照舊拿掉
+        n.note = Some(LOADING.into());
+        n.unnote();
+        assert_eq!(n.note, None);
     }
 
     #[test]

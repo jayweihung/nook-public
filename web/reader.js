@@ -1212,6 +1212,11 @@ function nthOf({ hay, at }, text, range) {
   return i >= 0 ? n : 0;
 }
 
+// 檔案裡寫的書名常是「Microsoft Word - …」或一串亂碼：App 給了書名（寫在上面那列）就不再放
+function fileTitle(t) {
+  $("title").textContent = q.get("title") ? "" : t || "";
+}
+
 async function main() {
   send({ kind: "ready" });
   const id = q.get("book") || "";
@@ -1259,7 +1264,7 @@ async function openPdf(range) {
   }).promise;
   // enableScripting 是 pdf.js viewer 的選項；這裡沒有 viewer，也沒載 pdf.sandbox，PDF 的 JS 沒地方跑
   const meta = await doc.getMetadata().catch(() => null);
-  $("title").textContent = (meta && meta.info && meta.info.Title) || "";
+  fileTitle(meta && meta.info && meta.info.Title);
   $("pdf").hidden = $("foot").hidden = false;
 
   let n = 0; // 現在第幾頁
@@ -2156,7 +2161,7 @@ async function openEpub(buf) {
   }
 
   turn = (d) => (d < 0 ? rendition.prev() : rendition.next());
-  book.loaded.metadata.then((m) => ($("title").textContent = (m && m.title) || "")).catch(() => {});
+  book.loaded.metadata.then((m) => fileTitle(m && m.title)).catch(() => {});
   // 起始位置：?cfi=epubcfi(...)，不合格或打不開就從頭
   const open = (cfi) => (okCfi(cfi) ? rendition.display(cfi).catch(() => rendition.display()) : rendition.display());
   onFlow = () => {

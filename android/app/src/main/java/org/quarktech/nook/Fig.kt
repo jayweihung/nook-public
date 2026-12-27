@@ -99,7 +99,7 @@ internal class Figs(
 
         init {
             orientation = VERTICAL
-            setPadding(0, act.dp(4), 0, act.dp(4))
+            setPadding(0, act.dp(8), 0, act.dp(4))
             addView(img, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(hint)
             if (what != null || link != null) addView(told)

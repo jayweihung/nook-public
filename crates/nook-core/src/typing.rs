@@ -33,6 +33,11 @@ pub fn hold(rev: Option<&str>) -> Vec<(&'static str, String)> {
     })
 }
 
+/// 照 [`hold`] 去問，後端最多等幾秒才回
+pub fn held(rev: Option<&str>) -> u64 {
+    rev.map_or(0, |_| HOLD_SECS)
+}
+
 /// 過了 `ms`：已經顯示到第 `shown` 個 byte，接下來顯示到哪。落後越多長得越快
 pub fn step(text: &str, shown: usize, ms: u64) -> usize {
     let at = floor(text, shown);

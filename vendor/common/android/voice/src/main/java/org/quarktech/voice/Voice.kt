@@ -43,6 +43,8 @@ interface Ear {
 interface Line {
     fun start(barge: Boolean): Long
     fun hear(id: Long, pcm: ByteArray, n: Int, hers: Int): Long
+    /** 第 [id] 次現在用哪組麥克風和喇叭（給 `Live::device`，不寫檔、不寫 log）：沒變就用上次量的回音，換了就重量；空的是分不出來。不接就每次開麥克風都重量 */
+    fun device(id: Long, name: String) {}
     fun end()
 }
 
@@ -71,6 +73,10 @@ fun othersListening(am: AudioManager) = am.mode == AudioManager.MODE_IN_CALL || 
 private val SAY = java.util.concurrent.locks.ReentrantLock()
 /** 現在拿著 SAY 在念的 Speaker：別的要開口時，它若在暫停就先停掉，不然暫停會一直占著槽（#775 審查 808fbf6） */
 @Volatile private var sayHolder: Speaker? = null
+
+/** 念稿放多大聲（1 是平常）。一直聊時她在念、麥克風有聲音就先小聲（common-voice 的 `Heard.less`，量過回音 0.1 秒內會小下去才會）：是她自己的回音就不用停 */
+@Volatile private var gain = 1f
+private fun soften(v: Float) { gain = v; sayHolder?.soft() }
 
 /** 這一塊的音量（0–1，s16le），給人物外圈亮 */
 private fun level(b: ByteArray, n: Int): Float {
@@ -254,6 +260,15 @@ class Talk(ctx: Context, private val am: AudioManager, private val line: Line, p
         noisy.close()
     }
 
+    /**
+     * 現在用的麥克風和喇叭。拔掉再插，系統給的號碼不一樣，會重量。
+     * Android 11 以前、通話模式沒開成：不知道她的聲音從哪出來，分不出有沒有換，回空的（每次開麥克風都重量）
+     */
+    private fun route(rec: AudioRecord, calling: Boolean): String {
+        if (Build.VERSION.SDK_INT < 31 || !calling || call.device < 0) return ""
+        return rec.routedDevice?.let { "${it.id} ${call.device}" } ?: ""
+    }
+
     @SuppressLint("MissingPermission") // 呼叫端先拿權限
     private fun run() {
         // 連開兩次時，前一支晚開又關會把後一支的通話模式關掉：已經結束的就不開
@@ -263,6 +278,9 @@ class Talk(ctx: Context, private val am: AudioManager, private val line: Line, p
         // 通話用的音源才有回音消除：她外放念稿時不會聽成有人插話
         val rec = AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, Recorder.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, maxOf(min, 8192))
         if (rec.state != AudioRecord.STATE_INITIALIZED) { rec.release(); return stop(BROKEN) }
+        var soft = false
+        var softs = 0
+        var cuts = 0
         val aec = if (AcousticEchoCanceler.isAvailable()) AcousticEchoCanceler.create(rec.audioSessionId) else null
         try {
             val clean = aec != null && (aec.enabled || (aec.setEnabled(true) == AudioEffect.SUCCESS && aec.enabled))
@@ -271,23 +289,40 @@ class Talk(ctx: Context, private val am: AudioManager, private val line: Line, p
             note("一直聊：耳機 $phones 回音消除 $clean 通話模式 $calling", null)
             id = line.start(phones || clean && calling)
             rec.startRecording()
-            val chunk = ByteArray(1920) // 0.06 秒
+            var dev = ""
+            var out = -1
+            var at = 0
+            val chunk = ByteArray(640) // 0.02 秒：她自己的回音要在 0.1 秒內小下去才不會停，不多等
             while (open) {
                 val n = rec.read(chunk, 0, chunk.size)
                 if (n <= 0) return stop(BROKEN)
                 if (!open) return
                 level = level(chunk, n)
+                // 剛開的那一下還問不到麥克風；之後每秒看一次，她的聲音換了地方就馬上看
+                if (dev == "" || out != call.device || at++ % 50 == 0) {
+                    out = call.device
+                    val now = route(rec, calling)
+                    if (now != dev) { dev = now; line.device(id, now) }
+                }
                 val r = line.hear(id, chunk, n, hers())
                 if (r < 0) return stop(BROKEN)
                 talking = r and 16L != 0L
                 barge = r and 32L != 0L
+                // 要小百分之幾；小聲的時候每次都設：剛換的 AudioTrack、前一份聊天晚收尾把它還原了，都會再設回來
+                val less = ((r shr 40) and 127L).toInt()
+                if (less > 0 || soft) soften(1f - less / 100f)
+                if (less > 0 && !soft) softs++
+                soft = less > 0
                 val kind = (r and 15L).toInt()
+                if (kind == CUT) cuts++
                 if (kind != 0) on(this, kind, (r shr 8).toInt())
             }
-        } finally { aec?.release(); runCatching { rec.stop() }; rec.release(); level = 0f; talking = false }
+        } finally { soften(1f); note("一直聊：她在念時小聲 $softs 次、停 $cuts 次", null); aec?.release(); runCatching { rec.stop() }; rec.release(); level = 0f; talking = false }
     }
 
     companion object {
+        /** [Line.hear]：她在念，有人講話 */
+        private const val CUT = 4
         const val LOST = 8
         const val BROKEN = 9
         const val OTHER = 10
@@ -365,6 +400,9 @@ class Speaker(
         if (on) level = 0f
     }
 
+    /** 照 [gain] 放：系統會滑過去，不會喀一聲。一直聊只管念稿那個槽的 */
+    internal fun soft() { if (shared) track?.let { runCatching { it.setVolume(gain) } } }
+
     fun stop() {
         round.incrementAndGet()
         paused = false
@@ -406,6 +444,7 @@ class Speaker(
                 .build().also { track = it }
         }
         hold(r)
+        soft()
         t.play()
         val b = ByteArray(8193)
         val tmp = ByteArray(8192)
@@ -418,12 +457,27 @@ class Speaker(
             System.arraycopy(tmp, 0, b, have, n)
             val total = have + n
             val even = total - total % 2
-            if (even > 0) { level = level(b, even); t.write(b, 0, even) }
+            if (even > 0) { level = level(b, even); put(t, b, even, r) }
             have = total % 2
             if (have == 1) b[0] = b[total - 1]
         }
+        hold(r)
         // 串流模式的 stop 會把寫進去的放完；被插話就直接丟
         if (r == round.get()) t.stop() else { t.pause(); t.flush() }
+    }
+
+    /** 整塊寫進去。寫到一半被暫停時 write 會提早回、只寫了一部分：剩的等繼續再寫，不然接著念會漏字 */
+    private fun put(t: AudioTrack, b: ByteArray, n: Int, r: Int) {
+        var at = 0
+        var none = 0
+        while (at < n && r == round.get()) {
+            val w = t.write(b, at, n - at)
+            if (w < 0) return
+            at += w
+            hold(r)
+            // 沒暫停卻一直寫不進去（喇叭出事）：1 秒就算了，不卡住後面的
+            if (w > 0) none = 0 else if (++none > 50) return else Thread.sleep(20)
+        }
     }
 
     /** 暫停時停在這裡等（停掉、插話就放開） */

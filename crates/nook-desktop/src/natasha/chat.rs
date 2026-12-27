@@ -4,6 +4,7 @@
 
 use super::*;
 use nook_core::chat::Slips;
+use nook_core::natasha::HearAt;
 use nook_core::open_mic::{self, By, Now, Start};
 
 /// 別的聲音停多久才接著聽
@@ -674,10 +675,16 @@ impl Root {
             s.map(|s| s.hand.key.clone())
         };
         let key = page(self);
+        let at = match w {
+            With::Natasha => HearAt::natasha(self.seeing_of(false, cx)),
+            With::Teacher => {
+                HearAt::teacher((self.classroom.seat.as_ref()).and_then(|s| s.seen(None)))
+            }
+        };
         cx.spawn(async move |this, cx| {
             let (a, l) = (api.clone(), live.clone());
             let got = (cx.background_executor())
-                .spawn(async move { l.say(i, &hers, |w| Ok(a.listen_live(w)?)) })
+                .spawn(async move { l.say(i, &hers, |w| Ok(a.listen_live(w, &at)?)) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 let moved = page(r) != key;

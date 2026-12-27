@@ -185,6 +185,8 @@ class NookActivity : Activity() {
     /** 書架的找書（同桌面 shelf::pick，在 Rust 篩）：分類、子分類、難度、類型、排序；domains 是 books() 回的分類，resume 是繼續閱讀 */
     private val shelfPick = BookFilter()
     private var shelfSorts = JSONArray()
+    /** 「進度」那個下拉：讀到一半、讀完、沒讀過各幾本（Rust 算的），都沒讀過是空的 */
+    private var shelfReads = JSONArray()
     private var shelfTotal = 0
     /** 有書在整理進 wiki：隔一陣子安靜重拿書架，徽章才會動；不在書架上就再等 */
     private var shelfPoll = 0L
@@ -364,6 +366,8 @@ class NookActivity : Activity() {
     }
     /** 切到 Natasha 分頁前在哪一頁：context 照它給 */
     private var natFrom = 0
+    /** 切過去那一刻那一頁畫面上的字（[onScreen]）：她整頁時那一頁已經不在畫面上 */
+    private var natLeft: JSONArray? = null
     /** 影音：講解展開在第幾句下面（不換頁、不分割畫面，站長 12/23 #1037）；-1 沒開 */
     private var natCue = -1
     /** 影音：問過 Natasha 的句子（#1211，mediaAsked 的 on）：第幾句→那句的問答（舊的在前）；askedRaw 是原樣，沒變不重畫 */
@@ -1041,6 +1045,7 @@ class NookActivity : Activity() {
             tab == Llm.TAB -> llm.page()
             else -> classroom.page()
         }
+        pageNow = main
         val content = if (natSheet) natOver(main) else if (natW == 0) main else LinearLayout(this).apply {
             addView(main, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
             addView(natashaView(true), LinearLayout.LayoutParams(dp(natW), MATCH_PARENT))
@@ -1184,7 +1189,7 @@ class NookActivity : Activity() {
     internal fun goTab(i: Int) {
         if (tab == i) { if (i != 4) toTop(page); return }
         if (i == 5) keepPlace()
-        if (i == 4) natFrom = tab else wikiSel = null // 換到 Natasha 那頁問的還算，去別頁就不帶了
+        if (i == 4) { natLeft = if (tab == 5) null else onScreen(pageNow); natFrom = tab } else wikiSel = null // 換到 Natasha 那頁問的還算，去別頁就不帶了
         if (tab == 6) teacher.leave() // 換到別頁：老師先不念
         tab = i; wikiFrom = -1; bookTab = -1
         if (i != 5) look = lookDo(this, "last:$i")
@@ -1584,7 +1589,7 @@ class NookActivity : Activity() {
                 })
             }.also { shelfBox = it }
             head.addView(libraryHead(false, box))
-            filterRows(shelfPick, domains, shelfSorts) { pickShelf(); render() }.forEach { head.addView(it) }
+            filterRows(shelfPick, domains, shelfSorts, shelfReads) { pickShelf(); render() }.forEach { head.addView(it) }
             val row = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }.also { resumeRow = it }
             head.addView(row)
             fillResume()
@@ -1618,18 +1623,23 @@ class NookActivity : Activity() {
         box?.let { addView(searchField(it), if (wide) LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(12) } else LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) }) }
     }
 
-    /** 一份篩選（書架、圖書館各一份）：分類、子分類、難度、類型（0、null 是不篩）、排序（null 是第一個） */
+    /** 一份篩選（書架、圖書館各一份）：分類、子分類、難度、類型、讀到哪（0、null 是不篩；讀到哪只有書架有）、排序（null 是第一個） */
     internal class BookFilter {
-        var domain = 0L; var sub = 0L; var level: String? = null; var nature: String? = null; var sort: String? = null
-        fun clear() { domain = 0; sub = 0; level = null; nature = null }
+        var domain = 0L; var sub = 0L; var level: String? = null; var nature: String? = null; var read: String? = null; var sort: String? = null
+        fun clear() { domain = 0; sub = 0; level = null; nature = null; read = null }
     }
 
     /** 篩選列（同桌面、網頁 DomainFilter）：分類一排、選了分類時的子分類一排、難度和類型和排序收成下拉。0 本的不列；d 是 Rust 的 domains_json，選了就叫 changed */
-    internal fun filterRows(f: BookFilter, d: JSONObject?, sorts: JSONArray, changed: () -> Unit): List<View> {
+    internal fun filterRows(f: BookFilter, d: JSONObject?, sorts: JSONArray, reads: JSONArray? = null, changed: () -> Unit): List<View> {
         val rows = ArrayList<View>()
         fun some(a: JSONArray?) = (0 until (a?.length() ?: 0)).mapNotNull { a!!.optJSONObject(it) }.filter { it.optLong("count") > 0 }
         fun named(o: JSONObject, k: String = "name") = "${o.optString(k)} ${o.optLong("count")}"
         val menus = ArrayList<View>()
+        fun menu(name: String, list: JSONArray?, now: String?, set: (String?) -> Unit) {
+            val a = some(list)
+            if (a.isNotEmpty()) menus += dropdown(name, listOf("" to "$name：全部") + a.map { it.optString("key") to named(it, "label") }, now ?: "") { set(it.ifEmpty { null }); changed() }
+        }
+        menu("進度", reads, f.read) { f.read = it }
         if (d != null) {
             val tops = some(d.optJSONArray("top"))
             rows += sideRow(listOf(chip("全部 ${d.optLong("total")}", f.domain == 0L) { f.domain = 0; f.sub = 0; changed() }) + tops.map { o ->
@@ -1641,12 +1651,8 @@ class NookActivity : Activity() {
                 val id = o.optLong("id")
                 chip(named(o), id == f.sub) { f.sub = if (f.sub == id) 0 else id; changed() }
             }, 8)
-            fun menu(name: String, key: String, now: String?, set: (String?) -> Unit) {
-                val a = some(d.optJSONArray(key))
-                if (a.isNotEmpty()) menus += dropdown(name, listOf("" to "$name：全部") + a.map { it.optString("key") to named(it, "label") }, now ?: "") { set(it.ifEmpty { null }); changed() }
-            }
-            menu("難度", "levels", f.level) { f.level = it }
-            menu("類型", "natures", f.nature) { f.nature = it }
+            menu("難度", d.optJSONArray("levels"), f.level) { f.level = it }
+            menu("類型", d.optJSONArray("natures"), f.nature) { f.nature = it }
         }
         val by = (0 until sorts.length()).map { sorts.getJSONObject(it).run { getString("key") to optString("label") } }
         if (by.isNotEmpty()) menus += dropdown(by[0].second, by, f.sort ?: by[0].first) { f.sort = it; changed() }
@@ -1660,10 +1666,11 @@ class NookActivity : Activity() {
 
     /** 照現在的搜尋、篩選、排序重排書架（Rust 在上次拿到的書上做，不連網） */
     private fun pickShelf() {
-        val j = JSONObject(NativeNook.shelfPick(shelfBox?.text?.toString() ?: "", shelfPick.domain, shelfPick.sub, shelfPick.level, shelfPick.nature, shelfPick.sort ?: ""))
+        val j = JSONObject(NativeNook.shelfPick(shelfBox?.text?.toString() ?: "", shelfPick.domain, shelfPick.sub, shelfPick.level, shelfPick.nature, shelfPick.read ?: "", shelfPick.sort ?: ""))
         books = j.optJSONArray("books") ?: JSONArray()
         resume = j.optJSONArray("resume") ?: JSONArray()
         shelfTotal = j.optInt("total")
+        shelfReads = j.optJSONArray("reads") ?: JSONArray()
         adapter.notifyDataSetChanged()
     }
 
@@ -2912,9 +2919,11 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         natOpen()
     }
 
-    /** 送後端的「她看得到什麼」：閱讀器（書由 Rust 補）或切過來前那一頁 */
-    private fun natHere(visible: JSONArray? = null, notes: Boolean = false): String {
+    /** 送後端的「她看得到什麼」：閱讀器（書由 Rust 補）或切過來前那一頁。
+     *  asking：真的要問了，帶上畫面上的字；沒有自己一套說法的頁（我的劃線、測驗、熱門清單、教室首頁…）Rust 才用它。設定頁有帳號，不收 */
+    private fun natHere(visible: JSONArray? = null, notes: Boolean = false, asking: Boolean = false): String {
         val j = JSONObject().putOpt("visible", visible)
+        if (asking && reading == null && !notes) j.putOpt("seen", if (tab == 4) natLeft else if (tab == 5) null else onScreen(pageNow))
         // Wiki 的「請 Natasha 講解」：講的是那頁，從書開的也是
         natWikiSel?.let { return wikiSeen(j.put("screen", "wiki").put("wiki", wiki?.optString("slug") ?: "").put("selection", it)).toString() }
         if (reading != null && tab != 2 && !notes) return j.put("screen", "reader").toString()
@@ -2939,9 +2948,27 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             Chip.TAB -> { j.put("screen", "chip"); chip.seenLines()?.let { (a, b) -> j.put("from", a).put("to", b) }; chip.picked()?.let { (a, b) -> j.put("pick_from", a).put("pick_to", b) } }
             // 現在設計的那幾行字由 Rust 補；開著 LLM 學習路的一站、全圖，Rust 改成晶片頁的那條（#1195）；切到設計台那頁只有畫面知道
             Llm.TAB -> j.put("screen", "llm").put("desk", llm.deskOn)
+            5 -> j.put("screen", "natasha").put("visible", JSONArray(listOf("設定：外觀、開啟時、Natasha、這支手機、帳號")))
             else -> j.put("screen", "natasha")
         }
         return j.toString()
+    }
+
+    /** 現在這一頁（不含旁邊、蓋在上面的 Natasha） */
+    private var pageNow: View? = null
+
+    /** 畫面上看得到的字，由上到下，最多 50 段（後端 visible 的上限）；他打的字不收 */
+    private fun onScreen(v: View?): JSONArray = JSONArray().also { out ->
+        val r = Rect()
+        fun walk(v: View) {
+            if (out.length() >= 50 || !v.isShown || !v.getGlobalVisibleRect(r)) return
+            when (v) {
+                is EditText -> {}
+                is TextView -> v.text.trim().takeIf { it.isNotEmpty() }?.let { out.put(it.toString()) }
+                is ViewGroup -> for (i in 0 until v.childCount) walk(v.getChildAt(i))
+            }
+        }
+        v?.let(::walk)
     }
 
     /** 清單上的前 50 個標題（後端 visible 的上限） */
@@ -3005,7 +3032,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
 
     /** 說一句：她還在念、在寫就先停（後端也會打斷上一輪） */
     internal fun natSay(t: String, visible: JSONArray? = null, notes: String? = null, shots: List<Pictures.Shot> = emptyList(), spoken: Boolean = false) {
-        val here = natHere(visible, notes != null)
+        val here = natHere(visible, notes != null, true)
         natWikiSel = null; wikiSel = null
         natPut(t, here, notes, shots, spoken)
     }
@@ -3199,7 +3226,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         isClickable = true // 點框裡不算點這句（不跳過去）
         setPadding(dp(14), dp(10), dp(14), dp(10))
         background = round(ROW_R, blend(tone("card"), col(R.color.fg), 0.04f))
-        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(72), 0, dp(16), dp(8)) }
+        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(if (wide) 72 else 16), 0, dp(16), dp(8)) } // 外螢幕窄就不縮，圖才夠大
         val last = rows.length() - 1
         for (k in 0..last) {
             val m = rows.getJSONObject(k)
@@ -3221,6 +3248,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             val a = str(m, "answer")
             if (a != null) addView(LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, 0); Rich(this@NookActivity).fill(this, a) })
             else addView(text(if (m.optBoolean("replied")) "她有回，這版後端還沒給回答的內容；打開 Natasha 的對話看" else "她還沒回這句", 14f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, 0) })
+            if (m.optBoolean("fig")) addView(natFigs.view(m))
             // 回答說「像剛剛講的」時要看前文：跳到對話裡那一刻
             val far = askedFar[id]
             addView(if (askedFar.containsKey(id) && far == null) text("Natasha 的對話裡找不到這則", 13f, col(R.color.muted)).apply { setPadding(0, dp(6), 0, 0) }
@@ -3657,8 +3685,9 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             "listen" -> {
                 val page = teacher.page
                 val hers = if (withTeacher) teacher.justSaid() else natScript.subList(maxOf(0, natAt - 1).coerceAtMost(natScript.size), minOf(natScript.size, natAt + 1)).joinToString("")
+                val here = if (withTeacher) null else natHere()
                 listens.execute {
-                    NativeNook.chatSay(c.id, n, hers)
+                    NativeNook.chatSay(c.id, n, hers, here)
                     ui.post { if (talk === c) chatGot(c, n, withTeacher && teacher.page != page) }
                 }
             }
@@ -3867,9 +3896,10 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         natFill()
         val seq = natSeq
         val h = ++natHears
+        val here = natHere()
         load.execute { // 不排在 talkNet：前面的卡住時照樣聽得到
             val pcm = r.stop(cancel); micShut = SystemClock.uptimeMillis()
-            val j = pcm?.let { JSONObject(NativeNook.natashaListen(it)) }
+            val j = pcm?.let { JSONObject(NativeNook.natashaListen(it, here)) }
             ui.post {
                 if (isDestroyed || h != natHears) return@post
                 // 先放開：錄失敗、等的時候打了字或點了人物（natSeq 變了）也不能一直卡在聽寫中
@@ -3965,6 +3995,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     /** 圖到了，放進那則下面：在正在看（念）的地方上面的，字留在原位；在最下面的照 [natStop] 捲出來 */
     private fun natFigPut(v: View, put: () -> Unit) {
         val sc = natScroll
+        if (v.parent !== natChat) return put() // 字幕底下「問過的」那張
         if (sc == null) { put(); if (natMarked != null) v.post { natAim() }; return }
         natFigAt = SystemClock.uptimeMillis(); natTouch = false
         val said = natSpotAt?.takeIf { natMarked != null }?.let { (t, at) ->
@@ -4395,7 +4426,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         wiki = null; wikiSel = null; wikiNote = null; wikiTrail.clear(); wikiSpots.clear(); wikiFrom = -1; wikiHits = null; wikiCame = null; wikiBooks = null; wikiShowBooks = false; wikiByBook = false; wikiTree.reset(); wikiReview = false; review.reset(); wikiSeq++; wikiListSeq++; wikiQ = ""; wikiBox?.setText("")
         wikiWeb?.loadUrl("about:blank")
         hushWiki()
-        natReset()
+        natReset(); natLeft = null
     }
 
     // ---- 書架 ----
@@ -4643,9 +4674,9 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         ui.removeCallbacks(flushLater)
         reading = null; readNote = null; readFull = false; bookBack = null
         if (bookTab >= 0) { // 走 goTab：記下最後一頁、那一頁進場要做的照做（審查 66b13d1）
-            val nf = natFrom
+            val nf = natFrom; val left = natLeft
             goTab(bookTab)
-            natFrom = nf // 回 Natasha 時，她的返回仍回開書前的那一頁，不是館藏
+            natFrom = nf; natLeft = left // 回 Natasha 時，她的返回、「畫面上的字」仍是開書前的那一頁，不是館藏、剛關掉的書
         }
         web?.loadUrl("about:blank")
         net.execute { NativeNook.closeBook()?.let { Log.w(TAG, "進度沒存到：$it") } }

@@ -184,6 +184,8 @@ struct AskIn<'a> {
     /// 用講的問：老師先口語短答（同 Natasha）
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     spoken: bool,
+    /// 回應掉了會自己再送：後端看到同一個 key 回第一次那題，不會多問一題
+    key: String,
 }
 
 /// 照 JS 的 `slice(0, n)`（UTF-16 單位）截：跟網頁算出同一把 key；不切開一個字
@@ -791,11 +793,10 @@ impl Client {
             // 超過後端的上限整個舉手會 422：不帶就好
             sentence: now.sentence.filter(|n| *n <= 10_000),
             spoken,
+            key: uuid::Uuid::new_v4().to_string(),
         };
         let path = format!("/knowledge/agents/tutor/{}/ask", url_seg(tutor));
-        let r: Sent = check_detail(self.post(&path, &body)?)?
-            .body_mut()
-            .read_json()?;
+        let r: Sent = self.post_brisk(&path, &body, check_detail)?;
         Ok((r.id, r.error))
     }
 
@@ -803,14 +804,13 @@ impl Client {
     /// （回的同一個形狀），收不成就用讀到的
     pub fn ask_poll(&self, tutor: &str, id: i64, rev: Option<&str>) -> Result<AskStatus> {
         let path = format!("/knowledge/agents/tutor/{}/asks/{id}", url_seg(tutor));
-        let now: AskStatus = self.get_json(&path, &typing::hold(rev))?;
+        let now: AskStatus = self.get_brisk(&path, &typing::hold(rev), typing::held(rev))?;
         if !now.ended() {
             return Ok(now);
         }
+        let settle = format!("{path}/settle");
         Ok(self
-            .post(&format!("{path}/settle"), &crate::api::empty_object())
-            .and_then(check_detail)
-            .and_then(|mut r| Ok(r.body_mut().read_json()?))
+            .post_brisk(&settle, &crate::api::empty_object(), check_detail)
             .unwrap_or(now))
     }
 

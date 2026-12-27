@@ -72,6 +72,46 @@ pub struct Filter {
     pub sub: Option<i64>,
     pub level: Option<String>,
     pub nature: Option<String>,
+    /// 讀到哪（只有書架有，圖書館不看）
+    pub read: Option<Read>,
+}
+
+/// 這本讀到哪
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Read {
+    Reading,
+    Done,
+    Unread,
+}
+
+/// 「讀到哪」篩選：代號（Android 經 JNI 傳的）、畫面的字；照這個順序放
+pub const READS: [(&str, Read, &str); 3] = [
+    ("reading", Read::Reading, "讀到一半"),
+    ("done", Read::Done, "讀完"),
+    ("unread", Read::Unread, "沒讀過"),
+];
+
+pub fn read_state(b: &Book) -> Read {
+    match percent(b) {
+        _ if finished(b) => Read::Done,
+        Some(p) if p > 0. => Read::Reading,
+        _ => Read::Unread,
+    }
+}
+
+/// [`READS`] 每一樣有幾本；一本都沒讀過時是空的（不用篩）
+pub fn read_counts(books: &[Book]) -> Vec<(&'static str, Read, &'static str, usize)> {
+    let v: Vec<_> = READS
+        .iter()
+        .map(|&(k, r, label)| {
+            let n = books.iter().filter(|b| read_state(b) == r).count();
+            (k, r, label, n)
+        })
+        .collect();
+    if v.iter().all(|x| x.1 == Read::Unread || x.3 == 0) {
+        return Vec::new();
+    }
+    v
 }
 
 impl Filter {
@@ -89,6 +129,7 @@ impl Filter {
             (None, None) => true,
         };
         domain_ok
+            && self.read.is_none_or(|r| read_state(b) == r)
             && self
                 .level
                 .as_ref()
@@ -138,8 +179,12 @@ pub fn finished(b: &Book) -> bool {
     percent(b).is_some_and(|p| p >= 99.5)
 }
 
-/// 封面上的 wiki 徽章（同影音、網頁 WikiBadge）；沒排過的不畫
+/// 封面上的 wiki 徽章（同影音、網頁 WikiBadge）；沒排過的不畫。
+/// 書名下面已經有 [`wiki_step`] 那句的也不畫：同一件事不寫兩次，也不蓋住封面的書名
 pub fn wiki_badge(b: &Book) -> Option<String> {
+    if wiki_step(b).is_some() {
+        return None;
+    }
     media::wiki_label(b.wiki_status.as_deref(), b.wiki_progress.as_ref())
 }
 
@@ -572,6 +617,7 @@ mod tests {
             sub,
             level: level.map(Into::into),
             nature: nature.map(Into::into),
+            read: None,
         };
         // 大領域：掛在它底下子領域的也算
         assert_eq!(
@@ -777,5 +823,38 @@ mod tests {
         assert_eq!(ids(&continue_reading(&s, 6)), [2, 6, 1]);
         assert_eq!(ids(&continue_reading(&s, 1)), [2]);
         assert!(finished(&s[3]) && !finished(&s[0]));
+    }
+
+    #[test]
+    fn 讀到哪_一本都沒讀過就不放() {
+        let b =
+            |id, p: Option<f64>| book(id, "書", &[1], "2026-01-01", p.map(|p| (p, "2026-12-10")));
+        // 打開過、還在 0% 的算沒讀過；99.5% 起算讀完
+        let v = [b(1, Some(0.)), b(2, Some(4.)), b(3, Some(99.6)), b(4, None)];
+        let n: Vec<_> = read_counts(&v).into_iter().map(|x| (x.0, x.3)).collect();
+        assert_eq!(n, [("reading", 1), ("done", 1), ("unread", 2)]);
+        let f = Filter {
+            read: Some(Read::Unread),
+            ..Filter::default()
+        };
+        assert!(!f.is_empty());
+        let got: Vec<_> = pick(&v, "", &f, Sort::Recent)
+            .iter()
+            .map(|b| b.id)
+            .collect();
+        assert_eq!(got, [1, 4]);
+        assert!(read_counts(&v[3..]).is_empty());
+    }
+
+    #[test]
+    fn 書名下面有寫排隊的_封面不再掛徽章() {
+        let mut b = book(1, "書", &[1], "2026-01-01", None);
+        b.wiki_status = Some("pending".into());
+        assert_eq!(wiki_badge(&b).as_deref(), Some("W 排隊")); // 後端沒給那句：徽章照掛
+        b.wiki_progress = Some(serde_json::json!({ "label": "前面還有 3 件" }));
+        assert_eq!(wiki_step(&b).as_deref(), Some("Wiki：前面還有 3 件"));
+        assert_eq!(wiki_badge(&b), None);
+        b.wiki_status = Some("done".into());
+        assert_eq!(wiki_badge(&b).as_deref(), Some("W ✓"));
     }
 }

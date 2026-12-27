@@ -8,7 +8,8 @@
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::io::Read;
-use std::time::Duration;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use ureq::http::Response;
 use ureq::Body;
 
@@ -18,9 +19,9 @@ pub use common_voice::speech::{
 };
 pub(crate) use common_voice::speech::{dest, speakable, Dest};
 
-use crate::api::{check, check_detail, ApiError, Client, Result};
+use crate::api::{check, check_detail, hurry, ApiError, Client, Result, BRISK};
 use crate::picture::Picture;
-use crate::typing::{hold, waited};
+use crate::typing::{held, hold, waited};
 use crate::voices::{Voiced, Voices};
 
 /// 對話串裡 Natasha 那一方的 `from`（後端 runs.MANAGER_KEY）
@@ -68,6 +69,51 @@ pub struct Seeing {
     pub lesson: Option<LessonAt>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub visible: Vec<String>,
+}
+
+/// 聽寫時帶的「他在看哪一頁」（#778）：後端拿那頁的專有名詞當提示，latch 才不會聽成 ledge。
+/// 跟 Natasha 說帶 topic，問老師帶老師和哪一張；沒開著東西就都不帶
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HearAt {
+    topic: Option<String>,
+    tutor: Option<String>,
+    slide_key: Option<String>,
+}
+
+impl HearAt {
+    /// 跟她說話：哪一串同 [`Client::say`]。本機開的檔不帶（那一串的名字就是檔名，不能送出去）
+    pub fn natasha(seeing: Seeing) -> HearAt {
+        let seeing = seeing.fit();
+        let local = (seeing.chip.as_ref()).is_some_and(|c| c.design == LOCAL_DESIGN);
+        HearAt {
+            topic: seeing.topic().filter(|_| !local),
+            ..Default::default()
+        }
+    }
+
+    /// 問老師：同舉手送的那兩個
+    pub fn teacher(at: Option<LessonAt>) -> HearAt {
+        at.map_or_else(HearAt::default, |l| HearAt {
+            topic: None,
+            tutor: Some(l.tutor),
+            slide_key: Some(l.slide_key),
+        })
+    }
+
+    /// 要送的欄位；控制字元拿掉（換行會弄壞 multipart），空的不送
+    fn fields(&self) -> Vec<(&'static str, String)> {
+        [
+            ("topic", &self.topic),
+            ("tutor", &self.tutor),
+            ("slide_key", &self.slide_key),
+        ]
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let v: String = v.as_ref()?.chars().filter(|c| !c.is_control()).collect();
+            (!v.is_empty()).then_some((k, v))
+        })
+        .collect()
+    }
 }
 
 /// 上課畫面（後端 SeenLesson，#778）：哪位老師、哪一張（同舉手的 slide_key）、正在講第幾句（0 起算）、這張板書的字（同舉手）；課的其他內容由後端照 id 讀
@@ -634,7 +680,7 @@ impl Client {
     pub fn chat(&self, topic: Option<&str>) -> Result<Chat> {
         let mut q = vec![("fields", "chat,live,voice".to_owned())];
         q.extend(topic.map(|t| ("topic", t.to_owned())));
-        let mut c: Chat = self.get_json("/knowledge/agents/chief", &q)?;
+        let mut c: Chat = self.get_brisk("/knowledge/agents/chief", &q, 5)?;
         self.voice().load(c.voice.take());
         // 後端給的是她正在寫的那一輪，不分哪一串：別串的不接進來
         c.live = (c.live).filter(|l| l.topic.as_ref().is_none_or(|t| t.as_deref() == topic));
@@ -668,7 +714,9 @@ impl Client {
         }
         let seeing = seeing.fit();
         let topic = seeing.topic();
-        let mut body = serde_json::json!({ "text": text, "context": seeing });
+        // 回應掉了會自己再送：後端看到同一個 key 回第一次那份，不會多一句、也不打斷正在回的
+        let key = uuid::Uuid::new_v4().to_string();
+        let mut body = serde_json::json!({ "text": text, "context": seeing, "key": key });
         if let Some(t) = topic {
             body["topic"] = t.into();
         }
@@ -678,60 +726,101 @@ impl Client {
         if spoken {
             body["spoken"] = true.into();
         }
-        Ok(
-            check_detail(self.post("/knowledge/agents/chief/say", &body)?)?
-                .body_mut()
-                .read_json()?,
-        )
+        self.post_brisk("/knowledge/agents/chief/say", &body, check_detail)
     }
 
     /// 寫到哪；帶上次的 `rev`，後端等到有新的才回（最多 [`crate::typing::HOLD_SECS`] 秒）
     pub fn live(&self, job: i64, rev: Option<&str>) -> Result<Live> {
-        self.get_json(&format!("/knowledge/agents/chief/live/{job}"), &hold(rev))
+        let path = format!("/knowledge/agents/chief/live/{job}");
+        self.get_brisk(&path, &hold(rev), held(rev))
     }
 
     /// 寫完了：存成一則，回最後的狀態
     pub fn finish(&self, job: i64) -> Result<Live> {
         let path = format!("/knowledge/agents/chief/live/{job}/finish");
-        Ok(check(self.post(&path, &serde_json::json!({}))?)?
-            .body_mut()
-            .read_json()?)
+        self.post_brisk(&path, &serde_json::json!({}), check)
     }
 
     /// 打斷：還在排就取消，在寫就把寫到的存成一則（「（被你打斷）」）；打兩次沒關係
     pub fn interrupt(&self, job: i64) -> Result<()> {
         let path = format!("/knowledge/agents/chief/live/{job}/interrupt");
-        check(self.post(&path, &serde_json::json!({}))?)?;
-        Ok(())
+        let auth = self.bearer()?;
+        self.brisk(BRISK, |agent, wait| {
+            let req = agent.post(self.url(&path)).header("Authorization", &auth);
+            check(hurry(req, wait).send_json(serde_json::json!({}))?).map(|_| ())
+        })
     }
 
-    /// 聽寫：16kHz 單聲道 WAV（[`wav`] 包好的）。GPU 不通回 `Http(503)`，畫面改打字
-    pub fn listen(&self, wav: &[u8]) -> Result<String> {
-        self.listen_in(wav, LISTEN_WAIT)
+    /// 聽寫：16kHz 單聲道 WAV（[`wav`] 包好的）。聽寫沒開回 503，`detail.message` 是給他看的那句
+    /// （`Refused(503, 那句)`）；字是空的才是沒說話
+    pub fn listen(&self, wav: &[u8], at: &HearAt) -> Result<String> {
+        self.listen_in(wav, at, LISTEN_WAIT)
     }
 
     /// 一直聊的一句：等短一點；前面還有兩句在聽（429 busy）是 `None`，等一下只重送最新那句。
     /// 429 沒寫原因的是一分鐘講太多句，照錯誤算
-    pub fn listen_live(&self, wav: &[u8]) -> Result<Option<String>> {
-        match self.listen_in(wav, LIVE_WAIT) {
+    pub fn listen_live(&self, wav: &[u8], at: &HearAt) -> Result<Option<String>> {
+        match self.listen_in(wav, at, LIVE_WAIT) {
             Err(ApiError::Refused(429, _)) => Ok(None),
             r => r.map(Some),
         }
     }
 
-    fn listen_in(&self, wav: &[u8], wait: Duration) -> Result<String> {
+    /// 還不收 `at` 那幾個欄位的後端回 400：不帶再送一次，收了就記住，之後都不帶
+    fn listen_in(&self, wav: &[u8], at: &HearAt, wait: Duration) -> Result<String> {
+        let from = Instant::now();
+        let at = match self.hear_plain.load(Ordering::Relaxed) {
+            true => vec![],
+            false => at.fields(),
+        };
+        let got = self.listen_with(wav, &at, wait);
+        if at.is_empty() || !matches!(got, Err(ApiError::Http(400))) {
+            return got;
+        }
+        // 兩次加起來還是等這麼久
+        let got = self.listen_with(wav, &[], wait.saturating_sub(from.elapsed()));
+        // 不帶也是 400：是聲音不對，不是欄位；斷線看不出來
+        if !matches!(got, Err(ApiError::Http(400) | ApiError::Network(_))) {
+            self.hear_plain.store(true, Ordering::Relaxed);
+        }
+        got
+    }
+
+    /// 沒回應（掉在路上）就換新連線再送一次，兩次加起來最多 `wait`；聽寫兩次沒關係
+    fn listen_with(&self, wav: &[u8], at: &[(&str, String)], wait: Duration) -> Result<String> {
+        let from = Instant::now();
+        match self.listen_once(self.agent(), wav, at, wait * 2 / 5) {
+            Err(ApiError::Network(_)) => {
+                let left = wait.saturating_sub(from.elapsed());
+                self.listen_once(self.fresh(), wav, at, left)
+            }
+            r => r,
+        }
+    }
+
+    fn listen_once(
+        &self,
+        agent: &ureq::Agent,
+        wav: &[u8],
+        at: &[(&str, String)],
+        wait: Duration,
+    ) -> Result<String> {
         if wav.len() > LISTEN_MAX {
             return Err(ApiError::TooLarge(LISTEN_MAX as u64));
         }
         const B: &str = "nook-listen-7f3a9c";
-        let mut body = format!(
+        let mut body = String::new();
+        for (k, v) in at {
+            body +=
+                &format!("--{B}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n");
+        }
+        body += &format!(
             "--{B}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"say.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
-        )
-        .into_bytes();
+        );
+        let mut body = body.into_bytes();
         body.extend_from_slice(wav);
         body.extend_from_slice(format!("\r\n--{B}--\r\n").as_bytes());
-        let resp = self
-            .agent()
+        let resp = agent
             .post(self.url("/knowledge/agents/listen"))
             .header("Authorization", self.bearer()?)
             .header("Content-Type", format!("multipart/form-data; boundary={B}"))
@@ -753,6 +842,15 @@ impl Client {
                 ApiError::Http(429)
             });
         }
+        if resp.status().as_u16() == 503 {
+            let d = detail(&mut resp);
+            let why = d["message"].as_str().map(str::trim).unwrap_or_default();
+            return Err(if why.is_empty() {
+                ApiError::Http(503)
+            } else {
+                ApiError::Refused(503, why.to_owned())
+            });
+        }
         let h: Heard = check(resp)?.body_mut().read_json()?;
         Ok(h.text)
     }
@@ -772,20 +870,29 @@ impl Client {
             body["voice"] = format!("tutor.{t}").into();
         }
         let keep = (hers.as_ref()).is_some_and(|p| self.voice().ask(p, &mut body));
-        let resp = self
-            .agent()
-            .post(self.url("/knowledge/agents/say"))
-            .header("Authorization", self.bearer()?)
-            // 聲音一路收一路播：壓縮會讓中間的代理攢一段才送
-            .header("Accept-Encoding", "identity")
-            .config()
-            .timeout_recv_response(Some(Duration::from_secs(60)))
-            // 一句 ≤200 字，串流卡住最多等這麼久（不然念稿執行緒跟著卡，審查 a25f480）
-            .timeout_recv_body(Some(Duration::from_secs(120)))
-            .build()
-            .send_json(body)?;
+        let auth = self.bearer()?;
+        let ask = |agent: &ureq::Agent, wait| -> Result<Response<Body>> {
+            Ok(agent
+                .post(self.url("/knowledge/agents/say"))
+                .header("Authorization", &auth)
+                // 聲音一路收一路播：壓縮會讓中間的代理攢一段才送
+                .header("Accept-Encoding", "identity")
+                .config()
+                .timeout_recv_response(Some(Duration::from_secs(wait)))
+                // 一句 ≤200 字，串流卡住最多等這麼久（不然念稿執行緒跟著卡，審查 a25f480）
+                .timeout_recv_body(Some(Duration::from_secs(120)))
+                .build()
+                .send_json(&body)?)
+        };
+        // 剛念過、醒著的 8 秒沒回：回應掉了，換新連線再要一次
+        let awake = self.voice().awake();
+        let resp = match ask(self.agent(), if awake { 8 } else { 60 }) {
+            Err(ApiError::Network(_)) if awake => ask(self.fresh(), 60)?,
+            r => r?,
+        };
         let resp = no_voice(resp)?;
         let resp = check(resp)?;
+        self.voice().woke = Some(Instant::now());
         let h = |k| resp.headers().get(k).and_then(|v| v.to_str().ok());
         if let Some(p) = &hers {
             (self.voice()).answered(p, keep, h("x-voice-fallback").is_some_and(|v| v == "1"));
@@ -874,19 +981,26 @@ pub fn avatar_key(tutor: Option<&str>) -> String {
     })
 }
 
-/// 老師還沒有聲音：後端回 503 {detail:{reason:"no_voice"}}，交回 `Refused(503, "no_voice")` 跟 GPU 用不了分開寫
-fn no_voice(mut resp: Response<Body>) -> Result<Response<Body>> {
-    if resp.status().as_u16() != 503 {
-        return Ok(resp);
-    }
-    let v = resp
+/// 錯誤回應的 `{detail:{reason, message}}` 那包；讀不到是 null
+fn detail(resp: &mut Response<Body>) -> serde_json::Value {
+    let mut v = resp
         .body_mut()
         .with_config()
         .limit(64 * 1024)
         .read_json::<serde_json::Value>()
         .unwrap_or_default();
-    let d = v.get("detail").unwrap_or(&v);
-    Err(match d.get("reason").and_then(|r| r.as_str()) {
+    match v.get_mut("detail") {
+        Some(d) => d.take(),
+        None => v,
+    }
+}
+
+/// 老師還沒有聲音：後端回 503 {detail:{reason:"no_voice"}}，交回 `Refused(503, "no_voice")` 跟 GPU 用不了分開寫
+fn no_voice(mut resp: Response<Body>) -> Result<Response<Body>> {
+    if resp.status().as_u16() != 503 {
+        return Ok(resp);
+    }
+    Err(match detail(&mut resp)["reason"].as_str() {
         Some("no_voice") => ApiError::Refused(503, "no_voice".into()),
         _ => ApiError::Http(503),
     })
@@ -1426,6 +1540,43 @@ mod tests {
         assert_eq!(x.first_name(), NO_FILE);
     }
 
+    /// 送一句、問老師：回應掉了、後端在換版（502）都自己再送，同一個 key；下一句換一個
+    // mutation：say 改回 post → 第一次斷就回錯；key 每次送都換 → 後端會多一句
+    #[test]
+    fn 送一句沒收到回應_用同一個key再送() {
+        use crate::api::tests::{client, reply, serve_many};
+        let key = |r: &str| {
+            let v: serde_json::Value =
+                serde_json::from_str(&r[r.find("\r\n{").unwrap()..]).unwrap();
+            v["key"].as_str().unwrap().to_owned()
+        };
+        let ok = || reply("200 OK", "", br#"{"id":1,"job":2}"#);
+        let (base, h) = serve_many(vec![vec![], reply("502 Bad Gateway", "", b"x"), ok(), ok()]);
+        let c = client(&base);
+        assert_eq!(
+            c.say("一", Seeing::default(), &[], true).unwrap().job,
+            Some(2)
+        );
+        c.say("二", Seeing::default(), &[], true).unwrap();
+        let got = h.join().unwrap();
+        assert_eq!(key(&got[0]).len(), 36);
+        assert!(key(&got[0]) == key(&got[1]) && key(&got[1]) == key(&got[2]));
+        assert_ne!(key(&got[2]), key(&got[3]));
+
+        let (base, h) = serve_many(vec![vec![], reply("200 OK", "", br#"{"id":5}"#)]);
+        let now = crate::seat::Now::default();
+        let id = client(&base).ask_tutor("math", "k", &now, "問", false);
+        assert_eq!(id.unwrap().0, 5);
+        let got = h.join().unwrap();
+        assert_eq!(key(&got[0]), key(&got[1]));
+
+        // 不收的（額度用完、太長）照回，不再送
+        let (base, h) = serve_many(vec![reply("429 Too Many", "", br#"{"detail":"full"}"#)]);
+        let r = client(&base).say("一", Seeing::default(), &[], true);
+        assert!(matches!(r, Err(ApiError::Refused(429, _))), "{r:?}");
+        assert_eq!(h.join().unwrap().len(), 1);
+    }
+
     #[test]
     fn 書的id不到1就不帶() {
         let s = Seeing {
@@ -1449,11 +1600,88 @@ mod tests {
         );
         let from = std::time::Instant::now();
         // 連得上、不收：2 MB 塞滿緩衝就停在上傳
-        let got = c
-            .unwrap()
-            .listen_in(&vec![0; LISTEN_MAX], Duration::from_millis(500));
+        let got = c.unwrap().listen_in(
+            &vec![0; LISTEN_MAX],
+            &HearAt::default(),
+            Duration::from_millis(500),
+        );
         assert!(matches!(got, Err(ApiError::Network(_))), "{got:?}");
         assert!(from.elapsed() < Duration::from_secs(10));
+    }
+
+    /// 在看 `f` 填的那個東西
+    fn seen(f: impl FnOnce(&mut Seeing)) -> HearAt {
+        let mut s = Seeing::default();
+        f(&mut s);
+        HearAt::natasha(s)
+    }
+
+    fn wiki(slug: &str) -> HearAt {
+        seen(|s| {
+            s.wiki = Some(WikiAt {
+                slug: slug.into(),
+                ..Default::default()
+            })
+        })
+    }
+
+    // mutation：本機檔照樣給 topic → 檔名送出去；老師那邊也帶 topic → 紅
+    #[test]
+    fn 聽寫帶他在看哪一頁_沒開東西和本機檔不帶() {
+        assert_eq!(wiki("latch").fields(), [("topic", "wiki:latch".into())]);
+        assert!(seen(|s| s.screen = "library").fields().is_empty());
+        let chip = |design: &str| {
+            seen(|s| {
+                s.chip = Some(ChipAt {
+                    design: design.into(),
+                    file: "secret.v".into(),
+                    text: Some("module secret".into()),
+                    ..Default::default()
+                })
+            })
+        };
+        assert_eq!(chip("alu").fields(), [("topic", "chip:alu".into())]);
+        assert!(chip(LOCAL_DESIGN).fields().is_empty());
+        let t = HearAt::teacher(Some(LessonAt {
+            tutor: "chef".into(),
+            slide_key: "42:火\r\n候".into(),
+            text: Some("板書".into()),
+            ..Default::default()
+        }));
+        assert_eq!(
+            t.fields(),
+            [("tutor", "chef".into()), ("slide_key", "42:火候".into())]
+        );
+        assert!(HearAt::teacher(None).fields().is_empty());
+    }
+
+    // mutation：不再送一次 → 聽不到；沒記住 → 每一句都多傳一次整段聲音
+    #[test]
+    fn 後端還不收那幾個欄位_不帶再送一次_之後都不帶() {
+        use crate::api::tests::{client, reply, serve_many};
+        let bad = || reply("400 Bad Request", "", br#"{"detail":"extra"}"#);
+        let ok = || reply("200 OK", "", br#"{"text":"latch"}"#);
+        let (base, h) = serve_many(vec![ok(), bad(), bad(), bad(), ok(), ok()]);
+        let c = client(&base);
+        assert_eq!(c.listen(b"RIFF", &wiki("latch")).unwrap(), "latch");
+        // 不帶也是 400：聲音的問題，下一句照樣帶
+        assert!(matches!(
+            c.listen(b"RIFF", &wiki("latch")),
+            Err(ApiError::Http(400))
+        ));
+        assert_eq!(
+            c.listen_live(b"RIFF", &wiki("latch")).unwrap().as_deref(),
+            Some("latch")
+        );
+        assert_eq!(c.listen(b"RIFF", &wiki("latch")).unwrap(), "latch");
+        let got = h.join().unwrap();
+        let with: Vec<bool> = (got.iter())
+            .map(|r| r.contains("name=\"topic\"\r\n\r\nwiki:latch\r\n--"))
+            .collect();
+        assert_eq!(with, [true, true, false, true, false, false], "{got:?}");
+        assert!(got.iter().all(|r| r.contains("name=\"file\"")
+            && r.contains("audio/wav\r\n\r\nRIFF\r\n--")
+            && r.trim_end().ends_with("--nook-listen-7f3a9c--")));
     }
 
     #[test]
@@ -1462,7 +1690,7 @@ mod tests {
         let c = crate::api::Client::new("http://127.0.0.1:9", Some(crate::api::Token("t".into())))
             .unwrap();
         assert!(matches!(
-            c.listen(&vec![0; LISTEN_MAX + 1]),
+            c.listen(&vec![0; LISTEN_MAX + 1], &HearAt::default()),
             Err(ApiError::TooLarge(n)) if n == LISTEN_MAX as u64
         ));
     }

@@ -84,7 +84,7 @@ public final class NativeNook {
     public static native String shelfDomains();
     /** 在上次 books() 拿到的書上搜尋、篩選、排序（不連網，UI 執行緒可叫）：{"books":[…],"resume":[…],"total"}；
      *  domain、sub ≤ 0 是不篩，level、nature 空或 null 是不篩，sort 是 books() 的 sorts 的 key */
-    public static native String shelfPick(String query, long domain, long sub, String level, String nature, String sort);
+    public static native String shelfPick(String query, long domain, long sub, String level, String nature, String read, String sort);
     /** 圖書館：連網照搜尋、篩選、排序拿第一頁（參數同 shelfPick，sort 是 sorts 的 key，第一個是預設）：
      *  {"groups":[{"name","books":[{"id","title","kind":開不了是 null,"sub","score","shelf","cover"}]}],"left":還有幾本沒拿,"domains":同 shelfDomains()，拿到才有,"sorts"} */
     public static native String library(String query, long domain, long sub, String level, String nature, String sort);
@@ -503,8 +503,8 @@ public final class NativeNook {
     public static native int voiceHear(byte[] pcm, int len, boolean start);
     /** 整段錄音裡有人講話的那一段（同一句的 voiceHear 都給過才準）；沒人講話是空的。不連網 */
     public static native byte[] voiceCut(byte[] pcm);
-    /** 聽寫（16kHz 單聲道 s16le）：{"text"} */
-    public static native String natashaListen(byte[] pcm);
+    /** 聽寫（16kHz 單聲道 s16le）：{"text"}。here 同 natashaSay：在看哪一頁，專有名詞才聽得對；null 是問老師 */
+    public static native String natashaListen(byte[] pcm, String here);
     /** 按了一直聊；沒登入是 false。之後每 0.1 秒叫一次 chatTick，到 chatOver 為止。不連網 */
     public static native boolean chatOpen();
     /** here：看得到「在聽」那一列、在最前面、同一串、沒有別的聲音在播。{"do":"pause"（關麥克風）|"resume"（重開）|"end"|"deaf"（改成她講完才聽）,"say":畫面寫的那句}；沒事是 null */
@@ -521,12 +521,14 @@ public final class NativeNook {
     public static native void chatOver();
     /** 開麥克風，回這次的號碼；barge：她在念時也聽（有回音消除、戴耳機）。不連網 */
     public static native long chatStart(boolean barge);
+    /** 這支麥克風現在用哪組裝置（org.quarktech.voice.Line.device）。不連網、不寫檔、不寫 log */
+    public static native void chatDevice(long id, String name);
     /** 麥克風一塊一塊給（hers：她 0 沒事、1 在想、2 在念），回什麼見 org.quarktech.voice.Line；結束了 -1。不連網 */
     public static native long chatHear(long id, byte[] pcm, int len, int hers);
     /** 麥克風那邊的事（Talk 的 on 給的）：{"k":"hold"（她先停著）|"cut"（插話）|"listen","n"|"end","text"}；裝置壞了這類是 null。wrote：對方這則已經寫出字了。不連網 */
     public static native String chatOn(int what, int n, boolean wrote);
-    /** 第 n 次聽寫，等他真的講完才回，接著叫 chatGot。hers：她正在念的那兩句 */
-    public static native void chatSay(long id, int n, String hers);
+    /** 第 n 次聽寫，等他真的講完才回，接著叫 chatGot。hers：她正在念的那兩句；here 同 natashaListen */
+    public static native void chatSay(long id, int n, String hers, String here);
     /** 聽寫的結果，照順序做：[{"k":"say","text","over"（蓋過她講的）,"held"（他又在講了）}|"go"（從停的地方接著念）|"hold"（他說了等一下）|"note","text"|"moved"|"end","text"|"login"]。
      *  moved：問的那張翻走了；stay：還停著等他；talking：他正在講。不連網 */
     public static native String chatGot(long id, int n, boolean moved, boolean stay, boolean talking);

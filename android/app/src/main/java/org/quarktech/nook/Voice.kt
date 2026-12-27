@@ -32,6 +32,7 @@ private object KeyEar : Ear {
 internal object ChatLine : Line {
     override fun start(barge: Boolean) = NativeNook.chatStart(barge)
     override fun hear(id: Long, pcm: ByteArray, n: Int, hers: Int) = NativeNook.chatHear(id, pcm, n, hers)
+    override fun device(id: Long, name: String) = NativeNook.chatDevice(id, name)
     override fun end() = NativeNook.chatEnd()
 }
 

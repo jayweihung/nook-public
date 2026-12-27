@@ -14,7 +14,7 @@ use nook_core::avatar_file;
 use nook_core::ear::Ear;
 use nook_core::lesson::Figure;
 use nook_core::natasha::{
-    self, BookAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
+    self, BookAt, HearAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
 };
 use nook_core::reader::At;
 use nook_core::slot::{self, Slot};
@@ -41,6 +41,7 @@ fn speech() -> MutexGuard<'static, Option<Speech>> {
 /// 登出、換人：切句和念到一半的都丟掉，一直聊也結束
 pub fn forget() {
     crate::chat::over();
+    nook_core::chat::forget();
     hush();
 }
 
@@ -83,7 +84,7 @@ pub(crate) fn drop_figures() {
 }
 
 /// 給畫面的圖先記著，畫面照 key 來拿（[`figure`]）
-fn keep<'a>(api: &Arc<Client>, new: impl Iterator<Item = &'a Figure>) {
+pub(crate) fn keep<'a>(api: &Arc<Client>, new: impl Iterator<Item = &'a Figure>) {
     let Some(mut g) = figures(api) else { return };
     let f = match g.take() {
         Some(f) if f.api.same_login(api) => f,
@@ -151,7 +152,7 @@ fn said_json(sp: &mut Speech, text: &str, moods: &[MoodAt], done: bool) -> Value
         .collect()
 }
 
-/// Kotlin 說的畫面（`{"screen","media":{"id","ms","lesson":聽力教材開著},"wiki","scroll","height"（頁在畫面上才給）,"selection","list":"tree"（分類樹在畫面上）,"tab","report","video","notes","visible"}`）加上開著的書、開著的課 → 送後端的 context
+/// Kotlin 說的畫面（`{"screen","media":{"id","ms","lesson":聽力教材開著},"wiki","scroll","height"（頁在畫面上才給）,"selection","list":"tree"（分類樹在畫面上）,"tab","report","video","notes","visible","seen"（畫面上的字，別的都沒說到才用）}`）加上開著的書、開著的課 → 送後端的 context
 pub fn seeing(here: &Value) -> Seeing {
     seeing_of(here, true)
 }
@@ -300,6 +301,23 @@ pub(crate) fn seeing_of(here: &Value, full: bool) -> Seeing {
             .iter()
             .filter_map(|x| x.as_str().map(str::to_owned))
             .collect();
+    }
+    // 上面都沒說到的頁（我的劃線、測驗、熱門清單、教室首頁、範例清單…）：畫面上的字。
+    // 開著書、影片、範例、課、報告、Wiki 頁的，後端照編號自己讀，不用
+    let known = out.book.is_some()
+        || out.media.is_some()
+        || out.chip.is_some()
+        || out.lesson.is_some()
+        || out.trend.as_ref().is_some_and(|t| t.report.is_some())
+        || out.wiki.as_ref().is_some_and(|w| w.anchor.is_some());
+    if full && out.visible.is_empty() && !known {
+        out.visible = (here
+            .get("seen")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten())
+        .filter_map(|x| x.as_str().map(str::to_owned))
+        .collect();
     }
     out
 }
@@ -488,15 +506,27 @@ pub fn heard(pcm: &[u8]) -> (usize, usize) {
     (r.start * 2, r.end * 2)
 }
 
-/// 聽寫：16kHz 單聲道 s16le → `{"text"}`
-pub fn listen(pcm: &[u8]) -> Value {
+/// 聽寫時帶他在看哪一頁：`here` 同 [`seeing`]，沒給是問老師（哪一張照開著的課）
+pub(crate) fn hear_at(here: Option<&str>) -> HearAt {
+    let Some(here) = here else {
+        return HearAt::teacher(crate::lesson::seen());
+    };
+    HearAt::natasha(seeing_of(
+        &serde_json::from_str(here).unwrap_or(Value::Null),
+        false,
+    ))
+}
+
+/// 聽寫：16kHz 單聲道 s16le → `{"text"}`；`here` 見 [`hear_at`]
+pub fn listen(pcm: &[u8], here: Option<&str>) -> Value {
     let samples = samples(pcm);
     if samples.len() < natasha::LISTEN_RATE as usize * 3 / 10 {
         return fail("沒聽到聲音，再說一次");
     }
-    match api().and_then(|a| a.listen(&natasha::wav(&samples))) {
+    match api().and_then(|a| a.listen(&natasha::wav(&samples), &hear_at(here))) {
         Ok(t) if t.trim().is_empty() => fail("沒聽到字，再說一次"),
         Ok(t) => json!({ "text": t }),
+        Err(ApiError::Refused(503, why)) => fail(&why),
         Err(ApiError::Http(503)) => fail("現在聽不到，用打字"),
         Err(ApiError::Network(_)) => fail(natasha::LISTEN_LOST),
         Err(ApiError::Http(413) | ApiError::TooLarge(_)) => fail("太長了，一次說一句"),
@@ -829,10 +859,12 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaListen<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     pcm: JByteArray<'l>,
+    here: JString<'l>,
 ) -> jstring {
     call(env, |env| {
         let pcm = env.convert_byte_array(&pcm)?;
-        Ok(text(listen(&pcm)))
+        let here = opt_string(env, &here)?;
+        Ok(text(listen(&pcm, here.as_deref())))
     })
 }
 
@@ -1083,6 +1115,27 @@ mod tests {
         crate::set_token(&site, None).unwrap();
     }
 
+    /// 聽寫帶的跟問她那一句同一串；沒開著東西、沒在上課都不帶
+    #[test]
+    fn 聽寫帶他在看的那一頁() {
+        let _g = crate::test_global();
+        let here = r#"{"screen":"wiki","wiki":"latch","selection":"閂鎖"}"#;
+        let latch = HearAt::natasha(Seeing {
+            wiki: Some(WikiAt {
+                slug: "latch".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(hear_at(Some(here)), latch);
+        assert_ne!(latch, HearAt::default());
+        for none in [r#"{"screen":"library"}"#, r#"{"screen":"chip"}"#, "壞的"] {
+            assert_eq!(hear_at(Some(none)), HearAt::default(), "{none}");
+        }
+        crate::lesson::forget();
+        assert_eq!(hear_at(None), HearAt::default());
+    }
+
     /// 五種：自己畫的、書的（原檔，拿過就不再抓）、書說沒有那張、svg 沒過檢查、沒有圖；換帳號整份丟
     #[test]
     fn 回答裡的圖_有的才給_壞的只留文字_換帳號清掉() {
@@ -1285,6 +1338,26 @@ mod tests {
         let _g = crate::test_global();
         let c = |v: Value| serde_json::to_value(seeing(&v).fit()).unwrap();
         assert_eq!(c(json!({"screen":"library"})), json!({"screen":"library"}));
+        // 沒有自己說法的頁用畫面上的字；開著影片、有清單的不用（#1192）
+        let seen = json!(["我的劃線", "《價值投資》第 3 頁"]);
+        assert_eq!(
+            c(json!({"screen":"library","seen":seen})),
+            json!({"screen":"library","visible":seen})
+        );
+        for (screen, v) in [
+            ("library", json!({"visible":["書名"]})),
+            ("media", json!({"media":{"id":"abc"}})),
+            ("trend", json!({"tab":"hot","report":"r1"})),
+        ] {
+            let mut here = v;
+            here["screen"] = json!(screen);
+            let plain = c(here.clone());
+            here["seen"] = seen.clone();
+            assert_eq!(c(here), plain);
+        }
+        // 只算哪一串時不帶
+        let only = json!({"screen":"library","seen":seen});
+        assert!(seeing_of(&only, false).visible.is_empty());
         // 沒有開著的書就算書庫
         assert_eq!(c(json!({"screen":"reader"})), json!({"screen":"library"}));
         assert_eq!(
@@ -1387,7 +1460,7 @@ mod tests {
 
     #[test]
     fn listen_too_short() {
-        assert!(listen(&[0u8; 100])["error"]
+        assert!(listen(&[0u8; 100], None)["error"]
             .as_str()
             .unwrap()
             .contains("沒聽到"));

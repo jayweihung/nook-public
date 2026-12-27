@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use ureq::http::Response;
 use ureq::Body;
@@ -814,6 +814,8 @@ pub enum BookFormat {
 pub struct Client {
     base: String,
     agent: ureq::Agent,
+    /// 每次都開新連線：沒回應時換這個重送，不會又拿到另一條已經斷的
+    fresh: ureq::Agent,
     token: Option<Token>,
     /// 各頁上次拿到的內容存在哪、這個 Client 建的時候清過幾次
     kept: Option<(Arc<Kept>, u64)>,
@@ -821,6 +823,8 @@ pub struct Client {
     only_kept: bool,
     /// Natasha 的口音和語調（#1259）：換金鑰、登出是新的 Client，跟著重來
     pub(crate) voice: Arc<Mutex<crate::voices::Voice>>,
+    /// 聽寫多帶「在看哪一頁」後端還不收：這次執行都不帶（[`Client::listen`]）
+    pub(crate) hear_plain: Arc<AtomicBool>,
 }
 
 impl Client {
@@ -857,26 +861,28 @@ impl Client {
         if !ok {
             return Err(ApiError::Insecure);
         }
-        let agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            // 轉址一律不帶 Authorization（ureq 預設也是；寫明，免得改版變了）
-            .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            // 送到一半斷線一樣會一直等（ureq 預設不限）；附圖最大 3.5 MB，慢的網路也送得完
-            .timeout_send_body(Some(Duration::from_secs(120)))
-            .timeout_recv_response(Some(Duration::from_secs(30)))
-            // body 收到一半斷線（睡眠、換 Wi-Fi、對方沒送 RST）會一直等：給個上限，畫面才不會永遠「載入中」。
-            // 大檔（書、安裝檔、波形）走 get_big 另給 BIG_BODY
-            .timeout_recv_body(Some(BODY))
-            .build()
-            .into();
+        let config = || {
+            ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                // 轉址一律不帶 Authorization（ureq 預設也是；寫明，免得改版變了）
+                .redirect_auth_headers(ureq::config::RedirectAuthHeaders::Never)
+                .timeout_connect(Some(Duration::from_secs(10)))
+                // 送到一半斷線一樣會一直等（ureq 預設不限）；附圖最大 3.5 MB，慢的網路也送得完
+                .timeout_send_body(Some(Duration::from_secs(120)))
+                .timeout_recv_response(Some(Duration::from_secs(30)))
+                // body 收到一半斷線（睡眠、換 Wi-Fi、對方沒送 RST）會一直等：給個上限，畫面才不會永遠「載入中」。
+                // 大檔（書、安裝檔、波形）走 get_big 另給 BIG_BODY
+                .timeout_recv_body(Some(BODY))
+        };
         Ok(Client {
             base: base.to_string(),
-            agent,
+            agent: config().build().into(),
+            fresh: config().max_idle_connections(0).build().into(),
             token,
             kept: None,
             only_kept: false,
             voice: Arc::default(),
+            hear_plain: Arc::default(),
         })
     }
 
@@ -891,10 +897,12 @@ impl Client {
         Client {
             base: self.base.clone(),
             agent: self.agent.clone(),
+            fresh: self.fresh.clone(),
             token: self.token.clone(),
             kept: self.kept.clone(),
             only_kept: true,
             voice: self.voice.clone(),
+            hear_plain: self.hear_plain.clone(),
         }
     }
 
@@ -1356,6 +1364,10 @@ impl Client {
         &self.agent
     }
 
+    pub(crate) fn fresh(&self) -> &ureq::Agent {
+        &self.fresh
+    }
+
     pub(crate) fn bearer(&self) -> Result<String> {
         if self.only_kept {
             return Err(ApiError::Network("沒有上次的內容".into()));
@@ -1373,6 +1385,57 @@ impl Client {
             .post(self.url(path))
             .header("Authorization", self.bearer()?)
             .send_json(body)?)
+    }
+
+    /// 後端幾十毫秒就回的那幾支（跟她、跟老師對話的）：回應偶爾會掉在路上（正式站大約 400 次一次，換版時更多），
+    /// 等滿 `waits` 那一次的秒數就換新連線再送，不要傻等。只給多送一次也沒關係的：讀取、帶 key 的、做兩次一樣的。
+    /// 502–504 是後端在換版，一樣再送；其他的錯、最後一次的錯照回
+    pub(crate) fn brisk<T>(
+        &self,
+        waits: [u64; 3],
+        send: impl Fn(&ureq::Agent, Duration) -> Result<T>,
+    ) -> Result<T> {
+        let wait = |i: usize| Duration::from_secs(waits[i]);
+        for (i, agent) in [&self.agent, &self.fresh].into_iter().enumerate() {
+            match send(agent, wait(i)) {
+                Err(ApiError::Network(_) | ApiError::Http(502..=504)) => {
+                    std::thread::sleep(Duration::from_millis(300 << i));
+                }
+                r => return r,
+            }
+        }
+        send(&self.fresh, wait(2))
+    }
+
+    /// [`Client::brisk`] 的 GET，`hold`：後端說好最多等幾秒才回
+    pub(crate) fn get_brisk<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        hold: u64,
+    ) -> Result<T> {
+        let auth = self.bearer()?;
+        self.brisk(BRISK.map(|s| s + hold), |agent, wait| {
+            let req = (agent.get(self.url(path)).header("Authorization", &auth))
+                .query_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
+            Ok(check(hurry(req, wait).call()?)?.body_mut().read_json()?)
+        })
+    }
+
+    /// [`Client::brisk`] 的 POST：多送一次也沒關係的才用。`check` 是 [`check`] 或 [`check_detail`]
+    pub(crate) fn post_brisk<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+        check: fn(Response<Body>) -> Result<Response<Body>>,
+    ) -> Result<T> {
+        let auth = self.bearer()?;
+        self.brisk(BRISK, |agent, wait| {
+            let req = agent.post(self.url(path)).header("Authorization", &auth);
+            Ok(check(hurry(req, wait).send_json(body)?)?
+                .body_mut()
+                .read_json()?)
+        })
     }
 
     pub(crate) fn put(&self, path: &str, body: &impl Serialize) -> Result<Response<Body>> {
@@ -1409,16 +1472,26 @@ impl Client {
         body: Duration,
     ) -> Result<Response<Body>> {
         let auth = self.bearer()?;
-        check(again(|| {
-            self.agent
-                .get(self.url(path))
-                .header("Authorization", &auth)
-                .query_pairs(query.iter().map(|(k, v)| (*k, v.as_str())))
-                .config()
-                .timeout_recv_body(Some(body))
-                .build()
-                .call()
-        })?)
+        let get = |agent: &ureq::Agent, wait| {
+            let query: Vec<_> = (query.iter())
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect();
+            let (agent, url, auth) = (agent.clone(), self.url(path), auth.clone());
+            move || {
+                again(|| {
+                    (agent.get(&url).header("Authorization", &auth))
+                        .query_pairs(query.iter().map(|(k, v)| (k, v)))
+                        .config()
+                        .timeout_recv_response(Some(Duration::from_secs(wait)))
+                        .timeout_recv_body(Some(body))
+                        .build()
+                        .call()
+                })
+            }
+        };
+        // 10 秒沒回：可能掉在路上，也可能只是慢。換新連線再要一次，原本那次留著一起等，最多還是 30 秒
+        let after = Duration::from_secs(10);
+        check(race(after, get(&self.agent, 30), get(&self.fresh, 20))?)
     }
 
     pub(crate) fn get_json<T: serde::de::DeserializeOwned>(
@@ -1486,6 +1559,19 @@ impl Client {
     }
 }
 
+/// 第一、二、三次各等幾秒：平常 0.03 秒就回，最久的不到 1 秒；手機訊號差、後端很慢時第三次等得到
+pub(crate) const BRISK: [u64; 3] = [3, 6, 30];
+
+/// 連線、等回應、收內容各最多等 `wait`
+pub(crate) fn hurry<B>(req: ureq::RequestBuilder<B>, wait: Duration) -> ureq::RequestBuilder<B> {
+    req.config()
+        .timeout_resolve(Some(wait))
+        .timeout_connect(Some(wait))
+        .timeout_recv_response(Some(wait))
+        .timeout_recv_body(Some(wait))
+        .build()
+}
+
 /// 連線被切斷就重送，只給讀取用（重送無害）：手機換網路、開關 VPN、回到前景時，系統會砍掉還留著重用的連線，
 /// 第一個請求就失敗。同一站最多留 3 條閒置的（ureq 預設），重送 3 次一定會開到新的；逾時不重送
 pub(crate) fn again(
@@ -1498,6 +1584,28 @@ pub(crate) fn again(
         }
     }
     Ok(send()?)
+}
+
+/// 先送 `first`；連不上、或 `after` 還沒回就送 `second`，兩個一起等，先拿到回應的算；都沒有就回最後那個的錯。
+/// 只給讀取用；晚到的那份丟掉
+fn race<T: Send + 'static>(
+    after: Duration,
+    first: impl FnOnce() -> Result<T> + Send + 'static,
+    second: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (tx, rx) = mpsc::channel();
+    let late = tx.clone();
+    std::thread::spawn(move || late.send(first()));
+    match rx.recv_timeout(after) {
+        Ok(Err(_)) => return second(),
+        Ok(r) => return r,
+        Err(_) => std::thread::spawn(move || tx.send(second())),
+    };
+    let gone = |_| ApiError::Network("沒有回應".into());
+    match rx.recv().map_err(gone)? {
+        Err(_) => rx.recv().map_err(gone)?,
+        r => r,
+    }
 }
 
 pub(crate) fn check(resp: Response<Body>) -> Result<Response<Body>> {
@@ -2502,6 +2610,64 @@ pub(crate) mod tests {
         assert_eq!(h.join().unwrap().len(), 1);
     }
 
+    /// 收下了但不回（回應掉在路上）：等滿那幾秒就換新連線再拿，不傻等
+    #[test]
+    fn 沒回應就換新連線再送() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let h = thread::spawn(move || {
+            let (lost, _) = l.accept().unwrap();
+            let (mut s, _) = l.accept().unwrap();
+            let mut got = [0; 4096];
+            let n = s.read(&mut got).unwrap();
+            s.write_all(&reply("200 OK", "", b"7")).unwrap();
+            drop(lost);
+            String::from_utf8_lossy(&got[..n]).to_lowercase()
+        });
+        let c = client(&base);
+        let from = std::time::Instant::now();
+        let got: i64 = (c.brisk([1, 5, 5], |agent, wait| {
+            let req = agent.get(c.url("/x")).header("Authorization", c.bearer()?);
+            Ok(hurry(req, wait).call()?.body_mut().read_json()?)
+        }))
+        .unwrap();
+        assert_eq!(got, 7);
+        assert!(
+            from.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            from.elapsed()
+        );
+        assert!(h.join().unwrap().contains("bearer tok-123"));
+    }
+
+    /// 後端只是慢：再要一次時，原本那次不能丟掉，不然要等的時間從頭算起
+    #[test]
+    fn 慢的那次留著一起等_先回的算() {
+        let ms = Duration::from_millis;
+        let say = |wait: u64, r: Result<i32>| {
+            move || {
+                thread::sleep(ms(wait));
+                r
+            }
+        };
+        let lost = || Err(ApiError::Network("逾時".into()));
+        let run = |first: (u64, Result<i32>), second: (u64, Result<i32>)| {
+            let from = Instant::now();
+            let r = race(ms(200), say(first.0, first.1), say(second.0, second.1));
+            (r.ok(), from.elapsed())
+        };
+        // 慢：第一次 0.6 秒回，第二次更久
+        let (r, t) = run((600, Ok(1)), (3000, Ok(2)));
+        assert!(r == Some(1) && t < ms(2000), "{r:?} {t:?}");
+        // 第一次掉了，第二次馬上回
+        let (r, t) = run((3000, lost()), (10, Ok(2)));
+        assert!(r == Some(2) && t < ms(2000), "{r:?} {t:?}");
+        // 先壞的不算，等另一個；兩個都壞才是壞
+        assert_eq!(run((500, Ok(1)), (10, lost())).0, Some(1));
+        assert_eq!(run((10, lost()), (10, Ok(2))).0, Some(2));
+        assert_eq!(run((300, lost()), (10, lost())).0, None);
+    }
+
     #[test]
     fn 縮圖轉址不帶_token() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2711,6 +2877,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn 聽寫沒開_照後端那句講() {
+        let r = |line, b| reply(line, "Content-Type: application/json\r\n", b);
+        let off = r"503 Service Unavailable";
+        const WHY: &str = "聽寫暫時沒開，請再說一次或打字";
+        let body = format!(r#"{{"detail":{{"reason":"asr_down","message":"{WHY}"}}}}"#);
+        let (base, h) = serve_many(vec![
+            r(off, body.as_bytes()),
+            r(off, body.as_bytes()),
+            r(off, b"{}"),
+            r("200 OK", br#"{"text":""}"#),
+        ]);
+        let c = client(&base);
+        assert!(
+            matches!(c.listen(&[0; 64], &crate::natasha::HearAt::default()), Err(ApiError::Refused(503, w)) if w == WHY)
+        );
+        // 一直聊的那句也要看得到原因，不是「這句沒聽到」
+        let live = c
+            .listen_live(&[0; 64], &crate::natasha::HearAt::default())
+            .unwrap_err();
+        assert_eq!(
+            common_voice::Fail::from(live),
+            common_voice::Fail::Other(WHY.into())
+        );
+        assert!(matches!(
+            c.listen(&[0; 64], &crate::natasha::HearAt::default()),
+            Err(ApiError::Http(503))
+        ));
+        assert_eq!(
+            c.listen(&[0; 64], &crate::natasha::HearAt::default())
+                .unwrap(),
+            "",
+            "空的才是沒說話"
+        );
+        h.join().unwrap();
+    }
+
+    #[test]
     fn 念稿_老師帶_voice_natasha_不帶() {
         let pcm = reply(
             "200 OK",
@@ -2912,6 +3115,7 @@ pub(crate) mod tests {
             sub: Some(11),
             level: Some("advanced".into()),
             nature: None,
+            read: None,
         };
         let page = client(&base)
             .library_books(&f, "title", " c&d ", 2)

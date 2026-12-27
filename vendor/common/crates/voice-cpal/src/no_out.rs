@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use crate::Play;
 
 pub struct Stream;
-#[derive(Clone, PartialEq)]
-pub struct DeviceId;
+/// 名字只有測試在用：換了裝置的那幾題，Linux 也跑
+#[derive(Clone, PartialEq, Debug)]
+pub struct DeviceId(pub String);
 
 pub fn now() -> Option<DeviceId> {
     None

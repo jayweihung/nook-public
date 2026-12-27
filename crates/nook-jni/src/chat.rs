@@ -16,7 +16,7 @@ use nook_core::open_mic::{self, By, Now, Start, BUSY};
 use serde_json::{json, Value};
 
 use crate::natasha::samples;
-use crate::{api, call, guard, string, text};
+use crate::{api, call, guard, opt_string, string, text};
 
 /// 按了一次「一直聊」：開始時的金鑰、多久沒講話、她停錯幾次（暫停、重開麥克風不歸零）。暫停時還在，麥克風那份（[`CHAT`]）不在
 struct Going {
@@ -130,6 +130,13 @@ pub fn end() {
     }
 }
 
+/// 這支麥克風現在用哪組裝置：沒變就用上次量的回音
+pub fn device(id: i64, name: &str) {
+    if let Some(l) = live(id) {
+        l.device(name);
+    }
+}
+
 /// 收一段，回什麼見 [`turns::code`]；結束了是 -1
 pub fn hear(id: i64, pcm: &[u8], hers: i32) -> i64 {
     let hers = match hers {
@@ -140,10 +147,13 @@ pub fn hear(id: i64, pcm: &[u8], hers: i32) -> i64 {
     turns::code(live(id).and_then(|l| l.hear(&samples(pcm), hers)))
 }
 
-/// 第 `n` 次的聲音拿去聽寫，等到他真的講完才回。`hers`：她正在念的那兩句
-fn listen(id: i64, n: u32, hers: &str) -> Said {
+/// 第 `n` 次的聲音拿去聽寫，等到他真的講完才回。`hers`：她正在念的那兩句；`here` 見 [`crate::natasha::hear_at`]
+fn listen(id: i64, n: u32, hers: &str, here: Option<&str>) -> Said {
+    let at = crate::natasha::hear_at(here);
     let said = live(id).map_or(Said::Drop, |l| {
-        l.say(n, hers, |wav| Ok(api().and_then(|a| a.listen_live(wav))?))
+        l.say(n, hers, |wav| {
+            Ok(api().and_then(|a| a.listen_live(wav, &at))?)
+        })
     });
     if matches!(said, Said::Text(_) | Said::Hold) {
         self::said();
@@ -152,8 +162,8 @@ fn listen(id: i64, n: u32, hers: &str) -> Said {
 }
 
 /// [`listen`]，結果留著等 [`got`] 來拿：輪到誰只在畫面那條執行緒改
-pub fn say(id: i64, n: u32, hers: &str) {
-    let said = listen(id, n, hers);
+pub fn say(id: i64, n: u32, hers: &str, here: Option<&str>) {
+    let said = listen(id, n, hers, here);
     if let Some(c) = going().as_mut() {
         c.heard.push((id, n, said));
     }
@@ -277,6 +287,20 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatStart<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatDevice<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    id: jlong,
+    name: JString<'l>,
+) {
+    guard(&mut env, (), |env| {
+        let name = string(env, &name)?;
+        device(id, &name);
+        Ok(())
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatHear<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -298,10 +322,11 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chatSay<'l>(
     id: jlong,
     n: jint,
     hers: JString<'l>,
+    here: JString<'l>,
 ) {
     guard(&mut env, (), |env| {
-        let hers = string(env, &hers)?;
-        say(id, n.max(0) as u32, &hers);
+        let (hers, here) = (string(env, &hers)?, opt_string(env, &here)?);
+        say(id, n.max(0) as u32, &hers, here.as_deref());
         Ok(())
     })
 }
@@ -500,13 +525,13 @@ mod tests {
         ]);
         let id = start(true);
         let n = speak(id, 1.0, 1.0).unwrap();
-        assert_eq!(listen(id, n, ""), Said::Text("這是什麼".into()));
+        assert_eq!(listen(id, n, "", None), Said::Text("這是什麼".into()));
         let n = speak_when(id, 1.0, 1.0, 2).unwrap();
-        let v = listen(id, n, "上升邊來，計數器把 q 加一。");
+        let v = listen(id, n, "上升邊來，計數器把 q 加一。", None);
         assert_eq!(v, Said::Again);
         assert_eq!(hear(id, &[0; 640], 2) & 32, 32, "聽到她自己也接著聽");
         let n = speak(id, 1.0, 1.0).unwrap();
-        assert_eq!(listen(id, n, ""), Said::Again);
+        assert_eq!(listen(id, n, "", None), Said::Again);
         end();
         set_token("http://127.0.0.1:9", None).unwrap();
     }
@@ -521,7 +546,7 @@ mod tests {
         ]);
         let id = start(false);
         let n = speak(id, 1.0, 1.0).unwrap();
-        let v = listen(id, n, "");
+        let v = listen(id, n, "", None);
         assert!(matches!(v, Said::Error { end: false, .. }), "{v:?}");
         assert_eq!(crate::natasha::interrupt(None), None);
         assert!(
@@ -529,10 +554,13 @@ mod tests {
             "問新的一句會先打斷上一輪，聊天要接著"
         );
         let n = speak(id, 1.0, 1.0).unwrap();
-        assert!(matches!(listen(id, n, ""), Said::Error { end: true, .. }));
+        assert!(matches!(
+            listen(id, n, "", None),
+            Said::Error { end: true, .. }
+        ));
         // 還不知道講完沒就結束：聽寫回來了也不交
         let n = speak(id, 1.0, 0.45).unwrap();
-        let late = std::thread::spawn(move || listen(id, n, ""));
+        let late = std::thread::spawn(move || listen(id, n, "", None));
         std::thread::sleep(Duration::from_millis(200));
         crate::natasha::forget();
         assert_eq!(late.join().unwrap(), Said::Drop);

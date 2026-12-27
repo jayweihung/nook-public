@@ -621,7 +621,7 @@ internal class Lesson(private val act: NookActivity) {
         val (n, at) = epoch to drawnAt
         val h = ++hears
         act.load.execute { // 不排在 net：存進度、翻頁卡住時照樣聽得到
-            val v = r.stop(cancel).also { act.micShut = SystemClock.uptimeMillis() }?.let { JSONObject(NativeNook.natashaListen(it)) }
+            val v = r.stop(cancel).also { act.micShut = SystemClock.uptimeMillis() }?.let { JSONObject(NativeNook.natashaListen(it, null)) }
             act.ui.post {
                 if (act.isDestroyed || n != epoch || h != hears) return@post
                 hearing = false

@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::sync::MutexGuard;
+use std::time::Instant;
 
 use crate::api::{lenient, Client};
 
@@ -138,9 +139,16 @@ pub(crate) struct Voice {
     unsaved: bool,
     /// 剛剛那句後端退回原本的聲音念
     fell: bool,
+    /// 上次念得出來是什麼時候
+    pub(crate) woke: Option<Instant>,
 }
 
 impl Voice {
+    /// 剛念過：念稿醒著，平常不到 1 秒就有聲音（睡著的要等它醒，最久 40 秒）
+    pub(crate) fn awake(&self) -> bool {
+        self.woke.is_some_and(|t| t.elapsed().as_secs() < 60)
+    }
+
     /// 拿對話時順便帶回來的；這邊剛選、還沒記到後端的不蓋掉
     pub(crate) fn load(&mut self, v: Option<Voices>) {
         let mut v = v.unwrap_or_default();

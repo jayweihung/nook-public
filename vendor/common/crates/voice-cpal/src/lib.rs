@@ -82,17 +82,25 @@ struct Play {
     /// 有人要聽喇叭真的放出去的（[`Tap`]）：暫停、沒在播都照放出去的記
     /// 只記給最後來聽的那份（號碼對得上的）
     tap: Option<(u64, Vec<f32>)>,
+    /// 要小聲幾成（0 是平常，一直聊的麥克風給的）、放到這個樣本時小了幾成
+    less: f32,
+    soft: f32,
 }
+
+/// 變小聲、放回來都用這麼久滑過去，不會喀一聲
+const SLIDE_S: f32 = 0.01;
 
 /// [`Tap`] 最多積幾個（48kHz 約 2 秒）：沒人來拿就丟
 const TAP_MAX: usize = 96_000;
 
 impl Play {
-    /// 排著的都不要（喇叭還是同一個，取樣率留著）
+    /// 排著的都不要（喇叭還是同一個，取樣率、現在多小聲留著）
     fn clear(&mut self) {
         *self = Play {
             rate: self.rate,
             tap: self.tap.take(),
+            less: self.less,
+            soft: self.soft,
             ..Play::default()
         };
     }
@@ -106,7 +114,9 @@ impl Play {
 
     /// 喇叭要下一個樣本；沒得放是 `None`（放靜音）
     fn pop(&mut self) -> Option<f32> {
-        let s = self.take();
+        let step = 1.0 / (self.rate.max(8000) as f32 * SLIDE_S);
+        self.soft += (self.less - self.soft).clamp(-step, step);
+        let s = self.take().map(|s| s * (1.0 - self.soft));
         if let Some((_, t)) = &mut self.tap {
             if t.len() >= TAP_MAX {
                 t.clear();
@@ -561,6 +571,25 @@ impl Drop for Tap {
     }
 }
 
+/// 一直聊的那支麥克風叫 [`Speaker`] 小聲一點；丟掉（聊完、麥克風壞了）就還原
+#[cfg(feature = "mic")]
+struct Soft(Arc<Mutex<Play>>);
+
+#[cfg(feature = "mic")]
+impl Soft {
+    /// `less` 見 [`common_voice::live::Heard::less`]
+    fn set(&self, less: u8) {
+        lock(&self.0).less = f32::from(less.min(100)) / 100.0;
+    }
+}
+
+#[cfg(feature = "mic")]
+impl Drop for Soft {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
 /// 喇叭：從 queue 拿單聲道 f32，每個聲道放一樣的；這一段的 RMS 放進 level
 fn output_stream(
     queue: Arc<Mutex<Play>>,
@@ -629,6 +658,35 @@ mod tests {
         assert_eq!(new.take().0, [0.5, 0.25]);
         drop(new);
         assert!(lock(&s.queue).tap.is_none());
+    }
+
+    // mutation：pop 不乘 → 沒變小聲；不滑過去（soft = less）→ 相鄰兩個樣本跳太多；tap 記乘之前的 → 回音對不上；
+    // clear 不留 → 換一句就突然大聲；Soft 沒有 Drop → 聊完了還是小聲
+    #[cfg(feature = "mic")]
+    #[test]
+    fn 變小聲和放回來都是滑過去的_聊完就還原() {
+        let s = Speaker::new(Box::new(|_, _| Err(None)), true);
+        let tap = Tap::new(&s);
+        let soft = Soft(s.queue.clone());
+        let pops = |n: usize| {
+            let mut q = lock(&s.queue);
+            q.rate = 48_000;
+            q.push(1, &vec![1.0; n]);
+            (0..n).map(|_| q.pop().unwrap()).collect::<Vec<_>>()
+        };
+        let mut all = pops(100);
+        assert!(all.iter().all(|&v| v == 1.0));
+        soft.set(85);
+        all.extend(pops(480));
+        assert!((all[579] - 0.15).abs() < 1e-3, "10 毫秒就小下來");
+        lock(&s.queue).clear();
+        all.extend(pops(100));
+        assert!((all[679] - 0.15).abs() < 1e-3, "換一句還是小聲");
+        drop(soft);
+        all.extend(pops(480));
+        assert!((all[1159] - 1.0).abs() < 1e-3, "聊完就還原");
+        assert!(all.windows(2).all(|w| (w[1] - w[0]).abs() < 0.0025));
+        assert_eq!(tap.take().0, all, "給回音消除的是真的放出去的");
     }
 
     // mutation：put 不看 round → 停了又排進去一段，還在念

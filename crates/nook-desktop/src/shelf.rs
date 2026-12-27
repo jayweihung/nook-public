@@ -10,6 +10,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName, Sizable};
 use gpui_kit::{
     canvas, div, hsla, img, linear_color_stop, linear_gradient, list, prelude::*, relative, rgb,
@@ -543,6 +544,8 @@ impl Root {
                     .child(format!("{} 本", n)),
             )
             .child(div().flex_1())
+            // 讀到哪：幾百本裡找得到讀到一半的、讀完的；都沒讀過就不放
+            .children(self.read_chips(books, t, cx))
             .child(sorts);
 
         let tools = st
@@ -577,6 +580,30 @@ impl Root {
             })
             .child(title)
             .into_any_element()
+    }
+
+    /// 「讀到一半 3｜讀完 5｜沒讀過 364」：按一下只看那些，再按一下全部
+    fn read_chips(
+        &self,
+        books: &[Book],
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let now = self.shelf_ui.filter.read;
+        let all = shelf::read_counts(books);
+        let got = all.into_iter().filter(|x| x.3 > 0 || now == Some(x.1));
+        let chips: Vec<_> = got
+            .map(|(_, read, label, n)| {
+                let on = now == Some(read);
+                ui::chip(("shelf-read", read as usize), format!("{label} {n}"), on, t).on_click(
+                    cx.listener(move |r, _, _, cx| {
+                        r.shelf_ui.filter.read = (!on).then_some(read);
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+        (!chips.is_empty()).then(|| div().flex().flex_none().gap(px(4.)).children(chips))
     }
 
     /// 篩選列（照網頁 DomainFilter）：分類、選了分類時的子分類、難度、類型。本數照後端算的，
@@ -868,13 +895,19 @@ impl Root {
                 .text_size(tx(12.))
                 .text_color(rgb(if bad { t.warn } else { t.muted }))
                 .child(s)
-                .into_any_element()
         };
         let note = self.shelf_ui.notes.get(&b.id);
-        shelf::wiki_step(b)
-            .map(|s| line(s, false))
-            .into_iter()
-            .chain(note.map(|(s, bad)| line(s.clone(), *bad)))
+        // 滑上去看派給哪一科
+        let step = shelf::wiki_step(b).map(|s| {
+            line(s, false)
+                .id(("book-step", b.id as usize))
+                .when_some(shelf::wiki_routed(b), |d, tip| {
+                    d.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                })
+                .into_any_element()
+        });
+        step.into_iter()
+            .chain(note.map(|(s, bad)| line(s.clone(), *bad).into_any_element()))
             .collect()
     }
 
@@ -976,6 +1009,7 @@ impl Root {
                             .font_weight(FontWeight::SEMIBOLD)
                             .line_clamp(2)
                             .text_ellipsis()
+                            .pr(px(8.)) // 「…」會比算的寬一點，不留就被切掉
                             .child(b.title().to_owned()),
                     )
                     .children(b.author.clone().map(|a| {
@@ -1180,12 +1214,12 @@ pub(crate) fn book_title(title: &str) -> gpui_kit::Div {
         .child(title.to_owned())
 }
 
-/// 書名下面那行：分類（或作者），右邊讀到幾 %／未讀／讀完
+/// 書名下面那行：分類（或作者），右邊讀到幾 %／讀完；沒讀過的不寫（幾百本裡大多是）
 fn meta_line(b: &Book, t: &Tokens) -> impl IntoElement {
     let state = match shelf::percent(b) {
-        _ if shelf::finished(b) => "讀完".to_owned(),
-        Some(p) if p > 0. => format!("{}%", p.floor()),
-        _ => "未讀".to_owned(),
+        _ if shelf::finished(b) => Some("讀完".to_owned()),
+        Some(p) if p > 0. => Some(format!("{}%", p.floor())),
+        _ => None,
     };
     let sub = b
         .domains
@@ -1200,7 +1234,7 @@ fn meta_line(b: &Book, t: &Tokens) -> impl IntoElement {
         .text_size(tx(12.))
         .text_color(rgb(t.muted))
         .child(div().flex_1().min_w_0().truncate().child(sub))
-        .child(state)
+        .children(state)
 }
 
 /// 讀了沒讀完才畫進度條

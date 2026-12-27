@@ -544,7 +544,8 @@ fn loop_view(lp: Loop) -> Value {
 }
 
 /// 開著的這集問過 Natasha 的句子（規則同桌面，nook_core::asked）：
-/// `{"vid","on":[[第幾句,[{"id","when":"12/26 00:19","head":框裡那則的標題（含時間，asked::head）,"said","answer":她的回答|null,"replied":有回}]]]}`，
+/// `{"vid","on":[[第幾句,[{"id","when":"12/26 00:19","head":框裡那則的標題（含時間，asked::head）,"said","answer":她的回答|null,"replied":有回,
+/// 有圖的多 "fig"、"key"…（同對話串，照 key 跟 natashaFigure 拿）}]]]}`，
 /// 每句的問答舊的在前；沒開著一集或拿不到回 `{"vid":null,"on":[]}`（畫面就不畫記號，不擋播放）
 pub fn asked() -> Value {
     let none = json!({ "vid": null, "on": [] });
@@ -552,9 +553,10 @@ pub fn asked() -> Value {
         return none;
     };
     // 網路在鎖外面拿：跟每秒的 mediaTick 不搶
-    let Ok(marks) = api().and_then(|a| a.asked_media(&vid)) else {
+    let Ok((marks, api)) = api().and_then(|a| Ok((a.asked_media(&vid)?, a))) else {
         return none;
     };
+    crate::natasha::keep(&api, marks.iter().filter_map(|m| m.figure.as_ref()));
     let g = play();
     let Some(p) = g.as_ref().filter(|p| p.vid == vid) else {
         return none;
@@ -563,8 +565,9 @@ pub fn asked() -> Value {
         let line = p.cues.get(i).map_or("", |c| c.text.as_str());
         let rows = ms.iter().map(|&k| {
             let m = &marks[k];
-            json!({ "id": m.id, "when": m.when(), "head": asked::head(m, line), "said": m.said,
-                    "answer": m.answer, "replied": m.reply.is_some() })
+            let row = json!({ "id": m.id, "when": m.when(), "head": asked::head(m, line), "said": m.said,
+                    "answer": m.answer, "replied": m.reply.is_some() });
+            crate::lesson::with_fig(row, m.figure.as_ref())
         });
         json!([i, rows.collect::<Vec<_>>()])
     });
@@ -1092,6 +1095,60 @@ mod tests {
         assert_eq!((step(500, true), replay(500)), (-1, -1));
         assert!(tick(1, 1, true).is_none());
     }
+    // mutation：圖沒記進去（natasha::keep）→ 有 key 卻拿不到圖
+    #[test]
+    fn 問過的句子帶圖_照_key_拿得到() {
+        use std::io::{Read, Write};
+        let _g = crate::test_global();
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 2"><rect width="4" height="2"/></svg>"#;
+        let body = json!({"marks": [
+            {"id": 1, "said": "走勢", "reply": 2, "answer": "看圖", "position_ms": 500,
+             "figure": {"tool": "kline", "svg": svg, "what": "日 K"}},
+            {"id": 3, "said": "沒圖", "reply": 4, "answer": "字", "position_ms": 500},
+            {"id": 5, "said": "壞的", "reply": 6, "answer": "字", "position_ms": 1500,
+             "figure": {"tool": "grid", "svg": "<svg onload=\"x\"/>"}},
+        ]})
+        .to_string();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0; 8192]);
+            let n = body.len();
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n{body}"
+            );
+        });
+        crate::set_token(&site, Some("a".into())).unwrap();
+        *play() = Some(Playing {
+            vid: "v".into(),
+            view: json!({}),
+            cues: cues(),
+            saver: Saver::new(0, 0.),
+            playing: false,
+            lp: Loop::Off,
+            shadow: Shadow::default(),
+            seen: Vec::new(),
+            figs: Vec::new(),
+        });
+        let v = asked();
+        let (a, b) = (&v["on"][0][1], &v["on"][1][1]);
+        assert_eq!(
+            [&a[0]["fig"], &a[1]["fig"], &b[0]["fig"]],
+            [&json!(true), &json!(false), &json!(false)],
+            "{v}"
+        );
+        assert_eq!(
+            (&a[0]["what"], &a[0]["paint"]),
+            (&json!("日 K"), &json!(false))
+        );
+        let png = crate::natasha::figure(a[0]["key"].as_i64().unwrap(), 40, 40).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        forget();
+        crate::set_token(&site, None).unwrap();
+    }
+
     #[test]
     fn 練習的位置照_utf16() {
         let _g = crate::test_global();

@@ -170,7 +170,8 @@ impl Turns {
 }
 
 /// 給 `android/voice` 的 `Line.hear`：最低 4 位是什麼事（0 沒事、1 開口、4 插話、5 要聽寫、
-/// 6 太久沒人、7 滿 30 分鐘），第 5 位他正在講，第 6 位她在念時也聽得到，8 位以上是第幾次聽寫；結束了是 -1
+/// 6 太久沒人、7 滿 30 分鐘），第 5 位他正在講，第 6 位她在念時也聽得到，第 8 位起 32 位是第幾次聽寫，
+/// 第 40 位起 7 位是她的聲音要小百分之幾（[`Heard::less`]）；結束了是 -1
 pub fn code(h: Option<Heard>) -> i64 {
     let Some(h) = h else { return -1 };
     let (kind, n) = match h.event {
@@ -181,7 +182,10 @@ pub fn code(h: Option<Heard>) -> i64 {
         Some(Event::Idle) => (6, 0),
         Some(Event::Full) => (7, 0),
     };
-    kind | i64::from(h.talking) << 4 | i64::from(h.barge) << 5 | i64::from(n) << 8
+    kind | i64::from(h.talking) << 4
+        | i64::from(h.barge) << 5
+        | i64::from(n) << 8
+        | i64::from(h.less) << 40
 }
 
 /// `Talk` 的 `on` 給的（什麼事、第幾次）換回來；不是麥克風聽到的事（裝置壞了）是 `None`
@@ -379,8 +383,11 @@ mod tests {
                 event: Some(e),
                 talking: true,
                 barge: false,
+                less: 85,
             }));
+            // 舊的 Kotlin 只拿低 32 位，看不到 less
             assert_eq!(event((c & 15) as i32, (c >> 8) as u32), Some(e));
+            assert_eq!((c >> 40, c > 0), (85, true));
             assert_eq!(c >> 4 & 3, 1);
         }
         assert_eq!(code(None), -1);

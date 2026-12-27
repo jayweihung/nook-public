@@ -19,6 +19,7 @@ use nook_core::api::ApiError;
 use nook_core::chat::{go_on_only, hold_only};
 use nook_core::hand::{self, Ask, Say};
 use nook_core::lesson::lecture_lines;
+use nook_core::natasha::HearAt;
 use nook_core::open_mic::{self, By};
 use nook_core::spot::opens;
 
@@ -688,12 +689,13 @@ impl Root {
         s.hand_hearing = true;
         s.hand_hears = next_hear();
         let (tutor, key, hears) = (s.tutor.clone(), s.hand.key.clone(), s.hand_hears);
+        let at = HearAt::teacher(s.seen(None));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let got = cx
                 .background_executor()
-                .spawn(async move { hear(&a, rec) })
+                .spawn(async move { hear(&a, rec, &at) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if !r.same_api(&api) {
