@@ -715,7 +715,9 @@ impl Live {
             .or_else(|| self.doing.clone().filter(|d| !d.is_empty()));
         let plain = match self.status.as_str() {
             "pending" => crate::typing::CALLING,
-            _ => "她在想",
+            "running" => "她在想",
+            "missing" | "failed" | "cancelled" => "這次沒接上",
+            _ => "正在收尾",
         };
         (doing.unwrap_or_else(|| plain.into()), false)
     }

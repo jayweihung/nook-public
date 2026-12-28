@@ -109,6 +109,13 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+internal fun thinkingWord(teacher: Boolean, wrote: Boolean, doing: String?): String =
+    when {
+        teacher -> "老師在想"
+        wrote -> "她在想"
+        else -> doing ?: "送出中"
+    }
+
 /** 關掉 App 時畫著哪一串對話（只記鍵和名字） */
 private const val TALK = "talk"
 /** 字幕框跳到對話裡那則：框起來多久（毫秒，同電腦版） */
@@ -3939,7 +3946,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 c.talking -> "在聽你說"
                 chatWait -> "在聽寫"
                 hers == 2 -> if (c.barge && chatFirm) "多講幾個字就能插話" else if (c.barge && c.unsure) "開口沒停就按「換我說」" else if (c.barge) "開口就能插話" else "${she}講完再聽你說" + if (who || chatWhy.isEmpty()) "" else "：$chatWhy"
-                hers == 1 -> "${she}在想"
+                hers == 1 -> thinkingWord(who, natTyped.isNotEmpty(), natDoing)
                 chatBackAt != 0L && now - chatBackAt < 3000 -> "接著聽了"
                 teacher.resting -> "換你說，沒有要問就接著講課"
                 else -> "換你說"

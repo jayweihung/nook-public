@@ -39,6 +39,7 @@ kotlin {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation(project(":voice"))
     implementation(project(":pad"))
     // androidx 只用這兩樣：webkit（WebViewAssetLoader 的 appassets 網域、只准 appassets 來源的 bridge），

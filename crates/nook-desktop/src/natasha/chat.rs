@@ -29,6 +29,14 @@ impl With {
         }
     }
 
+    fn thinking(self, wrote: bool, live: Option<&Live>) -> SharedString {
+        if self == With::Natasha && !wrote {
+            Live::waiting(live, 0).into()
+        } else {
+            format!("{}在想", self.she()).into()
+        }
+    }
+
     fn she(self) -> &'static str {
         match self {
             With::Natasha => "她",
@@ -825,7 +833,7 @@ impl Root {
             (Some(m), Hers::Speaking) if m.barge() => (cut_word(m.unsure()).into(), true),
             (_, Hers::Speaking) => (format!("{she}講完再聽你說").into(), true),
             // 還沒寫出字時他直接講就好（不算打斷，她照順序回），沒有可以停的，不出「換我說」
-            (_, Hers::Thinking) => (format!("{she}在想").into(), wrote),
+            (_, Hers::Thinking) => (w.thinking(wrote, self.natasha.live.as_ref()), wrote),
             _ if (c.back).is_some_and(|t| t.elapsed() < Duration::from_secs(3)) => {
                 (stay::RESUMED.into(), false)
             }
@@ -1025,6 +1033,22 @@ fn cut_word(unsure: bool) -> &'static str {
 mod tests {
     use super::*;
     use crate::swap::tests::{offline, root, what};
+
+    #[test]
+    fn voice_bar_follows_claim() {
+        let mut l: Live = serde_json::from_str(r#"{"status":"pending"}"#).unwrap();
+        let voice = |live| With::Natasha.thinking(false, live);
+        assert_eq!(voice(Some(&l)).as_ref(), "在叫她…");
+        assert_eq!(voice(None).as_ref(), "送出中…");
+        assert_eq!(With::Teacher.thinking(false, Some(&l)).as_ref(), "老師在想");
+        assert_eq!(With::Natasha.thinking(true, Some(&l)).as_ref(), "她在想");
+        l.status = "running".into();
+        assert_eq!(With::Natasha.thinking(false, Some(&l)).as_ref(), "她在想…");
+        for status in ["missing", "cancelled", "failed", "done"] {
+            l.status = status.into();
+            assert!(!With::Natasha.thinking(false, Some(&l)).contains("在想"));
+        }
+    }
 
     /// 一直聊著（麥克風關著的暫停也算），跟 Natasha 或跟老師：不自己重開；按了結束就不擋
     #[gpui_kit::test]
