@@ -49,6 +49,7 @@ mod prop;
 mod review;
 mod rich;
 mod study;
+mod thread;
 mod trend;
 mod wiki;
 mod wiki_log;

@@ -1,6 +1,8 @@
 //! 換頁接著聊（#1196）：對話留在畫面上，換了在看的東西就多一段，寫一行「現在在看：…」。
 //! 後端照舊一個東西一串；這裡只管畫面上哪幾則屬於哪一串，不連網、不存檔。
 
+use crate::natasha::keepable;
+
 /// 對話串的一則。後端存好的 `id` 是正的；還沒送到、只在畫面上的用負的
 pub trait Row {
     fn id(&self) -> i64;
@@ -92,13 +94,13 @@ impl<L: Row> Thread<L> {
         self.resumed = self.resumed.map(|_| true);
     }
 
-    /// 最近說過話的是哪一串、叫什麼，重開後接回用；畫面上沒有對話就沒有
+    /// 最近說過話的是哪一串、叫什麼，重開後接回用；畫面上沒有對話、不能記的（日報、本機檔）就沒有
     pub fn talk(&self) -> Option<(Option<String>, String)> {
         if self.lines.is_empty() {
             return None;
         }
         let p = (self.parts.iter()).rfind(|p| p.from < self.lines.len())?;
-        Some((p.topic.clone(), p.label.clone()))
+        keepable(p.topic.as_deref()).then(|| (p.topic.clone(), p.label.clone()))
     }
 
     pub fn lines(&self) -> &[L] {
@@ -370,6 +372,12 @@ mod tests {
         // 只有這一次：之後照平常 30 分鐘
         assert_eq!(t.turn(some("wiki:y"), "頁二".into(), 99_999), Turned::Fresh);
 
+        // 日報、自己電腦上的檔：重開不接回，電腦和手機都是
+        for own in ["daily:2026-12-28", "chip:本機檔/a.v"] {
+            let mut t = Thread::new(some(own), "不記".into());
+            assert!(t.merge(Some(own), vec![1, 2], |_| false));
+            assert_eq!(t.talk(), None, "{own}");
+        }
         // 那串拿不到：照平常拿現在這頁的
         let mut t = Thread::<i64>::resume(some("book:a"), "書".into());
         assert_eq!(t.turn(some("wiki:x"), "頁".into(), 110), Turned::Fresh);

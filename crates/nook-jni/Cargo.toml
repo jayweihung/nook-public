@@ -33,3 +33,5 @@ resvg = { version = "=0.46.0", default-features = false, features = ["text", "sy
 nook-core = { path = "../nook-core", features = ["sample"] }
 # 送去訓練的測試：假後端給的檔要帶 sha256（nook-core 用的同版）
 sha2 = "=0.10.9"
+# 手寫板的測試：先在板上寫一筆
+common-pad = { path = "../../vendor/common/crates/pad" }

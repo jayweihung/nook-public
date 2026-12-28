@@ -109,6 +109,8 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+/** 關掉 App 時畫著哪一串對話（只記鍵和名字） */
+private const val TALK = "talk"
 /** 字幕框跳到對話裡那則：框起來多久（毫秒，同電腦版） */
 private const val GOTO_LIT = 4000L
 
@@ -284,16 +286,24 @@ class NookActivity : Activity() {
     private var wikiBox: EditText? = null
     /** 影音：清單（mediaList 回的）、開著的那集（mediaOpen 回的；null 是看清單）、循環鈕亮哪幾顆（mediaLoop 回的） */
     // Natasha（第 5 步）：對話、念稿、按住說話；HTTP 走 talkNet（不擋書的那條 net），念稿在 Speaker 自己的執行緒
+    // 換頁接著聊（#1317）：規則在 Rust（電腦版同一份），natLines、natParts、natTopic、natLabel 只由 [natThread] 換
     private var natLines: JSONArray? = null
-    /** natLines 是哪一串（#870）：每個在看的東西一串，換頁就換；null 是一般那串 */
+    /** 每一段從第幾則起、在看什麼、收著幾則以前聊的 */
+    private var natParts = JSONArray()
+    /** 現在這段是哪一串（#870）：每個在看的東西一串；null 是一般那串 */
     private var natTopic: String? = null
     private var natLabel = "一般"
     private var natHint: String? = null // 問她時會不會帶上他正在寫的程式（寫在「在聊」下面）
     /** 這串還沒說過話時點了就問的幾句（照在聊什麼，Rust 給） */
     private val natStarts get() = JSONArray(NativeNook.natashaStarters(natTopic ?: "")).let { a -> (0 until a.length()).map(a::getString) }
     private var natNote: String? = null
-    /** 沒送出去的那句（字、當時在看的、附的圖）：「再送一次」用 */
-    private var natUnsent: Triple<String, String, Pictures.Along>? = null
+    /** 手機自己放進對話的（剛說的、寫到一半的）用負的編號 */
+    private var natOwn = -10L
+    /** 正在背景拿幾串「這頁以前聊過」的 */
+    private var natOlds = 0
+    /** 沒送出去的那句（對話裡哪一則、字、當時在看的、附的圖）：「再送一次」用 */
+    private class Unsent(val id: Long, val text: String, val here: String, val along: Pictures.Along)
+    private var natUnsent: Unsent? = null
     internal val boards by lazy { Boards(this) }
     /** 手寫板多高（dp），他拖過就記著 */
     internal var padTall: Int
@@ -482,7 +492,7 @@ class NookActivity : Activity() {
     private var natBox: EditText? = null
     private var natChat: LinearLayout? = null
     /** 她整理好、等他按的那張（#1303） */
-    private val draft by lazy { DraftCard(this, pictures, { natTopic.orEmpty() }, { natJob < 0 && !natAsking && natTail == null && natReading() == null && natLoad == 2 }) { got -> if (got != null) { natLines = got; natOpens++; pictures.again(); natFigs.again() }; natFill() } }
+    private val draft by lazy { DraftCard(this, pictures, { natTopic.orEmpty() }, { natJob < 0 && !natAsking && natTail == null && natReading() == null && natLoad == 2 }) { got -> if (got != null) { natThread("merge", "topic" to natTopic, "lines" to got, "keep" to natUnsent?.id); natOpens++; pictures.again(); natFigs.again() }; natFill() } }
     /** 她那欄正蓋著全文 */
     private val draftOpen get() = natChat.let { it != null && it !== cueChat && it.isShown } && draft.reading
     private var natScroll: ScrollView? = null
@@ -1107,7 +1117,7 @@ class NookActivity : Activity() {
         else root.rootWindowInsets?.let { insets.onApplyWindowInsets(root, it) } // 根還在，系統不會再給一次
         hot.place(); hotBadge(); words.drawn()
         syncBack()
-        if (natW > 0 || natSheet || tab == 4 || (reading != null && natSide)) natOpen() // 重建後她還在旁邊：對話再拿一次；換了頁換那一串（#870）
+        if (natSeen) natOpen() // 重建後她還在旁邊：對話再拿一次；換了頁換那一串（#870）
         syncFrame()
         // 不管從哪條路換頁：說話鍵不在畫面上了就關麥克風、不送；她還在旁邊、看得到鍵的照樣聽
         if (natTalk?.isAttachedToWindow != true) talkDrop()
@@ -2894,6 +2904,9 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         b.post { if (b.isAttachedToWindow && b.requestFocus()) getSystemService(InputMethodManager::class.java).showSoftInput(b, 0) }
     }
 
+    /** 她在畫面上：那頁、旁邊、蓋在上面 */
+    private val natSeen get() = natW > 0 || natSheet || tab == 4 || (reading != null && natSide)
+
     /** 第一次打開：拿對話串；她還在寫就接著看 */
     private fun natOpen() {
         if (!signedIn) return
@@ -2903,26 +2916,25 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         natLoad = 1; natNote = "載入中…"; wait("nat"); natFill()
         val (seq, epoch) = natSeq to natEpoch
         val n = ++natOpens
-        val here = natHere()
+        // 這次開 App 第一次看到她：先拿關掉前畫著的那一串，拿到了再接上現在這頁
+        if (natLines == null) {
+            val t = JSONObject(NativeNook.natashaTopic(natHere()))
+            val was = natPrefs.getString(TALK, null)?.let(::JSONObject)?.takeIf { str(it, "topic") != str(t, "topic") }
+            natThread(if (was != null) "resume" else "new", "topic" to str(was ?: t, "topic"), "label" to (was ?: t).optString("label", "一般"))
+        }
+        val topic = natTopic
         load.execute { // 不排在 talkNet：對話拿不到時，照樣說得出去
-            val j = JSONObject(NativeNook.natashaChat(here))
+            val j = JSONObject(NativeNook.natashaChat(topic ?: ""))
             ui.post {
                 if (isDestroyed || natEpoch != epoch || n != natOpens) return@post
                 if (natNote == "載入中…") natNote = null
                 natLoad = 0 // 失敗的話下次打開再拿
                 if (natErr(j, "拿不到對話：")) return@post
                 natLoad = 2
-                natTopic = str(j, "topic"); natLabel = j.optString("label", "一般")
                 // 載入中就先說了一句：舊的接在前面；她那輪由那一句接手
-                val got = j.optJSONArray("lines") ?: JSONArray()
-                natLines?.let { mine ->
-                    // 那句後端已經收進去了：這邊就不留兩次
-                    val last = got.optJSONObject(got.length() - 1)
-                    if (last?.optBoolean("mine") == true && (0 until mine.length()).any { i -> mine.getJSONObject(i).let { it.optBoolean("mine") && it.optString("body") == last.optString("body") } }) got.remove(got.length() - 1)
-                    for (i in 0 until mine.length()) got.put(mine.get(i))
-                }
-                natLines = got; pictures.again(); natFigs.again()
+                natThread("load", "topic" to topic, "lines" to j.optJSONArray("lines")); pictures.again(); natFigs.again()
                 if (natSeq == seq && !j.isNull("job")) natFollow(j.getLong("job"), seq)
+                if (natSeen) natTopicCheck() // 收著時不照路過的頁換：一串慢的要幾十秒，打開她會等在別頁那串後面。打開時會再對
                 natFill()
             }
         }
@@ -2936,16 +2948,78 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         NativeNook.natashaWake()
     }
 
-    /** 換了在看的東西（#870）：對話串換成那一串，回到之前看的就看得到以前的討論。
-     *  她在回、在送、在錄、在聽寫、在整理重點時不換（那一輪屬於原本那串），回完下次畫面再換；念到一半的照念 */
+    /** 對話做一件事（nook-jni thread.rs），換成回來的整份 */
+    private fun natThread(op: String, vararg with: Pair<String, Any?>): JSONObject {
+        val q = JSONObject().put("op", op)
+        for ((k, v) in with) q.put(k, v ?: JSONObject.NULL)
+        val j = JSONObject(NativeNook.natashaThread(q.toString()))
+        natLines = j.getJSONArray("lines"); natParts = j.getJSONArray("parts")
+        natTopic = str(j, "topic"); natLabel = j.optString("label").ifEmpty { "一般" }
+        // 重開後接回哪一串：只記鍵和名字，不記對話。還沒拿到時是空的，不蓋掉上次記的
+        val keep = str(j, "keep")
+        if (natLoad == 2 && keep != natPrefs.getString(TALK, null)) natPrefs.edit().putString(TALK, keep).apply()
+        return j
+    }
+    private fun nowSecs() = System.currentTimeMillis() / 1000
+
+    /** 換了在看的東西（#870、#1317）：對話留著，多一段「現在在看：…」；30 分鐘沒說話才整條換成那一串。
+     *  她在回、在送、在錄、在聽寫、在整理重點時不換（那一輪屬於原本那段），回完再換；念到一半的照念 */
     private fun natTopicCheck() {
         if (natJob >= 0 || natAsking || natNotes != null || rec != null || natHearing) return
         val t = JSONObject(NativeNook.natashaTopic(natHere()))
-        if (str(t, "topic") == natTopic) { if (str(t, "hint") != natHint) natFill(); return }
-        natLines = null; natTail = null; natUnsent = null; natLoad = 0; natEpoch++ // 還在拿的舊那串、沒送出的那句丟掉（同電腦版）
-        natTopic = str(t, "topic"); natLabel = t.optString("label", "一般") // 內容還在拿，是哪一串先換：[opening] 馬上要看
+        if (str(t, "topic") == natTopic) {
+            // 名字比頁晚到（Wiki 標題還在載）
+            val label = t.optString("label", "一般")
+            if (label != natLabel) natThread("name", "topic" to natTopic, "label" to label) else if (str(t, "hint") == natHint) return
+            return natFill()
+        }
+        if (!natTurn(t)) return natFill()
+        natTail = null; natUnsent = null; natLoad = 0; natEpoch++ // 還在拿的舊那串、沒送出的那句丟掉（同電腦版）
         natStray = true; natBarTick()
         natOpen()
+    }
+
+    /** 換到 `t` 那一串；整條換掉（要重拿）回 true，接著聊的在背景拿那頁以前聊的，拿不到就算了 */
+    private fun natTurn(t: JSONObject): Boolean {
+        val turned = natThread("turn", "topic" to str(t, "topic"), "label" to t.optString("label", "一般"), "now" to nowSecs()).optString("turned")
+        if (turned != "kept") return turned == "fresh"
+        val (epoch, topic) = natEpoch to natTopic
+        natOlds++
+        load.execute {
+            val j = JSONObject(NativeNook.natashaChat(topic ?: ""))
+            ui.post {
+                natOlds--
+                if (isDestroyed || natEpoch != epoch) return@post
+                if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
+                j.optJSONArray("lines")?.let { natThread("older", "topic" to topic, "lines" to it) }
+                natFill()
+            }
+        }
+        return false
+    }
+
+    /** 對話中間（第 `from` 則起）多了 `n` 則：正在重念的、字還在長的那則跟著往後移 */
+    private fun natShift(from: Int, n: Int) {
+        natReread?.let { if (it >= from) natReread = it + n }
+        natTail?.let { if (it.line >= from) natTail = Tail(it.line + n, it.body, it.shown, it.text) }
+    }
+
+    /** 對話裡一段的開頭：換頁之後寫「現在在看：…」；這頁以前聊過的收著，按了展開（同電腦版） */
+    private fun natPart(c: LinearLayout, i: Int) {
+        val p = natParts.getJSONObject(i)
+        val older = p.getInt("older")
+        if (i > 0) c.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            fun line() = addView(View(context).apply { setBackgroundColor(col(R.color.line)) }, LinearLayout.LayoutParams(0, dp(1), 1f))
+            line()
+            addView(text("現在在看：" + p.optString("label"), 12f, col(R.color.muted)).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; maxWidth = dp(260); setPadding(dp(8), 0, dp(8), 0) })
+            line()
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(4), dp(10), dp(4), dp(6)) })
+        if (older > 0) c.addView(text("這頁以前聊過 $older 句", 12f, col(R.color.accent)).apply {
+            contentDescription = "展開這頁以前聊過的 $older 句"
+            gravity = Gravity.CENTER; minHeight = dp(44)
+            setOnClickListener { natAway = true; natShift(p.getInt("from"), older); natThread("unfold", "at" to i); natFill() }
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
     }
 
     /** 送後端的「她看得到什麼」：閱讀器（書由 Rust 補）或切過來前那一頁。
@@ -3082,15 +3156,13 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         val login = pictures.epoch
         // 按鈕直接問的（講解、整理重點）比畫面先換頁：先換到這句的那一串，收尾時拿回那串
         val to = JSONObject(NativeNook.natashaTopic(here))
-        if (str(to, "topic") != natTopic) {
-            natTopic = str(to, "topic"); natLabel = to.optString("label", "一般")
-            natLines = null; natEpoch++; natLoad = 2
-        }
+        if (str(to, "topic") != natTopic && natTurn(to)) { natEpoch++; natLoad = 2 }
         natPlugged = audio.plugged()
         // 一直聊暫停時打字問的（在另一串、有別的聲音在播）：念不念照念稿開關，不因為在聊就出聲
         if (natChatting && talk == null && !look.getBoolean("voice")) chatMute = natSeq
-        val mine = JSONObject().put("mine", true).put("body", t).put("pictures", pictures.hold(along))
-        (natLines ?: JSONArray().also { natLines = it }).put(mine)
+        val own = --natOwn
+        val mine = JSONObject().put("id", own).put("mine", true).put("body", t).put("pictures", pictures.hold(along))
+        natThread("push", "line" to mine)
         if (natCue >= 0) natCueAsks++
         natAsking = true; natNote = null; natAsked = SystemClock.uptimeMillis(); natFill(); natTick()
         // 第一次：那句字幕捲到最上面，講解接在下面；再問的：新問的那句和下面幾行看得到就不捲
@@ -3105,9 +3177,9 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             ui.post {
                 if (isDestroyed || natSeq != seq) return@post
                 natAsking = false
-                if (j.has("error")) natUnsent = Triple(t, here, along).takeIf { natNotes == null } // 整理重點有自己的鈕
+                if (j.has("error")) natUnsent = Unsent(own, t, here, along).takeIf { natNotes == null } // 整理重點有自己的鈕
                 if (natErr(j, "沒送出：")) return@post natNotesEnd(null)
-                if (ids != null) pictures.sent(mine, ids)
+                if (ids != null) { pictures.sent(mine, ids); natThread("set", "id" to own, "with" to JSONObject().put("pictures", ids)) }
                 if (j.isNull("job")) { natNote = "她現在忙，等一下會回"; natNotesEnd(null) } else natFollow(j.getLong("job"), seq)
                 natFill()
             }
@@ -3200,18 +3272,19 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     /** 這一輪寫的收掉（存好的那則會換上、或被插話） */
     private fun natBlank() { natPartial = ""; natShown = 0; natTyped = ""; natCaught = true; natDoing = null; natHeld = false; natAsked = 0; natLooking = null; natTail = null; natFig = null }
     /** 沒寫完就停了：寫到一半的字和圖留在對話串 */
-    private fun natHalf(end: String) { if (natPartial.isNotEmpty()) natLines?.put((natFig ?: JSONObject()).put("mine", false).put("body", natPartial + end)) }
+    private fun natHalf(end: String) { if (natPartial.isNotEmpty()) natThread("push", "line" to (natFig ?: JSONObject()).put("id", --natOwn).put("mine", false).put("body", natPartial + end)) }
 
     /** 收尾：拿存好的對話串（她那則是後端存的版本），最後沒念的念完 */
     private fun natFinish(job: Long, seq: Int) {
+        val topic = natTopic // 她在寫就不換段：還是問的那一串
         talkNet.execute {
-            val j = JSONObject(NativeNook.natashaFinish(job))
+            val j = JSONObject(NativeNook.natashaFinish(job, topic ?: ""))
             ui.post {
                 if (!isDestroyed && j.optBoolean("ink")) boards.refresh(true)
                 if (isDestroyed || natSeq != seq) return@post
                 natJob = -1
                 if (natErr(j, "")) { natHalf(""); natBlank(); natNotesEnd(null); return@post natFill() }
-                j.optJSONArray("lines")?.let { natLines = it; natLoad = 2; natOpens++; pictures.again(); natFigs.again() } // 整串都在這了：還在載入的那份不用了
+                j.optJSONArray("lines")?.let { natLoad = 2; natOpens++; natThread("merge", "topic" to topic, "lines" to it, "now" to nowSecs()); pictures.again(); natFigs.again() } // 整串都在這了：還在載入的那份不用了
                 if (natNotes == null) str(j, "note")?.let { natNote = it }
                 val (partial, shown) = natPartial to natShown
                 natBlank() // 念到哪句從這裡起標在存好的那則
@@ -3227,6 +3300,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                     natTick()
                 }
                 natNotesEnd(natLastHers()?.let { natLines?.optJSONObject(it) }?.optString("body"))
+                if (natSeen) natTopicCheck() // 她在回的時候換了頁
                 natFill()
                 askedLoad() // 剛問的那句多一個記號
             }
@@ -3501,7 +3575,9 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         speaker.stop(); natNotes = null
         natUnscript(); natAway = false
         rec?.let { r -> rec = null; load.execute { r.stop(true) } } // 不排在 talkNet：前一句卡在網路時麥克風會晚關
-        natLines = null; natTopic = null; natLabel = "一般"; natNote = null; natUnsent = null; natBlank(); natJob = -1; natAsking = false; natHearing = false; natMood = null
+        natLines = null; natParts = JSONArray(); natTopic = null; natLabel = "一般"; natNote = null; natUnsent = null; natBlank()
+        natPrefs.edit().remove(TALK).apply()
+        natJob = -1; natAsking = false; natHearing = false; natMood = null
         // 模型授權不可再散佈：登出就刪。排在畫圖執行緒，下載到一半的存完才刪（跟 avatarModel 同一條）；背景在抓新外型的由 avatarForget 先停掉
         avFailed = 0L
         drawer.execute { avClose(); NativeNook.avatarForget(File(noBackupFilesDir, "natasha").path) }
@@ -4098,7 +4174,9 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         if (natFull) natScroll?.run { val y = natFullY; post { scrollTo(0, y) } } // 回草稿：回到剛剛按的那裡
         natFull = false
         natHint = str(JSONObject(NativeNook.natashaTopic(natHere())), "hint")
-        if (!here) c.addView(text("在聊：$natLabel", 12f, col(R.color.muted)).apply { setPadding(dp(14), dp(4), dp(14), dp(4)); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
+        // 這行跟著對話一起捲，寫的是下面第一段的名字；換頁後的寫在中間那條線（[natPart]）
+        val first = natParts.optJSONObject(0)?.optString("label").orEmpty().ifEmpty { natLabel }
+        if (!here) c.addView(text("在聊：$first", 12f, col(R.color.muted)).apply { setPadding(dp(14), dp(4), dp(14), dp(4)); maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END })
         if (!here) natHint?.let { h -> c.addView(text(h, 12f, col(R.color.muted)).apply { setPadding(dp(14), 0, dp(14), dp(4)) }) }
         // 她以前的回答下面一個「再念一次」（開著念稿、她沒在回、不是在整理重點；展開在字幕下面的，播放列就有重念）
         val again = !here && look.getBoolean("voice") && natJob < 0 && !natAsking && natNotes == null
@@ -4106,7 +4184,9 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         val from = if (!here) 0 else natLines?.let { a -> ((0 until a.length()).filter { a.optJSONObject(it)?.optBoolean("mine") == true }.takeLast(natCueAsks).firstOrNull() ?: (a.length() - 1)) + 1 } ?: 0
         val goto = natGotoFind(here)
         var gotoView: View? = null
+        val heads = if (here) emptyMap() else (0 until natParts.length()).groupBy { natParts.getJSONObject(it).getInt("from") }
         natLines?.let { a -> for (i in from until a.length()) a.optJSONObject(i)?.let line@{ l ->
+            heads[i]?.forEach { natPart(c, it) }
             val mine = l.optBoolean("mine"); val body = l.optString("body")
             val lit = goto && isLine(l, natGoto)
             val head = str(l, "result")
@@ -4123,6 +4203,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 setOnClickListener { natReplay(i, body, l.optString("moods", "[]")) }
             })
         } }
+        natLines?.let { a -> heads[a.length()]?.forEach { natPart(c, it) } }
         // 這串還沒說過話：列幾句點了就問，不留一片空白
         if (!here && natLoad == 2 && natNote == null && natLines?.length() == 0 && natPartial.isEmpty() && !natAsking && natJob < 0) natStarts.forEach { q ->
             c.addView(soft(q) { natTell(q, "button") }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { topMargin = dp(8) })
@@ -4135,7 +4216,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         val opening = natLoad != 2 && natNote != null
         if (opening) c.addView(say("nat", natNote!!) { natLoad = 0; natOpen() })
         for (s in listOfNotNull(natLooking.takeIf { natTyped.isNotEmpty() }, natNote.takeIf { !opening })) c.addView(text(s, 13f, col(R.color.muted)).apply { setPadding(0, dp(4), 0, dp(4)) })
-        natUnsent?.let { (t, ctx, along) -> c.addView(button("再送一次", false) { natLines?.let { a -> a.remove(a.length() - 1) }; if (natCue >= 0) natCueAsks--; natPut(t, ctx, along = along) }) }
+        natUnsent?.let { u -> c.addView(button("再送一次", false) { natThread("remove", "id" to u.id); if (natCue >= 0) natCueAsks--; natPut(u.text, u.here, along = u.along) }) }
         if (!here && natLoad == 2) draft.draw(c)
         natKeep()
         // 第一次畫到要找的那則：捲到它上面留一段（看得到前文），之後他自己捲不拉回來
@@ -4165,8 +4246,12 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         if (natGoto < 0 || here || natLoad != 2) return false
         if (natGotoLit != 0L) return SystemClock.uptimeMillis() < natGotoLit
         if (str(JSONObject(NativeNook.natashaTopic(natHere())), "topic") != natTopic) return false
-        val a = natLines ?: return false
-        if ((0 until a.length()).any { a.optJSONObject(it)?.let { l -> isLine(l, natGoto) } == true }) { natAway = true; return true }
+        if (natOlds > 0) return false // 這頁以前聊的還在拿，到了再找
+        val at = natThread("spot", "id" to natGoto)
+        if (at.optBoolean("spot")) {
+            at.optJSONArray("open")?.let { natShift(it.getInt(0), it.getInt(1)) } // 收在「這頁以前聊過」的展開了
+            natAway = true; return true
+        }
         if (natAround != natGoto) { natAroundGet(natGoto); return false }
         // 人已經在這頁了：在這裡說一聲，字幕框那則也改說明
         askedFar[natGoto] = null; natGoto = -1; cueAdapter.notifyDataSetChanged()
@@ -4195,21 +4280,9 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                     natNote = "沒拿到字幕框那則前後的對話：" + j.optString("error"); natFill()
                     return@post
                 }
-                val got = j.optJSONArray("lines") ?: JSONArray()
-                val all = natLines?.let { a -> (0 until a.length()).map { a.get(it) } }.orEmpty().toMutableList()
-                val id0 = { o: Any? -> (o as? JSONObject)?.optLong("id", -1) ?: -1 }
-                val have = all.map(id0).toHashSet()
-                for (k in 0 until got.length()) {
-                    val l = got.optJSONObject(k) ?: continue
-                    val lid = id0(l)
-                    if (lid <= 0 || !have.add(lid)) continue
-                    // 照 id 插：存好的（正的）才有順序，還在送的（負的）留在最後
-                    val last = all.indexOfLast { id0(it) > 0 }
-                    val at = all.indexOfFirst { id0(it) > lid }.takeIf { it in 0..last } ?: (last + 1)
-                    all.add(at, l)
-                    natReread?.let { r -> if (at <= r) natReread = r + 1 } // 在重念的那則往後移
-                }
-                natLines = JSONArray(all); pictures.again(); natFigs.again()
+                val put = natThread("around", "topic" to topic, "lines" to j.optJSONArray("lines")).getJSONArray("put")
+                for (k in 0 until put.length()) natShift(put.getInt(k), 1)
+                pictures.again(); natFigs.again()
                 natAround = id; natFill(); natAround = -1
             }
         }

@@ -285,11 +285,12 @@ impl CalendarHeat {
             }
         }
         // 哪一列是星期幾。標在右邊：兩個 App 的年曆一開都捲到最右；右邊放不下就不標
-        let end = (g.cols - 1) as f64 * g.pitch + cell + 2.0;
-        if w - end >= SMALL_PX {
-            for (row, day) in [(1, "一"), (3, "三"), (5, "五")] {
+        // 靠右緣放；標二四六不標一三五：「一」挨著格子看起來像伸出一條線
+        let x = w - SMALL_PX;
+        if x - ((g.cols - 1) as f64 * g.pitch + cell) >= 2.0 {
+            for (row, day) in [(2, "二"), (4, "四"), (6, "六")] {
                 let y = MONTH_H + f64::from(row) * g.pitch + cell / 2.0 + SMALL_PX * 0.35;
-                out.push(text(day.into(), end, y, c.muted, TextAlign::Left));
+                out.push(text(day.into(), x, y, c.muted, TextAlign::Left));
             }
         }
         out
@@ -442,14 +443,16 @@ mod tests {
         // 手機的尺寸
         let l = labels(1070.0, 154.0);
         let names: Vec<&str> = l.iter().map(|l| l.0.as_str()).collect();
-        assert_eq!(names, ["一", "三", "五"]);
+        assert_eq!(names, ["二", "四", "六"]);
         let pitch = (154.0 - MONTH_H) / 7.0;
         for (i, (_, x, y)) in l.iter().enumerate() {
-            let top = MONTH_H + (2 * i + 1) as f64 * pitch;
-            assert!(*x >= 52.0 * pitch + pitch * 0.8 && x + SMALL_PX <= 1070.0);
+            let top = MONTH_H + (2 * i + 2) as f64 * pitch;
+            assert!(*x >= 52.0 * pitch + pitch * 0.8 + 4.0 && x + SMALL_PX <= 1070.0);
             assert!(*y > top && *y <= top + pitch, "{y}");
         }
         assert!(labels(53.0 * pitch, 154.0).is_empty());
+        // 電腦版最窄：一週 16、寬 53.6 週
+        assert_eq!(labels(53.6 * 16.0, 7.0 * 16.0 + MONTH_H).len(), 3);
     }
 
     fn rects(ps: &[Prim]) -> Vec<(f64, f64, f64, f64, &str)> {

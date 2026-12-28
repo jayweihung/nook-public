@@ -474,8 +474,13 @@ public final class NativeNook {
     /** Natasha 的口音、語調、快慢（#1259、#1294；快慢老師也一樣）：pick 空的只看現在的，「us/gentle/0.9」是換。
      *  {"label","accents":[{"id","label"}],"tones","accent","tone","new","fell":字|null,"sample"}；沒得選是 {} */
     public static native String natashaVoice(String pick);
-    /** Natasha 對話串（舊的在前），here 那一頁的那一串（#870）：{"lines":[{"mine","body","fig":有圖,"key":拿圖用的,"what":圖說,"link":圖說點了去哪,"paint":自己有淺色底，不用墊黑板色}],"job":還在寫的那輪|null,"topic","label"} */
-    public static native String natashaChat(String here);
+    /** Natasha 對話串（舊的在前），topic 那一串（#870，空的是一般）：{"lines":[{"mine","body","fig":有圖,"key":拿圖用的,"what":圖說,"link":圖說點了去哪,"paint":自己有淺色底，不用墊黑板色}],"job":還在寫的那輪|null} */
+    public static native String natashaChat(String topic);
+    /** 換頁接著聊（#1317）：畫面上的對話是幾段接起來的，規則同電腦版，不連網。
+     *  q：{"op":new|resume|turn|name|load|merge|older|around|push|set|remove|unfold|spot,"topic":鍵|null,"label","now":秒,"lines","line","id","with","keep","at"}
+     *  回 {"lines":整份,"parts":[{"from":第幾則起,"label","older":收著幾則}],"topic","label","keep":重開後要接回的 {"topic","label"}|null,
+     *  "turned":same|kept|back|fresh,"put":[插在第幾則],"spot":找到了,"open":[第幾則起,展開幾則]} */
+    public static native String natashaThread(String q);
     /** 字幕框要找的那則不在拿回來的對話裡（#1211）：topic（空的是一般那串）那一串 id 前後那段，舊的在前：{"lines":[…]}（那則不在這串是空的）或 {"error","login"}。會連網 */
     public static native String natashaAround(String topic, long id);
     /** 談好的草稿那張卡（#1303），不連網：{"view":照著畫|null,"do","no":兩顆鈕的字,"again":幾毫秒後叫 natashaCardPoll|null,"go"}。
@@ -508,7 +513,7 @@ public final class NativeNook {
     /** 邊寫邊出字：partial 已經顯示到第 shown 個 byte，過了 ms 顯示到哪：{"shown","text":畫這段,"end":都出來了}。不連網 */
     public static native String typingStep(String partial, int shown, long ms);
     /** 收尾：{"lines","say":[最後還沒念的]} */
-    public static native String natashaFinish(long job);
+    public static native String natashaFinish(long job, String topic);
     /** 插話（job < 0：只停念稿）；錯誤或 null */
     public static native String natashaInterrupt(long job);
     /** 錄音中一段一段給（前 len 個 byte；start：新的一句）：0 還沒開口、1 在講、2 講完了、3 一直沒人講話。不連網 */

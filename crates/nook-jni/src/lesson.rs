@@ -360,6 +360,10 @@ pub fn hand() -> Value {
             // 圖傳上去就記著，問題沒送成也是：再送一次不用重傳
             if let Some((picture, b)) = with {
                 common_pad_jni::went(ink, b.revision, picture);
+                // 傳圖的時候登出、換人了：這句不問
+                if !crate::api().is_ok_and(|a| a.same_login(&api)) {
+                    return Err(ApiError::Unauthorized);
+                }
             }
             let with = with.map(|(picture, b)| (picture, &b.board));
             Ok((
@@ -1050,7 +1054,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let site = format!("http://{}", l.local_addr().unwrap());
         let log = Arc::new(Mutex::new(Vec::new()));
-        let seen = log.clone();
+        let (seen, here) = (log.clone(), site.clone());
         std::thread::spawn(move || {
             let mut asked = 4; // 每問一題給下一個編號，第一題是 5
             for s in l.incoming() {
@@ -1084,6 +1088,12 @@ mod tests {
                     let out = if line.contains("/ask ") {
                         asked += 1;
                         format!(r#"{{"id":{asked},"error":null}}"#)
+                    } else if line.contains("/chat/attachments ") {
+                        // 金鑰叫 leaving 的：圖傳到一半按了登出
+                        if key == "leaving" {
+                            set_token(&here, None).unwrap();
+                        }
+                        r#"{"id":70}"#.into()
                     } else if line.contains("/asks/5/settle") {
                         DONE.into()
                     } else {
@@ -1379,6 +1389,54 @@ mod tests {
         assert!(v["hand"]["note"].as_str().unwrap().contains("沒帶到"));
         assert_eq!(v["hand"]["asks"][0]["q"], "一", "照問");
         set_token(&site, None).unwrap();
+    }
+
+    /// 開一塊板、寫一筆、凍結
+    fn ink() -> i64 {
+        common_pad_jni::open("t", "b1");
+        common_pad_jni::pad("t", |p| {
+            p.down(10., 10., 0, 400., common_pad::Tool::Pen);
+            p.drag(80., 60., 16, 400.);
+            p.up();
+        });
+        common_pad_jni::freeze("t")
+    }
+
+    /// 排著的時候板子丟了：照問，要說這句沒帶到；沒丟就不說
+    #[test]
+    fn 舉手_排著的板子丟了要說() {
+        let _g = test_global();
+        let (site, log) = server("200 OK");
+        set_token(&site, Some("a".into())).unwrap();
+        for lost in [false, true] {
+            load("fin");
+            super::ask("一", false, true, false, ink()).unwrap();
+            if lost {
+                common_pad_jni::forget();
+            }
+            let v = hand();
+            let note = v["hand"]["note"].as_str().unwrap_or("");
+            assert_eq!(note.contains("沒帶到"), lost, "{note}");
+        }
+        let log = lock(&log).clone();
+        let count = |w: &str| log.iter().filter(|l| l.contains(w)).count();
+        assert_eq!((count("/chat/attachments "), count("/fin/ask ")), (1, 2));
+        common_pad_jni::forget();
+        set_token(&site, None).unwrap();
+    }
+
+    /// 板子的圖傳到一半登出：那句不問
+    #[test]
+    fn 舉手_傳圖時登出就不問() {
+        let _g = test_global();
+        let (site, log) = server("200 OK");
+        set_token(&site, Some("leaving".into())).unwrap();
+        load("fin");
+        super::ask("一", false, true, false, ink()).unwrap();
+        assert_eq!(hand(), json!({}));
+        let log = lock(&log).clone();
+        assert!(log.iter().any(|l| l.contains("/chat/attachments ")));
+        assert!(!log.iter().any(|l| l.contains("/fin/ask ")), "{log:?}");
     }
 
     /// 跟老師一直聊（#1251）：還沒讀過這張就問，舊的照樣讀回來；老師還在想又問一句就排在後面、不打斷；

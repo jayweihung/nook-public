@@ -5638,6 +5638,7 @@ version = "0.1.0"
 dependencies = [
  "common-auth",
  "common-chart",
+ "common-pad",
  "common-pad-jni",
  "jni 0.21.1",
  "markdown",

@@ -31,8 +31,6 @@ use crate::{api, api_err, call, fail, guard, lock, open, opt_string, string, tex
 static SPEECH: Mutex<Option<Speech>> = Mutex::new(None);
 /// 正在念的那句（Kotlin 的念稿執行緒一次只讀一句）：common 的那份，停掉時不用等後端（#1253）
 static TTS: Slot = Slot::new();
-/// 對話串在哪一串（[`Seeing::topic`]，#870）：chat、say 記，finish 照它拿回存好的那串
-static TOPIC: Mutex<Option<String>> = Mutex::new(None);
 /// forget 一次加一：讀網路時不拿著鎖（forget 不用等），讀完看這個決定放不放回去（審查 a25f480）
 static TTS_ROUND: AtomicU64 = AtomicU64::new(0);
 
@@ -128,6 +126,7 @@ pub fn drop_cards() {
 /// 登出、換人：切句和念到一半的都丟掉，一直聊也結束，草稿清掉
 pub fn forget() {
     drop_cards();
+    crate::thread::forget();
     crate::chat::over();
     nook_core::chat::forget();
     common_pad_jni::forget();
@@ -139,7 +138,6 @@ fn hush() {
     // 拿著切句的鎖到最後：正在等進度的那條（[`live`]）回來看得到已經是新的一輪，不把舊的那則接進來
     let mut sp = speech();
     *sp = None;
-    *TOPIC.lock().unwrap_or_else(|e| e.into_inner()) = None;
     TTS_ROUND.fetch_add(1, Ordering::SeqCst);
     tts_stop();
 }
@@ -437,29 +435,16 @@ fn label(t: Option<&str>) -> String {
     })
 }
 
-fn set_topic(t: Option<String>) {
-    *TOPIC.lock().unwrap_or_else(|e| e.into_inner()) = t;
-}
-
-fn now_topic() -> Option<String> {
-    TOPIC.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-/// 打開、換頁時：這一頁那一串（#870）`{"lines":[{"mine","body","fig":有圖,"key","what","link","paint"}],"job":還在寫的那輪|null,"topic","label"}`
-pub fn chat(here: &str) -> Value {
-    let here: Value = serde_json::from_str(here).unwrap_or(Value::Null);
-    let t = seeing_of(&here, false).fit().topic();
-    set_topic(t.clone());
-    let key = t.as_deref().unwrap_or_default();
-    let turn = card(key, |c| c.turn());
-    match api().and_then(|a| Ok((a.chat(t.as_deref())?, a))) {
+/// 打開、換頁時：`topic` 那一串（#870，空的是一般）`{"lines":[{"mine","body","fig":有圖,"key","what","link","paint"}],"job":還在寫的那輪|null}`
+pub fn chat(topic: &str) -> Value {
+    let turn = card(topic, |c| c.turn());
+    let t = Some(topic).filter(|t| !t.is_empty());
+    match api().and_then(|a| Ok((a.chat(t)?, a))) {
         Ok((c, a)) => {
-            card(key, |k| k.take(c.draft, turn));
+            card(topic, |k| k.take(c.draft, turn));
             json!({
                 "lines": shown(&a, &c.chat),
                 "job": c.live.and_then(|l| l.job),
-                "label": label(t.as_deref()),
-                "topic": t,
             })
         }
         Err(e) => api_err(e),
@@ -487,7 +472,6 @@ pub fn say(text: &str, here: &str, pictures: &[i64], spoken: bool, ink: i64) -> 
     *speech() = None;
     let mut seen = seeing(&here);
     seen.board = common_pad_jni::board(ink);
-    set_topic(seen.clone().fit().topic());
     // 選的字只跟著下一句送一次（審查 1d2dd8c）
     if let Some(b) = open().as_mut() {
         b.selection = None;
@@ -573,8 +557,8 @@ pub fn live(job: i64, rev: Option<&str>) -> Value {
     }
 }
 
-/// 收尾：拿存好的對話串，她最後那則沒念完的也交出來：`{"lines","say","reply","note"?}`；reply：這輪回的那段（字接著長要用）；note：她這輪沒寫出字
-pub fn finish(job: i64) -> Value {
+/// 收尾：拿問的那一串（`topic`，換了頁也是它）存好的對話，她最後那則沒念完的也交出來：`{"lines","say","reply","note"?}`；reply：這輪回的那段（字接著長要用）；note：她這輪沒寫出字
+pub fn finish(job: i64, topic: &str) -> Value {
     let api = match api() {
         Ok(a) => a,
         Err(e) => return api_err(e),
@@ -583,12 +567,10 @@ pub fn finish(job: i64) -> Value {
         Ok(l) => l.partial,
         Err(e) => return api_err(e),
     };
-    let topic = now_topic();
-    let key = topic.as_deref().unwrap_or_default();
-    let turn = card(key, |c| c.turn());
-    match api.chat(topic.as_deref()) {
+    let turn = card(topic, |c| c.turn());
+    match api.chat(Some(topic).filter(|t| !t.is_empty())) {
         Ok(c) => {
-            card(key, |k| k.take(c.draft, turn));
+            card(topic, |k| k.take(c.draft, turn));
             let last = natasha::last_said(&c.chat).filter(|l| l.hers());
             let say =
                 last.map_or_else(|| feed(&tail, &[], true), |l| feed(&l.body, &l.moods, true));
@@ -734,9 +716,9 @@ pub fn forget_models(dir: &str) {
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaChat<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
-    here: JString<'l>,
+    topic: JString<'l>,
 ) -> jstring {
-    call(env, |env| Ok(text(chat(&string(env, &here)?))))
+    call(env, |env| Ok(text(chat(&string(env, &topic)?))))
 }
 
 #[no_mangle]
@@ -991,8 +973,9 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaFinish<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     job: jlong,
+    topic: JString<'l>,
 ) -> jstring {
-    call(env, |_| Ok(text(finish(job))))
+    call(env, |env| Ok(text(finish(job, &string(env, &topic)?))))
 }
 
 #[no_mangle]
@@ -1478,7 +1461,7 @@ mod tests {
             }
         });
         crate::set_token(&site, Some("a".into())).unwrap();
-        let v = super::chat("{}");
+        let v = super::chat("");
         let l = v["lines"].as_array().unwrap();
         let fig: Vec<bool> = l.iter().map(|l| l["fig"].as_bool().unwrap()).collect();
         assert_eq!(
