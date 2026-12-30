@@ -1,0 +1,33 @@
+{
+  "_說明": "零件立體圖的共用設定（#1452 行動 54）。Blender 的 build.py 和 App 都讀這一份，不准在別處寫死。長度是毫米",
+  "unit_m": 0.001,
+  "grid_mm": 2.54,
+  "view": { "yaw": 0.6, "pitch": 0.35, "_說明": "打開時的角度，跟 App 的立體模型一樣" },
+  "paper": "#f3f0e8",
+  "outline": { "width_of_radius": 0.006, "color": "#2b2a27", "_說明": "邊線粗細照模型外接球半徑的比例，大小零件看起來一樣粗" },
+  "shade": { "dark": 0.55, "toony": 0.2 },
+  "segments": 48,
+  "max_triangles": 30000,
+  "materials": {
+    "epoxy": "#c9a36a",
+    "metal": "#b9bdc4",
+    "ceramic": "#d9c9a3",
+    "plastic": "#2f3238",
+    "plastic_light": "#d8d5cc",
+    "glass": "#e8eef2",
+    "copper": "#b87333",
+    "solder": "#9aa0a6"
+  },
+  "signal": {
+    "_說明": "跟電路圖動畫（nook-core/src/anim.rs）同一組；不只靠顏色分，另外寫 + − 或形狀",
+    "plus": "#f0a43c",
+    "ground": "#6e727c",
+    "minus": "#4c9bff"
+  },
+  "bands": {
+    "black": "#1c1c1c", "brown": "#7a4a23", "red": "#c8342c", "orange": "#e8802a", "yellow": "#e8c62a",
+    "green": "#2f8f46", "blue": "#2b62c4", "violet": "#7b4bb0", "grey": "#8b8b8b", "white": "#f2f2f2",
+    "gold": "#c9a227", "silver": "#c0c4c9"
+  },
+  "led": { "red": "#d83a34", "green": "#2fae55", "yellow": "#e8b92a", "blue": "#2f6fe0", "white": "#eef2f7" }
+}

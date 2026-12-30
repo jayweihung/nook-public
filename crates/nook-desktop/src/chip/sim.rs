@@ -645,6 +645,10 @@ impl Root {
     /// 開著的檔是哪個設計（範例）的哪個檔；不屬於任何設計、範例的，設計名寫「本機檔」。
     /// 沒開檔就照左欄選的範例、設計（檔名填它先開的那個），都沒選是 None
     pub(crate) fn chip_where(&self) -> Option<(String, String)> {
+        // 我的晶片：名字、程式、波形、電路都不帶，只說在哪一站（mine_seen）
+        if self.mychip_on() {
+            return None;
+        }
         let Some(p) = self.chip.cur.as_ref().map(|d| d.path()) else {
             if self.chip.jr.open {
                 let none = nook_core::natasha::NO_FILE;
@@ -678,7 +682,7 @@ impl Root {
     /// 晶片頁開著使用者自己電腦上的檔：Natasha 欄這時不連後端（#921）
     pub(crate) fn chip_local(&self) -> Option<&Path> {
         let p = self.chip.cur.as_ref()?.path();
-        self.chip_design(p).is_none().then_some(p)
+        (self.chip_design(p).is_none() && !self.mychip_on()).then_some(p)
     }
 
     /// 看著「自己寫」時框裡的字（上面蓋著動手題、改數值、說明就不是在寫）
@@ -1201,6 +1205,11 @@ impl Root {
             });
         })
         .detach();
+    }
+
+    /// 這個檔是模擬機的設計跑出來的
+    pub(super) fn sim_has(&self, path: &Path) -> bool {
+        self.chip.sim.src_of.contains_key(path)
     }
 
     /// 電路圖點了元件：開同一個設計的 `file`，亮第 `line` 行

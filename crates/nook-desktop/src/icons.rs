@@ -15,6 +15,7 @@ gpui_kit::assets::icon_assets!(
         Captions,
         ChartNoAxesColumn,
         CloudOff,
+        CornerDownRight,
         Download,
         FileCode,
         Flag,

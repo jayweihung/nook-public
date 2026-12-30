@@ -13,8 +13,10 @@ mod examples;
 mod flow;
 mod gds;
 pub(crate) mod journey;
+mod lab;
 mod leaf;
 mod map;
+mod mine;
 mod play;
 mod sch;
 mod scope;
@@ -96,6 +98,10 @@ pub(crate) struct Chip {
     ex: examples::Examples,
     /// 晶片全圖（#1452）
     map: map::Panel,
+    /// 實驗桌（#1452）
+    lab: lab::Panel,
+    /// 我的晶片（#1452）
+    mine: mine::Panel,
     trig: trig::Panel,
     dec: decode::Panel,
     board: board::Panel,
@@ -109,6 +115,8 @@ pub(crate) struct Chip {
     /// 打開後要指到哪裡：原始碼亮哪一行（主控台點錯誤）、波形的哪一刻和哪條訊號（原始碼點訊號名、
     /// Natasha 的連結）。讀好的是這個檔才算
     goto: Option<(PathBuf, InChip)>,
+    /// 從電路圖跳去看原始碼時留著的那張：回來還在原本那層、那個位置
+    sch_kept: Option<Box<sch::Sch>>,
     /// 原始碼的捲動（Doc 要在背景執行緒建，捲動把手不能放在 Src 裡）
     src_scroll: gpui_kit::UniformListScrollHandle,
     /// 原始碼畫面上那幾行排好的字（滑鼠拖選換成第幾個字用；不能送到背景執行緒，跟捲動一樣放這裡）
@@ -130,7 +138,7 @@ impl Chip {
 enum Doc {
     Wave(Box<Opened>),
     Gds(gds::Gds),
-    Sch(sch::Sch),
+    Sch(Box<sch::Sch>),
     Src(src::Src),
     Scope(Box<scope::Scope>),
 }
@@ -456,14 +464,17 @@ impl Root {
             return;
         }
         self.ex_follow(&path, cx);
+        if let Some(s) = self.chip.sch_kept.take_if(|s| s.path == path) {
+            return self.chip_loaded(Ok(Doc::Sch(s)), cx);
+        }
         let ext = (path.extension().and_then(|e| e.to_str()))
             .unwrap_or("")
             .to_ascii_lowercase();
         match ext.as_str() {
             "gds" => return self.chip_open_gds(path, cx),
-            "sch" => return self.chip_open_sch(path, cx),
+            "sch" | "spice" => return self.chip_open_sch(path, cx),
             // Yosys 合成的網表（sim_sch）；其他 .json 不收
-            "json" if file_name(&path) == nook_core::eda::NETLIST => {
+            "json" if nook_core::eda::is_net(&file_name(&path)) => {
                 return self.chip_open_sch(path, cx)
             }
             // 模擬機跑的示波器存在快取裡的（sim_scope）
@@ -607,7 +618,11 @@ impl Root {
                 c.about = false;
                 c.sweep.on = false;
                 c.write.on = false;
-                c.cur = Some(d);
+                let to_src = matches!(d, Doc::Src(_));
+                match c.cur.replace(d) {
+                    Some(Doc::Sch(s)) if to_src => c.sch_kept = Some(s),
+                    _ => c.sch_kept = None,
+                }
                 self.jr_look(cx);
             }
             Err(e) => c.note = Some(e.into()),
@@ -845,7 +860,7 @@ impl Root {
             }
             Some(Doc::Sch(s)) => {
                 let Some(cam) = s.cam.as_mut() else { return };
-                cam.zoom_at(up, w / 2., h / 2.);
+                s.doc.zoom(cam, up, (w / 2., h / 2.), (w, h));
             }
             Some(Doc::Scope(s)) => s.zoom(up, None),
             Some(Doc::Src(_)) | None => return,
@@ -860,7 +875,7 @@ impl Root {
         match self.chip.cur.as_mut() {
             Some(Doc::Wave(o)) => o.win = cw::full_window(o.range),
             Some(Doc::Gds(g)) => g.fit(w, h),
-            Some(Doc::Sch(s)) => s.fit(w, h),
+            Some(Doc::Sch(s)) => s.whole(w, h),
             Some(Doc::Scope(s)) => s.fit(),
             Some(Doc::Src(_)) | None => return,
         }
@@ -927,6 +942,20 @@ impl Root {
             self.chip_copy_src(cx);
             cx.stop_propagation();
             return;
+        }
+        if self.section == crate::Section::Chip && self.lab_on() && !ui::typing(window) {
+            let key = ev.keystroke.key.as_str();
+            let bare = !(m.control || m.platform || m.alt || m.shift);
+            let used = if cmd && !m.alt && !m.shift && key == "z" {
+                self.lab_undo(cx);
+                true
+            } else {
+                bare && self.lab_key(key, cx)
+            };
+            if used {
+                cx.stop_propagation();
+                return;
+            }
         }
         if self.section != crate::Section::Chip
             || self.chip.cur.is_none()
@@ -1012,6 +1041,7 @@ impl Root {
         self.dec_prepare(window, cx);
         self.sweep_prepare(window, cx);
         self.write_prepare(window, cx);
+        self.mychip_prepare(window, cx);
         self.chip_swap_gds(window);
         match self.chip.cur {
             Some(Doc::Wave(_)) => self.chip_prepare_wave(cx),
@@ -1102,8 +1132,12 @@ impl Root {
         };
         // 做動手題時清單先讓開：題目和波形要一起看
         let drill = self.drilling().is_some();
+        // 實驗桌、我的晶片拿整塊
+        let own = self.mychip_on() && c.cur.is_none();
+        let lab = self.lab_on() || own;
         let roomy = self.main_w >= least
             && !drill
+            && !lab
             && !(c.cur.is_some() && split::folded(split::CHIP_LIST.key));
         let side = div()
             .id("chip-side")
@@ -1189,6 +1223,8 @@ impl Root {
                     }))
             }));
         let main = match &c.cur {
+            None if own => self.mychip_view(t, cx),
+            None if lab => self.lab_view(t, cx),
             None if c.jr.open => {
                 (self.jr_view(journey::Jr::Chip, t, cx)).unwrap_or_else(|| div().into_any_element())
             }
@@ -1218,7 +1254,7 @@ impl Root {
             }
             Some(d) => self.chip_main(d, t, cx),
         };
-        let (side, main) = match (roomy, c.cur.is_some() || c.jr.open) {
+        let (side, main) = match (roomy, c.cur.is_some() || c.jr.open || lab) {
             (true, _) => (Some(side), Some(main)),
             (false, false) => (Some(side), None),
             (false, true) => (None, Some(main)),
@@ -1371,7 +1407,7 @@ impl Root {
                 } else {
                     "滾輪縮放、拖曳平移、滑鼠停在元件上看參數、點導線看整個網路（Esc 取消） · F 全部 · ＋− 縮放"
                 },
-                self.chip_sch(s, cx),
+                self.chip_sch(s, t, cx),
             ),
             Doc::Scope(s) => (
                 Some(s.info()),
@@ -1408,7 +1444,10 @@ impl Root {
         } else if covered {
             (None, "Tab 換分頁")
         } else {
-            (info, hint)
+            // 這個檔不是作者寫的那份：怎麼來的接在讀數後面（#1462）
+            let made = (self.ex_of(d.path())).and_then(|x| x.note_of(&file_name(d.path())));
+            let v: Vec<_> = info.into_iter().chain(made).collect();
+            ((!v.is_empty()).then(|| v.join("　｜　")), hint)
         };
         // 波形畫滿勾的訊號要多高（多一列的空，放得下就不用捲）
         let wave_h = match d {
@@ -1424,7 +1463,7 @@ impl Root {
             Doc::Wave(o) => Some(self.chip_tree(o, t, cx)),
             Doc::Gds(g) => Some(self.chip_layers(g, t, cx)),
             Doc::Scope(s) => Some(self.chip_measures(s, t, cx)),
-            Doc::Sch(_) => None,
+            Doc::Sch(s) => self.chip_points(s, t, cx),
             Doc::Src(s) => self.sim_src_files(&s.path, t, cx),
         };
         // 窄視窗：左欄不並排，按鈕切換成蓋住圖
@@ -1433,6 +1472,7 @@ impl Root {
             Doc::Wave(_) => "訊號",
             Doc::Gds(_) => "圖層",
             Doc::Scope(_) => "量測",
+            Doc::Sch(_) => "往回看",
             _ => "檔案",
         };
         let has_left = left.is_some();
@@ -2096,7 +2136,7 @@ impl Root {
             }
             Some(Doc::Sch(s)) if dy != 0. => {
                 let Some(cam) = s.cam.as_mut() else { return };
-                cam.zoom_at(up, x, y);
+                s.doc.zoom(cam, up, (x, y), (w, h));
             }
             Some(Doc::Scope(s)) if dy != 0. => s.zoom(up, Some((w, x))),
             _ => return,

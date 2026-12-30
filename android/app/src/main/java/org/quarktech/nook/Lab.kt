@@ -1,0 +1,253 @@
+package org.quarktech.nook
+
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Handler
+import android.os.Looper
+import android.view.GestureDetector
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.Executors
+
+/**
+ * 實驗桌（#1452，同電腦版 chip/lab.rs）：麵包板上放零件、接線、撥開關，看電流和電壓。
+ * 桌上的事、圖、字都在 Rust（nook-jni lab.rs），算在後端；這裡只把手指交過去、停手一下就送去算。
+ * 動桌子時只換變的那幾塊，不重排整頁（滑桿正在拖）。
+ */
+internal class Lab(private val act: NookActivity, private val redraw: () -> Unit) {
+    private val draw = Executors.newSingleThreadExecutor { Thread(it, "nook-lab-draw") }
+    private val math = LlmMath(act)
+    private val rest = Handler(Looper.getMainLooper())
+    private var j = JSONObject()
+    private var asked = false
+    private var epoch = 0
+    /** 送去算第幾次；晚回來的舊的不管 */
+    private var runs = 0
+    private var sending = false
+    private var last: Bitmap? = null
+    /** 圖橫著捲到哪：整頁重建時接回去 */
+    private var scrolled = 0
+    /** 開著的那頁：收新樣子的 */
+    private var fill: (() -> Unit)? = null
+
+    val shown get() = j.optBoolean("on")
+
+    private fun col(id: Int) = act.col(id)
+    private fun dp(n: Int) = act.dp(n)
+    private fun objs(a: JSONArray?) = (0 until (a?.length() ?: 0)).map { a!!.getJSONObject(it) }
+    private fun stack() = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+    private fun LinearLayout.put(x: View, top: Int = 0, w: Int = MATCH_PARENT) = addView(x, LinearLayout.LayoutParams(w, WRAP_CONTENT).apply { topMargin = dp(top) })
+
+    fun reset() { epoch++; runs++; j = JSONObject(); asked = false; sending = false; last = null; scrolled = 0; fill = null; rest.removeCallbacksAndMessages(null) }
+
+    /** 全圖底下的入口；後端還沒有實驗桌就不出現 */
+    fun door(): View? {
+        if (!asked && act.signedIn) load()
+        if (!act.signedIn || j.optString("at") in listOf("", "gone")) return null
+        return LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(8), 0, 0)
+            addView(act.soft("實驗桌") { open() })
+            addView(act.text("自己放零件、接線，看電流和電壓", 14f, col(R.color.muted)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(12) })
+        }
+    }
+
+    private fun load() {
+        asked = true; act.wait(KEY)
+        val e = epoch
+        if (shown) { j.put("at", "wait"); redraw() }
+        act.load.execute {
+            val r = JSONObject(NativeNook.labLoad())
+            act.ui.post {
+                if (e != epoch || act.isDestroyed) return@post
+                if (r.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
+                if (r.has("error") && !r.has("at")) { asked = false; return@post }
+                j = r; redraw()
+                if (shown) run(0)
+            }
+        }
+    }
+
+    fun open() {
+        if (!asked && act.signedIn) load()
+        j = JSONObject(NativeNook.labDo("open", "", 0.0, 0.0, 0.0))
+        act.render(); act.syncBack(); run(0)
+    }
+
+    /** 選著東西、手上拿著零件：先放下；都沒有才離開 */
+    fun back() {
+        j = JSONObject(NativeNook.labDo("back", "", 0.0, 0.0, 0.0))
+        if (shown) fill?.invoke() else { fill = null; act.render(); act.syncBack() }
+    }
+
+    /** 收新樣子；接法、旋鈕變了才送去算 */
+    private fun got(r: JSONObject) {
+        val was = j.optJSONObject("desk")?.optLong("rev")
+        j = r
+        if (r.optJSONObject("desk")?.optLong("rev") != was) run(REST_MS)
+        fill?.invoke()
+    }
+
+    private fun go(what: String, key: String = "", w: Double = 0.0, x: Double = 0.0, y: Double = 0.0) = got(JSONObject(NativeNook.labDo(what, key, w, x, y)))
+
+    private fun run(wait: Long) {
+        if (j.optJSONObject("desk") == null) return
+        val (e, n) = epoch to ++runs
+        sending = true
+        rest.removeCallbacksAndMessages(null)
+        rest.postDelayed({
+            act.load.execute {
+                val r = JSONObject(NativeNook.labRun())
+                act.ui.post {
+                    if (e != epoch || n != runs || act.isDestroyed) return@post
+                    if (r.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
+                    if (r.optBoolean("busy")) return@post run(BUSY_MS)
+                    sending = false
+                    if (r.has("at")) j = r
+                    fill?.invoke()
+                }
+            }
+        }, wait)
+        fill?.invoke()
+    }
+
+    fun page(): View {
+        val undo = act.button("復原", false) { go("undo") }
+        val clear = act.button("清空", false) { go("clear") }
+        val bar = act.topBar(act.iconButton(R.drawable.ic_chevron_left, "返回", col(R.color.fg)) { leave() }, act.title("實驗桌", true), undo, clear)
+        if (j.optJSONObject("desk") == null) {
+            undo.visibility = View.GONE; clear.visibility = View.GONE; fill = null
+            val s = if (j.optString("at") == "fail") "無法載入零件表：" + j.optString("error") else "載入中…"
+            return act.keepPage(KEY, bar, act.say(KEY, s) { load() })
+        }
+        val hint = act.text("", 15f, col(R.color.fg))
+        val busy = act.text("算…", 14f, col(R.color.muted)).apply { gravity = Gravity.END }
+        val again = act.button("再試一次", false) { run(0) }
+        val say = LinearLayout(act).apply {
+            // 兩行高先留著：提示長短變了，底下的桌子不跳
+            gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(48); setPadding(dp(16), 0, dp(16), dp(4))
+            addView(hint, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(again)
+            addView(busy, LinearLayout.LayoutParams(dp(36), WRAP_CONTENT))
+        }
+        val tray = LlmMap.Wrap(act, dp(2)).apply { setPadding(dp(12), 0, dp(12), 0) }
+        val pic = Picture()
+        val desk = HorizontalScrollView(act).apply {
+            isFillViewport = true; setBackgroundColor(Chip.BG)
+            addView(pic)
+            post { scrollTo(scrolled, 0); setOnScrollChangeListener { _, x, _, _, _ -> scrolled = x } }
+        }
+        val info = stack().apply { setPadding(dp(16), dp(12), dp(16), dp(24)) }
+        var held: String? = null
+        var shape = ""
+        var put: (JSONObject) -> Unit = {}
+        fill = {
+            j.optJSONObject("desk")?.let { d ->
+                hint.text = d.optString("hint"); hint.setTextColor(if (d.optBoolean("warn")) act.tone("warn") else col(R.color.fg))
+                again.visibility = if (d.optBoolean("retry") && !sending) View.VISIBLE else View.GONE
+                busy.visibility = if (sending) View.VISIBLE else View.INVISIBLE
+                for ((b, k) in listOf(undo to "undo", clear to "clear")) { b.isEnabled = d.optBoolean(k); b.alpha = if (b.isEnabled) 1f else .38f }
+                val kinds = objs(d.optJSONArray("tray"))
+                val now = kinds.joinToString("|") { it.optString("kind") + it.optBoolean("held") }
+                if (now != held) {
+                    held = now; tray.removeAllViews()
+                    kinds.forEach { k -> tray.addView(act.chip(k.optString("title"), k.optBoolean("held")) { go("take", k.optString("kind")) }) }
+                }
+                val i = d.getJSONObject("info")
+                val sort = i.optString("id") + objs(i.optJSONArray("knobs")).joinToString { k -> k.optString("key") } + act.str(i, "title")
+                if (sort != shape) { shape = sort; info.removeAllViews(); put = info(info, i) }
+                put(i)
+                pic.contentDescription = "麵包板。" + objs(i.optJSONArray("lines")).joinToString("，") { l -> l.optString("label") + " " + l.optString("value") }
+                pic.redraw()
+            }
+        }
+        fill?.invoke()
+        val two = act.roomW >= 840
+        val body: Array<View> = if (!two) arrayOf(desk, act.narrow(info)) else arrayOf(LinearLayout(act).apply {
+            addView(desk, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(info, LinearLayout.LayoutParams(dp(280), WRAP_CONTENT))
+        })
+        return act.keepPage(KEY, bar, say, tray, *body)
+    }
+
+    private fun leave() { j = JSONObject(NativeNook.labDo("close", "", 0.0, 0.0, 0.0)); fill = null; act.render(); act.syncBack() }
+
+    /** 桌子底下那塊：選著的零件（旋鈕、讀數、說明、對調、拿掉）或全部的讀數；回的是換新值的 */
+    private fun info(box: LinearLayout, i: JSONObject): (JSONObject) -> Unit {
+        act.str(i, "title")?.let { box.put(act.text(it, 16f, col(R.color.fg), true)) }
+        val knobs = objs(i.optJSONArray("knobs")).map { math.knob(it, box, { k, x -> JSONObject(NativeNook.labDo("set", k, 0.0, x, 0.0)) }, ::got) }
+        val warns = act.text("", 14f, act.tone("warn")); box.put(warns, 4)
+        val lines = stack(); box.put(lines, 4)
+        act.str(i, "about")?.let { box.put(act.text(it, 14f, col(R.color.muted)), 8) }
+        if (i.optBoolean("remove")) box.put(LinearLayout(act).apply {
+            if (i.optBoolean("swap")) addView(act.soft("左右對調") { go("swap") }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(4) })
+            addView(act.soft("拿掉") { go("remove") })
+        }, 8)
+        return { n ->
+            objs(n.optJSONArray("knobs")).forEachIndexed { at, k -> knobs.getOrNull(at)?.invoke(k) }
+            val w = n.optJSONArray("warns").let { a -> (0 until (a?.length() ?: 0)).joinToString("\n") { a!!.optString(it) } }
+            warns.text = w; warns.visibility = if (w.isEmpty()) View.GONE else View.VISIBLE
+            math.say(lines, objs(n.optJSONArray("lines")))
+        }
+    }
+
+    /** 整張桌子一張圖：螢幕窄時至少 [MIN_W] 寬，橫著捲；孔才點得準 */
+    @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
+    private inner class Picture : ImageView(act) {
+        private var busy = false
+        private var more = false
+
+        init {
+            adjustViewBounds = true; minimumWidth = dp(MIN_W); minimumHeight = dp(240)
+            last?.let { setImageBitmap(it) }
+            val d = resources.displayMetrics.density.toDouble()
+            val tap = GestureDetector(act, object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent) = true
+                override fun onSingleTapUp(e: MotionEvent): Boolean { go("tap", "", width / d, e.x / d, e.y / d); return true }
+            })
+            setOnTouchListener { _, e -> tap.onTouchEvent(e) }
+        }
+
+        override fun onMeasure(w: Int, h: Int) {
+            val room = MeasureSpec.getSize(w).takeIf { MeasureSpec.getMode(w) != MeasureSpec.UNSPECIFIED } ?: (parent as View).measuredWidth
+            super.onMeasure(MeasureSpec.makeMeasureSpec(maxOf(room, dp(MIN_W)), MeasureSpec.EXACTLY), h)
+        }
+
+        fun redraw() {
+            if (width <= 0) return
+            if (busy) { more = true; return }
+            busy = true; more = false
+            val d = resources.displayMetrics.density.toDouble()
+            val (w, e) = width / d to epoch
+            draw.execute {
+                val b = NativeNook.labPng(w, d)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                act.ui.post {
+                    busy = false
+                    if (act.isDestroyed || e != epoch) return@post
+                    if (b != null) { last = b; setImageBitmap(b) }
+                    if (more) redraw()
+                }
+            }
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+            super.onSizeChanged(w, h, ow, oh)
+            if (w != ow) post { redraw() }
+        }
+    }
+
+    private companion object {
+        const val KEY = "chip-lab"
+        /** 連續撥旋鈕時停手這麼久才送；後端說太多次了隔這麼久再送（同電腦版 chip/lab.rs） */
+        const val REST_MS = 150L
+        const val BUSY_MS = 1500L
+        const val MIN_W = 640
+    }
+}

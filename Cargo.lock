@@ -5628,6 +5628,8 @@ version = "0.1.0"
 dependencies = [
  "common-avatar",
  "common-chart",
+ "glam",
+ "gltf",
  "image",
  "nook-core",
  "serde_json",

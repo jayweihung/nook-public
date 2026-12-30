@@ -165,6 +165,9 @@ pub struct Camera {
     pub oy: f64,
 }
 
+/// 合成網表畫出來的輸入輸出腳
+pub const PORT: &str = "port";
+
 /// 網表的元件寫在原始碼哪裡（`params` 的一項，值是「檔名:行」）
 pub const SRC_KEY: &str = "原始碼";
 
@@ -327,6 +330,20 @@ impl SchView {
             .min_by(|a, b| a.bbox.area().total_cmp(&b.bbox.area()))
     }
 
+    /// 圖上真的元件有幾個：腳位、標籤和標題框不算
+    pub fn parts(&self) -> usize {
+        (self.instances.iter())
+            .filter(|i| i.label.is_none() && i.symbol != PORT && !is_title(&i.symbol))
+            .count()
+    }
+
+    /// 在 w×h 的畫面上以 (sx, sy) 為中心縮放；最小縮到整張的一半，不會滾一下就剩一個點
+    pub fn zoom(&self, cam: &mut Camera, factor: f64, (sx, sy): (f64, f64), (w, h): (f64, f64)) {
+        let least = (self.bounds).map_or(0., |b| Camera::fit(b, w, h).scale / 2.);
+        let low = (least / cam.scale).min(1.);
+        cam.zoom_at(if factor < low { low } else { factor }, sx, sy);
+    }
+
     /// 圖下面那一行：選了網路先寫網路（導線常貼著元件，點它就是要看它）；
     /// 再來是指著的元件（`at` 是 instances 的索引）名字、符號、參數；都沒有寫有幾個元件
     pub fn info(&self, net: Option<usize>, at: Option<usize>) -> String {
@@ -334,7 +351,10 @@ impl SchView {
             return self.net_info(n);
         }
         let Some(i) = at.and_then(|i| self.instances.get(i)) else {
-            return format!("{} 個元件", self.instances.len());
+            return match self.parts() {
+                0 if !self.nets.is_empty() => "沒有元件，只有接線".into(),
+                n => format!("{n} 個元件"),
+            };
         };
         let mut s = format!("{}　{}", i.name, i.symbol);
         for (k, v) in &i.params {
@@ -610,6 +630,17 @@ impl Bounds {
         }
         b
     }
+}
+
+/// `near` 再撐開到裝得下「起寫點在裡面」的字（元件旁邊的型號、值）；起寫點在外面的（標題、說明）不管
+pub(crate) fn around_words(shapes: &[Shape], near: Bounds) -> Bounds {
+    let mut b = Some(near);
+    for s in shapes {
+        if matches!(s, Shape::Text { x, y, .. } if near.contains(*x, *y)) {
+            add_words(&mut b, s);
+        }
+    }
+    b.unwrap_or(near)
 }
 
 /// 整張圖的範圍算進字：放整張時最右邊的腳位名字才不會被切掉。
@@ -1870,6 +1901,51 @@ C {title.sym} 0 0 0 0 {name=t1}
         .unwrap();
         assert_eq!(v.nets.len(), 1);
         assert_eq!(v.nets[0].pins, [(0, 1), (1, 0)]);
+    }
+
+    // mutation：拿掉下限、或把腳位標籤算成元件 → 紅
+    #[test]
+    fn 縮小有底_腳位不算元件() {
+        let b = Bounds {
+            x1: 0.,
+            y1: 0.,
+            x2: 1000.,
+            y2: 500.,
+        };
+        let part = |symbol: &str, label: Option<&str>| Instance {
+            name: "a".into(),
+            symbol: symbol.into(),
+            params: vec![],
+            bbox: b,
+            pins: vec![],
+            label: label.map(Into::into),
+        };
+        let mut v = SchView {
+            bounds: Some(b),
+            instances: vec![
+                part("ipin.sym", Some("A")),
+                part(PORT, None),
+                part("nand.sym", None),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(v.info(None, None), "1 個元件");
+        let size = (400., 300.);
+        let whole = Camera::fit(b, size.0, size.1);
+        let mut c = whole;
+        for _ in 0..50 {
+            v.zoom(&mut c, 0.5, (100., 80.), size);
+        }
+        assert!((c.scale - whole.scale / 2.).abs() < 1e-9);
+        v.zoom(&mut c, 4., (100., 80.), size);
+        assert!((c.scale - whole.scale * 2.).abs() < 1e-9);
+        v.instances.pop();
+        v.nets.push(Net {
+            name: None,
+            wires: vec![],
+            pins: vec![],
+        });
+        assert_eq!(v.info(None, None), "沒有元件，只有接線");
     }
 
     #[test]

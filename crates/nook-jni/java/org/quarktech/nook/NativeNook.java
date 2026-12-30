@@ -335,7 +335,8 @@ public final class NativeNook {
     /** 「今天再考」：同 chipLabs，從到期的那題開始、之前答的不算 */
     public static native String chipAgain(String id);
     /** 晶片頁現在的樣子（不連網）：kind 是 none、wave、src、sch、later，欄位見 nook-jni chip.rs 的 view_of；
-     *  sch 多 info（下面那一行），點到的元件有原始碼再多 src:{design,file,line}（三個值給 chipOpenAt 開到那一行） */
+     *  sch 多 info（下面那一行），點到的元件有原始碼再多 src:{design,file,line}（三個值給 chipOpenAt 開到那一行），
+     *  還能往下走多 go（鈕上的字）；合成的圖有 crumbs（路徑，最後一個是現在這層）、layer（整層畫不下時的說明，不然 null）、points（可以挑幾個點往回看） */
     public static native String chipView();
     /** 波形的操作（不連網）：zoom（a=x、b=倍數）、pan（a=往右拖）、full、tap（a=x、b=y）、scroll（a=列）、toggle（a=訊號 id）、
      *  edge（a=1 往後、0 往前）、close；會亮的板子：board-edge（同 edge）、board-play（a=1 是剛按播放；沒有下一步回的多 stop:true）、
@@ -343,7 +344,8 @@ public final class NativeNook {
      *  自己撥開關：play-on、play-off（回原來的波形）、play-run、play-more（多跑幾拍）、play-stop（不等了）、play-clear、play-remove（a=第幾次）；
      *  改數值馬上看：sweep-on、sweep-off、sweep-set（a=第幾個旋鈕、b=第幾格）、sweep-pick（a=量測第幾列，再按一次看整段）、sweep-all、sweep-reset。座標是 CSS 像素（dp）。
      *  電路圖（kind 是 sch）：zoom-at（a=x、b=y，兩指中心）接 zoom（a=倍率，>1 拉近）、pan（a=dx、b=dy）、full、
-     *  tap（a=x、b=y：先看 8dp 內的導線，再看元件，點空白取消）、close。回的同 chipView */
+     *  tap（a=x、b=y：先看 8dp 內的導線，再看元件，點空白取消）、close；合成的圖一層一層看：sch-go（點著的那塊走進去）、sch-crumb（a=回到路徑第幾站）、
+     *  sch-from（a=從第幾個點往回看）、sch-points（多回 list:[{label,register}]，一層可能有幾千個，要挑才拿）。回的同 chipView */
     public static native String chipDo(String what, double a, double b);
     /** 自己撥開關：送出去、看跑到哪的一步（會連網、會等一下）：chipView 的 play.busy 是 true 就一直叫。回的同 chipView；沒有要做的是 {"stale":true} */
     public static native String chipPlay();
@@ -425,6 +427,33 @@ public final class NativeNook {
     public static native String chipMapView();
     /** 點了全圖的一課（不連網）：{go（example、station、llm、wiki，不會開的是空的）,station（十二站的第幾站，站還沒讀到是 null）,after:{key,title}（這課的下一課，沒有是 null）} */
     public static native String chipMapGo(String key);
+    /** 實驗桌（#1452，會連網）：拿零件表。回的同 labView；登入過期是 {"error","login"} */
+    public static native String labLoad();
+    /** 把桌上的送去算（會連網）。回的同 labView；太多次是 {"busy":true}，等一下再叫 */
+    public static native String labRun();
+    /** 實驗桌現在的樣子（不連網）：{at（同 map_at，gone 是後端還沒有）,error,on（開著）,desk（零件表還沒拿到是 null）:{rev（變了才要 labRun）,hint,warn,retry,undo,clear,
+     *  tray:[{kind,title,held}],info:{id,title,knobs（同 mapView 的 math.parts，滑桿多 fine：兩邊有 −＋）,lines:[{label,value,tone}],warns:[],about,swap,remove}}} */
+    public static native String labView();
+    /** 動桌子（不連網）：open、close、back（先放下手上的）、take（拿 key 那種零件）、tap（點在 w 寬的圖上，dp）、set（撥 key 到第 x 格）、swap、remove、undo、clear。回的同 labView */
+    public static native String labDo(String what, String key, double w, double x, double y);
+    /** 整張桌子（PNG，w 是 dp，高照圖）；沒有是 null。不要在 UI 執行緒叫 */
+    public static native byte[] labPng(double w, double dpr);
+    /** 我的晶片現在的樣子（不連網）：{at（同 map_at，gone 是後端還沒有）,error,on（開著這頁）,in（開著一顆，chip 是 null 就是還在讀）,bad（上一步沒成的原因）,
+     *  next:{beat,ms}（隔 ms 叫 mineStep(beat)，null 是沒事）,chips:[{id,name,line}],from:[{key,name}],full,
+     *  chip:{name,top,clock,code,limit（最多幾行）,saved（存檔的那句）,marks:[第幾行],faults:[字],ports:[[名字,方向,寬度]]（還沒跑過是 null）,ports_old,clash（別台也改過）,
+     *  tabs:[{key（code、sim、synth、layout）,name,on,mark,tone}],stage（寫程式時是 null）:{key,about,say,tone,busy,can,why,again（跑過）,errors:[字],log:[字],
+     *  old（結果是改之前的；沒結果是 null）,pins:[名字],pokes:[字],oops,knobs:[{what,name,all:[{label,value,on}]}],open（打開結果的鈕）,
+     *  parts:[{key,title,rows（同 flow 的 rows）,pic（path、clock、jam）,notes,gds（看版圖的鈕）,shape（版圖開在這裡）}]}}} */
+    public static native String mineView();
+    /** 做到了該做的時候（會連網）：送、拿、存。回的同 mineView；登入過期是 {"error","login"} */
+    public static native String mineStep(long beat);
+    /** 動這一頁（不連網）：open、back（先離開那顆）、new（key 是從哪個範例，空的是空白）、enter、drop（key 是哪顆）、again、theirs／ours（兩邊都改過留哪份）、
+     *  name、top、clock、code（key 是整份字）、clock_ns、util（a 是值）、poke（key 是哪支腳，第 a 拍撥成 b）、unpoke（第 a 個）、tab、run、stop（key 是哪一段）。回的同 mineView */
+    public static native String mineDo(String what, String key, double a, double b);
+    /** 打開結果（會連網）：key 是 sim、synth 開成一個檔，回的同 chipView；是 parts 的 key 時把版圖放在那一站，回的同 mineView。沒成是 {"error"} */
+    public static native String mineOpen(String key);
+    /** 圖（PNG，w 是 dp，高照圖）：path、clock、jam、layout；沒有是 null。不要在 UI 執行緒叫 */
+    public static native byte[] minePng(String kind, double w, double dpr);
     /** LLM 全圖現在的樣子（不連網）：{map_at（idle、wait、gone 是後端沒有全圖、fail、done）,map_error,
      *  map:{title,one,progress,head,next,now,again,due:[{lab,lesson,label}],rails:[{key,title,one,progress,steps:[{key,title,one,ready,count,needs,
      *  lessons:[{key,title,done,ready,now}]}]}],credits:[{line,url}]},open（開著的課 key）,title,lesson_at,lesson_error,stale（回全圖要再拿一次）,ask,

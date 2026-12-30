@@ -155,6 +155,8 @@ pub(crate) const CODE_EDIT: Pane = row("code-edit", 0., 120., 1200., 0.75);
 pub(crate) const WRITE_TASK: Pane = col("write-task", 300., 200., 560., 0.42);
 /// 晶片「自己寫」的程式框
 pub(crate) const WRITE_EDIT: Pane = row("write-edit", 320., 120., 1200., 0.6);
+/// 「我的晶片」的程式框
+pub(crate) const MINE_EDIT: Pane = row("mine-edit", 420., 120., 1200., 0.7);
 /// 晶片「改數值」：旋鈕在曲線左邊
 pub(crate) const SWEEP_SIDE: Pane = col("sweep-side", 300., 200., 560., 0.42);
 /// 晶片「改數值」窄視窗：曲線在旋鈕上面
@@ -549,6 +551,7 @@ mod tests {
         for p in [
             &CODE_EDIT,
             &WRITE_EDIT,
+            &MINE_EDIT,
             &SWEEP_PLOT,
             &DRILL_TOP,
             &CHIP_BOARD,

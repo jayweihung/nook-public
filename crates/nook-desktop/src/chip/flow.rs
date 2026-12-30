@@ -347,8 +347,15 @@ impl Root {
 
     fn fl_plot(&self, pic: Pic) -> Option<AnyElement> {
         let j = &self.chip.jr;
-        let plot = Plot::new(j.study.flow.result(j.study.all.layout.as_ref()?), pic)?;
-        let area = &j.flow.area;
+        let all = j.study.flow.result(j.study.all.layout.as_ref()?);
+        plot(all, pic, &j.flow.area)
+    }
+}
+
+/// 一站的圖：最慢的路、時脈樹、擁擠圖
+pub(super) fn plot(all: &Stages, pic: Pic, area: &Rc<Cell<Bounds<Pixels>>>) -> Option<AnyElement> {
+    {
+        let plot = Plot::new(all, pic)?;
         let h = plot.height(f64::from(unpx(area.get().size.width))) as f32;
         let paint = surface(area.clone(), move |b, window, cx| {
             let font = window.text_style().font();
@@ -373,7 +380,7 @@ impl Root {
 }
 
 /// 這一站的數字：這次、上一次、差多少
-fn table(rows: &[Row], two: bool, t: &Tokens) -> AnyElement {
+pub(super) fn table(rows: &[Row], two: bool, t: &Tokens) -> AnyElement {
     let cell = |s: String, c: u32| {
         (div().flex_none().w(px(96.)))
             .text_right()

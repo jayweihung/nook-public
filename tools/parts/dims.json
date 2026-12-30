@@ -1,0 +1,73 @@
+{
+  "_note": "單位毫米。chosen 列的是規格書沒給、或畫圖時自己定的值；其他照 source 那一頁（2026-12-31 讀圖面）。",
+  "resistor": {
+    "model": "Yageo CFR-25（1/4 W 碳膜）",
+    "source": "https://cdn.sparkfun.com/assets/a/9/3/0/e/yageo-cfr_datasheet.pdf p3（色碼 p14）",
+    "body_length": 6.3,
+    "body_diameter": 2.4,
+    "lead_diameter": 0.55,
+    "bend_pitch_grids": 4,
+    "stand_height": 6.0,
+    "lead_down": 6.0,
+    "chosen": {
+      "bend_pitch_grids": "折腳插 4 格（10.16 mm）",
+      "stand_height": "畫圖用",
+      "lead_down": "腳剪短畫",
+      "色環位置和寬度": "規格書未標，寫在 build.py"
+    },
+    "check": { "y": "body_diameter" }
+  },
+  "led": {
+    "model": "Kingbright WP7113ID（5 mm 紅）",
+    "source": "https://www.kingbrightusa.com/images/catalog/SPEC/WP7113ID.pdf p1",
+    "dome_diameter": 5.0,
+    "flange_diameter": 5.9,
+    "flange_thickness": 1.0,
+    "body_height": 8.6,
+    "lead_side": 0.5,
+    "lead_pitch": 2.54,
+    "flat_offset": 2.5,
+    "anode_length": 9.0,
+    "cathode_length": 7.5,
+    "stand_height": 9.0,
+    "chosen": {
+      "anode_length": "規格書最短 27，剪短畫",
+      "cathode_length": "比陽極短 1.5（規格書的差值）",
+      "flat_offset": "平邊在陰極側，位置未標",
+      "圓頂": "半徑未標，畫成半球"
+    },
+    "check": { "y": "flange_diameter" }
+  },
+  "battery": {
+    "model": "Energizer E91（AA 鹼性）",
+    "source": "https://www.farnell.com/datasheets/1968873.pdf p1",
+    "length": 50.0,
+    "diameter": 14.0,
+    "button_height": 1.0,
+    "button_diameter": 5.5,
+    "chosen": {
+      "length": "規格書 49.5–50.5，取中值",
+      "diameter": "規格書 13.5–14.5，取中值",
+      "button_height": "規格書最小值",
+      "button_diameter": "規格書最大值"
+    },
+    "check": { "x": "diameter", "z": "length" }
+  },
+  "switch": {
+    "model": "Sofng SS-12D00G3（SPDT 滑動開關）",
+    "source": "https://atta.szlcsc.com/upload/public/pdf/source/20240529/1037A069FE9BBCECE56007AB916D4384.pdf p1",
+    "body_length": 8.8,
+    "body_width": 3.9,
+    "body_height": 3.5,
+    "actuator_length": 1.5,
+    "actuator_width": 1.5,
+    "actuator_height": 3.0,
+    "travel": 2.0,
+    "pin_width": 0.5,
+    "pin_thickness": 0.3,
+    "pin_length": 3.0,
+    "pin_pitch": 2.54,
+    "chosen": { "pin_pitch": "原廠是 2.5，畫成麵包板的 2.54（兩外腳差 0.08）" },
+    "check": { "x": "body_length", "y": "body_width" }
+  }
+}

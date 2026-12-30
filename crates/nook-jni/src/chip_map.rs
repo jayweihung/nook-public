@@ -110,6 +110,7 @@ mod tests {
 
     #[test]
     fn 全圖的字_點了開哪裡_登出就清() {
+        let _one = crate::test_global();
         assert!(view()["map"].is_null(), "還沒拿過");
         let m = serde_json::from_value(nook_core::llm::map::chip_sample_json()).unwrap();
         {

@@ -496,7 +496,7 @@ fn verdict(r: &Run) -> (Tone, String) {
 }
 
 /// log 最後幾行（拿掉看不見的字、[worker] 前綴、空行）
-fn tail(log: &str) -> Vec<String> {
+pub(crate) fn tail(log: &str) -> Vec<String> {
     let t = log_text(log);
     let v: Vec<String> = (t.lines())
         .map(|l| l.trim_end())

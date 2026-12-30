@@ -42,7 +42,11 @@ pub fn with_note(
     let mut out = String::new();
     if let Some(x) = x {
         // 清單上的摘要沒有檔，不知道缺哪一步
-        let steps = if x.is_summary() { vec![] } else { x.steps() };
+        let steps = if x.is_summary() {
+            vec![]
+        } else {
+            x.shown_steps()
+        };
         let gone: Vec<String> = (steps.iter().filter(|s| s.file.is_none()))
             .map(|s| format!("{}：{}\n", s.label, clip(&s.missing(can_run), 200)))
             .collect();
@@ -51,6 +55,9 @@ pub fn with_note(
                 "這個設計還沒有的步驟，和畫面上寫的原因：\n{}\n",
                 gone.concat()
             ));
+        }
+        for (s, n) in steps.iter().filter_map(|s| Some((s, s.note.as_deref()?))) {
+            head.push_str(&format!("{}：{}\n", s.label, clip(n, 200)));
         }
         for (k, v) in [("", &x.story), ("看哪裡：", &x.look_at)] {
             if !v.trim().is_empty() {
@@ -412,7 +419,7 @@ pub fn schematic(v: &SchView, net: Option<usize>, pick: Option<usize>, max: usiz
     let shown: Vec<usize> = (0..v.instances.len())
         .filter(|&i| !crate::sch::is_title(&v.instances[i].symbol))
         .collect();
-    let mut out = format!("電路圖：{} 個元件、{} 個網路\n", shown.len(), v.nets.len());
+    let mut out = format!("電路圖：{} 個元件、{} 個網路\n", v.parts(), v.nets.len());
     if !v.notes.is_empty() {
         let notes = v.notes.iter().map(|s| format!("「{s}」"));
         out.push_str(&format!("圖上寫的字：{}\n", list(notes, LIST_MAX)));
@@ -706,7 +713,7 @@ mod tests {
         assert_eq!(
             with_note(Some(&x), true, None, body).unwrap(),
             "這個設計還沒有的步驟，和畫面上寫的原因：\n\
-             SystemC 模型：這個範例還沒有\n波形：按跑模擬產生\n\
+             波形：按跑模擬產生\n\
              電路圖：還沒有檔，按這一步用 Yosys 合成出來\n版圖：類比電路不做版圖\n\n內容"
         );
         let phone = with_note(Some(&x), false, None, body).unwrap();

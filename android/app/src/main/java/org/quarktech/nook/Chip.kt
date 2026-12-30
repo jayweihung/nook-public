@@ -97,7 +97,7 @@ internal class Chip(private val act: NookActivity) {
     /** 原始碼要亮、捲到的那行（從 1 起），0 是沒有 */
     private var goto = 0
     /** 從電路圖點元件跳到程式的：那個範例，返回時回電路圖（null 是照常回清單） */
-    private var fromSch: String? = null
+    private var fromSch: Pair<String, Int>? = null
     /** 登出一次加一：上一個帳號的晚回來就丟掉 */
     private var epoch = 0
     /** 拿一次加一：按了「再試一次」，卡住的那次晚回來不蓋掉 */
@@ -154,27 +154,57 @@ internal class Chip(private val act: NookActivity) {
     private var labWave = false
     /** 剛答完：捲到底看結果 */
     private var labEnd = false
+    /** 實驗桌（#1452）：全圖底下一個鈕打開 */
+    private val lab = Lab(act) { if (!opened) drawNow() }
+    /** 我的晶片（#1452）：自己寫一顆，從程式做到版圖；結果開在這頁，返回回到那一段 */
+    private val mine = Mine(act, { if (!opened) drawNow() }, { key -> open(0, MINE) { NativeNook.mineOpen(key) } }) { busy?.takeIf { tapped == MINE }?.let(::opening) }
     /** 開著一個檔 */
     private val opened get() = doc?.optString("kind")?.let { it != "none" } == true
-    /** 不在清單上：開著檔或十二站 */
-    val shown get() = opened || journey.shown
+    /** 不在清單上：開著檔、實驗桌、我的晶片或十二站 */
+    val shown get() = opened || lab.shown || mine.shown || journey.shown
 
     fun reset() {
-        writeEdit = null; writeRow = null; writeEx = null; writeOut = null; writePumping = 0
+        writeRow = null; writeEx = null; writeOut = null; writePumping = 0
         epoch++; list = null; mineDay = null; map = JSONObject(); mapDay = null; station = null; note = null; doc = null; busy = null; wave = null; board = null; curve = null; knobs = null; said = null; playing = 0; pumping = 0; code = null; drawn = null; picked = null; labWave = false; labEnd = false; leaf = ""; dropLeaf()
-        box.setText(""); journey.reset()
+        box.setText(""); journey.reset(); lab.reset(); mine.reset()
     }
+
+    /** 開著的是範例的第幾個檔；-1 是說不上來（沒有檔的那一步） */
+    private fun fileAt(d: JSONObject): Int = if (d.optString("file") == NETLIST) CIRCUIT else d.optJSONArray("files")?.let { fs ->
+        (0 until fs.length()).firstOrNull { fs.getJSONObject(it).optString("name") == d.optString("file") }
+    } ?: -1
+
+    /** 現在在哪（換深淺色重建、關掉再開照這個回來）；清單和十二站是 null */
+    fun at(): String? {
+        val ex = doc?.takeIf { opened }?.let { str(it, "example") }
+        return if (ex != null) "ex:${fileAt(doc!!)}:$ex" else if (opened) null else if (lab.shown) "lab" else if (mine.shown) "mine" else null
+    }
+
+    /** 回到 [at] 記的；還開著就不動 */
+    fun restore(s: String) {
+        if (s == at()) return
+        when {
+            s == "lab" -> lab.open()
+            s == "mine" -> mine.open()
+            s.startsWith("ex:") -> s.split(":", limit = 3).let { (_, file, id) -> open(id, file.toIntOrNull() ?: -1) }
+        }
+    }
+
+    /** 從全圖點去 LLM 頁的課看完回來：做完幾課可能變了 */
+    fun fromLlm() { mapDay = null; act.goTab(TAB) }
 
     /** 十二站沒開著檔就退那一頁；外螢幕看著動手題的波形就回題目。回清單；還在下載別步的作廢（Rust 會回 stale），「下載、打開中…」也收掉 */
     fun back() {
         mapDay = null // 看過一課，下一課可能換了
-        if (!opened) return journey.back()
+        if (!opened) return if (lab.shown) lab.back() else if (mine.shown) mine.back() else journey.back()
         busy = null; playing = 0
         if (leaf != "" && drill == null) { leaf = ""; act.render(); act.syncBack(); return }
         if (drill != null && labWave && !two) { labWave = false; act.render(); return }
         if (sweep != null && drill == null) return got(NativeNook.chipDo("sweep-off", 0.0, 0.0))
         if (writing != null && drill == null) return got(NativeNook.chipDo("write-off", 0.0, 0.0))
-        fromSch?.let { return open(it, CIRCUIT) }
+        fromSch?.let { (ex, file) -> return open(ex, file) }
+        // 進了子模組：先回上一層
+        doc?.optJSONArray("crumbs")?.length()?.takeIf { it > 1 }?.let { return got(NativeNook.chipDo("sch-crumb", it - 2.0, 0.0)) }
         val s = NativeNook.chipDo("close", 0.0, 0.0)
         journey.sync()
         got(s)
@@ -183,7 +213,7 @@ internal class Chip(private val act: NookActivity) {
     /** 背景回來的：人在別頁就不畫（回來時會畫新的），按著說話、在打字時不打斷 */
     private fun drawNow() { if (act.tab == TAB) act.refresh() }
 
-    fun page(): View = if (opened) docView() else if (journey.shown) journey.page() else list()
+    fun page(): View = if (opened) docView() else if (lab.shown) lab.page() else if (mine.shown) mine.page() else if (journey.shown) journey.page() else list()
 
     // ---- 範例清單 ----
 
@@ -251,7 +281,7 @@ internal class Chip(private val act: NookActivity) {
 
     /** 開全圖的一課：開在它自己的頁。[at] 是從哪裡點的（卡片上、那一課），「打開中」寫在那裡；[again] 直接到要再考的題 */
     private fun go(key: String, at: String = "$MAP/$key", again: Boolean = false) {
-        station = null
+        station = null; journey.forget()
         when (JSONObject(NativeNook.chipMapGo(key)).optString("go")) {
             "example" -> open(0, at) { if (again) NativeNook.chipAgain(key) else NativeNook.chipOpen(key, -1) }
             "station" -> {
@@ -272,11 +302,13 @@ internal class Chip(private val act: NookActivity) {
         val say = (station ?: busy?.takeIf { it != "讀取中…" })?.takeIf { tapped?.startsWith(MAP) == true }?.let { placed = true; opening(it) }
         val top = "$MAP-top"
         val card = course.card(m, "接著學", map, { go(it, top) }, { d -> go(d.optString("lesson"), top, true) }, say?.takeIf { tapped == top }) { mapDay = null; act.render() }
-        return act.narrow(course.folded(m, card, say?.takeIf { tapped != top }?.let { tapped!!.substringAfter('/') to it }) { go(it) })
+        // 兩個入口緊跟在最上面那張卡底下（同電腦版）：放在課表後面要捲過幾十課
+        val head = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; addView(card); lab.door()?.let(::addView); mine.door()?.let(::addView) }
+        return act.narrow(course.folded(m, head, say?.takeIf { tapped != top }?.let { tapped!!.substringAfter('/') to it }) { go(it) })
     }
 
     /** 照順序學每個做到哪：跟清單分開拿，清單不用等它 */
-    private fun mine() {
+    private fun mineTick() {
         val today = LocalDate.now(ZoneId.of("Asia/Taipei"))
         if (mineDay == today || !act.signedIn || (list?.optJSONArray("path")?.length() ?: 0) == 0) return
         mineDay = today
@@ -316,7 +348,7 @@ internal class Chip(private val act: NookActivity) {
 
     private fun list(): View {
         if (list == null && note == null && busy == null) load()
-        mine(); mapTick()
+        mineTick(); mapTick()
         val box0 = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(24)) }
         val head = act.topBar(act.title("晶片"), act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { journey.load(); load() })
         box0.addView(act.searchField(box), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(8)) })
@@ -505,7 +537,7 @@ internal class Chip(private val act: NookActivity) {
                 if (j.has("error")) {
                     // 開著別步、或清單在就留在畫面上（下一次點開或返回時收掉），toast 幾秒就不見了；清單還沒拿到的照舊去拿
                     val why = "打不開：" + j.optString("error")
-                    if (opened || list != null || journey.shown) busy = why else act.toast(why)
+                    if (opened || list != null || journey.shown || mine.shown) busy = why else act.toast(why)
                     act.render(); return@post
                 }
                 doc = j; playing = 0; labWave = false; leaf = ""
@@ -540,7 +572,7 @@ internal class Chip(private val act: NookActivity) {
         val whole = drill == null && sweep == null && writing == null && leaf == "" && d.optString("kind") == "src"
         val root = if (whole) LinearLayout(act).apply { orientation = LinearLayout.VERTICAL } else page
         root.addView(act.topBar(
-            act.iconButton(R.drawable.ic_chevron_left, "回範例", col(R.color.fg)) { back() },
+            act.iconButton(R.drawable.ic_chevron_left, if (d.isNull("example") && mine.shown) "返回" else "回範例", col(R.color.fg)) { back() },
             act.title(str(d, "title") ?: d.optString("file"), true),
             // 在全圖上的課：接著下一課，不用回去找
             *listOfNotNull(str(d, "example")?.let { JSONObject(NativeNook.chipMapGo(it)).optJSONObject("after") }?.let { n ->
@@ -553,8 +585,7 @@ internal class Chip(private val act: NookActivity) {
         val beside = d.optJSONArray("beside")?.let { b -> (0 until b.length()).map(b::getJSONObject) }.orEmpty()
         val same = beside.map { it.optInt("file") }
         if (ex != null) d.optJSONArray("steps")?.let { st ->
-            val cur = if (d.optString("file") == NETLIST) CIRCUIT
-                else (0 until (fs?.length() ?: 0)).firstOrNull { fs!!.getJSONObject(it).optString("name") == d.optString("file") } ?: -1
+            val cur = fileAt(d)
             val leaves = d.optJSONArray("leaves")?.let { l -> (0 until l.length()).map(l::getJSONObject) }.orEmpty().map { l ->
                 val key = l.optString("key")
                 act.chip(l.optString("name"), leaf == key && drill == null) { if (leaf != key || drill != null) { if (drill != null) labDo("lab-off"); leaf = key; act.render(); act.syncBack() } }
@@ -584,6 +615,7 @@ internal class Chip(private val act: NookActivity) {
             })
         }
         if (plain) deepLine(d)?.let { root.addView(it.apply { setPadding(dp(16), 0, dp(16), 0) }) }
+        if (plain) str(d, "made")?.let { root.addView(text(it, 13f, col(R.color.muted)).apply { setPadding(dp(16), 0, dp(16), dp(4)) }) }
         // 出處：來源 · 作者 · 授權；有原網址就點了用瀏覽器開
         if (plain) d.optJSONObject("credit")?.let { c ->
             val url = str(c, "url")
@@ -830,15 +862,12 @@ internal class Chip(private val act: NookActivity) {
     /** 開著的自己寫（nook-jni chip/write.rs，跟電腦版同一套）；這個範例沒有、沒開著是 null */
     private val writing get() = doc?.optJSONObject("write")?.takeIf { it.optBoolean("on") }
     /** 框：重排畫面時搬過去，打的字和游標不掉；換了範例才換新的 */
-    private var writeEdit: EditText? = null
-    private var writeRow: View? = null
-    private var gutter: TextView? = null
+    private var writeRow: CodeBox? = null
     private var writeEx: String? = null
     /** 送出鈕、結果那塊：跑完、打字時只換這塊 */
     private var writeOut: LinearLayout? = null
     private var writeWas = ""
     private var writeFlags = ""
-    private var writeLines = 0
     private var waving = false
     /** 正在一步一步叫 chipWrite 的那趟；0 是沒有 */
     private var writePumping = 0
@@ -884,83 +913,29 @@ internal class Chip(private val act: NookActivity) {
         })
     }
 
-    /** 行號＋等寬字的框：不自動校正、不自動大寫、不換行（行號才對得上） */
+    /** 這一題的框：重排畫面時搬過去 */
     private fun writeBox(w: JSONObject): View {
         val ex = str(doc!!, "example")
-        writeRow?.takeIf { writeEx == ex && writeEdit != null }?.let { return it }
-        val nums = text("", 13f, col(R.color.muted)).apply {
-            typeface = Typeface.MONOSPACE; gravity = Gravity.END; setPadding(dp(8), dp(10), dp(6), dp(10))
-            // 行高寫死：有中文註解的那行不會比較高，行號才對得上
-            // （光寫 lineHeight 不夠：中文換字型的那行系統會自己加高，要關掉）
-            lineHeight = dp(21); isFallbackLineSpacing = false
-        }
-        val edit = EditText(act).apply {
-            typeface = Typeface.MONOSPACE; textSize = 13f; setTextColor(col(R.color.fg)); lineHeight = dp(21); isFallbackLineSpacing = false
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            // 不折行、外面包左右捲（下面）：EditText 自己左右捲只跟著游標，手指拖不動，長行後半看不到
-            setHorizontallyScrolling(false)
-            gravity = Gravity.TOP or Gravity.START; minLines = 12
-            background = null; setPadding(dp(4), dp(10), dp(10), dp(10))
-            contentDescription = "Verilog 程式"
-            setText(w.optString("code"))
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
-                override fun afterTextChanged(e: Editable?) = writeTyped(e?.toString() ?: "")
-            })
-        }
-        writeEdit = edit; gutter = nums; writeEx = ex; writeLines = 0
-        val row = LinearLayout(act).apply {
-            background = act.round(8, tone("panel")).apply { setStroke(dp(1), col(R.color.line)) }
-            addView(nums, LinearLayout.LayoutParams(WRAP_CONTENT, MATCH_PARENT))
-            addView(HorizontalScrollView(act).apply {
-                isFillViewport = true; isHorizontalScrollBarEnabled = false
-                addView(edit, android.widget.FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
-            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        }
-        writeRow = row
-        numbers(edit.text, w.optJSONArray("marks"))
-        return row
+        writeRow?.takeIf { writeEx == ex }?.let { return it.view }
+        val box = CodeBox(act, w.optString("code"), ::writeTyped)
+        writeRow = box; writeEx = ex
+        box.numbers(w.optJSONArray("marks"))
+        return box.view
     }
 
     private fun tone(k: String) = act.tone(k)
 
-    /** 行號（編不過的那幾行標紅）、框裡那幾行墊紅 */
-    private fun numbers(e: Editable, marks: JSONArray?) {
-        val bad = (0 until (marks?.length() ?: 0)).map { marks!!.optInt(it) }.toSet()
-        val n = e.count { it == '\n' } + 1
-        val warn = col(R.color.warn)
-        gutter?.text = SpannableStringBuilder().apply {
-            for (i in 1..n) {
-                val at = length
-                append(i.toString()); if (i < n) append('\n')
-                if (i in bad) { setSpan(ForegroundColorSpan(warn), at, at + i.toString().length, 0); setSpan(StyleSpan(Typeface.BOLD), at, at + i.toString().length, 0) }
-            }
-        }
-        writeLines = n
-        e.getSpans(0, e.length, BackgroundColorSpan::class.java).forEach(e::removeSpan)
-        if (bad.isEmpty()) return
-        var (line, start) = 1 to 0
-        for (i in 0..e.length) {
-            if (i == e.length || e[i] == '\n') {
-                if (line in bad) e.setSpan(BackgroundColorSpan((warn and 0xFFFFFF) or 0x38000000), start, i, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                line++; start = i + 1
-            }
-        }
-    }
-
     /** 打了字：給 Rust 記下、存在這台；行數變了換行號，「重來」、舊結果那句變了才重排結果那塊 */
     private fun writeTyped(s: String) {
         val j = JSONObject(NativeNook.chipWriteCode(s))
-        val e = writeEdit?.text ?: return
+        val box = writeRow ?: return
         val n = s.count { it == '\n' } + 1
         val flags = "${j.optBoolean("moved")} ${j.optBoolean("stale")} ${j.optString("say")}"
-        if (flags == writeFlags && n == writeLines) return
+        if (flags == writeFlags && n == box.lines) return
         writeFlags = flags
         doc = JSONObject(NativeNook.chipView())
         val w = writing ?: return
-        numbers(e, w.optJSONArray("marks"))
+        box.numbers(w.optJSONArray("marks"))
         fillWrite(w)
     }
 
@@ -968,9 +943,9 @@ internal class Chip(private val act: NookActivity) {
         doc = JSONObject(NativeNook.chipDo(what, 0.0, 0.0))
         if (what == "write-stop") writePumping = 0
         val w = writing ?: return act.render()
-        if (what == "write-reset") writeEdit?.setText(w.optString("code"))
-        if (what == "write-send") writeEdit?.let { act.getSystemService(android.view.inputmethod.InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0) }
-        writeEdit?.text?.let { numbers(it, w.optJSONArray("marks")) }
+        if (what == "write-reset") writeRow?.edit?.setText(w.optString("code"))
+        if (what == "write-send") writeRow?.hideKeys()
+        writeRow?.numbers(w.optJSONArray("marks"))
         fillWrite(w)
     }
 
@@ -1043,7 +1018,7 @@ internal class Chip(private val act: NookActivity) {
                 doc = JSONObject(NativeNook.chipView())
                 val w = writing ?: return@post drawNow()
                 if (writeOut?.isAttachedToWindow != true) return@post drawNow()
-                writeEdit?.text?.let { numbers(it, w.optJSONArray("marks")) }
+                writeRow?.numbers(w.optJSONArray("marks"))
                 fillWrite(w)
             }
         }
@@ -1512,13 +1487,19 @@ internal class Chip(private val act: NookActivity) {
     /** 點了東西：圖下面的說明換成「看第 N 行」「問 Natasha」（同一塊、一樣高，圖不會跳） */
     private var schAct: View? = null
     private var schHint: View? = null
+    /** 「進去看」「再往回看」 */
+    private var schGo: TextView? = null
+    private var schAsk: View? = null
+    /** 圖上面：走到哪一層、這張只有一段時說明和「換一個點」 */
+    private var schTop: LinearLayout? = null
+    private var schAt = ""
 
     private fun schView(): View {
         val bar = LinearLayout(act).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), 0, dp(8), 0); minimumHeight = dp(48) }
         schInfo = text("", 13f, col(R.color.fg)).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }
         bar.addView(schInfo, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         schSrc = act.soft("") {
-            val ex = doc?.let { str(it, "example") }
+            val ex = doc?.let { d -> str(d, "example")?.let { it to fileAt(d) } }
             doc?.optJSONObject("src")?.let { s -> openAt(s.optString("design"), s.optString("file"), s.optInt("line"), null, null) }
             fromSch = ex
         }
@@ -1526,8 +1507,9 @@ internal class Chip(private val act: NookActivity) {
         val img = SchImg().also { sch = it }
         val go = LinearLayout(act).apply {
             gravity = Gravity.CENTER_VERTICAL or Gravity.END; setPadding(dp(16), 0, dp(8), 0)
+            addView(act.soft("") { got(NativeNook.chipDo("sch-go", 0.0, 0.0)) }.also { schGo = it }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = dp(8) })
             addView(schSrc)
-            addView(act.soft("問 Natasha") { doc?.let { str(it, "ask") }?.let { act.natGo(); act.natAsk(it) } }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
+            addView(act.soft("問 Natasha") { doc?.let { str(it, "ask") }?.let { act.natGo(); act.natAsk(it) } }.also { schAsk = it }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
         }
         val hint = text("兩指放大、拖曳移動・點元件看它是什麼、寫在哪一行（圖太小先放大）・點導線看整條接到哪", 12f, col(R.color.muted)).apply {
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(16), dp(4), dp(16), dp(4)); maxLines = 2
@@ -1536,9 +1518,12 @@ internal class Chip(private val act: NookActivity) {
         val foot = FrameLayout(act).apply {
             addView(hint, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)); addView(go, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
+        schTop = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(16), 0) }
+        schAt = ""
         fillSch()
         return LinearLayout(act).apply {
             orientation = LinearLayout.VERTICAL
+            addView(schTop)
             addView(bar)
             addView(img, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(foot, LinearLayout.LayoutParams(MATCH_PARENT, dp(56)))
@@ -1548,7 +1533,11 @@ internal class Chip(private val act: NookActivity) {
     private fun fillSch() {
         val d = doc ?: return
         schInfo?.text = d.optString("info")
-        val on = str(d, "ask") != null
+        fillSchTop(d)
+        val go = str(d, "go")
+        schGo?.apply { visibility = if (go == null) View.GONE else View.VISIBLE; text = go }
+        schAsk?.visibility = if (str(d, "ask") == null) View.GONE else View.VISIBLE
+        val on = str(d, "ask") != null || go != null
         schAct?.visibility = if (on) View.VISIBLE else View.GONE
         schHint?.visibility = if (on) View.INVISIBLE else View.VISIBLE
         val s = d.optJSONObject("src")
@@ -1557,6 +1546,54 @@ internal class Chip(private val act: NookActivity) {
             if (s != null) text = "看第 ${s.optInt("line")} 行"
             contentDescription = s?.let { "看 ${it.optString("file")} 第 ${it.optInt("line")} 行" }
         }
+    }
+
+    /** 走到哪一層：「top › cpu」點了回去；只有一段的寫是從哪裡往回看，可以換 */
+    private fun fillSchTop(d: JSONObject) {
+        val box = schTop ?: return
+        val at = d.optJSONArray("crumbs") ?: JSONArray()
+        val layer = str(d, "layer")
+        // 拖、縮放時每一格都會來：沒換層就不重排
+        if (schAt == "$at$layer") return
+        schAt = "$at$layer"
+        box.removeAllViews()
+        val n = at.length()
+        if (n > 1) box.addView(act.sideRow((0 until n).map { i ->
+            act.chip((if (i > 0) "› " else "") + at.optString(i), i == n - 1) { if (i < n - 1) got(NativeNook.chipDo("sch-crumb", i.toDouble(), 0.0)) }
+        }, 0))
+        if (layer != null) box.addView(LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(text(layer, 13f, col(R.color.muted)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(act.soft("換一個點") { pickPoint() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
+        })
+    }
+
+    /** 從哪個輸出或暫存器往回看：打字找、點了換 */
+    private fun pickPoint() {
+        val j = JSONObject(NativeNook.chipDo("sch-points", 0.0, 0.0))
+        val all = j.optJSONArray("list") ?: return
+        val names = (0 until all.length()).map { all.getJSONObject(it).let { p -> p.optString("label") + if (p.optBoolean("register")) "　暫存器" else "　輸出" } }
+        var hits = names.indices.toList()
+        val rows = android.widget.ArrayAdapter<String>(act, android.R.layout.simple_list_item_1, ArrayList(names))
+        val find = android.widget.EditText(act).apply {
+            hint = "找名字"; isSingleLine = true; textSize = 16f
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    hits = names.indices.filter { names[it].contains(s.toString().trim(), true) }
+                    rows.clear(); rows.addAll(hits.map(names::get))
+                }
+            })
+        }
+        val list = android.widget.ListView(act).apply { adapter = rows }
+        val box = LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(16), 0)
+            addView(find)
+            addView(list, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        }
+        val dlg = android.app.AlertDialog.Builder(act).setTitle("從哪裡往回看").setView(box).setNegativeButton("取消", null).show()
+        list.setOnItemClickListener { _, _, i, _ -> dlg.dismiss(); hits.getOrNull(i)?.let { got(NativeNook.chipDo("sch-from", it.toDouble(), 0.0)) } }
     }
 
     @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
@@ -1877,6 +1914,7 @@ internal class Chip(private val act: NookActivity) {
         const val TAB = 7
         /** 從十二站開動手題（tapped） */
         private const val LABS = "labs"
+        private const val MINE = "mine"
         /** 晶片全圖等多久、從哪裡點的 */
         private const val MAP = "chip-map"
         const val OPEN_NOTE = "下載、打開中…"

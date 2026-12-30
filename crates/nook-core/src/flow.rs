@@ -273,7 +273,7 @@ impl Stages {
     }
 
     /// 停在哪、為什麼；走完是 None
-    fn stopped(&self) -> Option<String> {
+    pub(crate) fn stopped(&self) -> Option<String> {
         let at = step_name(self.stopped_at.as_deref()?);
         let full = |s: &Option<String>| {
             let s = eda::src_text(s.as_deref()?.trim());
@@ -464,7 +464,8 @@ fn fill(v: &mut View, key: &str, now: &Stages, was: Option<&Stages>) {
                 v.notes.push(format!("用到的元件：{}", used.join("、")));
             }
             v.notes.push(
-                "名字最後的數字是推力，越大推得越快、也越佔地方。dfxtp 是正反器，計數器有 4 個位元就有 4 顆".into(),
+                "名字最後的數字是推力，越大推得越快、也越佔地方。dfxtp 是正反器，記一個位元用一顆"
+                    .into(),
             );
         }
         "timing" => {
@@ -581,6 +582,37 @@ fn fill(v: &mut View, key: &str, now: &Stages, was: Option<&Stages>) {
     }
 }
 
+/// 自己的晶片（#1452）：一次的結果照站拆開，沒有數字的站不列；`(代號, 名字, 內容)`
+pub fn parts(now: &Stages, layout: bool) -> Vec<(&'static str, &'static str, View)> {
+    let all: &[_] = match layout {
+        true => &[
+            ("floorplan", "版面"),
+            ("place", "擺位"),
+            ("cts", "時脈樹"),
+            ("route", "繞線"),
+            ("timing", "時序"),
+            ("signoff", "簽核"),
+        ],
+        false => &[("synth", "合成")],
+    };
+    (all.iter())
+        .map(|&(key, name)| {
+            let mut v = View::default();
+            fill(&mut v, key, now, None);
+            (key, name, v)
+        })
+        .filter(|x| !x.2.rows.is_empty())
+        .collect()
+}
+
+/// 這一站的版圖檔名；沒走到就沒有
+pub fn shape_of<'a>(now: &'a Stages, key: &str) -> Option<&'a str> {
+    match key {
+        "synth" | "timing" => None,
+        _ => now.gds(ids(key)),
+    }
+}
+
 /// 轉了旋鈕，該看哪裡：照兩次真的結果說
 fn tips(now: &Stages, was: &Stages) -> Vec<String> {
     let (Some(a), Some(b)) = (now.knobs, was.knobs) else {
@@ -625,10 +657,10 @@ fn coded(line: &str) -> bool {
 
 /// 在跑的那次讀到哪
 #[derive(Debug, Clone, Default, PartialEq)]
-struct Live {
-    id: String,
+pub(crate) struct Live {
+    pub(crate) id: String,
     /// 下次 since 帶這個
-    len: usize,
+    pub(crate) len: usize,
     /// 最後一行還沒印完的
     rest: String,
     /// 做到 [`STEPS`] 的第幾站
@@ -639,8 +671,20 @@ struct Live {
 }
 
 impl Live {
+    pub(crate) fn of(id: &str) -> Live {
+        Live {
+            id: id.into(),
+            ..Live::default()
+        }
+    }
+
+    /// 做到哪一站
+    pub(crate) fn step(&self) -> &'static str {
+        STEPS[self.at].1
+    }
+
     /// log 又來一段。工具每一步先印 `Running '步驟' at`；前一站的最後一步過了，下一步就是下一站
-    fn read(&mut self, r: &Run) {
+    pub(crate) fn read(&mut self, r: &Run) {
         let got = r.log_tail.as_deref().unwrap_or_default();
         if r.log_reset {
             self.rest.clear();

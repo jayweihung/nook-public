@@ -79,7 +79,7 @@ internal class LlmMath(private val act: NookActivity) {
             val ks = objs(p.optJSONArray("knobs"))
             // 旋鈕換了一批（例如按了「旋轉」才有角度）才重建；正在拖的那支不能被換掉
             val now = ks.joinToString("|") { it.optString("t") + it.optString("key") }
-            if (now != shape) { shape = now; knobs.removeAllViews(); puts = ks.map { k -> knob(k, knobs, got) } }
+            if (now != shape) { shape = now; knobs.removeAllViews(); puts = ks.map { k -> knob(k, knobs, ::set, got) } }
             ks.forEachIndexed { n, k -> puts[n](k) }
             say(lines, objs(p.optJSONArray("lines")))
             pic.contentDescription = objs(p.optJSONArray("lines")).joinToString("，") { it.optString("label") + " " + it.optString("value") }
@@ -89,7 +89,7 @@ internal class LlmMath(private val act: NookActivity) {
     }
 
     /** 數字：名字在左、值在右；行數一樣就只換字 */
-    private fun say(box: LinearLayout, all: List<JSONObject>) {
+    internal fun say(box: LinearLayout, all: List<JSONObject>) {
         if (box.childCount != all.size) {
             box.removeAllViews()
             all.forEach { _ ->
@@ -112,8 +112,8 @@ internal class LlmMath(private val act: NookActivity) {
 
     private fun set(key: String, x: Double) = JSONObject(NativeNook.mathDo("set", key, 0, 0.0, x, 0.0))
 
-    /** 一支旋鈕；回的是換新值的那支 */
-    private fun knob(k: JSONObject, box: LinearLayout, got: (JSONObject) -> Unit): (JSONObject) -> Unit {
+    /** 一支旋鈕（實驗桌也用）：[set] 送出去、[got] 收新樣子；回的是換新值的那支。滑桿有 fine 的兩邊多 −＋，一格一格走 */
+    internal fun knob(k: JSONObject, box: LinearLayout, set: (String, Double) -> JSONObject, got: (JSONObject) -> Unit): (JSONObject) -> Unit {
         val key = k.optString("key"); val label = k.optString("label")
         when (k.optString("t")) {
             "slide" -> {
@@ -134,12 +134,19 @@ internal class LlmMath(private val act: NookActivity) {
                         override fun onStopTrackingTouch(b: SeekBar) { held = false }
                     })
                 }
-                box.put(bar)
+                val less = act.iconButton(R.drawable.ic_minus, "$label 小一格") { got(set(key, lo + (bar.progress - 1) * step)) }
+                val more = act.iconButton(R.drawable.ic_plus, "$label 大一格") { got(set(key, lo + (bar.progress + 1) * step)) }
+                if (k.optBoolean("fine")) box.put(LinearLayout(act).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(less); addView(bar, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(more)
+                }) else box.put(bar)
                 return { j ->
                     name.text = j.optString("label"); bar.contentDescription = name.text
                     value.text = j.optString("text"); bar.stateDescription = value.text
                     bar.max = maxOf(1, j.optInt("last"))
                     if (!held && bar.progress != j.optInt("at")) bar.progress = j.optInt("at")
+                    less.isEnabled = bar.progress > 0; more.isEnabled = bar.progress < bar.max
+                    less.alpha = if (less.isEnabled) 1f else .38f; more.alpha = if (more.isEnabled) 1f else .38f
                 }
             }
             "pick" -> {

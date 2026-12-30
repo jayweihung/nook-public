@@ -28,6 +28,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
 /**
@@ -136,6 +137,9 @@ internal class Journey(
             ready?.let { ready = null; it() }
         }
     }
+
+    /** 換去開別的課：等著開的那一站不開了 */
+    fun forget() { ready = null }
 
     /** 從全圖開一站：[at] 問是第幾站（null 是還沒讀到），沒讀到先讀一次；還是沒有就把原因給 [fail] */
     fun openStation(at: () -> Int?, fail: (String) -> Unit) {
@@ -491,8 +495,8 @@ internal class Journey(
         strs("tip").forEach { line(it, 15f, R.color.fg, 8) }
         line(str(f, "here"), 14f, R.color.muted, 8)
         val rows = objs(f.optJSONArray("rows"))
-        if (rows.isNotEmpty()) put(table(rows, was != null), 10, MATCH_PARENT)
-        str(f, "pic")?.let { put(Picture(it), 12, MATCH_PARENT) }
+        if (rows.isNotEmpty()) put(act.flowTable(rows, was != null), 10, MATCH_PARENT)
+        str(f, "pic")?.let { put(picture(it), 12, MATCH_PARENT) }
         strs("notes").forEach { line(it, 14f, R.color.muted, 10) }
         val shapes = objs(f.optJSONArray("shapes")).mapIndexed { i, s -> act.soft(s.optString("label")) { layout(i) } }
         if (shapes.isNotEmpty()) put(act.sideRow(shapes, 0, 6), 8, MATCH_PARENT)
@@ -503,25 +507,7 @@ internal class Journey(
         }?.also { put(it, 6, MATCH_PARENT); it.show() }
         str(f, "layout")?.let { t ->
             line(t, 13f, R.color.muted, 8)
-            put(Picture("layout").apply { contentDescription = t }, 4, MATCH_PARENT)
-        }
-    }
-
-    /** 這次、之前、差多少 */
-    private fun table(rows: List<JSONObject>, two: Boolean): View = LinearLayout(act).apply {
-        orientation = LinearLayout.VERTICAL
-        fun row(name: String, cells: List<Pair<String, Int>>, size: Float, bold: Boolean) = addView(LinearLayout(act).apply {
-            gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(6), 0, dp(6))
-            addView(text(name, size, col(if (bold) R.color.fg else R.color.muted)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            cells.forEachIndexed { i, (s, c) ->
-                addView(text(s, size, col(c), bold && i == 0).apply { gravity = Gravity.END }, LinearLayout.LayoutParams(dp(if (i == 2) 60 else 84), WRAP_CONTENT))
-            }
-        })
-        if (two) row("", listOf("這次", "之前", "差").map { it to R.color.muted }, 13f, false)
-        rows.forEach { r ->
-            addView(View(act).apply { setBackgroundColor(act.tone("sel")) }, LinearLayout.LayoutParams(MATCH_PARENT, 1))
-            val old = if (two) listOf((str(r, "was") ?: "") to R.color.muted, (str(r, "diff") ?: "") to R.color.fg) else listOf()
-            row(r.optString("name"), listOf(r.optString("now") to R.color.fg) + old, 14f, true)
+            put(picture("layout").apply { contentDescription = t }, 4, MATCH_PARENT)
         }
     }
 
@@ -532,7 +518,7 @@ internal class Journey(
         orientation = LinearLayout.VERTICAL
         val kind = g0.optString("kind")
         addView(text(g0.optString("how"), 14f, col(R.color.muted)).apply { setPadding(0, 0, 0, dp(8)) })
-        val pic = Picture(kind)
+        val pic = picture(kind)
         val now = text("", 15f, col(R.color.fg))
         val keys = LinearLayout(act)
         fun fill(g: JSONObject) {
@@ -558,41 +544,7 @@ internal class Journey(
         addView(keys); addView(now)
     }
 
-    /** Rust 畫的圖：寬是整欄、高照圖；擺元件那張點了把座標（dp）傳回去 */
-    @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
-    private inner class Picture(private val kind: String) : ImageView(act) {
-        var onTap: ((Double, Double, Double) -> Unit)? = null
-        private var asks = 0
-
-        init {
-            adjustViewBounds = true; minimumHeight = dp(120)
-            setBackgroundColor(Chip.BG)
-            contentDescription = when (kind) { "path" -> "最慢的一條路"; "clock" -> "時脈樹"; "jam" -> "擁擠圖"; "layout" -> "版圖"; else -> "找路的圖" }
-            last[kind]?.let { setImageBitmap(it) }
-            val d = act.resources.displayMetrics.density.toDouble()
-            val tap = GestureDetector(act, object : GestureDetector.SimpleOnGestureListener() {
-                override fun onDown(e: MotionEvent) = true
-                override fun onSingleTapUp(e: MotionEvent): Boolean { onTap?.invoke(e.x / d, e.y / d, width / d); return true }
-            })
-            if (kind == "place") setOnTouchListener { _, e -> tap.onTouchEvent(e) }
-        }
-
-        fun redraw() {
-            if (width <= 0) return
-            val d = act.resources.displayMetrics.density.toDouble()
-            val (e, n, w) = Triple(epoch, ++asks, width / d)
-            draw.execute {
-                if (n != asks) return@execute
-                val b = NativeNook.journeyPicture(kind, w, d)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) } ?: return@execute
-                act.ui.post { if (e == epoch && n == asks && !act.isDestroyed) { last[kind] = b; setImageBitmap(b); if (kind == "layout") show() } }
-            }
-        }
-
-        override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
-            super.onSizeChanged(w, h, ow, oh)
-            if (w != ow) post { redraw() }
-        }
-    }
+    private fun picture(kind: String) = FlowPic(act, kind, last, draw, { epoch }, NativeNook::journeyPicture) { if (kind == "layout") it.show() }
 
     companion object {
         /** 晶片頁的十二站、LLM 頁的六站 */
@@ -600,5 +552,64 @@ internal class Journey(
         val LLM = Line("llm-from-scratch", "LLM 學習路", Llm.TAB, "回 LLM", "llm-journey")
         /** 讀一輪多久算久（同 act.say） */
         private const val SLOW = 8000L
+    }
+}
+
+/** 這次、之前、差多少 */
+internal fun NookActivity.flowTable(rows: List<JSONObject>, two: Boolean): View = LinearLayout(this).apply {
+    val act = this@flowTable
+    fun str(o: JSONObject, k: String) = if (o.isNull(k)) null else o.optString(k)
+    orientation = LinearLayout.VERTICAL
+    fun row(name: String, cells: List<Pair<String, Int>>, size: Float, bold: Boolean) = addView(LinearLayout(act).apply {
+        gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(6), 0, dp(6))
+        addView(act.text(name, size, act.col(if (bold) R.color.fg else R.color.muted)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        cells.forEachIndexed { i, (s, c) ->
+            addView(act.text(s, size, act.col(c), bold && i == 0).apply { gravity = Gravity.END }, LinearLayout.LayoutParams(dp(if (i == 2) 60 else 84), WRAP_CONTENT))
+        }
+    })
+    if (two) row("", listOf("這次", "之前", "差").map { it to R.color.muted }, 13f, false)
+    rows.forEach { r ->
+        addView(View(act).apply { setBackgroundColor(act.tone("sel")) }, LinearLayout.LayoutParams(MATCH_PARENT, 1))
+        val old = if (two) listOf((str(r, "was") ?: "") to R.color.muted, (str(r, "diff") ?: "") to R.color.fg) else listOf()
+        row(r.optString("name"), listOf(r.optString("now") to R.color.fg) + old, 14f, true)
+    }
+}
+
+/** 後段流程的圖（Rust 畫）：寬是整欄、高照圖；擺元件那張點了把座標（dp）傳回去。[last] 是上次畫好的，重排時先放著 */
+@SuppressLint("ViewConstructor", "ClickableViewAccessibility")
+internal class FlowPic(
+    private val act: NookActivity, private val kind: String, private val last: MutableMap<String, Bitmap>, private val draw: Executor,
+    private val epoch: () -> Int, private val get: (String, Double, Double) -> ByteArray?, private val done: (View) -> Unit,
+) : ImageView(act) {
+    var onTap: ((Double, Double, Double) -> Unit)? = null
+    private var asks = 0
+
+    init {
+        adjustViewBounds = true; minimumHeight = act.dp(120)
+        setBackgroundColor(Chip.BG)
+        contentDescription = when (kind) { "path" -> "最慢的一條路"; "clock" -> "時脈樹"; "jam" -> "擁擠圖"; "layout" -> "版圖"; else -> "找路的圖" }
+        last[kind]?.let { setImageBitmap(it) }
+        val d = act.resources.displayMetrics.density.toDouble()
+        val tap = GestureDetector(act, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+            override fun onSingleTapUp(e: MotionEvent): Boolean { onTap?.invoke(e.x / d, e.y / d, width / d); return true }
+        })
+        if (kind == "place") setOnTouchListener { _, e -> tap.onTouchEvent(e) }
+    }
+
+    fun redraw() {
+        if (width <= 0) return
+        val d = act.resources.displayMetrics.density.toDouble()
+        val (e, n, w) = Triple(epoch(), ++asks, width / d)
+        draw.execute {
+            if (n != asks) return@execute
+            val b = get(kind, w, d)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) } ?: return@execute
+            act.ui.post { if (e == epoch() && n == asks && !act.isDestroyed) { last[kind] = b; setImageBitmap(b); done(this) } }
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+        super.onSizeChanged(w, h, ow, oh)
+        if (w != ow) post { redraw() }
     }
 }

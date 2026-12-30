@@ -2,6 +2,7 @@
 //! 電壓、每個元件的電流由後端給（`run.anim`）；這裡只做「照圖」的事：元件腳的電流在同一條網路的
 //! 線上怎麼分（樹狀的線只有一種分法），和點走到哪。電腦版、手機同一份。
 
+use crate::sch::around_words;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
@@ -212,7 +213,7 @@ impl Player {
             (b.x2, b.y2) = (b.x2.max(x + MARGIN), b.y2.max(y + MARGIN));
         }
         (anim.sound() && known).then(|| Self {
-            bounds: b,
+            bounds: around_words(&view.shapes, b),
             phase: vec![GAP / 3.0; segs.len()],
             vmax: (anim.nets.values().flatten()).fold(1e-9, |m, v| m.max(v.abs())),
             t: anim.t[0],
@@ -367,6 +368,23 @@ mod tests {
             }
         }
         panic!("沒有這段 {a:?} {b:?}")
+    }
+
+    // mutation：範圍不算字 → 往左寫的型號超出左緣，窄的畫面第一個字被切掉
+    #[test]
+    fn 範圍裝得下元件旁邊的型號() {
+        let two = "B 5 -2.5 -32.5 2.5 -27.5 {name=p}\nB 5 -2.5 27.5 2.5 32.5 {name=m}\n\
+            T {D1N4002} 15 -6 0 0 0.2 0.2 {}\n";
+        // 轉半圈：字從 x=-15 往左寫，7 個字約 47 寬
+        let sch = "v {xschem version=3.4.5 file_version=1.2}\n\
+            N 0 -100 0 -80 {lab=hi}\nN 0 -20 0 0 {lab=0}\n\
+            C {two.sym} 0 -50 2 0 {name=V1}\n\
+            T {很長很長很長很長的說明文字} -900 0 0 0 0.4 0.4 {}\n";
+        let v = SchView::parse(sch, |n| (n == "two.sym").then(|| two.to_owned())).unwrap();
+        let b = Player::new(&v, &anim()).unwrap().bounds();
+        assert!(b.x1 <= -61.0, "{}", b.x1);
+        // 外面的說明文字不算
+        assert!(b.x1 > -200.0, "{}", b.x1);
     }
 
     // mutation：腳的正負寫反、分岔後沒減掉、線沒在分岔點切開 → 這幾個數字不對

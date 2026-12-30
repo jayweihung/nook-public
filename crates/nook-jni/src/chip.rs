@@ -52,6 +52,7 @@ static STATE: Mutex<Chip> = Mutex::new(Chip {
     sweep: None,
     write: None,
     leaf: None,
+    own: None,
 });
 /// 開一次檔加 1：下載到一半又點了別的，回來時對不上就丟掉
 static ROUND: AtomicU64 = AtomicU64::new(0);
@@ -76,6 +77,8 @@ struct Chip {
     write: Option<write::Panel>,
     /// 停在「從原理推」「實際接」（蓋在這個檔的其他頁上面）
     leaf: Option<Leaf>,
+    /// 從「我的晶片」打開的那份：哪個檔、標題
+    own: Option<(PathBuf, String)>,
 }
 
 struct Doc {
@@ -182,6 +185,7 @@ pub(crate) fn forget() {
     g.sweep = None;
     g.write = None;
     g.doc = None;
+    g.own = None;
     g.sch = None;
     g.note = None;
 }
@@ -422,7 +426,7 @@ fn item_json(e: &Example) -> Value {
 /// file 是 files 的索引（給 chipOpen），電路圖要 Yosys 合成的是 [`CIRCUIT`]；沒有是 -1、why 寫原因。
 /// 手機沒有模擬，叫人去電腦版跑
 fn steps_json(e: &Example) -> Vec<Value> {
-    let steps = e.steps();
+    let steps = e.shown_steps();
     // 類比電路只有電路圖：其他四步本來就沒有，不列一排灰的
     let only = (steps.iter()).all(|s| s.file.is_some() == (s.key == "circuit"));
     (steps.into_iter())
@@ -459,7 +463,7 @@ fn kind_of(name: &str) -> &'static str {
         "src"
     } else if e == "gds" {
         "gds"
-    } else if matches!(e.as_str(), "sch" | "sym") || name == eda::NETLIST {
+    } else if matches!(e.as_str(), "sch" | "sym" | "spice") || eda::is_net(name) {
         "sch"
     } else {
         "other"
@@ -726,10 +730,32 @@ fn synth(api: &Client, ex: &Example, dir: &Path, round: u64) -> Result<PathBuf, 
     }
 }
 
+/// 從「我的晶片」打開一份結果（#1452）：`get` 去下載，不屬於哪個範例。下載的時候又點了別的就回 stale
+pub(crate) fn open_own(title: String, get: impl FnOnce() -> Result<PathBuf, String>) -> Value {
+    journey::drill_do("lab-off", 0.);
+    let round = ROUND.fetch_add(1, Ordering::SeqCst) + 1;
+    let path = match get() {
+        Ok(p) => p,
+        Err(e) => return unless_stale(round, fail(e)),
+    };
+    let body = load(&path, None);
+    {
+        let mut g = lock(&STATE);
+        if ROUND.load(Ordering::SeqCst) == round {
+            g.own = Some((path.clone(), title));
+        }
+    }
+    place_doc(None, path, body, round)
+}
+
 /// 讀好的檔放上畫面
 fn put(ex: Example, path: PathBuf, body: Result<Body, String>, round: u64) -> Value {
     let id = ex.id.clone();
     remember(ex);
+    place_doc(Some(id), path, body, round)
+}
+
+fn place_doc(ex: Option<String>, path: PathBuf, body: Result<Body, String>, round: u64) -> Value {
     let mut g = lock(&STATE);
     if ROUND.load(Ordering::SeqCst) != round {
         // 下載的時候又點了別的
@@ -750,11 +776,7 @@ fn put(ex: Example, path: PathBuf, body: Result<Body, String>, round: u64) -> Va
             {
                 g.sch = Some((path, s));
             }
-            g.doc = Some(Doc {
-                ex: Some(id),
-                path,
-                body,
-            });
+            g.doc = Some(Doc { ex, path, body });
             g.note = None;
             if let Some(p) = &mut g.sweep {
                 p.off();
@@ -945,7 +967,7 @@ pub(crate) fn seen(lines: Option<Range<usize>>, pick: Option<Range<usize>>) -> O
             (line, selection) = pick.and_then(|p| picked(&l, p)).unzip();
             Some(chip_text::source(&l, lines, max))
         }
-        Body::Sch(s) => Some(chip_text::schematic(&s.view, s.net, s.pick, max)),
+        Body::Sch(s) => Some(s.tell(max)),
         Body::Later(_) => match kind_of(&file) {
             "gds" => {
                 let l = Layout::open(&d.path).ok()?;
@@ -1006,10 +1028,12 @@ fn view_of(g: &mut Chip) -> Value {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let own = (g.own.as_ref()).filter(|(p, _)| d.ex.is_none() && *p == d.path);
+    let own = own.map(|(_, title)| title);
     let mut v = json!({
         "file": name.as_str(),
         "example": d.ex,
-        "title": ex.map(|e| e.title.clone()),
+        "title": ex.map(|e| &e.title).or(own),
         "story": ex.map(|e| e.story.clone()),
         "look_at": ex.map(|e| e.look_at.clone()),
         // 「講深一點」：Wiki 哪一頁、哪一節（沒說是 null）
@@ -1017,6 +1041,8 @@ fn view_of(g: &mut Chip) -> Value {
         // 有沒有「從原理推」「實際接」；內容用 chipLeaf 拿
         "leaves": ex.map_or(vec![], |e| e.leaves()).iter()
             .map(|l| json!({ "key": l.key(), "name": l.name() })).collect::<Vec<_>>(),
+        // 這個檔不是作者寫的那份：怎麼來的（#1462）
+        "made": ex.and_then(|e| e.note_of(&name)),
         // 出處（#854）：line 是「來源 · 作者 · 授權」，url 只有 https 的
         "credit": ex.map(|e| { let c = e.credit(); json!({ "line": c.line(), "url": c.url }) }),
         "files": ex.map(|e| e.files.iter().map(|f| json!({ "name": f.name, "kind": kind_of(&f.name) })).collect::<Vec<_>>()),
@@ -1309,8 +1335,18 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
         (doc.as_ref()).is_some_and(|d| (play.as_ref()).is_some_and(|x| x.on(&d.path).is_some()));
     let play = play.as_mut().filter(|_| on).map(|x| &mut x.p);
     if let Some(Body::Sch(s)) = doc.as_mut().map(|d| &mut d.body) {
-        s.act(what, a, b);
-        return view_of(&mut g);
+        let walked = s.walk(what, a);
+        let list = (what == "sch-points").then(|| s.points());
+        match walked {
+            None => s.act(what, a, b),
+            Some(Ok(())) => {}
+            Some(Err(why)) => g.note = Some(why),
+        }
+        let mut v = view_of(&mut g);
+        if let Some(l) = list {
+            v["list"] = l;
+        }
+        return v;
     }
     let Some(Body::Wave(o)) = doc.as_mut().map(|d| &mut d.body) else {
         return view_of(&mut g);
@@ -2213,6 +2249,7 @@ b11 c
             sweep: None,
             write: None,
             leaf: None,
+            own: None,
         };
         let v = view();
         assert_eq!((&v["labs"], &v["drill"]), (&json!(true), &Value::Null));
@@ -2293,11 +2330,12 @@ b11 c
             ..Default::default()
         };
         let v = steps_json(&e);
-        assert_eq!(v[0]["key"], "model");
-        assert_eq!(v[1]["file"], 0);
-        assert_eq!(v[2]["file"], -1);
-        assert_eq!(v[2]["why"], "在電腦版按跑模擬產生");
-        assert_eq!(v[4]["why"], "這個範例還沒有");
+        // 沒有 SystemC 模型、也沒寫原因：那行不列
+        assert_eq!(v[0]["key"], "rtl");
+        assert_eq!(v[0]["file"], 0);
+        assert_eq!(v[1]["file"], -1);
+        assert_eq!(v[1]["why"], "在電腦版按跑模擬產生");
+        assert_eq!(v[3]["why"], "這個範例還沒有");
         e.steps.insert(
             "wave".into(),
             eda::StepInfo {
@@ -2315,8 +2353,8 @@ b11 c
             },
         );
         let v = steps_json(&e);
-        assert_eq!(v[2]["why"], "不用模擬");
-        assert_eq!(v[3]["file"], CIRCUIT); // 按了就去合成
+        assert_eq!(v[1]["why"], "不用模擬");
+        assert_eq!(v[2]["file"], CIRCUIT); // 按了就去合成
     }
 
     // mutation：清單沒帶只看有波形的、個數、每個有沒有波形 → 紅
@@ -2332,9 +2370,9 @@ b11 c
         };
         let v = steps_json(&e);
         assert_eq!((v.len(), &v[0]["key"]), (1, &json!("circuit")));
-        // 還有別的步驟的照舊五步都列，缺的寫原因
+        // 還有別的步驟的照舊都列（SystemC 沒有就不列），缺的寫原因
         e.files.push(file("a.v"));
-        assert_eq!(steps_json(&e).len(), 5);
+        assert_eq!(steps_json(&e).len(), 4);
     }
 
     #[test]

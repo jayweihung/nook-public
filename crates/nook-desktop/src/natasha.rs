@@ -1060,6 +1060,8 @@ impl Root {
         if topic.is_none() {
             return match self.page() {
                 Section::Natasha => "一般".into(),
+                Section::Chip if self.mychip_on() => "我的晶片".into(),
+                Section::Chip if self.lab_on() => "實驗桌".into(),
                 p => p.title().into(),
             };
         }
@@ -1174,6 +1176,10 @@ impl Root {
                     if full {
                         s.visible = self.chip_seen();
                     }
+                } else if full && self.mychip_on() {
+                    s.visible = self.mychip_seen();
+                } else if full && self.lab_on() {
+                    s.visible = self.lab_seen();
                 } else if full {
                     // 還沒開檔、沒點範例：範例清單（#1196；後端的 chip 要有設計，畫面留 natasha）
                     s.visible = self.cm_seen().unwrap_or_else(|| self.ex_seen());

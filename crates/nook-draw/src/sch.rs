@@ -4,7 +4,8 @@
 //! 字高照 xschem.h：FONTHEIGHT（基線上 40）× yscale × 縮放；沒置中的字 (x, y) 是字框上緣，基線在下面一個 FONTHEIGHT。
 //! 直的字（rot 1／3，電腦版的 Prim::Text 不能旋轉）改成橫著寫：同一組（名字、值、m=1）照閱讀順序一行一個疊在原本起寫的地方（[`upright`]）。
 //! 已知限制（shortcut）：字寬照系統字型、不是 xschem 的向量字，跟 xschem 的字寬會有出入。
-use nook_core::sch as cs;
+use nook_core::circuit::Walk;
+use nook_core::{netlist, sch as cs};
 use qt_chart::render::text::make_font;
 use qt_chart::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
 
@@ -117,6 +118,59 @@ const MAX_TEXT_PX: f64 = 48.0;
 /// 埠名的字再小也畫 9px；縮到比這個倍率還小時框擠在一起，照一般的字不畫
 const NAME_PX: f64 = 9.0;
 const NAME_MIN_SCALE: f64 = 0.25;
+/// 電晶體圖的網路名（閘極接誰、輸入輸出、電源）：圖只靠名字接起來，整張縮進手機也要看得到。
+/// 再縮下去名字會撞到隔壁欄，照一般的字不畫
+pub const TAG_LAYER: u8 = 251;
+const TAG_PX: f64 = 8.0;
+const TAG_MIN_SCALE: f64 = 0.22;
+/// 一打開的倍率下限：寬的電晶體圖在手機整張放進去會小到沒有名字
+const TAG_HOME: f64 = 0.24;
+
+/// 一打開的鏡頭：整張放進去；有網路名的圖要是因此小到看不到名字，改用看得到的倍率、從左上角開始拖
+pub fn home(shapes: &[Shape], b: nook_core::sch::Bounds, w: f64, h: f64) -> nook_core::sch::Camera {
+    let mut cam = nook_core::sch::Camera::fit(b, w, h);
+    let tagged =
+        || (shapes.iter()).any(|s| matches!(s, Shape::Text { layer, .. } if *layer == TAG_LAYER));
+    if cam.scale < TAG_HOME && tagged() {
+        cam.scale = TAG_HOME;
+        // 放得下的那一邊置中，放不下的從頭開始
+        let at = |lo: f64, hi: f64, room: f64| {
+            ((room - (hi - lo) * TAG_HOME) / 2.0).max(4.0) - lo * TAG_HOME
+        };
+        (cam.ox, cam.oy) = (at(b.x1, b.x2, w), at(b.y1, b.y2, h));
+    }
+    cam
+}
+
+/// 程式自己放的鏡頭：按過「全部」（`whole`）是整張，不然是一打開的樣子 [`home`]
+pub fn place(
+    shapes: &[Shape],
+    b: nook_core::sch::Bounds,
+    whole: bool,
+    (w, h): (f64, f64),
+) -> nook_core::sch::Camera {
+    if whole {
+        nook_core::sch::Camera::fit(b, w, h)
+    } else {
+        home(shapes, b, w, h)
+    }
+}
+
+/// 畫面從 `old` 變成 `new`：還沒放過、或鏡頭還停在程式放的地方就重放，回新的；
+/// 使用者自己拖過、縮放過的不動，回 None
+pub fn refit(
+    shapes: &[Shape],
+    b: Option<nook_core::sch::Bounds>,
+    whole: bool,
+    cam: Option<nook_core::sch::Camera>,
+    old: (f64, f64),
+    new: (f64, f64),
+) -> Option<nook_core::sch::Camera> {
+    let b = b?;
+    let still = cam.is_none_or(|c| old != new && c == place(shapes, b, whole, old));
+    still.then(|| place(shapes, b, whole, new))
+}
+
 /// 網表埠框的半高（圖座標）
 const NAME_BOX_HALF: f64 = 11.0;
 
@@ -145,7 +199,7 @@ fn layer_color(layer: u8, c: &SchColors) -> u32 {
     match layer {
         WIRE_LAYER => c.wire,
         TEXT_LAYER | NAME_LAYER => c.text,
-        SYM_LAYER => c.symbol,
+        SYM_LAYER | TAG_LAYER => c.symbol,
         PIN_LAYER => c.pin,
         _ => c.fg,
     }
@@ -471,6 +525,9 @@ pub fn prims(
                     px = NAME_PX;
                     lift = NAME_BOX_HALF * s + px * 0.55;
                 }
+                if *layer == TAG_LAYER && s >= TAG_MIN_SCALE {
+                    px = px.max(TAG_PX);
+                }
                 let (sx, sy) = cam.pt(*x, *y);
                 if !px.is_finite() || px < MIN_TEXT_PX || text.is_empty() {
                     continue;
@@ -573,6 +630,50 @@ pub fn prims(
 
 /// 只有模擬時才有值的字（xschem 圖層 15），開檔看的時候是空殼，不畫
 const SIM_LAYER: u8 = 15;
+
+/// 一張電路圖。`src`、`go` 跟 `view.instances` 一一對應，只有 Yosys 的網表有，其他是空的
+pub struct Opened {
+    /// 圖元搬到 `shapes` 了，這裡的 shapes 是空的
+    pub view: cs::SchView,
+    pub shapes: Vec<Shape>,
+    pub src: Vec<Option<netlist::Src>>,
+    pub go: Vec<Option<netlist::Go>>,
+}
+
+impl From<netlist::Circuit> for Opened {
+    fn from(c: netlist::Circuit) -> Self {
+        let mut view = c.view;
+        let shapes = std::mem::take(&mut view.shapes);
+        let shapes = shapes.into_iter().filter_map(from_core).collect();
+        Opened {
+            view,
+            shapes,
+            src: c.src,
+            go: c.go,
+        }
+    }
+}
+
+/// 讀 .sch、Yosys 的網表、標準元件的電晶體網表（.spice）；電腦、手機同一支。錯誤是給人看的一句話
+/// 網表多給一個 [`Walk`]：點子模組進去、換一個點往回看
+pub fn open(path: &std::path::Path) -> Result<(Opened, Option<Walk>), String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let raw = || std::fs::read_to_string(path).map_err(|e| format!("{name}：讀不了（{e}）"));
+    if nook_core::eda::is_net(&name) {
+        let (walk, c) = Walk::read(&raw()?)?;
+        return Ok((c.into(), Some(walk)));
+    }
+    let view = if path.extension().is_some_and(|e| e == "spice") {
+        crate::cmos::view(&raw()?)?
+    } else {
+        cs::SchView::open(path).map_err(|e| format!("{name}：{e}"))?
+    };
+    let c = netlist::Circuit {
+        view,
+        ..Default::default()
+    };
+    Ok((c.into(), None))
+}
 
 /// core 的圖元換成這裡的（欄位一樣），電腦版和手機共用；模擬才有的字丟掉
 pub fn from_core(s: cs::Shape) -> Option<Shape> {
@@ -702,6 +803,45 @@ mod tests {
         ox: 10.0,
         oy: 20.0,
     };
+
+    // mutation：「全部」換大小後跳回看得到名字的倍率、拖過的也重放、沒按過的跟著變整張 → 紅
+    #[test]
+    fn 畫面大小變了_程式放的才重放() {
+        let b = nook_core::sch::Bounds {
+            x1: 0.0,
+            y1: 0.0,
+            x2: 4000.0,
+            y2: 400.0,
+        };
+        let name = Shape::Text {
+            layer: TAG_LAYER,
+            x: 0.0,
+            y: 0.0,
+            rot: 0,
+            flip: false,
+            xscale: 1.0,
+            yscale: 1.0,
+            hcenter: false,
+            vcenter: false,
+            text: "net1".into(),
+        };
+        let s = [name];
+        // 展開時兩種放法一樣大，折起來才分得出來
+        let (wide, thin) = ((1200.0, 700.0), (460.0, 360.0));
+        let at = |whole, cam, old, new| refit(&s, Some(b), whole, cam, old, new);
+        assert_eq!(place(&s, b, true, wide), place(&s, b, false, wide));
+        for whole in [true, false] {
+            let first = at(whole, None, (0.0, 0.0), wide);
+            assert_eq!(first, Some(place(&s, b, whole, wide)));
+            assert_eq!(at(whole, first, wide, wide), None);
+            let folded = at(whole, first, wide, thin).unwrap();
+            assert_eq!(folded.scale < TAG_HOME, whole, "{}", folded.scale);
+            let mut mine = folded;
+            mine.pan(5.0, 0.0);
+            assert_eq!(at(whole, Some(mine), thin, wide), None);
+        }
+        assert_eq!(refit(&s, None, true, None, wide, thin), None);
+    }
 
     fn strokes<'a>(ps: &'a [Prim], color: &str) -> Vec<&'a Vec<PathOp>> {
         ps.iter()

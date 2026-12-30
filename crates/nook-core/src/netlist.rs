@@ -32,6 +32,18 @@ fn short(s: &str) -> String {
     }
 }
 
+/// 很長的名字留頭尾、中間省略：階層名前面常常一樣，差在後面
+fn brief(s: &str) -> String {
+    const HALF: usize = 20;
+    let n = s.chars().count();
+    if n <= HALF * 2 {
+        return s.into();
+    }
+    let head: String = s.chars().take(HALF).collect();
+    let tail: String = s.chars().skip(n - HALF).collect();
+    format!("{head}…{tail}")
+}
+
 /// 元件在原始碼哪裡
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Src {
@@ -45,9 +57,45 @@ pub struct Circuit {
     pub view: SchView,
     /// 跟 `view.instances` 一一對應；接腳、拼接這些沒有原始碼位置
     pub src: Vec<Option<Src>>,
+    /// 跟 `view.instances` 一一對應：點了還能往哪去
+    pub go: Vec<Option<Go>>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// 點一塊之後能去的地方
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Go {
+    /// 子模組：[`Design::draw`] 這個名字
+    Module(String),
+    /// 畫面裡切斷的線：[`Design::cone`] 這個 key 繼續往回
+    Back(String),
+}
+
+/// 一個模組
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Module {
+    /// 給 [`Design`] 用的名字
+    pub name: String,
+    /// 給人看的名字
+    pub title: String,
+    /// 元件加接腳有幾塊；超過 [`MAX_CELLS`] 的整層畫不了，要挑一個點往回看
+    pub items: usize,
+    pub top: bool,
+}
+
+/// 可以往回看的起點：輸出埠、暫存器
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Point {
+    pub label: String,
+    pub key: String,
+    pub register: bool,
+}
+
+/// 整份網表（`blocks.json` 或 `netlist.json`），讀一次，之後每一層、每一段從這裡畫
+pub struct Design {
+    mods: serde_json::Map<String, Value>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Bit {
     Net(u64),
     Const(char),
@@ -81,6 +129,7 @@ struct Node {
     /// 反相輸出（NAND、XNOR、NOT）
     bubble: bool,
     src: Option<Src>,
+    go: Option<Go>,
     w: f64,
     h: f64,
     layer: usize,
@@ -98,6 +147,7 @@ impl Node {
             outs: vec![],
             bubble: false,
             src: None,
+            go: None,
             w: 0.0,
             h: 0.0,
             layer: 0,
@@ -285,27 +335,29 @@ struct Read {
 /// 一個輸入裡的一段：來源（節點, 輸出）或常數、取到的最低和最高位、常數的位元
 type Run = (Option<(usize, usize)>, usize, usize, Vec<Bit>);
 
-/// 讀 JSON、挑最上層模組，做出節點和邊
-fn read(json: &str) -> Result<Read, String> {
-    if json.len() > MAX_JSON {
-        return Err("網表檔超過 8MB，畫不了".into());
+type Object = serde_json::Map<String, Value>;
+
+/// 沒有那個欄位或型別不對就當空的
+fn object(v: &Value) -> &Object {
+    static EMPTY: std::sync::LazyLock<Object> = std::sync::LazyLock::new(Object::new);
+    v.as_object().unwrap_or(&EMPTY)
+}
+
+/// 這支腳是不是輸出
+fn is_output(mods: &Object, cell: &Value, pin: &str) -> bool {
+    let dir = cell["port_directions"][pin].as_str().or_else(|| {
+        mods.get(cell["type"].as_str()?)
+            .and_then(|m| m["ports"][pin]["direction"].as_str())
+    });
+    match dir {
+        Some(d) => d == "output",
+        None => matches!(pin, "Y" | "Q"),
     }
-    let v: Value = serde_json::from_str(json).map_err(|_| "網表檔讀不懂（不是 JSON）")?;
-    let mods = v["modules"]
-        .as_object()
-        .filter(|m| !m.is_empty())
-        .ok_or("網表裡沒有模組")?;
-    let is_top = |m: &Value| !m["attributes"]["top"].is_null();
-    let top = mods
-        .values()
-        .find(|m| is_top(m))
-        .or_else(|| mods.values().next())
-        .ok_or("網表裡沒有模組")?;
-    let empty = serde_json::Map::new();
-    let obj = |v: &'_ Value| -> serde_json::Map<String, Value> {
-        v.as_object().unwrap_or(&empty).clone()
-    };
-    let (ports, cells) = (obj(&top["ports"]), obj(&top["cells"]));
+}
+
+/// 一個模組做出節點和邊
+fn read(mods: &Object, top: &Value) -> Result<Read, String> {
+    let (ports, cells) = (object(&top["ports"]), object(&top["cells"]));
     let n = ports.len() + cells.len();
     if n > MAX_CELLS {
         return Err(format!(
@@ -321,7 +373,7 @@ fn read(json: &str) -> Result<Read, String> {
             .ok_or_else(|| "網表的線太多，畫不了".into())
     };
     let mut nodes = vec![];
-    for (name, p) in &ports {
+    for (name, p) in ports {
         let input = p["direction"] != "output";
         let b = bits(&p["bits"])?;
         let name = short(name);
@@ -330,7 +382,11 @@ fn read(json: &str) -> Result<Read, String> {
         } else {
             name.clone()
         };
-        let mut node = Node::new(if input { Look::In } else { Look::Out }, &title, "port");
+        let mut node = Node::new(
+            if input { Look::In } else { Look::Out },
+            &title,
+            crate::sch::PORT,
+        );
         if input {
             node.outs.push((name, b));
         } else {
@@ -338,17 +394,23 @@ fn read(json: &str) -> Result<Read, String> {
         }
         nodes.push(node);
     }
-    for (name, c) in &cells {
+    for (name, c) in cells {
         let ty = c["type"].as_str().unwrap_or("?");
         let (look, mut title, bubble) = classify(ty);
         title = short(&title);
         if look == Look::Box && !name.starts_with('$') {
             title = format!("{}（{title}）", short(name));
         }
-        let mut node = Node::new(look, &title, &short(ty));
+        let shown = if ty.starts_with("$paramod") {
+            clean_type(ty)
+        } else {
+            ty.into()
+        };
+        let mut node = Node::new(look, &title, &short(&shown));
         node.bubble = bubble;
         node.src = c["attributes"]["src"].as_str().and_then(parse_src);
-        let conns = obj(&c["connections"]);
+        node.go = mods.contains_key(ty).then(|| Go::Module(ty.into()));
+        let conns = object(&c["connections"]);
         // 腳的順序照看圖的習慣：A、B、S；時脈在資料下面
         let mut pins: Vec<&String> = conns.keys().collect();
         pins.sort_by_key(|p| match p.as_str() {
@@ -360,14 +422,7 @@ fn read(json: &str) -> Result<Read, String> {
             _ => (3, p.to_string()),
         });
         for p in pins {
-            let dir = c["port_directions"][p.as_str()].as_str().or_else(|| {
-                mods.get(ty)
-                    .and_then(|m| m["ports"][p.as_str()]["direction"].as_str())
-            });
-            let output = match dir {
-                Some(d) => d == "output",
-                None => matches!(p.as_str(), "Y" | "Q"),
-            };
+            let output = is_output(mods, c, p);
             let b = bits(&conns[p.as_str()])?;
             if output {
                 node.outs.push((short(p), b));
@@ -388,7 +443,7 @@ fn read(json: &str) -> Result<Read, String> {
 
     // 有名字的線：位元整組 → 名字
     let mut names = HashMap::new();
-    for (name, w) in obj(&top["netnames"]) {
+    for (name, w) in object(&top["netnames"]) {
         if w["hide_name"].as_u64() == Some(1) || name.starts_with('$') {
             continue;
         }
@@ -397,7 +452,7 @@ fn read(json: &str) -> Result<Read, String> {
             .map(|b| if let Bit::Net(n) = b { Some(*n) } else { None })
             .collect();
         if let Some(ids) = ids {
-            names.entry(ids).or_insert_with(|| short(&name));
+            names.entry(ids).or_insert_with(|| short(name));
         }
     }
 
@@ -1044,14 +1099,19 @@ pub fn overlaps(v: &SchView) -> usize {
     count
 }
 
-/// Yosys 的 `netlist.json` → 電路圖。錯誤是給人看的一句話
+/// Yosys 的 `netlist.json` → 最上層模組的電路圖。錯誤是給人看的一句話
 pub fn parse(json: &str) -> Result<Circuit, String> {
+    let d = Design::read(json)?;
+    d.draw(d.top())
+}
+
+fn layout(read: Read) -> Result<Circuit, String> {
     let Read {
         mut nodes,
         mut edges,
         names,
         notes,
-    } = read(json)?;
+    } = read;
     if nodes.is_empty() {
         return Ok(Circuit::default());
     }
@@ -1336,6 +1396,7 @@ pub fn parse(json: &str) -> Result<Circuit, String> {
     }
     let mut instances = vec![];
     let mut src = vec![];
+    let mut go = vec![];
     for (i, n) in nodes.iter().enumerate().take(real) {
         symbol(&mut shapes, n);
         let mut pins = vec![];
@@ -1416,6 +1477,7 @@ pub fn parse(json: &str) -> Result<Circuit, String> {
             label: None,
         });
         src.push(n.src.clone());
+        go.push(n.go.clone());
     }
     let mut b = Bounds {
         x1: 0.0,
@@ -1481,7 +1543,344 @@ pub fn parse(json: &str) -> Result<Circuit, String> {
             defaults: vec![],
         },
         src,
+        go,
     })
+}
+
+/// 往回看一次最多畫幾塊
+pub const MAX_CONE: usize = 60;
+
+/// 位元寫成一串字，App 原樣傳回來
+fn key_of(bits: &[Bit]) -> String {
+    let parts: Vec<String> = (bits.iter())
+        .map(|b| match b {
+            Bit::Net(n) => n.to_string(),
+            Bit::Const(c) => c.to_string(),
+        })
+        .collect();
+    // 常數 0、1 跟第 0、1 號線分得開：線號前面加 n
+    let parts: Vec<String> = (bits.iter().zip(parts))
+        .map(|(b, p)| match b {
+            Bit::Net(_) => format!("n{p}"),
+            Bit::Const(_) => p,
+        })
+        .collect();
+    parts.join(",")
+}
+
+fn bits_from(key: &str) -> Option<Vec<Bit>> {
+    let mut out = vec![];
+    for p in key.split(',') {
+        out.push(match p.strip_prefix('n') {
+            Some(n) => Bit::Net(n.parse().ok()?),
+            None => Bit::Const(
+                p.chars()
+                    .next()
+                    .filter(|c| p.len() == 1 && "01xz".contains(*c))?,
+            ),
+        });
+        if out.len() > MAX_BITS {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn json_bits(bits: &[Bit]) -> Value {
+    (bits.iter())
+        .map(|b| match b {
+            Bit::Net(n) => Value::from(*n),
+            Bit::Const(c) => Value::from(c.to_string()),
+        })
+        .collect()
+}
+
+/// 存資料的元件：往回看到它就停
+fn holds(ty: &str) -> bool {
+    classify(ty).0 == Look::Ff || (ty.starts_with("$mem") && !ty.contains('\\'))
+}
+
+/// 名字撞到就加編號
+fn unique(used: &Object, name: &str) -> String {
+    let mut out = name.to_string();
+    let mut k = 1;
+    while used.contains_key(&out) {
+        k += 1;
+        out = format!("{name} {k}");
+    }
+    out
+}
+
+/// 位元整組 → 給人看的名字
+fn net_names(module: &Value) -> HashMap<Vec<Bit>, &str> {
+    let mut out = HashMap::new();
+    for (name, w) in object(&module["netnames"]) {
+        if w["hide_name"].as_u64() != Some(1) && !name.starts_with('$') {
+            out.entry(bits_of(&w["bits"])).or_insert(name.as_str());
+        }
+    }
+    out
+}
+
+impl Design {
+    pub fn read(json: &str) -> Result<Design, String> {
+        if json.len() > MAX_JSON {
+            return Err("網表檔超過 8MB，畫不了".into());
+        }
+        let mut v: Value = serde_json::from_str(json).map_err(|_| "網表檔讀不懂（不是 JSON）")?;
+        match v.get_mut("modules").map(Value::take) {
+            Some(Value::Object(mods)) if !mods.is_empty() => Ok(Design { mods }),
+            _ => Err("網表裡沒有模組".into()),
+        }
+    }
+
+    /// 最上層模組的名字
+    pub fn top(&self) -> &str {
+        let marked = (self.mods.iter()).find(|(_, m)| !m["attributes"]["top"].is_null());
+        let first = marked.or_else(|| self.mods.iter().next());
+        first.map_or("", |m| m.0.as_str())
+    }
+
+    /// 全部模組，最上層排第一
+    pub fn modules(&self) -> Vec<Module> {
+        let top = self.top();
+        let mut out: Vec<Module> = (self.mods.iter())
+            .map(|(name, m)| Module {
+                name: name.clone(),
+                title: short(&clean_type(name)),
+                items: object(&m["ports"]).len() + object(&m["cells"]).len(),
+                top: name == top,
+            })
+            .collect();
+        out.sort_by_key(|m| !m.top);
+        out
+    }
+
+    fn module(&self, name: &str) -> Result<&Value, String> {
+        self.mods
+            .get(name)
+            .ok_or_else(|| "網表裡沒有這個模組".into())
+    }
+
+    /// 整層畫出來（最多 [`MAX_CELLS`] 塊）
+    pub fn draw(&self, module: &str) -> Result<Circuit, String> {
+        layout(read(&self.mods, self.module(module)?)?)
+    }
+
+    /// 可以往回看的起點：先輸出埠，再暫存器
+    pub fn points(&self, module: &str) -> Result<Vec<Point>, String> {
+        let m = self.module(module)?;
+        let names = net_names(m);
+        let mut out: Vec<Point> = (object(&m["ports"]).iter())
+            .filter(|(_, p)| p["direction"] == "output")
+            .map(|(name, p)| Point {
+                label: brief(name),
+                key: key_of(&bits_of(&p["bits"])),
+                register: false,
+            })
+            .collect();
+        let at = out.len();
+        for (name, c) in object(&m["cells"]) {
+            let ty = c["type"].as_str().unwrap_or("?");
+            if !holds(ty) {
+                continue;
+            }
+            for (pin, b) in object(&c["connections"]) {
+                if !is_output(&self.mods, c, pin) {
+                    continue;
+                }
+                let bits = bits_of(b);
+                out.push(Point {
+                    label: brief(names.get(&bits).copied().unwrap_or(name)),
+                    key: key_of(&bits),
+                    register: true,
+                });
+            }
+        }
+        out[at..].sort_by(|a, b| a.label.cmp(&b.label));
+        Ok(out)
+    }
+
+    /// 從一個點往回畫到暫存器或輸入為止，大約 [`MAX_CONE`] 塊（寬的匯流排會多一些）；沒畫到的線變成接腳，[`Go::Back`] 可以再往回
+    pub fn cone(&self, module: &str, key: &str) -> Result<Circuit, String> {
+        const GONE: &str = "找不到這個點";
+        let m = self.module(module)?;
+        let want = bits_from(key).ok_or(GONE)?;
+        let (ports, cells) = (object(&m["ports"]), object(&m["cells"]));
+        // 每個位元是誰推的：元件的哪支腳，或輸入埠
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum From<'a> {
+            Cell(&'a str, &'a str),
+            Port(&'a str),
+        }
+        let mut driver: HashMap<u64, From> = HashMap::new();
+        for (name, p) in ports.iter().filter(|(_, p)| p["direction"] != "output") {
+            for b in bits_of(&p["bits"]) {
+                if let Bit::Net(n) = b {
+                    driver.entry(n).or_insert(From::Port(name));
+                }
+            }
+        }
+        for (name, c) in cells {
+            for (pin, v) in object(&c["connections"]) {
+                if !is_output(&self.mods, c, pin) {
+                    continue;
+                }
+                for b in bits_of(v) {
+                    if let Bit::Net(n) = b {
+                        driver.entry(n).or_insert(From::Cell(name, pin));
+                    }
+                }
+            }
+        }
+        let sources = |bits: &[Bit]| -> Vec<From> {
+            let mut out = vec![];
+            let mut seen = HashSet::new();
+            for b in bits {
+                if let Bit::Net(n) = b {
+                    if let Some(&f) = driver.get(n) {
+                        if seen.insert(f) {
+                            out.push(f);
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let inputs = |cell: &str| -> Vec<From> {
+            let c = &cells[cell];
+            let bits: Vec<Bit> = (object(&c["connections"]).iter())
+                .filter(|(pin, _)| !is_output(&self.mods, c, pin))
+                .flat_map(|(_, v)| bits_of(v))
+                .take(MAX_BITS)
+                .collect();
+            sources(&bits)
+        };
+        let ty_of = |cell: &str| cells[cell]["type"].as_str().unwrap_or("?");
+
+        // 由近到遠展開。起點自己是暫存器就展開它，其他暫存器停在那裡
+        let start = sources(&want);
+        // 沒有來源的點（固定 0／1、沒人推）照樣畫出來；網表裡沒有的線才是找不到
+        if start.is_empty() {
+            let known: HashSet<Bit> = (ports.values().map(|p| &p["bits"]))
+                .chain((cells.values()).flat_map(|c| object(&c["connections"]).values()))
+                .flat_map(bits_of)
+                .collect();
+            if (want.iter()).any(|b| matches!(b, Bit::Net(_)) && !known.contains(b)) {
+                return Err(GONE.into());
+            }
+        }
+        let mut picked: Vec<&str> = vec![];
+        let mut inside: HashSet<&str> = HashSet::new();
+        let mut edge: HashSet<From> = start.iter().copied().collect();
+        let mut todo: VecDeque<(From, bool)> = start.iter().map(|&f| (f, true)).collect();
+        while let Some((from, root)) = todo.pop_front() {
+            let From::Cell(cell, _) = from else { continue };
+            if inside.contains(cell) {
+                edge.remove(&from);
+                continue;
+            }
+            if !root && holds(ty_of(cell)) {
+                continue;
+            }
+            let next: Vec<From> = inputs(cell)
+                .into_iter()
+                .filter(|f| {
+                    !edge.contains(f) && !matches!(f, From::Cell(c, _) if inside.contains(c))
+                })
+                .collect();
+            // 起點至少畫一顆；其他的放得下才展開（很寬的匯流排有幾千個來源）
+            if (!root || !picked.is_empty()) && picked.len() + edge.len() + next.len() > MAX_CONE {
+                continue;
+            }
+            inside.insert(cell);
+            picked.push(cell);
+            edge.remove(&from);
+            // 自己推自己的（回授）不用再切一次
+            for f in next {
+                if !matches!(f, From::Cell(c, _) if c == cell) {
+                    edge.insert(f);
+                    todo.push_back((f, false));
+                }
+            }
+        }
+
+        let names = net_names(m);
+        let mut new_ports = Object::new();
+        let mut back: HashMap<String, String> = HashMap::new();
+        // 切口照 picked 用到的順序做，結果才固定
+        let mut cut: Vec<From> = vec![];
+        let used = (start.iter().copied()).chain(picked.iter().flat_map(|c| inputs(c)));
+        for f in used {
+            let outside = !matches!(f, From::Cell(c, _) if inside.contains(c));
+            if outside && !cut.contains(&f) {
+                cut.push(f);
+            }
+        }
+        // 真的輸入埠先放，切口的名字撞到時讓切口改名
+        cut.sort_by_key(|f| !matches!(f, From::Port(_)));
+        for f in cut {
+            match f {
+                From::Port(p) => {
+                    new_ports.insert(p.into(), ports[p].clone());
+                }
+                From::Cell(c, pin) => {
+                    let bits = bits_of(&cells[c]["connections"][pin]);
+                    let register = holds(ty_of(c));
+                    let base = match names.get(&bits) {
+                        Some(n) => (*n).to_string(),
+                        None if register => c.to_string(),
+                        None => format!("{}的 {pin}", classify(ty_of(c)).1),
+                    };
+                    let base = if register {
+                        format!("{}（暫存器）", brief(&base))
+                    } else {
+                        format!("{} …", brief(&base))
+                    };
+                    let name = unique(&new_ports, &base);
+                    back.insert(name.clone(), key_of(&bits));
+                    new_ports.insert(
+                        name,
+                        serde_json::json!({"direction": "input", "bits": json_bits(&bits)}),
+                    );
+                }
+            }
+        }
+        let label = (ports.iter())
+            .find(|(_, p)| p["direction"] == "output" && bits_of(&p["bits"]) == want)
+            .map(|(n, _)| n.as_str())
+            .or_else(|| names.get(&want).copied())
+            .unwrap_or("看這裡");
+        let name = unique(&new_ports, &brief(label));
+        new_ports.insert(
+            name,
+            serde_json::json!({"direction": "output", "bits": json_bits(&want)}),
+        );
+        let new_cells: Object = (picked.iter())
+            .map(|&c| (c.to_string(), cells[c].clone()))
+            .collect();
+        let shown: HashSet<Bit> = (new_ports.values().map(|p| &p["bits"]))
+            .chain((new_cells.values()).flat_map(|c| object(&c["connections"]).values()))
+            .flat_map(bits_of)
+            .collect();
+        let new_names: Object = (object(&m["netnames"]).iter())
+            .filter(|(_, w)| bits_of(&w["bits"]).iter().all(|b| shown.contains(b)))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        // 接腳排在節點最前面、順序跟 ports 一樣：照順序對回切口，不靠縮短過的名字
+        let goes: Vec<Option<Go>> = (new_ports.keys())
+            .map(|n| back.get(n).map(|k| Go::Back(k.clone())))
+            .collect();
+        let mut part = Object::new();
+        part.insert("ports".into(), Value::Object(new_ports));
+        part.insert("cells".into(), Value::Object(new_cells));
+        part.insert("netnames".into(), Value::Object(new_names));
+        let mut read = read(&self.mods, &Value::Object(part))?;
+        for (n, go) in read.nodes.iter_mut().zip(goes) {
+            n.go = go;
+        }
+        layout(read)
+    }
 }
 
 #[cfg(test)]
@@ -1720,5 +2119,127 @@ mod tests {
           "n1":{"type":"$not","port_directions":{"A":"input","Y":"output"},"connections":{"A":[3],"Y":[2]}},
           "n2":{"type":"$not","port_directions":{"A":"input","Y":"output"},"connections":{"A":[2],"Y":[3]}}}}}}"#;
         assert_eq!(parse(j).unwrap().view.instances.len(), 3);
+    }
+
+    /// top：兩個暫存器中間一串 NOT，外加一個子模組
+    fn design(nots: usize) -> String {
+        let mut cells = vec![
+            r#""ra":{"type":"$dff","port_directions":{"CLK":"input","D":"input","Q":"output"},"connections":{"CLK":[2],"D":[3],"Q":[4]}}"#.to_string(),
+            r#""u1":{"type":"leaf","port_directions":{"a":"input","y":"output"},"connections":{"a":[4],"y":[100]}}"#.to_string(),
+        ];
+        for i in 0..nots {
+            cells.push(format!(
+                r#""n{i}":{{"type":"$not","port_directions":{{"A":"input","Y":"output"}},"connections":{{"A":[{}],"Y":[{}]}}}}"#,
+                100 + i,
+                101 + i
+            ));
+        }
+        let end = 100 + nots;
+        cells.push(format!(
+            r#""rb":{{"type":"$dff","port_directions":{{"CLK":"input","D":"input","Q":"output"}},"connections":{{"CLK":[2],"D":[{end}],"Q":[5]}}}}"#
+        ));
+        format!(
+            r#"{{"modules":{{"leaf":{{"ports":{{"a":{{"direction":"input","bits":[2]}},"y":{{"direction":"output","bits":[3]}}}},"cells":{{}}}},
+            "top":{{"attributes":{{"top":"1"}},"ports":{{"clk":{{"direction":"input","bits":[2]}},"d":{{"direction":"input","bits":[3]}},"q":{{"direction":"output","bits":[5]}}}},
+            "cells":{{{}}},"netnames":{{"qa":{{"bits":[4]}},"qb":{{"bits":[5]}}}}}}}}}}"#,
+            cells.join(",")
+        )
+    }
+
+    #[test]
+    fn 模組清單和點進子模組() {
+        let d = Design::read(&design(2)).unwrap();
+        let m = d.modules();
+        assert_eq!((m[0].name.as_str(), m[0].top, m[0].items), ("top", true, 8));
+        assert_eq!(m[1].name, "leaf");
+        let c = d.draw("top").unwrap();
+        assert!(c.go.contains(&Some(Go::Module("leaf".into()))));
+        assert_eq!(c.go.len(), c.view.instances.len());
+        assert_eq!(d.draw("leaf").unwrap().view.instances.len(), 2);
+        assert!(d.draw("nope").is_err());
+    }
+
+    #[test]
+    fn 往回看到暫存器為止() {
+        let d = Design::read(&design(3)).unwrap();
+        let p = d.points("top").unwrap();
+        let labels: Vec<&str> = p.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, ["q", "qa", "qb"]);
+        // 從 q：起點那顆 rb 展開，經過三個 NOT 和子模組，停在上一個暫存器 ra
+        let c = d.cone("top", &p[0].key).unwrap();
+        let names: Vec<&str> = c.view.instances.iter().map(|i| i.name.as_str()).collect();
+        assert!(
+            names.contains(&"qa（暫存器）") && names.contains(&"clk"),
+            "{names:?}"
+        );
+        let count = |s: &str| c.view.instances.iter().filter(|i| i.symbol == s).count();
+        assert_eq!((count("$not"), count("$dff"), count("leaf")), (3, 1, 1));
+        assert!(!names.contains(&"d"));
+        // 再往回：ra 展開，到輸入為止
+        let back = c.go.iter().find_map(|g| match g {
+            Some(Go::Back(k)) => Some(k.clone()),
+            _ => None,
+        });
+        let c = d.cone("top", &back.unwrap()).unwrap();
+        let names: Vec<&str> = c.view.instances.iter().map(|i| i.name.as_str()).collect();
+        assert!(names.contains(&"d") && names.contains(&"clk"), "{names:?}");
+        assert!(c.go.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn 太大的層整層不畫_往回看一段一段畫() {
+        let d = Design::read(&design(5000)).unwrap();
+        assert!(d.draw("top").is_err());
+        let mut key = d.points("top").unwrap().pop().unwrap().key;
+        for _ in 0..3 {
+            let c = d.cone("top", &key).unwrap();
+            let n = c.view.instances.len();
+            assert!((50..=MAX_CONE + 2).contains(&n), "{n}");
+            key = (c.go.iter())
+                .find_map(|g| match g {
+                    Some(Go::Back(k)) => Some(k.clone()),
+                    _ => None,
+                })
+                .unwrap();
+        }
+        for bad in ["", "x9", "n999999", "n", &"n1,".repeat(MAX_BITS + 1)] {
+            assert!(d.cone("top", bad).is_err());
+        }
+    }
+
+    // 審查抓到的：長名字撞在一起、固定值的輸出點了說找不到
+    #[test]
+    fn 長名字分得開_固定值照樣畫() {
+        let long = "u_core.u_alu.u_stage.".repeat(4);
+        let ff = |n: u32| {
+            format!(
+                r#"{{"type":"$dff","port_directions":{{"CLK":"input","D":"input","Q":"output"}},"connections":{{"CLK":[2],"D":[3],"Q":[{n}]}}}}"#
+            )
+        };
+        let j = format!(
+            r#"{{"modules":{{"m":{{"ports":{{"y":{{"direction":"output","bits":[12]}},"oe":{{"direction":"output","bits":["0","0"]}},"nc":{{"direction":"output","bits":[30]}}}},
+            "cells":{{"r0":{},"r1":{},"g":{{"type":"$and","port_directions":{{"A":"input","B":"input","Y":"output"}},"connections":{{"A":[10],"B":[11],"Y":[12]}}}}}},
+            "netnames":{{"{long}aaa":{{"bits":[10]}},"{long}bbb":{{"bits":[11]}}}}}}}}}}"#,
+            ff(10),
+            ff(11)
+        );
+        let d = Design::read(&j).unwrap();
+        let c = d.cone("m", "n12").unwrap();
+        let mut backs: Vec<(&str, &str)> = (c.view.instances.iter().zip(&c.go))
+            .filter_map(|(i, g)| match g {
+                Some(Go::Back(k)) => Some((i.name.as_str(), k.as_str())),
+                _ => None,
+            })
+            .collect();
+        backs.sort_by_key(|b| b.1);
+        assert_eq!((backs[0].1, backs[1].1), ("n10", "n11"), "{backs:?}");
+        assert!(
+            backs[0].0.contains("aaa") && backs[1].0.contains("bbb"),
+            "{backs:?}"
+        );
+        for p in d.points("m").unwrap() {
+            assert!(d.cone("m", &p.key).is_ok(), "{}", p.label);
+        }
+        assert!(d.cone("m", "n999").is_err() && d.cone("m", "x9").is_err());
     }
 }

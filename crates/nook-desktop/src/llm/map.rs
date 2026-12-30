@@ -37,6 +37,8 @@ pub(crate) struct Panel {
     asked: Option<i64>,
     /// 答過題、開過課：回全圖時再拿一次
     stale: bool,
+    /// 這課是從晶片全圖點進來的：返回回那裡
+    from_chip: bool,
     /// BPE 走到第幾步（換課從頭）
     bpe: usize,
     /// 開著的數學課的互動（#1210）
@@ -120,6 +122,7 @@ impl Root {
     fn map_enter(&mut self, key: String, lab: Option<String>, seen: bool, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         let p = &mut self.llm.map;
+        p.from_chip = false;
         if p.tour.open.as_deref() != Some(key.as_str()) {
             p.bpe = 0;
             p.due.take();
@@ -194,15 +197,26 @@ impl Root {
         let p = &mut self.llm.map;
         p.tour.close(&self.llm.desk);
         self.llm.jr.more.clear();
+        let back = std::mem::take(&mut p.from_chip);
         if p.stale {
             self.map_load(cx);
         }
+        if back {
+            self.go(crate::Section::Chip, cx);
+        }
         cx.notify();
+    }
+
+    /// 剛開的這課是從晶片全圖點進來的
+    pub(crate) fn map_from_chip(&mut self) {
+        self.llm.map.from_chip = true;
     }
 
     /// 答了一題：回全圖時再拿一次（做完幾課、再考的題會變）
     pub(crate) fn map_answered(&mut self) {
         self.llm.map.stale = true;
+        // 數學課也在晶片全圖上
+        self.cm_changed();
     }
 
     /// 學習路的站要擺設計台：開著的課撥到哪先記下來

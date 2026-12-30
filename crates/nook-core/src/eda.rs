@@ -33,6 +33,13 @@ pub const FLOWS: [(&str, &str); 6] = [
 const SPICE: [&str; 2] = ["inv", "nand2"];
 /// Yosys 合成出的網表（電路圖從它排，見 [`crate::netlist`]）
 pub const NETLIST: &str = "netlist.json";
+/// 範例先合成好的那份（後端存的，內容跟 [`NETLIST`] 同一種）
+const CIRCUIT: &str = "circuit.json";
+
+/// 這個檔名是 Yosys 的網表：畫成電路圖
+pub fn is_net(name: &str) -> bool {
+    [NETLIST, CIRCUIT].contains(&name)
+}
 
 /// 後端只給這幾個檔，下載也只收這幾個；stage-*.gds 是後段流程（見 [`crate::flow`]）每一站的版圖
 pub const ARTIFACTS: [&str; 9] = [
@@ -257,6 +264,8 @@ pub struct Run {
     /// 只有 GET /runs/{id}、後段流程跑完才有：每一站的結果
     #[serde(deserialize_with = "lenient_one")]
     pub stages: Option<crate::flow::Stages>,
+    /// 我的晶片（flow 是 chip）才有：sim、synth、layout
+    pub stage: Option<String>,
     /// 自己寫（#1194）才有：他送的那份；清單不帶
     pub code: Option<String>,
     /// 自己寫編不過時標在哪一行
@@ -462,6 +471,7 @@ impl Run {
                 (crate::flow::FLOW, "後段流程"),
                 (crate::play::FLOW, "自己撥"),
                 (crate::write::FLOW, "自己寫"),
+                (crate::mychip::FLOW, "我的晶片"),
             ])
             .find(|(f, _)| *f == self.flow)
             .map_or(self.flow.as_str(), |(_, l)| l)
@@ -506,7 +516,7 @@ impl Run {
 
     /// Yosys 合成完、有網表：畫得出電路圖（[`crate::netlist`]）
     pub fn netlist(&self) -> bool {
-        self.flow == "yosys"
+        (self.flow == "yosys" || self.stage.as_deref() == Some("synth"))
             && self.status == "done"
             && self.artifacts.iter().any(|a| a.name == NETLIST)
     }
@@ -898,7 +908,12 @@ pub struct StepInfo {
     /// 沒有檔、要送模擬機跑才有的（電路圖：yosys）
     pub run: Option<String>,
     pub reason: Option<String>,
+    /// 檔不是作者寫的那份時一句話：怎麼來的（自動給的輸入、送工廠的版本…）
+    pub note: Option<String>,
 }
+
+/// 沒檔、後端也沒說原因
+const NOT_YET: &str = "這個範例還沒有";
 
 /// 每個範例固定的五步，照這個順序畫：key、標題、算這一步的副檔名
 /// （SystemC 模型在 RTL 前面：先用 C++ 寫行為、再寫成硬體，站長 12/20 要的）
@@ -906,7 +921,7 @@ pub const STEPS: [(&str, &str, &[&str]); 5] = [
     ("model", "SystemC 模型", &MODEL_EXTS),
     ("rtl", "RTL", &["v", "sv"]),
     ("wave", "波形", &["vcd", "fst", "ghw"]),
-    ("circuit", "電路圖", &["sch"]),
+    ("circuit", "電路圖", &["sch", "spice"]),
     ("layout", "版圖", &["gds"]),
 ];
 
@@ -919,6 +934,8 @@ pub struct Step {
     pub file: Option<usize>,
     pub run: Option<&'static str>,
     pub why: String,
+    /// 有檔、但不是作者寫的那份：是怎麼來的
+    pub note: Option<String>,
 }
 
 impl Step {
@@ -957,6 +974,13 @@ fn is_tb(name: &str) -> bool {
 }
 
 impl Example {
+    /// 畫面上列的步：SystemC 模型只有我們自己寫的範例有，收進來的沒有就不列（一千多個每個都掛一行「還沒有」沒有用，#1462）
+    pub fn shown_steps(&self) -> Vec<Step> {
+        let mut v = self.steps();
+        v.retain(|s| s.key != "model" || s.file.is_some() || s.why != NOT_YET);
+        v
+    }
+
     /// 固定五步 SystemC 模型 → RTL → 波形 → 電路圖 → 版圖：後端有分就照它（檔名要在 files 裡才算），沒分照副檔名。
     /// 一步有好幾個檔時先挑 open 那個，再挑不是 testbench、副檔名排在前面的
     pub fn steps(&self) -> Vec<Step> {
@@ -988,7 +1012,7 @@ impl Example {
                     (Some(_), _) => String::new(),
                     (None, Some(r)) => r.to_string(),
                     (None, None) if key == "wave" && self.design.is_some() => "按跑模擬產生".into(),
-                    (None, None) => "這個範例還沒有".into(),
+                    (None, None) => NOT_YET.into(),
                 };
                 Step {
                     key,
@@ -996,9 +1020,24 @@ impl Example {
                     file,
                     run,
                     why,
+                    note: (info.filter(|_| file.is_some()))
+                        .and_then(|s| s.note.as_deref())
+                        .map(str::trim)
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_owned),
                 }
             })
             .collect()
+    }
+
+    /// 開著的這個檔是怎麼來的（不是作者寫的那份才有）
+    pub fn note_of(&self, file: &str) -> Option<String> {
+        let has = |s: &&Step| {
+            self.step_files(s.key, &[])
+                .iter()
+                .any(|&i| self.files[i].name == file)
+        };
+        self.steps().iter().find(has)?.note.clone()
     }
 
     /// 這一步的檔：後端有分就照它，沒分照副檔名
@@ -1027,7 +1066,15 @@ impl Example {
                 let label = match crate::flow::stage_of(n) {
                     Some((_, l)) => l.to_owned(),
                     // sky130_fd_sc_hd__inv_1.gds：前面那段是元件庫，每個都一樣
-                    None => n.rsplit_once("__").map_or(n.as_str(), |x| x.1).to_owned(),
+                    None => {
+                        let n = n.rsplit_once("__").map_or(n.as_str(), |x| x.1);
+                        // 標準元件的電路圖兩種：裡面的電晶體（一種大小一張）、整顆畫成方塊
+                        match n.strip_suffix(".spice") {
+                            Some(n) => format!("{n} 電晶體"),
+                            None if is_net(n) => "方塊圖".into(),
+                            None => n.to_owned(),
+                        }
+                    }
                 };
                 (i, label, n == file)
             })
@@ -2908,6 +2955,11 @@ mod tests {
             ),
             ("model", None, "這個範例還沒有")
         );
+        assert_eq!(
+            e.shown_steps().iter().map(|s| s.key).collect::<Vec<_>>(),
+            ["rtl", "wave", "circuit", "layout"],
+            "沒有 SystemC 模型就不列"
+        );
         assert_eq!(s[0].file, Some(1));
         assert_eq!(s[1].file, Some(2));
         assert_eq!(s[2].file, Some(3));
@@ -2919,6 +2971,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(e.steps()[0].file, Some(6), "SystemC 模型照 .cpp");
+        assert_eq!(e.shown_steps().len(), 5);
         assert_eq!(e.steps()[1].file, Some(0));
     }
 
@@ -2966,6 +3019,34 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.steps()[0].file, Some(1));
+    }
+
+    #[test]
+    fn 檔不是作者寫的那份_寫明怎麼來的() {
+        let e: Example = serde_json::from_str(
+            r#"{"id":"b","open":"b.v",
+                "files":[{"name":"b.v"},{"name":"circuit.json"},{"name":"b.vcd"},{"name":"x__inv_1.spice"}],
+                "steps":{"rtl":{"state":"ok","files":["b.v"],"note":" "},
+                         "wave":{"state":"ok","files":["b.vcd"],"note":"輸入是自動給的"},
+                         "circuit":{"state":"ok","files":["circuit.json","x__inv_1.spice"],"note":"送去工廠的版本"},
+                         "layout":{"state":"skip","note":"自動","reason":"沒有"}}}"#,
+        )
+        .unwrap();
+        assert!(is_net("circuit.json") && is_net(NETLIST) && !is_net("b.json"));
+        let s = e.steps();
+        assert_eq!(s[3].file, Some(3), "電晶體圖先");
+        let b: Vec<_> = (e.beside("circuit.json").into_iter())
+            .map(|b| b.1)
+            .collect();
+        assert_eq!(b, ["方塊圖", "inv_1 電晶體"]);
+        // 作者自己寫的、沒有檔的不寫
+        assert_eq!((&s[1].note, &s[4].note), (&None, &None));
+        assert!(e.note_of("circuit.json").unwrap().contains("送去工廠"));
+        assert!(e.note_of("b.vcd").unwrap().contains("自動給的"));
+        assert_eq!((e.note_of("b.v"), e.note_of("沒有")), (None, None));
+        // 她也知道
+        let s = crate::chip_text::with_note(Some(&e), true, None, |_| None).unwrap();
+        assert!(s.contains("波形：輸入是自動給的"), "{s}");
     }
 
     #[test]

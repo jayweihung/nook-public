@@ -2,6 +2,7 @@
 
 pub use common_avatar as avatar;
 
+pub mod cmos;
 pub mod stats;
 
 pub mod wiki_chart;
@@ -16,7 +17,9 @@ pub mod flow;
 pub mod fsm;
 pub mod gds;
 pub mod gds_image;
+pub mod lab;
 pub mod math;
+pub mod parts;
 
 pub mod play;
 pub mod scene;

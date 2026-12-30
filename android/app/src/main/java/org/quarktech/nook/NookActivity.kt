@@ -228,7 +228,7 @@ class NookActivity : Activity() {
     private val links by lazy { Links(this) }
     private val wikiSrc by lazy { WikiSrc(this) }
     /** 晶片（#757）：範例、波形、原始碼；狀態在 Rust，畫面在 Chip.kt */
-    private val chip by lazy { Chip(this) }
+    internal val chip by lazy { Chip(this) }
     /** 模型設計台：算式和狀態在 Rust，畫面在 Llm.kt */
     internal val llm by lazy { Llm(this) }
 
@@ -846,6 +846,7 @@ class NookActivity : Activity() {
         if (tab == 5) out.putInt("settings", scrolledTo["設定"] ?: 0)
         if (tab == 6) out.putString("lesson", classroom.lesson.tutor)
         if (tab == Llm.TAB) out.putString("llmAt", llm.at())
+        if (tab == Chip.TAB) out.putString("chipAt", chip.at())
         out.putInt("tab", tab); out.putBoolean("natDock", natDock); out.putBoolean("natMoved", natMoved); if (natSheet) out.putString("natSheet", natSheetAt)
         reading?.let { out.putString("book", it.toString()); out.putString("bookFrom", readFrom?.let(NativeNook::bookFrom)); out.putBoolean("readFull", readFull); out.putInt("bookTab", bookTab) }
         saveBookOf?.let { out.putString("saveBookOf", it.toString()) }
@@ -965,6 +966,7 @@ class NookActivity : Activity() {
                 if (wikiFrom >= 0) render()
                 words.restore(at); if (tab == 1) studyBack(at.getInt("study"))
                 if (tab == Llm.TAB) at.getString("llmAt")?.let(llm::restore)
+                if (tab == Chip.TAB) at.getString("chipAt")?.let(chip::restore)
                 natFrom = at.getInt("natFrom") // goTab(4) 記成館藏了
                 if (signedIn && at.containsKey("video")) hot.reopen(at.getBoolean("video"), b == null)
                 // 服務已經沒在播了：那集停在上次聽到的地方

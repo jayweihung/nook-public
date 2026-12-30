@@ -39,6 +39,8 @@ internal class LlmMap(
     private var epoch = 0
     private var loads = 0
     private var lessons = 0
+    /** 這課是從晶片全圖點進來的：返回回那裡 */
+    private var fromChip = false
     /** 全圖底下的程式練習（#1210） */
     private val code = LlmCode(act)
     /** 數學課的互動（#1210） */
@@ -70,14 +72,17 @@ internal class LlmMap(
     }
 
     /** 晶片全圖點了這裡的一課 */
-    fun openLesson(key: String) = open(key)
+    fun openLesson(key: String) { open(key); fromChip = true }
 
-    fun reset() { epoch++; v = JSONObject(); asked = null; deskOn = false; code.reset() }
+    fun reset() { epoch++; v = JSONObject(); asked = null; deskOn = false; fromChip = false; code.reset() }
 
     /** 返回：課頁回全圖、設計台回全圖（課頁） */
     fun back() {
         if (code.shown) return code.back()
-        if (deskOn) deskOn = false else close()
+        if (deskOn) deskOn = false else {
+            close()
+            if (fromChip) { fromChip = false; return act.chip.fromLlm() }
+        }
         act.render(); act.syncBack()
     }
 
@@ -111,7 +116,7 @@ internal class LlmMap(
 
     /** 開一課：拿內容，後端記下看到這課。[lab]：從「今天再考」來，直接捲到那題。[seen] 是 false（再考、關掉再開接回來）：「下一課」不動 */
     private fun open(key: String, lab: String? = null, seen: Boolean = lab == null) {
-        code.want = null
+        code.want = null; fromChip = false
         if (lab != null || str(v, "open") != key) due = lab
         v = JSONObject(NativeNook.mapDo(if (seen) "open" else "review", key, 0))
         deskOn = false

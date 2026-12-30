@@ -587,7 +587,7 @@ pub fn answer(ex: &str, lab: &str, pick: i32, fill: Option<&str>) -> Value {
 }
 
 /// 後段流程的圖：最慢的路、時脈樹、擁擠圖（畫法在 nook_draw::flow），回多高和圖元
-fn plot(s: &Stages, kind: &str, w: f64) -> Option<(f64, Vec<Prim>)> {
+pub(crate) fn plot(s: &Stages, kind: &str, w: f64) -> Option<(f64, Vec<Prim>)> {
     let c = &chip_theme::WAVE;
     Some(match kind {
         "path" => {
@@ -631,7 +631,7 @@ fn plot(s: &Stages, kind: &str, w: f64) -> Option<(f64, Vec<Prim>)> {
 }
 
 /// 整份版圖放進 w 寬（dp），高照晶片的長寬，最高是寬的 1.3 倍
-fn layout_png(l: &Layout, w: f64, dpr: f64) -> Option<Vec<u8>> {
+pub(crate) fn layout_png(l: &Layout, w: f64, dpr: f64) -> Option<Vec<u8>> {
     let b = l.bounds()?;
     let h = (w * b.height() / b.width().max(1.)).clamp(w * 0.4, w * 1.3);
     let visible = vec![true; l.layers().len()];

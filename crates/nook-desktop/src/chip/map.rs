@@ -62,7 +62,8 @@ impl Root {
         )
     }
 
-    pub(super) fn cm_changed(&mut self) {
+    /// 做完題、上完課：下次畫全圖再拿一次
+    pub(crate) fn cm_changed(&mut self) {
         self.chip.map.asked = None;
     }
 
@@ -72,6 +73,8 @@ impl Root {
             self.cm_load(cx);
         }
         self.cm_station(cx);
+        self.lab_tick(cx);
+        self.mychip_tick(cx);
     }
 
     /// 等著開的那一站：站讀到了就開；讀不到、沒有這一站，回最上面寫原因（地圖很長，捲下去看不到）
@@ -134,6 +137,7 @@ impl Root {
             Some(Go::Llm) => {
                 self.go(Section::Llm, cx);
                 self.map_open(key, cx);
+                self.map_from_chip();
             }
             Some(Go::Wiki) => {
                 self.go(Section::Wiki, cx);
@@ -220,10 +224,17 @@ impl Root {
                 cx.notify();
             },
         };
+        let doors: Vec<Div> = (self.lab_door(t, cx).into_iter())
+            .chain(self.mychip_door(t, cx))
+            .collect();
         let rails = course::rails(m, "chip", Some(w), Some(&folds), Self::cm_open, t, cx);
         Some(
             (div().flex().flex_col().gap(px(24.)))
                 .child(head)
+                .children(
+                    (!doors.is_empty())
+                        .then(|| div().flex().flex_col().gap(px(8.)).children(doors)),
+                )
                 .children((!m.one.is_empty()).then(|| muted(m.one.clone())))
                 .child((div().flex().flex_col().gap(px(8.))).children(rails)),
         )

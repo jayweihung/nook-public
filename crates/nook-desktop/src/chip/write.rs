@@ -38,9 +38,19 @@ struct Boxed {
 }
 
 /// 編不過的那幾行整行墊紅
-struct Marks {
+pub(super) struct Marks {
     rows: Vec<usize>,
     color: Hsla,
+}
+
+impl Marks {
+    pub(super) fn new(rows: Vec<usize>, color: Hsla) -> Marks {
+        Marks { rows, color }
+    }
+
+    pub(super) fn none(color: Hsla) -> Marks {
+        Marks::new(vec![], color)
+    }
 }
 
 impl LineDecorationProvider for Marks {

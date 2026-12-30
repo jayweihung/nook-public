@@ -450,9 +450,11 @@ pub(crate) fn seeing_of(here: &Value, full: bool) -> Seeing {
             }
             if out.chip.is_none() {
                 out.screen = "natasha";
-                // 晶片全圖（同電腦版）；還沒有這張就照下面送畫面上的字
+                // 開著我的晶片（只說跑到哪，不帶他寫的字）、實驗桌是那一頁的，不然是晶片全圖（同電腦版）；
+                // 還沒有這張就照下面送畫面上的字
                 if full {
-                    out.visible = crate::chip_map::seen();
+                    out.visible = (crate::mychip::seen().or_else(crate::lab::seen))
+                        .unwrap_or_else(crate::chip_map::seen);
                 }
             }
         }

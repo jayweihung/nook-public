@@ -1255,7 +1255,7 @@ impl Root {
             .filter(|p| e.shown.get(*p) == Some(&x.id))
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned());
-        let steps = x.steps();
+        let steps = x.shown_steps();
         let buttons = steps.iter().enumerate().map(|(n, st)| {
             let label = format!("{} {}", n + 1, st.label);
             let cur = st
@@ -1427,6 +1427,19 @@ impl Root {
     pub(super) fn ex_open_file(&mut self, id: &str, file: usize, cx: &mut Context<Self>) {
         if let Some(x) = self.chip.ex.get(id).and_then(|x| x.with_open(file)) {
             self.ex_open(x, None, cx);
+        }
+    }
+
+    /// 同上，打開後亮第 `line` 行（電路圖點元件過來）
+    pub(super) fn ex_open_line(
+        &mut self,
+        id: &str,
+        file: usize,
+        line: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(x) = self.chip.ex.get(id).and_then(|x| x.with_open(file)) {
+            self.ex_open(x, Some(InChip::Line(line)), cx);
         }
     }
 

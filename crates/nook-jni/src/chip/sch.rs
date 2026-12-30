@@ -1,7 +1,8 @@
 //! 電路圖（#1121）：.sch 檔和 Yosys 網表（`netlist.json`）都畫成同一種 `SchView`。
 //! 鏡頭、點選在這裡；畫面由 Kotlin 叫 chipSch。圖元跟電腦版同一套（nook-draw 的 sch）。
 
-use nook_core::netlist::{self, Src};
+use nook_core::circuit::Walk;
+use nook_core::netlist::{Circuit, Go, Point, Src};
 use nook_core::sch::Camera;
 use nook_draw::sch as ds;
 
@@ -16,37 +17,36 @@ pub(super) struct Schem {
     shapes: Vec<ds::Shape>,
     /// 跟 `view.instances` 一一對應；.sch 檔是空的
     src: Vec<Option<Src>>,
+    /// 每個元件點了還能往哪去（子模組、切斷的線）；跟 src 一樣
+    go: Vec<Option<Go>>,
+    /// 走到哪一層；只有網表有
+    walk: Option<Walk>,
+    /// 這一層整張畫不下時，可以換著往回看的點
+    points: Vec<Point>,
     /// 還沒畫過是 None
     cam: Option<Camera>,
     /// 上次照多大的畫面放的
     size: (f64, f64),
-    /// 縮放、拖過了：畫面大小變了不重放
-    moved: bool,
+    /// 按過「全部」：畫面大小變了照樣放整張
+    whole: bool,
     /// 兩指縮放的中心
     focus: (f64, f64),
     pub(super) net: Option<usize>,
     pub(super) pick: Option<usize>,
 }
 
-/// 讀 .sch 或網表；錯誤是給人看的一句話
 pub(super) fn open(path: &Path) -> Result<Schem, String> {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let (mut view, src) = if name == eda::NETLIST {
-        let raw = std::fs::read_to_string(path).map_err(|e| format!("{name}：讀不了（{e}）"))?;
-        let c = netlist::parse(&raw)?;
-        (c.view, c.src)
-    } else {
-        let v = SchView::open(path).map_err(|e| format!("{name}：{e}"))?;
-        (v, vec![])
-    };
-    let shapes = std::mem::take(&mut view.shapes);
+    let (o, walk) = ds::open(path)?;
     Ok(Schem {
-        shapes: shapes.into_iter().filter_map(ds::from_core).collect(),
-        view,
-        src,
+        shapes: o.shapes,
+        view: o.view,
+        src: o.src,
+        go: o.go,
+        points: walk.as_ref().map(Walk::points).unwrap_or_default(),
+        walk,
         cam: None,
         size: (0.0, 0.0),
-        moved: false,
+        whole: false,
         focus: (0.0, 0.0),
         net: None,
         pick: None,
@@ -54,41 +54,88 @@ pub(super) fn open(path: &Path) -> Result<Schem, String> {
 }
 
 impl Schem {
-    fn fit(&mut self) {
-        let (w, h) = self.size;
-        self.cam = self.view.bounds.map(|b| Camera::fit(b, w, h));
-        self.moved = false;
+    /// 換一張（進子模組、換一個點往回看、回上一層）
+    fn show(&mut self, c: Circuit) {
+        let o = ds::Opened::from(c);
+        self.points = self.walk.as_ref().map(Walk::points).unwrap_or_default();
+        (self.shapes, self.view, self.src, self.go) = (o.shapes, o.view, o.src, o.go);
+        (self.net, self.pick) = (None, None);
+        // 下次畫的時候照那時的大小放
+        (self.cam, self.whole) = (None, false);
     }
 
-    /// 給 Kotlin 的：下面那行字、「問 Natasha」問的那句（沒點東西是 null）、點到的元件在原始碼哪裡（`design`、`file`、`line` 直接給 chipOpenAt）
+    /// 走一步：`sch-go` 點著的那塊走進去、`sch-crumb` a=第幾站、`sch-from` a=第幾個點往回看。
+    /// 畫不出來就留在原地，回原因；不是這三個回 None
+    pub(super) fn walk(&mut self, what: &str, a: f64) -> Option<Result<(), String>> {
+        let i = a as usize;
+        let w = self.walk.as_mut();
+        let got = match what {
+            "sch-go" => {
+                let i = self.pick.unwrap_or(usize::MAX);
+                let go = self.go.get(i).and_then(Option::as_ref);
+                go.zip(w)
+                    .map(|(g, w)| w.go(g, &self.view.instances[i].name))
+            }
+            "sch-crumb" => w.and_then(|w| w.jump(i)).map(Ok),
+            "sch-from" => self.points.get(i).zip(w).map(|(p, w)| w.pick(&p.key)),
+            _ => return None,
+        };
+        Some(got.map_or(Ok(()), |c| c.map(|c| self.show(c))))
+    }
+
+    /// 可以往回看的點（`sch-points` 才給：一層可能有幾千個）
+    pub(super) fn points(&self) -> Value {
+        (self.points.iter())
+            .map(|p| json!({ "label": p.label, "register": p.register }))
+            .collect()
+    }
+
+    /// 給 Natasha 的：走到哪一層、元件、接線、點著的
+    pub(super) fn tell(&self, max: usize) -> String {
+        let at = self.walk.as_ref().and_then(Walk::tell).unwrap_or_default();
+        let max = max.saturating_sub(at.chars().count());
+        at + &chip_text::schematic(&self.view, self.net, self.pick, max)
+    }
+
+    /// 給 Kotlin 的：下面那行字、「問 Natasha」問的那句（沒點東西是 null）、點到的元件在原始碼哪裡（`design`、`file`、`line` 直接給 chipOpenAt）。
+    /// 沒有 `ex` 的是我的晶片：他取的名字不送給她，不給問（同電腦版）
     pub(super) fn json(&self, v: &mut Value, ex: Option<&Example>) {
         v["info"] = self.view.info(self.net, self.pick).into();
-        v["ask"] = self.view.ask(self.net, self.pick).into();
+        v["ask"] = (ex.and_then(|_| self.view.ask(self.net, self.pick))).into();
+        let go = self.pick.and_then(|i| self.go.get(i)?.as_ref());
+        v["go"] = go.map(Go::say).into();
+        if let Some(w) = &self.walk {
+            (v["crumbs"], v["layer"]) = (json!(w.crumbs()), w.note().into());
+            v["points"] = self.points.len().into();
+        }
         let at = self.pick.and_then(|i| self.src.get(i)?.as_ref());
-        if let Some((s, e)) = at.zip(ex) {
-            v["src"] = json!({ "design": e.seen_name(), "file": s.file, "line": s.line });
+        // 沒收進範例的檔（別的資料夾的 .h）打不開：不給按，寫在哪一行照樣在 info 裡
+        if let Some((s, e)) = at
+            .zip(ex)
+            .filter(|(s, e)| e.file_of(&e.id, &s.file).is_some())
+        {
+            v["src"] = json!({ "design": e.id, "file": s.file, "line": s.line });
         }
     }
 
     /// `zoom-at` a=x、b=y 記中心 → `zoom` a=倍率（>1 拉近）；`pan` a=dx、b=dy；`full` 整張；
-    /// `tap` a=x、b=y：先看導線、再看元件，點空白取消
+    /// `tap` a=x、b=y：先看導線、再看元件，點空白取消。走進去、回上一層見 [`Self::walk`]
     pub(super) fn act(&mut self, what: &str, a: f64, b: f64) {
         if !(a.is_finite() && b.is_finite()) {
             return;
         }
         match what {
             "zoom-at" => self.focus = (a, b),
-            "full" => self.fit(),
+            // 下次畫的時候照那時的大小放整張
+            "full" => (self.cam, self.whole) = (None, true),
             _ => {
                 let Some(cam) = &mut self.cam else { return };
                 match what {
                     "zoom" if a > 0.0 => {
-                        cam.zoom_at(a, self.focus.0, self.focus.1);
-                        self.moved = true;
+                        self.view.zoom(cam, a, self.focus, self.size);
                     }
                     "pan" => {
                         cam.pan(a, b);
-                        self.moved = true;
                     }
                     "tap" => {
                         let (x, y) = cam.to_world(a, b);
@@ -106,13 +153,12 @@ impl Schem {
         }
     }
 
-    /// 畫進 w×h（CSS 像素）的圖元；第一次、或沒動過鏡頭而大小變了就整張放進去
+    /// 畫進 w×h（CSS 像素）的圖元；第一次、或沒動過鏡頭而大小變了就重放
     fn prims(&mut self, w: f64, h: f64) -> Vec<Prim> {
-        if self.cam.is_none() || !self.moved && self.size != (w, h) {
-            self.size = (w, h);
-            self.fit();
-        }
-        self.size = (w, h);
+        let was = std::mem::replace(&mut self.size, (w, h));
+        let b = self.view.bounds;
+        let new = ds::refit(&self.shapes, b, self.whole, self.cam, was, self.size);
+        self.cam = new.or(self.cam);
         let Some(c) = self.cam else { return vec![] };
         let cam = ds::Camera {
             scale: c.scale,
@@ -172,16 +218,16 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!s.prims(360.0, 240.0).is_empty());
         let fit = s.cam.unwrap();
-        let ex = Example {
-            design: Some("inv".into()),
-            ..Default::default()
-        };
+        let ex: Example = serde_json::from_value(json!({
+            "id": "inv", "title": "反相器", "files": [{ "name": "inv.sv" }]
+        }))
+        .unwrap();
         let say = |s: &Schem| {
             let mut v = json!({});
             s.json(&mut v, Some(&ex));
             v
         };
-        assert_eq!(say(&s)["info"], "3 個元件");
+        assert_eq!(say(&s)["info"], "1 個元件");
         // 點 NOT 本體：有原始碼位置
         let i = (s.view.instances.iter())
             .position(|i| i.symbol == "$not")
@@ -195,6 +241,14 @@ mod tests {
             json!({ "design": "inv", "file": "inv.sv", "line": 4 })
         );
         assert!(v["ask"].as_str().unwrap().contains("（inv.sv:4）"), "{v}");
+        // 範例沒收那個檔：不給按，在哪一行照樣寫著
+        let mut none = json!({});
+        s.json(&mut none, Some(&Example::default()));
+        assert!(none.get("src").is_none(), "{none}");
+        assert!(
+            none["info"].as_str().unwrap().contains("inv.sv:4"),
+            "{none}"
+        );
         // 點導線：選網路、元件取消
         let w = s.view.nets[0].wires[0];
         let (x, y) = fit.to_screen((w[0] + w[2]) / 2.0, (w[1] + w[3]) / 2.0);
@@ -203,8 +257,13 @@ mod tests {
         assert!(v["info"].as_str().unwrap().starts_with("網路 "), "{v}");
         assert!(v.get("src").is_none());
         assert!(v["ask"].as_str().unwrap().contains("這條線"), "{v}");
+        // 我的晶片（沒有範例）：他取的名字不拿去問她
+        let mut own = json!({});
+        s.json(&mut own, None);
+        assert_eq!(own["info"], v["info"]);
+        assert!(own["ask"].is_null(), "{own}");
         s.act("tap", -500.0, -500.0);
-        assert_eq!(say(&s)["info"], "3 個元件");
+        assert_eq!(say(&s)["info"], "1 個元件");
         assert!(say(&s)["ask"].is_null());
         // 兩指放大後畫面變大不重放；full 放回整張
         s.act("zoom-at", 100.0, 80.0);
@@ -215,9 +274,41 @@ mod tests {
         s.prims(700.0, 500.0);
         assert_eq!(s.cam.unwrap(), zoomed);
         s.act("full", 0.0, 0.0);
+        s.prims(700.0, 500.0);
         assert_ne!(s.cam.unwrap(), zoomed);
         s.act("pan", f64::NAN, 0.0);
         assert!(s.cam.unwrap().ox.is_finite());
+    }
+
+    // mutation：「全部」當成自己拖過、還沒畫就按放出 0 倍、拖過的也重放 → 紅
+    #[test]
+    fn 按過全部_折疊開合還是整張() {
+        let dir = std::env::temp_dir().join(format!("nook-sch-full-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(eda::NETLIST);
+        std::fs::write(&path, NOT).unwrap();
+        let (wide, thin) = ((840.0, 700.0), (460.0, 360.0));
+        for early in [false, true] {
+            let mut s = open(&path).unwrap();
+            let whole = |s: &Schem, (w, h)| Some(Camera::fit(s.view.bounds.unwrap(), w, h));
+            if !early {
+                s.prims(wide.0, wide.1);
+            }
+            s.act("full", 0.0, 0.0);
+            for size in [wide, thin, wide] {
+                s.prims(size.0, size.1);
+                assert_eq!(s.cam, whole(&s, size));
+            }
+            // 自己拖過的不動；再按一次「全部」又跟著走
+            s.act("pan", 30.0, 0.0);
+            let mine = s.cam;
+            s.prims(thin.0, thin.1);
+            assert_eq!(s.cam, mine);
+            s.act("full", 0.0, 0.0);
+            s.prims(wide.0, wide.1);
+            assert_eq!(s.cam, whole(&s, wide));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // mutation：put 不拿回收著的那張 → 返回時又縮回整張；關掉時沒丟 → 下次打開是放大的
