@@ -587,12 +587,208 @@ pub struct Example {
     /// 學習路線上的第幾個、學完會什麼；只有 [`Client::eda_examples_head`] 拿的那幾個有
     #[serde(deserialize_with = "lenient_one")]
     pub path: Option<PathStep>,
+    /// 講得更深的那一節 Wiki（#1452）；沒有是 None
+    #[serde(deserialize_with = "lenient_one")]
+    pub deep: Option<Deep>,
+    /// 「從原理推」（#1452）；只有單筆完整內容才有
+    #[serde(deserialize_with = "lenient_one")]
+    pub derive: Option<Derive>,
+    /// 「實際接」：零件怎麼選、電表量哪裡（#1452）；只有單筆完整內容才有
+    #[serde(deserialize_with = "lenient")]
+    pub hookup: Vec<Hookup>,
 }
 
-/// 學習路線的一站：第幾個（1 起）、學完會什麼
+/// 一課裡整頁都是字的分頁，內容是 Markdown，跟 Wiki 頁同一種排法
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leaf {
+    /// 從基本定律推到課裡的公式
+    Derive,
+    /// 零件怎麼選、電表量哪裡
+    Hookup,
+}
+
+impl Leaf {
+    pub const ALL: [Leaf; 2] = [Leaf::Derive, Leaf::Hookup];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Leaf::Derive => "derive",
+            Leaf::Hookup => "hookup",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Leaf::Derive => "從原理推",
+            Leaf::Hookup => "實際接",
+        }
+    }
+
+    pub fn of(key: &str) -> Option<Leaf> {
+        Self::ALL.into_iter().find(|l| l.key() == key)
+    }
+
+    /// 給 Natasha：他停在這一頁（全文後端有）
+    pub fn say(self, title: &str) -> Vec<String> {
+        vec![format!("正在看「{}」：{title}", self.name())]
+    }
+}
+
+/// 「實際接」的一段
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Hookup {
+    pub title: String,
+    pub text: String,
+    /// 出處的網址，沒有是空的
+    #[serde(deserialize_with = "crate::journey::or_default")]
+    pub source: String,
+}
+
+/// 從基本定律一步一步推到課裡的公式
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Derive {
+    pub title: String,
+    /// Markdown，數學式是 LaTeX，跟 Wiki 頁同一種
+    pub md: String,
+    #[serde(deserialize_with = "lenient")]
+    pub sources: Vec<DeriveSource>,
+    /// 更底層的物理、數學在 Wiki 哪幾節
+    #[serde(deserialize_with = "lenient")]
+    pub wiki: Vec<Deep>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct DeriveSource {
+    pub title: String,
+    #[serde(deserialize_with = "crate::journey::or_default")]
+    pub page: String,
+    #[serde(deserialize_with = "crate::journey::or_default")]
+    pub url: String,
+    #[serde(deserialize_with = "crate::journey::or_default")]
+    pub license: String,
+}
+
+impl Derive {
+    /// 整頁的 markdown（還沒 [`crate::wiki::prepare`]）：推導、再往下的 Wiki、來源。
+    /// Wiki 的連結是 `wiki:頁#節`，用 [`Deep::of_link`] 拆
+    pub fn page(&self) -> String {
+        let mut out = self.md.trim().to_owned();
+        let deep: Vec<_> = (self.wiki.iter())
+            .filter(|d| !d.slug.trim().is_empty())
+            .map(|d| format!("- [{}](<{}>)", plain(d.name()), d.link()))
+            .collect();
+        if !deep.is_empty() {
+            out.push_str(&format!("\n\n### 再往下\n\n{}", deep.join("\n")));
+        }
+        let from: Vec<_> = (self.sources.iter())
+            .filter(|s| !s.title.trim().is_empty())
+            .map(|s| {
+                let t = plain(&s.title);
+                let t = match s.url.starts_with("https://") {
+                    true => format!("[{t}](<{}>)", s.url),
+                    false => t,
+                };
+                let more = [s.page.trim(), s.license.trim()].map(plain);
+                let more = more.iter().filter(|x| !x.is_empty());
+                more.fold(format!("- {t}"), |a, x| format!("{a}，{x}"))
+            })
+            .collect();
+        if !from.is_empty() {
+            out.push_str(&format!("\n\n### 來源\n\n{}", from.join("\n")));
+        }
+        out
+    }
+}
+
+/// 放進 markdown 的一小段字：會變成記號的跳脫
+fn plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.trim().chars() {
+        if matches!(c, '[' | ']' | '\\' | '*' | '_' | '`' | '<' | '$') {
+            out.push('\\');
+        }
+        out.push(if c == '\n' { ' ' } else { c });
+    }
+    out
+}
+
+/// 「講深一點」開到哪：Wiki 頁、頁裡的哪一節（沒寫就開在最上面）
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Deep {
+    pub slug: String,
+    pub anchor: Option<String>,
+    pub title: String,
+}
+
+impl Deep {
+    /// 按鈕上的字：「講深一點：整流電路」
+    pub fn say(&self) -> String {
+        format!("講深一點：{}", self.name())
+    }
+
+    /// 沒給名字就用頁名最後一段
+    fn name(&self) -> &str {
+        let last = || self.slug.rsplit('/').next().unwrap_or_default();
+        let t = Some(self.title.trim()).filter(|t| !t.is_empty());
+        t.unwrap_or_else(last)
+    }
+
+    fn link(&self) -> String {
+        match self.anchor.as_deref().filter(|a| !a.is_empty()) {
+            Some(a) => format!("wiki:{}#{a}", self.slug),
+            None => format!("wiki:{}", self.slug),
+        }
+    }
+
+    /// [`Derive::page`] 的 Wiki 連結開到哪；不是就 None
+    pub fn of_link(url: &str) -> Option<(&str, Option<&str>)> {
+        let u = crate::wiki::link_slug(url)?;
+        Some(match u.split_once('#') {
+            Some((slug, a)) => (slug, Some(a).filter(|a| !a.is_empty())),
+            None => (u, None),
+        })
+    }
+}
+
+/// 學習路線有兩條（#1452），各自從第 1 個數起
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Track {
+    /// 沒寫、這版還不認得的都算數位
+    #[default]
+    Digital,
+    Circuit,
+}
+
+impl Track {
+    pub const ALL: [Track; 2] = [Track::Digital, Track::Circuit];
+
+    /// 手機傳回來的代號
+    pub fn key(self) -> &'static str {
+        match self {
+            Track::Digital => "digital",
+            Track::Circuit => "circuit",
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Track::Digital => "數位",
+            Track::Circuit => "電路",
+        }
+    }
+}
+
+/// 學習路線的一站：哪一條的第幾個（1 起）、學完會什麼
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct PathStep {
+    #[serde(deserialize_with = "crate::journey::or_default")]
+    pub track: Track,
     pub no: usize,
     pub goal: String,
     /// 他自己做到哪；只有 [`Client::eda_path_labs`] 拿的有
@@ -1141,8 +1337,10 @@ pub struct ExBrowse {
     pub sections: Option<Vec<ExSection>>,
     /// 來源集和個數（照搜尋算），多的在前
     pub sources: Vec<(String, usize)>,
-    /// 學習路線，照順序；畫的時候用 [`Self::route`]
+    /// 兩條學習路線接在一起，各自照順序；畫的時候用 [`Self::route`]
     path: Vec<Example>,
+    /// 他挑的那條；讀的時候用 [`Self::track`]
+    track: Track,
     /// 路線上每個做到哪（照 id）：跟著人走，不存本機；還沒拿到是空的
     labs: HashMap<String, PathLabs>,
     /// 換搜尋、來源、重新整理加一：晚回來的舊結果對不上就丟
@@ -1205,6 +1403,7 @@ impl ExBrowse {
         *self = ExBrowse {
             gen: self.gen,
             labs: std::mem::take(&mut self.labs),
+            track: self.track,
             behind: true,
             ..last
         };
@@ -1232,6 +1431,8 @@ impl ExBrowse {
         }
         if let Some(p) = page.path {
             self.path = p;
+            // 同一條的排在一起，裡面的先後不動
+            (self.path).sort_by_key(|x| track_of(x) as u8);
         }
         let search = !self.q.is_empty();
         let routed = !self.route().is_empty();
@@ -1347,12 +1548,46 @@ impl ExBrowse {
         self.sections.iter().flatten().map(|s| s.count).sum()
     }
 
-    /// 照順序學的那幾個，放在各級前面；在搜尋、挑來源、只看有波形的時不放（空的）
+    /// 照順序學的那幾個（他挑的那條），放在各級前面；在搜尋、挑來源、只看有波形的時不放（空的）
     pub fn route(&self) -> &[Example] {
         if self.q.is_empty() && self.source.is_none() && !self.wave {
-            &self.path
+            self.lane(self.track())
         } else {
             &[]
+        }
+    }
+
+    fn lane(&self, t: Track) -> &[Example] {
+        let from = self.path.partition_point(|x| (track_of(x) as u8) < t as u8);
+        let n = self.path[from..].partition_point(|x| track_of(x) == t);
+        &self.path[from..from + n]
+    }
+
+    /// 現在看哪一條：他挑的那條沒有課就看另一條
+    pub fn track(&self) -> Track {
+        let has = |t: &Track| !self.lane(*t).is_empty();
+        (std::iter::once(self.track).chain(Track::ALL))
+            .find(has)
+            .unwrap_or_default()
+    }
+
+    /// 換一條；一樣就回 false
+    pub fn set_track(&mut self, t: Track) -> bool {
+        let new = self.track() != t;
+        self.track = t;
+        new
+    }
+
+    /// 能換的那幾條和各有幾課；只有一條、現在不放路線時是空的（不用畫切換）
+    pub fn tracks(&self) -> Vec<(Track, usize)> {
+        let l: Vec<_> = (Track::ALL.into_iter())
+            .map(|t| (t, self.lane(t).len()))
+            .filter(|(_, n)| *n > 0)
+            .collect();
+        if l.len() > 1 && !self.route().is_empty() {
+            l
+        } else {
+            Vec::new()
         }
     }
 
@@ -1403,6 +1638,51 @@ impl ExBrowse {
     pub fn find(&self, id: &str) -> Option<&Example> {
         self.all().find(|x| x.id == id)
     }
+}
+
+impl Example {
+    /// 開得了的「講深一點」：沒寫哪一頁的不算
+    pub fn deep(&self) -> Option<&Deep> {
+        self.deep.as_ref().filter(|d| !d.slug.trim().is_empty())
+    }
+}
+
+impl Example {
+    /// 這一課的這一頁：標題和整頁的 markdown；沒寫的是 None
+    pub fn leaf(&self, leaf: Leaf) -> Option<(String, String)> {
+        match leaf {
+            Leaf::Derive => (self.derive.as_ref())
+                .filter(|d| !d.md.trim().is_empty())
+                .map(|d| (d.title.clone(), d.page())),
+            Leaf::Hookup => {
+                let parts: Vec<_> = (self.hookup.iter())
+                    .filter(|h| !h.text.trim().is_empty())
+                    .map(|h| {
+                        let from = match h.source.strip_prefix("https://") {
+                            Some(rest) => {
+                                let site = rest.split('/').next().unwrap_or_default();
+                                let site = plain(site.trim_start_matches("www."));
+                                format!("\n\n[出處：{site}](<{}>)", h.source)
+                            }
+                            None => String::new(),
+                        };
+                        format!("### {}\n\n{}{from}", plain(&h.title), plain(&h.text))
+                    })
+                    .collect();
+                (!parts.is_empty()).then(|| ("零件怎麼選、怎麼量".into(), parts.join("\n\n")))
+            }
+        }
+    }
+
+    pub fn leaves(&self) -> Vec<Leaf> {
+        (Leaf::ALL.into_iter())
+            .filter(|l| self.leaf(*l).is_some())
+            .collect()
+    }
+}
+
+fn track_of(x: &Example) -> Track {
+    x.path.as_ref().map(|p| p.track).unwrap_or_default()
 }
 
 /// 範例檔名只收後端用的字元 [A-Za-z0-9._-]，不能 . 開頭（擋 ..、隱藏檔；沒有 /、\ 就拼不出別的路徑），
@@ -3275,7 +3555,7 @@ mod tests {
             path: Some(PathStep {
                 no,
                 goal: "會數數".into(),
-                labs: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -3302,6 +3582,122 @@ mod tests {
         assert!(b.set("", None));
         assert!(b.got_head(b.gen, head(None)).is_empty());
         assert_eq!(b.route().len(), 2);
+    }
+
+    // mutation：兩條混在一起、另一條的動手題擋住「做完幾個」、挑的那條沒課還停在空的、認不得的 track 整個範例不見 → 紅
+    #[test]
+    fn 從原理推_一頁() {
+        let e: Example = serde_json::from_value(serde_json::json!({
+            "derive": {
+                "title": "漣波", "from": "電荷守恆", "md": "### 從哪裡開始\n\n$$Q = CV$$\n",
+                "checks": [{"key": "ripple_v"}],
+                "wiki": [{"slug": "硬體/整流 電路", "anchor": "濾波器", "title": "濾波器"}, {"slug": ""}, {"slug": "a/b"}],
+                "sources": [
+                    {"title": "尼曼 [4 版]", "page": "式 2.9", "url": null, "license": null},
+                    {"title": "Kuphaldt", "url": "https://ibiblio.org/kuphaldt", "license": "CC BY 4.0"},
+                    {"title": "壞的", "url": "javascript:1"},
+                ],
+            }
+        }))
+        .unwrap();
+        assert_eq!(e.leaves(), [Leaf::Derive]);
+        let (title, md) = e.leaf(Leaf::Derive).unwrap();
+        assert_eq!(title, "漣波");
+        assert_eq!(
+            md,
+            "### 從哪裡開始\n\n$$Q = CV$$\n\n### 再往下\n\n- [濾波器](<wiki:硬體/整流 電路#濾波器>)\n- [b](<wiki:a/b>)\n\n\
+             ### 來源\n\n- 尼曼 \\[4 版\\]，式 2.9\n- [Kuphaldt](<https://ibiblio.org/kuphaldt>)，CC BY 4.0\n- 壞的"
+        );
+        assert_eq!(
+            Deep::of_link("wiki:硬體/整流 電路#濾波器"),
+            Some(("硬體/整流 電路", Some("濾波器")))
+        );
+        assert_eq!(Deep::of_link("wiki:a/b"), Some(("a/b", None)));
+        assert_eq!(Deep::of_link("https://a"), None);
+        // 沒有內容、整個壞掉的：當沒有，不拖累這一課
+        for bad in [
+            serde_json::json!({"md": " "}),
+            serde_json::json!(3),
+            serde_json::Value::Null,
+        ] {
+            let e: Example = serde_json::from_value(serde_json::json!({ "derive": bad })).unwrap();
+            assert!(e.leaves().is_empty());
+        }
+    }
+
+    #[test]
+    fn 實際接_一頁() {
+        let e: Example = serde_json::from_value(serde_json::json!({"hookup": [
+            {"title": "二極體怎麼選", "text": "看 *三個* 數字。", "source": "https://www.a.b/c.pdf"},
+            {"title": "空的", "text": " "}, 3,
+            {"title": "安全", "text": "只碰二次側。", "source": null},
+        ]}))
+        .unwrap();
+        assert_eq!(e.leaves(), [Leaf::Hookup]);
+        assert_eq!(
+            e.leaf(Leaf::Hookup).unwrap().1,
+            "### 二極體怎麼選\n\n看 \\*三個\\* 數字。\n\n[出處：a.b](<https://www.a.b/c.pdf>)\n\n### 安全\n\n只碰二次側。"
+        );
+    }
+
+    #[test]
+    fn 範例清單_兩條路線() {
+        let list = |s: &str| serde_json::from_str::<Examples>(s).unwrap().examples;
+        let head = |path| ExPage {
+            path: Some(path),
+            ..page(&[("入門", 4)], &[("builtin", 4)], vec![])
+        };
+        let ids = |b: &ExBrowse| b.route().iter().map(|x| x.id.clone()).collect::<Vec<_>>();
+        let l = list(
+            r#"{"examples":[
+            {"id":"rect","path":{"no":1,"track":"circuit"},"deep":{"slug":"硬體-電子/整流電路","anchor":"lv","title":""}},
+            {"id":"d1","path":{"no":1}},
+            {"id":"rc","path":{"no":2,"track":"circuit"},"deep":{"slug":""}},
+            {"id":"d2","path":{"no":2,"track":"還沒有的"}}]}"#,
+        );
+        assert_eq!(l.len(), 4);
+        assert_eq!(l[0].deep().unwrap().say(), "講深一點：整流電路");
+        assert!(l[2].deep().is_none());
+        let mut b = ExBrowse::default();
+        assert!(b.set("", None));
+        b.got_head(b.gen, head(l.clone()));
+        assert_eq!(
+            (b.track(), ids(&b)),
+            (Track::Digital, vec!["d1".into(), "d2".into()])
+        );
+        assert_eq!(b.tracks(), [(Track::Digital, 2), (Track::Circuit, 2)]);
+        // 只算自己那條的動手題
+        let labs = PathLabs {
+            total: 3,
+            right: 3,
+            again: vec![],
+        };
+        b.got_labs(["rect", "rc"].map(|k| (k.to_owned(), labs.clone())).into());
+        assert_eq!(b.route_title(), "照順序學");
+        assert!(b.set_track(Track::Circuit));
+        assert!(!b.set_track(Track::Circuit));
+        assert_eq!(ids(&b), ["rect", "rc"]);
+        assert_eq!(b.route_title(), "照順序學 · 做完 2／2");
+        // 換到另一條，兩條的都還找得到（連結、Natasha 用）
+        assert!(b.find("d1").is_some());
+        // 重新整理留在同一條；放上次存的也是
+        b.renew();
+        b.got_head(b.gen, head(l.clone()));
+        assert_eq!(b.track(), Track::Circuit);
+        let last = b.clone();
+        b.reset();
+        assert!(b.put_last(ExBrowse {
+            track: Track::Digital,
+            ..last
+        }));
+        assert_eq!(b.track(), Track::Circuit);
+        // 搜尋時不畫切換；那條沒課了就看另一條，也不用切換
+        assert!(b.set("alu", None));
+        assert!(b.tracks().is_empty());
+        assert!(b.set("", None));
+        b.got_head(b.gen, head(l[1..2].to_vec()));
+        assert_eq!((b.track(), ids(&b)), (Track::Digital, vec!["d1".into()]));
+        assert!(b.tracks().is_empty());
     }
 
     // mutation：缺一個也算「做完幾個」、下一個挑到做完的、搜尋時還寫、換成上次存的就把進度弄丟 → 紅

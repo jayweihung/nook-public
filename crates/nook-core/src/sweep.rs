@@ -7,9 +7,12 @@ mod live;
 
 pub use guess::Guess;
 
+use std::collections::HashMap;
+
 use serde::Deserialize;
 
 use crate::api::lenient;
+use crate::journey::or_default;
 use crate::scope::{self, Load, Measure};
 
 /// 範例的 `sweep`
@@ -26,6 +29,31 @@ pub struct Spec {
     pub knobs: Vec<Knob>,
     #[serde(deserialize_with = "lenient")]
     pub runs: Vec<Run>,
+    /// 量測表哪幾項有手算的公式
+    #[serde(deserialize_with = "lenient")]
+    pub hand: Vec<Formula>,
+}
+
+/// 手算用的公式：`key` 是量測的欄位名（`ripple_v`）
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Formula {
+    pub key: String,
+    pub formula: String,
+    /// 出自哪裡：`尼曼第 2 章式 2.9`
+    pub source: String,
+}
+
+/// 一組旋鈕的手算值，後端算好的
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Worked {
+    pub v: Option<f64>,
+    /// 代進去的樣子：`12÷(2×60×100×470µ)`
+    pub with: String,
+    /// 這一組（像壞掉的電路）的公式跟整課的不一樣時才有；整課那份的出處就不適用
+    #[serde(deserialize_with = "crate::journey::or_default")]
+    pub formula: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -39,6 +67,8 @@ pub struct Knob {
     pub start: usize,
     /// 這個旋鈕是什麼、為什麼會變
     pub why: String,
+    /// 每一格叫什麼（「哪裡壞了」：正常、D3 斷路…）：有就寫它，不寫數值
+    pub labels: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -46,6 +76,9 @@ pub struct Knob {
 pub struct Run {
     /// 每個旋鈕在第幾格
     pub at: Vec<usize>,
+    /// 手算值；公式不適用的（壞掉那幾組）沒有那個 key
+    #[serde(deserialize_with = "or_default")]
+    pub hand: HashMap<String, Worked>,
     #[serde(flatten)]
     pub curve: Load,
 }
@@ -53,6 +86,9 @@ pub struct Run {
 impl Knob {
     /// 寫在畫面上的值：`5 fF`、`20 kΩ`
     pub fn text(&self, i: usize) -> String {
+        if let Some(l) = self.labels.get(i) {
+            return l.clone();
+        }
         self.values.get(i).map_or("—".into(), |v| self.say(*v))
     }
 
@@ -110,6 +146,17 @@ pub struct Row {
     pub how: &'static str,
     pub now: String,
     pub before: Option<String>,
+    /// 手算的對照；沒有公式、公式不適用、答案蓋著時沒有
+    pub hand: Option<Hand>,
+}
+
+/// 量測表一列的手算對照
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hand {
+    /// `手算 2.13 V，多 38%`
+    pub say: String,
+    /// 公式、代進去的數字、出處，一行一個
+    pub how: Vec<String>,
 }
 
 /// 撥到哪：每個旋鈕在第幾格；拖到兩格中間的另外記值，曲線是 App 算的
@@ -433,6 +480,10 @@ impl Sweep {
     /// 猜的時候看哪一段：輸入跳的那一刻、整段時間、輸出往上還是往下。
     /// 時間照「只動撥過的那個旋鈕」最慢的那格抓，看不出這次是哪格
     fn frame(&self) -> Option<(f64, (f64, f64), bool)> {
+        // 整流是一直重複的波，沒有「跳一下」可以猜
+        if self.spec.kind == "rectifier" {
+            return None;
+        }
         let vdd = self.spec.vdd;
         let first = |l: &Load| {
             let sig = |i: bool| l.signals.iter().find(|s| s.input == i);
@@ -493,6 +544,10 @@ impl Sweep {
 
     /// 剛打開先放大到最早發生的那一項：整段裡看不出差多少
     pub fn first(&self) -> Option<&'static str> {
+        // 整流先看整段；要看漣波那一段自己點那一列
+        if self.spec.kind == "rectifier" {
+            return None;
+        }
         let l = self.now()?;
         let mark = |k: &'static str| Some((k, l.mark(k)?.t0));
         (self.table().iter().filter_map(|r| mark(r.0)))
@@ -505,6 +560,9 @@ impl Sweep {
         let how = "先用生活裡的比喻講，再說電路裡真的發生什麼事，最後說設計晶片的人會怎麼處理。";
         match (self.turned(), self.now()) {
             (Some(_), Some(_)) => format!("我撥了{}。為什麼會這樣？{how}", self.say(pick)),
+            _ if self.spec.kind == "rectifier" => {
+                format!("這幾個旋鈕各會讓輸出的漣波和二極體電流怎麼變？{how}")
+            }
             _ => format!("這幾個旋鈕各會讓電路怎麼變快變慢？{how}"),
         }
     }
@@ -527,15 +585,57 @@ impl Sweep {
         (self.table().iter())
             .filter_map(|&(key, name, how)| {
                 let (a, before) = (text(now, key), text(was, key));
-                (a.is_some() || before.is_some()).then(|| Row {
+                // 整流壞掉的那幾組量不到的項目後端就不給：現在這格沒有，整列不寫
+                let listed = a.is_some() || (before.is_some() && self.spec.kind != "rectifier");
+                listed.then(|| Row {
                     key,
                     name,
                     how,
                     now: a.unwrap_or(if self.covered() { "？" } else { "—" }.into()),
                     before,
+                    hand: self.hand(key),
                 })
             })
             .collect()
+    }
+
+    /// 現在這格的手算值：差幾成是跟模擬量到的比
+    fn hand(&self, key: &str) -> Option<Hand> {
+        let mine = |k: &str| k.trim_end_matches("_v").trim_end_matches("_a") == key;
+        let sim = self.now()?.measure.get(key)?;
+        // 停在兩格中間的沒有手算值
+        if self.here.live.is_some() {
+            return None;
+        }
+        let run = (self.spec.runs.iter()).find(|r| r.at == self.here.at)?;
+        let (_, w) = run.hand.iter().find(|(k, _)| mine(k))?;
+        let v = w.v.filter(|v| v.is_finite())?;
+        let f = self.spec.hand.iter().find(|f| mine(&f.key))?;
+        let off = match (v / sim - 1.) * 100. {
+            p if !p.is_finite() => String::new(),
+            p if p.abs() < 0.5 => "，跟模擬一樣".into(),
+            p if p > 0. => format!("，多 {p:.0}%"),
+            p => format!("，少 {:.0}%", -p),
+        };
+        let (formula, source) = match w.formula.trim() {
+            "" => (f.formula.as_str(), f.source.trim()),
+            own => (own, ""),
+        };
+        let how = [
+            formula.to_owned(),
+            match w.with.trim() {
+                "" => String::new(),
+                with => format!("＝ {with} ＝ {}", Measure::say(key, v)),
+            },
+            match source {
+                "" => String::new(),
+                s => format!("出處：{s}"),
+            },
+        ];
+        Some(Hand {
+            say: format!("手算 {}{off}", Measure::say(key, v)),
+            how: how.into_iter().filter(|s| !s.trim().is_empty()).collect(),
+        })
     }
 
     /// 差多少寫成一句：講放大的那一項，沒選就講差最多倍的；沒撥過寫怎麼玩
@@ -564,6 +664,20 @@ impl Sweep {
         let (Some(a), Some(b)) = (self.before(), self.now()) else {
             return turned;
         };
+        // 整流沒有快慢：講點著的那一項（沒點講漣波）從多少變多少
+        if self.spec.kind == "rectifier" {
+            let key = pick.unwrap_or("ripple");
+            let has = |l: &Load| l.measure.get(key).is_some();
+            let row = (self.table().iter()).find(|r| r.0 == key && has(a) && has(b));
+            return match row {
+                Some((k, name, _)) => format!(
+                    "{turned}：{name}從 {} 變 {}",
+                    a.measure.text(k),
+                    b.measure.text(k)
+                ),
+                None => turned,
+            };
+        }
         let best = (self.table().iter())
             .filter(|(k, ..)| Measure::slow_key(k))
             .filter_map(|(k, name, _)| {
@@ -754,6 +868,7 @@ mod tests {
                 kind: "fall".into(),
                 t0: 0.1,
                 t1,
+                ..Default::default()
             }];
         }
         assert_eq!(s.first(), Some("fall"));
@@ -951,6 +1066,55 @@ mod tests {
             assert!(Sweep::new(s).is_none());
         }
         assert_eq!(sweep().spec.runs.len(), 4, "壞的曲線拿掉");
+    }
+
+    #[test]
+    fn 量測表帶手算的對照() {
+        let run = |c: usize, sim: f64, hand: serde_json::Value| {
+            serde_json::json!({"at": [c], "t": [0., 1.], "hand": hand,
+                "signals": [{"name": "vS", "input": true, "v": [0., 1.]}, {"name": "vO", "v": [0., 1.]}],
+                "measure": {"ripple_v": sim, "vavg_v": 11.}})
+        };
+        let spec: Spec = serde_json::from_value(serde_json::json!({
+            "vdd": 13.4, "kind": "rectifier",
+            "knobs": [{"key": "c", "values": [1., 2., 3., 4.], "start": 0}],
+            "hand": [{"key": "ripple_v", "formula": "Vr ＝ VM ÷ (2×f×R×C)", "source": "尼曼式 2.9"}],
+            "runs": [
+                run(0, 1.537, serde_json::json!({"ripple_v": {"v": 2.128, "with": "12÷(2×60×100×470µ)"}})),
+                run(1, 2., serde_json::json!({"ripple_v": {"v": 1.999, "with": ""}})),
+                run(2, 2., serde_json::Value::Null),
+                run(3, 3.1, serde_json::json!({"ripple_v": {"v": 4.255, "with": "12÷(60×100×470µ)", "formula": "Vr ＝ VM ÷ (f×R×C)"}})),
+            ],
+        }))
+        .unwrap();
+        let mut s = Sweep::new(spec).unwrap();
+        let hand = |s: &Sweep, k| s.rows().into_iter().find(|r| r.key == k).unwrap().hand;
+        let h = hand(&s, "ripple").unwrap();
+        assert_eq!(h.say, "手算 2.13 V，多 38%");
+        assert_eq!(
+            h.how,
+            [
+                "Vr ＝ VM ÷ (2×f×R×C)",
+                "＝ 12÷(2×60×100×470µ) ＝ 2.13 V",
+                "出處：尼曼式 2.9"
+            ]
+        );
+        assert_eq!(hand(&s, "vavg"), None, "沒有公式的");
+        s.set(0, 1);
+        let h = hand(&s, "ripple").unwrap();
+        assert_eq!(
+            (h.say.as_str(), h.how.len()),
+            ("手算 2.00 V，跟模擬一樣", 2)
+        );
+        s.set(0, 2);
+        assert_eq!(hand(&s, "ripple"), None, "這組公式不適用");
+        s.set(0, 3);
+        let how = hand(&s, "ripple").unwrap().how;
+        assert_eq!(
+            how,
+            ["Vr ＝ VM ÷ (f×R×C)", "＝ 12÷(60×100×470µ) ＝ 4.25 V"],
+            "這一組自己的公式"
+        );
     }
 
     #[test]

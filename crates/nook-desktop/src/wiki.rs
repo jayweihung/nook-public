@@ -1012,6 +1012,17 @@ impl Root {
         self.open_wiki_with(slug, push, None, cx);
     }
 
+    /// 開一頁並捲到那一節；沒說哪節、對不到就在最上面
+    pub(crate) fn open_wiki_at(
+        &mut self,
+        slug: String,
+        anchor: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_wiki(slug, true, cx);
+        self.wiki.read.aim = anchor;
+    }
+
     /// `got` 是已經拿到的這頁（剛進 Wiki 時跟「上次讀到哪」一起拿的），沒有就現在拿
     fn open_wiki_with(
         &mut self,
@@ -1067,6 +1078,7 @@ impl Root {
                         // 句子旁的 ↗ 先換成連結，prepare 會把剩下的 HTML 拿掉
                         let md = wiki_read::quote_links(&p.markdown);
                         let (md, figs, maths) = wiki::prepare(&md, &p.targets, &p.audio);
+                        let md = wiki::with_tries(&md, &p.headings, &p.tries);
                         let sections = wiki::sections(&md);
                         Shown {
                             anchors: wiki_read::anchors(&sections, &p.headings),
@@ -1254,6 +1266,9 @@ impl Root {
             self.wiki_play(url.to_owned(), cx);
         } else if let Some(q) = wiki_read::link_quote(url) {
             self.wiki_open_quote(q, cx);
+        } else if let Some(id) = wiki::try_id(url) {
+            self.go(crate::Section::Chip, cx);
+            self.chip_try(id, cx);
         } else if let Some(slug) = wiki::link_slug(url) {
             self.open_wiki(slug.to_owned(), true, cx);
         } else if url

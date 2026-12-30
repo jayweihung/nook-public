@@ -417,6 +417,8 @@ pub enum Doing {
     Play,
     /// 改數值看曲線
     Sweep,
+    /// 在看「從原理推」「實際接」
+    Leaf(crate::eda::Leaf),
     /// 自己寫 Verilog 跟標準答案比（他寫的字問的那一次才帶，見 [`ChipAt::writing`]）
     Write,
     /// 十二站
@@ -462,6 +464,16 @@ pub fn starters(topic: Option<&str>, doing: Doing) -> &'static [&'static str] {
                 "這幾個旋鈕各會讓電路怎麼變？",
                 "撥哪一個差最多？為什麼？",
                 "出一個目標讓我撥出來",
+            ],
+            Doing::Leaf(crate::eda::Leaf::Derive) => &[
+                "哪一步用了近似？為什麼可以這樣算？",
+                "換一組數字，從頭算一次給我看",
+                "什麼情況下這個公式就不能用了？",
+            ],
+            Doing::Leaf(crate::eda::Leaf::Hookup) => &[
+                "我手上的零件規格不一樣，要怎麼換？",
+                "量出來的數字不對，先查哪裡？",
+                "哪一步最容易接錯？",
             ],
             Doing::Write => &[
                 "這一題要從哪裡下手？",

@@ -1609,10 +1609,10 @@ mod tests {
 
         // Wiki：閱讀紀錄卡住，頁照樣出來；慢的那頁晚回來，不蓋掉後來開的
         wiki::forget();
-        let old = std::thread::spawn(|| wiki::page("slow"));
+        let old = std::thread::spawn(|| wiki::page("slow", None));
         std::thread::sleep(std::time::Duration::from_millis(300));
         let from = std::time::Instant::now();
-        assert_eq!(wiki::page("fast")["slug"], "fast");
+        assert_eq!(wiki::page("fast", None)["slug"], "fast");
         assert!(from.elapsed() < std::time::Duration::from_secs(1));
         assert!(old.join().unwrap()["error"].is_string());
         assert_eq!(wiki::title_of("fast").as_deref(), Some("快"));

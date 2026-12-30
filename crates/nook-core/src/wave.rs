@@ -828,7 +828,7 @@ pub fn scale_of(unit: &str) -> Option<Scale> {
 }
 
 /// 同 [`fmt_time`]，小數寫到底：給 Natasha 看的時間要能照字換回同一刻（[`read_time`]），
-/// 放大很深的時間軸相鄰刻度也分得開（最多九位小數，再深就會寫成一樣）
+/// 時間軸也用它，放大後相鄰刻度分得出來（fs 的檔過 1 ms、視窗不到 10 ps 仍會寫成一樣）
 pub fn exact_time(scale: Option<Scale>, t: u64) -> String {
     fmt(scale, t, 9)
 }

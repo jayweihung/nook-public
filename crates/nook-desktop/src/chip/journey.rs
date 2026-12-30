@@ -345,7 +345,7 @@ impl Root {
             return v;
         }
         match (self.drilling(), &self.chip.cur) {
-            _ if self.chip.about => vec![],
+            _ if self.chip.about => self.leaf_say().unwrap_or_default(),
             (Some(d), _) => d.say(&self.chip.jr.study),
             _ if self.writing().is_some() => self.writing().map(Write::tell).unwrap_or_default(),
             (_, Some(super::Doc::Wave(o))) => {
@@ -362,7 +362,7 @@ impl Root {
     pub(crate) fn chip_doing(&self) -> Doing {
         match (self.drilling(), &self.chip.cur) {
             (_, None) if self.chip.jr.open => Doing::Station,
-            _ if self.chip.about => Doing::Look,
+            _ if self.chip.about => self.leaf_now().map_or(Doing::Look, Doing::Leaf),
             (Some(d), _) => d.doing(&self.chip.jr.study),
             _ if self.sweeping().is_some() => Doing::Sweep,
             _ if self.writing().is_some() => Doing::Write,

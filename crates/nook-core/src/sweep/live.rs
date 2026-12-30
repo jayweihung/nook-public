@@ -133,6 +133,7 @@ fn measure(t: &[f64], a: &[f64], y: &[f64], vdd: f64) -> (Measure, Vec<Mark>) {
             kind: kind.into(),
             t0,
             t1,
+            ..Default::default()
         });
         Some((t1 - t0) * 1000.)
     };

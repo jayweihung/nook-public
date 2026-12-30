@@ -228,6 +228,10 @@ impl Root {
             vdd: s.spice.vdd,
             ghosts: vec![],
             guess: vec![],
+            amps: vec![],
+            amps_peak: None,
+            amps_inrush: None,
+            ripple: None,
             traces: (l.signals.iter().enumerate())
                 .map(|(i, x)| ds::Trace {
                     name: x.name.clone(),

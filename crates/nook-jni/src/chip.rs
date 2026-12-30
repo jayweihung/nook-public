@@ -17,7 +17,7 @@ use jni::JNIEnv;
 use nook_core::api::Client;
 use nook_core::board as cb;
 use nook_core::chip_text;
-use nook_core::eda::{self, ExBrowse, ExQuery, Example, Tok, EX_PAGE};
+use nook_core::eda::{self, ExBrowse, ExQuery, Example, Leaf, Tok, EX_PAGE};
 use nook_core::fsm::Machine;
 use nook_core::gds::Layout;
 use nook_core::journey::Drill;
@@ -51,6 +51,7 @@ static STATE: Mutex<Chip> = Mutex::new(Chip {
     play: None,
     sweep: None,
     write: None,
+    leaf: None,
 });
 /// 開一次檔加 1：下載到一半又點了別的，回來時對不上就丟掉
 static ROUND: AtomicU64 = AtomicU64::new(0);
@@ -73,6 +74,8 @@ struct Chip {
     sweep: Option<sweep::Panel>,
     /// 自己寫 Verilog 的那個範例（#1194）
     write: Option<write::Panel>,
+    /// 停在「從原理推」「實際接」（蓋在這個檔的其他頁上面）
+    leaf: Option<Leaf>,
 }
 
 struct Doc {
@@ -231,6 +234,35 @@ pub fn more(level: &str) -> Value {
     tap(|b| b.next(level).is_some())
 }
 
+fn page_of(g: &Chip, leaf: Leaf) -> Option<(String, String)> {
+    let id = g.doc.as_ref()?.ex.as_ref()?;
+    g.full.iter().find(|e| e.id == *id)?.leaf(leaf)
+}
+
+/// 「從原理推」「實際接」開了、收了（空字；Kotlin 管），給 [`doing`] 看
+pub fn leaf_on(key: &str) {
+    lock(&STATE).leaf = Leaf::of(key);
+}
+
+/// 開著的這一課的那一頁，排成網頁（同 Wiki 頁）：`{"html","csp"}`；沒有是 null
+pub fn leaf(key: &str) -> Value {
+    let page = Leaf::of(key).and_then(|l| page_of(&lock(&STATE), l));
+    page.map_or(Value::Null, |(title, md)| {
+        crate::wiki::plain_page(&title, &md)
+    })
+}
+
+/// 照順序學換一條（`key` 是 tracks 的 key），不連網
+pub fn track(key: &str) -> Value {
+    let to = eda::Track::ALL.into_iter().find(|t| t.key() == key);
+    tap(|b| {
+        if let Some(t) = to {
+            b.set_track(t);
+        }
+        false
+    })
+}
+
 fn tap(f: impl FnOnce(&mut ExBrowse) -> bool) -> Value {
     let mut g = lock(&STATE);
     let Some(b) = g.browse.as_mut().filter(|b| b.sections.is_some()) else {
@@ -315,7 +347,7 @@ fn fetch(login: u64, a: &Client, gen: u64, level: &str) -> Result<Option<String>
     Ok(note)
 }
 
-/// 清單：`{q,source,wave:只看有波形的,waves:有波形的個數,total,sources:[{id,label,count}],route:「照順序學」那塊的標題,path:[同 items，多 no、goal、
+/// 清單：`{q,source,wave:只看有波形的,waves:有波形的個數,total,sources:[{id,label,count}],route:「照順序學」那塊的標題,track:現在看哪一條,tracks:[{key,name}]（只有一條是空的）,path:[同 items，多 no、goal、
 /// labs（見 [`labs_json`]）],sections:[{level,count,open,loading,more,items:[見 item_json]}],note}`；
 /// sections 是 null 是還沒讀到；`old` 是還有更新前的（[`ExBrowse::old`]）；`rev` 一次比一次大，比手上小的是晚到的舊樣子。
 /// 拿著 [`STATE`] 的鎖叫，rev 才照先後
@@ -331,6 +363,8 @@ fn list_json(b: &ExBrowse, note: Option<String>) -> Value {
         "total": b.total(),
         "sources": b.sources.iter().map(|(s, n)| json!({ "id": s, "label": eda::source_label(s), "count": n })).collect::<Vec<_>>(),
         "route": b.route_title(),
+        "track": b.track().key(),
+        "tracks": b.tracks().iter().map(|(t, _)| json!({ "key": t.key(), "name": t.name() })).collect::<Vec<_>>(),
         "path": b.route().iter().filter_map(|e| {
             let (mut v, p) = (item_json(e), e.path.as_ref()?);
             (v["no"], v["goal"]) = (json!(p.no), json!(p.goal));
@@ -388,7 +422,11 @@ fn item_json(e: &Example) -> Value {
 /// file 是 files 的索引（給 chipOpen），電路圖要 Yosys 合成的是 [`CIRCUIT`]；沒有是 -1、why 寫原因。
 /// 手機沒有模擬，叫人去電腦版跑
 fn steps_json(e: &Example) -> Vec<Value> {
-    (e.steps().into_iter())
+    let steps = e.steps();
+    // 類比電路只有電路圖：其他四步本來就沒有，不列一排灰的
+    let only = (steps.iter()).all(|s| s.file.is_some() == (s.key == "circuit"));
+    (steps.into_iter())
+        .filter(|s| !only || s.file.is_some())
         .map(|s| {
             let why = s.missing(false); // 手機沒有模擬
             let synth = s.run == Some("yosys") && e.design.is_some();
@@ -829,6 +867,10 @@ pub(crate) fn doing() -> Option<(Doing, Vec<String>)> {
     if let Some(x) = d.ex.as_deref().and_then(|ex| journey::drill_say(ex, &file)) {
         return Some(x);
     }
+    let page = g.leaf.and_then(|l| Some((l, page_of(&g, l)?.0)));
+    if let Some((l, title)) = page {
+        return Some((Doing::Leaf(l), l.say(&title)));
+    }
     if g.sweep.as_ref().and_then(|p| p.over(d)).is_some() {
         return Some((Doing::Sweep, vec![]));
     }
@@ -962,6 +1004,11 @@ fn view_of(g: &mut Chip) -> Value {
         "title": ex.map(|e| e.title.clone()),
         "story": ex.map(|e| e.story.clone()),
         "look_at": ex.map(|e| e.look_at.clone()),
+        // 「講深一點」：Wiki 哪一頁、哪一節（沒說是 null）
+        "deep": ex.and_then(|e| e.deep()).map(|d| json!({ "say": d.say(), "slug": d.slug, "anchor": d.anchor })),
+        // 有沒有「從原理推」「實際接」；內容用 chipLeaf 拿
+        "leaves": ex.map_or(vec![], |e| e.leaves()).iter()
+            .map(|l| json!({ "key": l.key(), "name": l.name() })).collect::<Vec<_>>(),
         // 出處（#854）：line 是「來源 · 作者 · 授權」，url 只有 https 的
         "credit": ex.map(|e| { let c = e.credit(); json!({ "line": c.line(), "url": c.url }) }),
         "files": ex.map(|e| e.files.iter().map(|f| json!({ "name": f.name, "kind": kind_of(&f.name) })).collect::<Vec<_>>()),
@@ -1506,6 +1553,42 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipExLevel<'l>(
     call(env, |env| {
         let l = string(env, &lv)?;
         Ok(text(level(&l)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipLeafOn<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    key: JString<'l>,
+) {
+    crate::guard(&mut env, (), |env| {
+        leaf_on(&string(env, &key)?);
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipLeaf<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    key: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let k = string(env, &key)?;
+        Ok(text(leaf(&k)))
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipExTrack<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    key: JString<'l>,
+) -> jstring {
+    call(env, |env| {
+        let k = string(env, &key)?;
+        Ok(text(track(&k)))
     })
 }
 
@@ -2084,6 +2167,7 @@ b11 c
             play: None,
             sweep: None,
             write: None,
+            leaf: None,
         };
         let v = view();
         assert_eq!((&v["labs"], &v["drill"]), (&json!(true), &Value::Null));
@@ -2191,6 +2275,63 @@ b11 c
     }
 
     // mutation：清單沒帶只看有波形的、個數、每個有沒有波形 → 紅
+    #[test]
+    fn 範例四步_類比電路只列電路圖() {
+        let file = |n: &str| nook_core::eda::ExampleFile {
+            name: n.into(),
+            ..Default::default()
+        };
+        let mut e = Example {
+            files: vec![file("a.sch")],
+            ..Default::default()
+        };
+        let v = steps_json(&e);
+        assert_eq!((v.len(), &v[0]["key"]), (1, &json!("circuit")));
+        // 還有別的步驟的照舊五步都列，缺的寫原因
+        e.files.push(file("a.v"));
+        assert_eq!(steps_json(&e).len(), 5);
+    }
+
+    #[test]
+    fn 範例清單_兩條路線才給得換() {
+        let step = |id: &str, track| Example {
+            id: id.into(),
+            path: Some(eda::PathStep {
+                no: 1,
+                track,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut b = ExBrowse::default();
+        let mut got = |path| {
+            let page = eda::ExPage {
+                path: Some(path),
+                ..Default::default()
+            };
+            b.got_head(b.gen, page);
+            list_json(&b, None)
+        };
+        let v = got(vec![step("a", eda::Track::Digital)]);
+        assert_eq!(v["tracks"], json!([]));
+        got(vec![
+            step("b", eda::Track::Circuit),
+            step("a", eda::Track::Digital),
+        ]);
+        let v = list_json(&b, None);
+        assert_eq!(
+            v["tracks"],
+            json!([{"key":"digital","name":"數位"},{"key":"circuit","name":"電路"}])
+        );
+        assert_eq!(v["path"][0]["id"], "a");
+        b.set_track(eda::Track::Circuit);
+        let v = list_json(&b, None);
+        assert_eq!(
+            (&v["track"], &v["path"][0]["id"]),
+            (&json!("circuit"), &json!("b"))
+        );
+    }
+
     #[test]
     fn 範例清單帶波形() {
         let mut x = Example {

@@ -24,6 +24,10 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.EditorInfo
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -35,6 +39,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.concurrent.Executors
@@ -144,7 +149,7 @@ internal class Chip(private val act: NookActivity) {
 
     fun reset() {
         writeEdit = null; writeRow = null; writeEx = null; writeOut = null; writePumping = 0
-        epoch++; list = null; mineDay = null; note = null; doc = null; busy = null; wave = null; board = null; curve = null; knobs = null; said = null; playing = 0; pumping = 0; code = null; drawn = null; picked = null; labWave = false; labEnd = false
+        epoch++; list = null; mineDay = null; note = null; doc = null; busy = null; wave = null; board = null; curve = null; knobs = null; said = null; playing = 0; pumping = 0; code = null; drawn = null; picked = null; labWave = false; labEnd = false; leaf = ""; dropLeaf()
         box.setText(""); journey.reset()
     }
 
@@ -152,6 +157,7 @@ internal class Chip(private val act: NookActivity) {
     fun back() {
         if (!opened) return journey.back()
         busy = null; playing = 0
+        if (leaf != "" && drill == null) { leaf = ""; act.render(); act.syncBack(); return }
         if (drill != null && labWave && !two) { labWave = false; act.render(); return }
         if (sweep != null && drill == null) return got(NativeNook.chipDo("sweep-off", 0.0, 0.0))
         if (writing != null && drill == null) return got(NativeNook.chipDo("write-off", 0.0, 0.0))
@@ -292,7 +298,7 @@ internal class Chip(private val act: NookActivity) {
             if (l.optInt("total") == 0 && busy == null) box0.addView(act.blank(R.drawable.ic_cpu, str(l, "q")?.let { "找不到「$it」" } ?: "還沒有範例"))
             // 照順序學放最前面，各級收在底下
             l.optJSONArray("path")?.takeIf { it.length() > 0 }?.let {
-                box0.addView(act.heading(l.optString("route")))
+                box0.addView(routeHead(l))
                 cards(box0, "path", it)
                 box0.addView(act.heading("全部範例"))
             }
@@ -322,6 +328,20 @@ internal class Chip(private val act: NookActivity) {
         // 不是從卡片點的（連結、十二站），或那張卡現在收著：照舊寫在最上面
         busy?.takeIf { it != "讀取中…" && !placed }?.let { box0.addView(opening(it), top) }
         return act.keepPage("晶片", head, box0)
+    }
+
+    /** 「照順序學」那行：做到第幾個，右邊換數位、電路（只有一條時不畫） */
+    private fun routeHead(l: JSONObject): View {
+        val name = act.heading(l.optString("route"))
+        val ts = l.optJSONArray("tracks")?.let { a -> (0 until a.length()).map(a::getJSONObject) }.orEmpty()
+        if (ts.isEmpty()) return name
+        return LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL; setPadding(0, 0, dp(16), 0)
+            addView(name, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(act.segments(ts.map { it.optString("key") to it.optString("name") }, l.optString("track")) { k ->
+                tap("", JSONObject(NativeNook.chipExTrack(k)))
+            })
+        }
     }
 
     /** JSON 的字串欄位；null 或空的是 null（org.json 的 optString 會把 null 寫成 "null"） */
@@ -381,8 +401,8 @@ internal class Chip(private val act: NookActivity) {
     private fun steps(id: String, st: JSONArray, cur: Int?, x0: Int, more: List<View> = emptyList(), same: List<Int> = emptyList()) = act.sideRow((0 until st.length()).map { k ->
         val s = st.getJSONObject(k)
         val f = s.optInt("file", -1)
-        val label = "${k + 1} ${s.optString("label")}"
-        if (f != -1) act.chip(label, (f == cur || f in same) && drill == null && sweep == null && writing == null) { if (f != cur) open(id, f) else if (drill != null) labDo("lab-off") else if (sweep != null) labDo("sweep-off") else if (writing != null) labDo("write-off") }
+        val label = if (st.length() == 1) s.optString("label") else "${k + 1} ${s.optString("label")}"
+        if (f != -1) act.chip(label, (f == cur || f in same) && drill == null && sweep == null && writing == null && leaf == "") { if (f != cur) open(id, f) else if (leaf != "") { leaf = ""; if (sweep != null) labDo("sweep-off") else if (writing != null) labDo("write-off") else act.render() } else if (drill != null) labDo("lab-off") else if (sweep != null) labDo("sweep-off") else if (writing != null) labDo("write-off") }
         else act.chip(label, false) { act.toast(s.optString("label") + "：" + s.optString("why")) }.apply {
             alpha = 0.45f; contentDescription = label + "，" + s.optString("why")
         }
@@ -393,6 +413,9 @@ internal class Chip(private val act: NookActivity) {
     }
 
     private fun open(id: String, file: Int) = open(0, note = if (file == CIRCUIT) SCH_NOTE else OPEN_NOTE) { NativeNook.chipOpen(id, file) }
+
+    /** Wiki 頁的「動手試」：用代號開一個範例 */
+    fun openId(id: String) = open(0) { NativeNook.chipOpen(id, -1) }
 
     /** 從 Natasha 的連結來：哪個設計的哪個檔、亮第幾行（0 是沒說）、波形的哪一刻和哪條訊號（null 是沒說） */
     fun openAt(design: String, file: String, line: Int, time: String?, sig: String?) = open(line) { NativeNook.chipOpenAt(design, file, time, sig) }
@@ -418,7 +441,7 @@ internal class Chip(private val act: NookActivity) {
                     if (opened || list != null || journey.shown) busy = why else act.toast(why)
                     act.render(); return@post
                 }
-                doc = j; playing = 0; labWave = false
+                doc = j; playing = 0; labWave = false; leaf = ""
                 str(j, "note")?.let(act::toast)
                 goto = line
                 picked = null
@@ -447,7 +470,7 @@ internal class Chip(private val act: NookActivity) {
         val d = doc!!
         val page = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
         // 原始碼：標題到出處跟著程式一起捲（手機畫面小，上面不固定）；波形、電路圖要拖，照樣固定
-        val whole = drill == null && sweep == null && writing == null && d.optString("kind") == "src"
+        val whole = drill == null && sweep == null && writing == null && leaf == "" && d.optString("kind") == "src"
         val root = if (whole) LinearLayout(act).apply { orientation = LinearLayout.VERTICAL } else page
         root.addView(act.topBar(
             act.iconButton(R.drawable.ic_chevron_left, "回範例", col(R.color.fg)) { back() },
@@ -461,16 +484,22 @@ internal class Chip(private val act: NookActivity) {
         if (ex != null) d.optJSONArray("steps")?.let { st ->
             val cur = if (d.optString("file") == NETLIST) CIRCUIT
                 else (0 until (fs?.length() ?: 0)).firstOrNull { fs!!.getJSONObject(it).optString("name") == d.optString("file") } ?: -1
+            val leaves = d.optJSONArray("leaves")?.let { l -> (0 until l.length()).map(l::getJSONObject) }.orEmpty().map { l ->
+                val key = l.optString("key")
+                act.chip(l.optString("name"), leaf == key && drill == null) { if (leaf != key || drill != null) { if (drill != null) labDo("lab-off"); leaf = key; act.render(); act.syncBack() } }
+            }
             root.addView(steps(ex, st, cur, 8, listOfNotNull(
-                if (d.isNull("sweep")) null else act.chip("改數值", sweep != null && drill == null) { if (sweep == null || drill != null) labDo("sweep-on") },
-                if (d.isNull("write")) null else act.chip("自己寫", writing != null && drill == null) { if (writing == null || drill != null) labDo("write-on") },
+                if (d.isNull("sweep")) null else act.chip("改數值", sweep != null && drill == null && leaf == "") { if (leaf != "") { leaf = ""; act.render() }; if (sweep == null || drill != null) labDo("sweep-on") },
+                if (d.isNull("write")) null else act.chip("自己寫", writing != null && drill == null && leaf == "") { if (leaf != "") { leaf = ""; act.render() }; if (writing == null || drill != null) labDo("write-on") },
                 if (d.optBoolean("labs")) act.chip("動手題", drill != null) { if (drill == null) open(0) { NativeNook.chipLabs(ex, null) } } else null,
-            ), same))
+            ) + leaves, same))
         }
-        val (dr, sw) = drill to sweep
-        val wr = writing?.takeIf { dr == null }
+        val dr = drill
+        val read = leaf != "" && dr == null
+        val sw = sweep.takeIf { !read }
+        val wr = writing?.takeIf { dr == null && !read }
         // 做題、改數值、自己寫時把地方留給題目和波形
-        val plain = dr == null && sw == null && wr == null
+        val plain = dr == null && sw == null && wr == null && !read
         // 這一步不只一個檔（六站的版圖、程式和測試台）：再一排，點了換
         if (plain && same.isNotEmpty()) root.addView(act.sideRow(beside.map { b ->
             val f = b.optInt("file")
@@ -483,6 +512,7 @@ internal class Chip(private val act: NookActivity) {
                 setOnClickListener { maxLines = if (maxLines == 2) 40 else 2 } // 點一下看全文
             })
         }
+        if (plain) deepLine(d)?.let { root.addView(it.apply { setPadding(dp(16), 0, dp(16), 0) }) }
         // 出處：來源 · 作者 · 授權；有原網址就點了用瀏覽器開
         if (plain) d.optJSONObject("credit")?.let { c ->
             val url = str(c, "url")
@@ -496,7 +526,7 @@ internal class Chip(private val act: NookActivity) {
         busy?.let { root.addView(opening(it)) }
         if (sw == null) { curve = null; knobs = null; said = null }
         if (wr == null) writeOut = null
-        val body: View = if (dr != null) drillView(dr) else if (sw != null) sweepView(sw) else if (wr != null) writeView(wr) else when (d.optString("kind")) {
+        val body: View = if (read) without(leafView(ex ?: "", leaf)) else if (dr != null) drillView(dr) else if (sw != null) sweepView(sw) else if (wr != null) writeView(wr) else when (d.optString("kind")) {
             "wave" -> waveView()
             "src" -> srcView(root, d.optJSONArray("lines") ?: JSONArray())
             "sch" -> schView()
@@ -504,6 +534,68 @@ internal class Chip(private val act: NookActivity) {
         }
         page.addView(body, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         return page
+    }
+
+    /** 講深一點：到 Wiki 那一節，返回就回這裡 */
+    private fun deepLine(d: JSONObject) = d.optJSONObject("deep")?.let { w ->
+        text(w.optString("say") + "　›", 14f, col(R.color.accent)).apply {
+            gravity = Gravity.CENTER_VERTICAL; minHeight = dp(44); background = act.ripple(IN_R)
+            setOnClickListener { act.openWikiTab(w.optString("slug"), str(w, "anchor") ?: "") }
+        }
+    }
+
+    // ---- 從原理推（#1452） ----
+
+    /** 停在「從原理推」「實際接」（key）；蓋在這一課的其他頁上面，返回就收起來 */
+    private var leaf = ""
+        set(key) { field = key; NativeNook.chipLeafOn(key) }
+    /** 排好的那頁留著，換分頁回來還在讀到的地方；[leafFor] 是哪一課的哪一頁、什麼外觀 */
+    private var leafWeb: WebView? = null
+    private var leafFor = ""
+
+    private fun dropLeaf() { leafWeb?.let(act::drop); leafWeb = null; leafFor = "" }
+
+    /** 跟 Wiki 頁同一種排法（樣式、CSP、不開 JS） */
+    private fun leafView(ex: String, at: String): View {
+        val now = act.wikiDoc("", "")
+        val key = "$ex\n$at\n$now"
+        leafWeb?.takeIf { leafFor == key }?.let { (it.parent as? ViewGroup)?.removeView(it); return it }
+        dropLeaf(); leafFor = key
+        val web = WebView(act).apply {
+            settings.javaScriptEnabled = false; settings.allowFileAccess = false; settings.allowContentAccess = false
+            with(act) { scaleText() }
+            setBackgroundColor(col(R.color.bg))
+        }.also { leafWeb = it }
+        act.load.execute {
+            val j = NativeNook.chipLeaf(at).takeIf { it != "null" }?.let(::JSONObject)
+            act.ui.post {
+                if (leafWeb !== web) return@post
+                if (j == null) { leaf = ""; act.render(); return@post }
+                val page = act.wikiDoc(j.optString("html"), "").toByteArray()
+                web.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest) =
+                        if (r.isForMainFrame && r.url.toString() == LEAF_URL) WebResourceResponse("text/html", "utf-8", 200, "OK",
+                            mapOf("Content-Security-Policy" to j.optString("csp"), "Cache-Control" to "no-store"), ByteArrayInputStream(page))
+                        else act.notFound()
+                    // wiki:頁#節 在 App 裡開，返回就回這裡；https 交給系統瀏覽器
+                    override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
+                        val u = r.url
+                        if (r.isForMainFrame) when (u.scheme) {
+                            "wiki" -> u.schemeSpecificPart?.let { act.openWikiTab(it, u.fragment ?: "") }
+                            "https" -> act.openLink(u.toString())
+                        }
+                        return true
+                    }
+                    // 網頁程序死了：不接的話整個 App 跟著閃退
+                    override fun onRenderProcessGone(v: WebView, d: android.webkit.RenderProcessGoneDetail): Boolean {
+                        if (leafWeb === v) dropLeaf() else act.drop(v)
+                        drawNow(); return true
+                    }
+                }
+                web.loadUrl(LEAF_URL)
+            }
+        }
+        return web
     }
 
     // ---- 動手題 ----
@@ -521,7 +613,7 @@ internal class Chip(private val act: NookActivity) {
     }
 
     /** 畫面上沒有波形時，舊的那張不要再畫 */
-    private fun without(v: View) = v.also { wave = null; board = null; info = null; side = null; playing = 0 }
+    private fun without(v: View) = v.also { wave = null; sch = null; board = null; info = null; side = null; playing = 0 }
 
     private fun drillView(dr: JSONObject): View {
         val covered = dr.optBoolean("covered")
@@ -977,6 +1069,8 @@ internal class Chip(private val act: NookActivity) {
         }
         box.addView(LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }.also { sweepRows = it })
         fillRows(s)
+        // 做題時不放：題目旁邊已經有自己的說明
+        if (drill == null) doc?.let(::deepLine)?.let { box.addView(it) }
         box.addView(text(s.optString("setup"), 12f, col(R.color.muted)).apply { setPadding(0, dp(8), 0, 0) })
     }
 
@@ -996,6 +1090,10 @@ internal class Chip(private val act: NookActivity) {
                     orientation = LinearLayout.VERTICAL
                     addView(text(r.optString("name"), 15f, col(if (on) R.color.accent else R.color.fg)))
                     addView(text(r.optString("how"), 12f, col(R.color.muted)))
+                    // 手算的對照；選到的那列才列公式、代進去的數字、出處
+                    listOfNotNull(str(r, "hand"), str(r, "work").takeIf { on }).forEach { h ->
+                        addView(text(h, 12f, col(R.color.muted)).apply { setPadding(0, dp(2), 0, 0) })
+                    }
                 }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 str(r, "before")?.let { addView(text("$it →", 13f, col(R.color.muted)).apply { setPadding(dp(8), 0, 0, 0) }) }
                 addView(text(r.optString("now"), 15f, col(R.color.fg), true).apply { setPadding(dp(8), 0, 0, 0) })
@@ -1593,6 +1691,7 @@ internal class Chip(private val act: NookActivity) {
         const val ROW_DP = 28.0
         /** nook-draw chip_theme 的底色（還沒畫好時先塗這個，不閃白） */
         const val BG = 0xFF14171C.toInt()
+        const val LEAF_URL = "https://appassets.androidplatform.net/leaf"
         val KIND = mapOf("wave" to "波形", "src" to "原始碼", "gds" to "版圖", "sch" to "電路圖")
     }
 }

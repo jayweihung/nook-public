@@ -1972,7 +1972,7 @@ class NookActivity : Activity() {
 
     /** 開一頁（空的是首頁）；push：現在這頁放進返回的清單 */
     /** find：從搜尋結果來的，頁面好了就停在這個字；start：第一次進 Wiki，接回上次讀到的頁和段落（slug 不用）；back：從返回的清單拿出來的，開不了就放回去 */
-    internal fun openWiki(slug: String, push: Boolean, start: Boolean = false, back: Boolean = false, find: String? = null) {
+    internal fun openWiki(slug: String, push: Boolean, start: Boolean = false, back: Boolean = false, find: String? = null, at: String = "") {
         hushWiki(); wikiBackTo = if (back) wikiSpots[slug] else null; wikiFind.turn(find)
         val over = wikiHits; val left = over != null && wikiCame != null
         // 還沒開好又點別的：現在這頁已經在清單最後，不放兩次
@@ -1982,16 +1982,16 @@ class NookActivity : Activity() {
         wikiReview = false; wikiHits = null; wikiShowBooks = false; wikiNote = "載入中…"; wikiSel = null
         val seq = ++wikiSeq
         // 返回沒開成時 slug 放回清單了：再試一次要先拿掉，不然返回又是同一頁
-        wikiAgain = { if (back && wikiTrail.lastOrNull() == slug) wikiTrail.removeAt(wikiTrail.size - 1); openWiki(slug, push, start, back, find) }
+        wikiAgain = { if (back && wikiTrail.lastOrNull() == slug) wikiTrail.removeAt(wikiTrail.size - 1); openWiki(slug, push, start, back, find, at) }
         wait("wiki")
         loadWikiTree() // 跟頁一起拿（先放上次存的）：等頁到了才問，連線慢時左欄要多等一輪
         render()
         load.execute {
-            val j = JSONObject(if (start) NativeNook.wikiStart() else NativeNook.wikiPage(slug))
+            val j = JSONObject(if (start) NativeNook.wikiStart() else NativeNook.wikiPage(slug, at))
             ui.post {
                 if (isDestroyed || !signedIn || seq != wikiSeq) return@post
                 if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
-                if (j.has("html")) { wiki = j; wikiNote = null } else {
+                if (j.has("html")) { wiki = j.put("no", seq); wikiNote = null } else {
                     wikiNote = j.optString("error")
                     // 還在原來那頁：返回的清單也回到點之前（不然按返回又開同一頁、或少一頁）
                     if (back) { wikiTrail.add(slug); wikiBackTo = null } // 那頁的位置別留給現在這頁
@@ -2055,8 +2055,11 @@ class NookActivity : Activity() {
         }
     }
 
-    /** 現在這頁的網址：接回上次讀到的那段，自己動過就不跳了。沒有要跳的段不能留空的 #：每頁同一個網址，只差 # 會被當成頁內跳段，內文不換 */
-    private fun wikiAt() = wiki?.optString("jump")?.takeIf { wikiHold && it.isNotEmpty() }?.let { "$WIKI_URL#$it" } ?: WIKI_URL
+    /** 現在這份內文的網址：每份編一個號。共用一個網址的話，兩頁只差 # 會被 WebView 當成頁內跳段，內文不換 */
+    private fun wikiUrl() = "$WIKI_URL?${wiki?.optInt("no")}"
+
+    /** 接回上次讀到的那段，自己動過就不跳了 */
+    private fun wikiAt() = wikiUrl() + (wiki?.optString("jump")?.takeIf { wikiHold && it.isNotEmpty() }?.let { "#$it" } ?: "")
 
     /** shown：App 在前面（切走時最後叫一次 false，累計的先送） */
     private fun wikiTick(shown: Boolean) {
@@ -2074,13 +2077,13 @@ class NookActivity : Activity() {
         }
     }
 
-    /** 從別的分頁開 Wiki 一頁：記住從哪來 */
-    internal fun openWikiTab(slug: String) {
+    /** 從別的分頁開 Wiki 一頁：記住從哪來。at 是要停在哪一節，空的停在最上面 */
+    internal fun openWikiTab(slug: String, at: String = "") {
         val from = tab
         tab = 2
-        if (from == 2) return openWiki(slug, wiki != null)
+        if (from == 2) return openWiki(slug, wiki != null, at = at)
         wikiFrom = from; wikiFromAt = Int.MAX_VALUE; wikiHits = null; wikiCame = null // 返回要回到那個分頁，不是之前的搜尋結果
-        openWiki(slug, wiki != null)
+        openWiki(slug, wiki != null, at = at)
         wikiFromAt = wikiTrail.size // openWiki 可能把原本開著的頁放進清單，放完才算
     }
 
@@ -2090,7 +2093,7 @@ class NookActivity : Activity() {
     private fun loadWikiTree(again: Boolean = false) = wikiTree.load(again, ::wikiTreeCame)
 
     private fun wikiTreeCame(p: JSONObject?) {
-        if (p != null && p.optString("slug") == wiki?.optString("slug")) { wiki = p; wikiWeb?.reload() }
+        if (p != null && p.optString("slug") == wiki?.optString("slug")) { wiki = p.put("no", wiki?.optInt("no")); wikiWeb?.reload() }
         if (tab == 2 && (wikiShowBooks || wide)) refresh() // 內螢幕左欄常駐分類樹
         find.refresh() // 搜尋開著：Wiki 頁到了，列表跟著多
     }
@@ -2158,7 +2161,7 @@ class NookActivity : Activity() {
     private fun hex(id: Int) = String.format("#%06X", 0xFFFFFF and col(id))
 
     /** 頁面的樣式跟著 App 的顏色（深色、淺色）；內文是 Rust 轉好、跳脫過的 HTML */
-    private fun wikiDoc(body: String) = """<!doctype html><html><head><meta charset="utf-8">
+    internal fun wikiDoc(body: String, top: String = wikiTop.also { wikiTopIn = it }) = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><style>
 body{margin:0 auto;max-width:720px;padding:4px 20px 48px;font:17px/1.75 sans-serif;color:${hex(R.color.fg)};background:${hex(R.color.bg)};overflow-wrap:anywhere}
 h1{font-size:28px;font-weight:600;line-height:1.3;margin:12px 0 16px}h2{font-size:21px;font-weight:600;line-height:1.35;margin:36px 0 8px}h3{font-size:18px;font-weight:600;margin:24px 0 4px}
@@ -2170,7 +2173,7 @@ blockquote{margin:0;padding-left:12px;border-left:3px solid ${hex(R.color.line)}
 .tags span{display:inline-block;margin:0 6px 6px 0;padding:2px 10px;border-radius:12px;background:${hex(R.color.panel)};color:${hex(R.color.muted)}}
 img{display:none}img.site{display:block;max-width:100%;height:auto;margin:12px 0;border-radius:8px}.fig{display:block;margin:12px 0;padding:8px;border-radius:8px;background:#fff;color:#222;overflow-x:auto}.fig svg{max-width:100%;min-width:var(--w,0);height:auto}.math{line-height:1}.math.block{display:block;margin:12px 0;overflow-x:auto}h2.back{font-size:14px;color:${hex(R.color.muted)};border-top:1px solid ${hex(R.color.line)};padding-top:12px}
 ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px 0}
-</style>${wikiTop.also { wikiTopIn = it }}</head><body>$body</body></html>"""
+</style>$top</head><body>$body</body></html>"""
 
     private fun wikiRow(title: String, sub: String?, indent: Int, place: String? = null, onClick: () -> Unit) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -2301,7 +2304,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                         }
                         override fun shouldInterceptRequest(v: WebView, req: WebResourceRequest): WebResourceResponse? {
                             // 目錄跳段只換 # 後面；萬一當成新載入，也照樣給這頁
-                            if (req.isForMainFrame && req.url.buildUpon().fragment(null).build().toString() == WIKI_URL) {
+                            if (req.isForMainFrame && req.url.buildUpon().fragment(null).clearQuery().build().toString() == WIKI_URL) {
                                 val j = wiki ?: return notFound()
                                 return WebResourceResponse("text/html", "utf-8", 200, "OK",
                                     mapOf("Content-Security-Policy" to j.optString("csp"), "Cache-Control" to "no-store"),
@@ -2327,6 +2330,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                             when (req.url.scheme) {
                                 "wiki" -> req.url.schemeSpecificPart?.let { openWiki(it, true) }
                                 "audio", "say" -> playWiki(req.url.toString())
+                                "try" -> req.url.schemeSpecificPart?.let { goTab(Chip.TAB); chip.openId(it) }
                                 "https" -> openLink(req.url.toString())
                             }
                             return true
@@ -2602,7 +2606,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         android.app.AlertDialog.Builder(this)
             .setTitle("目錄")
             .setItems(items.map { "　".repeat((it.optInt("level", 2) - 2).coerceIn(0, 3)) + it.optString("title") }.toTypedArray()) { _, i ->
-                wikiWeb?.loadUrl(WIKI_URL + "#" + items[i].optString("id"))
+                wikiWeb?.loadUrl(wikiUrl() + "#" + items[i].optString("id"))
             }
             .show()
     }

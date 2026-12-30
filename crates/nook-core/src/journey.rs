@@ -302,7 +302,7 @@ pub fn number(s: &str) -> Option<f64> {
     s[..end].parse().ok().filter(|n: &f64| n.is_finite())
 }
 
-fn or_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
+pub(crate) fn or_default<'de, D, T>(d: D) -> std::result::Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned + Default,

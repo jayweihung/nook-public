@@ -1,6 +1,8 @@
 //! 示波器（#936）：輸入、輸出的電壓疊在同一張圖，橫的是時間（資料是 ns，軸照長短寫 ns、µs、ms）、直的是電壓；
 //! 0、一半、電源三條虛線，量測的那段鋪一塊淡底。輸出 qt-chart 的 Prim（CSS 像素、pr=1）。
 //! 只畫：量測後端量好、縮放和讀電壓在 core。
+use nook_core::scope::{amps, Signal};
+use nook_core::sweep::Sweep;
 use qt_chart::render::text::{make_font, TextMeasurer};
 use qt_chart::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
 
@@ -36,6 +38,70 @@ pub struct Scope {
     pub ghosts: Vec<(Vec<f64>, Vec<f64>)>,
     /// 他先猜的那條（#1194）：虛線，自己畫的點有圓點；頭尾是接上去的不畫點
     pub guess: Vec<(f64, f64)>,
+    /// 電流（安培）：有的話在電壓下面另開一格、共用時間軸，不做左右雙軸
+    pub amps: Vec<Trace>,
+    /// 電流格照穩態的峰值定高：開機那一下超出去的切掉、寫一句；沒給照資料
+    pub amps_peak: Option<f64>,
+    /// 開機衝流（後端量的）：寫在那一句裡，跟量測表同一個數字
+    pub amps_inrush: Option<f64>,
+    /// 漣波那一段（整流）
+    pub ripple: Option<Ripple>,
+}
+
+/// t0–t1 是穩態的一段，lo、hi 是那段輸出的最低、最高（後端量的），v 是寫出來的漣波
+pub struct Ripple {
+    pub t: (f64, f64),
+    pub lo: f64,
+    pub hi: f64,
+    pub v: f64,
+}
+
+/// 掃描範例現在這一格要畫什麼、看哪一段；這個組合沒有算是 None。電腦版和手機同一份
+pub fn of_sweep(s: &Sweep, pick: Option<&str>) -> Option<(Scope, Look)> {
+    let (l, win) = (s.base()?, s.win(pick)?);
+    let trace = |x: &Signal| Trace {
+        name: x.name.clone(),
+        input: x.input,
+        v: x.v.clone(),
+        at: None,
+    };
+    // 猜的時候蓋著：只畫輸入
+    let shown = || l.signals.iter().filter(|x| x.input || !s.covered());
+    let ripple = l.mark("ripple").and_then(|m| {
+        let (lo, hi, v) = (m.lo?, m.hi?, l.measure.ripple_v?);
+        (!s.covered() && hi >= lo).then_some(Ripple {
+            t: (m.t0, m.t1),
+            lo,
+            hi,
+            v,
+        })
+    });
+    let view = Scope {
+        t: l.t.clone(),
+        vdd: s.spec().vdd,
+        traces: shown().filter(|x| !x.amps()).map(trace).collect(),
+        ghosts: (s.before().into_iter())
+            .flat_map(|b| {
+                (b.signals.iter().filter(|x| !x.input && !x.amps()))
+                    .map(|x| (b.t.clone(), x.v.clone()))
+            })
+            .collect(),
+        guess: s.drawn(),
+        amps: shown().filter(|x| x.amps()).map(trace).collect(),
+        amps_peak: l.measure.ipeak_a,
+        amps_inrush: l.measure.inrush_a,
+        ripple,
+    };
+    // 漣波自己有高低線，不另外鋪底
+    let band = pick
+        .filter(|k| *k != "ripple" && !s.is_guessing())
+        .and_then(|k| l.span(k));
+    let look = Look {
+        win,
+        band,
+        ..Default::default()
+    };
+    Some((view, look))
 }
 
 /// 畫面現在的樣子
@@ -133,9 +199,19 @@ impl Scope {
     /// 圖上這一點是什麼時間、幾伏特（猜曲線用）；不在圖區裡是 None
     pub fn point_at(&self, win: (f64, f64), w: f64, h: f64, x: f64, y: f64) -> Option<(f64, f64)> {
         let (lo, hi) = self.volts();
-        let k = (y - TOP) / (h - BOTTOM - TOP).max(1.0);
+        let k = (y - TOP) / (self.volts_bottom(h) - TOP).max(1.0);
         let t = time_at(win, w, x)?;
         (0.0..=1.0).contains(&k).then_some((t, hi - k * (hi - lo)))
+    }
+
+    /// 電壓那一格的下緣：有電流格就讓出下面三分之一多
+    fn volts_bottom(&self, h: f64) -> f64 {
+        let all = h - BOTTOM;
+        if self.amps.is_empty() {
+            all
+        } else {
+            TOP + (all - TOP) * 0.62
+        }
     }
 
     /// 電壓軸的上下：0 到電源，過衝也放得下，兩邊各留一點
@@ -221,7 +297,9 @@ impl Scope {
         m: &dyn TextMeasurer,
     ) -> Vec<Prim> {
         let (a, b) = look.win;
-        let bottom = h - BOTTOM;
+        let bottom = self.volts_bottom(h);
+        // 時間軸、游標、選的那段畫到最下面那一格
+        let foot = h - BOTTOM;
         if b <= a || bottom <= TOP || w <= LEFT + RIGHT {
             return vec![];
         }
@@ -237,7 +315,7 @@ impl Scope {
                     x: x0,
                     y: TOP,
                     w: x1 - x0,
-                    h: bottom - TOP,
+                    h: foot - TOP,
                     color: css(mix(c.bg, c.accent, 0.18)),
                 });
             }
@@ -257,7 +335,7 @@ impl Scope {
                 x: x - 0.5,
                 y: TOP,
                 w: 1.0,
-                h: bottom - TOP,
+                h: foot - TOP,
                 color: css(mix(c.bg, c.line, 0.6)),
             });
             if x + 30.0 <= w {
@@ -271,8 +349,9 @@ impl Scope {
             }
         }
         out.push(text(unit.into(), 6.0, h - 6.0, c.muted, TextAlign::Left));
-        // 0、一半、電源
-        for v in [0.0, self.vdd / 2.0, self.vdd] {
+        // 0、一半、電源；有負的（交流）再加一條 -電源
+        let neg = (lo < -0.3 * self.vdd).then_some(-self.vdd);
+        for v in [0.0, self.vdd / 2.0, self.vdd].into_iter().chain(neg) {
             let y = y(v);
             out.push(stroke(
                 vec![PathOp::MoveTo(LEFT, y), PathOp::LineTo(edge, y)],
@@ -315,13 +394,19 @@ impl Scope {
                 });
             }
         }
+        if let Some(r) = &self.ripple {
+            out.extend(ripple_prims(r, x, y, (LEFT, edge), c, m));
+        }
+        if !self.amps.is_empty() {
+            out.extend(self.amps_prims(look, w, (bottom + 24.0, foot), c, m));
+        }
         for (t, dash) in [(look.cursor, vec![]), (look.cursor2, vec![3.0, 3.0])] {
             let Some(t) = t.filter(|t| (a..=b).contains(t)) else {
                 continue;
             };
             let x = x(t);
             out.push(stroke(
-                vec![PathOp::MoveTo(x, TOP), PathOp::LineTo(x, bottom)],
+                vec![PathOp::MoveTo(x, TOP), PathOp::LineTo(x, foot)],
                 c.fg,
                 1.0,
                 dash,
@@ -359,6 +444,118 @@ impl Scope {
         }
         out
     }
+
+    /// 下面那一格：電流。高照穩態峰值定，超出去的壓在頂上、寫一句衝到多少
+    fn amps_prims(
+        &self,
+        look: &Look,
+        w: f64,
+        (top, foot): (f64, f64),
+        c: &Colors,
+        m: &dyn TextMeasurer,
+    ) -> Vec<Prim> {
+        let all = || self.amps.iter().flat_map(|t| &t.v).copied();
+        let (lo, max) = all().fold((0f64, 0f64), |(a, b), v| (a.min(v), b.max(v)));
+        let peak = self.amps_peak.filter(|p| *p > 0.0 && p.is_finite());
+        let hi = peak.unwrap_or(max).max(1e-9) * 1.15;
+        if foot - top < 20.0 {
+            return vec![];
+        }
+        let y = |v: f64| top + (hi - v.min(hi)) / (hi - lo) * (foot - top);
+        let edge = LEFT + plot_w(w);
+        let mut out = vec![];
+        for v in [0.0, peak.unwrap_or(max)] {
+            let y = y(v);
+            out.push(stroke(
+                vec![PathOp::MoveTo(LEFT, y), PathOp::LineTo(edge, y)],
+                c.line,
+                1.0,
+                vec![4.0, 4.0],
+            ));
+            out.push(text(
+                amps(v),
+                LEFT - 6.0,
+                y + 4.0,
+                c.muted,
+                TextAlign::Right,
+            ));
+        }
+        let f = font();
+        let mut at = LEFT;
+        for (i, t) in self.amps.iter().enumerate() {
+            let color = INPUT[(i + 1) % INPUT.len()];
+            let p = Self::path(&self.t, &t.v, look, w, y);
+            out.push(stroke(p, color, 1.75, vec![]));
+            let s = match t.at {
+                Some(v) => format!("電流 {} {}", t.name, amps(v)),
+                None => format!("電流 {}", t.name),
+            };
+            let tw = m.measure(&s, &f).width;
+            out.push(text(s, at, top - 8.0, color, TextAlign::Left));
+            at += tw + 18.0;
+        }
+        // 切掉的那一下在畫面裡才寫（放大到後面就沒有）
+        let cut = self.amps.iter().any(|x| {
+            (self.t.iter().zip(&x.v)).any(|(t, v)| *v > hi && (look.win.0..=look.win.1).contains(t))
+        });
+        if cut {
+            let v = self.amps_inrush.unwrap_or(max);
+            let s = format!("開機第一下衝到 {}（超出格子）", amps(v));
+            if at + m.measure(&s, &f).width <= w {
+                out.push(text(s, at, top - 8.0, c.muted, TextAlign::Left));
+            }
+        }
+        out
+    }
+}
+
+/// 漣波：兩條虛線夾出那一段的高低，右邊一支量尺和數字
+fn ripple_prims(
+    r: &Ripple,
+    x: impl Fn(f64) -> f64,
+    y: impl Fn(f64) -> f64,
+    (left, edge): (f64, f64),
+    c: &Colors,
+    m: &dyn TextMeasurer,
+) -> Vec<Prim> {
+    let (x0, x1) = (x(r.t.0).max(left), x(r.t.1).min(edge - 6.0));
+    if x1 <= x0 {
+        return vec![];
+    }
+    let (top, low) = (y(r.hi), y(r.lo));
+    let line = |a: (f64, f64), b: (f64, f64), width, dash| {
+        stroke(
+            vec![PathOp::MoveTo(a.0, a.1), PathOp::LineTo(b.0, b.1)],
+            c.fg,
+            width,
+            dash,
+        )
+    };
+    let mut out = vec![
+        line((x0, top), (x1, top), 1.0, vec![3.0, 3.0]),
+        line((x0, low), (x1, low), 1.0, vec![3.0, 3.0]),
+        line((x1, top), (x1, low), 2.0, vec![]),
+        line((x1 - 5.0, top), (x1 + 5.0, top), 2.0, vec![]),
+        line((x1 - 5.0, low), (x1 + 5.0, low), 2.0, vec![]),
+    ];
+    let s = format!("漣波 {:.2} V", r.v);
+    let tw = m.measure(&s, &font()).width + 10.0;
+    let bx = (x1 - tw).max(left);
+    // 寫在上面那條線的上方；頂到圖外就改寫在下面
+    let by = if top - 20.0 >= TOP {
+        top - 20.0
+    } else {
+        low + 4.0
+    };
+    out.push(Prim::Rect {
+        x: bx,
+        y: by,
+        w: tw,
+        h: 16.0,
+        color: css(c.fg),
+    });
+    out.push(text(s, bx + 5.0, by + 12.0, c.bg, TextAlign::Left));
+    out
 }
 
 #[cfg(test)]
@@ -392,7 +589,79 @@ mod tests {
         }
         assert!(s.point_at(look.win, 400., 240., 200., 2.).is_none());
     }
+    // 整流那一課（#1452）：電流在下面另一格、不佔電壓的範圍；漣波照後端的高低畫；衝流寫出來
+    // mutation：電流混進電壓軸 → 最高刻度變大、vO 壓扁；不寫衝流、漣波字 → 抓不到
+    #[test]
+    fn 整流_兩格_漣波和衝流() {
+        let run = json!({"at": [0], "t": [0, 1000, 2000, 3000],
+            "signals": [{"name": "vS", "input": true, "v": [-10, 10, -10, 10]},
+                        {"name": "vO", "v": [0, 8.6, 8.0, 8.6]},
+                        {"name": "iD1", "unit": "A", "v": [0, 1.2, 0, 0.14]}],
+            "measure": {"ripple_v": 0.6, "ipeak_a": 0.14, "inrush_a": 1.25},
+            "marks": [{"kind": "ripple", "t0": 1000, "t1": 3000, "lo": 8.0, "hi": 8.6}]});
+        let spec = serde_json::from_value(json!({"kind": "rectifier", "vdd": 10,
+            "knobs": [{"key": "fault", "name": "哪裡壞了", "values": [0], "labels": ["正常"]}],
+            "runs": [run]}))
+        .unwrap();
+        let s = Sweep::new(spec).unwrap();
+        assert!(!s.can_guess());
+        assert_eq!(s.text(0), "正常");
+        let (view, look) = of_sweep(&s, None).unwrap();
+        assert_eq!(look.win, (0., 3000.), "整流先看整段");
+        assert_eq!((view.traces.len(), view.amps.len()), (2, 1));
+        assert!(view.volts().1 < 12., "電流不佔電壓的範圍");
+        let p = view.prims(&look, 600., 400., &C, &FixedWidthMeasurer);
+        let has = |want: &str| {
+            p.iter()
+                .any(|p| matches!(p, Prim::Text { text, .. } if text == want))
+        };
+        for want in [
+            "漣波 0.60 V",
+            "開機第一下衝到 1.25 A（超出格子）",
+            "140 mA",
+            "-10.00 V",
+            "電流 iD1",
+        ] {
+            assert!(has(want), "{want}");
+        }
+        // 換到壞掉的那格、那一項後端沒給：整列不寫（不是「—」配上一格的數字）
+        let mut two = serde_json::to_value(json!({"kind": "rectifier", "vdd": 10,
+            "knobs": [{"key": "fault", "name": "哪裡壞了", "values": [0, 1]}]}))
+        .unwrap();
+        two["runs"] = json!([
+            {"at": [0], "t": [0, 1], "signals": [{"name": "vO", "v": [0, 1]}],
+             "measure": {"ripple_v": 1.5, "piv_v": 12.5}},
+            {"at": [1], "t": [0, 1], "signals": [{"name": "vO", "v": [0, 1]}],
+             "measure": {"ripple_v": 3.1}}]);
+        let mut b = Sweep::new(serde_json::from_value(two).unwrap()).unwrap();
+        assert_eq!(b.rows().len(), 2);
+        assert!(b.set(0, 1));
+        let keys: Vec<_> = b.rows().iter().map(|r| r.key).collect();
+        assert_eq!(keys, ["ripple"]);
+        assert!(!b.say(Some("piv")).contains('—'));
+        // 放大到後面，衝的那一下不在畫面裡就不寫
+        let late = Look {
+            win: (1500., 3000.),
+            ..Default::default()
+        };
+        let q = view.prims(&late, 600., 400., &C, &FixedWidthMeasurer);
+        assert!(!q
+            .iter()
+            .any(|p| matches!(p, Prim::Text { text, .. } if text.contains("衝到"))));
+        // 什麼都不畫到圖外
+        for op in p.iter().filter_map(|p| match p {
+            Prim::Stroke { path, .. } => Some(path),
+            _ => None,
+        }) {
+            for o in op {
+                if let PathOp::MoveTo(_, y) | PathOp::LineTo(_, y) = o {
+                    assert!((0. ..=400.).contains(y), "{y}");
+                }
+            }
+        }
+    }
     use qt_chart::render::text::FixedWidthMeasurer;
+    use serde_json::json;
 
     const C: Colors = crate::chip_theme::COLORS;
 
@@ -402,6 +671,10 @@ mod tests {
             vdd: 1.8,
             ghosts: vec![],
             guess: vec![],
+            amps: vec![],
+            amps_peak: None,
+            amps_inrush: None,
+            ripple: None,
             traces: vec![Trace {
                 name: "Y".into(),
                 input: false,

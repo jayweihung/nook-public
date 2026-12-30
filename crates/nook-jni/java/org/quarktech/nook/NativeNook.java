@@ -122,8 +122,8 @@ public final class NativeNook {
     public static native String whatsNew(long seen, boolean usedBefore, long me, boolean history);
     /** 一份報告：{"html","csp"}（顯示時關掉 JS、header 帶 csp） */
     public static native String trendReport(String name);
-    /** Wiki 一頁（空的是首頁）：{"slug","title","html","csp","strip","pre"}（html 是內文，顯示時關掉 JS、header 帶 csp；strip 是這頁屬於哪本書、下一頁、原書，pre 是書首頁的先修，沒有是 null） */
-    public static native String wikiPage(String slug);
+    /** Wiki 一頁（空的是首頁）：{"slug","title","html","csp","strip","pre"}（html 是內文，顯示時關掉 JS、header 帶 csp；strip 是這頁屬於哪本書、下一頁、原書，pre 是書首頁的先修，沒有是 null）；anchor 是要停在哪一節（空的是最上面），有就多一個 jump */
+    public static native String wikiPage(String slug, String anchor);
     /** 長按連結先看一眼：{"title","meta","text"}（meta 沒有是 null，text 開頭那段純文字）或 {"error"}。會連網，不換頁 */
     public static native String wikiPeek(String slug);
     /** 第一次進 Wiki：接回上次讀到的頁（別台讀的也接，不見了開首頁），同 wikiPage，多 "jump":"sN" 是上次那段。會連網 */
@@ -311,6 +311,12 @@ public final class NativeNook {
     public static native String chipExFind(String q, String source, boolean wave);
     /** 按一級的標題：開或收，不連網；多一個 load，true 要接著叫 chipExPage */
     public static native String chipExLevel(String level);
+    /** 開著的這一課的「從原理推」「實際接」（key 是 view 的 leaves 裡的）：{"html","csp"}，沒有是 null。會排數學式，放背景叫 */
+    public static native String chipLeaf(String key);
+    /** 那一頁開了（key）、收了（空字）：問 Natasha 時她知道他停在哪 */
+    public static native void chipLeafOn(String key);
+    /** 照順序學換一條（key 是清單 tracks 裡的），不連網；回的同 chipExLevel */
+    public static native String chipExTrack(String key);
     /** 一級的「再載入」：標成在拿，不連網；同樣看 load */
     public static native String chipExMore(String level);
 

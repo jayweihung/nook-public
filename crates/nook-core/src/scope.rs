@@ -35,7 +35,15 @@ pub struct Load {
 pub struct Signal {
     pub name: String,
     pub input: bool,
+    /// "A" 是電流（值是安培），沒寫是電壓
+    pub unit: String,
     pub v: Vec<f64>,
+}
+
+impl Signal {
+    pub fn amps(&self) -> bool {
+        self.unit == "A"
+    }
 }
 
 /// 量不到的是 None
@@ -57,6 +65,13 @@ pub struct Measure {
     pub first_high_us: Option<f64>,
     pub c_max: Option<f64>,
     pub c_min: Option<f64>,
+    // 整流（kind rectifier）：伏特、安培；ipeak_a 是穩態的峰值，inrush_a 是開機第一下
+    pub ripple_v: Option<f64>,
+    pub vavg_v: Option<f64>,
+    pub ipeak_a: Option<f64>,
+    pub iavg_a: Option<f64>,
+    pub piv_v: Option<f64>,
+    pub inrush_a: Option<f64>,
 }
 
 /// 一個量測量的是哪一段
@@ -67,6 +82,9 @@ pub struct Mark {
     pub kind: String,
     pub t0: f64,
     pub t1: f64,
+    /// ripple 那段的最低、最高電壓
+    pub lo: Option<f64>,
+    pub hi: Option<f64>,
 }
 
 /// 量測表的列：(key，跟 Mark 的 kind 同名)、標題、怎麼量的
@@ -103,18 +121,28 @@ pub const ASTABLE: [(&str, &str, &str); 8] = [
     ("c_min", "電容最低", "電容放到最低幾伏特（約電源的 1/3）"),
 ];
 
-/// 這種電路的量測表：kind 是 astable 的用 [`ASTABLE`]，其他（邏輯閘、電阻電容）用 [`ROWS`]
+/// 整流加濾波電容（sweep 的 kind 是 rectifier）的量測表
+pub const RECTIFIER: [(&str, &str, &str); 6] = [
+    ("ripple", "漣波", "輸出穩下來以後，最高減最低"),
+    ("vavg", "平均輸出", "輸出電壓的平均"),
+    ("ipeak", "二極體峰值電流", "穩下來以後，充電那一下最大"),
+    ("iavg", "二極體平均電流", "一個週期平均下來"),
+    ("piv", "逆向峰值電壓", "二極體不通時要擋住的最大電壓"),
+    ("inrush", "開機衝流", "剛通電、電容是空的，第一下的電流"),
+];
+
+/// 這種電路的量測表：astable 用 [`ASTABLE`]、rectifier 用 [`RECTIFIER`]，其他（邏輯閘、電阻電容）用 [`ROWS`]
 pub fn rows(kind: &str) -> &'static [(&'static str, &'static str, &'static str)] {
-    if kind == "astable" {
-        &ASTABLE
-    } else {
-        &ROWS
+    match kind {
+        "astable" => &ASTABLE,
+        "rectifier" => &RECTIFIER,
+        _ => &ROWS,
     }
 }
 
 /// 後端寫的量測名（題目的 `sweep_row`：`rise_ps`、`freq_hz`）去掉單位，變成表上的 key
 pub fn row_key(name: &str) -> &str {
-    ["_ps", "_us", "_hz", "_pct"]
+    ["_ps", "_us", "_hz", "_pct", "_v", "_a"]
         .iter()
         .find_map(|u| name.strip_suffix(u))
         .unwrap_or(name)
@@ -137,6 +165,12 @@ impl Measure {
             "first_high" => self.first_high_us,
             "c_max" => self.c_max,
             "c_min" => self.c_min,
+            "ripple" => self.ripple_v,
+            "vavg" => self.vavg_v,
+            "ipeak" => self.ipeak_a,
+            "iavg" => self.iavg_a,
+            "piv" => self.piv_v,
+            "inrush" => self.inrush_a,
             _ => None,
         }
         .filter(|v| v.is_finite())
@@ -144,20 +178,46 @@ impl Measure {
 
     /// 寫在表上的：`34.2 ps`、`1.83 V`；量不到是 `—`
     pub fn text(&self, key: &str) -> String {
-        match self.get(key) {
-            None => "—".into(),
-            Some(v) if key.starts_with('v') || key.starts_with("c_") => format!("{v:.2} V"),
-            Some(v) if key == "freq" => hz(v),
-            Some(v) if key == "duty" => format!("{v:.1}%"),
-            Some(v) if matches!(key, "period" | "high" | "low" | "first_high") => us(v),
-            Some(v) => format!("{v:.1} ps"),
+        self.get(key).map_or("—".into(), |v| Self::say(key, v))
+    }
+
+    /// 這一項的一個值（量到的、手算的）寫成字
+    pub fn say(key: &str, v: f64) -> String {
+        match key {
+            _ if key.starts_with('v') || key.starts_with("c_") => format!("{v:.2} V"),
+            "piv" | "ripple" => format!("{v:.2} V"),
+            "ipeak" | "iavg" | "inrush" => amps(v),
+            "freq" => hz(v),
+            "duty" => format!("{v:.1}%"),
+            "period" | "high" | "low" | "first_high" => us(v),
+            _ => format!("{v:.1} ps"),
         }
     }
 
     /// 時間類的量測：數字越大越慢（拿來寫「慢了幾倍」）；電壓、頻率、比例不算
     pub fn slow_key(key: &str) -> bool {
-        !(key.starts_with('v') || key.starts_with("c_") || key == "freq" || key == "duty")
+        matches!(
+            key,
+            "rise"
+                | "fall"
+                | "delay_rise"
+                | "delay_fall"
+                | "period"
+                | "high"
+                | "low"
+                | "first_high"
+        )
     }
+}
+
+/// 電流（安培）：`137 mA`、`1.2 A`、`85 µA`，三位有效數字
+pub fn amps(v: f64) -> String {
+    let (v, u) = match v.abs() {
+        a if a >= 1. => (v, "A"),
+        a if a >= 1e-3 || a == 0. => (v * 1e3, "mA"),
+        _ => (v * 1e6, "µA"),
+    };
+    format!("{} {u}", sig3(v))
 }
 
 /// 頻率：`6.87 kHz`、`680 Hz`，三位有效數字

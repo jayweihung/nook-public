@@ -48,6 +48,61 @@ pub struct Page {
     /// 最近一次驗收；沒驗收過、舊後端是 None
     #[serde(default, deserialize_with = "lenient_one")]
     pub depth: Option<Depth>,
+    /// 晶片頁有哪幾課在動手做這頁講的（#1452）；沒有、舊後端是空的
+    #[serde(default, deserialize_with = "lenient")]
+    pub tries: Vec<Try>,
+}
+
+/// 這頁的哪一節有課可以動手：範例的代號、標題
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Try {
+    pub example: String,
+    pub title: String,
+    /// 沒寫、對不到的放最上面
+    pub anchor: Option<String>,
+}
+
+const TRY_URL: &str = "try:";
+
+/// `try:` 連結的範例代號；不是、代號不對就 None
+pub fn try_id(url: &str) -> Option<&str> {
+    url.strip_prefix(TRY_URL)
+        .filter(|id| crate::links::safe_id(id).is_ok())
+}
+
+/// 在 `tries` 說的那幾節標題底下加一行「動手試：…」連結；`md` 是 [`prepare`] 過的
+pub fn with_tries(md: &str, headings: &[Heading], tries: &[Try]) -> String {
+    if tries.is_empty() {
+        return md.to_owned();
+    }
+    let secs = sections(md);
+    let anchors = crate::wiki_read::anchors(&secs, headings);
+    let at = |t: &Try| {
+        let hit = |a: &Option<String>| a.is_some() && *a == t.anchor;
+        anchors.iter().position(hit).unwrap_or(0)
+    };
+    let mut out = String::with_capacity(md.len());
+    for (k, s) in secs.iter().enumerate() {
+        // 有標題的放標題底下，開頭那段沒標題的放最前面
+        let (head, body) = match s.level {
+            0 => ("", s.md.as_str()),
+            _ => s.md.split_at(s.md.find('\n').map_or(s.md.len(), |i| i + 1)),
+        };
+        out.push_str(head);
+        for t in tries.iter().filter(|t| at(t) == k) {
+            let url = format!("{TRY_URL}{}", t.example);
+            if try_id(&url).is_none() {
+                continue;
+            }
+            let name: String = (t.title.chars())
+                .filter(|c| !c.is_control() && !"[]<>\\`*_$|".contains(*c))
+                .collect();
+            out.push_str(&format!("\n[動手試：{}](<{url}>)\n\n", name.trim()));
+        }
+        out.push_str(body);
+    }
+    out
 }
 
 /// 一頁寫得夠不夠深（#827）：另一位編纂只看這頁答幾題，答不出的派單補寫。涵蓋表的單元也帶（沒有 missed）
@@ -2292,6 +2347,32 @@ fn links(s: &str, targets: &HashMap<String, Option<String>>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // mutation：對不到的節整行不見、代號沒檢查、標題裡的 ] 把連結弄斷、沒有課也改了內文 → 紅
+    #[test]
+    fn 動手試放在那一節標題底下() {
+        let md = "# 整流電路\n\n前言\n\n## 濾波\n\n內文\n";
+        let p: Page = serde_json::from_str(
+            r#"{"slug":"a","title":"整流電路","markdown":"","headings":[
+            {"level":1,"text":"整流電路","anchor":"top"},{"level":2,"text":"濾波","anchor":"lv"}],
+            "tries":[{"example":"rect-bridge","title":"橋式[整流]","anchor":"lv"},
+            {"example":"rect-half","title":"半波","anchor":"改名了"},{"example":"../x","title":"壞的"}]}"#,
+        )
+        .unwrap();
+        let out = with_tries(md, &p.headings, &p.tries);
+        assert_eq!(
+            out,
+            "# 整流電路\n\n[動手試：半波](<try:rect-half>)\n\n\n前言\n\n## 濾波\n\n\
+             [動手試：橋式整流](<try:rect-bridge>)\n\n\n內文\n"
+        );
+        // 多的不是標題：小節照樣對得到
+        assert_eq!(sections(&out).len(), sections(md).len());
+        assert_eq!(with_tries(md, &p.headings, &[]), md);
+        assert_eq!(try_id("try:rect-half"), Some("rect-half"));
+        for bad in ["try:", "try:a/b", "wiki:a", "rect-half"] {
+            assert_eq!(try_id(bad), None);
+        }
+    }
 
     fn t() -> HashMap<String, Option<String>> {
         HashMap::from([

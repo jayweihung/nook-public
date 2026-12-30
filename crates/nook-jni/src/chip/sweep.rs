@@ -113,6 +113,9 @@ pub(super) fn json(p: Option<&Panel>, d: &Doc, ex: Option<&Example>) -> Value {
             "how": r.how,
             "now": r.now,
             "before": r.before,
+            // 手算的對照：一行字；選到的那列再列公式、代進去的數字、出處
+            "hand": r.hand.as_ref().map(|h| &h.say),
+            "work": r.hand.as_ref().map(|h| h.how.join("\n")),
             "on": p.pick == Some(r.key) && !s.is_guessing(),
         })).collect::<Vec<_>>(),
     })
@@ -170,34 +173,7 @@ pub(super) fn act(g: &mut Chip, what: &str, a: f64, b: f64) {
 
 /// 要畫的曲線和看哪一段；這個組合沒有算是 None
 fn scope(p: &Panel) -> Option<(ds::Scope, ds::Look)> {
-    let s = &p.s;
-    let (l, win) = (s.base()?, s.win(p.pick)?);
-    let view = ds::Scope {
-        t: l.t.clone(),
-        vdd: s.spec().vdd,
-        traces: (l.signals.iter())
-            .filter(|x| x.input || !s.covered())
-            .map(|x| ds::Trace {
-                name: x.name.clone(),
-                input: x.input,
-                v: x.v.clone(),
-                at: None,
-            })
-            .collect(),
-        ghosts: (s.before().into_iter())
-            .flat_map(|b| {
-                (b.signals.iter().filter(|x| !x.input)).map(|x| (b.t.clone(), x.v.clone()))
-            })
-            .collect(),
-        guess: s.drawn(),
-    };
-    let band = p.pick.filter(|_| !s.is_guessing()).and_then(|k| l.span(k));
-    let look = ds::Look {
-        win,
-        band,
-        ..Default::default()
-    };
-    Some((view, look))
+    ds::of_sweep(&p.s, p.pick)
 }
 
 /// 曲線畫進 w×h（CSS 像素），dpr 倍出 PNG；沒開著、這個組合沒有算是 None
@@ -408,6 +384,37 @@ mod tests {
             "{}",
             v["say"]
         );
+        crate::chip::forget();
+    }
+
+    // mutation：doing 不看 why → 她以為他還在看曲線；收掉不清 → 回到曲線還說在看推導
+    #[test]
+    fn 從原理推_她知道他停在哪_收掉就回到曲線() {
+        let _g = crate::test_global();
+        crate::chip::forget();
+        inv();
+        assert!(
+            crate::chip::leaf("derive").is_null(),
+            "沒寫推導的課沒有這一頁"
+        );
+        crate::chip::leaf_on("derive");
+        assert_eq!(crate::chip::doing().unwrap().0, Doing::Look);
+        lock(&STATE).full[0].derive =
+            serde_json::from_value(json!({"title": "漣波從哪裡來", "md": "### 一\n\n$Q=CV$"}))
+                .unwrap();
+        assert_eq!(
+            view()["leaves"],
+            json!([{"key": "derive", "name": "從原理推"}])
+        );
+        assert!(crate::chip::leaf("derive")["html"]
+            .as_str()
+            .unwrap()
+            .contains("漣波從哪裡來"));
+        act2("sweep-on", 0., 0.);
+        let say = vec!["正在看「從原理推」：漣波從哪裡來".to_owned()];
+        assert_eq!(crate::chip::doing(), Some((Doing::Leaf(Leaf::Derive), say)));
+        crate::chip::leaf_on("");
+        assert_eq!(crate::chip::doing().unwrap().0, Doing::Sweep);
         crate::chip::forget();
     }
 

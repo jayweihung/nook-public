@@ -727,7 +727,7 @@ impl Root {
         // 照順序學放最前面，各級收在底下。右邊正用卡片列著同樣那幾個時，左邊不再列一次
         let route = e.browse.route();
         if !route.is_empty() && !carded {
-            col = col.child(div().pt(px(4.)).child(small(e.browse.route_title())));
+            col = col.child(self.ex_route_head("side", t, cx).pt(px(4.)));
             for x in route {
                 col = col.child(self.ex_item(x, true, t, cx));
             }
@@ -882,7 +882,7 @@ impl Root {
         let busy = e.fetching.is_some() || self.chip.loading;
         let cols = ((w / 280.) as u16).clamp(1, 4);
         let muted = |s: String| div().text_size(tx(13.)).text_color(rgb(t.muted)).child(s);
-        let level = |name: String, items: &[Example], cx: &mut Context<Self>| {
+        let level = |head: gpui_kit::Div, items: &[Example], cx: &mut Context<Self>| {
             let cards = items.iter().map(|x| {
                 let x0 = x.clone();
                 let low = x.path.is_none();
@@ -930,14 +930,15 @@ impl Root {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
-                .child(muted(name))
+                .child(head)
                 .child(div().grid().grid_cols(cols).gap(px(12.)).children(cards))
         };
         let mut list = open
-            .map(|s| level(s.level.clone(), &s.items, cx))
+            .map(|s| level(muted(s.level.clone()), &s.items, cx))
             .collect::<Vec<_>>();
         if list.is_empty() {
-            list.push(level(e.browse.route_title(), route, cx));
+            let head = self.ex_route_head("cards", t, cx);
+            list.push(level(head, route, cx));
         }
         Some(
             div()
@@ -965,6 +966,46 @@ impl Root {
                 .children(list)
                 .into_any_element(),
         )
+    }
+
+    /// 「照順序學」那行：做到第幾個，右邊換數位、電路（只有一條時不畫）
+    fn ex_route_head(&self, at: &str, t: &Tokens, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let b = &self.chip.ex.browse;
+        let now = b.track();
+        let tabs = b.tracks().into_iter().map(|(k, _)| {
+            ui::tab(
+                SharedString::from(format!("ex-track-{at}-{}", k.name())),
+                k.name(),
+                k == now,
+                t,
+            )
+            .on_click(cx.listener(move |r, _, _, cx| {
+                if r.chip.ex.browse.set_track(k) {
+                    cx.notify();
+                }
+            }))
+        });
+        let tabs = tabs.collect::<Vec<_>>();
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .text_size(tx(if at == "side" { 12. } else { 13. }))
+            .text_color(rgb(t.muted))
+            .child(b.route_title())
+            .children((!tabs.is_empty()).then(|| ui::well(t).children(tabs)))
+    }
+
+    /// 用代號開一個範例（Wiki 頁的「動手試」）；不在清單上的也開得了
+    pub(crate) fn chip_try(&mut self, id: &str, cx: &mut Context<Self>) {
+        let x = self.chip.ex.get(id).cloned();
+        let x = x.unwrap_or_else(|| Example {
+            id: id.to_owned(),
+            ..Default::default()
+        });
+        self.ex_click(x, false, false, cx);
     }
 
     /// 照剛才那樣再開一次（「今天再考」的也還是開那一題）
@@ -1423,6 +1464,19 @@ impl Root {
             .when(!x.look_at.trim().is_empty(), |d| {
                 d.child(part(self.play_look(), &x.look_at, t))
             })
+            .children(x.deep().map(|deep| {
+                let to = deep.clone();
+                div().flex().child(
+                    Button::new("ex-deep")
+                        .small()
+                        .icon(Lucide::BookOpen)
+                        .label(deep.say())
+                        .on_click(cx.listener(move |r, _, _, cx| {
+                            r.open_wiki_at(to.slug.clone(), to.anchor.clone(), cx);
+                            r.go(crate::Section::Wiki, cx);
+                        })),
+                )
+            }))
             .when(!x.concepts.is_empty(), |d| {
                 d.child(
                     div()

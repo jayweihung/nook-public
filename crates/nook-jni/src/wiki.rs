@@ -350,6 +350,7 @@ fn draw(s: &mut State) -> Value {
     let site = s.site.as_deref();
     let title = if p.title.is_empty() { "Wiki" } else { &p.title };
     let (md, figs, maths) = wiki::prepare(&p.markdown, &p.targets, &p.audio);
+    let md = wiki::with_tries(&md, &p.headings, &p.tries);
     let imgs = wiki::images(&md, dir(&p.slug, site));
     let marked = wiki::mark_images(&md, &imgs);
     s.md = md;
@@ -610,6 +611,13 @@ fn leaf(slug: &str) -> &str {
     slug.rsplit('/').next().unwrap_or(slug)
 }
 
+/// 不是 Wiki 頁、排法一樣的（晶片課的推導）：`{"html","csp"}`；站內圖不拿
+pub fn plain_page(title: &str, md: &str) -> Value {
+    let none = Default::default();
+    let (md, figs, maths) = wiki::prepare(md, &none, &Default::default());
+    json!({ "html": page_html(title, &md, &figs, &maths, &[]), "csp": PAGE_CSP })
+}
+
 /// 頁內容的 HTML（標題、內文、連到這頁的）。原始 HTML 一律跳脫；
 /// 要留 wiki: 連結得開 allow_dangerous_protocol（javascript: 也會留下，但頁面沒 JS、CSP 擋腳本，Kotlin 只處理 wiki: 和 https）。
 /// figs 是 prepare 挑出來、過了白名單的 SVG，maths 是排好的數學式：`<img src="nook-fig:N" …>`、
@@ -809,9 +817,24 @@ pub fn peek(slug: &str) -> Value {
     }
 }
 
-/// 一頁（空的是首頁）：`{"slug","title","html","csp","toc"}`；樹上展開到這頁
-pub fn page(slug: &str) -> Value {
-    get_page(ask(), |a| a.wiki_page(slug)).unwrap_or_else(page_err)
+/// 一頁（空的是首頁）：`{"slug","title","html","csp","toc"}`；樹上展開到這頁。
+/// `anchor` 是要停在哪一節：有這節就多一個 `"jump":"sN"`（同 [`start`]）
+pub fn page(slug: &str, anchor: Option<&str>) -> Value {
+    let ask = ask();
+    let mut v = match get_page(ask, |a| a.wiki_page(slug)) {
+        Ok(v) => v,
+        Err(e) => return page_err(e),
+    };
+    if let Some(k) = anchor.and_then(|a| with(|s| (s.ask == ask).then(|| jump(&s.marks, a))?)) {
+        v["jump"] = json!(k);
+    }
+    v
+}
+
+/// 那一節在頁上的 id（page_html 的 `<div id>`）
+fn jump(marks: &[Sec], anchor: &str) -> Option<String> {
+    let k = (marks.iter()).position(|m| m.anchor.as_deref() == Some(anchor))?;
+    Some(format!("s{k}"))
 }
 
 fn ask() -> u64 {
@@ -1026,12 +1049,8 @@ pub fn start() -> Value {
         if s.ask != ask {
             return; // 畫好後又開了別頁：段落、位置都不是這頁的
         }
-        let k = s
-            .marks
-            .iter()
-            .position(|m| m.anchor.is_some() && m.anchor == pos.anchor);
-        if let Some(k) = k {
-            v["jump"] = json!(format!("s{k}"));
+        if let Some(k) = pos.anchor.as_deref().and_then(|a| jump(&s.marks, a)) {
+            v["jump"] = json!(k);
         }
         s.saved = Some(pos);
     });
@@ -1133,8 +1152,15 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_wikiPage<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     slug: JString<'l>,
+    anchor: JString<'l>,
 ) -> jstring {
-    call(env, |env| Ok(text(page(&string(env, &slug)?))))
+    call(env, |env| {
+        let (slug, at) = (string(env, &slug)?, string(env, &anchor)?);
+        Ok(text(page(
+            &slug,
+            Some(at.as_str()).filter(|a| !a.is_empty()),
+        )))
+    })
 }
 
 #[no_mangle]
@@ -1299,6 +1325,18 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_wikiImage<'l>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 指定的那一節才有_jump() {
+        let sec = |a: Option<&str>| super::Sec {
+            start: 0.,
+            anchor: a.map(Into::into),
+            title: String::new(),
+        };
+        let m = [sec(None), sec(Some("a")), sec(Some("b"))];
+        assert_eq!(super::jump(&m, "b").as_deref(), Some("s2"));
+        assert_eq!(super::jump(&m, "沒有"), None);
+    }
 
     #[test]
     fn 表格每格照字數給最小寬度() {
@@ -1668,7 +1706,7 @@ mod tests {
         ]);
         crate::set_token(&site, Some("k".into())).unwrap();
         forget();
-        let v = super::page("fin");
+        let v = super::page("fin", None);
         assert_eq!(
             v["strip"],
             json!({"book":"技術分析","step":"技術分析 · 建議順序第 2/3 步",
@@ -1681,7 +1719,7 @@ mod tests {
         );
         assert_eq!(quiet("pre")["pre"], Value::Null);
         // 跳著讀：前面沒讀的列出來；先不提醒之後同一本書都不提，原書鈕還在
-        let v = super::page("fin/kd");
+        let v = super::page("fin/kd", None);
         assert_eq!(v["strip"]["skipped"], json!("沒讀的：技術分析、均線"));
         assert_eq!(v["strip"]["next"]["slug"], json!("fin"));
         assert_eq!(v["strip"]["next"]["label"], json!("先補第 1 步：技術分析"));
@@ -1695,7 +1733,7 @@ mod tests {
             (&Value::Null, &json!("原書"))
         );
         // 書摘頁：捲到第 2 章，原書開在目錄那章的頁
-        let v = super::page("fin/ma");
+        let v = super::page("fin/ma", None);
         assert_eq!(v["strip"]["source"], json!("原書 · 本章"));
         assert_eq!(
             source(1000., 1000.),
@@ -1703,7 +1741,7 @@ mod tests {
         );
         assert_eq!(source(0., 1000.)["from"], Value::Null, "還在前言：開整本");
         // 原音檔到影音
-        super::page("base");
+        super::page("base", None);
         assert_eq!(source(0., 1000.), json!({"media":"m9","title":"基礎"}));
         let reqs = h.join().unwrap();
         assert!(
@@ -1746,7 +1784,7 @@ mod tests {
         crate::set_token(&site, Some("k".into())).unwrap();
         forget();
         let from = Instant::now();
-        let v = super::page("fin");
+        let v = super::page("fin", None);
         assert!(v["html"].is_string(), "{v}");
         assert!(
             from.elapsed() < Duration::from_secs(5),
@@ -1811,7 +1849,7 @@ mod tests {
             json!({"title": "均線", "meta": "閱讀時間約 1 分鐘", "text": "看圖"})
         );
         assert!(with(|s| s.page.is_none()));
-        let j = page("fin/ma");
+        let j = page("fin/ma", None);
         let html = j["html"].as_str().unwrap();
         // 樹還沒到：資料夾先寫 slug、不能點；分鐘自己估
         assert!(html.starts_with("<p class=\"crumbs\"><a href=\"wiki:\">Home</a> › fin › 均線</p>\n<h1>均線</h1>\n<p class=\"meta\">2026-12-01 · 閱讀時間約 1 分鐘 · &lt;b&gt;x 核過（自報） · 驗收答對 9/10 題，補寫中</p>"), "{html}");

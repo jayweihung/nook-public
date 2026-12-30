@@ -62,6 +62,8 @@ pub(super) struct Read {
     saved: Option<Position>,
     /// 正要接回的位置（頁還沒拿到）
     pub(super) resume: Option<Position>,
+    /// 正在開的那頁要停在哪一節（從晶片頁「講深一點」來的）
+    pub(super) aim: Option<String>,
     /// 接回到第幾段，還沒自己動過：停在那裡，也不存位置
     hold: Option<usize>,
     /// 返回的那頁離開時停在哪（第幾塊、往下多少）：頁好了放進 spot
@@ -151,6 +153,7 @@ impl Root {
     pub(super) fn wiki_leave_resume(&mut self) {
         self.wiki.read.resume = None;
         self.wiki.read.back = None;
+        self.wiki.read.aim = None;
     }
 
     /// 上次那頁改名、刪掉、沒權限了：退回首頁，只退一次
@@ -182,6 +185,11 @@ impl Root {
                 .position(|a| a.is_some() && *a == pos.anchor);
             w.read.hold = Some(i.map_or(0, |i| i + 1));
             w.read.saved = Some(pos);
+        }
+        // 指定的那一節：跟接回上次一樣先停在那裡，但算新讀的，位置照存
+        if let (Some(aim), Some(p)) = (w.read.aim.take(), w.page.as_ref()) {
+            let hit = |a: &Option<String>| a.as_ref() == Some(&aim);
+            w.read.hold = p.anchors.iter().position(hit).map(|i| i + 1);
         }
         self.wiki_load_toc(cx);
     }

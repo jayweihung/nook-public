@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{div, prelude::*, rgb, AnyElement, Context, FontWeight, SharedString};
+use nook_core::eda::Leaf;
 
 use super::{src, Doc};
 use crate::theme::{px, tx, Tokens};
@@ -18,6 +19,8 @@ pub(super) enum Tab {
     Main,
     /// 說明（範例說明、怎麼看、語法說明）
     About,
+    /// 整頁都是字的：從原理推、實際接
+    Leaf(Leaf),
     /// 同一個設計的波形（開過的那個）
     Wave(PathBuf),
     /// 同一個設計的原始碼
@@ -57,6 +60,16 @@ pub(super) fn one_line(text: SharedString, bad: bool, t: &Tokens) -> impl IntoEl
 impl Root {
     /// 現在這個檔有哪些分頁；只有一頁就不畫分頁列
     pub(super) fn chip_tab_list(&self, d: &Doc) -> Vec<(SharedString, Tab)> {
+        let mut v = self.tabs_of(d);
+        let about = v.iter().position(|(_, tab)| *tab == Tab::About);
+        if let Some(i) = about {
+            let leaves = self.leaves(d.path()).into_iter();
+            v.splice(i..i, leaves.map(|l| (l.name().into(), Tab::Leaf(l))));
+        }
+        v
+    }
+
+    fn tabs_of(&self, d: &Doc) -> Vec<(SharedString, Tab)> {
         let mut v: Vec<(SharedString, Tab)> = Vec::new();
         let ex = self.ex_card_for(d.path());
         // 開的是範例的檔：它有的每一步都放上來，不用回清單再點
@@ -128,7 +141,7 @@ impl Root {
     /// 現在看的是哪個分頁
     pub(super) fn chip_tab_now(&self) -> Tab {
         match self.drilling() {
-            _ if self.chip.about => Tab::About,
+            _ if self.chip.about => self.leaf_now().map_or(Tab::About, Tab::Leaf),
             Some(d) => Tab::Labs(d.ex.clone()),
             None if self.sweeping().is_some() => {
                 Tab::Sweep(self.chip.sweep.ex().unwrap_or_default().into())
@@ -142,14 +155,15 @@ impl Root {
 
     pub(super) fn chip_tab_go(&mut self, tab: Tab, cx: &mut Context<Self>) {
         // 說明是蓋上去看一下，關掉還在原來那頁
-        if tab != Tab::About {
+        if !matches!(tab, Tab::About | Tab::Leaf(_)) {
             self.chip.jr.drill_on = false;
             self.chip.sweep.on = false;
             self.chip.write.on = false;
         }
         match tab {
             Tab::Main => self.chip.about = false,
-            Tab::About => self.chip.about = true,
+            Tab::About => (self.chip.about, self.chip.leaf.on) = (true, None),
+            Tab::Leaf(l) => self.leaf_open(l, cx),
             Tab::Wave(p) => {
                 self.chip.about = false;
                 self.last_step();
@@ -315,6 +329,9 @@ impl Root {
 
     /// 「說明」分頁的內容
     pub(super) fn chip_about(&self, d: &Doc, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        if self.chip.leaf.on.is_some() {
+            return self.leaf_view(t, cx);
+        }
         div()
             .id("chip-about")
             .size_full()

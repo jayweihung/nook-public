@@ -195,17 +195,7 @@ impl Root {
             (s.rows().into_iter())
                 .map(|r| {
                     let (key, on) = (r.key, pick == Some(r.key) && !s.is_guessing());
-                    (div().id(r.key))
-                        .flex()
-                        .items_baseline()
-                        .gap(px(8.))
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .when(on, |d| d.bg(rgb(t.sel)))
-                        .when(!on, |d| d.hover(|d| d.bg(rgb(t.hover))))
-                        .tooltip(move |w, cx| Tooltip::new(r.how).build(w, cx))
+                    let line = (div().flex().items_baseline().gap(px(8.)))
                         .child(
                             (div().flex_1().min_w_0().truncate().text_size(tx(13.))).child(r.name),
                         )
@@ -218,7 +208,30 @@ impl Root {
                             (div().flex_none().text_size(tx(14.)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(r.now),
-                        )
+                        );
+                    // 手算的對照一直看得到；點那一列才列公式、代進去的數字、出處
+                    let hand = r.hand.map(|h| {
+                        (div().flex().flex_col().gap(px(2.)).text_size(tx(12.)))
+                            .text_color(rgb(t.muted))
+                            .child(h.say)
+                            .when(on, |d| d.children(h.how).child(r.how))
+                    });
+                    (div().id(r.key))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(rgb(t.sel)))
+                        .when(!on, |d| d.hover(|d| d.bg(rgb(t.hover))))
+                        // 點開後那句寫在下面，浮出來會蓋住公式
+                        .when(!(on && hand.is_some()), |d| {
+                            d.tooltip(move |w, cx| Tooltip::new(r.how).build(w, cx))
+                        })
+                        .child(line)
+                        .children(hand)
                         .on_click(cx.listener(move |r, _, _, cx| {
                             let p = &mut r.chip.sweep.pick;
                             *p = (*p != Some(key)).then_some(key);
@@ -231,34 +244,7 @@ impl Root {
 
     /// 要畫的曲線和看哪一段；這個組合沒有算是 None
     fn sweep_scope(&self, s: &Sweep) -> Option<(ds::Scope, ds::Look)> {
-        let pick = self.chip.sweep.pick;
-        let (l, win) = (s.base()?, s.win(pick)?);
-        let view = ds::Scope {
-            t: l.t.clone(),
-            vdd: s.spec().vdd,
-            traces: (l.signals.iter())
-                .filter(|x| x.input || !s.covered())
-                .map(|x| ds::Trace {
-                    name: x.name.clone(),
-                    input: x.input,
-                    v: x.v.clone(),
-                    at: None,
-                })
-                .collect(),
-            ghosts: (s.before().into_iter())
-                .flat_map(|b| {
-                    (b.signals.iter().filter(|x| !x.input)).map(|x| (b.t.clone(), x.v.clone()))
-                })
-                .collect(),
-            guess: s.drawn(),
-        };
-        let band = pick.filter(|_| !s.is_guessing()).and_then(|k| l.span(k));
-        let look = ds::Look {
-            win,
-            band,
-            ..Default::default()
-        };
-        Some((view, look))
+        ds::of_sweep(s, self.chip.sweep.pick)
     }
 
     /// 在圖上猜：按下去、拖著都是放點

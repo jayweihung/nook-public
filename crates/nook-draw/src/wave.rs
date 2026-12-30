@@ -268,6 +268,18 @@ impl WaveView {
             Some(_) => exact_time(scale, t),
             None => t.to_string(),
         };
+        let inside = |c: Option<u64>| c.filter(|t| (self.t0..=self.t1).contains(t));
+        // 軸上游標的反白小標籤：字、左緣、寬；太靠右就靠左貼
+        let tags: Vec<_> = [inside(self.cursor), inside(self.cursor2)]
+            .into_iter()
+            .flatten()
+            .map(|cur| {
+                let (x, label) = (self.x_at(cur, w), say(cur));
+                let lw = m.measure(&label, &f).width + 8.0;
+                let lx = if x + lw > w { x - lw } else { x };
+                (x, label, lx, lw)
+            })
+            .collect();
         // 上一個刻度字的右緣：字變長了，擠到就跳過
         let mut taken = 0.0;
         // t1 靠近 u64::MAX 時乘法、加法會溢位：溢位就停，不繞回成無窮迴圈
@@ -281,10 +293,11 @@ impl WaveView {
                 h: h - AXIS_H + 4.0,
                 color: css(mix(col.bg, col.line, 0.6)),
             });
-            // 太靠右的標籤會被切掉，跳過
+            // 太靠右的標籤會被切掉、被游標標籤蓋到的會露半截字，都跳過
             let tick = say(t);
             let end = x + 3.0 + m.measure(&tick, &f).width;
-            if x >= taken && end <= w {
+            let hidden = (tags.iter()).any(|(_, _, lx, lw)| x + 3.0 < lx + lw && end > *lx);
+            if x >= taken && end <= w && !hidden {
                 taken = end + 4.0;
                 out.push(text(
                     tick,
@@ -387,7 +400,6 @@ impl WaveView {
                 TextAlign::Left,
             ));
         }
-        let inside = |c: Option<u64>| c.filter(|t| (self.t0..=self.t1).contains(t));
         if let (Some(a), Some(b)) = (inside(self.cursor), inside(self.cursor2)) {
             let (xa, xb) = (self.x_at(a.min(b), w), self.x_at(a.max(b), w));
             out.push(Prim::Rect {
@@ -421,11 +433,7 @@ impl WaveView {
                 ));
             }
         }
-        for cur in [inside(self.cursor), inside(self.cursor2)]
-            .into_iter()
-            .flatten()
-        {
-            let x = self.x_at(cur, w);
+        for (x, label, lx, lw) in tags {
             out.push(Prim::Rect {
                 x: x - 0.5,
                 y: 0.0,
@@ -433,10 +441,6 @@ impl WaveView {
                 h,
                 color: css(col.fg),
             });
-            // 軸上寫游標的時間：反白小標籤，太靠右就靠左貼
-            let label = say(cur);
-            let lw = m.measure(&label, &f).width + 8.0;
-            let lx = if x + lw > w { x - lw } else { x };
             out.push(Prim::Rect {
                 x: lx,
                 y: 2.0,
@@ -755,6 +759,14 @@ mod tests {
         let got = slow.prims(w, &C, &FixedWidthMeasurer);
         assert!(texts(&got).contains(&"200 ns"), "{:?}", texts(&got));
         assert!(!texts(&got).contains(&"2000"));
+        // 游標標籤蓋到的刻度字整個不寫，不露半截
+        let covered = WaveView {
+            cursor: Some(2010),
+            ..slow.clone()
+        };
+        let got = covered.prims(w, &C, &FixedWidthMeasurer);
+        assert!(texts(&got).contains(&"201 ns"), "{:?}", texts(&got));
+        assert!(!texts(&got).contains(&"200 ns"));
         // 不認得的單位照舊
         let raw = WaveView {
             unit: "拍".into(),

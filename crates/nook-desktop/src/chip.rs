@@ -12,6 +12,7 @@ mod examples;
 mod flow;
 mod gds;
 pub(crate) mod journey;
+mod leaf;
 mod play;
 mod sch;
 mod scope;
@@ -70,6 +71,8 @@ pub(crate) struct Chip {
     backing: bool,
     /// 分頁停在「說明」（波形的範例說明和操作說明、原始碼的語法說明）；開別的檔回主畫面
     about: bool,
+    /// 「從原理推」：蓋在說明的位置上（`about` 也是開著的）
+    leaf: leaf::Page,
     /// 窄視窗：訊號樹（圖層、檔案）蓋在圖的位置上
     left_open: bool,
     /// 讀不了的原因
