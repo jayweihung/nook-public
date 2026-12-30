@@ -360,11 +360,7 @@ impl Root {
             .children(parts);
 
         Some(
-            div()
-                .id("wiki-queue-scrim")
-                .absolute()
-                .inset_0()
-                .bg(gpui_kit::black().opacity(0.3))
+            crate::ui::scrim("wiki-queue-scrim")
                 .on_click(cx.listener(|r, _, _, cx| r.close_wiki_queue(cx)))
                 .child(panel)
                 .into_any_element(),

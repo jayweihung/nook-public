@@ -221,7 +221,7 @@ impl Root {
     }
 
     /// 選的設計最近的 runs（順便更新 worker 狀態）
-    fn sim_runs(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sim_runs(&mut self, cx: &mut Context<Self>) {
         let (Some(api), Some(name)) = (self.api.clone(), self.chip.sim.pick.clone()) else {
             return;
         };
@@ -1165,7 +1165,10 @@ impl Root {
                     Ok(Some(p)) if here => {
                         let title = match &run {
                             Some(x) => x.title(),
-                            None => format!("{design} · 電路圖"),
+                            // 範例的電路圖：標題跟它別頁一樣
+                            None => (r.ex_picked())
+                                .filter(|x| x.design.as_deref() == Some(design.as_str()))
+                                .map_or_else(|| format!("{design} · 電路圖"), |x| x.title.clone()),
                         };
                         r.chip.titles.insert(p.clone(), title.into());
                         r.sim_of_ex(&p, &design);

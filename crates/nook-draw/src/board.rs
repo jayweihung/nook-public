@@ -59,7 +59,8 @@ const PAD: f64 = 8.0;
 const GAP: f64 = 12.0;
 const NAME_H: f64 = 18.0;
 const CELL_W: f64 = 64.0;
-const LAMP_W: f64 = 28.0;
+/// 兩排 8 顆燈在摺疊機外螢幕（寬 475）並排得下
+const LAMP_W: f64 = 27.0;
 const LAMP_H: f64 = 30.0;
 const SWITCH_W: f64 = 34.0;
 const SWITCH_H: f64 = 58.0;

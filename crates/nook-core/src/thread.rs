@@ -56,6 +56,8 @@ pub struct Thread<L> {
     parts: Vec<Part<L>>,
     /// 這次開 App 之後最近說話的時刻（unix 秒）；還沒說過就沒有「剛才」可以接
     spoke: Option<i64>,
+    /// 這一條上有這次才說的（不只是載回來以前聊的）
+    said: bool,
     /// 這是重開前畫著的那一串（[`Thread::resume`]），還沒接上現在這頁；true 是拿到了（或拿不到）
     resumed: Option<bool>,
 }
@@ -72,6 +74,7 @@ impl<L: Row> Thread<L> {
             lines: Vec::new(),
             parts: vec![Part::at(0, topic, label, 0)],
             spoke: None,
+            said: false,
             resumed: None,
         }
     }
@@ -133,6 +136,11 @@ impl<L: Row> Thread<L> {
         self.parts.last_mut().expect("至少一段").label = label;
     }
 
+    /// 名字跟不跟著頁換：有自己那一串的（頁名晚到）都跟；一般那串這次說過話以後，照說的時候那一頁
+    pub fn follows(&self) -> bool {
+        self.topic().is_some() || self.quiet() || !self.said
+    }
+
     /// 現在這段還沒有說過話
     pub fn quiet(&self) -> bool {
         self.now().from == self.lines.len()
@@ -144,6 +152,7 @@ impl<L: Row> Thread<L> {
     }
 
     pub fn push(&mut self, line: L) {
+        self.said = true;
         self.lines.push(line);
     }
 
@@ -581,5 +590,30 @@ mod tests {
         fn extend(&mut self, ids: impl IntoIterator<Item = i64>) {
             ids.into_iter().for_each(|i| self.push(i));
         }
+    }
+
+    #[test]
+    fn 一般那串只載回以前聊的_名字跟著頁換_說過話才停住() {
+        let mut t = Thread::new(None, "館藏".into());
+        t.merge(None, vec![1, 2], |_| false);
+        assert!(!t.quiet() && t.follows());
+        t.name("影音".into());
+        t.push(3);
+        assert!(!t.follows());
+        // 隔很久換了串，又只有以前聊的
+        assert_eq!(
+            t.turn(Some("wiki:a".into()), "a".into(), 9999),
+            Turned::Fresh
+        );
+        t.turn(None, "館藏".into(), 9999);
+        t.merge(None, vec![1, 2, 3], |_| false);
+        assert!(t.follows());
+    }
+
+    #[test]
+    fn 有主題的那串說過話_頁名晚到也跟著改() {
+        let mut t = Thread::new(Some("wiki:a".into()), "Wiki".into());
+        t.push(1);
+        assert!(!t.quiet() && t.follows());
     }
 }

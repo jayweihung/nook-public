@@ -637,11 +637,7 @@ impl Root {
             .child(body);
 
         Some(
-            div()
-                .id("anna-scrim")
-                .absolute()
-                .inset_0()
-                .bg(gpui_kit::black().opacity(0.3))
+            crate::ui::scrim("anna-scrim")
                 .on_click(cx.listener(|r, _, _, cx| r.close_anna(cx)))
                 .child(panel)
                 .into_any_element(),

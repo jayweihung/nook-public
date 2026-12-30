@@ -76,6 +76,8 @@ pub struct Avatar {
     hear: f64,
     glance: f64,
     arm: motion::Arm,
+    /// 只拍頭和肩的小框設 true：指的時候手舉到臉旁（[`motion::point_high`]），不然在框下面看不到
+    pub high_point: bool,
     /// 眼睛現在看的方向（度：往畫面右、往上）
     eyes: (f64, f64),
     words: String,
@@ -133,6 +135,7 @@ impl Avatar {
             hear: 0.0,
             glance: 0.0,
             arm: motion::point_at(false),
+            high_point: false,
             eyes: (0.0, 0.0),
             words: String::new(),
             since: 0.0,
@@ -319,7 +322,12 @@ impl Avatar {
             *v += *c;
             *c = motion::ease(*c, 0.0, dt * 0.5);
         }
-        self.arm = self.arm.toward(motion::point_at(input.pointing), dt);
+        let to = if input.pointing && self.high_point {
+            motion::point_high(self.head_y)
+        } else {
+            motion::point_at(input.pointing)
+        };
+        self.arm = self.arm.toward(to, dt);
         let arm = self.arm;
         // 指著的時候頭由 arm.turn 轉過去
         let turn = if input.pointing {

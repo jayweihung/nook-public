@@ -67,10 +67,13 @@ fn valid_id(id: u64) -> bool {
 
 /// 這台預設的快取資料夾
 pub fn default_dir() -> io::Result<PathBuf> {
-    // 開發版帶 NOOK_TOKEN（測試帳號、假後端）跑：全部放暫存的另一處。不然金鑰失效時 forget() 會清掉
+    // 開發版帶 NOOK_TOKEN（測試帳號、假後端）或 NOOK_KEY_FILE（測登入）跑：全部放暫存的另一處。不然金鑰失效時 forget() 會清掉
     // 正式裝的 Nook 存的書、熱門紀錄，熱門頁也會讀寫站長的篩選（#704）
     #[cfg(debug_assertions)]
-    if std::env::var_os("NOOK_TOKEN").is_some() {
+    if ["NOOK_TOKEN", "NOOK_KEY_FILE"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some())
+    {
         return Ok(std::env::temp_dir().join("nook-dev").join("books"));
     }
     let missing = |what: &str| {

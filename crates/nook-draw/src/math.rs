@@ -1,6 +1,6 @@
 //! 數學課的互動圖（#1210）：算式、圖、旋鈕清單、旁邊的數字和字都在這裡，電腦和手機同一份。
 //! App 只把旋鈕畫成滑桿／選單，把手指和滑鼠接進 `down`／`drag`／`up`／`set`。
-//! 座標是圖自己的左上角起、CSS 像素；輸出 qt-chart 的 Prim。現在有 vector、matmul、transform、shape、deriv、softmax、xent、bigram、grad、descent、graph、sample、adam、sched、entropy、batch、losses、load、gelu、confuse、lora、mask、winrate、lowrank、passrate、dpo 二十六種。
+//! 座標是圖自己的左上角起、CSS 像素；輸出 qt-chart 的 Prim。
 use qt_chart::render::text::{make_font, TextMeasurer};
 use qt_chart::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
 use serde_json::{json, Value};
@@ -18,6 +18,8 @@ mod entropy;
 mod gelu;
 mod grad;
 mod graph;
+mod inference;
+mod latency;
 mod load;
 mod lora;
 mod losses;
@@ -106,6 +108,10 @@ enum Kind {
     Sched(sched::Sched),
     Adam(adam::Adam),
     Dpo(dpo::Dpo),
+    KvCache(inference::KvCache),
+    Quant(inference::Quant),
+    Roof(inference::Roof),
+    Latency(latency::Latency),
     Passrate(passrate::Passrate),
     Lowrank(lowrank::Lowrank),
     Winrate(winrate::Winrate),
@@ -161,6 +167,10 @@ impl Math {
             "lowrank" => Kind::Lowrank(lowrank::Lowrank::new(params)?),
             "passrate" => Kind::Passrate(passrate::Passrate::new(params)?),
             "dpo" => Kind::Dpo(dpo::Dpo::new(params)?),
+            "kvcache" => Kind::KvCache(inference::KvCache::new(params)?),
+            "quant" => Kind::Quant(inference::Quant::new(params)?),
+            "roof" => Kind::Roof(inference::Roof::new(params)?),
+            "latency" => Kind::Latency(latency::Latency::new(params)?),
             _ => return None,
         };
         Some(Math { kind })
@@ -188,6 +198,10 @@ impl Math {
             Kind::Sched(p) => p,
             Kind::Adam(p) => p,
             Kind::Dpo(p) => p,
+            Kind::KvCache(p) => p,
+            Kind::Quant(p) => p,
+            Kind::Roof(p) => p,
+            Kind::Latency(p) => p,
             Kind::Passrate(p) => p,
             Kind::Lowrank(p) => p,
             Kind::Winrate(p) => p,
@@ -219,6 +233,10 @@ impl Math {
             Kind::Sched(p) => p,
             Kind::Adam(p) => p,
             Kind::Dpo(p) => p,
+            Kind::KvCache(p) => p,
+            Kind::Quant(p) => p,
+            Kind::Roof(p) => p,
+            Kind::Latency(p) => p,
             Kind::Passrate(p) => p,
             Kind::Lowrank(p) => p,
             Kind::Winrate(p) => p,
@@ -348,6 +366,30 @@ fn segment(out: &mut Vec<Prim>, a: (f64, f64), b: (f64, f64), color: u32, width:
         dash: if dash { vec![5.0, 4.0] } else { Vec::new() },
         cap: LineCap::Round,
     });
+}
+
+/// 一列長條：字在左邊、長條同一條起點、數值接在尾端。`label_w` 是字那欄的寬，`frac` 0..=1
+#[allow(clippy::too_many_arguments)]
+fn meter(
+    out: &mut Vec<Prim>,
+    m: &dyn TextMeasurer,
+    w: f64,
+    y: f64,
+    label: &str,
+    value: &str,
+    frac: f64,
+    (label_color, bar_color, value_color): (u32, u32, u32),
+    label_w: f64,
+) {
+    let x = 10.0 + label_w;
+    let room = m.measure(value, &make_font(FONT, "sans-serif", None)).width;
+    let len = (w - x - room - 16.0).max(0.0) * frac.clamp(0.0, 1.0);
+    text(out, label, 10.0, y, label_color, TextAlign::Left);
+    if len > 0.0 {
+        fill(out, x, y - 6.0, len.max(1.0), 12.0, bar_color);
+    }
+    let gap = if len > 0.0 { 6.0 } else { 0.0 };
+    text(out, value, x + len + gap, y, value_color, TextAlign::Left);
 }
 
 fn fill(out: &mut Vec<Prim>, x: f64, y: f64, w: f64, h: f64, color: u32) {

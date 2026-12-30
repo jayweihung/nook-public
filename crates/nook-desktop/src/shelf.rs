@@ -901,12 +901,19 @@ impl Root {
                 .child(s)
         };
         let note = self.shelf_ui.notes.get(&b.id);
-        // 滑上去看派給哪一科
+        // 最多兩行：沒整理成的原因常常很長，會把整排撐開。滑上去看整句和派給哪一科
         let step = shelf::wiki_step(b).map(|s| {
+            let tip = match shelf::wiki_routed(b) {
+                Some(r) => format!("{s}\n{r}"),
+                None => s.clone(),
+            };
             line(s, false)
+                .line_clamp(2)
                 .id(("book-step", b.id as usize))
-                .when_some(shelf::wiki_routed(b), |d, tip| {
-                    d.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .tooltip(move |w, cx| {
+                    let tip = tip.clone();
+                    Tooltip::element(move |_, _| div().max_w(px(360.)).child(tip.clone()))
+                        .build(w, cx)
                 })
                 .into_any_element()
         });

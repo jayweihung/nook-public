@@ -9,7 +9,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common_pad::carry::Frozen;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::InputState;
@@ -39,6 +38,7 @@ use nook_core::voices::Pick;
 use crate::bigfig::BigFig;
 use crate::deep::{self, Deep};
 use crate::figs::Figs;
+use crate::ink::PendingInk;
 use crate::media::BLEED;
 use crate::natasha::{reveal, Chatting, With};
 use crate::spin;
@@ -92,7 +92,7 @@ pub(crate) struct Seat {
     pub(crate) _hand_sub: Option<Subscription>,
     pub(crate) hand_ticking: bool,
     /// 送不出去的那一題和它帶的手寫板：「再送一次」用
-    pub(crate) hand_retry: Option<(String, Option<Frozen>)>,
+    pub(crate) hand_retry: Option<(String, Option<PendingInk>)>,
     /// 按住說話舉手：錄音中、放開後聽寫中
     pub(crate) hand_rec: Option<Recorder>,
     pub(crate) hand_hearing: bool,
@@ -151,6 +151,14 @@ impl DerefMut for Seat {
 }
 
 impl Seat {
+    /// 老師的手寫板和同步鈕只會跟著實際顯示的投影片出現。
+    pub(crate) fn board_slide(&self) -> Option<&Slide> {
+        if self.note.is_some() || (self.loading && self.resp.is_none()) {
+            return None;
+        }
+        self.slide()
+    }
+
     /// 按著說話在錄、在聽寫
     fn talking(&self) -> bool {
         self.hand_rec.is_some() || self.hand_hearing
@@ -1267,7 +1275,7 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(slide) = s.slide() else {
+        let Some(slide) = s.board_slide() else {
             return div().into_any_element();
         };
         // 老師站在右下角（同 Natasha），黑板是主角；老師不會上場就不留位置
@@ -1373,7 +1381,7 @@ impl Root {
                     .flex_none()
                     .flex()
                     .items_end()
-                    .gap(px(16.))
+                    .gap(px(32.)) // 她指圖時手往左伸 30 點，不蓋住「一直聊」和音量
                     .child(
                         div()
                             .flex_1()
@@ -1391,7 +1399,7 @@ impl Root {
                                 self.lecture_bar(s, slide, t, cx)
                             }),
                     )
-                    .children(teacher.map(|x| corner(x.frame(), "師", loud, t))),
+                    .children(teacher.map(|x| corner(x.frame(), "師", loud, x.reaching(), t))),
             )
             .into_any_element()
     }
@@ -2116,6 +2124,21 @@ fn streak_view(s: &Study, did: Option<&str>, t: &Tokens) -> Option<AnyElement> {
 mod tests {
     use super::*;
     use crate::swap::tests::{offline, root, what};
+
+    #[test]
+    fn board_sync_has_no_slide_while_loading_or_after_failed_switch() {
+        let mut s = Seat::default();
+        s.slides.push(Slide::default());
+        assert!(s.board_slide().is_some());
+        s.loading = true;
+        assert!(s.board_slide().is_none());
+        s.loading = false;
+        s.note = Some("換課失敗".into());
+        assert!(s.board_slide().is_none());
+        s.note = None;
+        s.slides.clear();
+        assert!(s.board_slide().is_none());
+    }
 
     /// 進度沒存到：不自己重開；下次存到就不擋。別的寫入（記一題）存到了不算
     #[gpui_kit::test]

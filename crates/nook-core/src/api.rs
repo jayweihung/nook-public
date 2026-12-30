@@ -1434,16 +1434,17 @@ impl Client {
     }
 
     /// [`Client::brisk`] 的 POST：多送一次也沒關係的才用。`check` 是 [`check`] 或 [`check_detail`]
-    pub(crate) fn post_brisk<T: serde::de::DeserializeOwned>(
+    /// 每次嘗試都重新取內容，等待期間手寫板可能已撤權。
+    pub(crate) fn post_brisk<T: serde::de::DeserializeOwned, B: Serialize>(
         &self,
         path: &str,
-        body: &impl Serialize,
+        body: impl Fn() -> B,
         check: fn(Response<Body>) -> Result<Response<Body>>,
     ) -> Result<T> {
         let auth = self.bearer()?;
         self.brisk(BRISK, |agent, wait| {
             let req = agent.post(self.url(path)).header("Authorization", &auth);
-            Ok(check(hurry(req, wait).send_json(body)?)?
+            Ok(check(hurry(req, wait).send_json(body())?)?
                 .body_mut()
                 .read_json()?)
         })

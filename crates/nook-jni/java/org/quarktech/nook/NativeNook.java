@@ -494,12 +494,14 @@ public final class NativeNook {
     public static native String natashaStarters(String topic);
     /** 這一頁（natHere 那份）歸哪一串對話，不連網：{"topic":鍵|null,"label"}（#870） */
     public static native String natashaTopic(String here);
-    /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補；pictures 是 natashaSendPicture 給的 id，spoken：用講的、等著聽回答：{"job"|null} */
+    /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補；pictures 是 natashaSendPicture 給的 id，spoken 為用講的，ink 是待送板子編號。回 {"job","inkId"}，沒帶板子時 inkId 為 null */
     public static native String natashaSay(String text, String here, long[] pictures, boolean spoken, long ink);
-    /** 上傳手寫板的第 no 份（PadCore.freeze 的號碼，會連網）：{"id"} 或 {"error","login"}；傳過的回同一張 */
-    public static native String natashaSendInk(long no);
     /** 上傳要附的一張（PNG 或 JPEG，已經縮小、重新編過）：{"id"} 或 {"error"} */
     public static native String natashaSendPicture(byte[] image);
+    /** 登出、重新連結先清板停傳，保留連線到 signOut 結束。 */
+    public static native void beginBoardLogout();
+    /** 手寫板同步，key 為 null 時停止。只有按下開啟才傳 start=true。 */
+    public static native String boardSync(String key, boolean start);
     /** 附過的圖；過期清掉的回空的陣列，這次拿不到回 null */
     public static native byte[] natashaPicture(long id);
     /** 她回答裡的圖，key 是那則給的（會畫、會連網，拿過的留著）：svg 畫進 w×h 像素的 PNG，書和 Wiki 的原圖是原檔；
@@ -588,10 +590,12 @@ public final class NativeNook {
     /**
      * 畫一幀寫進 out（allocateDirect(寬×高×4)，預乘 alpha 的 RGBA，ARGB_8888 的 Bitmap 直接 copyPixelsFromBuffer）。
      * state：idle、listening、thinking、speaking、interrupted；mood 是後端的〔…〕字或 null；level 0–1 是播放音量；words 是正在念的那句。
-     * silent：沒出聲、只有字幕時這句講了幾秒（嘴照字數動），有聲音給 -1；left 看向左邊的字。
+     * silent：沒出聲、只有字幕時這句講了幾秒（嘴照字數動），有聲音給 -1；left 看向左邊的字；pointing 抬手指左邊的內容。
      * 還沒開回 false；out 太小丟 IllegalArgumentException
      */
-    public static native boolean avatarDraw(String state, String mood, float level, String words, float silent, boolean left, java.nio.ByteBuffer out);
+    public static native boolean avatarDraw(String state, String mood, float level, String words, float silent, boolean left, boolean pointing, java.nio.ByteBuffer out);
+    /** 這句在講那張圖（人物轉頭看它） */
+    public static native boolean atFigure(String words);
     /**
      * 語音對話的聲波：state 同 avatarDraw，再加 interrupted（被插話）；level 聽的時候給麥克風、講的時候給播放音量（0–1）。
      * 走一步，把 21 條高度（0–1，中間是最新的）填進 out（長度 21）。每幀在 UI 執行緒叫

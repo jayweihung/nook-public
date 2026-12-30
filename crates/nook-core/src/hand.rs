@@ -199,12 +199,12 @@ struct AskIn<'a> {
     /// 用講的問：老師先口語短答（同 Natasha）
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     spoken: bool,
-    #[serde(skip_serializing_if = "<[i64]>::is_empty")]
-    attachment_ids: &'a [i64],
     #[serde(skip_serializing_if = "Option::is_none")]
-    board: Option<&'a serde_json::Value>,
+    attachment_ids: Option<[i64; 1]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    board: Option<serde_json::Value>,
     /// 回應掉了會自己再送：後端看到同一個 key 回第一次那題，不會多問一題
-    key: String,
+    key: &'a str,
 }
 
 /// 照 JS 的 `slice(0, n)`（UTF-16 單位）截：跟網頁算出同一把 key；不切開一個字
@@ -376,6 +376,8 @@ impl Ask {
         if let Some(a) = self.answer.as_ref().filter(|a| !a.is_empty()) {
             return if self.growing {
                 typing::tidy(a, self.shown)
+            } else if self.shown == 0 && a.contains("![") && typing::formatted_start(a) == Some(0) {
+                "（圖片沒有說明文字）".into()
             } else {
                 a.clone()
             };
@@ -388,6 +390,7 @@ impl Ask {
             Some(_) if self.id == SENDING => typing::waited("送出中", secs),
             Some(_) if self.id == LATER => typing::waited("老師答完上一題就回這題", secs),
             Some(s) => match self.writing() {
+                Some(_) if self.shown == 0 => typing::waited("老師在寫", secs),
                 Some(p) => typing::tidy(p, self.shown),
                 None => status_words(s, now_ms, secs),
             },
@@ -419,7 +422,7 @@ impl Ask {
 
     /// 還沒有字、在等的那一行（畫面讓它動一動，看得出還在處理）
     pub fn waiting(&self) -> bool {
-        self.running() && self.writing().is_none()
+        self.running() && (self.shown == 0 || self.writing().is_none())
     }
 
     /// 字還在長：在寫，或寫完了還沒全部出來
@@ -453,6 +456,18 @@ impl Ask {
             self.error = Some(s.error.clone().unwrap_or_else(|| "不明原因".into()));
         }
         self.live = Some(s);
+        // 新一批可能讓原本的文字變成連結。沒有可見字就繼續等，有字則至少顯示第一個完整單位。
+        if let Some(t) = self.answer.as_deref().or_else(|| self.writing()) {
+            let first = typing::first_visible(t);
+            self.shown = if first == 0 {
+                0
+            } else {
+                self.shown.max(first).min(t.len())
+            };
+            if first == 0 && self.answer.is_some() {
+                self.growing = false;
+            }
+        }
     }
 }
 
@@ -595,6 +610,17 @@ impl Hand {
         a.pictures.first().map(|p| p.id).zip(a.ink.clone())
     }
 
+    /// 撤權只拿掉還沒送到的板子，回傳要一起移除的暫時縮圖。已送達的問答不動。
+    pub fn forget_pending_ink(&mut self) -> Vec<i64> {
+        let mut temps = Vec::new();
+        for a in &mut self.asks {
+            if a.ink.take().is_some() {
+                temps.extend(a.pictures.drain(..).map(|p| p.id));
+            }
+        }
+        temps
+    }
+
     /// [`Hand::sent`] 的那一題帶的圖傳好了，是這張；回原本暫時的 id
     pub fn pictured(&mut self, id: i64, picture: i64) -> Option<i64> {
         let a = self.asks.iter_mut().find(|a| a.id == id)?;
@@ -734,7 +760,11 @@ impl Hand {
         let Some(a) = self.asks.iter_mut().find(|a| a.running()) else {
             return grew;
         };
-        if let Some(to) = a.writing().map(|p| typing::step(p, a.shown, ms)) {
+        if let Some(to) = a
+            .writing()
+            .filter(|_| a.shown > 0)
+            .map(|p| typing::step(p, a.shown, ms))
+        {
             a.shown = to;
         }
         true
@@ -838,23 +868,26 @@ impl Client {
         question: &str,
         spoken: bool,
         // 手寫板的圖和 [`Packed::board`](common_pad::carry::Packed)
-        board: Option<(i64, &serde_json::Value)>,
+        board: impl Fn() -> Option<(i64, serde_json::Value)>,
     ) -> Result<(i64, Option<String>)> {
-        let picture = board.map(|(id, _)| id);
-        let body = AskIn {
-            slide_key: key,
-            slide_text: if now.text.is_empty() { key } else { &now.text },
-            source: now.source.as_deref().map(|s| js_slice(s, 500)),
-            question,
-            // 超過後端的上限整個舉手會 422：不帶就好
-            sentence: now.sentence.filter(|n| *n <= 10_000),
-            spoken,
-            attachment_ids: picture.as_slice(),
-            board: board.map(|(_, b)| b),
-            key: uuid::Uuid::new_v4().to_string(),
+        let request = uuid::Uuid::new_v4().to_string();
+        let body = || {
+            let (picture, data) = board().unzip();
+            AskIn {
+                slide_key: key,
+                slide_text: if now.text.is_empty() { key } else { &now.text },
+                source: now.source.as_deref().map(|s| js_slice(s, 500)),
+                question,
+                // 超過後端的上限整個舉手會 422：不帶就好
+                sentence: now.sentence.filter(|n| *n <= 10_000),
+                spoken,
+                attachment_ids: picture.map(|id| [id]),
+                board: data,
+                key: &request,
+            }
         };
         let path = format!("/knowledge/agents/tutor/{}/ask", url_seg(tutor));
-        let r: Sent = self.post_brisk(&path, &body, check_detail)?;
+        let r: Sent = self.post_brisk(&path, body, check_detail)?;
         Ok((r.id, r.error))
     }
 
@@ -868,7 +901,7 @@ impl Client {
         }
         let settle = format!("{path}/settle");
         Ok(self
-            .post_brisk(&settle, &crate::api::empty_object(), check_detail)
+            .post_brisk(&settle, crate::api::empty_object, check_detail)
             .unwrap_or(now))
     }
 
@@ -922,6 +955,84 @@ mod tests {
                 qi: 0,
             }),
             ..Slide::default()
+        }
+    }
+
+    fn first_reply(phase: Phase, text: &str) -> Hand {
+        let mut h = Hand::default();
+        h.open("k".into());
+        h.sent("k", 1, "問".into(), None);
+        let mut reply = AskStatus {
+            phase,
+            ..Default::default()
+        };
+        if phase == Phase::Writing {
+            reply.partial = Some(text.into());
+        } else {
+            reply.answer = Some(text.into());
+        }
+        h.status("k", 1, reply, 10);
+        h
+    }
+
+    #[test]
+    fn first_visible_word_after_formatting() {
+        let mut blank = Vec::new();
+        for phase in [Phase::Writing, Phase::Done] {
+            for text in [
+                "熱鍋再下菜",
+                "**熱鍋**再下菜",
+                "## 熱鍋",
+                " 熱鍋再下菜",
+                "- 熱鍋",
+                "[熱鍋](abc)",
+            ] {
+                let h = first_reply(phase, text);
+                let a = &h.asks[0];
+                if a.waiting() || !a.words(10).contains('熱') || a.words(10).contains("再下菜")
+                {
+                    blank.push((phase, text));
+                }
+            }
+        }
+        assert!(blank.is_empty(), "{blank:?}");
+    }
+
+    #[test]
+    fn wait_for_the_first_link_to_be_complete() {
+        let mut h = Hand::default();
+        h.open("k".into());
+        h.sent("k", 1, "問".into(), None);
+        for text in ["**", "## ", "[熱鍋](", "## [熱鍋](", "[熱鍋](abc)再下菜"] {
+            h.status(
+                "k",
+                1,
+                AskStatus {
+                    phase: Phase::Writing,
+                    partial: Some(text.into()),
+                    ..Default::default()
+                },
+                1,
+            );
+            if text.ends_with("下菜") {
+                assert!(!h.asks[0].waiting());
+                assert_eq!(h.asks[0].words(1), "[熱鍋](abc)");
+            } else {
+                h.step(50);
+                assert!(h.asks[0].waiting());
+                assert!(h.asks[0].words(1).starts_with("老師在寫"));
+            }
+        }
+    }
+
+    #[test]
+    fn first_word_shows_before_the_next_tick() {
+        for phase in [Phase::Writing, Phase::Done] {
+            let mut h = first_reply(phase, "熱鍋再下菜");
+            assert_eq!(h.asks[0].words(10), "熱");
+            assert!(h.asks[0].growing());
+            h.step(50);
+            assert_eq!(h.asks[0].words(60), "熱鍋再");
         }
     }
 
@@ -1509,5 +1620,241 @@ mod tests {
         assert_eq!(h.asks[0].words(0), "先說。再（被你打斷）");
         assert_eq!(h.take_say(), Say::default());
         assert!(!h.watching() && !h.asking);
+    }
+
+    #[test]
+    fn finished_fragment_is_not_blank() {
+        for text in ["[0, 1]", "[甲](", "**"] {
+            let mut h = Hand::default();
+            h.open("k".into());
+            h.sent("k", 1, "問".into(), None);
+            h.status(
+                "k",
+                1,
+                AskStatus {
+                    phase: Phase::Done,
+                    answer: Some(text.into()),
+                    ..Default::default()
+                },
+                10,
+            );
+            assert!(!h.asks[0].growing());
+            assert_eq!(h.asks[0].words(10), text);
+        }
+    }
+
+    #[test]
+    fn plain_brackets_do_not_stall() {
+        let mut stuck = Vec::new();
+        for phase in [Phase::Writing, Phase::Done] {
+            for text in [
+                "[0, 1] 是閉區間。",
+                "[1] 先熱鍋再下菜",
+                "[甲]與乙",
+                "[熱鍋](abc)再下菜",
+            ] {
+                let mut h = first_reply(phase, text);
+                let wait = h.asks[0].waiting();
+                let words = h.asks[0].words(10);
+                for _ in 0..30 {
+                    h.step(50);
+                }
+                let later = h.asks[0].words(1510);
+                if wait || words.trim().is_empty() || later != text {
+                    stuck.push((phase, text, wait, words, later));
+                }
+            }
+        }
+        assert!(stuck.is_empty(), "{stuck:?}");
+    }
+
+    #[test]
+    fn partial_link_never_hides_the_first_word() {
+        for text in [
+            "[複習 f(x，y)](abc)接下來",
+            "[複習 f(x,y)](abc)接下來",
+            "[練習](abc)接下來",
+            "[0，1) 是半開區間。",
+            "[0, 1) 是半開區間。",
+            "[0, 1) 的定義](abc)接下來",
+        ] {
+            for (i, _) in text.char_indices().skip(1) {
+                let mut h = first_reply(Phase::Writing, &text[..i]);
+                if text.starts_with("[複習") && i < text.find("接").unwrap() {
+                    assert!(h.asks[0].waiting(), "{}", &text[..i]);
+                }
+                h.step(50);
+                h.status(
+                    "k",
+                    1,
+                    AskStatus {
+                        phase: Phase::Writing,
+                        partial: Some(text.into()),
+                        ..Default::default()
+                    },
+                    70,
+                );
+                assert!(
+                    !h.asks[0].waiting() && !h.asks[0].words(70).trim().is_empty(),
+                    "{}",
+                    &text[..i]
+                );
+            }
+        }
+        let mut h = first_reply(Phase::Writing, "[0, 1)");
+        h.status(
+            "k",
+            1,
+            AskStatus {
+                phase: Phase::Writing,
+                partial: Some("[0, 1) 的定義](".into()),
+                ..Default::default()
+            },
+            10,
+        );
+        assert!(h.asks[0].waiting());
+        h.status(
+            "k",
+            1,
+            AskStatus {
+                phase: Phase::Done,
+                answer: Some("[0, 1) 的定義](x)後文".into()),
+                ..Default::default()
+            },
+            20,
+        );
+        assert_eq!(h.asks[0].words(20), "[0, 1) 的定義](x)");
+    }
+
+    #[test]
+    fn adjacent_intervals_keep_typing() {
+        for text in [
+            "[0, 1) 是半開區間，它包含於閉區間 [0, 1]",
+            "[0，1) 是半開區間，包含左端點，不包含右端點。",
+            "[0, 1) 是半開區間，另一個半開區間則是 (0, 1]",
+        ] {
+            let mut h = first_reply(Phase::Writing, text);
+            for _ in 0..8 {
+                h.step(50);
+            }
+            let shown = h.asks[0].words(410);
+            assert!(text.starts_with(&shown) && shown.contains("半開區間"));
+            h.status(
+                "k",
+                1,
+                AskStatus {
+                    phase: Phase::Done,
+                    answer: Some(text.into()),
+                    ..Default::default()
+                },
+                411,
+            );
+            assert_eq!(h.asks[0].words(411), shown);
+            assert_ne!(shown, text);
+        }
+    }
+
+    #[test]
+    fn complete_link_keeps_typing_pace() {
+        let mut h = Hand::default();
+        h.open("k".into());
+        h.sent("k", 1, "問".into(), None);
+        for s in ["[鍋](", "[鍋](abc)甲乙丙丁戊己庚辛壬癸"] {
+            h.status(
+                "k",
+                1,
+                AskStatus {
+                    phase: Phase::Writing,
+                    partial: Some(s.into()),
+                    ..Default::default()
+                },
+                10,
+            );
+            if s.ends_with('(') {
+                assert!(h.asks[0].waiting());
+                h.step(50);
+                assert!(h.asks[0].waiting());
+            }
+        }
+        assert_eq!(h.asks[0].words(10), "[鍋](abc)");
+        h.step(50);
+        assert_eq!(h.asks[0].words(60), "[鍋](abc)甲乙");
+        h.status(
+            "k",
+            1,
+            AskStatus {
+                phase: Phase::Done,
+                answer: Some("[鍋](abc)甲乙丙丁戊己庚辛壬癸".into()),
+                ..Default::default()
+            },
+            61,
+        );
+        assert_eq!(h.asks[0].words(61), "[鍋](abc)甲乙");
+        h.step(50);
+        assert_eq!(h.asks[0].words(111), "[鍋](abc)甲乙丙丁");
+    }
+    #[test]
+    fn code_interval_keeps_typing() {
+        let mut h = Hand::default();
+        h.open("k".into());
+        h.sent("k", 1, "問".into(), None);
+        let text = "`[0, 1)` 是半開區間，左閉右開。";
+        h.status(
+            "k",
+            1,
+            AskStatus {
+                phase: Phase::Writing,
+                partial: Some(text.into()),
+                ..Default::default()
+            },
+            10,
+        );
+        let wait = h.asks[0].waiting();
+        let initial = h.asks[0].words(10);
+        h.step(50);
+        let after = h.asks[0].words(60);
+        h.status(
+            "k",
+            1,
+            AskStatus {
+                phase: Phase::Done,
+                answer: Some(text.into()),
+                ..Default::default()
+            },
+            61,
+        );
+        let done = h.asks[0].words(61);
+        assert!(
+            !wait && initial.contains('[') && after.contains('0') && !done.contains("左閉右開"),
+            "{wait}, {initial:?}, {after:?}, {done:?}"
+        );
+    }
+    #[test]
+    fn teacher_multiline_interval() {
+        for sep in ["", "\n"] {
+            let paragraph = format!("[0, 1) 是半開區間。{sep}接著說明左閉右開，左端點屬於這個區間，右端點不屬於這個區間。");
+            let text = paragraph.as_str();
+            let mut h = first_reply(Phase::Writing, text);
+            for _ in 0..8 {
+                h.step(50);
+            }
+            let wait = h.asks[0].waiting();
+            let after = h.asks[0].words(410);
+            h.status(
+                "k",
+                1,
+                AskStatus {
+                    phase: Phase::Done,
+                    answer: Some(text.into()),
+                    ..Default::default()
+                },
+                411,
+            );
+            let done = h.asks[0].words(411);
+            assert!(
+                !wait && after.contains("半開區間") && !done.contains("右端點"),
+                "{wait}, {after:?}, {done:?}"
+            );
+        }
     }
 }

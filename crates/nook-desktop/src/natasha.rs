@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use common_pad::carry::Frozen;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::{ElementExt as _, RangeHighlight, TextSelectionScopeId, TextViewState};
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
@@ -45,6 +44,7 @@ use nook_draw::avatar::wave::{Wave, BARS, FLOOR};
 use nook_draw::avatar::{AvatarState, Mood};
 
 use crate::figs::{Drawing, Figs};
+use crate::ink::PendingInk;
 use crate::lesson::SAID_BG;
 use crate::picture::{self, Raw, Seen, Shot, Thumb};
 use crate::stage::{self, Stage};
@@ -211,7 +211,7 @@ const GOTO_LIT: Duration = Duration::from_secs(4);
 #[derive(Clone, Default)]
 struct Along {
     shots: Vec<Shot>,
-    ink: Option<Frozen>,
+    ink: Option<PendingInk>,
 }
 
 /// 說了還沒送到的一句：對話串裡暫時的 id、字、當時在看的、附的圖和板子、用講的嗎、是整理哪支的重點、哪一串
@@ -240,6 +240,29 @@ fn temp_id(k: i64, i: usize) -> i64 {
 }
 
 impl Natasha {
+    fn remove_ink(o: &mut Out, lines: &mut Thread<Line>, pictures: &mut HashMap<i64, Seen>) {
+        if o.along.ink.take().is_some() {
+            let temp = temp_id(o.id - i64::MIN, o.along.shots.len());
+            if let Some(line) = lines.find(o.id) {
+                line.pictures.retain(|p| p.id != temp);
+            }
+            pictures.remove(&temp);
+        }
+    }
+
+    pub(crate) fn forget_pending_ink(&mut self) {
+        for o in self.outbox.iter_mut().chain(&mut self.unsent) {
+            Self::remove_ink(o, &mut self.lines, &mut self.pictures);
+        }
+    }
+
+    // 放棄重送也要移除待送圖。文字和一般附圖還在，正在送的那句不受影響。
+    fn discard_unsent(&mut self) {
+        for mut o in self.unsent.drain(..) {
+            Self::remove_ink(&mut o, &mut self.lines, &mut self.pictures);
+        }
+    }
+
     fn next_temp(&mut self) -> i64 {
         self.temp += 1;
         self.temp
@@ -1005,7 +1028,7 @@ impl Root {
             // 名字比頁晚到（Wiki 標題還在載）；一般那串換頁時還沒說話，寫成現在這頁
             let label = self.natasha_label_of(topic.as_deref());
             let n = &mut self.natasha.lines;
-            if n.label() != label && (topic.is_some() || n.quiet()) {
+            if n.label() != label && n.follows() {
                 n.name(label);
             }
             return;
@@ -1024,7 +1047,7 @@ impl Root {
             Turned::Kept => self.natasha_older(topic, cx),
             Turned::Fresh => {
                 let n = &mut self.natasha;
-                n.unsent.clear();
+                n.discard_unsent();
                 n.replay = None;
                 n.stray = true;
                 self.natasha_fetch(false, cx);
@@ -1588,7 +1611,7 @@ impl Root {
         }
         n.voiceless = None;
         n.unnote();
-        n.unsent.clear();
+        n.discard_unsent();
         // 先看得到自己說的；送到了換成後端給的 id，沒送到留著給「再送一次」
         let k = n.next_temp();
         let mine = i64::MIN + k;
@@ -1629,7 +1652,7 @@ impl Root {
         });
         n.scroll.scroll_to_bottom();
         if let Some(ink) = ink {
-            self.ink_shown(temp(last), ink, cx);
+            self.ink_shown(temp(last), ink.frozen, cx);
         }
         self.natasha_post(cx);
         self.natasha_next(cx);
@@ -1652,7 +1675,7 @@ impl Root {
         self.natasha.sending = true;
         cx.spawn(async move |this, cx| {
             let a = api.clone();
-            let (id, along, mut seeing, text, spoken) = (o.id, o.along, o.seeing, o.text, o.spoken);
+            let (id, along, seeing, text, spoken) = (o.id, o.along, o.seeing, o.text, o.spoken);
             // 板子的圖傳上去就記著，這句沒送成也是：再送一次不用重傳
             let (went, got) = cx
                 .background_executor()
@@ -1661,13 +1684,25 @@ impl Root {
                     let go = || {
                         let mut ids = (along.shots.iter().map(|s| a.send_picture(&s.full)))
                             .collect::<Result<Vec<i64>, _>>()?;
-                        if let Some(b) = along.ink.and_then(|i| i.pack()) {
-                            let id = a.send_board(&b)?;
-                            ids.push(id);
-                            went = Some((b.revision, id));
-                            seeing.board = Some(b.board);
+                        let uploaded = along
+                            .ink
+                            .as_ref()
+                            .map(|i| i.upload(&a))
+                            .transpose()?
+                            .flatten();
+                        let current = || {
+                            uploaded
+                                .as_ref()
+                                .filter(|_| along.ink.as_ref().is_some_and(PendingInk::live))
+                        };
+                        let said = a.say(&text, seeing, &ids, spoken, || {
+                            current().map(|(id, b)| (*id, b.board.clone()))
+                        });
+                        if let Some((id, b)) = current() {
+                            ids.push(*id);
+                            went = Some((b.revision, *id));
                         }
-                        a.say(&text, seeing, &ids, spoken).map(|said| (said, ids))
+                        said.map(|said| (said, ids))
                     };
                     let got = go();
                     (went, got)
@@ -1675,10 +1710,10 @@ impl Root {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if let Some((rev, picture)) = went.filter(|_| r.same_api(&api)) {
-                    r.ink_went(With::Natasha, rev, picture, cx);
                     let sending = r.natasha.outbox.front_mut().filter(|o| o.id == id);
                     if let Some(i) = sending.and_then(|o| o.along.ink.as_mut()) {
-                        i.sent(picture);
+                        i.frozen.sent(picture);
+                        r.ink_went(With::Natasha, rev, picture, cx);
                     }
                 }
                 r.natasha_posted(&api, id, got, cx)
@@ -1705,9 +1740,9 @@ impl Root {
             Ok(v) => v,
             Err(ApiError::Unauthorized) => return self.expired(),
             Err(e) => {
-                let lost = nook_core::picture::board_lost(&e);
+                let lost = o.along.ink.is_some() && nook_core::picture::board_lost(&e);
                 if let Some(i) = o.along.ink.as_mut().filter(|_| lost) {
-                    i.lost();
+                    i.frozen.lost();
                 }
                 // 這句和後面排著的都留給「再送一次」（整理重點有自己的鈕）
                 n.note = Some(e.to_string().into());
@@ -1765,7 +1800,14 @@ impl Root {
     /// 沒送出去的那幾句照順序再送一次：看的東西照當時的
     fn natasha_again(&mut self, cx: &mut Context<Self>) {
         for o in std::mem::take(&mut self.natasha.unsent) {
-            self.natasha.lines.remove(o.id);
+            // 重送另建一行和縮圖編號，先讓舊行的回呼失效。
+            let n = &mut self.natasha;
+            if let Some(line) = n.lines.find(o.id) {
+                for pic in &line.pictures {
+                    n.pictures.remove(&pic.id);
+                }
+            }
+            n.lines.remove(o.id);
             self.natasha_say_with(o.text, o.seeing, o.along, false, o.notes, cx);
         }
     }
@@ -2629,6 +2671,17 @@ impl Root {
             n.voiceless.clone_from(&n.note);
             changed = true;
         }
+        // 念到自己回答裡那張圖的那句：轉頭看圖、抬手指它
+        let n = &self.natasha;
+        let drawn = speaking
+            && nook_core::lesson::at_figure(&n.words)
+            && self
+                .natasha_reading()
+                .is_some_and(|(i, _)| match n.lines.lines().get(i) {
+                    Some(l) => l.figure.is_some(),
+                    None => n.drawing.now(&n.figs).is_some(),
+                });
+        let n = &mut self.natasha;
         let look = (self.reading.is_some() || self.section == Section::Media)
             .then_some(nook_draw::avatar::Side::Left);
         if let Some(st) = &n.stage {
@@ -2644,7 +2697,8 @@ impl Root {
                 i.mood = mood;
                 i.level = loud;
                 i.words = words;
-                i.look_at = look;
+                i.look_at = look.or(drawn.then_some(nook_draw::avatar::Side::Left));
+                i.pointing = drawn;
             });
             let c = st.count.load(std::sync::atomic::Ordering::SeqCst);
             if c != n.frames || matches!(st.status(), stage::Status::Failed(_)) && speaking {
@@ -2727,7 +2781,7 @@ impl Root {
                 let _ = window.drop_image(old);
             }
         }
-        Some(stage::corner(frame, "N", loud, t))
+        Some(stage::corner(frame, "N", loud, stage.reaching(), t))
     }
 
     /// 回答裡的連結：book:／media:／chip: 回那頁、那秒、那行（[`nook_core::spot`]），其他同 Wiki 頁
@@ -3765,6 +3819,102 @@ impl SayBar<'_> {
 
 #[cfg(test)]
 mod tests {
+    impl Root {
+        pub(crate) fn queue_board_questions(&mut self, ink: PendingInk, cx: &mut Context<Self>) {
+            let full = ink.frozen.pack().unwrap().png;
+            let shot = Shot {
+                thumb: picture::thumb(&full).unwrap(),
+                full: Arc::new(full),
+            };
+            let along = Along {
+                shots: vec![shot],
+                ink: Some(ink),
+            };
+            self.natasha.sending = true;
+            for text in ["排隊", "重送"] {
+                self.natasha_say_with(
+                    text.into(),
+                    Seeing::default(),
+                    along.clone(),
+                    false,
+                    None,
+                    cx,
+                );
+            }
+            let n = &mut self.natasha;
+            n.unsent.push(n.outbox.pop_back().unwrap());
+        }
+
+        pub(crate) fn ask_with_ink(
+            &mut self,
+            text: String,
+            ink: PendingInk,
+            cx: &mut Context<Self>,
+        ) {
+            let along = Along {
+                ink: Some(ink),
+                ..Default::default()
+            };
+            self.natasha_say_with(text, Seeing::default(), along, false, None, cx);
+        }
+
+        pub(crate) fn retry_failed_ink(&mut self, cx: &mut Context<Self>) -> i64 {
+            let first = temp_id(self.natasha.unsent[0].id - i64::MIN, 1);
+            assert!(self.natasha.pictures.contains_key(&first));
+            self.natasha_again(cx);
+            let n = &mut self.natasha;
+            let second = n.outbox.pop_back().unwrap();
+            assert_ne!(temp_id(second.id - i64::MIN, 1), first);
+            n.unsent.push(second);
+            first
+        }
+
+        pub(crate) fn replace_failed_ink(&mut self, cx: &mut Context<Self>) -> (i64, i64) {
+            let delivered = self.natasha.unsent[0].along.shots[0].thumb.clone();
+            self.natasha.pictures.insert(99, Seen::Here(delivered));
+            let id = self.natasha.unsent[0].id;
+            let temp = temp_id(id - i64::MIN, 1);
+            assert!(self.natasha.pictures.contains_key(&temp));
+            self.natasha_say_with(
+                "純文字".into(),
+                Seeing::default(),
+                Along::default(),
+                false,
+                None,
+                cx,
+            );
+            let n = &mut self.natasha;
+            assert!(n.unsent.is_empty());
+            let line = n.lines.find(id).unwrap();
+            assert_eq!(line.body, "重送");
+            assert_eq!(line.pictures.len(), 1);
+            assert!(n.pictures.contains_key(&line.pictures[0].id));
+            assert!(!n.pictures.contains_key(&temp));
+            (temp, line.pictures[0].id)
+        }
+
+        pub(crate) fn check_board_questions(&mut self, keep: bool, cx: &mut Context<Self>) {
+            let n = &mut self.natasha;
+            for o in n.outbox.iter().chain(&n.unsent) {
+                let line = n.lines.find(o.id).unwrap();
+                assert_eq!(line.body, o.text);
+                assert_eq!(line.pictures.len(), 1 + usize::from(keep));
+                assert_eq!(o.along.shots.len(), 1);
+                assert_eq!(o.along.ink.is_some(), keep);
+                assert!(n.pictures.contains_key(&line.pictures[0].id));
+                assert_eq!(n.pictures.contains_key(&temp_id(o.id - i64::MIN, 1)), keep);
+            }
+            self.natasha_again(cx);
+            let out = &self.natasha.outbox;
+            assert_eq!(
+                (out[0].text.as_str(), out[1].text.as_str()),
+                ("排隊", "重送")
+            );
+            assert_eq!(out[1].along.ink.is_some(), keep);
+            assert_eq!(out[1].along.shots.len(), 1);
+        }
+    }
+
     #[test]
     fn 慢慢往上捲一點點不當成回到最下面() {
         let at = |below: f32, room: f32, up| super::at_bottom(px(below), px(room), up);

@@ -1189,8 +1189,6 @@ impl Root {
 /// 找錯題的那段程式：有行號，題目的選項照行號講
 fn code(s: &str, t: &Tokens, cx: &mut Context<Root>) -> AnyElement {
     div()
-        .id("jr-code")
-        .overflow_x_scroll()
         .rounded(px(6.))
         .bg(rgb(t.panel))
         .px(px(12.))
@@ -1199,12 +1197,14 @@ fn code(s: &str, t: &Tokens, cx: &mut Context<Root>) -> AnyElement {
         .text_size(tx(12.))
         .line_height(tx(19.))
         .children(s.lines().enumerate().map(|(i, l)| {
-            (div().flex().whitespace_nowrap())
+            // 會換行：找錯的那一段常在行尾，切掉就答不了
+            div()
+                .flex()
                 .child(
                     (div().flex_none().w(px(22.)).text_color(rgb(t.muted)))
                         .child((i + 1).to_string()),
                 )
-                .child(l.to_owned())
+                .child(div().flex_1().min_w_0().child(l.to_owned()))
         }))
         .into_any_element()
 }

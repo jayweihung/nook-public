@@ -11,6 +11,7 @@ use qt_chart::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
 use serde_json::{json, Value};
 
 pub mod carry;
+pub mod link;
 pub mod tex;
 use tex::{outline, Drawn, Seg, Shape};
 
@@ -140,6 +141,22 @@ struct Stroke {
     pts: Vec<(f64, f64, u64)>,
 }
 
+/// 原筆號和復原輪次。同步格式最多 64 字，過長的原筆號用固定長度的摘要。
+fn stroke_version(id: &str) -> (std::borrow::Cow<'_, str>, u64) {
+    if let Some((n, root)) = id.strip_prefix('r').and_then(|s| s.split_once('_')) {
+        if n.len() == 16 && !root.is_empty() {
+            if let Ok(n) = u64::from_str_radix(n, 16) {
+                return (root.into(), n);
+            }
+        }
+    }
+    if id.len() > MAX_ID - 18 {
+        let hash = <sha2::Sha256 as sha2::Digest>::digest(id.as_bytes());
+        return (format!("{hash:x}")[..40].to_owned().into(), 0);
+    }
+    (id.into(), 0)
+}
+
 impl Stroke {
     fn area(&self) -> Option<Area> {
         self.pts
@@ -201,7 +218,8 @@ enum Op {
 /// 手指或筆按著的時候
 #[derive(Clone)]
 enum Held {
-    Pen,
+    /// 合併另一台的整板時，正在寫的這筆跟著往下移了多少
+    Pen(f64),
     /// 上一個位置、這一下擦掉的
     Eraser(f64, f64, Vec<(usize, Stroke)>),
 }
@@ -216,6 +234,12 @@ pub struct Pad {
     undo: Vec<Op>,
     held: Option<Held>,
     revision: u64,
+    /// 他按過幾次「全部清掉」（[`link`] 照這個叫另一台也清）
+    clears: u64,
+    /// 曾與別台同步，刪除後不能再用同一筆號。
+    linked: bool,
+    /// 每筆已刪到的輪次。斷線、換連線後復原也要超過這一輪。
+    deleted: std::collections::HashMap<String, u64>,
 }
 
 impl fmt::Debug for Pad {
@@ -241,7 +265,8 @@ fn same_board(a: u64, b: u64) -> bool {
 }
 
 impl Pad {
-    /// `who`：這台的短代號，筆劃 id 是「代號-序號」
+    /// `who`：這台的短代號，筆劃 id 是「代號-序號」。要跟別台同步（[`link`]）的，
+    /// 每塊板都要不一樣，App 重開也要換：一樣的話兩台不同的字會被當成同一筆，合不起來
     pub fn new(id: &str, who: &str) -> Self {
         Self {
             id: id.into(),
@@ -252,6 +277,9 @@ impl Pad {
             undo: Vec::new(),
             held: None,
             revision: BOARDS.fetch_add(1, Ordering::Relaxed) << REVISIONS,
+            clears: 0,
+            linked: false,
+            deleted: Default::default(),
         }
     }
 
@@ -283,7 +311,7 @@ impl Pad {
                     id,
                     pts: vec![(x, y, t_ms)],
                 });
-                self.held = Some(Held::Pen);
+                self.held = Some(Held::Pen(0.0));
                 self.revision += 1;
             }
             Tool::Eraser => {
@@ -302,7 +330,8 @@ impl Pad {
         let before = self.revision;
         let room = self.points() < MAX_TOTAL;
         match self.held.take() {
-            Some(Held::Pen) => {
+            Some(Held::Pen(offset)) => {
+                let y = (y + offset).min(MAX_Y);
                 if let Some(s) = self.strokes.last_mut() {
                     // 不到 1 像素的抖動不記
                     let far = s
@@ -314,7 +343,7 @@ impl Pad {
                         self.revision += 1;
                     }
                 }
-                self.held = Some(Held::Pen);
+                self.held = Some(Held::Pen(offset));
             }
             Some(Held::Eraser(px, py, mut gone)) => {
                 // 劃得快時兩個點隔很遠，中間也要擦
@@ -335,7 +364,7 @@ impl Pad {
 
     pub fn up(&mut self) {
         match self.held.take() {
-            Some(Held::Pen) => {
+            Some(Held::Pen(_)) => {
                 if let Some(s) = self.strokes.last() {
                     let id = s.id.clone();
                     self.push(Op::Add(id));
@@ -350,7 +379,7 @@ impl Pad {
 
     /// 第二指放下改成捲動：丟掉寫到一半的那筆（擦掉的照樣算）
     pub fn cancel(&mut self) {
-        if matches!(self.held, Some(Held::Pen)) {
+        if matches!(self.held, Some(Held::Pen(_))) {
             self.held = None;
             self.strokes.pop();
             self.revision += 1;
@@ -362,7 +391,7 @@ impl Pad {
     /// [`Pad::undo`] 現在退不退得了（按鈕要不要變灰）
     pub fn can_undo(&self) -> bool {
         match &self.held {
-            Some(Held::Pen) => true,
+            Some(Held::Pen(_)) => true,
             Some(Held::Eraser(_, _, gone)) if !gone.is_empty() => true,
             _ => !self.undo.is_empty(),
         }
@@ -373,7 +402,52 @@ impl Pad {
         match self.undo.pop() {
             Some(Op::Add(id)) => self.strokes.retain(|s| s.id != id),
             Some(Op::Remove(gone)) => {
-                for (at, s) in gone.into_iter().rev() {
+                // 斷線時別台可能已經復原一部分，或寫滿剩下的空間。放不下整次操作就原樣留下。
+                let mut present: std::collections::HashMap<_, _> = self
+                    .strokes
+                    .iter()
+                    .map(|s| (stroke_version(&s.id).0, s.pts.len()))
+                    .collect();
+                let mut points = self.points();
+                let mut restore = Vec::with_capacity(gone.len());
+                for (_, s) in &gone {
+                    let known = present.entry(stroke_version(&s.id).0);
+                    restore.push(matches!(
+                        known,
+                        std::collections::hash_map::Entry::Vacant(_)
+                    ));
+                    let len = known.or_default();
+                    points += s.pts.len().saturating_sub(*len);
+                    *len = (*len).max(s.pts.len());
+                }
+                if present.len() > MAX_STROKES || points > MAX_TOTAL {
+                    self.undo.push(Op::Remove(gone));
+                    return false;
+                }
+                for ((at, mut s), add) in gone.into_iter().zip(restore).rev() {
+                    if !add {
+                        let root = stroke_version(&s.id).0;
+                        if let Some(current) = self
+                            .strokes
+                            .iter_mut()
+                            .find(|v| stroke_version(&v.id).0 == root)
+                        {
+                            // 對端先復原了短筆，這次復原也要把本機保留的筆尾接回去。
+                            if s.pts.len() > current.pts.len() {
+                                current.pts = s.pts;
+                            }
+                            let id = current.id.clone();
+                            self.rename_undo(&s.id, &id);
+                        }
+                        continue;
+                    }
+                    if self.linked {
+                        let (root, n) = stroke_version(&s.id);
+                        let n = n.max(self.deleted.get(root.as_ref()).copied().unwrap_or(0));
+                        let next = format!("r{:016x}_{root}", n.saturating_add(1));
+                        self.rename_undo(&s.id, &next);
+                        s.id = next;
+                    }
                     self.strokes.insert(at.min(self.strokes.len()), s);
                 }
             }
@@ -381,6 +455,16 @@ impl Pad {
         }
         self.revision += 1;
         true
+    }
+
+    fn rename_undo(&mut self, old: &str, new: &str) {
+        for op in &mut self.undo {
+            if let Op::Add(id) = op {
+                if id == old {
+                    *id = new.to_owned();
+                }
+            }
+        }
     }
 
     /// 全部清掉。他的筆劃退得回來，她的記號不行
@@ -397,6 +481,7 @@ impl Pad {
             self.push(Op::Remove(gone));
         }
         self.marks.clear();
+        self.clears += 1;
         self.revision += 1;
     }
 
@@ -406,7 +491,7 @@ impl Pad {
 
     /// 提筆寫完的（正在寫的那一筆不算）
     fn written(&self) -> &[Stroke] {
-        let held = usize::from(matches!(self.held, Some(Held::Pen)));
+        let held = usize::from(matches!(self.held, Some(Held::Pen(_))));
         &self.strokes[..self.strokes.len().saturating_sub(held)]
     }
 

@@ -65,8 +65,8 @@ fn act(q: &Value) -> Value {
                 Turned::Fresh => "fresh",
             })
         }
-        // 一般那串說過話以後，名字照說的時候那一頁
-        "name" if topic.is_some() || t.quiet() => t.name(label()),
+        // 一般那串這次說過話以後，名字照說的時候那一頁
+        "name" if t.follows() => t.name(label()),
         "load" => {
             t.arrived();
             let mut rows = rows();
@@ -143,8 +143,8 @@ mod tests {
 
     /// 對話是整個程式共用一份：一次跑一題，都從新的開始
     fn one() -> std::sync::MutexGuard<'static, ()> {
-        static ONE: Mutex<()> = Mutex::new(());
-        let g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        // 換帳號的測試會從 natasha::forget 清掉這串對話。
+        let g = crate::test_global();
         forget();
         g
     }
@@ -216,6 +216,10 @@ mod tests {
     fn 三十分鐘內換頁留著_超過才換掉() {
         let _g = one();
         asked("library", 1000);
+        // 模擬同時跑的登出測試。拿不到共用鎖就不能清掉這一題的對話。
+        if let Ok(_other) = crate::TEST_STATE.try_lock() {
+            crate::set_token("", None).unwrap();
+        }
         let j = turn("wiki:a", "Wiki", 1000 + 29 * 60);
         assert_eq!((j["turned"].as_str(), bodies(&j).len()), (Some("kept"), 2));
         let _ = asked("library", 1000);

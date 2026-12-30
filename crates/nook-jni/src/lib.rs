@@ -198,6 +198,7 @@ pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
         natasha::drop_figures();
         natasha::drop_cards();
         nook_core::chat::forget(); // 量過的回音也不留給下一個帳號（同電腦版 natasha_reset）
+        natasha::stop_board_sync();
         common_pad_jni::forget(); // 上一個帳號的手寫板
         words::forget();
     }
@@ -870,6 +871,7 @@ pub fn close_book() -> Option<Value> {
 /// 使用者按登出：先送位置、關書，再叫後端撤金鑰、清書（跟桌面同一段 nook_core::sign_out），拿掉金鑰。
 /// 錯誤或 None；Keystore 裡的金鑰由 Kotlin 刪
 pub fn sign_out() -> Option<String> {
+    let _until_revoked = natasha::logout_line();
     let _ = close_book(); // 位置送不出去也照樣登出
     media::forget(); // 播放位置 Kotlin 停播放器時已經送了
     natasha::forget();
@@ -1350,9 +1352,10 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_cover<'l>(
 
 /// 動全域狀態（API、開著的書、正在播的那集）的測試輪流跑：set_token(None) 會把正在播的那集一起忘掉（審查 e011089）
 #[cfg(test)]
+pub(crate) static TEST_STATE: Mutex<()> = Mutex::new(());
+#[cfg(test)]
 pub(crate) fn test_global() -> MutexGuard<'static, ()> {
-    static G: Mutex<()> = Mutex::new(());
-    G.lock().unwrap_or_else(|e| e.into_inner())
+    TEST_STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// 等到假後端收到那一次（固定睡多久，機器忙的時候會還沒送到）

@@ -1176,4 +1176,39 @@ mod tests {
         assert_eq!(s.take_error(), Some(Some("現在念不出來".into())));
         assert_eq!(*lock(&asked), ["第一句", "壞"]);
     }
+
+    /// 念一段，喇叭真的放出去的（48kHz）；`bodies` 是每一句後端回的 24kHz 聲音
+    #[cfg(feature = "mic")]
+    fn whole(bodies: Vec<Vec<u8>>) -> (Vec<f32>, u32, Option<Option<String>>) {
+        let n = bodies.len() as u64;
+        let open: Open = Box::new(move |_, t| {
+            let b = bodies[t.trim_end_matches('。').parse::<usize>().unwrap() - 1].clone();
+            Ok((24_000, Box::new(std::io::Cursor::new(b))))
+        });
+        let s = Speaker::new(open, true);
+        let tap = Tap::new(&s);
+        (1..=n).for_each(|i| s.say_tag(i, format!("{i}。")));
+        let mut out = Vec::new();
+        while s.speaking() {
+            std::thread::sleep(Duration::from_millis(50));
+            out.extend(tap.take().0);
+        }
+        (out, s.gaps(), s.take_error())
+    }
+
+    // 念稿偶爾一句回 0 個位元組（#1314）。mutation：空的當成念不出來 → 後面都不念
+    #[cfg(feature = "mic")]
+    #[test]
+    fn 一句沒有聲音_接著念下一句_中間不多停() {
+        let tone = |v: i16| -> Vec<u8> { v.to_le_bytes().repeat(4800) };
+        let (out, gaps, error) = whole(vec![tone(8000), vec![], tone(-8000)]);
+        assert!(error.is_none() && gaps == 0);
+        let first = out.iter().rposition(|&v| v > 0.2).unwrap();
+        let third = out.iter().position(|&v| v < -0.2).unwrap();
+        assert!(
+            third > first && third - first < 4800,
+            "停了 {} 個樣本",
+            third - first
+        );
+    }
 }

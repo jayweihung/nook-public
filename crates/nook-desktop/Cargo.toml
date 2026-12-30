@@ -43,6 +43,8 @@ common-voice-cpal = { path = "../../vendor/common/crates/voice-cpal", features =
 
 # 注音離開欄位的測試（src/ime_blur.rs）：無頭視窗（gpui 的 TestAppContext）；只在測試編，正式版不帶
 [dev-dependencies]
+# 手寫板斷線與撤權的本機假後端
+nook-core = { path = "../nook-core", features = ["sample"] }
 gpui = { version = "=0.3.0", features = ["test-support"] }
 gpui-component = { version = "1.1.0", features = ["test-support"] }
 

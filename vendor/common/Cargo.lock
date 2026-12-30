@@ -1070,6 +1070,7 @@ dependencies = [
  "ratex-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tiny-skia 0.11.4",
  "ttf-parser",
 ]

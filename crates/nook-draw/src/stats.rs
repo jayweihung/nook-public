@@ -107,6 +107,18 @@ pub struct DailyBars {
 
 impl DailyBars {
     pub fn prims(&self, w: f64, h: f64, c: &Colors, selected: Option<&str>) -> Vec<Prim> {
+        self.prims_since(w, h, c, selected, None)
+    }
+
+    /// 用年曆同一個起日標出還沒有紀錄的區間。較早的正值照樣畫。
+    pub fn prims_since(
+        &self,
+        w: f64,
+        h: f64,
+        c: &Colors,
+        selected: Option<&str>,
+        since: Option<&str>,
+    ) -> Vec<Prim> {
         let n = self.days.len();
         if n == 0 {
             return vec![];
@@ -115,6 +127,37 @@ impl DailyBars {
         let base = h - AXIS_H;
         let max = self.days.iter().map(|d| secs(d.1)).fold(0.0, f64::max);
         let mut out = vec![];
+        if let Some(since) = since.and_then(day_number).filter(|_| base > TOP_H) {
+            let unrecorded = self
+                .days
+                .iter()
+                .map(|(day, sec)| secs(*sec) == 0.0 && day_number(day).is_some_and(|d| d < since));
+            let mut start = None;
+            for (i, missing) in unrecorded.chain([false]).enumerate() {
+                if missing {
+                    start.get_or_insert(i);
+                } else if let Some(from) = start.take() {
+                    let x = from as f64 * slot;
+                    let width = (i - from) as f64 * slot;
+                    out.push(Prim::Rect {
+                        x,
+                        y: TOP_H,
+                        w: width,
+                        h: base - TOP_H,
+                        color: css(mix(c.bg, c.line, 0.4)),
+                    });
+                    if width >= 64.0 && base - TOP_H >= 20.0 {
+                        out.push(text(
+                            "沒有紀錄".into(),
+                            x + width / 2.0,
+                            (base + TOP_H + SMALL_PX) / 2.0,
+                            c.muted,
+                            TextAlign::Center,
+                        ));
+                    }
+                }
+            }
+        }
         for (i, (day, sec)) in self.days.iter().enumerate() {
             // 有讀的天至少 8% 高（同網頁 WikiReading），讀一兩分鐘的那天才看得出來
             let bh = if max > 0.0 && secs(*sec) > 0.0 {
@@ -512,6 +555,35 @@ mod tests {
         let ps = tiny.prims(w, h, &C, None);
         let r = rects(&ps);
         assert!((r[1].3 - full * 0.08).abs() < 1e-9, "{}", r[1].3);
+    }
+
+    #[test]
+    fn daily_bars_marks_unrecorded_days_without_covering_existing_data() {
+        let bars = DailyBars {
+            days: vec![
+                ("2026-12-11".into(), 60.0),
+                ("2026-12-12".into(), 0.0),
+                ("2026-12-13".into(), 0.0),
+                ("2026-12-14".into(), 0.0),
+                ("2026-12-15".into(), 0.0),
+                ("2026-12-16".into(), 120.0),
+            ],
+        };
+        for w in [330.0, 800.0] {
+            let h = 120.0;
+            let plot = bars.prims_since(w, h, &C, None, Some("2026-12-15"));
+            let plain = bars.prims(w, h, &C, None);
+            let slot = w / 6.0;
+            let rects = rects(&plot);
+            let (x, y, width, height, _) = rects[0];
+            assert_eq!(
+                (x, y, width, height),
+                (slot, TOP_H, slot * 3.0, h - AXIS_H - TOP_H)
+            );
+            assert!(matches!(&plot[1], Prim::Text { text, .. } if text == "沒有紀錄"));
+            assert_eq!(format!("{:?}", &plot[2..]), format!("{plain:?}"));
+            assert_eq!(bars.hit(w, h, slot * 2.5, 60.0), Some("2026-12-13"));
+        }
     }
 
     // mutation：今天不在最右欄、畫到今天以後、最多的那天不是 accent、點到的日期錯 → 紅

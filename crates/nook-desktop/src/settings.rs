@@ -69,7 +69,7 @@ const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 const CHECKING: &str = "查新版中…";
 
 /// 快速鍵：按什麼、做什麼（全域的同 main.rs 的 bind_keys，書裡的同 reader.js）
-fn keys() -> [(String, &'static str); 13] {
+fn keys() -> [(String, &'static str); 14] {
     let hold = if cfg!(target_os = "macos") {
         "⌥空白鍵"
     } else {
@@ -77,14 +77,15 @@ fn keys() -> [(String, &'static str); 13] {
     };
     [
         (
-            format!("{MOD}1～{MOD}5"),
-            "切到館藏、影音、Wiki、熱門、教室",
+            format!("{MOD}1～{MOD}7"),
+            "切到館藏、影音、Wiki、熱門、教室、晶片、LLM",
         ),
         (format!("{MOD},"), "設定"),
         (format!("{MOD}\\"), "打開、收起 Natasha"),
         (format!("按住 {hold}"), "跟 Natasha 說話，放開送出"),
         (format!("{MOD}+　{MOD}-　{MOD}0"), "放大、縮小、還原"),
         ("←　→".into(), "書：上一頁、下一頁"),
+        (format!("{MOD}[　{MOD}]"), "書：返回、前往剛才看的位置"),
         ("↑　↓　空白鍵".into(), "書：往上、往下（一次一頁時是翻頁）"),
         ("T".into(), "書：目錄"),
         (format!("{MOD}F　{MOD}G"), "書、Wiki：在這頁找字、下一處"),
@@ -901,7 +902,7 @@ impl Root {
                     Button::new("sign-in")
                         .primary()
                         .small()
-                        .label("登入 QuarkTech")
+                        .label(self.sign_label("登入 QuarkTech"))
                         .on_click(cx.listener(|r, _, _, cx| r.sign_in(cx))),
                 );
         }
@@ -913,8 +914,8 @@ impl Root {
                     .child(
                         Button::new("relink")
                             .small()
-                            .label("重新連結")
-                            .disabled(self.signing_in)
+                            .label(self.sign_label("重新連結"))
+                            .disabled(self.signing_in && self.sign_page.is_none())
                             .tooltip("換一把新的金鑰（權限有變、或要換帳號時用）")
                             .on_click(cx.listener(|r, _, _, cx| r.sign_in(cx))),
                     )
@@ -946,7 +947,6 @@ impl Root {
 mod tests {
     use super::*;
     use std::io::BufRead;
-    use std::net::TcpListener;
 
     fn rel(version: &str, sha256: &str) -> AppRelease {
         AppRelease {
@@ -968,11 +968,7 @@ mod tests {
     /// 對的留下正式檔名、不留 .part；對不上的兩個都不留
     #[test]
     fn download_keeps_only_verified_file() {
-        // 打包用的受限帳號只連得到 CI_PORT_BASE 起的 50 個本機埠；平常沒有這個變數，隨機挑
-        let port = (std::env::var("CI_PORT_BASE").ok())
-            .and_then(|p| p.parse::<u16>().ok())
-            .map_or(0, |b| b + 40);
-        let l = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let l = nook_core::ink_sync::test_listener();
         let base = format!("http://{}", l.local_addr().unwrap());
         let h = std::thread::spawn(move || {
             for body in ["abc", "abd"] {

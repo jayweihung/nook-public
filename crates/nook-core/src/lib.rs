@@ -21,6 +21,7 @@ pub mod gds;
 pub mod hand;
 pub mod handoff;
 pub mod hot;
+pub mod ink_sync;
 pub mod items;
 pub mod journey;
 pub mod kept;

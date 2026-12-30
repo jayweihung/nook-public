@@ -33,6 +33,16 @@ pub fn tint(c: u32, a: u8) -> Rgba {
     rgba((c << 8) | a as u32)
 }
 
+/// 小視窗後面那層暗的底。擋住滑鼠：點旁邊關掉時不會按到後面的書，滾輪也不會捲到後面
+pub fn scrim(id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(gpui_kit::black().opacity(0.3))
+}
+
 /// 卡片：沒有框線。淺色靠一圈很淡的邊和影子浮起來，深色靠底色亮一階
 pub fn card(t: &Tokens) -> Div {
     let d = div().rounded(px(CARD_R)).bg(rgb(t.card));
@@ -504,7 +514,35 @@ pub fn page_keys(h: &gpui_kit::ScrollHandle, key: &str, shift: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::clip;
+    use super::{clip, scrim};
+    use gpui_kit::{div, prelude::*, Context, Modifiers, TestAppContext, Window};
+
+    /// 後面一本書、前面一層底，記各被點幾次
+    #[derive(Default)]
+    struct Two(i32, i32);
+    impl Render for Two {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    div()
+                        .id("book")
+                        .size_full()
+                        .on_click(cx.listener(|t, _, _, _| t.0 += 1)),
+                )
+                .child(scrim("s").on_click(cx.listener(|t, _, _, _| t.1 += 1)))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn scrim_keeps_clicks_off_what_is_behind(cx: &mut TestAppContext) {
+        let (v, cx) = cx.add_window_view(|_, _| Two::default());
+        cx.run_until_parked();
+        let at = gpui_kit::point(gpui_kit::px(20.), gpui_kit::px(20.));
+        cx.simulate_click(at, Modifiers::default());
+        assert_eq!(v.read_with(cx, |t, _| (t.0, t.1)), (0, 1));
+    }
 
     #[test]
     fn clip_long_text() {

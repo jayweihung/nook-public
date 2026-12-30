@@ -121,7 +121,6 @@ impl Root {
             .w(px(520.))
             .max_w(window.viewport_size().width - px(32.))
             .max_h(window.viewport_size().height * 0.8)
-            .overflow_y_scroll()
             .p(px(24.))
             .flex()
             .flex_col()
@@ -151,7 +150,18 @@ impl Root {
                             .on_click(cx.listener(|r, _, _, cx| r.close_whats_new(cx))),
                     ),
             )
-            .children(self.whats_new.iter().map(version))
+            // 只捲中間：好幾版一起列時，「知道了」不會被擠到下面看不到
+            .child(
+                div()
+                    .id("whatsnew-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(18.))
+                    .children(self.whats_new.iter().map(version)),
+            )
             .child(
                 div().flex().justify_end().child(
                     Button::new("whatsnew-ok")
@@ -161,11 +171,7 @@ impl Root {
                 ),
             );
         Some(
-            div()
-                .id("whatsnew-scrim")
-                .absolute()
-                .inset_0()
-                .bg(gpui_kit::black().opacity(0.3))
+            crate::ui::scrim("whatsnew-scrim")
                 .on_click(cx.listener(|r, _, _, cx| r.close_whats_new(cx)))
                 .child(panel)
                 .into_any_element(),

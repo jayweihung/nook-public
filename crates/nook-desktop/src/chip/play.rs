@@ -165,7 +165,12 @@ impl Root {
                     return;
                 };
                 let was = p.wave().map(Path::to_path_buf);
-                if p.got(&want, got) {
+                let done = p.got(&want, got);
+                // 跑完或失敗：說明頁最近那筆換成這次，不留著上一筆
+                if !p.view().busy {
+                    r.sim_runs(cx);
+                }
+                if done {
                     r.play_show(was, cx);
                 }
                 r.play_pump(cx);

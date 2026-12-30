@@ -8,7 +8,9 @@ import android.graphics.Typeface
 import android.os.SystemClock
 import android.text.InputType
 import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.style.ForegroundColorSpan
+import android.text.style.LeadingMarginSpan
 import android.text.style.StyleSpan
 import android.view.GestureDetector
 import android.view.Gravity
@@ -20,7 +22,6 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
-import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import org.json.JSONArray
@@ -321,14 +322,18 @@ internal class Journey(
         }
     }
 
-    /** 找錯題的那段程式：有行號，長行左右捲 */
-    private fun code(s: String) = HorizontalScrollView(act).apply {
+    /** 找錯題的那段程式：有行號；長行換行、接在程式下面（錯的那段常在行尾，切掉就答不了） */
+    private fun code(s: String) = text("", 13f, col(R.color.fg)).apply {
         background = act.round(ROW_R, act.tone("sel"))
+        typeface = Typeface.MONOSPACE; setPadding(dp(12), dp(10), dp(12), dp(10))
         val lines = s.lines()
         val w = lines.size.toString().length
-        addView(text(lines.withIndex().joinToString("\n") { (i, x) -> "${(i + 1).toString().padStart(w)}  $x" }, 13f, col(R.color.fg)).apply {
-            typeface = Typeface.MONOSPACE; setPadding(dp(12), dp(10), dp(12), dp(10))
-        })
+        val indent = paint.measureText("0".repeat(w + 2)).toInt()
+        text = SpannableStringBuilder().apply {
+            lines.forEachIndexed { i, x ->
+                append("${(i + 1).toString().padStart(w)}  $x${if (i < lines.lastIndex) "\n" else ""}", LeadingMarginSpan.Standard(0, indent), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
     }
 
     private fun number(id: String) = EditText(act).apply {

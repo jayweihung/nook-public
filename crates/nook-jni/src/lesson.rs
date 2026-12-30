@@ -266,6 +266,16 @@ impl Sitting {
     }
 }
 
+pub(crate) fn forget_pending_ink(tutor: Option<&str>) {
+    if let Some(s) = lock(&SEAT)
+        .as_mut()
+        .filter(|s| tutor.is_none_or(|t| t == s.seat.tutor))
+    {
+        s.hand.forget_pending_ink();
+        s.retry_ink = 0;
+    }
+}
+
 /// 只留最近幾份板子，那句要送時已經丟了：照問，但要說
 const INK_GONE: &str = "手寫板的圖沒了，這句沒帶到；打開手寫板再問一次就會帶";
 
@@ -354,21 +364,10 @@ pub fn hand() -> Value {
         Some((next, now, ink))
     });
     if let Some(((q, spoken), now, ink)) = ask {
-        let board = common_pad_jni::pack(ink);
-        let got = (board.as_ref().map(|b| api.send_board(b)).transpose()).and_then(|picture| {
-            let with = picture.zip(board.as_ref());
-            // 圖傳上去就記著，問題沒送成也是：再送一次不用重傳
-            if let Some((picture, b)) = with {
-                common_pad_jni::went(ink, b.revision, picture);
-                // 傳圖的時候登出、換人了：這句不問
-                if !crate::api().is_ok_and(|a| a.same_login(&api)) {
-                    return Err(ApiError::Unauthorized);
-                }
-            }
-            let with = with.map(|(picture, b)| (picture, &b.board));
+        let got = crate::natasha::upload_ink(&api, ink).and_then(|with| {
             Ok((
-                api.ask_tutor(&tutor, &key, &now, &q, spoken, with)?,
-                picture,
+                api.ask_tutor(&tutor, &key, &now, &q, spoken, &with)?,
+                with().map(|(id, _)| id),
             ))
         });
         let Some(mut g) = sitting(no) else {
@@ -379,7 +378,7 @@ pub fn hand() -> Value {
             Ok(((id, err), picture)) => {
                 s.hand.sent(&key, id, q, err);
                 // 排著的時候又送了好幾塊，這份被丟掉了
-                if ink > 0 && board.is_none() {
+                if ink > 0 && picture.is_none() {
                     s.hand.note = Some(INK_GONE.into());
                 }
                 renamed = picture.and_then(|p| Some([s.hand.pictured(id, p)?, p]));
@@ -1085,13 +1084,31 @@ mod tests {
                     let key = head.split("Bearer ").nth(1).unwrap_or("");
                     let key = key.lines().next().unwrap_or("");
                     lock(&seen).push(format!("{key} {line}"));
-                    let out = if line.contains("/ask ") {
+                    if key.starts_with("ink-") && (line.contains("/ask ") || line.contains("/say "))
+                    {
+                        let v: Value = serde_json::from_slice(&req[body_at..]).unwrap();
+                        let board = v["board"].is_object() || v["context"]["board"].is_object();
+                        let ids = &v["attachment_ids"];
+                        let words = v["text"] == "文字" || v["question"] == "文字";
+                        lock(&seen).push(format!("ink {words} {board} {ids}"));
+                        if key == "ink-retry" && board {
+                            common_pad_jni::forget_board("t");
+                            common_pad_jni::open("t", "reopened");
+                            write!(s, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                            continue;
+                        }
+                    }
+                    let out = if line.contains("/say ") {
+                        r#"{"id":8,"job":null}"#.into()
+                    } else if line.contains("/ask ") {
                         asked += 1;
                         format!(r#"{{"id":{asked},"error":null}}"#)
                     } else if line.contains("/chat/attachments ") {
                         // 金鑰叫 leaving 的：圖傳到一半按了登出
                         if key == "leaving" {
                             set_token(&here, None).unwrap();
+                        } else if key == "ink-late" {
+                            common_pad_jni::forget_board("t");
                         }
                         r#"{"id":70}"#.into()
                     } else if line.contains("/asks/5/settle") {
@@ -1400,6 +1417,83 @@ mod tests {
             p.up();
         });
         common_pad_jni::freeze("t")
+    }
+
+    #[test]
+    fn board_sync_revoke_between_http_attempts() {
+        let _g = test_global();
+        let (site, log) = server("200 OK");
+        set_token(&site, Some("ink-retry".into())).unwrap();
+        load("fin");
+        let reply = crate::natasha::say("文字", "{}", &[23], false, ink());
+        assert!(!reply["error"].is_string() && reply["inkId"].is_null());
+        super::ask("文字", false, true, false, ink()).unwrap();
+        hand();
+        let posts: Vec<_> = lock(&log)
+            .iter()
+            .filter(|l| l.starts_with("ink "))
+            .cloned()
+            .collect();
+        assert_eq!(
+            posts,
+            [
+                "ink true true [23,70]",
+                "ink true false [23]",
+                "ink true true [70]",
+                "ink true false null"
+            ]
+        );
+        set_token(&site, None).unwrap();
+    }
+
+    #[test]
+    fn board_sync_revoked_before_upload_and_during_upload() {
+        use crate::natasha::{say, BEFORE_INK_UPLOAD};
+        let _g = test_global();
+        for key in ["ink-before", "ink-late"] {
+            let (site, log) = server("200 OK");
+            set_token(&site, Some(key.into())).unwrap();
+            load("fin");
+            for teacher in [false, true] {
+                let no = ink();
+                if key == "ink-before" {
+                    BEFORE_INK_UPLOAD.set(Some(|| {
+                        common_pad_jni::forget_board("t");
+                        common_pad_jni::open("t", "reopened");
+                    }));
+                }
+                if teacher {
+                    super::ask("文字", false, true, false, no).unwrap();
+                    hand();
+                } else {
+                    let reply = say("文字", "{}", &[23], false, no);
+                    assert!(!reply["error"].is_string() && reply["inkId"].is_null());
+                }
+                assert!(common_pad_jni::board(no).is_none());
+            }
+            let count = || {
+                lock(&log)
+                    .iter()
+                    .filter(|l| l.contains("/chat/attachments "))
+                    .count()
+            };
+            assert_eq!(count(), if key == "ink-before" { 0 } else { 2 });
+            assert!(lock(&log).iter().any(|l| l == "ink true false [23]"));
+            assert!(lock(&log).iter().any(|l| l == "ink true false null"));
+            if key == "ink-before" {
+                let no = ink();
+                assert_eq!(say("文字", "{}", &[23], false, no)["inkId"], 70);
+                assert!(lock(&log).iter().any(|l| l == "ink true true [23,70]"));
+                // 已有圖號也必須重新核對。撤另一塊板不能影響這一塊。
+                BEFORE_INK_UPLOAD.set(Some(|| common_pad_jni::forget_board("other")));
+                assert_eq!(say("文字", "{}", &[], false, no)["inkId"], 70);
+                BEFORE_INK_UPLOAD.set(Some(common_pad_jni::forget));
+                assert!(say("文字", "{}", &[23], false, no)["inkId"].is_null());
+                assert_eq!(count(), 1);
+                assert_eq!(lock(&log).last().unwrap(), "ink true false [23]");
+            }
+            set_token(&site, None).unwrap();
+        }
     }
 
     /// 排著的時候板子丟了：照問，要說這句沒帶到；沒丟就不說

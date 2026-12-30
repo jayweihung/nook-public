@@ -371,11 +371,7 @@ impl Root {
             );
 
         Some(
-            div()
-                .id("podcast-scrim")
-                .absolute()
-                .inset_0()
-                .bg(gpui_kit::black().opacity(0.3))
+            crate::ui::scrim("podcast-scrim")
                 .on_click(cx.listener(|r, _, _, cx| r.close_podcasts(cx)))
                 .child(panel)
                 .into_any_element(),

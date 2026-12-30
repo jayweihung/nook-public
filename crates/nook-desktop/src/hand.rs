@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common_pad::carry::Frozen;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::text::TextView;
@@ -26,6 +25,7 @@ use nook_core::open_mic::{self, By};
 use nook_core::spot::opens;
 
 use crate::figs::Figs;
+use crate::ink::PendingInk;
 use crate::lesson::Seat;
 use crate::natasha::{
     composer, composer_go, composer_row, hear, keep_up, prep_secs, reveal, said_view, seen_view,
@@ -307,7 +307,7 @@ impl Root {
         spoken: bool,
         over: bool,
         by: Option<By>,
-        ink: Option<Frozen>,
+        ink: Option<PendingInk>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(s) = self.classroom.seat.as_ref().filter(|_| self.api.is_some()) else {
@@ -333,6 +333,8 @@ impl Root {
         {
             self.hand_hush();
         }
+        // 重送按鈕的回呼也可能比撤權晚到。
+        let ink = ink.filter(|i| self.ink_current(With::Teacher, i));
         let temp = self.natasha.picture_temp();
         let Some(s) = self.classroom.seat.as_mut() else {
             return false;
@@ -348,7 +350,7 @@ impl Root {
         let why = (s.hand.note.take()).filter(|n| n == open_mic::BUSY);
         s.hand.line_up(&q, spoken, now_ms());
         if let Some(ink) = &ink {
-            s.hand.attach(ink.clone(), temp);
+            s.hand.attach(ink.frozen.clone(), temp);
         }
         s.hand.note = why;
         (s.wait, s.hush, s.away) = (false, false, false);
@@ -359,7 +361,7 @@ impl Root {
             self.seat_quiet();
         }
         if let Some(ink) = ink {
-            self.ink_shown(temp, ink, cx);
+            self.ink_shown(temp, ink.frozen, cx);
         }
         self.hand_go(cx);
         cx.notify();
@@ -378,7 +380,8 @@ impl Root {
             return;
         };
         let (key, tutor) = (s.hand.key.clone(), s.tutor.clone());
-        let ink = s.hand.sending_ink().map(|(_, i)| i);
+        let (temp, frozen) = s.hand.sending_ink().unzip();
+        let ink = frozen.and_then(|i| self.ink_pending(With::Teacher, i));
         self.typing_tick(cx);
         cx.spawn(async move |this, cx| {
             let (a, t, k, qq) = (api.clone(), tutor.clone(), key.clone(), q.clone());
@@ -388,14 +391,18 @@ impl Root {
                 .spawn({
                     let ink = ink.clone();
                     async move {
-                        let ink = ink.and_then(|i| i.pack());
-                        let id = match ink.as_ref().map(|b| a.send_board(b)).transpose() {
-                            Ok(id) => id,
+                        let uploaded = match ink.as_ref().map(|i| i.upload(&a)).transpose() {
+                            Ok(b) => b.flatten(),
                             Err(e) => return (None, Err(e)),
                         };
-                        let board = id.zip(ink.as_ref().map(|b| &b.board));
+                        let board = || {
+                            uploaded
+                                .as_ref()
+                                .filter(|_| ink.as_ref().is_some_and(PendingInk::live))
+                                .map(|(id, b)| (*id, b.board.clone()))
+                        };
                         let got = a.ask_tutor(&t, &k, &now, &qq, spoken, board);
-                        (id.zip(ink.map(|b| b.revision)), got)
+                        (uploaded.map(|(id, b)| (id, b.revision)), got)
                     }
                 })
                 .await;
@@ -403,9 +410,17 @@ impl Root {
                 if !r.same_api(&api) {
                     return;
                 }
+                // 送失敗就移除原題。即使已換課，舊縮圖回來也不能再填進快取。
+                if got.is_err() {
+                    if let Some(id) = temp {
+                        r.natasha.pictures.remove(&id);
+                    }
+                }
                 let Some(s) = r.classroom.seat.as_mut().filter(|s| s.tutor == tutor) else {
                     return;
                 };
+                let ink = ink.filter(PendingInk::live);
+                let went = went.filter(|_| ink.is_some());
                 match got {
                     Ok((id, err)) => {
                         s.hand.sent(&key, id, q, err);
@@ -419,11 +434,11 @@ impl Root {
                     }
                     Err(ApiError::Unauthorized) => return r.expired(),
                     Err(e) => {
-                        let lost = nook_core::picture::board_lost(&e);
+                        let lost = ink.is_some() && nook_core::picture::board_lost(&e);
                         let ink = ink.map(|mut i| {
                             match went {
-                                _ if lost => i.lost(),
-                                Some((picture, _)) => i.sent(picture),
+                                _ if lost => i.frozen.lost(),
+                                Some((picture, _)) => i.frozen.sent(picture),
                                 None => {}
                             }
                             i

@@ -66,6 +66,13 @@ const LOADING: &str = "載入中…";
 /// 拿不到的兩句（[`Root::wiki_done`] 的 what）：給「再試一次」
 const BAD: [&str; 2] = ["打不開這頁", "搜尋不到"];
 
+/// 拿不到的那句拆成（哪件事、為什麼）；不是 [`BAD`] 的 None
+fn gone(note: &str) -> Option<(&'static str, Option<String>)> {
+    let what = BAD.into_iter().find(|b| note.starts_with(b))?;
+    let why = note[what.len()..].trim_start_matches('：');
+    Some((what, (!why.is_empty()).then(|| why.to_owned())))
+}
+
 /// 「再試一次」要再做的那件
 #[derive(Clone, Default)]
 enum Again {
@@ -1491,6 +1498,20 @@ impl Root {
         }))
     }
 
+    /// 一頁都還沒開成就拿不到：中間說一次、給「再試一次」（跟館藏、影音一樣），不在上面和左欄各說一次
+    fn wiki_gone(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let w = &self.wiki;
+        if w.page.is_some() || w.hits.now.is_some() || w.panel.is_some() {
+            return None;
+        }
+        let (what, why) = gone(w.note.as_ref()?)?;
+        Some(
+            ui::empty(Lucide::CloudOff, what, why.map(Into::into), t)
+                .child(late::retry("wiki", cx, Self::wiki_again))
+                .into_any_element(),
+        )
+    }
+
     pub(crate) fn wiki_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         if self.wiki_local() {
             // local_prepare 在畫之前建好了
@@ -1505,9 +1526,13 @@ impl Root {
         }
         let w = &self.wiki;
         let shut = split::folded(split::WIKI.key);
-        let tree = (!shut).then(|| self.wiki_tree(t, cx));
+        let gone = self.wiki_gone(t, cx);
+        let note = gone.is_none().then(|| self.wiki_note(t, cx)).flatten();
+        let tree = (!shut && (gone.is_none() || !w.tree.is_empty())).then(|| self.wiki_tree(t, cx));
         let (mut toc, mut strip, mut finding) = (None, None, None);
-        let body = if let Some((q, hits)) = &w.hits.now {
+        let body = if let Some(g) = gone {
+            g
+        } else if let Some((q, hits)) = &w.hits.now {
             self.wiki_hits(q, hits, t, cx)
         } else if let Some(p) = w.panel {
             self.wiki_panel_view(p, t, cx)
@@ -1540,7 +1565,7 @@ impl Root {
             .capture_any_mouse_down(cx.listener(|r, _, _, _| r.wiki_touched()))
             .on_scroll(cx.listener(|r, _, _, _| r.wiki_touched()))
             .capture_key_down(cx.listener(|r, _, _, _| r.wiki_touched()))
-            .children(self.wiki_note(t, cx))
+            .children(note)
             .child(
                 self.wiki_cols(cx).lay(
                     tree,
@@ -1951,4 +1976,15 @@ impl Root {
             }))
             .into_any_element()
     }
+}
+
+#[test]
+fn gone_splits_what_and_why() {
+    let why = |s: &str| Some(s.to_owned());
+    assert_eq!(
+        gone("打不開這頁：連線失敗：中途斷線"),
+        Some((BAD[0], why("連線失敗：中途斷線")))
+    );
+    assert_eq!(gone("搜尋不到"), Some((BAD[1], None)));
+    assert_eq!(gone(LOADING), None);
 }

@@ -164,11 +164,21 @@
   #findnav button { color: var(--muted); width: 26px; height: 24px; padding: 0; border-radius: 6px; }
   #findnav .i { width: 16px; height: 16px; }
   #findrow #findoff { display: none; }
-  #back { color: var(--accent); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; height: 24px; padding: 0 6px; border-radius: 6px; display: flex; align-items: center; gap: 4px; }
-  #back[hidden] { display: none; }
-  #back .i { width: 14px; height: 14px; }
+  #back, #forward { color: var(--accent); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; height: 24px; padding: 0 6px; border-radius: 6px; display: flex; align-items: center; gap: 4px; }
+  #back[hidden], #forward[hidden] { display: none; }
+  #back .i, #forward .i { width: 14px; height: 14px; }
+  #forward .i { transform: scaleX(-1); }
   /* 最下面：整本讀到哪。看起來是細細一條，可以點的有 20px 高；填滿的那段用 --p（reader.js 的 showPct） */
   footer { display: flex; align-items: center; gap: 10px; min-height: 28px; padding: 0 16px; background: var(--bg); }
+  @media (pointer: coarse) {
+    footer { min-height: 44px; }
+    #back, #forward { min-width: 44px; height: 44px; }
+  }
+  @media (max-width: 540px) {
+    footer { padding: 0 4px; gap: 4px; }
+    #back span, #forward span { display: none; }
+    #back .i, #forward .i { width: 18px; height: 18px; }
+  }
   body.lift footer > * { visibility: hidden; }
   body.lift:has(#pdf:not([hidden])) footer { background: var(--panel); }
   #pct { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; min-width: 2.8em; text-align: right; }
@@ -279,6 +289,7 @@
 </main>
 <footer id="foot" hidden>
   <button id="back" title="回到跳過來之前讀的地方（⌘[／Ctrl+[、Alt+←）" hidden><svg class="i" aria-hidden="true"><use href="#i-back"/></svg><span></span></button>
+  <button id="forward" title="前往剛才看的地方（⌘]／Ctrl+]、Alt+→）" hidden><svg class="i" aria-hidden="true"><use href="#i-back"/></svg><span></span></button>
   <span id="findnav" hidden><button id="fprev" title="上一個（⇧⌘G／Ctrl+Shift+G）" aria-label="上一個結果"><svg class="i" aria-hidden="true"><use href="#i-left"/></svg></button><span id="findpos"></span><button id="fnext" title="下一個（⌘G／Ctrl+G）" aria-label="下一個結果"><svg class="i" aria-hidden="true"><use href="#i-right"/></svg></button><button id="findoff" title="收起搜尋結果" aria-label="收起搜尋結果"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button></span>
   <input id="seek" type="range" min="0" max="100" step="any" value="0" disabled title="整本讀到哪；點一下跳過去" aria-label="整本讀到哪">
   <span id="pct"></span>

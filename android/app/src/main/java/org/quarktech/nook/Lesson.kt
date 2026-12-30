@@ -83,6 +83,8 @@ internal class Lesson(private val act: NookActivity) {
     @Volatile private var sayingMs = 0L
     @Volatile private var feels = listOf<String?>()
     @Volatile private var writingTill = 0L
+    /** 這張講解帶圖：講到圖那句轉頭看它 */
+    @Volatile private var figHere = false
     @Volatile private var asking = false
     /** 正在播的老師的動畫 */
     private var film: Dialog? = null
@@ -1063,6 +1065,7 @@ internal class Lesson(private val act: NookActivity) {
         if (!lying) hand?.let(left::addView)
         val side = listOfNotNull(talk.takeIf { wide }, hand.takeIf { lying })
         if (side.isNotEmpty()) body.addView(box(12).apply { setPadding(dp(8), 0, dp(16), dp(12)); side.forEach(::addView) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, if (talk == null) 1.4f else 1f))
+        figHere = v.optBoolean("fig")
         if (fresh) writingTill = if (ValueAnimator.areAnimatorsEnabled()) SystemClock.uptimeMillis() + WRITE_MS * (v.optJSONArray("items")?.length() ?: 0) else 0
         val low = box().apply { warn?.let(::addView) }
         // 講課的字幕和那一排；念回答時整塊換成念回答的那一排
@@ -1113,11 +1116,13 @@ internal class Lesson(private val act: NookActivity) {
         val left = now < writingTill
         val t = now - since
         val chat = act.chatState(true, rec != null, hers(), hearing)
+        fun talk(mood: String?, level: Float, words: String, silent: Float = -1f) =
+            (figHere && !answering && act.atFigure(words)).let { fig -> NookActivity.Pose("speaking", mood, level, words, silent, left || fig, pointing = fig) }
         return when {
             chat == "listening" || chat == "interrupted" -> NookActivity.Pose(chat, left = left)
-            s != null && s.speaking && !s.paused -> NookActivity.Pose("speaking", if (s.now > 0) feels.getOrNull(s.now - 1) else mood, s.level, s.words, left = left)
+            s != null && s.speaking && !s.paused -> talk(if (s.now > 0) feels.getOrNull(s.now - 1) else mood, s.level, s.words)
             asking || chat == "thinking" -> NookActivity.Pose("thinking")
-            (mute != null || !act.look.getBoolean("voice")) && t < sayingMs -> NookActivity.Pose("speaking", mood, 0f, saying, t / 1000f, left)
+            (mute != null || !act.look.getBoolean("voice")) && t < sayingMs -> talk(mood, 0f, saying, t / 1000f)
             else -> NookActivity.Pose("idle", left = left)
         }
     }

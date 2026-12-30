@@ -32,6 +32,10 @@ impl Teacher {
         self.shown.clone()
     }
 
+    pub(crate) fn reaching(&self) -> bool {
+        self.stage.reaching()
+    }
+
     /// 模型拿不到或畫不出來：這堂課老師不會上場
     pub(crate) fn failed(&self) -> bool {
         matches!(self.stage.status(), Status::Failed(_))
@@ -174,8 +178,11 @@ impl Root {
         let words = words.filter(|w| {
             voice.is_some() || (!asked && !held && t < Duration::from_millis(line_ms(w)))
         });
+        // 講到這張的圖：轉頭看它、抬手指（念回答時不看，圖是講解那張的）
+        let drawn = slide.figure.is_some() && !s.answering && !still;
         x.stage.set(|i| {
             let words = words.filter(|_| heard.is_none());
+            let at_figure = drawn && words.as_deref().is_some_and(nook_core::lesson::at_figure);
             i.state = match words {
                 _ if heard.is_some() => heard.unwrap_or(AvatarState::Listening),
                 Some(_) => AvatarState::Speaking,
@@ -185,7 +192,8 @@ impl Root {
             i.mood = mood.filter(|_| words.is_some());
             i.words = words.unwrap_or_default();
             i.level = voice.unwrap_or_else(|| silent_level(&i.words, t.as_secs_f64()));
-            i.look_at = writing.then_some(Side::Left);
+            i.look_at = (writing || at_figure).then_some(Side::Left);
+            i.pointing = at_figure;
         });
         let n = x.stage.count.load(Ordering::SeqCst);
         if n != x.frames || (x.shown.is_none() && x.failed()) {

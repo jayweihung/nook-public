@@ -431,18 +431,26 @@ fn face(mood: Mood, variant: u8) -> Parts {
                 ("Fcl_MTH_Up", 0.5),
             ],
         ],
+        // 眉毛用力、眼睛睜大、嘴張開：三個變化同一張臉，跟好奇（挑眉歪頭）、鼓勵（笑）分開
         Mood::Emphasis => [
             &[
-                ("Fcl_BRW_Surprised", 1.0),
+                ("Fcl_BRW_Angry", 0.6),
                 ("Fcl_EYE_Spread", 1.0),
-                ("Fcl_EYE_Surprised", 0.55),
+                ("Fcl_EYE_Surprised", 0.5),
+                ("Fcl_MTH_Large", 0.8),
             ],
             &[
-                ("Fcl_BRW_Angry", 0.55),
+                ("Fcl_BRW_Angry", 0.5),
                 ("Fcl_EYE_Spread", 0.9),
-                ("Fcl_MTH_Large", 0.4),
+                ("Fcl_EYE_Surprised", 0.4),
+                ("Fcl_MTH_Large", 0.6),
             ],
-            &[("Fcl_BRW_Surprised", 0.9), ("Fcl_EYE_Spread", 0.6)],
+            &[
+                ("Fcl_BRW_Angry", 0.45),
+                ("Fcl_BRW_Surprised", 0.5),
+                ("Fcl_EYE_Spread", 1.0),
+                ("Fcl_MTH_Large", 0.7),
+            ],
         ],
         Mood::Thinking => [
             &[
@@ -711,11 +719,11 @@ fn moves(mood: Mood, variant: u8) -> (Gesture, (f64, f64, f64)) {
             (g(-0.06, 0.0, 0.22, 0.07, 0.0, 0.0), still),
             (g(0.02, -0.15, -0.14, 0.12, 0.0, 0.2), still),
         ],
-        // 點完身體留在往前一點
+        // 頭擺正、用力點兩下，點完身體留在往前一點
         Mood::Emphasis => [
-            (g(-0.05, 0.0, 0.0, 0.16, 0.0, 0.0), (0.6, 1.0, 0.22)),
-            (g(-0.03, 0.0, 0.0, 0.1, 0.0, 0.0), (0.8, 2.0, 0.17)),
-            (g(-0.1, 0.0, 0.07, 0.12, 0.0, 0.0), (0.5, 1.0, 0.18)),
+            (g(-0.05, 0.0, 0.0, 0.16, 0.0, 0.0), (1.0, 2.0, 0.24)),
+            (g(-0.03, 0.0, 0.0, 0.12, 0.0, 0.0), (0.9, 2.0, 0.22)),
+            (g(-0.08, 0.0, 0.0, 0.14, 0.0, 0.0), (0.7, 2.0, 0.22)),
         ],
         Mood::Thinking => [
             (g(0.0, 0.28, 0.08, 0.0, 1.2, 0.6), still),
@@ -817,6 +825,22 @@ pub struct Arm {
 
 /// 上臂繞 Z 轉這麼多：T 字站姿的手放下來貼著身體（網頁 ARM_DOWN）
 pub const ARM_DOWN: f64 = 1.35;
+
+/// 只拍頭和肩的小框用的指法：手掌舉到臉旁邊，[`point_at`] 的手會在框下面看不到。
+/// 照頭的高度分：矮的（Natasha 0.88）手臂短、角度再高手會躲到頭髮後面；高的（老師 1.47 以上）手臂長、要收近一點才不出框
+pub fn point_high(head_y: f32) -> Arm {
+    let (up, fore, bend) = if head_y < 1.2 {
+        (0.3, -1.6, -2.2)
+    } else {
+        (0.35, -1.7, -2.0)
+    };
+    Arm {
+        up,
+        fore,
+        turn: -0.5,
+        bend,
+    }
+}
 
 /// 指著畫面左邊的內容講：右手抬起、手肘彎、頭轉過去；照網頁 pointAt
 pub fn point_at(on: bool) -> Arm {

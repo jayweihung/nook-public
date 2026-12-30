@@ -1072,6 +1072,26 @@ pub struct LectureMark {
     pub mood: Option<String>,
 }
 
+/// 這句在講那張圖：人物轉頭看它（#1101）。中日韓英都認；「地圖」「意圖」這種不是在講圖
+pub fn at_figure(said: &str) -> bool {
+    let mut s = said.to_lowercase();
+    for not in [
+        "地圖", "意圖", "企圖", "試圖", "圖書", "圖靈", "版圖", "藍圖", "圖謀", "図書", "意図",
+    ] {
+        s = s.replace(not, "");
+    }
+    // 英文要整個字：photograph、paragraph、configure 不算；figure (it) out 是「想通」
+    let words: Vec<&str> = (s.split(|c: char| !c.is_ascii_alphabetic()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    ["圖", "図", "그림", "그래프"].iter().any(|w| s.contains(w))
+        || (words.iter().enumerate()).any(|(i, w)| match w.strip_suffix('s').unwrap_or(w) {
+            "picture" | "diagram" | "chart" | "graph" => true,
+            "figure" => !words[i + 1..].iter().take(2).any(|w| *w == "out"),
+            _ => false,
+        })
+}
+
 /// [`lecture_lines`] 每一句連同它在講解裡的位置，一句一個，順序相同
 pub fn lecture_marks(s: &Slide) -> Vec<LectureMark> {
     let mut out = Vec::new();
@@ -1816,6 +1836,37 @@ mod tests {
             == "財報分析 › 入門 › 第 1 章 三張報表 › 第 1 節 損益表怎麼讀（共 3 節）"
             && p[2] == "第 1 章 · 第 1／3 節")));
         assert!(deck().iter().all(|x| x.place.is_none()));
+    }
+
+    #[test]
+    fn at_figure_only_when_the_picture_is_meant() {
+        for yes in [
+            "看這張圖，左邊是電容",
+            "圖上的紅線往下掉",
+            "Look at the diagram on the left.",
+            "這個chart的左邊，見前一段 paragraph",
+            "Both charts rise.",
+            "The figure shows it, then we work out the slope.",
+            "この図を見て",
+            "그림을 보세요",
+        ] {
+            assert!(at_figure(yes), "{yes}");
+        }
+        for no in [
+            "先打開地圖",
+            "作者的意圖是什麼",
+            "去圖書館借",
+            "Read the next paragraph.",
+            "Configure it first.",
+            "She took a photograph of the geography class.",
+            "Let's figure it out.",
+            "She figures out why.",
+            "Try to figure this out first.",
+            "電壓慢慢爬上去",
+            "",
+        ] {
+            assert!(!at_figure(no), "{no}");
+        }
     }
 
     #[test]

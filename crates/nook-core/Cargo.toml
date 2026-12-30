@@ -6,12 +6,18 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# 和手機的回答排版共用 GFM 語法樹
+markdown = "=1.0.0"
 # 只是叫她等一下的那句（hold_only），跟 qt-app 同一份（vendor/common 子模組）
 common-chat = { path = "../../vendor/common/crates/chat" }
 # 一直聊、聽他講完了沒（ear、live、stay），跟 qt-app 同一份
 common-voice = { path = "../../vendor/common/crates/voice" }
 # 跟 qt-app 同一個 HTTP 用戶端（qt-app 的 Cargo.lock 鎖 3.5.2）
 ureq = { version = "=3.5.2", default-features = false, features = ["gzip", "json", "rustls"] }
+# 手寫板專用 /ws/board，跟 qt-app 一樣明確指定 ring（桌面版另外有其他 TLS 提供者）
+tungstenite = { version = "=0.29.0", features = ["rustls-tls-webpki-roots"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "=1.0.12"
 # merman 要 1.0.230 起
 serde = { version = "=1.0.230", features = ["derive"] }
 # 回應 JSON、書快取對照表（cache.rs）；跟 nook-desktop 同版

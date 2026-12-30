@@ -67,7 +67,8 @@ pub fn raster(b: &[u8]) -> bool {
 
 /// 新的一塊手寫板；`device`：這台的短代號（電腦 d、手機 p）
 pub fn board(device: &str) -> Pad {
-    Pad::new(&uuid::Uuid::new_v4().to_string(), device)
+    let id = uuid::Uuid::new_v4();
+    Pad::new(&id.to_string(), &format!("{device}{}", id.simple()))
 }
 
 /// 問題帶著上次那張圖卻被退回來：圖可能清掉了，忘掉那個 id，他再按一次才重傳
@@ -142,8 +143,9 @@ mod tests {
             screen: "natasha",
             ..Default::default()
         };
-        c.say("這張在講什麼", see.clone(), &[id], false).unwrap();
-        c.say("沒有圖", see, &[], true).unwrap();
+        c.say("這張在講什麼", see.clone(), &[id], false, || None)
+            .unwrap();
+        c.say("沒有圖", see, &[], true, || None).unwrap();
         let got = h.join().unwrap();
         assert!(
             got[0].starts_with("post /api/chat/attachments "),

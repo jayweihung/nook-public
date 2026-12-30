@@ -67,7 +67,8 @@ function onKey(e) {
   if (mod && e.key === "-") return e.preventDefault(), setZoom(zoom - ZOOM.step);
   if (isE(e) && !e.repeat && !on("input, textarea") && explainPick()) return e.preventDefault();
   if (on("#hlbar, input, textarea")) return; // 在打字，不當快捷鍵
-  if ((mod && e.key === "[") || (e.altKey && e.key === "ArrowLeft")) return e.preventDefault(), goBack();
+  if ((mod && e.key === "[") || (e.altKey && e.key === "ArrowLeft")) return e.preventDefault(), revisit(trail);
+  if ((mod && e.key === "]") || (e.altKey && e.key === "ArrowRight")) return e.preventDefault(), revisit(ahead);
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "ArrowLeft") turn(-1);
   if (e.key === "ArrowRight") turn(1);
@@ -159,10 +160,19 @@ function bookmarks(list) {
 function setHere(h) {
   if (Date.now() - leaping < 10e3 && here && !sameSpot(here, h)) {
     leaping = 0;
-    if (from) trail.push(from);
-    landed = h;
+    if (returning) {
+      returning.pop();
+      const other = returning === trail ? ahead : trail;
+      other.push(from);
+      landed = null;
+    } else {
+      ahead.length = 0;
+      if (from) trail.push(from);
+      landed = h;
+    }
   }
-  if (trail.length && sameSpot(trail.at(-1), h)) trail.pop(); // 自己走回去了
+  // 自己翻到或捲到了，也不用再跳到目前位置。
+  for (const stack of [trail, ahead]) if (stack.length && sameSpot(stack.at(-1), h)) stack.pop();
   here = h;
   showBm();
   showBack();
@@ -170,32 +180,43 @@ function setHere(h) {
 
 // ---- 跳走之後「回第 12 頁」：目錄、筆記、搜尋、底下那條、書內連結跳之前先叫 leap()，真的到了別頁才記 ----
 // 一直找下一個、翻目錄時路過的地方不記（跳到之後自己沒動過）；書內連結（link）一層一層記
-const trail = [];
+const trail = [], ahead = [];
+let returning = null; // 正在從哪邊取位置，等閱讀器確認移動才消耗
 let spot = () => here; // PDF 捲動時多記捲到這一頁的哪裡
 let leaping = 0; // 什麼時候叫的；跳到同一頁不會換頁，10 秒沒換就不算，不然之後自動翻頁會多一顆「回…」
 let from = null; // 這次從哪跳的；null 是路過的，不記
 let landed = null; // 上次跳到哪
 function leap(link) {
+  returning = null;
   leaping = here ? Date.now() : 0;
   from = here && (link || !landed || !sameSpot(landed, here)) ? spot() : null;
 }
 // 自己又動了：還沒跳成的不算。書頁 iframe 裡的在 down()、keydown 那邊
-const stay = () => (leaping = 0);
+const stay = () => {
+  leaping = 0;
+  stopQuote();
+};
 for (const t of ["pointerdown", "keydown", "wheel"]) document.addEventListener(t, stay, { capture: true, passive: true });
 function showBack() {
-  const at = trail.at(-1);
-  $("back").hidden = !at;
-  if (at) $("back").lastElementChild.textContent = kind === "epub" ? "回 " + at.pct + "%" : "回第 " + at.page + " 頁";
+  for (const [id, verb, at] of [["back", "回", trail.at(-1)], ["forward", "前往", ahead.at(-1)]]) {
+    const button = $(id);
+    button.hidden = !at;
+    if (!at) continue;
+    const label = verb + (kind === "epub" ? " " + at.pct + "%" : "第 " + at.page + " 頁");
+    button.lastElementChild.textContent = label;
+    button.setAttribute("aria-label", label);
+  }
 }
-function goBack() {
-  const at = trail.pop();
+function revisit(stack) {
+  const at = stack.at(-1);
   if (!at) return;
   stay();
-  landed = null;
+  leap(true);
+  returning = stack;
   jump(at);
-  showBack();
 }
-$("back").onclick = goBack;
+$("back").onclick = () => revisit(trail);
+$("forward").onclick = () => revisit(ahead);
 
 function showBm() {
   const on = !!here && bms.some((b) => sameSpot(b, here));
@@ -1173,20 +1194,25 @@ let findQuote = async () => null;
 // 自己跳到那句時回報的位置帶 jump：不是使用者翻的，App 不記（沒讀過的書看一眼，不排進「繼續閱讀」）
 let jumping = false;
 const sendPlace = (at) => send({ kind: "progress", ...at, ...(jumping && { jump: true }) });
+const looking = "找那句原文中…";
+let seeking = false;
+function stopQuote() {
+  if (seeking && $("status").textContent === looking) status("");
+  seeking = jumping = false;
+}
 async function goQuote() {
   if (!squash(quote)) return;
   const run = findRun;
-  let busy = false; // 等的時候自己動了，就不再跳
-  for (const t of ["pointerdown", "keydown", "wheel"]) document.addEventListener(t, () => (busy = true), { capture: true, once: true, passive: true });
-  status("找那句原文中…");
+  seeking = true;
+  status(looking);
+  const was = turn;
+  turn = (d) => (stopQuote(), was(d));
   const h = await findQuote().catch(() => null);
-  if (run !== findRun || busy) return status("");
+  if (!seeking) return;
+  stopQuote();
+  if (run !== findRun) return;
   if (!h) return status("書裡找不到那句原文，先停在這裡");
-  status("");
   jumping = true;
-  for (const t of ["pointerdown", "keydown", "wheel"]) document.addEventListener(t, () => (jumping = false), { capture: true, once: true, passive: true });
-  const was = turn; // 書頁 iframe 裡的點、滑主頁收不到，但都從 turn 翻頁
-  turn = (d) => ((jumping = false), was(d));
   findGo(h);
   // 標記留著（到自己搜尋為止）：讀到一半消失，會以為沒標
   setTimeout(() => (jumping = false), 8000);
@@ -1657,7 +1683,7 @@ async function openPdf(range) {
   findQuote = async () => {
     const from = n;
     let h = (await findOn(from, quote, 1))[0];
-    for (let p = 1; !h && p <= doc.numPages; p++) if (p !== from) h = (await findOn(p, quote, 1))[0];
+    for (let p = 1; seeking && !h && p <= doc.numPages; p++) if (p !== from) h = (await findOn(p, quote, 1))[0];
     return h;
   };
   findGo = (h) => {
@@ -1825,6 +1851,7 @@ async function openEpub(buf) {
     });
     rendition.hooks.content.register((contents) => {
       contents.document.addEventListener("securitypolicyviolation", onViolation); // 只有 Chromium 收得到
+      contents.document.addEventListener("wheel", stay, { passive: true });
     });
     rendition.on("relocated", onMoved);
     // 書頁 iframe 裡的按鍵、點、滑也一樣算（只有 Chromium；WKWebView 不跑書頁上的 listener，靠下面的輪詢）
@@ -1867,6 +1894,7 @@ async function openEpub(buf) {
   // 連結的網址是書裡來的字：只有解開後落在這本書的 spine 裡的才跳，其他（javascript:、data:、http(s):、
   // nook:、書裡沒有的檔）都不導覽、不開視窗，只把網址當文字顯示
   function follow(to) {
+    stopQuote();
     let u = null;
     try {
       u = new URL(to);
@@ -1983,6 +2011,7 @@ async function openEpub(buf) {
     const want = q.get("cfi");
     const first = okCfi(want) && book.spine.get(want);
     for (const sec of [first, ...items.filter((s) => s !== first)]) {
+      if (!seeking) break;
       const cfi = sec && (await inSection(sec, (body) => {
         const hit = findIn(body.textContent, quote, 1)[0];
         const r = hit && rangeOf(textIndex(body), hit.hit);

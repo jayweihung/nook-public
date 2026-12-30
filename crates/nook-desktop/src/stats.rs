@@ -60,12 +60,7 @@ impl Root {
         {
             out.push(format!("{day}：{time}"));
         }
-        out.extend(
-            days[days.len().saturating_sub(30)..]
-                .iter()
-                .filter(|d| d.seconds > 0)
-                .map(|d| format!("{} 聽了 {} 分鐘", d.day, d.seconds.div_ceil(60))),
-        );
+        out.extend(media::listened_days(days));
         out
     }
 
@@ -145,7 +140,7 @@ impl Root {
                 let prims = if year {
                     heat.prims(w, h, &colors, Some(&picked))
                 } else {
-                    bars.prims(w, h, &colors, Some(&picked))
+                    bars.prims_since(w, h, &colors, Some(&picked), heat.since.as_deref())
                 };
                 let font = window.text_style().font();
                 for p in &prims {

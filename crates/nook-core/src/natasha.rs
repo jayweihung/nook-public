@@ -68,9 +68,6 @@ pub struct Seeing {
     pub chip: Option<ChipAt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lesson: Option<LessonAt>,
-    /// 手寫板（#1300）：哪一塊、圖是板子的哪裡、每行在哪；圖是附的最後一張（[`Client::say`]）
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub board: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub visible: Vec<String>,
 }
@@ -766,9 +763,16 @@ impl Client {
     }
 
     /// 說一句；她還在回上一句的話後端先打斷那句。`pictures` 是附的圖（[`Client::send_picture`] 給的 id），
-    /// 帶著 `seeing.board` 的話那塊板的圖放最後；
+    /// 每次送出前重新確認板子還在，板圖放最後；
     /// `spoken`：用講的、等著聽回答，她會先回一句短的
-    pub fn say(&self, text: &str, seeing: Seeing, pictures: &[i64], spoken: bool) -> Result<Said> {
+    pub fn say(
+        &self,
+        text: &str,
+        seeing: Seeing,
+        pictures: &[i64],
+        spoken: bool,
+        board: impl Fn() -> Option<(i64, serde_json::Value)>,
+    ) -> Result<Said> {
         let text = text.trim();
         if text.is_empty() || text.chars().count() > SAY_MAX {
             return Err(ApiError::Parse(format!("一句要 1–{SAY_MAX} 字")));
@@ -777,17 +781,28 @@ impl Client {
         let topic = seeing.topic();
         // 回應掉了會自己再送：後端看到同一個 key 回第一次那份，不會多一句、也不打斷正在回的
         let key = uuid::Uuid::new_v4().to_string();
-        let mut body = serde_json::json!({ "text": text, "context": seeing, "key": key, "can": [crate::handoff::CAN] });
-        if let Some(t) = topic {
-            body["topic"] = t.into();
-        }
-        if !pictures.is_empty() {
-            body["attachment_ids"] = pictures.into();
-        }
-        if spoken {
-            body["spoken"] = true.into();
-        }
-        self.post_brisk("/knowledge/agents/chief/say", &body, check_detail)
+        let body = || {
+            let mut body = serde_json::json!({ "text": text, "context": seeing, "key": key, "can": [crate::handoff::CAN] });
+            if let Some(t) = &topic {
+                body["topic"] = serde_json::json!(t);
+            }
+            if spoken {
+                body["spoken"] = true.into();
+            }
+            if let Some((id, data)) = board() {
+                body["context"]["board"] = data;
+                body["attachment_ids"] = pictures
+                    .iter()
+                    .copied()
+                    .chain([id])
+                    .collect::<Vec<_>>()
+                    .into();
+            } else if !pictures.is_empty() {
+                body["attachment_ids"] = pictures.into();
+            }
+            body
+        };
+        self.post_brisk("/knowledge/agents/chief/say", body, check_detail)
     }
 
     /// 寫到哪；帶上次的 `rev`，後端等到有新的才回（最多 [`crate::typing::HOLD_SECS`] 秒）
@@ -799,7 +814,7 @@ impl Client {
     /// 寫完了：存成一則，回最後的狀態
     pub fn finish(&self, job: i64) -> Result<Live> {
         let path = format!("/knowledge/agents/chief/live/{job}/finish");
-        self.post_brisk(&path, &serde_json::json!({}), check)
+        self.post_brisk(&path, crate::api::empty_object, check)
     }
 
     /// 打斷：還在排就取消，在寫就把寫到的存成一則（「（被你打斷）」）；打兩次沒關係
@@ -1644,6 +1659,52 @@ mod tests {
         assert_eq!(x.first_name(), NO_FILE);
     }
 
+    #[test]
+    fn board_sync_recheck_on_http_retry() {
+        use crate::api::tests::{client, reply, serve_many};
+        for tutor in [false, true] {
+            let (base, h) = serve_many(vec![
+                reply("503 Service Unavailable", "", b"x"),
+                reply("200 OK", "", br#"{"id":5,"job":2}"#),
+            ]);
+            let c = client(&base);
+            let board = serde_json::json!({"id":"old"});
+            let live = std::cell::Cell::new(true);
+            let current = || live.replace(false).then(|| (9, board.clone()));
+            if tutor {
+                c.ask_tutor(
+                    "math",
+                    "k",
+                    &crate::seat::Now::default(),
+                    "問",
+                    false,
+                    current,
+                )
+                .unwrap();
+            } else {
+                c.say("問", Seeing::default(), &[8], false, current)
+                    .unwrap();
+            }
+            let got: Vec<serde_json::Value> = h
+                .join()
+                .unwrap()
+                .iter()
+                .map(|r| serde_json::from_str(&r[r.find("\r\n{").unwrap()..]).unwrap())
+                .collect();
+            let (first, retry) = (&got[0], &got[1]);
+            assert_eq!(first["key"], retry["key"]);
+            assert!(first.to_string().contains("old"));
+            assert!(!retry.to_string().contains("old"));
+            if tutor {
+                assert_eq!(retry["question"], "問");
+                assert!(retry.get("attachment_ids").is_none());
+            } else {
+                assert_eq!(retry["text"], "問");
+                assert_eq!(retry["attachment_ids"], serde_json::json!([8]));
+            }
+        }
+    }
+
     /// 送一句、問老師：回應掉了、後端在換版（502）都自己再送，同一個 key；下一句換一個
     // mutation：say 改回 post → 第一次斷就回錯；key 每次送都換 → 後端會多一句
     #[test]
@@ -1658,10 +1719,12 @@ mod tests {
         let (base, h) = serve_many(vec![vec![], reply("502 Bad Gateway", "", b"x"), ok(), ok()]);
         let c = client(&base);
         assert_eq!(
-            c.say("一", Seeing::default(), &[], true).unwrap().job,
+            c.say("一", Seeing::default(), &[], true, || None)
+                .unwrap()
+                .job,
             Some(2)
         );
-        c.say("二", Seeing::default(), &[], true).unwrap();
+        c.say("二", Seeing::default(), &[], true, || None).unwrap();
         let got = h.join().unwrap();
         assert_eq!(key(&got[0]).len(), 36);
         assert!(key(&got[0]) == key(&got[1]) && key(&got[1]) == key(&got[2]));
@@ -1669,7 +1732,7 @@ mod tests {
 
         let (base, h) = serve_many(vec![vec![], reply("200 OK", "", br#"{"id":5}"#)]);
         let now = crate::seat::Now::default();
-        let id = client(&base).ask_tutor("math", "k", &now, "問", false, None);
+        let id = client(&base).ask_tutor("math", "k", &now, "問", false, || None);
         assert_eq!(id.unwrap().0, 5);
         let got = h.join().unwrap();
         assert_eq!(key(&got[0]), key(&got[1]));
@@ -1678,13 +1741,12 @@ mod tests {
         // 手寫板：老師的放最外面，Natasha 的放 context，圖都在附圖裡
         let (base, h) = serve_many(vec![reply("200 OK", "", br#"{"id":5}"#), ok()]);
         let (c, board) = (client(&base), serde_json::json!({"id": "b"}));
-        c.ask_tutor("math", "k", &now, "問", false, Some((9, &board)))
+        c.ask_tutor("math", "k", &now, "問", false, || Some((9, board.clone())))
             .unwrap();
-        let seeing = Seeing {
-            board: Some(board.clone()),
-            ..Seeing::default()
-        };
-        c.say("問", seeing, &[8, 9], false).unwrap();
+        c.say("問", Seeing::default(), &[8], false, || {
+            Some((9, board.clone()))
+        })
+        .unwrap();
         let got: Vec<serde_json::Value> = (h.join().unwrap().iter())
             .map(|r| serde_json::from_str(&r[r.find("\r\n{").unwrap()..]).unwrap())
             .collect();
@@ -1697,7 +1759,7 @@ mod tests {
 
         // 不收的（額度用完、太長）照回，不再送
         let (base, h) = serve_many(vec![reply("429 Too Many", "", br#"{"detail":"full"}"#)]);
-        let r = client(&base).say("一", Seeing::default(), &[], true);
+        let r = client(&base).say("一", Seeing::default(), &[], true, || None);
         assert!(matches!(r, Err(ApiError::Refused(429, _))), "{r:?}");
         assert_eq!(h.join().unwrap().len(), 1);
     }

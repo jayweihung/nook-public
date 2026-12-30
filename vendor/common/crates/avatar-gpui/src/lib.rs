@@ -22,7 +22,20 @@ pub fn corner(
     shot: Option<Arc<RenderImage>>,
     name: impl Into<SharedString>,
     loud: f32,
+    size: (f32, f32),
+    accent: Hsla,
+) -> Div {
+    corner_reach(shot, name, loud, size, 0., accent)
+}
+
+/// [`corner`] 加一段往左多露的寬（她抬手指左邊的內容時手伸出框外）：佔的位置、人物的大小和位置都不變，
+/// 多出來的蓋在左邊的東西上，透明的地方看得穿
+pub fn corner_reach(
+    shot: Option<Arc<RenderImage>>,
+    name: impl Into<SharedString>,
+    loud: f32,
     (w, h): (f32, f32),
+    reach: f32,
     accent: Hsla,
 ) -> Div {
     let at = |size: f32| {
@@ -60,12 +73,30 @@ pub fn corner(
     };
     let fh = h * ZOOM;
     let fw = fh * 2. / 3.;
-    base.child(
-        img(ImageSource::Render(f))
-            .absolute()
-            .top_0()
-            .left(px((w - fw) / 2.))
-            .w(px(fw))
-            .h(px(fh)),
-    )
+    let picture = img(ImageSource::Render(f))
+        .absolute()
+        .top_0()
+        .left(px((w - fw) / 2. + reach))
+        .w(px(fw))
+        .h(px(fh));
+    if reach <= 0. {
+        return base.child(picture);
+    }
+    // 往左長出去的那層自己裁；光暈照舊在原本的框裡
+    div()
+        .relative()
+        .flex_none()
+        .w(px(w))
+        .h(px(h))
+        .child(base)
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left(px(-reach))
+                .w(px(w + reach))
+                .h(px(h))
+                .overflow_hidden()
+                .child(picture),
+        )
 }

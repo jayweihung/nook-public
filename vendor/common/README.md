@@ -7,7 +7,7 @@ qt-app 和 Nook 共用的程式（#764）。新的共用程式也放這裡；只
 | `crates/auth`（common-auth） | 登入拿金鑰（PKCE）、金鑰放系統保管；`android/` 是 Android 的 KeyVault | nook-app |
 | `crates/chart`（common-chart） | K 線、統計圖的算圖層，輸出 `Prim`；`tests/fixtures` 是答案檔 | qt-chart |
 | `crates/chart-gpui`（common-chart-gpui） | `Prim` 畫到 GPUI | qt-chart |
-| `crates/pad`（common-pad） | 手寫板（#1300）：筆劃、橡皮擦、退一筆、她圈和寫的、匯出給模型看的圖、LaTeX 排版（`tex`）；送出那一刻帶哪塊板、她寫回來放哪（`carry`）；不連網、不寫檔、不寫 log | nook-chart（`carry`：nook-app） |
+| `crates/pad`（common-pad） | 手寫板（#1300）：筆劃、橡皮擦、退一筆、她圈和寫的、匯出給模型看的圖、LaTeX 排版（`tex`）；送出那一刻帶哪塊板、她寫回來放哪（`carry`）；手機電腦寫同一塊要送什麼、收到怎麼合（`link`，連線由 App 做）；不連網、不寫檔、不寫 log | nook-chart（`carry`、`link`：nook-app） |
 | `crates/pad-gpui`（common-pad-gpui） | 手寫板畫到 GPUI：滑鼠和筆、工具列（筆、橡皮擦、退一筆、清掉、這句帶不帶、收起）、捲動 | nook-app |
 | `crates/pad-jni`（common-pad-jni） | Android 的手寫板：每個對話一塊板、送出那一刻凍結的那幾份，給 `android/pad` 的 JNI；App 的 JNI 依賴它，登出要叫 `forget` | nook-app |
 | `android/pad` | 手寫板的 Android View：手指和筆、工具列、捲動；跟 `crates/pad-jni` 一起用 | nook-app |

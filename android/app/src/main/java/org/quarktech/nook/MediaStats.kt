@@ -15,6 +15,7 @@ import android.widget.ImageView
 import android.widget.ImageView.ScaleType
 import android.widget.LinearLayout
 import java.util.concurrent.Executors
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -67,11 +68,21 @@ internal class MediaStats(private val act: NookActivity) {
     /** 點了一天；再點一次回今天 */
     private fun pick(day: String) { picked = if (picked == day) null else day; act.render() }
 
+    /** 上面那行是第幾天：選的那天，沒選是今天 */
+    private fun at(days: JSONArray) = (0 until days.length()).firstOrNull { days.getJSONObject(it).optString("day") == picked } ?: (days.length() - 1)
+
+    /** 給 Natasha 看的（同電腦版 stats_seen）：圖上沒有字，近 30 天有聽的那幾天要另外給 */
+    fun seen() = JSONArray().put("統計").apply {
+        val d = doc ?: return@apply
+        d.optJSONArray("days")?.let { days -> days.optJSONObject(at(days))?.let { put("${it.optString("label")}：${it.optString("time")}") } }
+        d.optJSONArray("seen")?.let { for (i in 0 until it.length()) put(it.optString(i)) }
+    }
+
     /** top 是影音的標題列和分頁，跟著一起捲 */
     fun view(top: LinearLayout): View {
         (note ?: if (busy) "載入中…" else null)?.let { top.addView(act.say("stats", it, quiet = doc != null) { load(true) }) }
         val days = doc?.optJSONArray("days") ?: return act.scrollPage(top)
-        val at = (0 until days.length()).firstOrNull { days.getJSONObject(it).optString("day") == picked } ?: (days.length() - 1)
+        val at = at(days)
         val box = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(32)) }
         days.optJSONObject(at)?.let { d ->
             box.addView(LinearLayout(act).apply {

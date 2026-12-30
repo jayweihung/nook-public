@@ -309,17 +309,22 @@ class NookActivity : Activity() {
     /** 正在背景拿幾串「這頁以前聊過」的 */
     private var natOlds = 0
     /** 沒送出去的那句（對話裡哪一則、字、當時在看的、附的圖）：「再送一次」用 */
-    private class Unsent(val id: Long, val text: String, val here: String, val along: Pictures.Along)
+    internal class Unsent(val id: Long, val text: String, val here: String, val along: Pictures.Along) {
+        fun current(cache: PictureCache) = if (along.ink == 0L || cache.pending(along.ink) != null) this
+            else Unsent(id, text, here, Pictures.Along(along.shots))
+    }
     private var natUnsent: Unsent? = null
     internal val boards by lazy { Boards(this) }
     /** 手寫板多高（dp），他拖過就記著 */
     internal var padTall: Int
         get() = natPrefs.getInt("pad", 260)
         set(v) = natPrefs.edit().putInt("pad", v).apply()
-    internal val pictures by lazy { Pictures(this, { natFill(); teacher.pictured() }, { natNote = it; natFill() }) { if (natNote == Pictures.FITTING) { natNote = null; natFill() } } }
+    internal val pictures by lazy { Pictures(this, ::picturesChanged, { natNote = it; natFill() }) { if (natNote == Pictures.FITTING) { natNote = null; natFill() } } }
     private var natPartial = ""
     /** 寫到一半先交的圖（#778）：畫在寫到一半的那則下面，寫完那則自己有 */
     private var natFig: JSONObject? = null
+    /** 正在念的那則帶圖，念到圖那句轉頭看它（[natMark] 換，畫圖執行緒讀） */
+    @Volatile private var natFigRead = false
     /** 她回答裡的圖；最高半個視窗，扣掉上下的列（標題、念稿、輸入）整張和圖說還看得完 */
     private val natFigs by lazy { Figs(this, "Natasha 給的圖", null, NativeNook::natashaFigure,
         { (resources.displayMetrics.heightPixels * (if (natSheet) natTall else 1f)).toInt().let { maxOf(dp(120), minOf(it / 2, it - dp(360))) } }, ::natFigPut) }
@@ -674,6 +679,22 @@ class NookActivity : Activity() {
     private val cueAdapter = CueAdapter()
     /** 影音清單上方（繼續播放、選集員建議、來源）：跟書架一樣放頁首，跟著卡片一起捲 */
     private val epHead by lazy { LinearLayout(this).apply { orientation = LinearLayout.VERTICAL } }
+    /** 影音清單上面的繼續播放和推薦、找到幾集（mediaFound） */
+    private var epMore: View? = null
+    private var epFound: TextView? = null
+    private val mediaBox by lazy {
+        EditText(this).apply {
+            hint = "搜尋片名、來源"
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            setTextColor(col(R.color.fg)); setHintTextColor(col(R.color.muted))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(e: Editable?) = pickMedia()
+            })
+        }
+    }
     /** 一排幾張影音卡片：寬 180dp、間隔 12dp 放得下幾張，最少 2（同網頁） */
     private var epCols = 2
     private val epList by lazy {
@@ -1004,6 +1025,7 @@ class NookActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        boards.stopSync()
         shown = false; ui.removeCallbacks(frame); hot.pause(); classroom.lesson.pause()
         keepPlace() // 更新時直接從這裡被收掉，等不到 onStop
         ui.removeCallbacks(wikiTicker); wikiTick(false)
@@ -1129,6 +1151,7 @@ class NookActivity : Activity() {
         // 不管從哪條路換頁：說話鍵不在畫面上了就關麥克風、不送；她還在旁邊、看得到鍵的照樣聽
         if (natTalk?.isAttachedToWindow != true) talkDrop()
         classroom.lesson.micSeen()
+        boards.stopHidden()
     }
 
     /** 背景拿到的結果要重畫：正在打的字不掉焦點；按著說話時等放開再畫，不然會被當成取消 */
@@ -2635,6 +2658,9 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         @Volatile var h = 0; private set
         /** UI 執行緒換 */
         var bmp: Bitmap? = null
+        /** 指左邊的內容時手伸出框外：往左多畫到 reachUntil（放下手要一點時間） */
+        private var reachUntil = 0L
+        fun point(on: Boolean) { if (on) reachUntil = SystemClock.uptimeMillis() + 700 }
         override fun onSizeChanged(nw: Int, nh: Int, ow: Int, oh: Int) {
             val fh = nh * 2.3f // 只露頭和肩膀：框很小，臉要夠大才看得出表情
             at.set((nw - fh * 2 / 3) / 2, 0f, (nw + fh * 2 / 3) / 2, fh)
@@ -2647,7 +2673,12 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         override fun onDraw(c: Canvas) {
             glow.alpha = (50 + 60 * (level() * 4).coerceIn(0f, 1f)).toInt()
             c.drawRect(0f, 0f, width.toFloat(), height.toFloat(), glow)
-            bmp?.takeIf { it.width == w && it.height == h }?.let { c.drawBitmap(it, null, at, p); return }
+            bmp?.takeIf { it.width == w && it.height == h }?.let {
+                // 上一層不裁（clipChildren=false），這裡自己裁：平常就是這塊，指的時候左邊多框寬的四分之一
+                val out = if (SystemClock.uptimeMillis() < reachUntil) width * 0.25f else 0f
+                if (out > 0f) (parent as? ViewGroup)?.clipChildren = false
+                c.save(); c.clipRect(-out, 0f, width.toFloat(), height.toFloat()); c.drawBitmap(it, null, at, p); c.restore(); return
+            }
             val r = minOf(width, height) * 0.3f
             val x = width / 2f
             val y = height / 2f
@@ -2707,11 +2738,11 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 }
                 avReact.getAndSet(null)?.let(NativeNook::avatarReact)
                 val p = f.pose()
-                if (!NativeNook.avatarDraw(p.state, p.mood, p.level, p.words, p.silent, p.left, avBuf)) { avSize = 0 to 0; return }
+                if (!NativeNook.avatarDraw(p.state, p.mood, p.level, p.words, p.silent, p.left, p.pointing, avBuf)) { avSize = 0 to 0; return }
                 val b = avBmps[avNext]!!
                 avBuf.rewind(); b.copyPixelsFromBuffer(avBuf); avBuf.rewind()
                 avPending.set(true)
-                ui.post { if (avFig === f) { f.bmp = b; f.invalidate() }; avPending.set(false) }
+                ui.post { if (avFig === f) { f.bmp = b; f.point(p.pointing); f.invalidate() }; avPending.set(false) }
                 avNext = 1 - avNext
                 // 每 300 幀（約 10 秒）記一次每幀 p50／p95 和 GPU：adb logcat -s nook 看
                 if (++frames % 300 == 0) Log.i(TAG, "人物效能 " + NativeNook.avatarStats())
@@ -2925,7 +2956,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         val n = ++natOpens
         // 這次開 App 第一次看到她：先拿關掉前畫著的那一串，拿到了再接上現在這頁
         if (natLines == null) {
-            val t = JSONObject(NativeNook.natashaTopic(natHere()))
+            val t = natTopicOf(natHere())
             val was = natPrefs.getString(TALK, null)?.let(::JSONObject)?.takeIf { str(it, "topic") != str(t, "topic") }
             natThread(if (was != null) "resume" else "new", "topic" to str(was ?: t, "topic"), "label" to (was ?: t).optString("label", "一般"))
         }
@@ -2969,11 +3000,17 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     }
     private fun nowSecs() = System.currentTimeMillis() / 1000
 
+    /** 問她算哪一串；一般那串寫現在這頁的名字（同電腦版 natasha_label_of） */
+    private fun natTopicOf(here: String) = JSONObject(NativeNook.natashaTopic(here)).also { t ->
+        val page = if (tab == 4) natFrom else tab
+        if (str(t, "topic") == null && page != 4) t.put("label", TABS[page])
+    }
+
     /** 換了在看的東西（#870、#1317）：對話留著，多一段「現在在看：…」；30 分鐘沒說話才整條換成那一串。
      *  她在回、在送、在錄、在聽寫、在整理重點時不換（那一輪屬於原本那段），回完再換；念到一半的照念 */
     private fun natTopicCheck() {
         if (natJob >= 0 || natAsking || natNotes != null || rec != null || natHearing) return
-        val t = JSONObject(NativeNook.natashaTopic(natHere()))
+        val t = natTopicOf(natHere())
         if (str(t, "topic") == natTopic) {
             // 名字比頁晚到（Wiki 標題還在載）
             val label = t.optString("label", "一般")
@@ -3050,6 +3087,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 if (e != null) j.put("media", JSONObject().put("id", e.optString("id")).put("ms", cueMs() ?: ctl?.currentPosition ?: e.optLong("start")).put("lesson", lessonOn))
                 else if (study == 0) j.put("visible", seenTitles(epShown, "title"))
                 else if (study == 2) j.put("visible", words.seen())
+                else if (study == 3) j.put("visible", stats.seen())
             }
             2 -> wikiSeen(j.put("screen", "wiki").putOpt("wiki", wiki?.optString("slug"))) // 首頁是空字串；還沒載到不帶
             3 -> hot.here(j, notes)
@@ -3151,6 +3189,14 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         natPut(t, here, notes, along, spoken)
     }
 
+    private fun picturesChanged() { natFill(); teacher.pictured() }
+
+    internal fun revokePictures(key: String?) {
+        pictures.cache.revoke(key)
+        natUnsent = natUnsent?.current(pictures.cache)
+        picturesChanged()
+    }
+
     private fun natPut(t: String, here: String, notes: String? = null, along: Pictures.Along = Pictures.Along(), spoken: Boolean = false) {
         if (natChatting) NativeNook.chatSaid()
         natStay = false // 新的一句就不等了（審查 4453194）
@@ -3162,7 +3208,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         val seq = natSeq
         val login = pictures.epoch
         // 按鈕直接問的（講解、整理重點）比畫面先換頁：先換到這句的那一串，收尾時拿回那串
-        val to = JSONObject(NativeNook.natashaTopic(here))
+        val to = natTopicOf(here)
         if (str(to, "topic") != natTopic && natTurn(to)) { natEpoch++; natLoad = 2 }
         natPlugged = audio.plugged()
         // 一直聊暫停時打字問的（在另一串、有別的聲音在播）：念不念照念稿開關，不因為在聊就出聲
@@ -3181,11 +3227,13 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             val up = pictures.send(along, login)
             val ids = up.optJSONArray("ids")
             val j = if (ids == null) up else JSONObject(NativeNook.natashaSay(t, here, LongArray(ids.length(), ids::getLong), spoken, along.ink))
+            if (!j.isNull("inkId")) ids?.put(j.getLong("inkId"))
             ui.post {
                 if (isDestroyed || natSeq != seq) return@post
                 natAsking = false
-                if (j.has("error")) natUnsent = Unsent(own, t, here, along).takeIf { natNotes == null } // 整理重點有自己的鈕
+                if (j.has("error")) natUnsent = Unsent(own, t, here, along).current(pictures.cache).takeIf { natNotes == null } // 整理重點有自己的鈕
                 if (natErr(j, "沒送出：")) return@post natNotesEnd(null)
+                if (along.ink > 0 && j.isNull("inkId")) toast("手寫板已清除或已過期，這句沒帶到筆跡")
                 if (ids != null) { pictures.sent(mine, ids); natThread("set", "id" to own, "with" to JSONObject().put("pictures", ids)) }
                 if (j.isNull("job")) { natNote = "她現在忙，等一下會回"; natNotesEnd(null) } else natFollow(j.getLong("job"), seq)
                 natFill()
@@ -3891,8 +3939,8 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             when (j.optString("do")) {
                 "pause" -> chatPause()
                 "resume" -> chatAgain()
-                // 老師的寫在輸入那一列上面（ChatBar）；她那欄不寫那列，在對話裡說一次
-                "deaf" -> { chatWhy = chatSaid; if (!withTeacher) chatNote(chatSaid) }
+                // 原因寫在輸入那一列上面（ChatBar），一直看得到；對話裡不再寫一次
+                "deaf" -> chatWhy = chatSaid
                 "firm" -> chatNote(chatSaid)
                 else -> chatEnd(chatSaid)
             }
@@ -3945,19 +3993,19 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 c.dead -> "麥克風沒有聲音"
                 c.talking -> "在聽你說"
                 chatWait -> "在聽寫"
-                hers == 2 -> if (c.barge && chatFirm) "多講幾個字就能插話" else if (c.barge && c.unsure) "開口沒停就按「換我說」" else if (c.barge) "開口就能插話" else "${she}講完再聽你說" + if (who || chatWhy.isEmpty()) "" else "：$chatWhy"
+                hers == 2 -> if (c.barge && chatFirm) "多講幾個字就能插話" else if (c.barge && c.unsure) "開口沒停就按「換我說」" else if (c.barge) "開口就能插話" else "${she}講完再聽你說"
                 hers == 1 -> thinkingWord(who, natTyped.isNotEmpty(), natDoing)
                 chatBackAt != 0L && now - chatBackAt < 3000 -> "接著聽了"
                 teacher.resting -> "換你說，沒有要問就接著講課"
                 else -> "換你說"
             }
-            // 她那欄不多一行：念稿一暫停這行就收起來，上面的按鈕會跳。原因寫在輸入框裡，每一句都看得到
-            val deaf = who && hers == 2 && c?.barge == false && chatWhy.isNotEmpty()
+            // 為什麼要等講完：寫在上面一行，寫在輸入框裡會被切掉。她那欄整次聊天都在，念稿暫停時上面的按鈕才不會跳
+            val deaf = c?.barge == false && chatWhy.isNotEmpty() && if (who) hers == 2 else !other && box.text.isEmpty()
             val send = go.contentDescription == "送出"
             val dead = c?.dead == true
             word.set(if (dead) if (c!!.off) "手機現在不讓這裡收音：看看是不是按了靜音、關了麥克風，或別的 App 在用" else "麥克風沒有聲音進來：看看耳機，或換一支麥克風" else if (deaf) chatWhy else s)
             word.see(c == null || dead || deaf || chatLostAt != 0L || teacher.resting || box.text.isNotEmpty())
-            tip(if (c == null) "暫停中，可以打字" else if (teacher.resting) "換你說" else if (deaf) "可以先打字" else s)
+            tip(if (c == null) "暫停中，可以打字" else if (teacher.resting) "換你說" else if (deaf && who) "可以先打字" else s)
             if (waves.contentDescription != s) waves.contentDescription = s
             val told = if (other) "在這段接著聽" else if (hers == 2 && c != null && (!c.barge || c.dead || c.unsure)) "換我說" else ""
             more.set(told)
@@ -4101,6 +4149,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     /** 念到哪句就標哪句（同上課老師正在講的那句），畫面跟著捲（[natAim]） */
     private fun natMark() {
         val now = natReading()
+        natFigRead = now != null && if (now.first < 0) natFig != null else natLines?.optJSONObject(now.first)?.optBoolean("fig") == true
         val old = natMarked
         if (now == old) return
         old?.let { (i, _) -> natRich[i]?.let { (s, r) -> r.mark(s, 0, 0) } }
@@ -4126,7 +4175,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             if (sc == null) return@post talkShow(v, l.getLineTop(row) + v.totalPaddingTop, l.getLineBottom(row) + v.totalPaddingTop, false)
             val r = Rect(0, l.getLineTop(row), 1, l.getLineBottom(row)).also { it.offset(0, v.totalPaddingTop) }
             runCatching { sc.offsetDescendantRectToMyCoords(v, r) }.onFailure { return@post }
-            val end = if (natLast(m.first)) natStop(sc) else maxOf(0, sc.getChildAt(0).height - sc.height)
+            val end = if (natLast(m.first)) maxOf(natStop(sc), natFigEnd(sc)) else maxOf(0, sc.getChildAt(0).height - sc.height)
             val out = r.top < sc.scrollY || r.bottom > sc.scrollY + sc.height
             if (natLast(m.first)) {
                 val top = maxOf(0, minOf(end, r.top - dp(12)))
@@ -4141,6 +4190,12 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         val end = maxOf(0, sc.getChildAt(0).height - sc.height)
         val (said, fig) = natFigLast?.takeIf { it.second.isAttachedToWindow && it.second.visibility == View.VISIBLE } ?: return end
         return minOf(end, maxOf(0, said.top - dp(12), fig.top - sc.height * 2 / 3))
+    }
+
+    /** 念的時候捲到圖整張露出來：念過的字往上讓，正在念的那句 [natAim] 會留著（看圖講的時候圖被切掉就看不懂） */
+    private fun natFigEnd(sc: ScrollView): Int {
+        val fig = natFigLast?.second?.takeIf { it.isAttachedToWindow && it.visibility == View.VISIBLE } ?: return 0
+        return minOf(maxOf(0, sc.getChildAt(0).height - sc.height), fig.bottom + dp(12) - sc.height)
     }
 
     private fun natTo(sc: ScrollView, y: Int) {
@@ -4351,8 +4406,15 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         addView(ChatBar(who, box, hint, talk, go, plus, hand))
     }
 
-    /** 人物這時的樣子（畫圖執行緒問）。silent：沒出聲、只有字幕時這句講了幾秒，有聲音是 -1；left：看向左邊的字 */
-    internal class Pose(val state: String, val mood: String? = null, val level: Float = 0f, val words: String = "", val silent: Float = -1f, val left: Boolean = false)
+    /** 人物這時的樣子（畫圖執行緒問）。silent：沒出聲、只有字幕時這句講了幾秒，有聲音是 -1；left：看向左邊的字；pointing：抬手指左邊的內容 */
+    internal class Pose(val state: String, val mood: String? = null, val level: Float = 0f, val words: String = "", val silent: Float = -1f, val left: Boolean = false, val pointing: Boolean = false)
+
+    private var figWords = ""; private var figSaid = false
+    /** 這句在講那張圖（畫圖執行緒每幀問，同一句只算一次） */
+    internal fun atFigure(words: String): Boolean {
+        if (words != figWords) { figWords = words; figSaid = NativeNook.atFigure(words) }
+        return figSaid
+    }
 
     /** 右下角的人物，Natasha（tutor 是 null）和老師同一塊；設定不畫就是 null */
     internal fun cornerFigure(tutor: String?, name: String, told: String, level: () -> Float, pose: () -> Pose, tap: () -> Unit): View? {
@@ -4376,7 +4438,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 addView(bar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
                 ask?.let { addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), dp(8), dp(12), dp(12)) }) }
             }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            fig?.let { addView(it, LinearLayout.LayoutParams(dp(if (big) 150 else 112), dp(if (big) 170 else 126)).apply { marginEnd = dp(12) }) }
+            fig?.let { addView(it, LinearLayout.LayoutParams(dp(if (big) 150 else 112), dp(if (big) 170 else 126)).apply { marginEnd = dp(12); if (big) marginStart = dp(26) }) } // 大的旁邊就是「結束」：留給她指圖時伸出來的手（[Figure.point]）
         })
     }
 
@@ -4406,7 +4468,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         scroll.setOnScrollChangeListener { _, _, y, _, _ -> if (natTouch) natAway = natMarked != null || y + scroll.height < chat.height - dp(24) }
         val fig = cornerFigure(null, "N", "Natasha（點一下讓她停）", { natLoud() }, {
             val on = speaker.speaking && !speaker.paused
-            Pose(natState(), if (on) natFeels.getOrNull(speaker.now - 1) else natMood, natLoud(), speaker.words)
+            (on && natFigRead && atFigure(speaker.words)).let { fig -> Pose(natState(), if (on) natFeels.getOrNull(speaker.now - 1) else natMood, natLoud(), speaker.words, left = fig, pointing = fig) }
         }) { natHush(); natFill() }
         // 念稿像字幕接在她旁邊，不加底色：字和人在同一個畫面裡
         val bar = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(8), 0); natBar = this; natBarDrawn = null }
@@ -4541,6 +4603,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     /** 新金鑰存好了：收掉畫面、撤舊的、清下載的書，都做完才換上新的。可能換了帳號，舊帳號的東西不留（同桌面 signed_in） */
     private fun relink(key: String) {
         val had = playing()
+        NativeNook.beginBoardLogout()
         leave("換成新的連結…")
         net.execute {
             val err = NativeNook.signOut()
@@ -4558,6 +4621,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     internal fun signOut(why: String?) {
         vault.save(this, null)
         val had = playing()
+        if (why == null) NativeNook.beginBoardLogout()
         leave(why ?: "登出中…")
         leaving = why == null
         net.execute {
@@ -4589,7 +4653,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         signedIn = false; reading = null; readFull = false; bookTab = -1; books = JSONArray(); resume = JSONArray(); domains = null; shelfTotal = 0; shelfPick.clear(); shelfPick.sort = null; shelfBox?.setText(""); mine = null; hot.reset(); classroom.reset(); chip.reset(); llm.reset(); covers.clear(); note = say
         media = null; ep = null; epNote = null; mediaNote = null; mediaSrc = null; mediaCat = null; sugAll = false; thumbs.evictAll(); thumbBad.clear(); epShown = JSONArray(); epAdapter.notifyDataSetChanged()
         podDlg?.dismiss(); podDlg = null; peekDlg?.dismiss(); anna.close(); wikiQueue.close(); find.close(); wikiFind.reset()
-        setMode(0); study = 0; stats.reset(); words.reset(); quiz = null; quizNote = null; voc = null; vocNote = null; vocSrc = null; vocBox.setText("")
+        setMode(0); study = 0; stats.reset(); words.reset(); quiz = null; quizNote = null; voc = null; vocNote = null; vocSrc = null; vocBox.setText(""); mediaBox.setText("")
         wiki = null; wikiSel = null; wikiNote = null; wikiTrail.clear(); wikiSpots.clear(); wikiFrom = -1; wikiHits = null; wikiCame = null; wikiBooks = null; wikiShowBooks = false; wikiByBook = false; wikiTree.reset(); wikiReview = false; review.reset(); wikiSeq++; wikiListSeq++; wikiQ = ""; wikiBox?.setText("")
         wikiWeb?.loadUrl("about:blank")
         hushWiki()
@@ -5190,14 +5254,32 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         load()
     }
 
-    /** 照來源、分類篩（只比相等，同 nook_core::media::pick） */
+    /** 照來源、分類、搜尋的字篩（同 nook_core::media::pick：每個字都要在片名或來源名裡） */
     private fun pickMedia() {
         val all = media?.optJSONArray("items") ?: JSONArray()
+        val heard = if (mediaSrc == ":heard") media?.optJSONArray("heard") ?: JSONArray() else null
+        val words = mediaQ().lowercase().split(' ', '\n', '\t', '\u3000').filter { it.isNotEmpty() }
         epShown = JSONArray()
-        for (i in 0 until all.length()) all.optJSONObject(i)?.let { a ->
-            if ((mediaSrc == null || a.optString("source") == mediaSrc) && (mediaCat == null || str(a, "category") == mediaCat)) epShown.put(a)
+        for (i in 0 until (heard ?: all).length()) all.optJSONObject(heard?.optInt(i) ?: i)?.let { a ->
+            if (heard == null && mediaSrc != null && a.optString("source") != mediaSrc) return@let
+            if (mediaCat != null && str(a, "category") != mediaCat) return@let
+            val text = if (words.isEmpty()) "" else (a.optString("title") + "\n" + a.optString("label")).lowercase()
+            if (words.all { it in text }) epShown.put(a)
         }
         epAdapter.notifyDataSetChanged()
+        mediaFound()
+    }
+
+    private fun mediaQ() = mediaBox.text?.toString().orEmpty().trim()
+
+    /** 在找東西：上面只留幾集符合；重畫整頁會收掉鍵盤，所以只改這兩塊 */
+    private fun mediaFound() {
+        val on = mediaQ().isNotEmpty()
+        epMore?.visibility = if (on) View.GONE else View.VISIBLE
+        epFound?.apply {
+            visibility = if (on) View.VISIBLE else View.GONE
+            text = if (epShown.length() == 0) "沒有符合的影音" else "${epShown.length()} 集"
+        }
     }
 
     /** 接上 PlayerService（第一次會把服務帶起來） */
@@ -5769,9 +5851,15 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         val head = epHead
         head.removeAllViews()
         head.addView(top)
+        if ((m?.optJSONArray("items")?.length() ?: 0) > 0) head.addView(searchField(mediaBox).apply {
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(8)) }
+        })
         mediaNote?.let { head.addView(say("media", it) { loadMedia() }) }
+        // 繼續播放、推薦、建議：在找東西時收起來，只留結果（mediaFind）
+        val more = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }.also { epMore = it }
+        head.addView(more)
         if (m != null && !m.isNull("resume")) m.optJSONArray("items")?.optJSONObject(m.optInt("resume"))?.let { a ->
-            head.addView(LinearLayout(this).apply {
+            more.addView(LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(10), dp(10), dp(8), dp(10))
                 background = ripple(CARD_R, round(CARD_R, tone("card")))
@@ -5788,10 +5876,10 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), dp(4), dp(16), dp(8)) })
         }
         val picks = m?.optJSONArray("picks") ?: JSONArray()
-        if (picks.length() > 0) head.addView(heading("選集員推薦"))
-        for (i in 0 until picks.length()) pickRow(picks.getJSONObject(i))?.let(head::addView)
+        if (picks.length() > 0) more.addView(heading("選集員推薦"))
+        for (i in 0 until picks.length()) pickRow(picks.getJSONObject(i))?.let(more::addView)
         val sug = m?.optJSONArray("suggest") ?: JSONArray()
-        if (sug.length() > 0) head.addView(LinearLayout(this).apply {
+        if (sug.length() > 0) more.addView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
@@ -5822,8 +5910,10 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 for (i in 0 until cats.length()) items += cats.optString(i) to cats.optString(i)
                 head.addView(chipRow(items, mediaCat ?: "") { k -> mediaCat = k.ifEmpty { null }; pickMedia(); render() })
             }
+            head.addView(text("", 13f, col(R.color.muted)).apply { setPadding(dp(16), dp(6), dp(16), dp(2)) }.also { epFound = it })
             head.addView(View(this), LinearLayout.LayoutParams(MATCH_PARENT, dp(6)))
         }
+        mediaFound()
         (epList.parent as? ViewGroup)?.removeView(epList)
         epList.setPadding(0, 0, 0, dp(16))
         return FrameLayout(this).apply { addView(epList) }

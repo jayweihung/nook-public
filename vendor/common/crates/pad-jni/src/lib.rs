@@ -57,11 +57,12 @@ fn now_ms() -> u64 {
     d.map_or(0, |d| d.as_millis() as u64)
 }
 
-/// 沒有這塊就開一塊新的，`id` 是新的那塊的；有了就照舊
+/// 沒有這塊就開一塊新的，`id` 是新的那塊的（UUID）；有了就照舊
 pub fn open(key: &str, id: &str) {
     let mut d = desk();
     d.sides.entry(key.into()).or_insert_with(|| Side {
-        pad: Pad::new(id, "p"),
+        // 每塊板的筆劃代號都不一樣，跟別台同步才不會撞
+        pad: Pad::new(id, &format!("p{}", id.split('-').next().unwrap_or(id))),
         carry: Carry::default(),
     });
 }
@@ -103,10 +104,12 @@ pub fn frozen(no: i64) -> Option<Frozen> {
 
 /// 出圖，幾十毫秒：背景叫。`same` 有值就是傳過的那張，不用再傳
 pub fn pack(no: i64) -> Option<Packed> {
-    let p = frozen(no)?.pack()?;
-    if let Some(c) = desk().cold.iter_mut().find(|c| c.no == no) {
-        c.board = Some(p.board.clone());
-    }
+    finish_pack(no, frozen(no)?.pack()?)
+}
+
+fn finish_pack(no: i64, p: Packed) -> Option<Packed> {
+    // 出圖不持鎖，回來時可能已經撤權、換人或換成同名新板。舊號碼一律失效。
+    desk().cold.iter_mut().find(|c| c.no == no)?.board = Some(p.board.clone());
     Some(p)
 }
 
@@ -150,6 +153,20 @@ pub fn wrote(w: &Wrote) -> bool {
         on |= s.carry.wrote(&mut s.pad, w);
     }
     on
+}
+
+/// 一塊一塊給 [`common_pad::link::Link`]：`name` 把這裡的 key 換成兩台一樣的名字
+pub fn each(name: impl Fn(&str) -> String, f: &mut dyn FnMut(&str, &mut Pad)) {
+    for (key, s) in &mut desk().sides {
+        f(&name(key), &mut s.pad);
+    }
+}
+
+/// 對端失去權限：只丟這塊同步板，包含復原紀錄和凍結中的那幾份。
+pub fn forget_board(key: &str) {
+    let mut d = desk();
+    d.sides.remove(key);
+    d.cold.retain(|c| c.key != key);
 }
 
 /// 登出、換帳號、金鑰失效：板子、她寫的、還沒送的都丟掉
@@ -235,6 +252,29 @@ mod tests {
         assert_eq!(pack(freeze("")).unwrap().same, None, "找不到了，要重傳");
     }
 
+    /// 兩塊板寫的字，筆劃代號不能一樣；登出後同一個對話重開的也是
+    #[test]
+    fn strokes_are_named_after_their_board() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut said = Vec::new();
+        for id in ["0a1b2c3d-0000", "9f8e7d6c-0000"] {
+            forget();
+            open("", id);
+            write("");
+            let mut link = common_pad::link::Link::default();
+            let mut boards = |f: &mut dyn FnMut(&str, &mut Pad)| each(|_| "natasha".into(), f);
+            link.take(r#"{"type":"peers","others":1}"#, &mut boards);
+            let hello = r#"{"type":"board","from":"z","n":1,"op":"hello"}"#;
+            link.take(hello, &mut boards);
+            link.beat(&mut boards);
+            let whole: Value = serde_json::from_str(&link.beat(&mut boards).unwrap()).unwrap();
+            assert_eq!(whole["id"], "natasha");
+            said.push(whole["strokes"][0]["id"].clone());
+        }
+        assert_ne!(said[0], said[1]);
+        forget();
+    }
+
     #[test]
     fn each_person_has_their_own_board() {
         let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -257,6 +297,45 @@ mod tests {
             {"kind": "circle", "x": 0.1, "y": 0.1, "w": 0.2, "h": 0.1}]}))
         .unwrap();
         assert!(wrote(&w));
+    }
+
+    #[test]
+    fn forget_board_drops_only_its_own_pending_ink() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        forget();
+        for key in ["", "math"] {
+            open(key, "board");
+            write(key);
+        }
+        let (shared, other) = (freeze(""), freeze("math"));
+        assert!(shared > 0 && other > 0);
+        forget_board("");
+        assert!(pad("", |_| ()).is_none() && frozen(shared).is_none());
+        assert!(pad("math", |p| !p.is_empty()).unwrap() && frozen(other).is_some());
+        open("", "new");
+        went(shared, 1, 70);
+        assert_eq!(freeze(""), 0);
+    }
+
+    #[test]
+    fn reconnect_revoke_while_packing() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        forget();
+        for key in ["", "math"] {
+            open(key, "old");
+            write(key);
+        }
+        let (no, other) = (freeze(""), freeze("math"));
+        let old = frozen(no).unwrap();
+        forget_board("");
+        open("", "new");
+        write("");
+        let new = freeze("");
+        assert!(finish_pack(no, old.pack().unwrap()).is_none());
+        assert!(board(no).is_none() && pack(other).is_some() && pack(new).is_some());
+        let late = frozen(new).unwrap();
+        forget();
+        assert!(finish_pack(new, late.pack().unwrap()).is_none());
     }
 
     /// 登出：板子、還沒送的、傳好了晚回來的都沒有

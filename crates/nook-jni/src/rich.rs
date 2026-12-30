@@ -317,6 +317,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_code_bracket_is_visible() {
+        use nook_core::typing::{first_visible, tidy};
+        for text in ["`[0,` 是開頭", "`[0, 1)` 是半開區間", "`[a](b)` 是原文"] {
+            let visible = tidy(text, first_visible(text));
+            assert_eq!(blocks(&visible, 0..0, &[])[0]["text"], "[");
+        }
+        assert_eq!(first_visible("[字]("), 0);
+    }
+
+    #[test]
     fn 講到的那句_位置照拿掉記號後的字() {
         // 「營收 T_c 」的下標記號拿掉後少字：標的位置要對準畫出來的字
         let t = "營收 T_{c} 很高。再來看成本。";
@@ -467,5 +477,287 @@ mod tests {
         assert_eq!(blocks("```py\nx =", 0..0, &[])[0]["code"], "x =");
         assert_eq!(blocks("", 0..0, &[]), json!([]));
         assert_eq!(blocks("一行\n兩行", 0..0, &[])[0]["text"], "一行\n兩行");
+    }
+    #[test]
+    fn nested_link_destination_is_shown_in_one_step() {
+        use nook_core::hand::{AskStatus, Hand, Phase};
+        let mut h = Hand::default();
+        h.open("k".into());
+        h.sent("k", 1, "問".into(), None);
+        for s in ["[說明](abc(def)", "[說明](abc(def)ghi)再看下一章"] {
+            h.status(
+                "k",
+                1,
+                AskStatus {
+                    phase: Phase::Writing,
+                    partial: Some(s.into()),
+                    ..Default::default()
+                },
+                10,
+            );
+            if s.ends_with("def)") {
+                assert!(h.asks[0].waiting());
+            }
+        }
+        let first = h.asks[0].words(10);
+        assert_eq!(first, "[說明](abc(def)ghi)");
+        assert_eq!(blocks(&first, 0..0, &[])[0]["text"], "說明");
+    }
+
+    #[test]
+    fn first_rendered_text_skips_empty_labels_and_ended_quotes() {
+        use nook_core::hand::{AskStatus, Hand, Phase};
+        let mut bad = vec![];
+        for (s, want) in [
+            ("[](/x)接下來要講的是區間", "接"),
+            ("[](/x) [](/y)**接**下來", "接"),
+            ("> ~~~rust\n[熱鍋](abc)再下菜", "熱鍋"),
+            ("> > ~~~rust\n> [熱鍋](abc)再下菜", "熱鍋"),
+        ] {
+            let mut h = Hand::default();
+            h.open("k".into());
+            h.sent("k", 1, "問".into(), None);
+            h.status(
+                "k",
+                1,
+                AskStatus {
+                    phase: Phase::Writing,
+                    partial: Some(s.into()),
+                    ..Default::default()
+                },
+                10,
+            );
+            let first = h.asks[0].words(10);
+            let b = blocks(&first, 0..0, &[]);
+            if !b
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["text"].as_str().is_some_and(|x| x.trim() == want))
+            {
+                bad.push((s, first, b));
+            }
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    #[test]
+    fn teacher_image_prefix_matches_complete_render() {
+        use nook_core::hand::{AskStatus, Hand, Phase};
+        for (s, first) in [
+            (r#"![圖](a "資料(來源")熱鍋"#, "圖"),
+            (r#"![](a "資料(來源")熱鍋"#, "熱"),
+            (r#"[圖](a "資料(來源")熱鍋"#, "圖"),
+            ("![](/x)\n\n---", "———"),
+            ("![](/x)\n\n    [提示]", "["),
+            ("![](/x)\n\n    ## 標題", "#"),
+            ("![](/x)\n\n    -n", "-"),
+            ("![](/x)\n\n    [熱鍋](url)", "["),
+        ] {
+            for phase in [Phase::Writing, Phase::Done] {
+                let mut h = Hand::default();
+                h.open("k".into());
+                h.sent("k", 1, "問".into(), None);
+                h.status(
+                    "k",
+                    1,
+                    AskStatus {
+                        phase,
+                        partial: (phase == Phase::Writing).then(|| s.into()),
+                        answer: (phase == Phase::Done).then(|| s.into()),
+                        ..Default::default()
+                    },
+                    10,
+                );
+                let render = |h: &Hand| blocks(&h.asks[0].words(10), 0..0, &[]);
+                let b = render(&h);
+                assert!(
+                    b[0]["text"] == first || b[0]["code"] == first,
+                    "{phase:?} {s} {b}"
+                );
+                for _ in 0..30 {
+                    h.step(50);
+                }
+                assert_eq!(render(&h), blocks(s, 0..0, &[]), "{phase:?} {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn teacher_images_follow_markdown_context() {
+        use nook_core::hand::{AskStatus, Hand, Phase};
+        for (s, kind, expected) in [
+            ("    ![](/x)", "code", "![](/x)"),
+            ("\t![](/x)", "code", "![](/x)"),
+            ("![](/x)\n\n    ![](/y)", "code", "![](/y)"),
+            ("![](a b)", "text", "![](a b)"),
+            ("> ![](/x)", "text", "（圖片沒有說明文字）"),
+            ("**![](/x)**", "text", "（圖片沒有說明文字）"),
+            ("# ![](/x)", "text", "（圖片沒有說明文字）"),
+            ("[![](/x)](/y)熱鍋", "text", "熱鍋"),
+        ] {
+            for phase in [Phase::Writing, Phase::Done] {
+                let mut h = Hand::default();
+                h.open("k".into());
+                h.sent("k", 1, "問".into(), None);
+                h.status(
+                    "k",
+                    1,
+                    AskStatus {
+                        phase,
+                        partial: (phase == Phase::Writing).then(|| s.into()),
+                        answer: (phase == Phase::Done).then(|| s.into()),
+                        ..Default::default()
+                    },
+                    10,
+                );
+                let a = &h.asks[0];
+                let waiting = phase == Phase::Writing && expected.starts_with('（');
+                assert_eq!(a.waiting(), waiting, "{s}");
+                if expected == "熱鍋" {
+                    assert_eq!(blocks(&a.words(10), 0..0, &[])[0]["text"], "熱");
+                }
+                for _ in 0..30 {
+                    h.step(50);
+                }
+                if !waiting {
+                    assert_eq!(
+                        blocks(&h.asks[0].words(1510), 0..0, &[])[0][kind],
+                        expected,
+                        "{s}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn teacher_only_empty_images() {
+        use nook_core::hand::{AskStatus, Hand, Phase};
+        let mut h = Hand::default();
+        h.open("k".into());
+        h.sent("k", 1, "問".into(), None);
+        for phase in [Phase::Writing, Phase::Done] {
+            let text = "![](/x) ![](https://example.org/(a))";
+            h.status(
+                "k",
+                1,
+                AskStatus {
+                    phase,
+                    partial: (phase == Phase::Writing).then(|| text.into()),
+                    answer: (phase == Phase::Done).then(|| text.into()),
+                    ..Default::default()
+                },
+                10,
+            );
+            for _ in 0..15 {
+                let a = &h.asks[0];
+                assert_eq!(a.waiting(), phase == Phase::Writing);
+                let b = blocks(&a.words(10), 0..0, &[]);
+                assert!(
+                    b[0]["text"].as_str().is_some_and(|s| !s.trim().is_empty())
+                        && !b.to_string().contains("http")
+                );
+                h.step(50);
+            }
+        }
+    }
+
+    #[test]
+    fn teacher_image_uses_alt_or_next_word() {
+        use nook_core::hand::{AskStatus, Hand, Phase};
+        for phase in [Phase::Writing, Phase::Done] {
+            for (s, first) in [
+                ("![](/x)熱鍋再下菜", "熱"),
+                ("![](https://b.com/y.png)熱鍋再下菜", "熱"),
+                ("![圖說](/x)熱鍋再下菜", "圖說"),
+                ("![](/x)![](/y)熱鍋", "熱"),
+                ("!好", "!"),
+                ("`![](/x)`", "!"),
+            ] {
+                let mut h = Hand::default();
+                h.open("k".into());
+                h.sent("k", 1, "問".into(), None);
+                for end in s.char_indices().map(|(i, _)| i).skip(1).chain([s.len()]) {
+                    let mut reply = AskStatus::default();
+                    if end == s.len() && phase == Phase::Done {
+                        reply.phase = Phase::Done;
+                        reply.answer = Some(s.into());
+                    } else {
+                        reply.phase = Phase::Writing;
+                        reply.partial = Some(s[..end].into());
+                    }
+                    h.status("k", 1, reply, 10);
+                    let a = &h.asks[0];
+                    if &s[..end] == "![](/x)" {
+                        assert!(a.waiting());
+                    }
+                    let b = blocks(&a.words(10), 0..0, &[]);
+                    assert!(!b.as_array().unwrap().is_empty(), "{s} {end}");
+                }
+                for tick in 0..15 {
+                    let a = &h.asks[0];
+                    let b = blocks(&a.words(10 + tick * 50), 0..0, &[]);
+                    assert!(
+                        !a.waiting() && b[0]["text"].as_str().is_some_and(|t| t.starts_with(first)),
+                        "{s} {tick} {b}"
+                    );
+                    h.step(50);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn teacher_first_rendered_block() {
+        use nook_core::hand::{AskStatus, Hand, Phase};
+        let mut blank = vec![];
+        for phase in [Phase::Writing, Phase::Done] {
+            for s in [
+                "> ~~~python\n> >>>\n> ~~~",
+                "> > ~~~python\n> > >>>\n> > ~~~",
+                "~~~python\n>>>\n~~~",
+                "> ~~~python\n接著說",
+                "> ~~~rust\n> let x = 1;\n> ~~~",
+                "> ```python\n> print(1)\n> ```",
+                "~~~rust\r\n# hello\r\n~~~",
+                "~~~rust\nlet x = 1;\n~~~",
+                "熱鍋",
+                "**熱鍋**",
+                "## 熱鍋",
+                "[0, 1] 是閉區間。",
+                "[鍋](abc)再下菜",
+                "```python\nprint(1)\n```",
+                "```\n[1, 2]\n```",
+                "`[0,` 是開頭",
+            ] {
+                let mut h = Hand::default();
+                h.open("k".into());
+                h.sent("k", 1, "問".into(), None);
+                let mut reply = AskStatus {
+                    phase,
+                    ..Default::default()
+                };
+                if phase == Phase::Writing {
+                    reply.partial = Some(s.into());
+                } else {
+                    reply.answer = Some(s.into());
+                }
+                h.status("k", 1, reply, 10);
+                let a = &h.asks[0];
+                let md = a.words(10);
+                let b = blocks(&md, 0..0, &[]);
+                if a.waiting()
+                    || !b.as_array().unwrap().iter().any(|v| {
+                        ["code", "text"]
+                            .iter()
+                            .any(|k| v[*k].as_str().is_some_and(|x| !x.trim().is_empty()))
+                    })
+                {
+                    blank.push((phase, s, a.waiting(), md, b));
+                }
+            }
+        }
+        assert!(blank.is_empty(), "{blank:?}");
     }
 }

@@ -689,6 +689,15 @@ pub const LISTENED_SINCE: &str = "從 2026/12/15 開始記錄，更早的沒有�
 /// 上面那天（年曆把更早的格子畫淡）
 pub const LISTENED_SINCE_DAY: &str = "2026-12-15";
 
+/// 統計頁給 Natasha 看的：近 30 天有聽的那幾天各幾分鐘（圖上沒有字，只收畫面的字會漏掉）
+pub fn listened_days(days: &[Listened]) -> Vec<String> {
+    days[days.len().saturating_sub(30)..]
+        .iter()
+        .filter(|d| d.seconds > 0)
+        .map(|d| format!("{} 聽了 {} 分鐘", d.day, d.seconds.div_ceil(60)))
+        .collect()
+}
+
 /// 統計頁上面那行：（哪一天, 多久）。day 是 None 或不在裡面就看今天（最後一筆）；一筆都沒有是 None
 pub fn listened_line(days: &[Listened], day: Option<&str>) -> Option<(String, String)> {
     let last = days.last()?;
@@ -1152,8 +1161,22 @@ pub fn clock(ms: i64) -> String {
     }
 }
 
-/// 來源按鈕：(source, 顯示名, 幾集)，多的在前、一樣多照 source 排（同網頁 buildSourceButtons；「全部」由畫面自己加）
-pub fn sources(list: &[Asset]) -> Vec<(String, String, usize)> {
+/// 來源按鈕裡「聽過」那顆的 source（後端的來源沒有冒號）
+pub const HEARD: &str = ":heard";
+
+/// 聽過的，最近聽的在前；只點開沒播的不算
+pub fn heard<'a>(list: &'a [Asset], played: &HashMap<String, Playback>) -> Vec<&'a Asset> {
+    let mut out: Vec<(&Asset, &Playback)> = (list.iter())
+        .filter_map(|a| Some((a, played.get(&a.video_id)?)))
+        .filter(|(_, p)| p.position_seconds > 0.)
+        .collect();
+    out.sort_by(|x, y| y.1.updated_at.cmp(&x.1.updated_at));
+    out.into_iter().map(|(a, _)| a).collect()
+}
+
+/// 來源按鈕：(source, 顯示名, 幾集)，聽過的在最前，再來多的在前、一樣多照 source 排
+/// （同網頁 buildSourceButtons；「全部」由畫面自己加）
+pub fn sources(list: &[Asset], played: &HashMap<String, Playback>) -> Vec<(String, String, usize)> {
     let mut by: Vec<(String, String, usize)> = Vec::new();
     for a in list {
         match by.iter_mut().find(|s| s.0 == a.source) {
@@ -1162,6 +1185,10 @@ pub fn sources(list: &[Asset]) -> Vec<(String, String, usize)> {
         }
     }
     by.sort_by(|x, y| y.2.cmp(&x.2).then_with(|| x.0.cmp(&y.0)));
+    let n = heard(list, played).len();
+    if n > 0 {
+        by.insert(0, (HEARD.into(), "聽過".into(), n));
+    }
     by
 }
 
@@ -1178,11 +1205,29 @@ pub fn categories(list: &[Asset], source: Option<&str>) -> Vec<String> {
     c
 }
 
-/// 照來源、分類篩（None 是全部）
-pub fn pick<'a>(list: &'a [Asset], source: Option<&str>, category: Option<&str>) -> Vec<&'a Asset> {
-    list.iter()
-        .filter(|a| source.is_none_or(|s| a.source == s))
+/// 照來源（或 [`HEARD`]）、分類（None 是全部）和搜尋的字篩：每個字都要在片名或來源名裡，不分大小寫
+pub fn pick<'a>(
+    list: &'a [Asset],
+    played: &HashMap<String, Playback>,
+    source: Option<&str>,
+    category: Option<&str>,
+    query: &str,
+) -> Vec<&'a Asset> {
+    let words: Vec<String> = (query.split_whitespace()).map(str::to_lowercase).collect();
+    let from = match source {
+        Some(HEARD) => heard(list, played),
+        s => (list.iter())
+            .filter(|a| s.is_none_or(|s| a.source == s))
+            .collect(),
+    };
+    from.into_iter()
         .filter(|a| category.is_none_or(|c| a.category.as_deref() == Some(c)))
+        .filter(|a| {
+            words.is_empty() || {
+                let text = format!("{}\n{}", a.title, a.source_label()).to_lowercase();
+                words.iter().all(|w| text.contains(w))
+            }
+        })
         .collect()
 }
 
@@ -1373,6 +1418,44 @@ mod tests {
         assert_eq!(fraction(&list[0], played.get("x")), Some(0.5));
         assert_eq!(fraction(&list[1], played.get("y")), None);
         assert_eq!(fraction(&list[0], None), None);
+        // 聽過的照最近聽的排；沒播過、點開沒播的不算；清單沒有的那集也不算
+        let ids = |v: Vec<&Asset>| v.iter().map(|a| a.video_id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(heard(&list, &played)), ["y", "x", "z"]);
+        let mut zero = played.clone();
+        zero.insert("x".into(), p(0., Some("2026-12-18T01:00:00")));
+        assert_eq!(ids(heard(&list, &zero)), ["y", "z"]);
+        assert_eq!(sources(&list, &played)[0], (HEARD.into(), "聽過".into(), 3));
+        assert_eq!(sources(&list, &HashMap::new()).len(), 1);
+        assert_eq!(
+            ids(pick(&list, &played, Some(HEARD), None, "")),
+            ["y", "x", "z"]
+        );
+        assert_eq!(ids(pick(&list, &played, Some(HEARD), None, "X")), ["x"]);
+    }
+
+    #[test]
+    fn 影音搜尋_每個字都要有_片名和來源都找() {
+        let of = |v: &str, title: &str, source: &str| -> Asset {
+            serde_json::from_value(serde_json::json!({
+                "id": 1, "video_id": v, "title": title, "source": source, "source_name": format!("{source} 節目"),
+            }))
+            .unwrap()
+        };
+        let list = [
+            of("a", "How to enjoy Winter", "bbc"),
+            of("b", "Winter sales fall", "voa"),
+            of("c", "聽懂天氣預報", "voa"),
+        ];
+        let find = |src: Option<&str>, q: &str| {
+            let got = pick(&list, &HashMap::new(), src, None, q);
+            got.iter().map(|a| a.video_id.clone()).collect::<String>()
+        };
+        assert_eq!(find(None, "  "), "abc");
+        assert_eq!(find(None, "winter"), "ab");
+        assert_eq!(find(None, "winter BBC"), "a");
+        assert_eq!(find(Some("voa"), "winter"), "b");
+        assert_eq!(find(None, "天氣"), "c");
+        assert_eq!(find(None, "沒有的字"), "");
     }
 
     #[test]
@@ -1604,6 +1687,11 @@ mod tests {
         assert_eq!(line(Some("2026-12-22")), s("12 月 22 日", "沒有聽"));
         assert_eq!(listened_line(&[], None), None);
         assert_eq!(listened_line(&[d("壞的", 1)], None), None);
+        let mut month: Vec<_> = (0..31).map(|_| d("2026-11-01", 0)).collect();
+        month[0].seconds = 600; // 第 31 天前的不算
+        month[30] = d("2026-12-01", 61);
+        assert_eq!(listened_days(&month), ["2026-12-01 聽了 2 分鐘"]);
+        assert!(listened_days(&[]).is_empty());
     }
 
     #[test]
@@ -1791,7 +1879,7 @@ mod tests {
             asset("5", "voa", Some("VOA"), Some("news")),
         ];
         assert_eq!(
-            sources(&l),
+            sources(&l, &HashMap::new()),
             vec![
                 ("voa".into(), "VOA".into(), 3),
                 ("bbc".into(), "bbc".into(), 1),
@@ -1801,9 +1889,15 @@ mod tests {
         assert_eq!(categories(&l, None), Vec::<String>::new());
         assert_eq!(categories(&l, Some("voa")), vec!["easy", "news"]);
         let ids = |v: Vec<&Asset>| v.iter().map(|a| a.video_id.clone()).collect::<Vec<_>>();
-        assert_eq!(ids(pick(&l, None, None)).len(), 5);
-        assert_eq!(ids(pick(&l, Some("voa"), None)), vec!["1", "3", "5"]);
-        assert_eq!(ids(pick(&l, Some("voa"), Some("news"))), vec!["1", "5"]);
+        assert_eq!(ids(pick(&l, &HashMap::new(), None, None, "")).len(), 5);
+        assert_eq!(
+            ids(pick(&l, &HashMap::new(), Some("voa"), None, "")),
+            vec!["1", "3", "5"]
+        );
+        assert_eq!(
+            ids(pick(&l, &HashMap::new(), Some("voa"), Some("news"), "")),
+            vec!["1", "5"]
+        );
     }
 
     #[test]

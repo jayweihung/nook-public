@@ -59,6 +59,7 @@ fn open(path: &str, w: i32, h: i32) -> Value {
                     // 檔名就是人物 id（tutor.math.vrm）：個性照它
                     let id = std::path::Path::new(path).file_stem();
                     a.set_persona(&id.unwrap_or_default().to_string_lossy());
+                    a.high_point = true;
                     a
                 }
                 Err(e) => return fail(format!("模型讀不進來：{e}")),
@@ -172,6 +173,18 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_avatarOpen<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_atFigure<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    words: JString<'l>,
+) -> jboolean {
+    guard(&mut env, JNI_FALSE, |env| {
+        let words = string(env, &words)?;
+        Ok(jboolean::from(nook_core::lesson::at_figure(&words)))
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_avatarDraw<'l>(
     mut env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -181,6 +194,7 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_avatarDraw<'l>(
     words: JString<'l>,
     silent: jfloat,
     left: jboolean,
+    pointing: jboolean,
     out: JByteBuffer<'l>,
 ) -> jboolean {
     guard(&mut env, JNI_FALSE, |env| {
@@ -196,7 +210,7 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_avatarDraw<'l>(
             level,
             words,
             look_at: (left != JNI_FALSE).then_some(Side::Left),
-            pointing: false,
+            pointing: pointing != JNI_FALSE,
         };
         let ptr = env.get_direct_buffer_address(&out)?;
         let len = env.get_direct_buffer_capacity(&out)?;

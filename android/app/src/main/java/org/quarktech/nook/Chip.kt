@@ -386,7 +386,11 @@ internal class Chip(private val act: NookActivity) {
         else act.chip(label, false) { act.toast(s.optString("label") + "：" + s.optString("why")) }.apply {
             alpha = 0.45f; contentDescription = label + "，" + s.optString("why")
         }
-    } + more, x0)
+    } + more, x0).apply {
+        // 選的那頁在後面（自己寫、動手題）：換頁重畫後還看得到自己在哪
+        val row = getChildAt(0) as ViewGroup
+        post { (0 until row.childCount).map(row::getChildAt).firstOrNull { it.isSelected }?.let { scrollTo(it.left - (width - it.width) / 2, 0) } }
+    }
 
     private fun open(id: String, file: Int) = open(0, note = if (file == CIRCUIT) SCH_NOTE else OPEN_NOTE) { NativeNook.chipOpen(id, file) }
 

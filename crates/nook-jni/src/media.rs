@@ -63,8 +63,8 @@ fn dur(ms: i64) -> Option<f64> {
 /// 清單：`{"items":[{"id","title","sub","frac","source","category","date",
 /// "badge":wiki 徽章|null,"step":排隊、整理中做到哪那句|null,"page":整理好的 wiki 頁|null,"web":原網頁|null,"can":能不能排進 wiki,
 /// "label":來源名,"dur":長度 m:ss|null,"thumb":封面網址|null（交給 [`thumb`] 拿；同一張出現 3 次以上的預設圖不給，同網頁）}],"resume":第幾筆|null,
-/// "busy":有集在整理中（畫面隔一陣子重拿）,"suggest":[{"id","name"}] 選集員挑的,"picks":[{"i":第幾筆,"reason","page":wiki 頁|null}] 選集員推薦的,"sources":[{"key","label","n"}],"cats":{來源:[分類]}}`（sub 是「來源 · 長度 · 聽到 x%」，date 是 MM/DD；
-/// sources、cats 是 nook_core::media::sources／categories，篩選只比 source、category 相等，同 media::pick）
+/// "busy":有集在整理中（畫面隔一陣子重拿）,"suggest":[{"id","name"}] 選集員挑的,"picks":[{"i":第幾筆,"reason","page":wiki 頁|null}] 選集員推薦的,"sources":[{"key","label","n"}],"heard":[聽過的是第幾筆，最近的在前],"cats":{來源:[分類]}}`（sub 是「來源 · 長度 · 聽到 x%」，date 是 MM/DD；
+/// sources、cats 是 nook_core::media::sources／categories，畫面照 media::pick 篩；key 是 media::HEARD 時看 heard）
 pub fn list() -> Value {
     match api() {
         Ok(a) => list_of(&a),
@@ -95,7 +95,10 @@ pub(crate) fn list_of(api: &Client) -> Value {
     let picks = picks.unwrap_or_default();
     let resume = media::last_played(&all, &played).map(|a| a.video_id.clone());
     let resume = resume.and_then(|v| all.iter().position(|a| a.video_id == v));
-    let sources = media::sources(&all);
+    let sources = media::sources(&all, &played);
+    let heard: Vec<usize> = (media::heard(&all, &played).iter())
+        .filter_map(|h| all.iter().position(|a| a.video_id == h.video_id))
+        .collect();
     let cats: serde_json::Map<String, Value> = sources
         .iter()
         .map(|(k, _, _)| (k.clone(), json!(media::categories(&all, Some(k)))))
@@ -107,6 +110,7 @@ pub(crate) fn list_of(api: &Client) -> Value {
         "suggest": suggest.iter().map(|s| json!({ "id": s.id, "name": s.name })).collect::<Vec<_>>(),
         "picks": picked(&all, &picks),
         "sources": sources.iter().map(|(k, l, n)| json!({ "key": k, "label": l, "n": n })).collect::<Vec<_>>(),
+        "heard": heard,
         "cats": cats,
     })
 }
@@ -717,7 +721,8 @@ fn daily() -> Value {
         let (label, time) = nook_core::media::listened_line(&days, Some(&d.day))?;
         Some(json!({ "day": d.day, "seconds": d.seconds, "label": label, "time": time }))
     });
-    json!({ "days": rows.collect::<Vec<_>>(), "since": nook_core::media::LISTENED_SINCE })
+    json!({ "days": rows.collect::<Vec<_>>(), "since": nook_core::media::LISTENED_SINCE,
+        "seen": nook_core::media::listened_days(&days) })
 }
 
 /// 統計的圖（nook-draw 的長條、年曆）：`days` 是 [`daily`] 回的那串；`year` 是年曆，不是就是近 30 天長條
@@ -754,7 +759,8 @@ impl Chart {
         if self.year {
             self.heat.prims(w, h, c, Some(picked))
         } else {
-            self.bars.prims(w, h, c, Some(picked))
+            self.bars
+                .prims_since(w, h, c, Some(picked), self.heat.since.as_deref())
         }
     }
 

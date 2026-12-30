@@ -231,6 +231,9 @@ pub struct Media {
     /// 選的來源、分類（None 是全部）
     source: Option<String>,
     category: Option<String>,
+    /// 搜尋框和裡面的字
+    find: Option<(Entity<InputState>, Subscription)>,
+    query: String,
     /// 清單區的寬（量到才知道一排放幾張）
     width: Rc<Cell<f32>>,
     /// 播放器進度條畫在哪（點的位置換成時間）
@@ -270,12 +273,14 @@ impl Media {
         marks.filter_map(|m| Some((-m.reply?, m.figure.as_ref()?)))
     }
 
-    /// 照來源、分類篩過的
+    /// 照來源、分類、搜尋的字篩過的
     fn shown(&self) -> Vec<&Asset> {
         media::pick(
             self.list.as_deref().unwrap_or_default(),
+            &self.played,
             self.source.as_deref(),
             self.category.as_deref(),
+            &self.query,
         )
     }
 }
@@ -1150,6 +1155,8 @@ impl Root {
         m.loading = false;
         m.source = None;
         m.category = None;
+        m.find = None;
+        m.query.clear();
         m.thumbs.clear();
         m.thumb_asked.clear();
         m.suggest.clear();
@@ -1641,6 +1648,54 @@ impl Root {
         self.play_from(ms);
     }
 
+    /// 標題列右邊：搜尋框、播客來源、整理名單、重新整理
+    pub(crate) fn media_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let m = &mut self.media;
+        let (q, _) = m.find.get_or_insert_with(|| {
+            let q = cx.new(|cx| InputState::new(window, cx).placeholder("找片名或來源"));
+            let sub = cx.subscribe(&q, |r, q, ev: &InputEvent, cx| {
+                if let InputEvent::Change = ev {
+                    r.media.query = q.read(cx).value().to_string();
+                    r.media.grid = None; // 結果從最上面看
+                    cx.notify();
+                }
+            });
+            (q, sub)
+        });
+        let some = m.list.as_ref().is_some_and(|l| !l.is_empty());
+        let mut bar = Vec::new();
+        if some {
+            bar.push(crate::shelf::search_box(q));
+        }
+        bar.push(Self::podcasts_button(cx).into_any_element());
+        bar.push(crate::wiki_queue::button(true, cx).into_any_element());
+        bar.push(
+            Button::new("media-refresh")
+                .ghost()
+                .small()
+                .icon(IconName::RefreshCw)
+                .tooltip("重新整理")
+                .accessibility_label("重新整理")
+                .on_click(cx.listener(|r, _, _, cx| r.load_media(cx)))
+                .into_any_element(),
+        );
+        bar
+    }
+
+    pub(crate) fn podcasts_button(cx: &mut Context<Self>) -> Button {
+        Button::new("media-podcasts")
+            .ghost()
+            .small()
+            .icon(Lucide::Rss)
+            .tooltip("播客來源")
+            .accessibility_label("播客來源")
+            .on_click(cx.listener(|r, _, _, cx| r.open_podcasts(cx)))
+    }
+
     /// 畫之前要 window 才能做的：建聽寫的輸入框、清掉它（main.rs 的 render 叫）
     pub(crate) fn media_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.study_prepare(window, cx);
@@ -1813,16 +1868,20 @@ impl Root {
 
     /// 格線上面那幾塊：繼續播放、選集員、來源和分類；清單還沒有、拿不到也放這裡
     fn episodes_top(&mut self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        // 在找東西時只留結果：繼續播放、推薦、建議先收起來
+        let finding = !self.media.query.trim().is_empty();
         let resume = media::last_played(
             self.media.list.as_deref().unwrap_or_default(),
             &self.media.played,
         )
+        .filter(|_| !finding)
         .cloned();
         if let Some(a) = &resume {
             self.want_covers(std::slice::from_ref(a), cx);
         }
         // 清單裡已經沒有的那集開不了，不放
         let picks: Vec<(Asset, Item<Pick>)> = (self.media.picks.iter())
+            .filter(|_| !finding)
             .filter_map(|p| {
                 let mut l = self.media.list.iter().flatten();
                 Some((
@@ -1838,8 +1897,15 @@ impl Root {
         let all = m.list.as_deref().unwrap_or_default();
         let chip = |id: SharedString, label: String, on: bool| ui::chip(id, label, on, t);
         let row = || div().flex().flex_wrap().items_center().gap(px(4.));
+        let left = || {
+            div()
+                .pl(px(8.))
+                .text_size(tx(12.))
+                .text_color(rgb(t.muted))
+                .child(format!("{} 集", m.shown().len()))
+        };
         // 只有一個來源就沒得挑，整排不畫
-        let sources = media::sources(all);
+        let sources = media::sources(all, &m.played);
         let source_row = (sources.len() > 1 || m.source.is_some()).then(|| {
             row()
                 .child(
@@ -1864,6 +1930,7 @@ impl Root {
                         }),
                     )
                 }))
+                .children((finding && !m.shown().is_empty()).then(left))
         });
         let cats = media::categories(all, m.source.as_deref());
         let cat_row = (!cats.is_empty()).then(|| {
@@ -1885,14 +1952,8 @@ impl Root {
                         },
                     ))
                 }))
-                // 分類鈕上沒有數字，選了才說剩幾集
-                .children(m.category.as_ref().map(|_| {
-                    div()
-                        .pl(px(8.))
-                        .text_size(tx(12.))
-                        .text_color(rgb(t.muted))
-                        .child(format!("{} 集", m.shown().len()))
-                }))
+                // 分類鈕上沒有數字，選了才說剩幾集（在找東西時寫在來源那排）
+                .children(m.category.as_ref().filter(|_| !finding).map(|_| left()))
         });
         let retry = |cx: &mut Context<Self>| {
             Button::new("media-retry")
@@ -1926,6 +1987,27 @@ impl Root {
                 )
                 .into_any_element(),
             )
+        } else if m.shown().is_empty() {
+            Some(
+                ui::empty(Lucide::ListFilter, "沒有符合的影音", None, t)
+                    .child(
+                        Button::new("media-clear")
+                            .secondary()
+                            .small()
+                            .label("清除篩選")
+                            .on_click(cx.listener(|r, _, window, cx| {
+                                r.media.source = None;
+                                r.media.category = None;
+                                if let Some((q, _)) = &r.media.find {
+                                    let q = q.clone();
+                                    q.update(cx, |q, cx| q.set_value("", window, cx));
+                                }
+                                r.media.query.clear();
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            )
         } else {
             None
         };
@@ -1952,7 +2034,7 @@ impl Root {
             .children(self.old_line("media", t, cx, Self::load_media))
             .children(resume.map(|a| self.resume_card(a, t, cx)))
             .children(self.picks_view(picks, t, cx))
-            .children(self.suggest_view(t, cx))
+            .children((!finding).then(|| self.suggest_view(t, cx)).flatten())
             .children(filters)
             .children(body)
             .into_any_element()

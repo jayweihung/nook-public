@@ -366,6 +366,8 @@ struct Root {
     reading: Option<Reading>,
     /// 瀏覽器登入中（不重開第二個）
     signing_in: bool,
+    /// 在等他按同意的那頁網址：瀏覽器那頁關掉了，再按一次登入就重開同一頁
+    sign_page: Option<String>,
     _inbox: Task<()>,
     natasha_open: bool,
     /// 這次開著 App 按過「結束」：打字、打開她那欄不再自己開始聽，要他按了才聽（Natasha 和老師同一個；登出就清掉）
@@ -629,6 +631,7 @@ impl Root {
             typing: false,
             ears: None,
             signing_in: false,
+            sign_page: None,
             _inbox,
             web,
             page_wait: None,
@@ -892,6 +895,15 @@ impl Root {
         }
     }
 
+    /// 登入那顆鈕的字：在等他按同意時，再按是重開那一頁
+    fn sign_label(&self, usual: &'static str) -> &'static str {
+        if self.sign_page.is_some() {
+            "再開一次登入頁"
+        } else {
+            usual
+        }
+    }
+
     fn sign_in_failed(&mut self, e: &str) {
         self.sign_in_note(if self.api.is_some() {
             format!("沒有重新連結：{e}。照用現在的連結").into()
@@ -903,6 +915,9 @@ impl Root {
     /// 開瀏覽器登入，背景等回呼、換金鑰；拿到就載書架。已經登入時是重新連結：拿到新金鑰才換，取消或失敗照用現在的
     fn sign_in(&mut self, cx: &mut Context<Self>) {
         if self.signing_in {
+            if let Some(url) = &self.sign_page {
+                login::open_page(url, cx);
+            }
             return;
         }
         let (p, l, url) = match login::start() {
@@ -914,6 +929,7 @@ impl Root {
             }
         };
         login::open_page(&url, cx);
+        self.sign_page = Some(url);
         self.signing_in = true;
         self.sign_in_note("在瀏覽器按同意，完成後會回到這裡…".into());
         cx.notify();
@@ -924,6 +940,7 @@ impl Root {
                 .await;
             let _ = this.update(cx, |r, cx| {
                 r.signing_in = false;
+                r.sign_page = None;
                 match got {
                     Ok(key) => r.signed_in(key, cx),
                     Err(e) => r.sign_in_failed(&e),
@@ -937,7 +954,7 @@ impl Root {
     /// 拿到新金鑰（已存進系統保管）。還連著舊的就先收掉畫面、撤舊金鑰、清本機，都做完才換上新的：
     /// 可能換了帳號，舊帳號的書和紀錄不留；邊清邊下載會把新下載的也清掉
     fn signed_in(&mut self, key: Token, cx: &mut Context<Self>) {
-        let Some(old) = self.leave(cx) else {
+        let Some((old, line)) = self.leave(cx) else {
             self.use_key(key, cx);
             return;
         };
@@ -946,7 +963,10 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let got = cx
                 .background_executor()
-                .spawn(async move { login::retire(&old) })
+                .spawn(async move {
+                    let _until_revoked = line;
+                    login::retire(&old)
+                })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 r.signing_in = false;
@@ -1619,14 +1639,18 @@ impl Root {
     }
 
     /// 登出、換金鑰共用：先送還沒存的位置，收掉這個帳號的畫面，交回原本的金鑰（沒登入是 None）
-    fn leave(&mut self, cx: &mut Context<Self>) -> Option<Arc<Client>> {
+    fn leave(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(Arc<Client>, Option<nook_core::ink_sync::Line>)> {
         self.flush_progress(cx);
         // 影片的位置先排進待送（金鑰還在才送得出去），頁面跟著 hot 一起丟掉
         self.close_video(cx);
         self.stop_player(cx);
         let api = self.api.take()?;
+        let line = self.ink_logout();
         self.drop_account();
-        Some(api)
+        Some((api, line))
     }
 
     /// 收掉這個帳號的畫面和資料（登出、換金鑰、金鑰過期都走這裡，換帳號才不會看到上一個的）
@@ -1662,13 +1686,18 @@ impl Root {
 
     /// 登出：畫面回登入，背景撤金鑰、清本機
     fn sign_out(&mut self, cx: &mut Context<Self>) {
-        let Some(api) = self.leave(cx) else { return };
+        let Some((api, line)) = self.leave(cx) else {
+            return;
+        };
         self.shelf = Shelf::NoLogin(Some("登出中…".into()));
         cx.notify();
         cx.spawn(async move |this, cx| {
             let got = cx
                 .background_executor()
-                .spawn(async move { login::sign_out(&api) })
+                .spawn(async move {
+                    let _until_revoked = line;
+                    login::sign_out(&api)
+                })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 if r.api.is_none() {
@@ -2077,7 +2106,7 @@ impl Root {
                 Button::new("sign-in")
                     .primary()
                     .mt(px(12.))
-                    .label("用 QuarkTech 帳號登入")
+                    .label(self.sign_label("用 QuarkTech 帳號登入"))
                     .on_click(cx.listener(|r, _, _, cx| r.sign_in(cx))),
             )
             .children(note.map(|n| {
@@ -2372,6 +2401,7 @@ impl Render for Root {
             self.hot_input(window, cx);
         }
         let full = self.media_full() || self.read_full(window);
+        self.ink_prepare(full);
         let in_wiki = self.section == Section::Wiki;
         self.local_moved(window, cx);
         let wiki_bar = (in_wiki && self.api.is_some() && !self.wiki_local())
@@ -2386,6 +2416,8 @@ impl Render for Root {
             && self.reading.is_none()
             && matches!(self.shelf, Shelf::Ready(ref b) if !b.is_empty()))
         .then(|| self.shelf_bar(window, cx));
+        let media_bar = (in_media && self.api.is_some() && self.on_episodes())
+            .then(|| self.media_bar(window, cx));
         let mine_bar = (in_library && self.reading.is_none())
             .then(|| self.mine_bar(window, cx))
             .flatten();
@@ -2710,26 +2742,9 @@ impl Render for Root {
                         .when(in_media && self.api.is_some(), |d| {
                             d.w_full()
                                 .child(self.study_tabs(t, cx))
-                                .child(div().flex_1())
-                                .child(
-                                    Button::new("media-podcasts")
-                                        .ghost()
-                                        .small()
-                                        .icon(Lucide::Rss)
-                                        .tooltip("播客來源")
-                                        .accessibility_label("播客來源")
-                                        .on_click(cx.listener(|r, _, _, cx| r.open_podcasts(cx))),
-                                )
-                                .children(self.on_episodes().then(|| wiki_queue::button(true, cx)))
-                                .children(self.on_episodes().then(|| {
-                                    Button::new("media-refresh")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::RefreshCw)
-                                        .tooltip("重新整理")
-                                        .accessibility_label("重新整理")
-                                        .on_click(cx.listener(|r, _, _, cx| r.load_media(cx)))
-                                }))
+                                .when(!self.on_episodes(), |d| {
+                                    d.child(div().flex_1()).child(Self::podcasts_button(cx))
+                                })
                         })
                         .when(in_library, |d| {
                             let mine = self.mine.is_some();
@@ -2793,14 +2808,17 @@ impl Render for Root {
                             )
                         })
                         // 開著 Natasha、視窗窄時放不下：搜尋框那組換到下一行，不要把框壓扁
-                        .when_some(shelf_bar.or(catalog_bar).or(mine_bar), |d, bar| {
-                            // 包成一組：不然只有最後一兩顆鈕自己掉下去
-                            d.w_full().flex_wrap().child(
-                                (div().flex_grow(1.).flex().items_center().justify_end())
-                                    .gap(px(8.))
-                                    .children(bar),
-                            )
-                        }),
+                        .when_some(
+                            shelf_bar.or(catalog_bar).or(mine_bar).or(media_bar),
+                            |d, bar| {
+                                // 包成一組：不然只有最後一兩顆鈕自己掉下去
+                                d.w_full().flex_wrap().child(
+                                    (div().flex_grow(1.).flex().items_center().justify_end())
+                                        .gap(px(8.))
+                                        .children(bar),
+                                )
+                            },
+                        ),
                 ),
             })
             // 下載中、打不開：寫在頁面中間，不要只有標題旁一行小字、下面整頁空白
@@ -2960,17 +2978,12 @@ impl Render for Root {
                         }
                     })
                     .when(lay == Layout::Narrow && self.drawer_open, |d| {
-                        d.child(
-                            div()
-                                .id("drawer-scrim")
-                                .absolute()
-                                .inset_0()
-                                .bg(gpui_kit::black().opacity(0.3))
-                                .on_click(cx.listener(|r, _, _, cx| {
-                                    r.drawer_open = false;
-                                    cx.notify();
-                                })),
-                        )
+                        d.child(crate::ui::scrim("drawer-scrim").on_click(cx.listener(
+                            |r, _, _, cx| {
+                                r.drawer_open = false;
+                                cx.notify();
+                            },
+                        )))
                         .child(overlay(div()).left_0().child(self.sidebar(t, false, cx)))
                     })
                     .children(self.split_watch(cx))

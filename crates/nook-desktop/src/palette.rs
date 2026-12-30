@@ -473,11 +473,7 @@ impl Root {
             );
 
         Some(
-            div()
-                .id("palette-scrim")
-                .absolute()
-                .inset_0()
-                .bg(gpui_kit::black().opacity(0.3))
+            crate::ui::scrim("palette-scrim")
                 .on_click(cx.listener(|r, _, window, cx| r.palette_close(window, cx)))
                 .child(panel)
                 .into_any_element(),

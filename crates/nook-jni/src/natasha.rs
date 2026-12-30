@@ -125,12 +125,112 @@ pub fn drop_cards() {
 
 /// 登出、換人：切句和念到一半的都丟掉，一直聊也結束，草稿清掉
 pub fn forget() {
+    stop_board_sync();
     drop_cards();
     crate::thread::forget();
     crate::chat::over();
     nook_core::chat::forget();
     common_pad_jni::forget();
     hush();
+}
+
+/// 只有按鈕能開始。畫面定時呼叫只讀現有連線，登出後晚到的呼叫不能把它再打開。
+static BOARD_SYNC: Mutex<Option<(String, nook_core::ink_sync::Sharing)>> = Mutex::new(None);
+
+// 畫面先清板並停止傳送，背景 sign_out 取走連線，撤銷完成或失敗才關。
+static LOGOUT_LINE: Mutex<Option<nook_core::ink_sync::Line>> = Mutex::new(None);
+
+fn begin_board_logout() {
+    let sync = lock(&BOARD_SYNC).take();
+    if let Some((_, share)) = sync {
+        *lock(&LOGOUT_LINE) = share.into_logout();
+    }
+    common_pad_jni::forget();
+}
+
+pub(crate) fn logout_line() -> Option<nook_core::ink_sync::Line> {
+    begin_board_logout();
+    lock(&LOGOUT_LINE).take()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_beginBoardLogout(
+    mut env: JNIEnv,
+    _: JClass,
+) {
+    guard(&mut env, (), |_| {
+        begin_board_logout();
+        Ok(())
+    })
+}
+
+pub(crate) fn stop_board_sync() {
+    *lock(&BOARD_SYNC) = None;
+}
+
+fn board_sync(key: Option<String>, start: bool) -> Option<String> {
+    let mut current = lock(&BOARD_SYNC);
+    if key.is_none() || start {
+        if let Some((old, share)) = current.take() {
+            if let Err(scope) = share.stop() {
+                return board_revoked(&old, scope);
+            }
+        }
+    }
+    let key = key?;
+    if start {
+        let tutor = if key.is_empty() {
+            ""
+        } else {
+            key.strip_prefix("tutor:").filter(|s| !s.is_empty())?
+        };
+        let share = nook_core::ink_sync::Sharing::new(api().ok()?, tutor)?;
+        *current = Some((key.clone(), share));
+    }
+    let (_, share) = current.as_mut().filter(|(k, _)| *k == key)?;
+    match common_pad_jni::pad(&key, |p| share.tick(p)) {
+        Some(Ok(changed)) => text(
+            json!({"label":share.label(), "changed":changed, "ms":nook_core::ink_sync::BEAT.as_millis()}),
+        ),
+        Some(Err(scope)) => {
+            *current = None;
+            board_revoked(&key, scope)
+        }
+        None => {
+            let (old, share) = current.take()?;
+            board_revoked(&old, share.stop().err()?)
+        }
+    }
+}
+
+fn board_revoked(key: &str, scope: nook_core::ink_sync::Revoked) -> Option<String> {
+    use nook_core::ink_sync::Revoked;
+    match scope {
+        Revoked::Board => {
+            common_pad_jni::forget_board(key);
+            if let Some(tutor) = key.strip_prefix("tutor:") {
+                crate::lesson::forget_pending_ink(Some(tutor));
+            }
+            text(json!({"peerRevoked":true,"key":key}))
+        }
+        Revoked::Account => {
+            common_pad_jni::forget();
+            crate::lesson::forget_pending_ink(None);
+            text(json!({"revoked":true}))
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_boardSync<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    key: JString<'l>,
+    start: jboolean,
+) -> jstring {
+    call(env, |env| {
+        Ok(board_sync(opt_string(env, &key)?, start != 0))
+    })
 }
 
 /// 切句和念到一半的都丟掉
@@ -462,7 +562,7 @@ pub fn around(topic: &str, id: i64) -> Value {
 }
 
 /// 說一句：`{"job":…|null}`（null：她現在排不進去，下次醒來才回）。pictures 是 [`send_picture`] 拿到的 id；
-/// spoken：用講的、等著聽，她先回一句短的；ink：帶著哪一份手寫板（[`send_ink`] 傳過、圖是 pictures 最後一張），沒帶是 0
+/// spoken：用講的、等著聽，她先回一句短的。ink 是待送的手寫板編號，沒帶是 0。
 pub fn say(text: &str, here: &str, pictures: &[i64], spoken: bool, ink: i64) -> Value {
     let text = text.trim();
     if text.is_empty() {
@@ -470,14 +570,18 @@ pub fn say(text: &str, here: &str, pictures: &[i64], spoken: bool, ink: i64) -> 
     }
     let here: Value = serde_json::from_str(here).unwrap_or(Value::Null);
     *speech() = None;
-    let mut seen = seeing(&here);
-    seen.board = common_pad_jni::board(ink);
+    let seen = seeing(&here);
     // 選的字只跟著下一句送一次（審查 1d2dd8c）
     if let Some(b) = open().as_mut() {
         b.selection = None;
     }
-    match api().and_then(|a| a.say(text, seen, pictures, spoken)) {
-        Ok(s) => json!({ "job": s.job }),
+    let sent = api().and_then(|a| {
+        let current = upload_ink(&a, ink)?;
+        let said = a.say(text, seen, pictures, spoken, &current)?;
+        Ok(json!({"job":said.job, "inkId":current().map(|(id,_)| id)}))
+    });
+    match sent {
+        Ok(reply) => reply,
         Err(e) => {
             if nook_core::picture::board_lost(&e) {
                 common_pad_jni::lost(ink);
@@ -495,26 +599,33 @@ pub fn send_picture(bytes: &[u8]) -> Value {
     }
 }
 
-/// 上傳手寫板的第 no 份（#1300，會連網）：`{"id"}` 或 `{"error"}`；傳過的直接回那張
-pub fn send_ink(no: i64) -> Value {
-    // 先拿連線再出圖：中間登出、換人的話板子已經清掉，不會用新的帳號送
-    let sent = api().and_then(|a| {
-        let Some(p) = common_pad_jni::pack(no) else {
-            return Ok(None);
-        };
-        let id = a.send_board(&p)?;
-        common_pad_jni::went(no, p.revision, id);
-        Ok(Some(id))
-    });
-    match sent {
-        Ok(Some(id)) => json!({ "id": id }),
-        Ok(None) => fail(INK_GONE),
-        Err(e) => api_err(e),
-    }
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BEFORE_INK_UPLOAD: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
-/// 那份手寫板清掉了（登出過、排太久）
-const INK_GONE: &str = "手寫板的圖沒了，再問一次";
+/// Natasha 和老師共用。出圖後和上傳後都只認原編號，清板後即使同名重開也不沿用舊圖號。
+pub(crate) fn upload_ink(
+    a: &Client,
+    no: i64,
+) -> nook_core::api::Result<impl Fn() -> Option<(i64, Value)>> {
+    let p = (no > 0).then(|| common_pad_jni::pack(no)).flatten();
+    #[cfg(test)]
+    if let Some(f) = BEFORE_INK_UPLOAD.take() {
+        f();
+    }
+    let id = if let Some(p) = p.filter(|_| common_pad_jni::board(no).is_some()) {
+        let id = a.send_board(&p)?;
+        common_pad_jni::went(no, p.revision, id);
+        Some(id)
+    } else {
+        None
+    };
+    if !api().is_ok_and(|current| current.same_login(a)) {
+        return Err(ApiError::Unauthorized);
+    }
+    Ok(move || Some((id?, common_pad_jni::board(no)?)))
+}
 
 fn live_view(l: &Live, say: Value) -> Value {
     let (doing, held) = l.busy();
@@ -876,15 +987,6 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaSendPicture<'l>
     })
 }
 
-#[no_mangle]
-pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaSendInk<'l>(
-    env: JNIEnv<'l>,
-    _: JClass<'l>,
-    no: jlong,
-) -> jstring {
-    call(env, |_| Ok(text(send_ink(no))))
-}
-
 /// 附過的圖：過期清掉的回空的陣列，這次拿不到回 null（下次再拿）
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaPicture<'l>(
@@ -1137,6 +1239,106 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_avatarForget<'l>(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn board_sync_stop_before_tick() {
+        let _g = crate::test_global();
+        for code in [4401, 4410, 1012] {
+            let (site, server) = nook_core::ink_sync::closing_board(code, false);
+            crate::set_token(&site, Some("fixture".into())).unwrap();
+            let frozen = ["", "tutor:math"].map(|key| {
+                common_pad_jni::open(key, "aaaa-0000");
+                common_pad_jni::pad(key, |p| {
+                    p.down(10., 10., 0, 400., common_pad::Tool::Pen);
+                    p.up();
+                })
+                .unwrap();
+                common_pad_jni::freeze(key)
+            });
+            board_sync(Some("".into()), true).unwrap();
+            server.join().unwrap();
+            lock(&BOARD_SYNC).as_ref().unwrap().1.wait_for_board_close();
+            let reply = board_sync(None, false);
+            for ((key, keep), id) in [("", code == 1012), ("tutor:math", code != 4401)]
+                .into_iter()
+                .zip(frozen)
+            {
+                assert_eq!(
+                    common_pad_jni::pad(key, |p| !p.is_empty()),
+                    keep.then_some(true)
+                );
+                assert_eq!(common_pad_jni::frozen(id).is_some(), keep);
+            }
+            assert_eq!(reply.is_some(), code != 1012);
+            common_pad_jni::open("", "aaaa-0000");
+            assert!(board_sync(None, false).is_none());
+            assert!(common_pad_jni::pad("", |_| ()).is_some());
+            crate::set_token(&site, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn board_sync_disconnect_and_revocation_scope() {
+        let _g = crate::test_global();
+        for code in [1012, 4410, 4401] {
+            let (site, server) = nook_core::ink_sync::closing_board(code, false);
+            crate::set_token(&site, Some("fixture".into())).unwrap();
+            for key in ["", "tutor:math"] {
+                common_pad_jni::open(key, "aaaa-0000");
+                common_pad_jni::pad(key, |p| {
+                    p.down(10., 10., 0, 400., common_pad::Tool::Pen);
+                    p.up();
+                })
+                .unwrap();
+            }
+            let start = std::time::Instant::now();
+            let mut first = true;
+            let reply = loop {
+                let reply = board_sync(Some("".into()), first).unwrap();
+                first = false;
+                if reply.contains("重連") || lock(&BOARD_SYNC).is_none() {
+                    break reply;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            server.join().unwrap();
+            let v: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(v["peerRevoked"] == true, code == 4410);
+            assert_eq!(v["revoked"] == true, code == 4401);
+            assert_eq!(lock(&BOARD_SYNC).is_some(), code == 1012);
+            for (key, kept) in [("", code == 1012), ("tutor:math", code != 4401)] {
+                assert_eq!(
+                    common_pad_jni::pad(key, |p| !p.is_empty()),
+                    kept.then_some(true)
+                );
+            }
+            crate::set_token(&site, None).unwrap();
+            assert!(common_pad_jni::pad("tutor:math", |_| ()).is_none());
+            assert!(lock(&BOARD_SYNC).is_none());
+        }
+    }
+
+    #[test]
+    fn board_sync_stops_on_account_change_and_late_ticks_cannot_restart() {
+        let _g = crate::test_global();
+        let site = "http://127.0.0.1:1";
+        crate::set_token(site, Some("fixture-a".into())).unwrap();
+        common_pad_jni::open("", "aaaa-0000");
+        assert!(board_sync(Some("".into()), false).is_none());
+        assert!(board_sync(Some("".into()), true).is_some());
+        assert!(board_sync(Some("tutor:math".into()), false).is_none());
+        crate::set_token(site, Some("fixture-b".into())).unwrap();
+        assert!(lock(&BOARD_SYNC).is_none());
+        assert!(common_pad_jni::pad("", |_| ()).is_none());
+        common_pad_jni::open("", "bbbb-0000");
+        assert!(board_sync(Some("".into()), false).is_none());
+        assert!(board_sync(Some("".into()), true).is_some());
+        forget();
+        assert!(lock(&BOARD_SYNC).is_none());
+        assert!(common_pad_jni::pad("", |_| ()).is_none());
+        crate::set_token(site, None).unwrap();
+    }
 
     #[test]
     fn 以前的回答重念_切成句子_沒句號的最後一段也念() {

@@ -62,6 +62,9 @@ pub const BESIDE_W: f32 = 700.;
 /// 角落的人物多大（寬、高，點）：文字是主角，看得清楚臉就好（站長 #1050）。
 /// Natasha 在右欄、整頁，老師在上課，都一樣大（站長 #1251）
 const CORNER: (f32, f32) = (120., 136.);
+/// 指的時候往左多露框寬的幾分之幾；放下手的這段時間繼續露著
+const REACH: f32 = 0.25;
+const LOWER: Duration = Duration::from_millis(700);
 
 /// 右下角的人物，Natasha 和老師同一塊：像直播主，去背的上半身站在下面那列後面，沒有框（畫法在 common-avatar-gpui，跟 qt-app 同一份）。
 /// 背後一圈主色的光淡到邊緣就沒了，`loud`（0..1）越大越亮。還沒畫好是圓裡一個字
@@ -69,12 +72,22 @@ pub fn corner(
     frame: Option<Arc<RenderImage>>,
     name: &'static str,
     loud: f32,
+    reach: bool,
     t: &Tokens,
 ) -> gpui_kit::Div {
     // 畫面縮放照乘（common 那份不知道 Nook 的縮放）；還沒畫好那個字不跟著字大小設定
     let (w, h) = CORNER;
     let z = theme::zoom();
-    common_avatar_gpui::corner(frame, name, loud, (w * z, h * z), Hsla::from(rgb(t.accent)))
+    // 指左邊的內容時手伸出框外
+    let out = if reach { w * REACH * z } else { 0. };
+    common_avatar_gpui::corner_reach(
+        frame,
+        name,
+        loud,
+        (w * z, h * z),
+        out,
+        Hsla::from(rgb(t.accent)),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,6 +106,8 @@ pub struct Stage {
     status: Arc<Mutex<Status>>,
     visible: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    /// 上次指著是什麼時候
+    pointed: Mutex<Option<Instant>>,
     /// 下一幀要演的反應
     react: Arc<Mutex<Option<Mood>>>,
 }
@@ -122,6 +137,7 @@ impl Stage {
             visible: Arc::new(AtomicBool::new(true)),
             stop: Arc::default(),
             react: Arc::default(),
+            pointed: Mutex::default(),
         };
         let react = s.react.clone();
         let (input, frame, count, status, visible, stop) = (
@@ -147,6 +163,7 @@ impl Stage {
                 })?;
                 let mut avatar = Avatar::load(&bytes).map_err(|e| format!("模型讀不了：{e}"))?;
                 avatar.set_persona(&who);
+                avatar.high_point = true;
                 let h = fine();
                 let gpu = canvas(&avatar, h).map_err(|e| format!("GPU 起不來：{e}"))?;
                 Ok::<_, String>((avatar, gpu, h))
@@ -205,7 +222,17 @@ impl Stage {
     }
 
     pub fn set(&self, f: impl FnOnce(&mut AvatarInput)) {
-        f(&mut lock(&self.input));
+        let mut input = lock(&self.input);
+        let before = input.pointing;
+        f(&mut input);
+        if before || input.pointing {
+            *lock(&self.pointed) = Some(Instant::now());
+        }
+    }
+
+    /// 手還舉著（或正在放下）：角落要往左多露一段
+    pub fn reaching(&self) -> bool {
+        lock(&self.input).pointing || lock(&self.pointed).is_some_and(|t| t.elapsed() < LOWER)
     }
 
     /// 他答了題：馬上演一下，不用在講話
