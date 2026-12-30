@@ -43,6 +43,7 @@ internal class LlmMap(
     private val code = LlmCode(act)
     /** 數學課的互動（#1210） */
     private val math = LlmMath(act)
+    private val course = Course(act)
 
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
@@ -67,6 +68,9 @@ internal class LlmMap(
         val key = s.substringAfter(':')
         if (s.startsWith("code:")) code.want = key else open(key, seen = false)
     }
+
+    /** 晶片全圖點了這裡的一課 */
+    fun openLesson(key: String) = open(key)
 
     fun reset() { epoch++; v = JSONObject(); asked = null; deskOn = false; code.reset() }
 
@@ -172,95 +176,9 @@ internal class LlmMap(
 
     /** 全圖：最上面我的模型、下一課、再考；下面一個主題一條軌 */
     private fun whole(m: JSONObject): View {
-        val card = stack().apply { background = act.round(CARD_R, act.tone("card")); setPadding(dp(16), dp(14), dp(16), dp(14)) }
-        card.put(muted("${m.optString("title")} · ${m.optString("progress")}", 12f))
-        card.put(text(m.optString("head"), 18f, col(R.color.fg), true), 6)
-        card.put(text(m.optString("next"), 15f, col(R.color.fg)), 8)
-        str(m, "now")?.let { k -> card.put(act.button("接著上", true) { open(k) }, 6, WRAP_CONTENT) }
-        val due = objs(m.optJSONArray("due"))
-        if (due.isNotEmpty()) {
-            card.put(muted(m.optString("again")), 12)
-            card.put(act.sideRow(due.map { d ->
-                act.soft(d.optString("label")) { v = JSONObject(NativeNook.mapDo("redo", d.optString("lab"), 0)); open(d.optString("lesson"), d.optString("lab")) }
-            }, 0, 6), 2)
-        }
-        if (v.optString("map_at") == "fail") card.put(LinearLayout(act).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(text("沒更新成：" + v.optString("map_error"), 13f, col(R.color.warn)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(act.button("再試一次", false) { load(); act.refresh() })
-        }, 8)
-        val rails = objs(m.optJSONArray("rails")).map { rail(it) }
-        val one = str(m, "one")?.let { muted(it) }
-        val credits = credits(m.optJSONArray("credits"))
+        val card = course.card(m, "接著上", v, { open(it) }, { d -> v = JSONObject(NativeNook.mapDo("redo", d.optString("lab"), 0)); open(d.optString("lesson"), d.optString("lab")) }) { load(); act.refresh() }
         val practice = code.rail { all -> Wrap(act, dp(4)).apply { all.forEach { addView(it) } } }
-        if (!two()) {
-            val col = column()
-            col.put(card, 4); one?.let { col.put(it, 16) }
-            rails.forEach { col.put(it, 24) }
-            practice?.let { col.put(it, 24) }
-            credits?.let { col.put(it, 24) }
-            return act.keepPage(KEY, head(), act.narrow(col))
-        }
-        // 兩欄：照每條軌多長分左右，兩邊差不多高
-        val weights = objs(m.optJSONArray("rails")).map { r -> 2 + objs(r.optJSONArray("steps")).sumOf { 1 + (it.optJSONArray("lessons")?.length() ?: 0) / 3 } }
-        val half = weights.sum() / 2
-        val left = column(); val right = column()
-        var sum = 0
-        rails.forEachIndexed { i, r -> (if (sum < half) left else right).put(r, 24); sum += weights[i] }
-        practice?.let { right.put(it, 24) }
-        credits?.let { right.put(it, 24) }
-        val top = column().apply { put(card, 4); one?.let { put(it, 12) } }
-        return act.keepPage(KEY, head(), act.narrow(top, 1100), act.narrow(sides(left, right), 1100))
-    }
-
-    /** 一條軌：名字、做完幾課、每一步和它的課 */
-    private fun rail(r: JSONObject) = stack().apply {
-        put(LinearLayout(act).apply {
-            gravity = Gravity.BOTTOM
-            addView(text(r.optString("title"), 16f, col(R.color.fg), true))
-            addView(muted(r.optString("progress"), 12f).apply { setPadding(dp(8), 0, 0, dp(1)) })
-        })
-        str(r, "one")?.let { put(muted(it), 2) }
-        val steps = stack().apply { setPadding(dp(12), 0, 0, 0) }
-        objs(r.optJSONArray("steps")).forEach { s -> steps.put(step(s), 10) }
-        put(LinearLayout(act).apply {
-            addView(View(act).apply { setBackgroundColor(col(R.color.line)) }, LinearLayout.LayoutParams(dp(2), MATCH_PARENT))
-            addView(steps, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        }, 6)
-    }
-
-    /** 一步：名字、幾課、要先會；課一顆一顆排，排不下換行 */
-    private fun step(s: JSONObject) = stack().apply {
-        val ready = s.optBoolean("ready", true)
-        if (!ready) alpha = .7f
-        str(s, "title")?.let { t ->
-            val tail = listOfNotNull(str(s, "count"), strs(s.optJSONArray("needs")).takeIf { it.isNotEmpty() }?.let { "要先會：" + it.joinToString("、") },
-                if (ready) null else "準備中").joinToString(" · ")
-            put(text(t, 14f, col(R.color.fg), true))
-            if (tail.isNotEmpty()) put(muted(tail, 12f))
-            str(s, "one")?.let { put(muted(it), 2) }
-        }
-        val dots = objs(s.optJSONArray("lessons"))
-        if (dots.isEmpty()) put(muted("課還在排"), 4)
-        else put(Wrap(act, dp(4)).apply { dots.forEach { addView(dot(it)) } }, 4)
-    }
-
-    /** 一課：做完打勾、下一課是這課有箭頭和底色、還沒準備好畫淡不能點 */
-    private fun dot(d: JSONObject): View {
-        val ready = d.optBoolean("ready", true); val done = d.optBoolean("done"); val now = d.optBoolean("now")
-        val mark = when { done -> "✓ "; now -> "→ "; else -> "" }
-        val label = mark + d.optString("title") + if (ready) "" else " · 準備中"
-        return act.soft(label) { open(d.optString("key")) }.apply {
-            // 下一課：主色淡底、主色字
-            if (now) {
-                val tint = (col(R.color.accent) and 0xFFFFFF) or 0x30000000
-                background = act.ripple(18, android.graphics.drawable.InsetDrawable(act.round(18, tint), 0, dp(4), 0, dp(4)))
-                setPadding(dp(13), 0, dp(13), 0) // InsetDrawable 會改內距
-                setTextColor(col(R.color.accent)); typeface = Typeface.DEFAULT_BOLD
-            }
-            if (!ready) { isEnabled = false; alpha = .5f; setTextColor(col(R.color.muted)) }
-            contentDescription = d.optString("title") + when { done -> "，做完了"; now -> "，下一課"; !ready -> "，還在準備"; else -> "" }
-        }
+        return act.keepPage(KEY, head(), *course.lay(m, card, listOfNotNull(practice, credits(m.optJSONArray("credits")))) { open(it) }.toTypedArray())
     }
 
     /** 出處和授權：有網址的點了開瀏覽器 */

@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::{Disableable, Icon, Sizable};
+use gpui_kit::component::{Disableable, Sizable};
 use gpui_kit::{
     canvas, div, prelude::*, rgb, AnyElement, App, Bounds, Context, Div, FontWeight, Pixels,
     SharedString, Window,
@@ -20,7 +20,7 @@ use nook_core::llm::map::{Bpe, Fetch, Lesson, Make, Map, Tour};
 use crate::chip::journey::Jr;
 use crate::theme::{px, tx, Tokens};
 use crate::wiki::today;
-use crate::{ui, Root};
+use crate::{course, ui, Root};
 
 /// 比這窄旋鈕排一欄
 const ONE_COL_W: f32 = 700.;
@@ -353,25 +353,9 @@ impl Root {
                 .label("接著上")
                 .on_click(cx.listener(move |r, _, _, cx| r.map_open(k.clone(), cx)))
         });
-        let due = m.due();
-        let again = (!due.is_empty()).then(|| {
-            (div().flex().flex_wrap().items_center().gap(px(4.)))
-                .child(muted(m.again_line().unwrap_or_default(), t).mr(px(4.)))
-                .children(due.iter().enumerate().map(|(i, a)| {
-                    let (lab, lesson) = (a.lab.clone(), a.lesson.clone());
-                    let q: String = a.q.chars().take(24).collect();
-                    let q = if q.chars().count() < a.q.chars().count() {
-                        format!("{q}…")
-                    } else {
-                        q
-                    };
-                    ui::chip(("llm-again", i), q, false, t).on_click(cx.listener(
-                        move |r, _, _, cx| {
-                            r.llm.jr.study.redo(std::slice::from_ref(&lab));
-                            r.map_enter(lesson.clone(), Some(lab.clone()), false, cx);
-                        },
-                    ))
-                }))
+        let again = course::again(m, "llm", t, cx, |r, lab, lesson, cx| {
+            r.llm.jr.study.redo(std::slice::from_ref(&lab));
+            r.map_enter(lesson, Some(lab), false, cx);
         });
         let stale = match &p.tour.map_at {
             Fetch::Fail(e) => Some(
@@ -407,76 +391,7 @@ impl Root {
                 (div().flex().flex_wrap().gap(px(4.)).pt(px(2.)))
                     .child(self.map_desk_button("llm-map-desk", cx)),
             );
-        let rails = m.rails().into_iter().map(|rail| {
-            let steps = rail.steps.iter().map(|s| {
-                let dots = s.lessons.iter().map(|d| {
-                    let key = d.key.clone();
-                    let id = SharedString::from(format!("llm-dot-{}", d.key));
-                    let label = if d.ready {
-                        d.title.clone()
-                    } else {
-                        format!("{} · 準備中", d.title)
-                    };
-                    let b = ui::chip(id, label, d.now, t);
-                    let b = if d.done {
-                        b.icon(Icon::new(Lucide::Check).text_color(rgb(t.ok)))
-                    } else if d.now {
-                        b.icon(Icon::new(Lucide::ArrowRight).text_color(rgb(t.accent)))
-                    } else {
-                        b
-                    };
-                    if d.ready {
-                        b.on_click(cx.listener(move |r, _, _, cx| r.map_open(key.clone(), cx)))
-                            .into_any_element()
-                    } else {
-                        b.disabled(true).opacity(0.5).into_any_element()
-                    }
-                });
-                let head = (!s.title.is_empty()).then(|| {
-                    let mut tail = vec![s.count.clone()];
-                    if !s.needs.is_empty() {
-                        tail.push(format!("要先會：{}", s.needs.join("、")));
-                    }
-                    if !s.ready {
-                        tail.push("準備中".into());
-                    }
-                    (div().flex().flex_wrap().items_baseline().gap_x(px(8.)))
-                        .child(
-                            div()
-                                .text_size(tx(14.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(s.title.clone()),
-                        )
-                        .child(muted(tail.join(" · "), t).text_size(tx(12.)))
-                });
-                (div().flex().flex_col().gap(px(6.)))
-                    .when(!s.ready, |d| d.opacity(0.7))
-                    .children(head)
-                    .children(
-                        (!s.one.is_empty() && !s.title.is_empty()).then(|| muted(s.one.clone(), t)),
-                    )
-                    .child(
-                        (div().flex().flex_wrap().gap(px(4.)))
-                            .children(dots.collect::<Vec<_>>())
-                            .when(s.lessons.is_empty(), |d| d.child(muted("課還在排", t))),
-                    )
-            });
-            (div().flex().flex_col().gap(px(10.)).pt(px(4.)))
-                .child(
-                    (div().flex().flex_wrap().items_baseline().gap_x(px(10.)))
-                        .child(ui::heading(rail.title.clone()))
-                        .child(muted(rail.progress.clone(), t).text_size(tx(12.))),
-                )
-                .children((!rail.one.is_empty()).then(|| muted(rail.one.clone(), t)))
-                .child(
-                    (div().flex().flex_col().gap(px(14.)))
-                        .pl(px(12.))
-                        .border_l_2()
-                        .border_color(rgb(t.line))
-                        .children(steps.collect::<Vec<_>>()),
-                )
-        });
-        let rails: Vec<_> = rails.collect();
+        let rails = course::rails(m, "llm", None, None, Self::map_open, t, cx);
         let credits =
             (!m.credits.is_empty()).then(|| self.map_credits(&m.credits, "llm-map-credit", t, cx));
         (div().id("llm-map"))

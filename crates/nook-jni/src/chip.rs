@@ -690,7 +690,15 @@ fn open_in(id: &str, file: i64, round: u64) -> Value {
             p
         }
         Ok(_) => match api.eda_example(ask, &dir) {
-            Ok(p) => p,
+            Ok(p) => {
+                // 會動的電路圖（#1452）：跟打開的檔一起抓好，畫的時候只讀本機。抓不到就只是沒有那張圖
+                if let Some(x) = ex.circuit() {
+                    if let Err(e) = api.eda_example(&x, &dir) {
+                        eprintln!("nook: {e}");
+                    }
+                }
+                p
+            }
             Err(e) => return fail(e),
         },
         Err(e) => return fail(e),
@@ -1759,6 +1767,43 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipSweep<'l>(
             None => Ok(std::ptr::null_mut()),
         },
     )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipCircuit<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    w: jdouble,
+    h: jdouble,
+    dpr: jdouble,
+) -> jbyteArray {
+    guard(
+        &mut env,
+        std::ptr::null_mut(),
+        |env| match std::panic::catch_unwind(|| sweep::circuit_png(w, h, dpr))
+            .ok()
+            .flatten()
+        {
+            Some(b) => Ok(env.byte_array_from_slice(&b)?.into_raw()),
+            None => Ok(std::ptr::null_mut()),
+        },
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_chipCircuitFrame<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    dt: jdouble,
+    seek: jdouble,
+    w: jdouble,
+    h: jdouble,
+) -> jstring {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let v =
+            std::panic::catch_unwind(|| sweep::circuit_frame(dt, seek, w, h)).unwrap_or_default();
+        Ok(env.new_string(v.to_string())?.into_raw())
+    })
 }
 
 #[no_mangle]

@@ -232,6 +232,7 @@ impl Root {
             amps_peak: None,
             amps_inrush: None,
             ripple: None,
+            bode: None,
             traces: (l.signals.iter().enumerate())
                 .map(|(i, x)| ds::Trace {
                     name: x.name.clone(),

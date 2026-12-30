@@ -6,6 +6,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use nook_core::sweep::Sweep;
 use nook_draw::scope as ds;
 
+use super::circuit;
 use super::*;
 use crate::split::{SWEEP_PLOT, SWEEP_SIDE};
 
@@ -18,6 +19,8 @@ pub(super) struct Panel {
     pick: Option<&'static str>,
     /// 每個旋鈕一條拉桿（能拖到中間的範例才有）：哪個範例的、拉桿
     bars: Option<(String, Vec<Bar>)>,
+    /// 會動的電路圖（電路課）
+    pub(super) circuit: circuit::Circuit,
 }
 
 struct Bar {
@@ -86,6 +89,7 @@ impl Root {
 
     /// 每次畫之前：拉桿跟旋鈕對齊（撥格子、回到一開始、換範例都會動到）
     pub(super) fn sweep_prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.circuit_prepare(window, cx);
         let Some(s) = self.sweeping().filter(|s| s.smooth()) else {
             return;
         };
@@ -262,6 +266,8 @@ impl Root {
         let Some((view, look)) = self.sweep_scope(s) else {
             return div().into_any_element();
         };
+        let mut look = look;
+        look.cursor = self.circuit_at(s).or(look.cursor);
         surface(self.chip.area.clone(), move |b, window, cx| {
             let m = qt_chart_gpui::GpuiMeasurer::new(window, cx, zoom);
             let font = window.text_style().font();
@@ -349,17 +355,19 @@ impl Root {
                     .disabled(!s.moved())
                     .on_click(cx.listener(|r, _, _, cx| r.sweep_do(Sweep::reset, cx))),
             )
-            .children((self.chip.sweep.pick.is_some() && !guess).then(|| {
-                Button::new("sweep-all")
-                    .ghost()
-                    .small()
-                    .label("看整段")
-                    .tooltip("左邊點一項量測，會放大到量的那段")
-                    .on_click(cx.listener(|r, _, _, cx| {
-                        r.chip.sweep.pick = None;
-                        cx.notify();
-                    }))
-            }));
+            .children(
+                (self.chip.sweep.pick.is_some() && s.zooms() && !guess).then(|| {
+                    Button::new("sweep-all")
+                        .ghost()
+                        .small()
+                        .label("看整段")
+                        .tooltip("左邊點一項量測，會放大到量的那段")
+                        .on_click(cx.listener(|r, _, _, cx| {
+                            r.chip.sweep.pick = None;
+                            cx.notify();
+                        }))
+                }),
+            );
         let plot_h = self.pane_auto(&SWEEP_PLOT, SWEEP_PLOT.def);
         let plot = (div().flex().flex_col().gap(px(10.)))
             .child(
@@ -367,6 +375,7 @@ impl Root {
                     .min_h(tx(46.))
                     .child(s.say(self.chip.sweep.pick)),
             )
+            .children(self.circuit_view(s, t, cx))
             .child(
                 (div().flex().flex_col().w_full().overflow_hidden())
                     .map(|d| {

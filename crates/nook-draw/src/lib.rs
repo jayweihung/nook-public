@@ -8,6 +8,7 @@ pub mod wiki_chart;
 
 pub mod bench;
 pub mod board;
+pub mod bode;
 
 pub mod wave;
 
@@ -21,6 +22,7 @@ pub mod play;
 pub mod scene;
 pub mod sch;
 
+pub mod anim;
 pub mod scope;
 pub mod shape;
 

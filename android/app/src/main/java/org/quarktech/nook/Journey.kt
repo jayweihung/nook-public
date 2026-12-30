@@ -57,6 +57,8 @@ internal class Journey(
     private var loading = false
     /** 讀不到的原因 */
     private var note: String? = null
+    /** 全圖點了一站、站還沒讀到：讀到（或讀不到）就叫一次 */
+    private var ready: (() -> Unit)? = null
     /** 登出一次加一；拿一次、答一次加一：晚回來的那次不管 */
     private var epoch = 0
     private var loads = 0
@@ -98,7 +100,7 @@ internal class Journey(
     val shown get() = j?.optBoolean("open") == true
 
     fun reset() {
-        epoch++; j = null; asked = null; loading = false; note = null; sending = null; last.clear()
+        epoch++; j = null; asked = null; loading = false; note = null; ready = null; sending = null; last.clear()
         reading = false; armed = false; opening = -1; noLayout = null; card = null
         failed.clear(); hints.clear(); done.clear(); boxes.clear()
     }
@@ -131,7 +133,15 @@ internal class Journey(
         ask({ n == loads }, { NativeNook.journeyLoad(ex) }) { r ->
             loading = false
             if (r.has("error")) note = line.name + "讀不到：" + r.optString("error") else j = r
+            ready?.let { ready = null; it() }
         }
+    }
+
+    /** 從全圖開一站：[at] 問是第幾站（null 是還沒讀到），沒讀到先讀一次；還是沒有就把原因給 [fail] */
+    fun openStation(at: () -> Int?, fail: (String) -> Unit) {
+        at()?.let { return open(it) }
+        ready = { at()?.let(::open) ?: fail(note ?: "這一站還沒準備好") }
+        if (!loading) load()
     }
 
     /** 開第幾站；後端記下看到這裡，下次從這站接（沒記成不吵） */

@@ -65,7 +65,7 @@ pub(crate) fn seen() -> Option<(ChipAt, Vec<String>)> {
     Some((at, say))
 }
 
-fn fetch(f: &Fetch) -> (&'static str, Option<&str>) {
+pub(crate) fn fetch(f: &Fetch) -> (&'static str, Option<&str>) {
     match f {
         Fetch::Idle => ("idle", None),
         Fetch::Wait => ("wait", None),
@@ -88,10 +88,10 @@ fn credits(all: &[nook_core::llm::map::Credit]) -> Vec<Value> {
         .collect()
 }
 
-/// 全圖那頁要的字：最上面那塊、每條軌
-fn whole(m: &Map) -> Value {
+/// 全圖那頁要的字：最上面那塊、每條軌；`head` 是最上面那行（晶片全圖也用這支）
+pub(crate) fn whole(m: &Map, head: String) -> Value {
     json!({
-        "title": m.title, "one": m.one, "progress": m.progress(), "head": m.head(),
+        "title": m.title, "one": m.one, "progress": m.progress(), "head": head,
         "next": m.next_line().unwrap_or_else(|| "全部的課都上完了".into()), "now": m.now(),
         "again": m.again_line(),
         "due": m.due().iter().map(|a| {
@@ -175,7 +175,7 @@ fn view_of(g: &Seat, labs: Vec<Value>) -> Value {
         l["labs"] = json!(labs);
     }
     json!({
-        "map_at": map_at, "map_error": map_err, "map": t.map.as_ref().map(whole),
+        "map_at": map_at, "map_error": map_err, "map": t.map.as_ref().map(|m| whole(m, m.head())),
         "open": t.open, "title": title, "lesson_at": lesson_at, "lesson_error": lesson_err,
         "lesson": l, "stale": g.stale, "ask": t.ask(),
     })

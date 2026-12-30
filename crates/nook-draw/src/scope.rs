@@ -6,6 +6,7 @@ use nook_core::sweep::Sweep;
 use qt_chart::render::text::{make_font, TextMeasurer};
 use qt_chart::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
 
+use crate::bode::{Bode, Curve};
 use crate::stats::Colors;
 
 /// 左邊寫電壓那一欄
@@ -46,6 +47,8 @@ pub struct Scope {
     pub amps_inrush: Option<f64>,
     /// 漣波那一段（整流）
     pub ripple: Option<Ripple>,
+    /// 頻率響應：有的話整張畫波德圖，上面那些都不用
+    pub bode: Option<Bode>,
 }
 
 /// t0–t1 是穩態的一段，lo、hi 是那段輸出的最低、最高（後端量的），v 是寫出來的漣波
@@ -59,6 +62,33 @@ pub struct Ripple {
 /// 掃描範例現在這一格要畫什麼、看哪一段；這個組合沒有算是 None。電腦版和手機同一份
 pub fn of_sweep(s: &Sweep, pick: Option<&str>) -> Option<(Scope, Look)> {
     let (l, win) = (s.base()?, s.win(pick)?);
+    if l.is_ac() {
+        let view = Scope {
+            t: vec![],
+            vdd: 0.,
+            traces: vec![],
+            ghosts: vec![],
+            guess: vec![],
+            amps: vec![],
+            amps_peak: None,
+            amps_inrush: None,
+            ripple: None,
+            bode: Some(Bode {
+                now: Curve::of(l),
+                before: s.before().map(Curve::of),
+                cut: (l.marks.iter().find(|m| m.kind == "f3db"))
+                    .and_then(|m| Some((m.f?.log10(), m.gain_db?, m.phase_deg?))),
+                slope: l.measure.slope_db_dec,
+            }),
+        };
+        return Some((
+            view,
+            Look {
+                win,
+                ..Default::default()
+            },
+        ));
+    }
     let trace = |x: &Signal| Trace {
         name: x.name.clone(),
         input: x.input,
@@ -91,6 +121,7 @@ pub fn of_sweep(s: &Sweep, pick: Option<&str>) -> Option<(Scope, Look)> {
         amps_peak: l.measure.ipeak_a,
         amps_inrush: l.measure.inrush_a,
         ripple,
+        bode: None,
     };
     // 漣波自己有高低線，不另外鋪底
     let band = pick
@@ -165,6 +196,12 @@ pub fn time_at(win: (f64, f64), w: f64, x: f64) -> Option<f64> {
         .then_some(win.0 + k * (win.1 - win.0))
 }
 
+/// 時間 → 圖上的 x（[`time_at`] 反過來）；不在看的這段裡是 None
+pub fn x_at(win: (f64, f64), w: f64, t: f64) -> Option<f64> {
+    let k = (t - win.0) / (win.1 - win.0);
+    (0.0..=1.0).contains(&k).then_some(LEFT + k * plot_w(w))
+}
+
 /// 時間軸用哪個單位（時間都是 ns）：看的這段有多長。回 (單位字, 一個單位是幾 ns)
 fn axis_unit(span_ns: f64) -> (&'static str, f64) {
     if span_ns >= 2e6 {
@@ -198,6 +235,9 @@ const GUESS: u32 = 0xf0a07a;
 impl Scope {
     /// 圖上這一點是什麼時間、幾伏特（猜曲線用）；不在圖區裡是 None
     pub fn point_at(&self, win: (f64, f64), w: f64, h: f64, x: f64, y: f64) -> Option<(f64, f64)> {
+        if self.bode.is_some() {
+            return None;
+        }
         let (lo, hi) = self.volts();
         let k = (y - TOP) / (self.volts_bottom(h) - TOP).max(1.0);
         let t = time_at(win, w, x)?;
@@ -296,6 +336,9 @@ impl Scope {
         c: &Colors,
         m: &dyn TextMeasurer,
     ) -> Vec<Prim> {
+        if let Some(bode) = &self.bode {
+            return bode.prims(look, w, h, c, m);
+        }
         let (a, b) = look.win;
         let bottom = self.volts_bottom(h);
         // 時間軸、游標、選的那段畫到最下面那一格
@@ -675,6 +718,7 @@ mod tests {
             amps_peak: None,
             amps_inrush: None,
             ripple: None,
+            bode: None,
             traces: vec![Trace {
                 name: "Y".into(),
                 input: false,

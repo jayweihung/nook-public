@@ -36,7 +36,7 @@ pub(crate) struct Examples {
     /// 清單（#854）：搜尋、來源篩選、各級一段，打開才拿、按「再載入」拿下一頁
     browse: ExBrowse,
     /// 點開過、拿了完整內容（檔、說明）的範例，照 id
-    full: HashMap<String, Example>,
+    pub(super) full: HashMap<String, Example>,
     /// 正在拿各級個數
     loading: bool,
     /// 搜尋框（第一次畫晶片頁時建，要 window）
@@ -188,11 +188,13 @@ impl Root {
         if !e.browse.route().is_empty() && e.labs_day != Some(today()) {
             self.ex_load_labs(cx);
         }
+        self.cm_tick(cx);
     }
 
     /// 答了一題：「做到第幾個」要重拿
     pub(super) fn ex_labs_changed(&mut self) {
         self.chip.ex.labs_day = None;
+        self.cm_changed();
     }
 
     /// 照順序學每個做到哪；拿不到就不寫，不吵
@@ -726,7 +728,15 @@ impl Root {
         }
         // 照順序學放最前面，各級收在底下。右邊正用卡片列著同樣那幾個時，左邊不再列一次
         let route = e.browse.route();
-        if !route.is_empty() && !carded {
+        let side = self.cm_side(t, cx);
+        if let (Some(d), false) = (side, carded) {
+            // 有全圖：列同一段的課，開著的那個底下照樣有跑模型、比對、紀錄
+            col = col.child(d);
+            if let Some(x) = self.ex_picked() {
+                col = col.child(self.ex_item(x, true, t, cx));
+            }
+            col = col.child(div().pt(px(8.)).child(small("全部範例".into())));
+        } else if !route.is_empty() && !carded && !self.cm_takes() {
             col = col.child(self.ex_route_head("side", t, cx).pt(px(4.)));
             for x in route {
                 col = col.child(self.ex_item(x, true, t, cx));
@@ -876,8 +886,13 @@ impl Root {
             .filter(|s| s.open && !s.items.is_empty())
             .peekable();
         let route = e.browse.route();
-        if open.peek().is_none() && route.is_empty() {
-            return None;
+        if open.peek().is_none() {
+            if let Some(page) = self.cm_page(w, t, cx) {
+                return Some(page);
+            }
+            if route.is_empty() {
+                return None;
+            }
         }
         let busy = e.fetching.is_some() || self.chip.loading;
         let cols = ((w / 280.) as u16).clamp(1, 4);
@@ -1000,12 +1015,17 @@ impl Root {
 
     /// 用代號開一個範例（Wiki 頁的「動手試」）；不在清單上的也開得了
     pub(crate) fn chip_try(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.chip_lesson(id, false, cx);
+    }
+
+    /// 全圖上的一課；`drill` 是「今天再考」，打開直接到那一題
+    pub(super) fn chip_lesson(&mut self, id: &str, drill: bool, cx: &mut Context<Self>) {
         let x = self.chip.ex.get(id).cloned();
         let x = x.unwrap_or_else(|| Example {
             id: id.to_owned(),
             ..Default::default()
         });
-        self.ex_click(x, false, false, cx);
+        self.ex_click(x, false, drill, cx);
     }
 
     /// 照剛才那樣再開一次（「今天再考」的也還是開那一題）

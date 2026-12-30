@@ -230,7 +230,7 @@ class NookActivity : Activity() {
     /** 晶片（#757）：範例、波形、原始碼；狀態在 Rust，畫面在 Chip.kt */
     private val chip by lazy { Chip(this) }
     /** 模型設計台：算式和狀態在 Rust，畫面在 Llm.kt */
-    private val llm by lazy { Llm(this) }
+    internal val llm by lazy { Llm(this) }
 
     // Wiki（第 4 步）：開著的那頁 {slug,title,html,csp}、返回用的上一頁、搜尋結果或書目（有就顯示清單）
     private var wiki: JSONObject? = null

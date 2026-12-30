@@ -1058,6 +1058,12 @@ impl Example {
             .collect()
     }
 
+    /// 會動的電路圖（#1452）要開的 .sch：曲線裡有 `anim`、範例又附了圖才有
+    pub fn circuit(&self) -> Option<Example> {
+        self.sweepable()?.runs.iter().find(|r| r.anim.is_some())?;
+        self.with_open(self.files.iter().position(|f| f.name.ends_with(".sch"))?)
+    }
+
     /// 打開 files[i]：複製一份把 open 換成那個檔名，交給 eda_example
     pub fn with_open(&self, i: usize) -> Option<Example> {
         let f = self.files.get(i)?;

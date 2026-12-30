@@ -70,9 +70,9 @@ pub(crate) struct Panel {
     asked: Option<i64>,
     /// 答過的題：要再考時提示和填的字從頭來
     done: HashSet<String>,
-    loading: bool,
+    pub(super) loading: bool,
     /// 讀不到的原因
-    note: Option<SharedString>,
+    pub(super) note: Option<SharedString>,
     /// 開著十二站那頁
     pub(crate) open: bool,
     /// 正在送的那題、答了什麼、第幾次送的（等太久可以再送，晚回來的那次不管）
@@ -170,7 +170,7 @@ impl Root {
         }
     }
 
-    fn jr_load(&mut self, w: Jr, cx: &mut Context<Self>) {
+    pub(super) fn jr_load(&mut self, w: Jr, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         let n = self.wait(w.load_key(), cx);
         let j = self.jp_mut(w);
@@ -237,7 +237,7 @@ impl Root {
     }
 
     /// 開第幾站；後端記下看到這裡，下次從這站接。LLM 那條把設計台擺成這站的起點
-    fn jr_open(&mut self, w: Jr, at: usize, cx: &mut Context<Self>) {
+    pub(super) fn jr_open(&mut self, w: Jr, at: usize, cx: &mut Context<Self>) {
         let j = self.jp_mut(w);
         j.study.at = at;
         let Some(key) = j.study.station().map(|s| s.key.clone()) else {

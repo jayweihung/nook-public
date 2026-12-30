@@ -81,6 +81,8 @@ pub struct Run {
     pub hand: HashMap<String, Worked>,
     #[serde(flatten)]
     pub curve: Load,
+    /// 電路圖動畫的資料（#1452）：只有電路課有
+    pub anim: Option<crate::anim::Anim>,
 }
 
 impl Knob {
@@ -123,8 +125,8 @@ impl Spec {
         let k = &self.knobs;
         !k.is_empty()
             && !self.runs.is_empty()
-            && self.vdd.is_finite()
-            && self.vdd > 0.
+            // 頻率響應沒有電源可寫（舊 App 看到 vdd 會放一顆按了沒反應的鈕）
+            && (self.kind == "ac" || self.vdd.is_finite() && self.vdd > 0.)
             && (k.iter())
                 .all(|k| k.start < k.values.len() && k.values.iter().all(|v| v.is_finite()))
     }
@@ -244,7 +246,11 @@ impl Sweep {
         };
         let all = [
             s.cell.clone(),
-            format!("電源 {} V", s.vdd),
+            if s.kind == "ac" {
+                String::new()
+            } else {
+                format!("電源 {} V", s.vdd)
+            },
             corner,
             format!("{} °C", s.temp_c),
         ];
@@ -299,6 +305,14 @@ impl Sweep {
     /// 現在這一格的曲線；這個組合沒有算、還在猜是 None
     pub fn now(&self) -> Option<&Load> {
         (!self.covered()).then(|| self.of(&self.here)).flatten()
+    }
+
+    /// 現在這一格的動畫資料
+    pub fn anim(&self) -> Option<&crate::anim::Anim> {
+        (self.spec.runs.iter())
+            .find(|r| r.at == self.here.at)
+            .filter(|_| !self.covered())
+            .and_then(|r| r.anim.as_ref())
     }
 
     /// 畫面打底用的曲線：蓋著的時候是上一格的，只拿它的輸入那條，輸出不畫（換我猜）
@@ -480,8 +494,8 @@ impl Sweep {
     /// 猜的時候看哪一段：輸入跳的那一刻、整段時間、輸出往上還是往下。
     /// 時間照「只動撥過的那個旋鈕」最慢的那格抓，看不出這次是哪格
     fn frame(&self) -> Option<(f64, (f64, f64), bool)> {
-        // 整流是一直重複的波，沒有「跳一下」可以猜
-        if self.spec.kind == "rectifier" {
+        // 整流是一直重複的波、頻率響應沒有時間，都沒有「跳一下」可以猜
+        if self.sine() {
             return None;
         }
         let vdd = self.spec.vdd;
@@ -544,8 +558,8 @@ impl Sweep {
 
     /// 剛打開先放大到最早發生的那一項：整段裡看不出差多少
     pub fn first(&self) -> Option<&'static str> {
-        // 整流先看整段；要看漣波那一段自己點那一列
-        if self.spec.kind == "rectifier" {
+        // 整流、頻率響應先看整段；要看哪一項自己點那一列
+        if self.sine() {
             return None;
         }
         let l = self.now()?;
@@ -555,6 +569,16 @@ impl Sweep {
             .map(|m| m.0)
     }
 
+    /// 穩態的正弦（整流、頻率響應）：不是看一次切換有多快
+    fn sine(&self) -> bool {
+        matches!(self.spec.kind.as_str(), "rectifier" | "ac")
+    }
+
+    /// 點量測表的一列會不會把曲線放大到量的那段（頻率響應只會亮起來）
+    pub fn zooms(&self) -> bool {
+        self.spec.kind != "ac"
+    }
+
     /// 「問 Natasha 為什麼」送的那句
     pub fn ask(&self, pick: Option<&str>) -> String {
         let how = "先用生活裡的比喻講，再說電路裡真的發生什麼事，最後說設計晶片的人會怎麼處理。";
@@ -562,6 +586,9 @@ impl Sweep {
             (Some(_), Some(_)) => format!("我撥了{}。為什麼會這樣？{how}", self.say(pick)),
             _ if self.spec.kind == "rectifier" => {
                 format!("這幾個旋鈕各會讓輸出的漣波和二極體電流怎麼變？{how}")
+            }
+            _ if self.spec.kind == "ac" => {
+                format!("這幾個旋鈕各會讓截止頻率和低頻的增益怎麼變？{how}")
             }
             _ => format!("這幾個旋鈕各會讓電路怎麼變快變慢？{how}"),
         }
@@ -585,8 +612,8 @@ impl Sweep {
         (self.table().iter())
             .filter_map(|&(key, name, how)| {
                 let (a, before) = (text(now, key), text(was, key));
-                // 整流壞掉的那幾組量不到的項目後端就不給：現在這格沒有，整列不寫
-                let listed = a.is_some() || (before.is_some() && self.spec.kind != "rectifier");
+                // 整流、頻率響應壞掉的那幾組量不到的項目後端就不給：現在這格沒有，整列不寫
+                let listed = a.is_some() || (before.is_some() && !self.sine());
                 listed.then(|| Row {
                     key,
                     name,
@@ -664,9 +691,14 @@ impl Sweep {
         let (Some(a), Some(b)) = (self.before(), self.now()) else {
             return turned;
         };
-        // 整流沒有快慢：講點著的那一項（沒點講漣波）從多少變多少
-        if self.spec.kind == "rectifier" {
-            let key = pick.unwrap_or("ripple");
+        // 整流、頻率響應沒有快慢：講點著的那一項（沒點講漣波／截止頻率）從多少變多少
+        if self.sine() {
+            let main = if self.spec.kind == "ac" {
+                "f3db"
+            } else {
+                "ripple"
+            };
+            let key = pick.unwrap_or(main);
             let has = |l: &Load| l.measure.get(key).is_some();
             let row = (self.table().iter()).find(|r| r.0 == key && has(a) && has(b));
             return match row {

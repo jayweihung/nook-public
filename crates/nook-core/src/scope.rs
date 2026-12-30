@@ -28,6 +28,10 @@ pub struct Load {
     pub signals: Vec<Signal>,
     pub measure: Measure,
     pub marks: Vec<Mark>,
+    /// 頻率響應（`kind=ac`）：有這三個就沒有 `t`、`signals`
+    pub freq_hz: Vec<f64>,
+    pub gain_db: Vec<f64>,
+    pub phase_deg: Vec<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
@@ -71,6 +75,9 @@ pub struct Measure {
     pub ipeak_a: Option<f64>,
     pub iavg_a: Option<f64>,
     pub piv_v: Option<f64>,
+    pub f3db_hz: Option<f64>,
+    pub phase_at_f3db_deg: Option<f64>,
+    pub slope_db_dec: Option<f64>,
     pub inrush_a: Option<f64>,
 }
 
@@ -85,6 +92,10 @@ pub struct Mark {
     /// ripple 那段的最低、最高電壓
     pub lo: Option<f64>,
     pub hi: Option<f64>,
+    /// f3db 那一點：頻率、增益、相位
+    pub f: Option<f64>,
+    pub gain_db: Option<f64>,
+    pub phase_deg: Option<f64>,
 }
 
 /// 量測表的列：(key，跟 Mark 的 kind 同名)、標題、怎麼量的
@@ -131,18 +142,30 @@ pub const RECTIFIER: [(&str, &str, &str); 6] = [
     ("inrush", "開機衝流", "剛通電、電容是空的，第一下的電流"),
 ];
 
+/// 頻率響應（低通這種）的量測表
+pub const AC: [(&str, &str, &str); 3] = [
+    ("f3db", "截止頻率", "增益比低頻少 3 dB 的地方"),
+    ("phase_at_f3db", "截止頻率的相位", "輸出比輸入慢幾度"),
+    (
+        "slope_db_dec",
+        "每十倍頻的斜率",
+        "過了截止以後，頻率乘 10 增益變多少",
+    ),
+];
+
 /// 這種電路的量測表：astable 用 [`ASTABLE`]、rectifier 用 [`RECTIFIER`]，其他（邏輯閘、電阻電容）用 [`ROWS`]
 pub fn rows(kind: &str) -> &'static [(&'static str, &'static str, &'static str)] {
     match kind {
         "astable" => &ASTABLE,
         "rectifier" => &RECTIFIER,
+        "ac" => &AC,
         _ => &ROWS,
     }
 }
 
 /// 後端寫的量測名（題目的 `sweep_row`：`rise_ps`、`freq_hz`）去掉單位，變成表上的 key
 pub fn row_key(name: &str) -> &str {
-    ["_ps", "_us", "_hz", "_pct", "_v", "_a"]
+    ["_ps", "_us", "_hz", "_pct", "_v", "_a", "_deg"]
         .iter()
         .find_map(|u| name.strip_suffix(u))
         .unwrap_or(name)
@@ -171,6 +194,9 @@ impl Measure {
             "iavg" => self.iavg_a,
             "piv" => self.piv_v,
             "inrush" => self.inrush_a,
+            "f3db" => self.f3db_hz,
+            "phase_at_f3db" => self.phase_at_f3db_deg,
+            "slope_db_dec" => self.slope_db_dec,
             _ => None,
         }
         .filter(|v| v.is_finite())
@@ -187,7 +213,9 @@ impl Measure {
             _ if key.starts_with('v') || key.starts_with("c_") => format!("{v:.2} V"),
             "piv" | "ripple" => format!("{v:.2} V"),
             "ipeak" | "iavg" | "inrush" => amps(v),
-            "freq" => hz(v),
+            "freq" | "f3db" => hz(v),
+            "phase_at_f3db" => format!("{v:.1}°"),
+            "slope_db_dec" => format!("{v:.1} dB"),
             "duty" => format!("{v:.1}%"),
             "period" | "high" | "low" | "first_high" => us(v),
             _ => format!("{v:.1} ps"),
@@ -255,7 +283,16 @@ fn sig3(v: f64) -> String {
 
 impl Load {
     /// 整段的時間；沒有點、或只有一個點是 None
+    pub fn is_ac(&self) -> bool {
+        !self.freq_hz.is_empty()
+    }
+
+    /// 橫軸的頭尾：時間（ns）；頻率響應是 log10(Hz)
     pub fn range(&self) -> Option<(f64, f64)> {
+        if self.is_ac() {
+            let (a, b) = (self.freq_hz.first()?.log10(), self.freq_hz.last()?.log10());
+            return (b > a).then_some((a, b));
+        }
         let (a, b) = (*self.t.first()?, *self.t.last()?);
         (b > a).then_some((a, b))
     }
@@ -295,6 +332,15 @@ impl Load {
 
     /// 時間照順序、每條線的點數跟時間一樣多、都是正常的數字
     pub(crate) fn sound(&self) -> bool {
+        if self.is_ac() {
+            let n = self.freq_hz.len();
+            return self.range().is_some()
+                && self.freq_hz[0] > 0.
+                && self.freq_hz.windows(2).all(|w| w[0] < w[1])
+                && [&self.gain_db, &self.phase_deg]
+                    .iter()
+                    .all(|v| v.len() == n && v.iter().all(|x| x.is_finite()));
+        }
         self.range().is_some()
             && self.t.iter().all(|t| t.is_finite())
             && self.t.windows(2).all(|w| w[0] < w[1])

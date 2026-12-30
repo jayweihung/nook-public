@@ -31,6 +31,7 @@ mod avatar;
 mod catalog;
 mod chat;
 mod chip;
+mod chip_map;
 mod classroom;
 mod deep;
 mod find;
@@ -192,6 +193,7 @@ pub fn set_token(site: &str, token: Option<String>) -> Result<(), String> {
         chip::forget(); // 換帳號：上一個帳號開的範例不留
         llm::forget_train(); // 送去訓練的那筆也不再看
         journey::forget();
+        chip_map::forget();
         llm_map::forget();
         llm_code::forget();
         lesson::forget(); // 同一把再設一次（Activity 重建）時，上到一半的課留著
@@ -886,6 +888,7 @@ pub fn sign_out() -> Option<String> {
     lesson::forget();
     journey::forget();
     llm::forget_train(); // 送去訓練那筆不再看；連網到一半的回來丟掉，不會把 last.json 寫回
+    chip_map::forget();
     llm_map::forget();
     llm_code::forget();
     let errs: Vec<String> = [

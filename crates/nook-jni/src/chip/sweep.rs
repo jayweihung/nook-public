@@ -2,6 +2,7 @@
 //! 這裡交畫面要的字和曲線圖，不連網。
 
 use nook_core::sweep::Sweep;
+use nook_draw::anim as da;
 use nook_draw::scope as ds;
 
 use super::*;
@@ -15,6 +16,8 @@ pub(super) struct Panel {
     on: Option<PathBuf>,
     /// 上次畫多大（CSS 像素）：手指在圖上畫，要照這個換成時間和電壓
     size: (f64, f64),
+    /// 會動的電路圖：第一次要畫才讀
+    circuit: Option<da::Circuit>,
 }
 
 impl Panel {
@@ -40,6 +43,7 @@ fn get<'a>(sweep: &'a mut Option<Panel>, full: &[Example], id: &str) -> Option<&
                 s,
                 on: None,
                 size: (0., 0.),
+                circuit: None,
             });
     }
     sweep.as_mut()
@@ -90,6 +94,8 @@ pub(super) fn json(p: Option<&Panel>, d: &Doc, ex: Option<&Example>) -> Value {
     };
     json!({
         "on": true,
+        // 電路課：曲線上面有會動的電路圖
+        "circuit": s.anim().is_some() && ex.and_then(|x| x.circuit()).is_some(),
         "say": s.say(p.pick),
         "ask": s.ask(p.pick),
         "setup": format!("{}。{}。", s.setup(), s.from()),
@@ -108,6 +114,7 @@ pub(super) fn json(p: Option<&Panel>, d: &Doc, ex: Option<&Example>) -> Value {
             "slide": if s.smooth() { s.slide(i) } else { 0. },
             "cells": (0..k.values.len()).map(|v| k.text(v)).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
+        "zooms": s.zooms(),
         "rows": s.rows().iter().map(|r| json!({
             "name": r.name,
             "how": r.how,
@@ -194,6 +201,81 @@ pub fn png(w: f64, h: f64, dpr: f64) -> Option<Vec<u8>> {
         dpr,
         &view.prims(&look, w, h, &chip_theme::COLORS, &EstMeasurer),
     )
+}
+
+type Lit<'a> = (
+    &'a mut da::Circuit,
+    &'a Sweep,
+    Option<&'static str>,
+    (f64, f64),
+);
+
+/// 開著的、有動畫資料的那張電路圖（圖在打開範例時就抓好了，這裡只讀本機檔），和曲線現在看哪、畫多大
+fn circuit(g: &mut Chip) -> Option<Lit<'_>> {
+    let Chip {
+        doc, sweep, full, ..
+    } = g;
+    let p = sweep.as_mut()?;
+    let d = doc.as_ref()?;
+    p.over(d)?;
+    let anim = p.s.anim()?;
+    match &mut p.circuit {
+        Some(c) => _ = c.player.load(anim),
+        None => {
+            let x = full.iter().find(|x| x.id == p.ex)?.circuit()?;
+            p.circuit = da::Circuit::open(&d.path.parent()?.join(&x.open), anim);
+        }
+    }
+    Some((p.circuit.as_mut()?, &p.s, p.pick, p.size))
+}
+
+/// 電路圖本身（不動的部分）畫進 w×h
+pub fn circuit_png(w: f64, h: f64, dpr: f64) -> Option<Vec<u8>> {
+    if !(w >= 1.0 && h >= 1.0 && dpr > 0.0) {
+        return None;
+    }
+    let mut g = lock(&STATE);
+    let (c, ..) = circuit(&mut g)?;
+    let cam = da::Circuit::fit(c.player.bounds(), w, h);
+    let shapes = c.shapes.clone();
+    drop(g);
+    let prims = nook_draw::sch::prims(&shapes, &cam, w, h, &chip_theme::SCH, None);
+    super::png_on(w, h, dpr, chip_theme::SCH.bg, &prims)
+}
+
+/// 疊在電路圖上的這一刻（圖的像素座標，w×h 跟 [`circuit_png`] 一樣）。先過 `dt` 秒；`seek`（0–1）有給就跳過去。
+/// `cursor` 是曲線圖上同一刻的 x
+pub fn circuit_frame(dt: f64, seek: f64, w: f64, h: f64) -> Value {
+    let mut g = lock(&STATE);
+    let Some((c, s, pick, size)) = circuit(&mut g) else {
+        return Value::Null;
+    };
+    let (a, b) = c.player.range();
+    if (0.0..=1.0).contains(&seek) {
+        c.player.seek(a + seek * (b - a));
+    } else if dt > 0.0 {
+        c.player.step(dt);
+    }
+    let cam = da::Circuit::fit(c.player.bounds(), w, h);
+    let at = |x: f64, y: f64| (cam.ox + x * cam.scale, cam.oy + y * cam.scale);
+    let f = c.player.frame();
+    let cursor = ds::of_sweep(s, pick).and_then(|(_, l)| ds::x_at(l.win, size.0, c.player.t));
+    json!({
+        "lines": f.wires.iter().map(|(l, color)| {
+            let ((x1, y1), (x2, y2)) = (at(l[0], l[1]), at(l[2], l[3]));
+            json!([x1, y1, x2, y2, color])
+        }).collect::<Vec<_>>(),
+        "dots": f.dots.iter().map(|d| json!(at(d.0, d.1))).collect::<Vec<_>>(),
+        // 第四個：0 寫在上面、1 下面、2 右邊
+        "labels": f.labels.iter().map(|l| {
+            let (x, y) = at(l.x, l.y);
+            json!([x, y, l.text, l.side as u8])
+        }).collect::<Vec<_>>(),
+        "fg": chip_theme::SCH.fg,
+        "at": (c.player.t - a) / (b - a),
+        "ms": c.player.t / 1e6,
+        "cursor": cursor,
+    })
 }
 
 #[cfg(test)]

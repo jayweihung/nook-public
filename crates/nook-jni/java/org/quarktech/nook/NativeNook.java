@@ -360,6 +360,10 @@ public final class NativeNook {
     public static native byte[] chipSch(double w, double h, double dpr);
     /** 改數值的曲線畫進 w×h（dp）、dpr 倍的 PNG；沒開著、這個組合沒有算是 null（不連網，但要一點時間） */
     public static native byte[] chipSweep(double w, double h, double dpr);
+    /** 改數值上面那張電路圖（不動的部分）；沒有是 null */
+    public static native byte[] chipCircuit(double w, double h, double dpr);
+    /** 疊在上面的這一刻：先過 dt 秒，seek（0–1）在範圍內就跳過去；回 JSON，沒有是 "null" */
+    public static native String chipCircuitFrame(double dt, double seek, double w, double h);
     /** 會亮的板子畫成 w 寬（dp）、dpr 倍的 PNG，多高看圖；這個檔接不出板子是 null（不連網，但要一點時間） */
     public static native byte[] chipBoard(double w, double dpr, double maxH);
     /** LLM 頁（模型設計台）現在的樣子（不連網、很快）：{starts:[{name,note,size}],start,line,
@@ -415,6 +419,12 @@ public final class NativeNook {
     public static native byte[] journeyPicture(String kind, double w, double dpr);
     /** LLM 全圖（#1195，會連網）：拿全圖。回的同 mapView；登入過期是 {"error","login"} */
     public static native String mapLoad();
+    /** 晶片全圖（#1452，會連網）：拿全圖。回的同 chipMapView；登入過期是 {"error","login"} */
+    public static native String chipMapLoad();
+    /** 晶片全圖現在的樣子（不連網）：{map_at,map_error,map}，跟 mapView 的那三個一樣；軌多 branch（選一條走），步多 gate（過關作品，同一課的樣子） */
+    public static native String chipMapView();
+    /** 點了全圖的一課（不連網）：{go（example、station、llm、wiki，不會開的是空的）,station（十二站的第幾站，站還沒讀到是 null）,after:{key,title}（這課的下一課，沒有是 null）} */
+    public static native String chipMapGo(String key);
     /** LLM 全圖現在的樣子（不連網）：{map_at（idle、wait、gone 是後端沒有全圖、fail、done）,map_error,
      *  map:{title,one,progress,head,next,now,again,due:[{lab,lesson,label}],rails:[{key,title,one,progress,steps:[{key,title,one,ready,count,needs,
      *  lessons:[{key,title,done,ready,now}]}]}],credits:[{line,url}]},open（開著的課 key）,title,lesson_at,lesson_error,stale（回全圖要再拿一次）,ask,

@@ -86,6 +86,9 @@ pub struct Stage {
     pub one: String,
     #[serde(default, deserialize_with = "lenient")]
     pub steps: Vec<Step>,
+    /// 選一條走就好的段（晶片的 AI、無線、網路）
+    #[serde(default, deserialize_with = "flag")]
+    pub branch: bool,
 }
 
 /// 一段裡的一步：幾課做完，模型往前一點
@@ -101,6 +104,9 @@ pub struct Step {
     /// 要先學過的主題或步（key）
     #[serde(default, deserialize_with = "lenient")]
     pub needs: Vec<String>,
+    /// 別張全圖的（`llm:gpt`）在這張找不到，名字後端給
+    #[serde(default, deserialize_with = "crate::journey::or_default")]
+    pub needs_name: HashMap<String, String>,
     #[serde(default, deserialize_with = "lenient")]
     pub unlocks: Vec<String>,
     #[serde(default, deserialize_with = "lenient")]
@@ -112,6 +118,9 @@ pub struct Step {
     pub done: Option<u32>,
     #[serde(default, deserialize_with = "count")]
     pub total: Option<u32>,
+    /// 過關作品：自己做、有測試判定
+    #[serde(default, deserialize_with = "lenient_one")]
+    pub gate: Option<Brief>,
 }
 
 /// 全圖上的一課：點了才拿內容
@@ -122,10 +131,43 @@ pub struct Brief {
     pub title: String,
     #[serde(default, deserialize_with = "flag")]
     pub done: bool,
+    /// 學完會什麼
+    #[serde(default, deserialize_with = "text")]
+    pub one: String,
+    /// 晶片那張：點了開哪裡，見 [`Go`]
     #[serde(default, deserialize_with = "text")]
     pub kind: String,
     #[serde(default = "yes", deserialize_with = "flag")]
     pub ready: bool,
+}
+
+/// 晶片全圖（#1452）的一課點了開哪裡；LLM 那張每課都是課頁，不看這個
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Go {
+    /// 晶片範例（key 是範例 id）
+    Example,
+    /// 十二站的一站
+    Station,
+    /// LLM 全圖的一課
+    Llm,
+    /// Wiki 頁（key 是 slug）
+    Wiki,
+}
+
+/// 晶片全圖在後端的範例 id
+const CHIP: &str = "chip";
+
+impl Go {
+    /// 這版還不會開的是 None：畫成淡的、點不進去
+    pub fn of(kind: &str) -> Option<Go> {
+        match kind {
+            "example" => Some(Go::Example),
+            "station" => Some(Go::Station),
+            "llm" => Some(Go::Llm),
+            "wiki" => Some(Go::Wiki),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -455,9 +497,13 @@ pub struct Rail {
     /// `LLM 主線` 或 `第 1 段：做出來`
     pub title: String,
     pub one: String,
-    /// `做完 2／5 課`
+    /// `做完 2／5 課`；一課都還沒有是 `準備中`
     pub progress: String,
     pub steps: Vec<Stop>,
+    /// 現在在學這條：下一課在這裡（全部上完是第一條）。收得起來的全圖先打開它
+    pub here: bool,
+    /// 選一條走就好
+    pub branch: bool,
 }
 
 /// 軌上的一步；主題沒有分步的整條是一步，`title` 是空的
@@ -468,11 +514,13 @@ pub struct Stop {
     pub title: String,
     pub one: String,
     pub ready: bool,
-    /// `2／3`
+    /// `2／3`；還沒有課是空的
     pub count: String,
     /// 要先學過的，寫成名字
     pub needs: Vec<String>,
     pub lessons: Vec<Dot>,
+    /// 過關作品
+    pub gate: Option<Dot>,
 }
 
 /// 全圖上的一課：做完、現在、沒準備好三種樣子
@@ -484,6 +532,8 @@ pub struct Dot {
     pub ready: bool,
     /// 下一課就是這課
     pub now: bool,
+    /// 學完會什麼；沒有是空的
+    pub one: String,
 }
 
 /// 上一課、下一課
@@ -494,7 +544,7 @@ pub struct Near {
 }
 
 /// 一條軌：key、名字、一句、每一步（主題沒有分步）和它的課
-type Line<'a> = (&'a str, String, &'a str, Vec<Part<'a>>);
+type Line<'a> = (&'a str, String, &'a str, Vec<Part<'a>>, bool);
 /// 軌上的一步：主題是 None；課；後端給的做完幾課、一共幾課
 type Part<'a> = (Option<&'a Step>, &'a [Brief], Option<u32>, Option<u32>);
 
@@ -503,7 +553,7 @@ impl Map {
     fn tracks(&self) -> Vec<Line<'_>> {
         fn pre(t: &Track) -> Line<'_> {
             let one = vec![(None, &t.lessons[..], t.done, t.total)];
-            (t.key.as_str(), t.title.clone(), t.one.as_str(), one)
+            (t.key.as_str(), t.title.clone(), t.one.as_str(), one, false)
         }
         let mut out: Vec<_> = (self.pre.iter())
             .filter(|t| t.key != "other")
@@ -518,7 +568,7 @@ impl Map {
             let steps = (s.steps.iter())
                 .map(|x| (Some(x), &x.lessons[..], x.done, x.total))
                 .collect();
-            (s.key.as_str(), title, s.one.as_str(), steps)
+            (s.key.as_str(), title, s.one.as_str(), steps, s.branch)
         }));
         out.extend(self.pre.iter().filter(|t| t.key == "other").map(pre));
         out
@@ -605,12 +655,38 @@ impl Map {
             return s;
         }
         // 後端沒說第幾版：照做到哪一步說
-        let at =
-            (self.stages.iter().flat_map(|s| &s.steps)).rfind(|x| x.lessons.iter().any(|l| l.done));
-        match at {
+        match self.reached() {
             Some(x) => format!("我的模型做到：{}", x.title),
             None => "我的模型還沒開始：做完第一課就有 v0".into(),
         }
+    }
+
+    /// 做到哪一步：最後面那個有課做完的
+    fn reached(&self) -> Option<&Step> {
+        (self.stages.iter().flat_map(|s| &s.steps)).rfind(|x| x.lessons.iter().any(|l| l.done))
+    }
+
+    /// 晶片那張最上面那行：下一課在哪一段的哪一步（好幾條路可以走，不說「做到哪」）
+    pub fn chip_head(&self) -> String {
+        let at = self.now().and_then(|k| {
+            (self.stages.iter())
+                .flat_map(|s| s.steps.iter().map(move |x| (s, x)))
+                .find(|(_, x)| x.lessons.iter().any(|l| l.key == k))
+        });
+        match at {
+            Some((s, x)) if s.title.is_empty() || s.title == x.title => {
+                format!("現在學：{}", x.title)
+            }
+            Some((s, x)) => format!("現在學：{} · {}", s.title, x.title),
+            None => self.title.clone(),
+        }
+    }
+
+    /// 一課或過關作品點了開哪裡（晶片那張）
+    pub fn go(&self, key: &str) -> Option<Go> {
+        let gates = (self.stages.iter().flat_map(|s| &s.steps)).filter_map(|x| x.gate.as_ref());
+        let l = self.lessons().chain(gates).find(|l| l.key == key)?;
+        Go::of(&l.kind)
     }
 
     /// `下一課：BPE…`；全做完是 None
@@ -620,7 +696,15 @@ impl Map {
 
     /// 給 Natasha 看的：做到哪、下一課、今天再考幾題，每條軌做完幾課、哪幾步（課）還沒準備好
     pub fn seen(&self) -> Vec<String> {
-        let mut out = vec![format!("LLM 全圖：{}", self.progress()), self.head()];
+        self.seen_as("LLM 全圖", self.head())
+    }
+
+    pub fn chip_seen(&self) -> Vec<String> {
+        self.seen_as("晶片全圖", self.chip_head())
+    }
+
+    fn seen_as(&self, name: &str, head: String) -> Vec<String> {
+        let mut out = vec![format!("{name}：{}", self.progress()), head];
         out.extend(self.next_line());
         out.extend(self.again_line());
         for r in self.rails() {
@@ -671,14 +755,47 @@ impl Map {
         format!("做完 {d}／{t} 課")
     }
 
+    /// 開著這課時的「下一課」：照全圖的順序，往後第一個準備好的（過關作品排在那步最後）；不在全圖上是 None
+    pub fn after(&self, key: &str) -> Option<Dot> {
+        let all: Vec<Dot> = (self.rails().into_iter())
+            .flat_map(|r| r.steps)
+            .flat_map(|s| s.lessons.into_iter().chain(s.gate))
+            .collect();
+        let at = all.iter().position(|d| d.key == key)?;
+        all.into_iter().skip(at + 1).find(|d| d.ready)
+    }
+
+    /// 這課（過關作品）在哪條軌：晶片頁左欄列同一段的課
+    pub fn rail_at(&self, key: &str) -> Option<Rail> {
+        (self.rails().into_iter()).find(|r| {
+            (r.steps.iter()).any(|s| s.lessons.iter().chain(&s.gate).any(|d| d.key == key))
+        })
+    }
+
     /// 畫全圖要的：一條軌一條
     pub fn rails(&self) -> Vec<Rail> {
         let now = self.now();
+        let dot = |l: &Brief, ready: bool| Dot {
+            key: l.key.clone(),
+            title: l.title.clone(),
+            done: l.done,
+            ready: l.ready && ready,
+            now: now.as_deref() == Some(&l.key),
+            one: l.one.clone(),
+        };
+        // 名字還沒定的作品，後端先給「過關作品」四個字
+        let gate = |g: &Brief, ready: bool| Dot {
+            title: match g.title.as_str() {
+                "" | GATE => GATE.into(),
+                t => format!("{GATE}：{t}"),
+            },
+            ..dot(g, ready)
+        };
         let ready_track = |k: &str| self.pre.iter().find(|t| t.key == k).is_none_or(|t| t.ready);
-        (self.tracks().into_iter())
-            .map(|(key, title, one, steps)| {
+        let mut rails: Vec<Rail> = (self.tracks().into_iter())
+            .map(|(key, title, one, steps, branch)| {
                 let (mut d, mut t) = (0, 0);
-                let stops = (steps.into_iter())
+                let stops: Vec<Stop> = (steps.into_iter())
                     .map(|(step, ls, done, total)| {
                         let (sd, st) = tally(ls, done, total);
                         (d, t) = (d + sd, t + st);
@@ -690,18 +807,21 @@ impl Map {
                             }),
                             one: step.map_or(String::new(), |s| s.one.clone()),
                             ready,
-                            count: format!("{sd}／{st}"),
-                            needs: step
-                                .map_or(vec![], |s| s.needs.iter().map(|k| self.name(k)).collect()),
-                            lessons: (ls.iter())
-                                .map(|l| Dot {
-                                    key: l.key.clone(),
-                                    title: l.title.clone(),
-                                    done: l.done,
-                                    ready: l.ready && ready,
-                                    now: now.as_deref() == Some(&l.key),
-                                })
-                                .collect(),
+                            count: if st > 0 {
+                                format!("{sd}／{st}")
+                            } else {
+                                String::new()
+                            },
+                            needs: step.map_or(vec![], |s| {
+                                (s.needs.iter())
+                                    .map(|k| match s.needs_name.get(k) {
+                                        Some(n) if !n.is_empty() => n.clone(),
+                                        _ => self.name(k),
+                                    })
+                                    .collect()
+                            }),
+                            lessons: ls.iter().map(|l| dot(l, ready)).collect(),
+                            gate: (step.and_then(|s| s.gate.as_ref())).map(|g| gate(g, ready)),
                         }
                     })
                     .collect();
@@ -709,13 +829,27 @@ impl Map {
                     key: key.to_owned(),
                     title,
                     one: one.to_owned(),
-                    progress: format!("做完 {d}／{t} 課"),
+                    progress: if t > 0 {
+                        format!("做完 {d}／{t} 課")
+                    } else {
+                        "準備中".into()
+                    },
+                    here: (stops.iter()).any(|s| s.lessons.iter().any(|d| d.now)),
                     steps: stops,
+                    branch,
                 }
             })
-            .collect()
+            .collect();
+        if !rails.iter().any(|r| r.here) {
+            if let Some(r) = rails.first_mut() {
+                r.here = true;
+            }
+        }
+        rails
     }
 }
+
+const GATE: &str = "過關作品";
 
 /// 幾課做完、一共幾課：後端有給就照後端（可能還有沒列出來的課）
 fn tally(ls: &[Brief], done: Option<u32>, total: Option<u32>) -> (u32, u32) {
@@ -1063,13 +1197,37 @@ impl Tour {
 impl Client {
     /// LLM 全圖；後端還沒有這塊（404、沒有 map 欄位、不認得 panel）是 None
     pub fn llm_map(&self) -> Result<Option<Map>> {
+        self.eda_map(LLM)
+    }
+
+    /// 晶片全圖（#1452）：跟 LLM 那張同一種格式。這版不會開的課算還沒準備好
+    pub fn chip_map(&self) -> Result<Option<Map>> {
+        let mut m = self.eda_map(CHIP)?;
+        for s in m.iter_mut().flat_map(|m| &mut m.stages) {
+            for x in &mut s.steps {
+                for l in x.lessons.iter_mut().chain(&mut x.gate) {
+                    l.ready &= Go::of(&l.kind).is_some();
+                }
+            }
+        }
+        for l in m
+            .iter_mut()
+            .flat_map(|m| &mut m.pre)
+            .flat_map(|t| &mut t.lessons)
+        {
+            l.ready &= Go::of(&l.kind).is_some();
+        }
+        Ok(m)
+    }
+
+    fn eda_map(&self, id: &str) -> Result<Option<Map>> {
         #[derive(Default, Deserialize)]
         #[serde(default)]
         struct Got {
             #[serde(deserialize_with = "lenient_one")]
             map: Option<Map>,
         }
-        let path = format!("/api/v1/eda/examples/{LLM}");
+        let path = format!("/api/v1/eda/examples/{id}");
         match self.get_json::<Got>(&path, &[("panel", "map".into())]) {
             Ok(g) => Ok(g.map.filter(|m| !m.pre.is_empty() || !m.stages.is_empty())),
             Err(ApiError::Http(404 | 400 | 422)) => Ok(None),
@@ -1151,10 +1309,93 @@ pub fn sample_json() -> Value {
     })
 }
 
+/// 晶片全圖的一份樣子（測試、截圖用）：跨科的「要先會」、過關作品、選一條的段、還沒寫的課
+pub fn chip_sample_json() -> Value {
+    let l = |k: &str, kind: &str, t: &str, one: &str, done: bool, ready: bool| serde_json::json!({"key": k, "kind": kind, "title": t, "one": one, "done": done, "ready": ready});
+    serde_json::json!({
+        "title": "從認電阻到自己的晶片", "one": "共同基礎走完，選 AI、無線或網路晶片",
+        "stages": [
+            {"key": "l0", "no": 0, "title": "認零件", "one": "拿得出來、認得出來、接得對", "steps": [
+                {"key": "parts", "title": "電阻", "lessons": [
+                    l("resistor", "example", "電阻怎麼運作", "知道電阻為什麼會擋電流", false, false)],
+                 "gate": l("led-on", "example", "接亮一顆 LED", "算對限流電阻", false, false)}]},
+            {"key": "l1", "no": 1, "title": "電路", "one": "電壓電流怎麼走", "steps": [
+                {"key": "rc", "title": "電阻和電容", "needs": ["parts"], "lessons": [
+                    l("rc-charge", "example", "電壓為什麼要慢慢爬", "電阻和電容決定要等多久", true, true),
+                    l("bridge-rectifier", "example", "橋式整流", "交流怎麼變直流", false, true)]}]},
+            {"key": "l5", "no": 5, "title": "做成晶片", "one": "同一份設計從寫到送廠", "steps": [
+                {"key": "flow", "title": "十二站", "needs": ["rc"], "lessons": [
+                    l("synth", "station", "合成", "換成真的元件", false, true)]}]},
+            {"key": "l6a", "no": "6A", "title": "AI 晶片", "one": "推理和訓練", "branch": true, "steps": [
+                {"key": "mac", "title": "乘加陣列", "needs": ["llm:gpt", "flow"], "needs_name": {"llm:gpt": "組成 GPT"}, "lessons": [
+                    l("spec", "llm", "一次推理要算多少", "算得出乘加次數", false, true),
+                    l("future", "hologram", "這版不會開的", "", false, true)]}]},
+            {"key": "l6b", "no": "6B", "title": "無線晶片", "branch": true, "ready": false, "steps": []},
+            {"key": "l6c", "no": "6C", "title": "網路晶片", "branch": true, "steps": []}
+        ],
+        "next": {"lesson": "bridge-rectifier", "title": "橋式整流"},
+        "again": [{"lab": "rc-1", "q": "過了一個時間常數，電壓到幾成？", "lesson": "rc-charge"}]
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn 晶片全圖跟_llm_同一種格式() {
+        use crate::api::tests::{client, reply, serve_many};
+        let body = json!({"map": chip_sample_json()}).to_string();
+        let (base, asked) = serve_many(vec![reply("200 OK", "", body.as_bytes())]);
+        let m = client(&base).chip_map().unwrap().unwrap();
+        assert!(asked.join().unwrap()[0].contains("/eda/examples/chip?panel=map"));
+        let rails = m.rails();
+        let mac = &rails[3].steps[0];
+        assert!(rails[3].branch && !rails[1].branch);
+        assert_eq!(
+            mac.needs,
+            ["組成 GPT", "十二站"],
+            "別張圖的名字後端給，這張的自己找"
+        );
+        assert!(mac.lessons[0].ready);
+        assert!(!mac.lessons[1].ready, "這版不會開的課點不進去");
+        assert_eq!(
+            rails[0].steps[0].gate.as_ref().unwrap().title,
+            "過關作品：接亮一顆 LED"
+        );
+        assert!(rails[1].here && rails.iter().filter(|r| r.here).count() == 1);
+        // 一課都還沒寫的段：不寫 0／0；作品還沒取名就只寫「過關作品」，不重複
+        let empty: Map = serde_json::from_value(serde_json::json!({"title": "t", "stages": [{
+            "key": "a", "no": 1, "title": "認零件", "steps": [{"key": "b", "no": 1, "title": "電阻", "ready": false,
+            "lessons": [], "total": 0, "gate": {"key": "gate-a", "title": "過關作品", "ready": false}}]}]}))
+        .unwrap();
+        let r = &empty.rails()[0];
+        assert!(r.here, "沒有下一課時打開第一段");
+        assert_eq!(
+            (r.progress.as_str(), r.steps[0].count.as_str()),
+            ("準備中", "")
+        );
+        assert_eq!(r.steps[0].gate.as_ref().unwrap().title, GATE);
+        assert_eq!(m.go("led-on"), Some(Go::Example));
+        assert_eq!(m.go("synth"), Some(Go::Station));
+        assert_eq!(m.go("future"), None);
+        assert_eq!(m.now().as_deref(), Some("bridge-rectifier"));
+        assert_eq!(m.chip_head(), "現在學：電路 · 電阻和電容");
+        assert!(m.chip_seen()[0].starts_with("晶片全圖："));
+        assert_eq!(m.due().len(), 1);
+        let after = |k: &str| m.after(k).map(|d| d.key);
+        assert_eq!(after("rc-charge").as_deref(), Some("bridge-rectifier"));
+        assert_eq!(
+            after("bridge-rectifier").as_deref(),
+            Some("synth"),
+            "接到下一段"
+        );
+        assert_eq!(after("spec"), None, "後面的都還沒準備好");
+        assert_eq!(after("cmos-nand"), None, "不在全圖上");
+        assert_eq!(m.rail_at("led-on").unwrap().key, "l0", "過關作品也算那一段");
+        assert!(m.rail_at("cmos-nand").is_none());
+    }
 
     fn lesson(v: Value) -> Lesson {
         serde_json::from_value(v).unwrap()

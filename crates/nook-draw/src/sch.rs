@@ -121,7 +121,7 @@ const NAME_MIN_SCALE: f64 = 0.25;
 const NAME_BOX_HALF: f64 = 11.0;
 
 impl Camera {
-    fn pt(&self, x: f64, y: f64) -> (f64, f64) {
+    pub(crate) fn pt(&self, x: f64, y: f64) -> (f64, f64) {
         (x * self.scale + self.ox, y * self.scale + self.oy)
     }
 }

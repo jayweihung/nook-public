@@ -347,6 +347,13 @@ pub fn load(ex: &str) -> Value {
     view_of(&g, ex)
 }
 
+/// 晶片那條的這一站是第幾站；站還沒讀到、沒有這一站是 None
+pub(crate) fn station(key: &str) -> Option<usize> {
+    let (_, seat) = which(EXAMPLE);
+    let g = lock(seat);
+    g.study.all.find(key)
+}
+
 /// 不連網的操作：open（a＝第幾站，-1 是今天接著的那站；LLM 那條順便把設計台擺成那站的起點）、close；
 /// 晶片那條還有 tap（a、b＝棋盤寬 w 的座標，dp）、place-new、maze（a＝第幾步）；
 /// 後段流程：clock、util（a＝轉到多少）、run、stop（接著叫 journeyFlow）、again（再讀一次）

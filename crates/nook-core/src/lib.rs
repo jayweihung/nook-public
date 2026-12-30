@@ -1,5 +1,6 @@
 //! Nook 的共用核心：連線、登入、快取、同步、Natasha 對話狀態機（設計稿 1214-2345-Nook設計稿v3.html §1.1）。
 
+pub mod anim;
 pub mod anna;
 pub mod api;
 pub mod asked;

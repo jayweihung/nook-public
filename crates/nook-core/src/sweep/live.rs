@@ -20,6 +20,10 @@ pub(super) struct Rc {
 impl Rc {
     /// 剛好一個電阻、一個電容，而且每一格都對得上才有
     pub(super) fn of(spec: &Spec) -> Option<Self> {
+        // 頻率響應每一格都是 ngspice 算的，沒有中間值可以現算
+        if spec.kind == "ac" {
+            return None;
+        }
         let find = |u: &str| spec.knobs.iter().position(|k| k.unit == u);
         let me = Self {
             r: find("Ω")?,
@@ -79,6 +83,7 @@ impl Rc {
             t,
             measure,
             marks,
+            ..Load::default()
         })
     }
 }

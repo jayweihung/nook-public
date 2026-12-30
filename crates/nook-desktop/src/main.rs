@@ -10,6 +10,7 @@ mod catalog;
 mod chart;
 mod chip;
 mod classroom;
+mod course;
 mod deep;
 mod figs;
 mod hand;

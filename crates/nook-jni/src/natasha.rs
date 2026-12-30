@@ -450,6 +450,10 @@ pub(crate) fn seeing_of(here: &Value, full: bool) -> Seeing {
             }
             if out.chip.is_none() {
                 out.screen = "natasha";
+                // 晶片全圖（同電腦版）；還沒有這張就照下面送畫面上的字
+                if full {
+                    out.visible = crate::chip_map::seen();
+                }
             }
         }
         "classroom" => {

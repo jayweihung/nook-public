@@ -3,8 +3,11 @@ package org.quarktech.nook
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
 import android.text.Spannable
@@ -42,6 +45,7 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
@@ -80,6 +84,14 @@ internal class Chip(private val act: NookActivity) {
     private var placed = false
     /** 哪一天拿的「做到第幾個」：答了題、重新整理就清掉，下次畫清單再拿；沒拿成當天不再問，也不吵 */
     private var mineDay: LocalDate? = null
+    /** 晶片全圖（#1452）：chipMapView 回的；後端還沒有這張就照舊列「照順序學」 */
+    private var map = JSONObject()
+    private val course = Course(act)
+    /** 哪一天拿的；答了題、看過一課回來就清掉，下次畫再拿 */
+    private var mapDay: LocalDate? = null
+    private var maps = 0
+    /** 點了全圖的十二站、還在讀站的那句（或打不開的原因） */
+    private var station: String? = null
     /** 最後一次打開的那步，再試一次用 */
     private var retry: (() -> Unit)? = null
     /** 原始碼要亮、捲到的那行（從 1 起），0 是沒有 */
@@ -132,7 +144,7 @@ internal class Chip(private val act: NookActivity) {
 
     /** 一顆晶片的旅程（#1148）：清單最上面那塊和十二站的頁 */
     private val journey = Journey(act, Journey.CHIP, { ex, lab -> open(0, LABS) { NativeNook.chipLabs(ex, lab) } }, { busy?.takeIf { tapped == LABS }?.let(::opening) }) {
-        mineDay = null
+        mineDay = null; mapDay = null
         // 答完停在那一刻；底下是對錯和接著做什麼
         if (drill != null) { doc = JSONObject(NativeNook.chipDo("lab-look", 0.0, 0.0)); labEnd = true }
     }
@@ -149,12 +161,13 @@ internal class Chip(private val act: NookActivity) {
 
     fun reset() {
         writeEdit = null; writeRow = null; writeEx = null; writeOut = null; writePumping = 0
-        epoch++; list = null; mineDay = null; note = null; doc = null; busy = null; wave = null; board = null; curve = null; knobs = null; said = null; playing = 0; pumping = 0; code = null; drawn = null; picked = null; labWave = false; labEnd = false; leaf = ""; dropLeaf()
+        epoch++; list = null; mineDay = null; map = JSONObject(); mapDay = null; station = null; note = null; doc = null; busy = null; wave = null; board = null; curve = null; knobs = null; said = null; playing = 0; pumping = 0; code = null; drawn = null; picked = null; labWave = false; labEnd = false; leaf = ""; dropLeaf()
         box.setText(""); journey.reset()
     }
 
     /** 十二站沒開著檔就退那一頁；外螢幕看著動手題的波形就回題目。回清單；還在下載別步的作廢（Rust 會回 stale），「下載、打開中…」也收掉 */
     fun back() {
+        mapDay = null // 看過一課，下一課可能換了
         if (!opened) return journey.back()
         busy = null; playing = 0
         if (leaf != "" && drill == null) { leaf = ""; act.render(); act.syncBack(); return }
@@ -218,6 +231,50 @@ internal class Chip(private val act: NookActivity) {
         }
     }
 
+    /** 今天還沒拿過全圖就拿；手上的留著看 */
+    private fun mapTick() {
+        val today = LocalDate.now(ZoneId.of("Asia/Taipei"))
+        if (mapDay == today || !act.signedIn) return
+        mapDay = today; act.wait(MAP)
+        if (map.optJSONObject("map") == null) map = JSONObject().put("map_at", "wait")
+        val (e, n) = epoch to ++maps
+        act.load.execute {
+            val j = JSONObject(NativeNook.chipMapLoad())
+            act.ui.post {
+                if (e != epoch || n != maps || act.isDestroyed) return@post
+                if (j.optBoolean("login")) return@post act.signOut("登入過期了，請重新登入")
+                map = if (j.has("error")) JSONObject(NativeNook.chipMapView()) else j
+                if (!shown) drawNow()
+            }
+        }
+    }
+
+    /** 開全圖的一課：開在它自己的頁。[at] 是從哪裡點的（卡片上、那一課），「打開中」寫在那裡；[again] 直接到要再考的題 */
+    private fun go(key: String, at: String = "$MAP/$key", again: Boolean = false) {
+        station = null
+        when (JSONObject(NativeNook.chipMapGo(key)).optString("go")) {
+            "example" -> open(0, at) { if (again) NativeNook.chipAgain(key) else NativeNook.chipOpen(key, -1) }
+            "station" -> {
+                tapped = at; busy = null; retry = { go(key, at, again) }
+                station = OPEN_NOTE; act.wait("chipOpen")
+                journey.openStation({ JSONObject(NativeNook.chipMapGo(key)).let { if (it.isNull("station")) null else it.optInt("station") } }) { why -> station = "打不開：$why" }
+                if (journey.shown) station = null else act.render()
+            }
+            "llm" -> { act.goTab(Llm.TAB); act.llm.openLesson(key) }
+            "wiki" -> act.openWikiTab(key)
+        }
+    }
+
+    /** 全圖那塊：最上面做到哪、接著學；下面一段一條。搜尋、只看某個來源時不放 */
+    private fun mapView(l: JSONObject?): View? {
+        val m = map.optJSONObject("map") ?: return null
+        if (l != null && (str(l, "q") != null || str(l, "source") != null || l.optBoolean("wave"))) return null
+        val say = (station ?: busy?.takeIf { it != "讀取中…" })?.takeIf { tapped?.startsWith(MAP) == true }?.let { placed = true; opening(it) }
+        val top = "$MAP-top"
+        val card = course.card(m, "接著學", map, { go(it, top) }, { d -> go(d.optString("lesson"), top, true) }, say?.takeIf { tapped == top }) { mapDay = null; act.render() }
+        return act.narrow(course.folded(m, card, say?.takeIf { tapped != top }?.let { tapped!!.substringAfter('/') to it }) { go(it) })
+    }
+
     /** 照順序學每個做到哪：跟清單分開拿，清單不用等它 */
     private fun mine() {
         val today = LocalDate.now(ZoneId.of("Asia/Taipei"))
@@ -259,7 +316,7 @@ internal class Chip(private val act: NookActivity) {
 
     private fun list(): View {
         if (list == null && note == null && busy == null) load()
-        mine()
+        mine(); mapTick()
         val box0 = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(24)) }
         val head = act.topBar(act.title("晶片"), act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { journey.load(); load() })
         box0.addView(act.searchField(box), LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), 0, dp(16), dp(8)) })
@@ -286,9 +343,18 @@ internal class Chip(private val act: NookActivity) {
             }
             if (chips.isNotEmpty()) box0.addView(act.sideRow(chips))
         }
-        journey.today()?.let(box0::addView)
-        val top = box0.childCount
         placed = false
+        // 第一次在拿時照順序學也先不列，免得回來時整頁換掉
+        val at = map.optString("map_at")
+        val atlas = map.optJSONObject("map") != null || at == "wait"
+        val againMap = { mapDay = null; act.render() }
+        if (map.optJSONObject("map") != null) mapView(l)?.let(box0::addView)
+        else if (at == "wait") box0.addView(act.say(MAP, "載入中…") { againMap() })
+        else {
+            if (at == "fail") box0.addView(act.say(MAP, "讀不到晶片全圖：" + map.optString("map_error")) { againMap() })
+            journey.today()?.let(box0::addView)
+        }
+        val top = box0.childCount
         busy?.takeIf { it == "讀取中…" }?.let { box0.addView(act.say("chip", it, calm && list != null) { load() }) }
         note?.let { box0.addView(act.say("chip", it) { load() }) }
         val secs = l?.optJSONArray("sections")
@@ -297,7 +363,8 @@ internal class Chip(private val act: NookActivity) {
         if (l != null && secs != null) {
             if (l.optInt("total") == 0 && busy == null) box0.addView(act.blank(R.drawable.ic_cpu, str(l, "q")?.let { "找不到「$it」" } ?: "還沒有範例"))
             // 照順序學放最前面，各級收在底下
-            l.optJSONArray("path")?.takeIf { it.length() > 0 }?.let {
+            if (atlas) box0.addView(act.heading("全部範例"))
+            else l.optJSONArray("path")?.takeIf { it.length() > 0 }?.let {
                 box0.addView(routeHead(l))
                 cards(box0, "path", it)
                 box0.addView(act.heading("全部範例"))
@@ -475,6 +542,10 @@ internal class Chip(private val act: NookActivity) {
         root.addView(act.topBar(
             act.iconButton(R.drawable.ic_chevron_left, "回範例", col(R.color.fg)) { back() },
             act.title(str(d, "title") ?: d.optString("file"), true),
+            // 在全圖上的課：接著下一課，不用回去找
+            *listOfNotNull(str(d, "example")?.let { JSONObject(NativeNook.chipMapGo(it)).optJSONObject("after") }?.let { n ->
+                act.soft("下一課") { go(n.optString("key")) }.apply { contentDescription = "下一課：" + n.optString("title") }
+            }).toTypedArray(),
         ))
         // 範例的五步 SystemC 模型 → RTL → 波形 → 電路圖 → 版圖：點了換那一步的檔
         val ex = str(d, "example")
@@ -718,14 +789,30 @@ internal class Chip(private val act: NookActivity) {
         val page = ScrollView(act).apply { addView(box) }
         fillSweep(s)
         val right = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
+        // 電路課有兩張圖：塞在固定高度裡兩張都看不清楚，各給固定高度往下捲（直的整頁一起捲，橫的右欄自己捲）
+        val moving = s.optBoolean("circuit")
+        val tall = moving && !(two && drill == null)
+        fun size(h: Int) = LinearLayout.LayoutParams(MATCH_PARENT, if (moving) dp(h) else 0, if (moving) 0f else 1f).apply { setMargins(dp(8), 0, dp(8), 0) }
         right.addView(word)
-        right.addView(img, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f).apply { setMargins(dp(8), 0, dp(8), 0) })
+        // 電路課：曲線上面是會動的電路圖，下面一列播放鍵和時間
+        circuit = null
+        if (moving) {
+            val c = CircuitImg().also { circuit = it }
+            right.addView(c, size(240))
+            right.addView(c.bar())
+        }
+        right.addView(img, size(300))
         right.addView(act.sideRow(listOf(keys), 0))
+        if (tall) {
+            page.removeView(box)
+            right.addView(box)
+            return without(ScrollView(act).apply { addView(right) })
+        }
         return without(LinearLayout(act).apply {
             isBaselineAligned = false
             if (two && drill == null) {
                 addView(page, LinearLayout.LayoutParams(0, MATCH_PARENT, 42f))
-                addView(right, LinearLayout.LayoutParams(0, MATCH_PARENT, 58f))
+                addView(if (moving) ScrollView(act).apply { addView(right) } else right, LinearLayout.LayoutParams(0, MATCH_PARENT, 58f))
             } else {
                 orientation = LinearLayout.VERTICAL
                 addView(right, LinearLayout.LayoutParams(MATCH_PARENT, 0, 52f))
@@ -733,6 +820,8 @@ internal class Chip(private val act: NookActivity) {
             }
         })
     }
+
+    private var circuit: CircuitImg? = null
 
     private var sweepKeys: LinearLayout? = null
 
@@ -1019,12 +1108,12 @@ internal class Chip(private val act: NookActivity) {
     private fun sweepDo(what: String, a: Int = 0, b: Int = 0) {
         doc = JSONObject(NativeNook.chipDo(what, a.toDouble(), b.toDouble()))
         val s = sweep ?: return act.render()
-        fillSweep(s); curve?.redraw()
+        fillSweep(s); curve?.redraw(); circuit?.invalidate()
     }
 
     private fun fillSay(s: JSONObject) {
         said?.text = s.optString("say")
-        curve?.contentDescription = "電壓曲線：" + s.optString("say")
+        curve?.contentDescription = "曲線圖：" + s.optString("say")
     }
 
     private fun fillSweep(s: JSONObject) {
@@ -1078,7 +1167,7 @@ internal class Chip(private val act: NookActivity) {
         val box = sweepRows ?: return
         box.removeAllViews()
         val rows = s.optJSONArray("rows") ?: JSONArray()
-        if (rows.length() > 0) box.addView(text("量到的（點一列就放大到那裡）", 13f, col(R.color.muted)).apply { setPadding(0, dp(12), 0, dp(4)) })
+        if (rows.length() > 0) box.addView(text(if (s.optBoolean("zooms")) "量到的（點一列就放大到那裡）" else "量到的（點一列會亮起來）", 13f, col(R.color.muted)).apply { setPadding(0, dp(12), 0, dp(4)) })
         for (i in 0 until rows.length()) {
             val r = rows.getJSONObject(i)
             val on = r.optBoolean("on")
@@ -1610,11 +1699,118 @@ internal class Chip(private val act: NookActivity) {
         }
     }
 
+    /**
+     * 會動的電路圖（#1452）：底圖畫一次，線的顏色、點、電壓每一格向 core 要（跟電腦版同一套）疊上去。
+     * 下一格是 onDraw 排的，看不到、換頁了就自己停
+     */
+    private inner class CircuitImg : ImageView(act) {
+        private val d = act.resources.displayMetrics.density
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var paused = false
+        private var last = 0L
+        private var seek = -1.0
+        /** 下一格只排一個：旋鈕換了另外叫 invalidate()，多畫一次不能多一條重畫鏈 */
+        private val tick = Runnable { invalidate() }
+        private var seekBar: SeekBar? = null
+        private var time: TextView? = null
+
+        init { scaleType = ScaleType.FIT_XY; setBackgroundColor(BG); contentDescription = "電路圖：線的顏色是電壓、點是電流" }
+
+        fun bar(): View {
+            lateinit var key: TextView
+            key = act.soft("暫停") {
+                paused = !paused; last = 0L; key.text = if (paused) "播放" else "暫停"; invalidate()
+            }
+            val at = SeekBar(act).apply {
+                max = 1000; contentDescription = "時間"; minimumHeight = dp(48)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(b: SeekBar, p: Int, user: Boolean) {
+                        if (!user) return
+                        paused = true; key.text = "播放"; seek = p / 1000.0; this@CircuitImg.invalidate()
+                    }
+                    override fun onStartTrackingTouch(b: SeekBar) {}
+                    override fun onStopTrackingTouch(b: SeekBar) {}
+                })
+            }.also { seekBar = it }
+            val ms = text("", 12f, col(R.color.muted)).also { time = it }
+            return LinearLayout(act).apply {
+                gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), 0, dp(12), 0)
+                addView(key); addView(at, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(ms)
+            }
+        }
+
+        override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+            super.onSizeChanged(w, h, ow, oh)
+            if (w <= 0 || h <= 0) return
+            draw.execute {
+                val png = NativeNook.chipCircuit((w / d).toDouble(), (h / d).toDouble(), d.toDouble())
+                val bmp = png?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                act.ui.post { if (circuit === this) setImageBitmap(bmp) }
+            }
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (drawable == null) return
+            val now = SystemClock.uptimeMillis()
+            val dt = if (paused || last == 0L) 0.0 else (now - last) / 1000.0
+            last = now
+            val f = NativeNook.chipCircuitFrame(dt, seek, (width / d).toDouble(), (height / d).toDouble())
+            seek = -1.0
+            // 答案蓋著、這個組合沒有算：只有圖
+            val o = if (f == "null") null else JSONObject(f)
+            curve?.cursor = o?.takeIf { !it.isNull("cursor") }?.optDouble("cursor")?.toFloat()
+            if (o != null) {
+                paint.strokeWidth = 2.5f * d; paint.strokeCap = Paint.Cap.ROUND
+                val lines = o.getJSONArray("lines")
+                for (i in 0 until lines.length()) {
+                    val l = lines.getJSONArray(i)
+                    paint.color = 0xFF000000.toInt() or l.getInt(4)
+                    canvas.drawLine(l.getDouble(0).toFloat() * d, l.getDouble(1).toFloat() * d, l.getDouble(2).toFloat() * d, l.getDouble(3).toFloat() * d, paint)
+                }
+                paint.color = 0xFF000000.toInt() or o.getInt("fg")
+                val dots = o.getJSONArray("dots")
+                for (i in 0 until dots.length()) {
+                    val p = dots.getJSONArray(i)
+                    canvas.drawCircle(p.getDouble(0).toFloat() * d, p.getDouble(1).toFloat() * d, 2.5f * d, paint)
+                }
+                paint.textSize = 12f * d
+                val labels = o.getJSONArray("labels")
+                for (i in 0 until labels.length()) {
+                    val l = labels.getJSONArray(i)
+                    val side = l.getInt(3)
+                    paint.textAlign = if (side == 2) Paint.Align.LEFT else Paint.Align.CENTER
+                    val x = l.getDouble(0).toFloat() * d + if (side == 2) 4 * d else 0f
+                    // drawText 的 y 是字的底線
+                    val y = l.getDouble(1).toFloat() * d + when (side) { 0 -> -4 * d; 1 -> 13 * d; else -> 4 * d }
+                    canvas.drawText(l.getString(2), x, y, paint)
+                }
+                if (!paused) seekBar?.progress = (o.getDouble("at") * 1000).roundToInt()
+                time?.text = String.format(Locale.US, "第 %.1f 毫秒", o.getDouble("ms"))
+            }
+            removeCallbacks(tick)
+            // 這個組合沒有算的只有圖，不用一直重畫（換旋鈕會再叫 invalidate）
+            if (o == null) last = 0L else if (!paused) postDelayed(tick, 33)
+        }
+    }
+
     /** 改數值的曲線：這一格亮的、上一格淡的 */
     @SuppressLint("ViewConstructor")
     private inner class CurveImg : ImageView(act) {
         private var busy = false
         private var more = false
+        private val line = Paint().apply { strokeWidth = act.resources.displayMetrics.density }
+
+        /** 電路圖播到的那一刻（CSS 像素）：畫一條直線 */
+        var cursor: Float? = null
+            set(x) { if (field != x) { field = x; invalidate() } }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val x = (cursor ?: return) * act.resources.displayMetrics.density
+            line.color = 0xAAE6E6E6.toInt()
+            canvas.drawLine(x, 0f, x, height.toFloat(), line)
+        }
 
         init { scaleType = ScaleType.FIT_XY; setBackgroundColor(BG) }
 
@@ -1681,6 +1877,8 @@ internal class Chip(private val act: NookActivity) {
         const val TAB = 7
         /** 從十二站開動手題（tapped） */
         private const val LABS = "labs"
+        /** 晶片全圖等多久、從哪裡點的 */
+        private const val MAP = "chip-map"
         const val OPEN_NOTE = "下載、打開中…"
         /** 不用「…中…」結尾：合成要幾秒到幾十秒，8 秒就說「比平常久」是騙人；真的太久由 Rust 回錯誤 */
         const val SCH_NOTE = "正在準備電路圖，沒合成過的要等幾秒，好了自己打開"

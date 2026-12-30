@@ -17,6 +17,7 @@ gpui_kit::assets::icon_assets!(
         CloudOff,
         Download,
         FileCode,
+        Flag,
         Flame,
         FolderPlus,
         GraduationCap,

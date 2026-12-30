@@ -1176,7 +1176,7 @@ impl Root {
                     }
                 } else if full {
                     // 還沒開檔、沒點範例：範例清單（#1196；後端的 chip 要有設計，畫面留 natasha）
-                    s.visible = self.ex_seen();
+                    s.visible = self.cm_seen().unwrap_or_else(|| self.ex_seen());
                 }
             }
             // 上課中：哪位老師、哪一張、講到第幾句（課的內容後端照 id 讀）

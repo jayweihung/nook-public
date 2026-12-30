@@ -60,6 +60,12 @@ const LIMITS: Limits = Limits {
 const MAX_TEXT_CHARS: usize = 256;
 /// 檔裡存的文字總位元組上限，超過的不讀、標 [`Layout::truncated`]
 const MAX_TEXT_BYTES: usize = 64 << 20;
+/// 結構、圖層種類的上限。每個結構都存一份「有哪些圖層」的位元（圖層數/64 個字），兩個數都不設限的話，
+/// 幾十 MB 的檔就能配到好幾 GB。真的整顆晶片是幾千個結構、幾十個圖層
+const MAX_CELLS: usize = 200_000;
+const MAX_LAYERS: usize = 1_024;
+/// 一個結構攤平後最多擺幾次，超過的當壞檔（一個 AREF 32767×32767 就超過）
+const MAX_PLACED: u64 = 1_000_000_000;
 /// 參照層數上限（讀檔時遞迴算外框，背景執行緒的堆疊也夠）
 const MAX_DEPTH: usize = 256;
 
@@ -180,8 +186,12 @@ impl Layout {
     /// 解記憶體裡的 GDS
     pub fn parse(bytes: &[u8]) -> Result<Layout, String> {
         // gdsii 碰到壞檔可能 panic（wave 對 wellen 也這樣接）
-        std::panic::catch_unwind(|| parse_limited(bytes, MAX_SHAPES))
-            .unwrap_or_else(|_| Err("GDS 檔壞了，讀不了".into()))
+        let l = std::panic::catch_unwind(|| parse_limited(bytes, MAX_SHAPES))
+            .unwrap_or_else(|_| Err("GDS 檔壞了，讀不了".into()))?;
+        if l.placed.iter().any(|&n| n > MAX_PLACED) {
+            return Err(format!("GDS 檔有結構重複擺超過 {MAX_PLACED} 次"));
+        }
+        Ok(l)
     }
 
     /// 圖層清單，照 (layer, datatype) 排；[`ViewPolygon::layer`] 等是這裡的索引
@@ -635,11 +645,19 @@ fn parse_limited(bytes: &[u8], max_shapes: usize) -> Result<Layout, String> {
     };
     let mut keys: HashMap<(i16, i16), u32> = HashMap::new();
     let mut layer_keys: Vec<(i16, i16)> = Vec::new();
-    let mut layer_of = |k: (i16, i16)| {
-        *keys.entry(k).or_insert_with(|| {
-            layer_keys.push(k);
-            layer_keys.len() as u32 - 1
-        })
+    // 超過上限的圖層先都記成最後一個，讀完整檔回錯誤
+    let mut too_many_layers = false;
+    let mut layer_of = |k: (i16, i16), over: &mut bool| {
+        if let Some(&i) = keys.get(&k) {
+            return i;
+        }
+        if layer_keys.len() >= MAX_LAYERS {
+            *over = true;
+            return MAX_LAYERS as u32 - 1;
+        }
+        layer_keys.push(k);
+        keys.insert(k, layer_keys.len() as u32 - 1);
+        layer_keys.len() as u32 - 1
     };
     // 參照的名字只存一份（大檔幾百萬個參照大多指同幾個標準元件）
     let mut names: HashMap<String, u32> = HashMap::new();
@@ -666,7 +684,12 @@ fn parse_limited(bytes: &[u8], max_shapes: usize) -> Result<Layout, String> {
                     ..Cell::default()
                 })
             }
-            GdsEvent::StructureEnd => cells.push(cur.take().ok_or("GDS 檔的結構沒有開頭")?),
+            GdsEvent::StructureEnd => {
+                if cells.len() >= MAX_CELLS {
+                    return Err(format!("GDS 檔的結構超過 {MAX_CELLS} 個"));
+                }
+                cells.push(cur.take().ok_or("GDS 檔的結構沒有開頭")?);
+            }
             GdsEvent::LibraryEnd => ended = true,
             GdsEvent::Property(_) => {}
             GdsEvent::Element(e) => {
@@ -675,14 +698,14 @@ fn parse_limited(bytes: &[u8], max_shapes: usize) -> Result<Layout, String> {
                     Element::Boundary(b) => {
                         if let Some(p) = closed(xy(&b.xy)) {
                             if room.shape(p.len()) {
-                                c.shape(layer_of((b.layer, b.datatype)), p);
+                                c.shape(layer_of((b.layer, b.datatype), &mut too_many_layers), p);
                             }
                         }
                     }
                     Element::Box(b) => {
                         if let Some(p) = closed(xy(&b.xy)) {
                             if room.shape(p.len()) {
-                                c.shape(layer_of((b.layer, b.boxtype)), p);
+                                c.shape(layer_of((b.layer, b.boxtype), &mut too_many_layers), p);
                             }
                         }
                     }
@@ -696,7 +719,7 @@ fn parse_limited(bytes: &[u8], max_shapes: usize) -> Result<Layout, String> {
                         )?;
                         for q in quads {
                             if room.shape(q.len()) {
-                                c.shape(layer_of((p.layer, p.datatype)), q);
+                                c.shape(layer_of((p.layer, p.datatype), &mut too_many_layers), q);
                             }
                         }
                     }
@@ -708,7 +731,11 @@ fn parse_limited(bytes: &[u8], max_shapes: usize) -> Result<Layout, String> {
                             None => text.to_owned(),
                         };
                         if room.text(text.len()) {
-                            c.texts.push((layer_of((t.layer, t.texttype)), at, text));
+                            c.texts.push((
+                                layer_of((t.layer, t.texttype), &mut too_many_layers),
+                                at,
+                                text,
+                            ));
                         }
                     }
                     Element::Sref(s) => {
@@ -758,6 +785,9 @@ fn parse_limited(bytes: &[u8], max_shapes: usize) -> Result<Layout, String> {
     }
     if !ended || cur.is_some() {
         return Err("GDS 檔不完整（沒有結尾），可能被截斷".into());
+    }
+    if too_many_layers {
+        return Err(format!("GDS 檔的圖層超過 {MAX_LAYERS} 種"));
     }
     let (db_in_user, db_in_meters) = units.ok_or("GDS 檔沒有單位")?;
     if !(db_in_user.is_finite()
@@ -876,12 +906,7 @@ fn parse_limited(bytes: &[u8], max_shapes: usize) -> Result<Layout, String> {
             bb = Some(union(bb, b));
         }
     }
-    let lim = |v: f64| v.is_finite() && v >= f64::from(i32::MIN) && v <= f64::from(i32::MAX);
-    let bounds = match bb {
-        Some(b) if !b.iter().all(|&v| lim(v)) => return Err("展開後座標超出範圍".into()),
-        Some([x0, y0, x1, y1]) => Some(Rect { x0, y0, x1, y1 }),
-        None => None,
-    };
+    let bounds = bb.map(|[x0, y0, x1, y1]| Rect { x0, y0, x1, y1 });
     Ok(Layout {
         lib_name,
         tops: tops.iter().map(|&i| cells[i].name.clone()).collect(),
@@ -897,6 +922,10 @@ fn parse_limited(bytes: &[u8], max_shapes: usize) -> Result<Layout, String> {
         bounds,
         placed: mult,
     })
+}
+
+fn in_range(v: f64) -> bool {
+    v.is_finite() && v >= f64::from(i32::MIN) && v <= f64::from(i32::MAX)
 }
 
 fn union(a: Option<[f64; 4]>, b: [f64; 4]) -> [f64; 4] {
@@ -994,6 +1023,10 @@ impl Hier<'_> {
             for i in 0..w {
                 self.has[ci * w + i] |= self.has[k * w + i];
             }
+        }
+        // 每個結構都核（不只頂層）：上層拿到的子結構外框一定在範圍裡，轉換不會算出無限大
+        if bb.is_some_and(|b| !b.iter().all(|&v| in_range(v))) {
+            return Err("展開後座標超出範圍".into());
         }
         self.height[ci] = height + 1;
         if height > MAX_DEPTH {
@@ -1677,14 +1710,14 @@ mod tests {
                 vec![aref("E", 32767, 32767, &[0, 0, 32767, 0, 0, 32767])],
             ),
         ]);
-        let l = Layout::parse(&bytes).unwrap();
+        let l = parse_limited(&bytes, MAX_SHAPES).unwrap();
         assert!(!l.truncated && l.bounds().is_none());
         // 十億個疊在同一處（間距 0）：放大看也只畫一個
         let bytes = gds(vec![
             ("D", vec![rect(1, 0, 0, 100, 100)]),
             ("T", vec![aref("D", 32767, 32767, &[0, 0, 0, 0, 0, 0])]),
         ]);
-        let l = Layout::parse(&bytes).unwrap();
+        let l = parse_limited(&bytes, MAX_SHAPES).unwrap();
         let w = Rect {
             x0: 0.0,
             y0: 0.0,
@@ -1700,7 +1733,7 @@ mod tests {
                 vec![aref("D", 32767, 32767, &[0, 0, 32767, 0, 0, 32767])],
             ),
         ]);
-        let l = Layout::parse(&bytes).unwrap();
+        let l = parse_limited(&bytes, MAX_SHAPES).unwrap();
         let w = Rect {
             x0: 0.0,
             y0: 0.0,
@@ -2056,6 +2089,46 @@ mod tests {
             }
         }
         assert!(Layout::parse(b"not a gds file at all").is_err());
+    }
+
+    #[test]
+    fn 惡意的檔都回錯誤() {
+        let err = |b: &[u8], want: &str| {
+            let e = Layout::parse(b).unwrap_err();
+            assert!(e.contains(want), "{want}：{e}");
+        };
+        let one = || vec![rect(1, 0, 0, 1, 1)];
+        // 一格重複 32767×32767 次（空的結構也一樣）
+        for cell in [one(), vec![]] {
+            let big = aref("D", 32767, 32767, &[0, 0, 32767, 0, 0, 32767]);
+            err(&gds(vec![("D", cell), ("T", vec![big])]), "重複");
+        }
+        // 座標超大：放大幾十萬倍
+        let huge = sref("D", 0, 0, strans(false, 900_000.0, 0.0));
+        err(
+            &gds(vec![
+                ("D", vec![rect(1, 0, 0, 10_000, 10_000)]),
+                ("T", vec![huge]),
+            ]),
+            "座標",
+        );
+        // 子結構先超出範圍、疊很多層也不會算出無限大
+        let names: Vec<&'static str> = (0..60).map(|i| &*format!("M{i}").leak()).collect();
+        let mut cells = vec![(names[0], one())];
+        for i in 1..names.len() {
+            let r = sref(names[i - 1], 0, 0, strans(false, 900_000.0, 30.0));
+            cells.push((names[i], vec![r]));
+        }
+        err(&gds(cells), "座標");
+        // 結構太多、圖層太多
+        let many: Vec<_> = (0..=MAX_CELLS)
+            .map(|i| (&*format!("E{i}").leak(), vec![]))
+            .collect();
+        err(&gds(many), "結構超過");
+        let layers = (0..=MAX_LAYERS as i16)
+            .map(|i| rect(i, 0, 0, 1, 1))
+            .collect();
+        err(&gds(vec![("T", layers)]), "圖層超過");
     }
 
     #[test]

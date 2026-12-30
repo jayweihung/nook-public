@@ -7,12 +7,14 @@
 //! 原始碼（chip/src.rs）：模擬的設計的 .v／.sv 存到快取一樣走 chip_open；主控台點錯誤那行跳過去。
 
 mod board;
+mod circuit;
 mod decode;
 mod examples;
 mod flow;
 mod gds;
 pub(crate) mod journey;
 mod leaf;
+mod map;
 mod play;
 mod sch;
 mod scope;
@@ -92,6 +94,8 @@ pub(crate) struct Chip {
     acc: f32,
     sim: sim::Sim,
     ex: examples::Examples,
+    /// 晶片全圖（#1452）
+    map: map::Panel,
     trig: trig::Panel,
     dec: decode::Panel,
     board: board::Panel,
@@ -1128,12 +1132,17 @@ impl Root {
                     .clone()
                     .map(|n| div().text_size(tx(13.)).text_color(rgb(t.warn)).child(n)),
             )
-            // 右邊放不下首頁卡片時，今天這一站放在清單最上面
+            // 右邊放不下時，全圖（還沒有就今天這一站）放在清單最上面
             .children(
                 (!roomy && c.cur.is_none())
-                    .then(|| self.jr_today(journey::Jr::Chip, t, cx))
-                    .flatten()
-                    .map(|d| div().mt(px(12.)).child(d)),
+                    .then(|| {
+                        let old = |cx: &mut Context<Self>| {
+                            let today = self.jr_today(journey::Jr::Chip, t, cx);
+                            div().children(self.cm_bad(t, cx)).children(today)
+                        };
+                        (self.cm_body(520., t, cx)).unwrap_or_else(|| old(cx))
+                    })
+                    .map(|d| div().flex_none().mt(px(12.)).child(d)),
             )
             .child(div().mt(px(16.)).child(self.ex_view(roomy, t, cx)))
             .children(self.sim_view(t, cx))
@@ -1197,8 +1206,13 @@ impl Root {
             )
             .into_any_element()
                 });
+                // 全圖上就有十二站的下一站，上面不再放一塊
+                let today = (!self.cm_takes())
+                    .then(|| self.jr_today(journey::Jr::Chip, t, cx))
+                    .flatten();
                 (div().size_full().flex().flex_col().gap(px(16.)))
-                    .children(self.jr_today(journey::Jr::Chip, t, cx))
+                    .children(self.cm_bad(t, cx))
+                    .children(today)
                     .child(div().flex_1().min_h_0().flex().flex_col().child(list))
                     .into_any_element()
             }
@@ -1377,10 +1391,14 @@ impl Root {
         // 說明分頁不顯示主畫面的讀數和按鍵（那些鍵在說明分頁不動）
         let (info, hint) = if about {
             (None, "Tab 換分頁 · Esc 回到主畫面")
-        } else if sweep.is_some() {
+        } else if let Some(s) = sweep {
             (
                 None,
-                "點旋鈕的格子換數值 · 點一項量測放大到那段 · Tab 換分頁 · Esc 回到主畫面",
+                if s.zooms() {
+                    "點旋鈕的格子換數值 · 點一項量測放大到那段 · Tab 換分頁 · Esc 回到主畫面"
+                } else {
+                    "點旋鈕的格子換數值 · Tab 換分頁 · Esc 回到主畫面"
+                },
             )
         } else if write.is_some() {
             (
@@ -1468,6 +1486,7 @@ impl Root {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.chip.title(d.path())),
             )
+            .children(self.cm_next(d.path(), cx))
             .when(!tight && has_left, |bar| {
                 bar.child(split::fold_button(split::CHIP_LEFT.key, left_label, cx))
             })
