@@ -71,6 +71,8 @@ pub fn intact(app: &Path) -> bool {
 
 /// 等這個程序結束，再打開 `app`。本來在最前面（`front`）就開在最前面，不然開在後面（`open -g`：
 /// 不搶正在打字的視窗；新的那份要自己認 `args`，不把自己叫到前面）。叫完就照平常的方式結束自己；
+/// 一定要 `-n`：程序結束後系統的登記還會留著零點幾秒，沒有 `-n` 這時 `open` 去叫那份已經不在的，
+/// 錯誤 -600，什麼都沒開（2026-12-30 21:45 關掉就沒回來）。
 /// 一分鐘還沒結束就不開了，不然之後他自己關掉時會又被打開。`args` 看得到（`ps`），只放旗標
 pub fn again(app: &Path, front: bool, args: &[&str]) -> std::io::Result<()> {
     after(std::process::id(), 600, "/usr/bin/open", app, front, args)
@@ -91,7 +93,7 @@ while kill -0 "$0" 2>/dev/null; do [ $((n-=1)) -gt 0 ] || exit 1; sleep 0.1; don
     c.args(["-c", wait])
         .args([&pid.to_string(), &tries.to_string()])
         .arg(open);
-    c.args((!front).then_some("-g"));
+    c.arg("-n").args((!front).then_some("-g"));
     c.arg(app).arg("--args").args(args);
     // 自己一組：App 結束時不會跟著被收掉
     #[cfg(unix)]
@@ -196,7 +198,8 @@ mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// 舊的還在跑就不開；結束後才開，路徑有空白、參數都原樣交過去；本來在後面才帶 `-g`
+    /// 舊的還在跑就不開；結束後才開，路徑有空白、參數都原樣交過去；本來在後面才帶 `-g`，
+    /// 兩種都要帶 `-n`（沒帶會偶爾關掉就沒開回來，#1450）
     #[cfg(unix)]
     #[test]
     fn opens_only_after_the_old_one_is_gone() {
@@ -214,8 +217,8 @@ mod tests {
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         let app = Path::new("/x/My App.app");
         for (front, want) in [
-            (false, "-g\n/x/My App.app\n--args\n--a\nb c\n"),
-            (true, "/x/My App.app\n--args\n--a\nb c\n"),
+            (false, "-n\n-g\n/x/My App.app\n--args\n--a\nb c\n"),
+            (true, "-n\n/x/My App.app\n--args\n--a\nb c\n"),
         ] {
             let mut old = Command::new("/bin/sleep").arg("60").spawn().unwrap();
             after(

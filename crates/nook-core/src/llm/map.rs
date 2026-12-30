@@ -271,7 +271,7 @@ pub enum Make {
 }
 
 /// 數學課的互動種類
-const MATH: [&str; 30] = [
+const MATH: [&str; 35] = [
     "vector",
     "matmul",
     "transform",
@@ -302,6 +302,11 @@ const MATH: [&str; 30] = [
     "kvcache",
     "quant",
     "roof",
+    "norm",
+    "rope",
+    "glu",
+    "gqa",
+    "ablate",
 ];
 
 impl<'de> Deserialize<'de> for Make {

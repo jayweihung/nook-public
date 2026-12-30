@@ -42,7 +42,26 @@ fn drilling(d: &Doc) -> bool {
 }
 
 /// 給 Kotlin 的：這個範例不能撥、在做動手題是 null
-pub(super) fn json(play: Option<&Playing>, d: &Doc, ex: Option<&Example>, o: &Opened) -> Value {
+/// 在撥的時候畫面上那句（輸出是 x 會補一句，所以要讀游標那一刻的值）
+pub(super) fn say_now(g: &mut Chip) -> Option<String> {
+    let x = g.play.as_ref()?;
+    let d = g.doc.as_mut()?;
+    let p = x.on(&d.path)?;
+    let Body::Wave(o) = &mut d.body else {
+        return None;
+    };
+    let t = o.now();
+    let lit = cb::values(&mut o.wave, &o.slots, t).ok()?;
+    Some(p.view_at(&o.tree, &o.slots, &lit).say)
+}
+
+pub(super) fn json(
+    play: Option<&Playing>,
+    d: &Doc,
+    ex: Option<&Example>,
+    o: &Opened,
+    say: Option<&str>,
+) -> Value {
     if ex.and_then(|x| x.playable()).is_none() || drilling(d) {
         return Value::Null;
     }
@@ -59,7 +78,7 @@ pub(super) fn json(play: Option<&Playing>, d: &Doc, ex: Option<&Example>, o: &Op
             Tone::Busy => "busy",
             Tone::Bad => "bad",
         }),
-        "say": v.as_ref().map(|v| v.say.as_str()),
+        "say": say.or(v.as_ref().map(|v| v.say.as_str())),
         "pokes": v.as_ref().map(|v| v.pokes.as_slice()),
         "busy": v.as_ref().is_some_and(|v| v.busy),
         "more": v.as_ref().is_some_and(|v| v.can_more),

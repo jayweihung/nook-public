@@ -391,6 +391,61 @@ impl Play {
     }
 }
 
+impl Play {
+    /// 板子上有輸出是 x（電路還沒被重設，自己撥一打開最常見）：補一句，免得以為壞了。沒有就是 None
+    pub fn unknown(&self, tree: &[Module], slots: &[Slot], lit: &[String]) -> Option<String> {
+        let (out, _) = (slots.iter().zip(lit))
+            .find(|(s, v)| self.input(tree, s).is_none() && v.contains('x'))?;
+        let reset = (self.spec.inputs.iter().enumerate())
+            .find_map(|(i, x)| reset_level(&x.sig).map(|on| (i, x, on)));
+        let out = &out.name;
+        Some(match reset {
+            Some((i, x, on)) => {
+                // 第幾拍按下重設的（撥的照拍數排）；一開始就按著的算第 0 拍
+                let hit = (self.pokes.iter()).find(|p| p[1] as usize == i && p[2] == on);
+                match hit.map(|p| p[0]).or((x.init == on).then_some(0)) {
+                    Some(n) => {
+                        format!("{out} 是 x：重設是第 {n} 拍撥的，要看到第 {n} 拍之後才有值")
+                    }
+                    None => format!(
+                        "{out} 是 x：還不知道是多少。先把「{}」撥成 {on}、跑一次，它就有值了",
+                        x.name
+                    ),
+                }
+            }
+            None => {
+                format!("{out} 是 x：還不知道是多少，往後看一拍；看到最後還是 x 就按「多跑幾拍」")
+            }
+        })
+    }
+
+    /// 在撥的時候畫面上那句：平常的那句後面，輸出是 x 就再補 [`Play::unknown`]
+    pub fn view_at(&self, tree: &[Module], slots: &[Slot], lit: &[String]) -> View {
+        let mut v = self.view();
+        if let (Tone::Calm, Some(more)) = (v.tone, self.unknown(tree, slots, lit)) {
+            v.say = format!("{}。{more}", v.say);
+        }
+        v
+    }
+}
+
+/// 訊號是不是重設，是的話撥成多少算按下去（rst_n、mr_n、reset_b、rstn 這種低電位的是 0）
+fn reset_level(sig: &str) -> Option<u32> {
+    let name = sig.rsplit('.').next().unwrap_or(sig).to_ascii_lowercase();
+    match ["_n", "_bar", "_b"]
+        .iter()
+        .find_map(|k| name.strip_suffix(k))
+    {
+        Some(b) => ["rst", "reset", "clr", "clear", "mr"]
+            .contains(&b)
+            .then_some(0),
+        None if ["rstn", "resetn"].contains(&name.as_str()) => Some(0),
+        None => ["rst", "reset", "clr", "clear", "mr"]
+            .contains(&name.as_str())
+            .then_some(1),
+    }
+}
+
 impl Client {
     /// 送出去跑，或看跑到哪；跑完就把波形下載到 `dir`
     pub fn eda_play(&self, want: &Want, dir: &Path) -> Result<Got> {
@@ -456,6 +511,106 @@ mod tests {
         assert_eq!((&w.what, ms), (&What::Look("r1".into()), LOOK_MS.0));
         assert!(p.got(&w, Ok(Got::Wave("/x/wave.fst".into()))));
         pokes
+    }
+
+    fn sigs(names: &[&str]) -> Vec<Module> {
+        vec![Module {
+            path: "Top".into(),
+            signals: (names.iter().enumerate())
+                .map(|(id, n)| crate::wave::SigInfo {
+                    id,
+                    name: n.to_string(),
+                    width: 4,
+                })
+                .collect(),
+        }]
+    }
+
+    fn slot(name: &str, id: usize) -> Slot {
+        Slot {
+            kind: crate::board::Kind::Leds,
+            name: name.into(),
+            sigs: vec![id],
+            take: None,
+        }
+    }
+
+    #[test]
+    fn 輸出是x_叫他先撥重設_撥過就說等下一拍() {
+        let spec: Spec = serde_json::from_str(
+            r#"{"step":2,"inputs":[
+                {"sig":"Top.en","name":"允許 en","width":1,"init":0},
+                {"sig":"Top.rst","name":"重設 rst","width":1,"init":0}]}"#,
+        )
+        .unwrap();
+        let mut p = Play::new("counter-4bit", spec);
+        let tree = sigs(&["en", "rst", "count"]);
+        let slots = [
+            slot("允許 en", 0),
+            slot("重設 rst", 1),
+            slot("計數 count", 2),
+        ];
+        let lit = |c: &str| vec!["0".to_string(), "0".into(), c.into()];
+        // 一打開就照預設跑一次（還沒撥）
+        assert!(p.run());
+        ran(&mut p);
+        let v = p.view_at(&tree, &slots, &lit("xxxx"));
+        assert_eq!(
+            v.say,
+            "點開關就撥過去，再按「跑一次」。計數 count 是 x：還不知道是多少。先把「重設 rst」撥成 1、跑一次，它就有值了"
+        );
+        assert_eq!(
+            p.view_at(&tree, &slots, &lit("0011")).say,
+            p.view().say,
+            "有值就不補"
+        );
+        // 輸入是 x 不算（開關是他撥的）
+        let x_in = vec!["x".to_string(), "0".into(), "0011".into()];
+        assert_eq!(p.unknown(&tree, &slots, &x_in), None);
+        p.flip(1, 0, 0);
+        assert_eq!(
+            p.view_at(&tree, &slots, &lit("xxxx")).say,
+            p.view().say,
+            "改了還沒跑：不補"
+        );
+        assert!(p.run());
+        ran(&mut p);
+        let v = p.view_at(&tree, &slots, &lit("xxxx"));
+        assert!(
+            v.say
+                .ends_with("計數 count 是 x：重設是第 0 拍撥的，要看到第 0 拍之後才有值"),
+            "{}",
+            v.say
+        );
+        // 第 3 拍才撥重設：回頭看前面還是 x，叫他看到第 3 拍之後
+        let mut q = p.clone();
+        q.clear();
+        q.flip(1, 0, 7);
+        let say = q.unknown(&tree, &slots, &lit("xxxx")).unwrap();
+        assert!(say.contains("第 3 拍撥的，要看到第 3 拍之後"), "{say}");
+        // 沒有重設的（D 正反器）：往後看一拍就有
+        let spec: Spec = serde_json::from_str(
+            r#"{"step":2,"inputs":[{"sig":"Top.en","name":"資料 data","width":1,"init":0}]}"#,
+        )
+        .unwrap();
+        let d = Play::new("d-flip-flop", spec);
+        let say = d.unknown(&tree, &slots, &lit("xxxx")).unwrap();
+        assert!(say.contains("往後看一拍；"), "{say}");
+        // 在跑、出錯不補
+        p.run();
+        assert_eq!(p.view_at(&tree, &slots, &lit("xxxx")).tone, Tone::Busy);
+    }
+
+    #[test]
+    fn 重設的名字_低電位的撥成0() {
+        assert_eq!(reset_level("Top.rst"), Some(1));
+        assert_eq!(reset_level("Top.u.reset"), Some(1));
+        assert_eq!(reset_level("Top.mr_n"), Some(0));
+        assert_eq!(reset_level("Top.rst_n"), Some(0));
+        assert_eq!(reset_level("Top.rstn"), Some(0));
+        assert_eq!(reset_level("Top.reset_b"), Some(0));
+        assert_eq!(reset_level("Top.en"), None);
+        assert_eq!(reset_level("Top.first"), None);
     }
 
     #[test]

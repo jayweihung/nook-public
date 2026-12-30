@@ -54,8 +54,9 @@ const SIDE_MIN_W: f32 = 1000.;
 const CARDS_MIN_W: f32 = 640.;
 /// 內容區窄於這個：訊號樹（圖層、同設計的檔）不跟圖並排，改成上面一顆鈕切換
 const LEFT_MIN_W: f32 = 720.;
-/// 波形下面空到這麼高才寫「看哪裡」；一行字最寬
+/// 波形下面的「看哪裡」最少這麼高、波形最少留幾列（兩個都放不下就不寫，「說明」分頁還有）；一行字最寬
 const LOOK_MIN_H: f32 = 110.;
+const LOOK_ROWS: f64 = 5.;
 const LOOK_W: f32 = 720.;
 
 #[derive(Default)]
@@ -1544,7 +1545,9 @@ impl Root {
             });
         let tabs = self.chip_tabs(d, t, cx);
         let below = match d {
-            Doc::Wave(o) if !bare && drill.is_none() && wave_h.is_some() => self.look_below(o, t),
+            Doc::Wave(o) if !bare && drill.is_none() => {
+                wave_h.and_then(|h| self.look_below(o, h, t))
+            }
             _ => None,
         };
         let board = match d {
@@ -1643,11 +1646,18 @@ impl Root {
                                 .children(board)
                                 .child(
                                     div()
+                                        .relative()
                                         .flex_1()
                                         .min_h_0()
                                         .flex()
                                         .flex_col()
-                                        // 訊號不多時波形只佔它要的高度
+                                        .child(
+                                            (div().absolute().size_full()).child(surface(
+                                                self.chip.room.clone(),
+                                                |_, _, _| {},
+                                            )),
+                                        )
+                                        // 訊號不多時波形只佔它要的高度；多到擠掉下面的說明就自己捲
                                         .child(
                                             div()
                                                 .min_h(
@@ -1671,24 +1681,18 @@ impl Root {
     }
 
     /// 訊號不多時波形下面空著：寫這個範例看哪裡、名詞（同「說明」分頁那張卡）。空得不夠就不寫
-    fn look_below(&self, o: &Opened, t: &Tokens) -> Option<AnyElement> {
+    fn look_below(&self, o: &Opened, wave_h: f32, t: &Tokens) -> Option<AnyElement> {
         let x = self.ex_here(&o.path)?;
         if x.look_at.trim().is_empty() {
             return None;
         }
-        let room = self.chip.room.clone();
-        let fits = unpx(room.get().size.height) >= LOOK_MIN_H;
+        // 波形至少留 [`LOOK_ROWS`] 列，剩下的先給說明
+        let rows = (dw::AXIS_H + LOOK_ROWS * dw::ROW_H) as f32;
+        let fits = unpx(self.chip.room.get().size.height) >= wave_h.min(rows) + LOOK_MIN_H;
         Some(
             div()
-                .relative()
                 .flex_1()
-                .min_h_0()
-                .child(
-                    div()
-                        .absolute()
-                        .size_full()
-                        .child(surface(room, |_, _, _| {})),
-                )
+                .min_h(px(if fits { LOOK_MIN_H } else { 0. }))
                 .when(fits, |d| {
                     d.child(
                         div()

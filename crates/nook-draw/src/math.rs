@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use crate::wave::{css, mix, WaveColors};
 
 mod adam;
+mod arch;
 mod batch;
 mod bigram;
 mod confuse;
@@ -118,6 +119,12 @@ enum Kind {
     Mask(mask::Mask),
     Lora(lora::Lora),
     Confuse(confuse::Confuse),
+    Norm(arch::Norm),
+    Rope(arch::Rope),
+    Glu(arch::Glu),
+    Gqa(arch::Gqa),
+    // 放堆上：不然 math 的 Kind 整個被它撐大
+    Ablate(Box<arch::Ablate>),
 }
 
 /// 每一種互動都要會的事；說明見 `Math` 的同名函式
@@ -171,6 +178,11 @@ impl Math {
             "quant" => Kind::Quant(inference::Quant::new(params)?),
             "roof" => Kind::Roof(inference::Roof::new(params)?),
             "latency" => Kind::Latency(latency::Latency::new(params)?),
+            "norm" => Kind::Norm(arch::Norm::new(params)),
+            "rope" => Kind::Rope(arch::Rope::new(params)),
+            "glu" => Kind::Glu(arch::Glu::new(params)),
+            "gqa" => Kind::Gqa(arch::Gqa::new(params)),
+            "ablate" => Kind::Ablate(Box::new(arch::Ablate::new(params)?)),
             _ => return None,
         };
         Some(Math { kind })
@@ -208,6 +220,11 @@ impl Math {
             Kind::Mask(p) => p,
             Kind::Lora(p) => p,
             Kind::Confuse(p) => p,
+            Kind::Norm(p) => p,
+            Kind::Rope(p) => p,
+            Kind::Glu(p) => p,
+            Kind::Gqa(p) => p,
+            Kind::Ablate(p) => p.as_ref(),
         }
     }
 
@@ -243,6 +260,11 @@ impl Math {
             Kind::Mask(p) => p,
             Kind::Lora(p) => p,
             Kind::Confuse(p) => p,
+            Kind::Norm(p) => p,
+            Kind::Rope(p) => p,
+            Kind::Glu(p) => p,
+            Kind::Gqa(p) => p,
+            Kind::Ablate(p) => p.as_mut(),
         }
     }
 

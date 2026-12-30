@@ -1266,3 +1266,38 @@ fn hidden_dropped_pills_stay_out_of_short_pane() {
     assert_eq!(labels.len(), 1, "{labels:?}");
     assert!(labels[0].0 == "DIF" && labels[0].1 >= pw, "{labels:?} {pw}");
 }
+
+/// 建圖時膠囊排不下會移進圖區；改成固定貼軸後全部回到軸上
+#[test]
+fn pill_thinning_can_be_turned_off_after_build() {
+    let o = ChartOptions {
+        dropped_pills_in_pane: true,
+        pills_min_ticks: 50,
+        ..Default::default()
+    };
+    let mut c = Chart::new(o, Box::new(FixedWidthMeasurer), 360.0, 300.0);
+    c.set_times(
+        (0..30)
+            .map(|i| HorzTime::parse_business_day(&format!("2026-01-{:02}", i + 1)).unwrap())
+            .collect(),
+    );
+    c.set_lines(vec![Line {
+        values: (0..30).map(|i| Some(f64::from(i))).collect(),
+        options: LineOptions::moving_average("#2196f3"),
+    }]);
+    c.set_axis_pills(vec![fixed("昨收", 10.0)]);
+    c.fit_content();
+    let in_axis = |c: &mut Chart| {
+        let f = c.render();
+        let pw = f.layout.pane_width;
+        (f.overlay.iter().chain(&f.price_axis_top))
+            .find_map(|p| match p {
+                Prim::Text { text, x, .. } if text == "昨收" => Some(*x >= pw),
+                _ => None,
+            })
+            .expect("昨收 那顆要畫得出來")
+    };
+    assert!(!in_axis(&mut c));
+    c.set_pill_thinning(0, false);
+    assert!(in_axis(&mut c));
+}

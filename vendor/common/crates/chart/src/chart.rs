@@ -2434,6 +2434,12 @@ impl Chart {
         self.axis_pills = pills;
     }
 
+    /// 建圖後改 `pills_min_ticks`、`pills_keep_alternate_ticks`：同一張圖換一種標的、膠囊要改成固定貼軸（0、false）時用
+    pub fn set_pill_thinning(&mut self, min_ticks: usize, keep_alternate: bool) {
+        self.options.pills_min_ticks = min_ticks;
+        self.options.pills_keep_alternate_ticks = keep_alternate;
+    }
+
     /// 固定畫在圖區、貼右價格軸那側的膠囊（試算的停損、停利這類可拖的線）：跟 `dropped_pills_in_pane` 移進來的同一套排法，
     /// 不管那個選項開沒開；不佔 pills_min_ticks／pills_keep_alternate_ticks 的名額，也不算進 `pills_axis_width`，
     /// 拖線時軸寬不會跳

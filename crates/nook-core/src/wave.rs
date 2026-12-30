@@ -779,7 +779,7 @@ fn unit_name(exp: i8) -> Option<&'static str> {
     UNITS.iter().find(|u| u.1 == exp).map(|u| u.0)
 }
 
-/// 時間軸左上那個單位字：檔案的單位（1ns → "ns"，10ps → "10 ps"）
+/// 檔案的單位寫成字，認不得時才寫在時間軸左上（1ns → "ns"，10ps → "10 ps"）
 pub fn unit(scale: Option<Scale>) -> String {
     let Some(s) = scale else {
         return String::new();
@@ -818,8 +818,18 @@ fn fmt(scale: Option<Scale>, t: u64, digits: usize) -> String {
     format!("{n} {name}")
 }
 
-/// 同 [`fmt_time`]，小數寫到底：給 Natasha 看的時間要能照字換回同一刻（[`read_time`]）
-pub(crate) fn exact_time(scale: Option<Scale>, t: u64) -> String {
+/// [`unit`] 寫出來的字換回 [`Scale`]（"ns"、"10 ps"）；不是時間單位是 None
+pub fn scale_of(unit: &str) -> Option<Scale> {
+    let (factor, name) = unit.split_once(' ').unwrap_or(("1", unit));
+    Some(Scale {
+        factor: factor.parse().ok()?,
+        exp: UNITS.iter().find(|u| u.0 == name)?.1,
+    })
+}
+
+/// 同 [`fmt_time`]，小數寫到底：給 Natasha 看的時間要能照字換回同一刻（[`read_time`]），
+/// 放大很深的時間軸相鄰刻度也分得開（最多九位小數，再深就會寫成一樣）
+pub fn exact_time(scale: Option<Scale>, t: u64) -> String {
     fmt(scale, t, 9)
 }
 

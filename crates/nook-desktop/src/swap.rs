@@ -4,6 +4,8 @@
 //! Windows、Linux 不自己重開（問不到電腦多久沒人動，Windows 換版走下載安裝），照舊按那顆。
 
 use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use common_reopen::Now;
@@ -278,6 +280,45 @@ pub(crate) fn alone(cx: &mut Context<Root>) {
     .detach();
 }
 
+/// 他自己要換新版（按「重開換新版」、關了視窗再點 Dock、從安裝檔開到舊的）：`app` 是要開的那份，None 是自己。
+/// Mac 打包好的走跟自己重開同一段：gpui 的 `restart` 叫 `open` 沒帶 `-n`，偶爾關掉就沒開回來（#1450）。
+/// 要開的那份已經在跑（從安裝檔又點了一次）：照 gpui 的，把它叫到前面，不多開一份。其他系統、測試版也照 gpui 的
+pub(crate) fn by_hand(app: Option<PathBuf>, ended: bool, cx: &mut App) {
+    let packed = cfg!(target_os = "macos") && !cfg!(debug_assertions);
+    let there = app.as_deref().is_some_and(running);
+    let to = app.clone().or_else(update::bundle);
+    if let Some(to) = to.filter(|_| packed && !there) {
+        let back = Back {
+            ended,
+            ..Back::default()
+        };
+        match common_reopen::again(&to, true, &back.args()) {
+            Ok(()) => return cx.quit(),
+            Err(e) => eprintln!("nook: 要換新版，重開不了：{e}"),
+        }
+    }
+    if let Some(to) = app {
+        cx.set_restart_path(to);
+    }
+    cx.restart();
+}
+
+/// 這一份 `.app` 有沒有在跑（看執行檔在不在它裡面）；問不到當有，寧可照舊也不要開成兩份
+fn running(app: &Path) -> bool {
+    let list = Command::new("/bin/ps").args(["-axo", "comm="]).output();
+    list.map_or(true, |o| {
+        !o.status.success()
+            || runs(
+                &String::from_utf8_lossy(&o.stdout),
+                &app.join("Contents/MacOS"),
+            )
+    })
+}
+
+fn runs(list: &str, dir: &Path) -> bool {
+    list.lines().any(|l| Path::new(l.trim()).starts_with(dir))
+}
+
 /// 現在可不可以自己重開；視窗關了是 None（點 Dock 再開時本來就會換新版）
 fn free(r: &WeakEntity<Root>, since: Instant, pace: u32, cx: &mut AsyncApp) -> Option<bool> {
     // 全螢幕自己一個桌面，重開回不去
@@ -314,6 +355,39 @@ pub(crate) mod tests {
     use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
     use super::*;
+
+    // 從安裝檔又點一次、正式那份開著：要認得出來，不然多開一份、兩份一起聽
+    #[test]
+    fn 要開的那份在不在跑() {
+        let list = "/sbin/launchd\n/Volumes/Nook/Nook.app/Contents/MacOS/nook\n/Applications/Nook.app/Contents/MacOS/nook\n";
+        let at = |app: &str| runs(list, &Path::new(app).join("Contents/MacOS"));
+        assert!(at("/Applications/Nook.app") && at("/Volumes/Nook/Nook.app"));
+        assert!(!at("/Users/a/Applications/Nook.app") && !at("/Applications/Nook"));
+        #[cfg(target_os = "macos")]
+        {
+            // 真的問一次系統：正在跑的這支測試找得到自己（CI 的沙箱不准叫 ps，叫不動就略過）
+            let me = std::env::current_exe().unwrap();
+            if let Ok(out) = Command::new("/bin/ps").args(["-axo", "comm="]).output() {
+                let list = String::from_utf8_lossy(&out.stdout);
+                assert!(!out.status.success() || runs(&list, me.parent().unwrap()));
+            }
+        }
+    }
+
+    /// 要重開都走 [`by_hand`]：直接叫 gpui 的 `restart`，Mac 上偶爾關掉就沒開回來（#1450）
+    #[test]
+    fn 重開只走_by_hand() {
+        fn count(d: &Path, call: &str) -> usize {
+            let all = std::fs::read_dir(d).unwrap().flatten();
+            all.map(|e| match e.path() {
+                p if p.is_dir() => count(&p, call),
+                p => std::fs::read_to_string(p).map_or(0, |s| s.matches(call).count()),
+            })
+            .sum()
+        }
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        assert_eq!(count(&src, concat!("cx.", "restart()")), 1);
+    }
 
     /// 整個 App 的狀態，沒登入、不碰這台真的檔：不連網、不開網頁、不畫（沒有顯示卡的機器也跑得了）
     pub(crate) fn root(cx: &mut TestAppContext) -> (Entity<Root>, &mut VisualTestContext) {

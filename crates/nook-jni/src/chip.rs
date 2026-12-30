@@ -943,6 +943,7 @@ pub fn view() -> Value {
 }
 
 fn view_of(g: &mut Chip) -> Value {
+    let say = play::say_now(g);
     sweep::settle(g);
     write::settle(g);
     let note = g.note.take();
@@ -984,7 +985,7 @@ fn view_of(g: &mut Chip) -> Value {
         Body::Wave(o) => {
             v["kind"] = "wave".into();
             v["wave"] = wave_json(o);
-            v["play"] = play::json(g.play.as_ref(), d, ex, o);
+            v["play"] = play::json(g.play.as_ref(), d, ex, o, say.as_deref());
             // 自己撥的那個檔：步驟列照樣亮在「波形」
             if let Some((x, e)) = (g.play.as_ref().filter(|x| x.on(&d.path).is_some())).zip(ex) {
                 v["file"] = x.first_file().into();

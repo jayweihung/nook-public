@@ -1,6 +1,7 @@
 //! 波形檢視器（#680 7a）：每列一個訊號，1 位元畫高低線（x 紅、z 黃），多位元畫匯流排格子寫十六進位，
 //! 太密的地方畫一塊陰影；上方時間軸、一條游標。輸出 qt-chart 的 Prim（CSS 像素、pr=1）。
 //! 段怎麼切、游標值怎麼算由 core 做（照時間窗和像素寬，每個像素最多一個轉換）；這裡只畫，不讀檔、不算值。
+use nook_core::wave::{exact_time, scale_of};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use qt_chart::render::text::{make_font, TextMeasurer};
@@ -261,6 +262,14 @@ impl WaveView {
             h: 1.0,
             color: css(col.line),
         });
+        // 單位認得就直接寫「200 ns」，不用拿刻度乘左上的單位；不認得的照原數字、左上寫單位
+        let scale = scale_of(&self.unit);
+        let say = |t: u64| match scale {
+            Some(_) => exact_time(scale, t),
+            None => t.to_string(),
+        };
+        // 上一個刻度字的右緣：字變長了，擠到就跳過
+        let mut taken = 0.0;
         // t1 靠近 u64::MAX 時乘法、加法會溢位：溢位就停，不繞回成無窮迴圈
         let mut next = self.t0.div_ceil(step).checked_mul(step);
         while let Some(t) = next.filter(|t| *t <= self.t1) {
@@ -273,9 +282,12 @@ impl WaveView {
                 color: css(mix(col.bg, col.line, 0.6)),
             });
             // 太靠右的標籤會被切掉，跳過
-            if x + 20.0 <= w {
+            let tick = say(t);
+            let end = x + 3.0 + m.measure(&tick, &f).width;
+            if x >= taken && end <= w {
+                taken = end + 4.0;
                 out.push(text(
-                    t.to_string(),
+                    tick,
                     x + 3.0,
                     AXIS_H - 8.0,
                     col.muted,
@@ -284,13 +296,15 @@ impl WaveView {
             }
             next = t.checked_add(step);
         }
-        out.push(text(
-            self.unit.clone(),
-            6.0,
-            AXIS_H - 8.0,
-            col.muted,
-            TextAlign::Left,
-        ));
+        if scale.is_none() {
+            out.push(text(
+                self.unit.clone(),
+                6.0,
+                AXIS_H - 8.0,
+                col.muted,
+                TextAlign::Left,
+            ));
+        }
 
         for (i, row) in self.rows.iter().enumerate() {
             let top = AXIS_H + i as f64 * ROW_H;
@@ -383,7 +397,10 @@ impl WaveView {
                 h: h - AXIS_H,
                 color: "rgba(128, 128, 128, 0.15)".into(),
             });
-            let d = format!("Δ {} {}", a.abs_diff(b), self.unit);
+            let d = match scale {
+                Some(_) => format!("Δ {}", say(a.abs_diff(b))),
+                None => format!("Δ {} {}", a.abs_diff(b), self.unit),
+            };
             // 放不下就不寫；畫在實心小標籤上，不被陰影或波形蓋住
             let dw = m.measure(&d, &f).width + 10.0;
             if dw + 4.0 <= xb - xa {
@@ -417,7 +434,7 @@ impl WaveView {
                 color: css(col.fg),
             });
             // 軸上寫游標的時間：反白小標籤，太靠右就靠左貼
-            let label = cur.to_string();
+            let label = say(cur);
             let lw = m.measure(&label, &f).width + 8.0;
             let lx = if x + lw > w { x - lw } else { x };
             out.push(Prim::Rect {
@@ -726,8 +743,25 @@ mod tests {
         let mut v = view(vec![row("a", 1, vec![seg(0, 1000, Val::Bit(1))])]);
         let w = LABEL_W + 1000.0;
         let ps = v.prims(w, &C, &FixedWidthMeasurer);
-        assert!(texts(&ps).contains(&"ns"));
-        assert!(texts(&ps).contains(&"500"), "刻度有數字");
+        assert!(texts(&ps).contains(&"500 ns"), "刻度自己帶單位");
+        assert!(!texts(&ps).contains(&"ns"));
+        // 100 ps 一格的檔：2000 寫成 200 ns，游標跟刻度同一種寫法
+        let slow = WaveView {
+            unit: "100 ps".into(),
+            t1: 4000,
+            cursor: Some(12050),
+            ..v.clone()
+        };
+        let got = slow.prims(w, &C, &FixedWidthMeasurer);
+        assert!(texts(&got).contains(&"200 ns"), "{:?}", texts(&got));
+        assert!(!texts(&got).contains(&"2000"));
+        // 不認得的單位照舊
+        let raw = WaveView {
+            unit: "拍".into(),
+            ..v.clone()
+        };
+        let got = raw.prims(w, &C, &FixedWidthMeasurer);
+        assert!(texts(&got).contains(&"拍") && texts(&got).contains(&"500"));
         v.cursor = Some(250);
         let ps = v.prims(w, &C, &FixedWidthMeasurer);
         assert!(ps.iter().any(|p| matches!(p, Prim::Rect { x, w: 1.0, .. } if (*x - (LABEL_W + 250.0 - 0.5)).abs() < 1e-6)));

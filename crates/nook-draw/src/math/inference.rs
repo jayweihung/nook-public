@@ -17,7 +17,7 @@ fn uint(value: &Value) -> Option<u32> {
     value.as_u64()?.try_into().ok()
 }
 
-fn pick(key: &str, label: &str, values: &[u32], at: usize) -> Knob {
+pub(super) fn pick(key: &str, label: &str, values: &[u32], at: usize) -> Knob {
     Knob::Pick {
         key: key.into(),
         label: label.into(),
@@ -26,7 +26,7 @@ fn pick(key: &str, label: &str, values: &[u32], at: usize) -> Knob {
     }
 }
 
-fn slide(key: &str, label: &str, lo: usize, hi: usize, v: usize) -> Knob {
+pub(super) fn slide(key: &str, label: &str, lo: usize, hi: usize, v: usize) -> Knob {
     Knob::Slide {
         key: key.into(),
         label: label.into(),
@@ -38,24 +38,24 @@ fn slide(key: &str, label: &str, lo: usize, hi: usize, v: usize) -> Knob {
     }
 }
 
-fn press(key: &str, label: &str) -> Knob {
+pub(super) fn press(key: &str, label: &str) -> Knob {
     Knob::Press {
         key: key.into(),
         label: label.into(),
     }
 }
 
-fn index(v: f64, max: usize) -> usize {
+pub(super) fn index(v: f64, max: usize) -> usize {
     v.round().clamp(0.0, max as f64) as usize
 }
 
-fn saved(v: &Value, key: &str, default: usize, max: usize) -> usize {
+pub(super) fn saved(v: &Value, key: &str, default: usize, max: usize) -> usize {
     v[key]
         .as_u64()
         .map_or(default, |n| n.min(max as u64) as usize)
 }
 
-fn message(w: f64, h: f64, c: &WaveColors, msg: &str) -> Vec<Prim> {
+pub(super) fn message(w: f64, h: f64, c: &WaveColors, msg: &str) -> Vec<Prim> {
     let mut out = vec![];
     text(
         &mut out,
@@ -82,7 +82,7 @@ fn readouts(labels: &[&str], values: &[f64], unit: &str, digits: usize) -> Vec<L
         .collect()
 }
 
-fn blank(labels: &[&str]) -> Vec<Line> {
+pub(super) fn blank(labels: &[&str]) -> Vec<Line> {
     labels
         .iter()
         .map(|label| line(label, BLANK, Tone::Plain))
@@ -96,7 +96,7 @@ fn missing(labels: &[&str]) -> Vec<Line> {
         .collect()
 }
 
-fn seen(settings: String, parts: Vec<Part>) -> Vec<String> {
+pub(super) fn seen(settings: String, parts: Vec<Part>) -> Vec<String> {
     let mut out = vec![settings];
     for line in parts.into_iter().flat_map(|part| part.lines) {
         let reading = format!("{} {}", line.label, line.value);

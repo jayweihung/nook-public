@@ -233,8 +233,14 @@ impl Root {
     }
 
     /// 在撥的時候多的那塊：現在怎樣、撥過哪幾次、跑
-    pub(super) fn play_bar(&self, p: &Play, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let v = p.view();
+    pub(super) fn play_bar(
+        &self,
+        p: &Play,
+        o: &Opened,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let v = p.view_at(&o.tree, &o.slots, &o.lit);
         let small =
             |id: &'static str, label: &'static str| Button::new(id).ghost().small().label(label);
         let row = div()

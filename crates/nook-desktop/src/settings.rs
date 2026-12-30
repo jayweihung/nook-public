@@ -158,13 +158,13 @@ fn download(
     done.map(|()| path)
 }
 
-/// 重開成磁碟上的新版（設定頁、標題列）
-pub(crate) fn restart_button(id: &'static str) -> Button {
+/// 重開成磁碟上的新版（設定頁、標題列）；`ended` 是按過「結束」，帶過去就不會重開後自己開始聽
+pub(crate) fn restart_button(id: &'static str, ended: bool) -> Button {
     Button::new(id)
         .primary()
         .small()
         .label("重開換新版")
-        .on_click(|_, _, cx| cx.restart())
+        .on_click(move |_, _, cx| crate::swap::by_hand(None, ended, cx))
 }
 
 /// 一組設定：小標題，下面一張卡
@@ -809,7 +809,7 @@ impl Root {
         if s.ready {
             return d
                 .child("新版換好了，重開就是")
-                .child(restart_button("update-restart"));
+                .child(restart_button("update-restart", self.chat_ended));
         }
         if self.api.is_none() {
             return d.child("登入後才查得到新版");

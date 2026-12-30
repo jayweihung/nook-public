@@ -370,7 +370,7 @@ impl Root {
                 .flex_none()
                 .pb(px(8.))
                 .child(bar)
-                .children(play.map(|p| self.play_bar(p, t, cx)))
+                .children(play.map(|p| self.play_bar(p, o, t, cx)))
                 .child(
                     div()
                         .id("chip-board-area")

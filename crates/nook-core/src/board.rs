@@ -169,8 +169,9 @@ pub fn first_rows(w: &Wave, slots: &[Slot], said: &str) -> Vec<SigId> {
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .collect();
     let named = |n: &str| words.contains(n);
+    // 單一個字母只認最上層的：「OPCODE 是 c」的 c 是數值，裡面剛好有一條叫 c 的不算
     for x in w.tree().iter().flat_map(|m| &m.signals) {
-        if named(&x.name) && !l.iter().any(|y| y.name == x.name) {
+        if x.name.len() > 1 && named(&x.name) && !l.iter().any(|y| y.name == x.name) {
             l.push(x);
         }
     }
@@ -608,7 +609,7 @@ bz1 *
             .map(|i| format!("$var wire 1 t{i} s{i} $end\n"))
             .collect();
         let w = wave(&format!(
-            "$timescale 1ns $end\n$scope module Top $end\n$var wire 1 c clk $end\n{top}$scope module t $end\n$var wire 1 c clk $end\n$var reg 2 q state $end\n$var reg 2 r spare $end\n$upscope $end\n$upscope $end\n$enddefinitions $end\n#0\n0c\n"
+            "$timescale 1ns $end\n$scope module Top $end\n$var wire 1 c clk $end\n{top}$scope module t $end\n$var wire 1 c clk $end\n$var reg 2 q state $end\n$var reg 2 r spare $end\n$var reg 1 z e $end\n$upscope $end\n$upscope $end\n$enddefinitions $end\n#0\n0c\n"
         ));
         let names = |said: &str| -> Vec<String> {
             let all: Vec<_> = w.tree().iter().flat_map(|m| &m.signals).collect();
@@ -621,6 +622,11 @@ bz1 *
             ["clk", "s0", "s1", "s2", "s3", "s4", "s9", "state"]
         );
         assert_eq!(names("沒有點名").last().unwrap(), "s6");
+        assert_eq!(
+            names("OPCODE 是 e 時做除法").last().unwrap(),
+            "s6",
+            "一個字母是數值，不是裡面那條 e"
+        );
     }
 
     // mutation：不看範例說的 → 名字變回 go、開關在前；配不到還硬用 → 空板子

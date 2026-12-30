@@ -2378,7 +2378,10 @@ impl Render for Root {
                     .items_center()
                     .gap(px(8.))
                     .pr(px(8.))
-                    .children((self.settings.ready).then(|| settings::restart_button("restart")))
+                    .children(
+                        (self.settings.ready)
+                            .then(|| settings::restart_button("restart", self.chat_ended)),
+                    )
                     .child(
                         Button::new("natasha-toggle")
                             .ghost()
@@ -3018,7 +3021,7 @@ fn main() {
     app.on_reopen(move |cx| {
         if cx.windows().is_empty() {
             if update::ready() {
-                return cx.restart();
+                return swap::by_hand(None, false, cx);
             }
             open_main(fixed, cx);
             cx.activate(true);
@@ -3026,8 +3029,7 @@ fn main() {
     });
     app.run(move |cx: &mut App| {
         if let Some(app) = update::better() {
-            cx.set_restart_path(app);
-            return cx.restart();
+            return swap::by_hand(Some(app), false, cx);
         }
         gpui_kit::init(cx);
         swap::start(cx);
