@@ -1611,15 +1611,65 @@ fn unique(used: &Object, name: &str) -> String {
     out
 }
 
-/// 位元整組 → 給人看的名字
-fn net_names(module: &Value) -> HashMap<Vec<Bit>, &str> {
-    let mut out = HashMap::new();
+/// 給人看的名字：整組位元的，和每一位在哪些匯流排的第幾個（一次建好；一顆一顆去翻整份名字，大的設計要好幾秒）
+#[derive(Default)]
+struct Names<'a> {
+    whole: HashMap<Vec<Bit>, &'a str>,
+    /// 同一位掛好幾個名字：短的在前（上層的名字，不帶一長串階層）
+    at: HashMap<u64, Vec<(usize, usize)>>,
+    buses: Vec<(&'a str, Vec<Bit>, &'a Value)>,
+}
+
+fn net_names(module: &Value) -> Names<'_> {
+    let mut out = Names::default();
     for (name, w) in object(&module["netnames"]) {
         if w["hide_name"].as_u64() != Some(1) && !name.starts_with('$') {
-            out.entry(bits_of(&w["bits"])).or_insert(name.as_str());
+            let bits = bits_of(&w["bits"]);
+            (out.whole.entry(bits.clone())).or_insert(name.as_str());
+            if bits.len() > 1 {
+                out.buses.push((name.as_str(), bits, w));
+            }
+        }
+    }
+    (out.buses).sort_by(|a, b| (a.0.len(), a.0).cmp(&(b.0.len(), b.0)));
+    for (n, (_, bits, _)) in out.buses.iter().enumerate() {
+        for (k, b) in bits.iter().enumerate() {
+            if let Bit::Net(b) = b {
+                out.at.entry(*b).or_default().push((n, k));
+            }
         }
     }
     out
+}
+
+impl Names<'_> {
+    /// 這幾位在網表裡叫什麼：整組有名字就用它；是某個匯流排裡連續的幾位就寫 `F[1]`、`A[7:4]`
+    /// （暫存器常常一位一顆，不這樣只剩合成器的內部代號）
+    fn of(&self, bits: &[Bit]) -> Option<String> {
+        if let Some(n) = self.whole.get(bits) {
+            return Some((*n).to_string());
+        }
+        let Bit::Net(first) = bits.first()? else {
+            return None;
+        };
+        let &(n, at) = (self.at.get(first)?.iter())
+            .find(|&&(n, k)| self.buses[n].1.get(k..k + bits.len()) == Some(bits))?;
+        let (name, all, w) = &self.buses[n];
+        let offset = w["offset"].as_i64().unwrap_or(0);
+        // upto：`[0:7]` 這種，第一個位元的編號最大
+        let number = |k: usize| {
+            let k = if w["upto"].as_u64() == Some(1) {
+                all.len() - 1 - k
+            } else {
+                k
+            };
+            offset.saturating_add(k as i64)
+        };
+        Some(match bits.len() {
+            1 => format!("{name}[{}]", number(at)),
+            n => format!("{name}[{}:{}]", number(at + n - 1), number(at)),
+        })
+    }
 }
 
 impl Design {
@@ -1691,7 +1741,7 @@ impl Design {
                 }
                 let bits = bits_of(b);
                 out.push(Point {
-                    label: brief(names.get(&bits).copied().unwrap_or(name)),
+                    label: brief(&names.of(&bits).unwrap_or_else(|| name.clone())),
                     key: key_of(&bits),
                     register: true,
                 });
@@ -1827,8 +1877,8 @@ impl Design {
                 From::Cell(c, pin) => {
                     let bits = bits_of(&cells[c]["connections"][pin]);
                     let register = holds(ty_of(c));
-                    let base = match names.get(&bits) {
-                        Some(n) => (*n).to_string(),
+                    let base = match names.of(&bits) {
+                        Some(n) => n,
                         None if register => c.to_string(),
                         None => format!("{}的 {pin}", classify(ty_of(c)).1),
                     };
@@ -1849,7 +1899,7 @@ impl Design {
         let label = (ports.iter())
             .find(|(_, p)| p["direction"] == "output" && bits_of(&p["bits"]) == want)
             .map(|(n, _)| n.as_str())
-            .or_else(|| names.get(&want).copied())
+            .or_else(|| names.whole.get(&want).copied())
             .unwrap_or("看這裡");
         let name = unique(&new_ports, &brief(label));
         new_ports.insert(
@@ -2157,6 +2207,24 @@ mod tests {
         assert_eq!(c.go.len(), c.view.instances.len());
         assert_eq!(d.draw("leaf").unwrap().view.instances.len(), 2);
         assert!(d.draw("nope").is_err());
+    }
+
+    // mutation：匯流排裡的一位又退回內部代號
+    #[test]
+    fn 匯流排裡的一位寫得出名字() {
+        let m: Value = serde_json::from_str(
+            r#"{"netnames":{"F":{"bits":[4,5,6,7]},"u.long.F":{"bits":[4,5,6,7]},"R":{"bits":[8,9],"offset":4,"upto":1},"$x":{"bits":[10]}}}"#,
+        )
+        .unwrap();
+        let names = net_names(&m);
+        let of = |b: &[u64]| names.of(&b.iter().map(|&n| Bit::Net(n)).collect::<Vec<_>>());
+        assert_eq!(of(&[5]).as_deref(), Some("F[1]"));
+        assert_eq!(of(&[5, 6]).as_deref(), Some("F[2:1]"));
+        assert_eq!(of(&[8]).as_deref(), Some("R[5]"));
+        assert_eq!(of(&[10]), None);
+        // 不連續、超過尾巴
+        assert_eq!(of(&[5, 7]), None);
+        assert_eq!(of(&[7, 8]), None);
     }
 
     #[test]

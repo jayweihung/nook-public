@@ -32,6 +32,8 @@ const SOUND: f32 = 0.003 * 0.003;
 const LEAK: f32 = 0.01 * 0.01;
 /// 學會了沒：看她出聲的最近 3 秒，漏出來的不到一成
 const LEARN: usize = 150;
+/// 學會過、只是對的地方換了（機器忙時麥克風掉了幾毫秒）：看 1 秒就好。這段不能聽他講話，越短越好
+const AGAIN: usize = 50;
 
 pub struct Echo {
     aec: BlockProcessor,
@@ -64,6 +66,8 @@ pub struct Echo {
     /// 她出聲時最近每一塊有沒有漏出來
     leaks: VecDeque<bool>,
     ready: bool,
+    /// 這個取樣率學會過
+    knew: bool,
     /// 它對出來喇叭慢多久（毫秒）
     late: i32,
 }
@@ -106,6 +110,7 @@ impl Default for Echo {
             usual: USUAL.0,
             leaks: VecDeque::new(),
             ready: false,
+            knew: false,
             late: 0,
         }
     }
@@ -124,7 +129,7 @@ impl Echo {
                 if !(8_000..=384_000).contains(&rate) {
                     return None;
                 }
-                (self.rate, self.ready) = (rate, false);
+                (self.rate, self.ready, self.knew) = (rate, false, false);
                 self.rs = Resample::new(rate, LISTEN_RATE);
                 self.wide = vec![0.0; (rate / LISTEN_RATE).max(1) as usize].into();
                 self.leaks.clear();
@@ -241,9 +246,11 @@ impl Echo {
             }
             if !self.ready {
                 self.leaks.push_back(power(&s) > LEAK);
-                if self.leaks.len() > LEARN {
+                let n = if self.knew { AGAIN } else { LEARN };
+                if self.leaks.len() > n {
                     self.leaks.pop_front();
-                    self.ready = self.leaks.iter().filter(|l| **l).count() * 10 <= LEARN;
+                    self.ready = self.leaks.iter().filter(|l| **l).count() * 10 <= n;
+                    self.knew |= self.ready;
                 }
             }
         }
@@ -395,6 +402,30 @@ mod tests {
         let loud = [0; 300].map(|_| pick(&mut e, 0.1, 0.1));
         assert!(loud[2] && !loud[299]);
         assert_eq!([0; 3].map(|_| pick(&mut e, 0.3, 0.1)), [false, true, true]);
+    }
+
+    // mutation：AGAIN 改回 150 → 聽不到三秒多
+    #[test]
+    fn 麥克風中間掉了一小段_很快又聽得到他() {
+        for (seed, late) in [(3, 0.08), (5, 0.08), (9, 0.03), (9, 0.08)] {
+            for gap in [0.004, 0.02] {
+                let far = voice(16.0, 48_000, 210.0, seed);
+                let mut hers = room(&far, 48_000, late, 0.5);
+                // 第 8 秒掉了 gap 秒：後面的都早到
+                let at = 8 * LISTEN_RATE as usize;
+                hers.drain(at..at + (gap * LISTEN_RATE as f32) as usize);
+                let (mut e, mut deaf, mut last) = (Echo::default(), 0, false);
+                for (i, h) in hers.chunks(640).enumerate() {
+                    let f = &far[i * 1920..((i + 1) * 1920).min(far.len())];
+                    let m: Vec<i16> = h.iter().map(|s| (s * 32767.0) as i16).collect();
+                    e.clean(f, 48_000, &m).unwrap();
+                    last = e.ready();
+                    deaf += u32::from(i >= 200 && !last);
+                }
+                let deaf = deaf as f32 * 0.04;
+                assert!(last && deaf < 2.5, "{seed} {late} {gap}：{deaf} 秒聽不到");
+            }
+        }
     }
 
     // 戴耳機：麥克風收不到她，一樣學得會，他開口就停

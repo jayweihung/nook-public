@@ -47,6 +47,12 @@ const TIE: &str = "K {type=label}\nB 5 -1 -1 1 1 {name=p}\n";
 /// `layer=251` 是 [`crate::sch::TAG_LAYER`]
 const LAB: &str =
     "K {type=label}\nB 5 -1 -1 1 1 {name=p}\nT {@lab} -5 -7 0 1 0.3 0.3 {layer=251}\n";
+/// 橫的電晶體：名字寫在腳的正上方（PMOS，閘在上）或正下方（NMOS，閘在下），貼著腳。
+/// 整張縮小、字撐到最小字級時也不壓到接點、不頂到上一條線
+const OVER: &str =
+    "K {type=label}\nB 5 -1 -1 1 1 {name=p}\nT {@lab} 0 -8 2 0 0.3 0.3 {layer=251 hcenter=true}\n";
+const UNDER: &str =
+    "K {type=label}\nB 5 -1 -1 1 1 {name=p}\nT {@lab} 0 16 0 0 0.3 0.3 {layer=251 hcenter=true}\n";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord, Hash)]
 pub enum Kind {
@@ -705,12 +711,13 @@ impl Pen<'_> {
         }
     }
 
-    fn label(&mut self, at: (i64, i64), rot: u8, flip: u8, net: &str) {
+    /// `sym` 是 `lab`、`over` 或 `under`（[`symbol`]）
+    fn label(&mut self, sym: &str, at: (i64, i64), rot: u8, flip: u8, net: &str) {
         let n = self.name(net);
         self.labels += 1;
         let _ = writeln!(
             self.out,
-            "C {{lab}} {} {} {rot} {flip} {{name=l{} lab={n}}}",
+            "C {{{sym}}} {} {} {rot} {flip} {{name=l{} lab={n}}}",
             at.0, at.1, self.labels
         );
     }
@@ -775,7 +782,7 @@ impl Pen<'_> {
     }
 }
 
-/// `.spice` → xschem 格式的圖。符號名只有 `nfet`、`pfet`、`res`、`diode`、`lab`、`tie`（[`symbol`]）
+/// `.spice` → xschem 格式的圖。符號名只有 `nfet`、`pfet`、`res`、`diode`、`lab`、`over`、`under`、`tie`（[`symbol`]）
 pub fn sch(spice: &str) -> Result<String, String> {
     Ok(named(spice)?.0)
 }
@@ -875,7 +882,7 @@ pub fn named(spice: &str) -> Result<(String, HashMap<String, String>), String> {
             };
             // 每個網路接到哪幾個 x
             let mut bus: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
-            let mut gates: Vec<(usize, i64, i64, u8, u8)> = vec![];
+            let mut gates: Vec<(usize, i64, i64, u8)> = vec![];
             for &(i, col) in &p.vertical {
                 let c = &chains[i];
                 let x = x_of(col);
@@ -908,7 +915,7 @@ pub fn named(spice: &str) -> Result<(String, HashMap<String, String>), String> {
                 for (k, &d) in c.devs.iter().enumerate() {
                     let y = start + k as i64 * LV + LV / 2;
                     pen.device(d, x, y, 0, 0);
-                    gates.push((d, x - 20, y, 0, 0));
+                    gates.push((d, x - 20, y, 0));
                     if k > 0 {
                         pen.wire((x, y - LV + 30), (x, y - 30), &c.nets[k]);
                     }
@@ -956,7 +963,7 @@ pub fn named(spice: &str) -> Result<(String, HashMap<String, String>), String> {
                     let (rot, flip) = if pmos { (1, 0) } else { (3, 0) };
                     pen.device(d, x, y, rot, flip);
                     let gy = if pmos { y - 20 } else { y + 20 };
-                    gates.push((d, x, gy, rot, flip));
+                    gates.push((d, x, gy, rot));
                     pairs.entry(col).or_default().insert(cell.devices[d].kind);
                     if k + 1 < n {
                         let net = common(&cell.devices[d], &cell.devices[devs[k + 1]]);
@@ -988,17 +995,17 @@ pub fn named(spice: &str) -> Result<(String, HashMap<String, String>), String> {
                     pen.text("傳輸閘", (x_of(col) - 20, y), 0.24);
                 }
             }
-            for (d, x, y, rot, flip) in gates {
+            for (d, x, y, rot) in gates {
                 let Some(net) = cell.devices[d].gate.clone() else {
                     continue;
                 };
                 // 直的：字在左邊；橫的：往閘的那一側
-                let (lr, lf) = match (rot, flip) {
-                    (0, _) => (0, 0),
-                    (1, _) => (1, 0),
-                    _ => (3, 0),
+                let sym = match rot {
+                    0 => "lab",
+                    1 => "over",
+                    _ => "under",
                 };
-                pen.label((x, y), lr, lf, &net);
+                pen.label(sym, (x, y), 0, 0, &net);
                 if rot == 0 && feeds_back(&drivers, &net, &blocks[p.block].nodes) {
                     pen.text("回授", (x - 34, y + 13), 0.2);
                 }
@@ -1015,7 +1022,7 @@ pub fn named(spice: &str) -> Result<(String, HashMap<String, String>), String> {
                 // 節點：往右拉一小段寫名字
                 if level[*net] == Level::Mid {
                     z += 35;
-                    pen.label((z, y), 0, 1, net);
+                    pen.label("lab", (z, y), 0, 1, net);
                 }
                 let mut at = a;
                 // 一段一段畫，每個接點都是端點，才算接上
@@ -1068,6 +1075,8 @@ pub fn symbol(name: &str) -> Option<String> {
         "res" => RES,
         "diode" => DIODE,
         "lab" => LAB,
+        "over" => OVER,
+        "under" => UNDER,
         "tie" => TIE,
         _ => return None,
     };
@@ -1132,6 +1141,91 @@ X1 VPWR A Y VPB sky130_fd_pr__pfet_01v8_hvt w=1e+06u l=150000u
 .ends";
     const DFBBN: &str = include_str!("../testdata/sky130_fd_sc_hd__dfbbn_1.spice");
     const XNOR3: &str = include_str!("../testdata/sky130_fd_sc_hd__xnor3_1.spice");
+
+    // mutation：橫的電晶體的閘名放回原來的位置 → 手機倍率下壓到接點、或被上一條線劃過去
+    #[test]
+    fn 手機倍率下閘名不壓接點也不壓線() {
+        use crate::sch::{from_core, prims, Camera, SchColors, Shape, PIN_LAYER};
+        use qt_chart::render::{Prim, TextAlign};
+        let c = SchColors {
+            bg: 0,
+            fg: 1,
+            muted: 2,
+            wire: 3,
+            symbol: 4,
+            pin: 5,
+            text: 6,
+        };
+        for spice in [DFBBN, XNOR3] {
+            let v = view(spice).unwrap();
+            let b = v.bounds.unwrap();
+            let shapes: Vec<Shape> = v.shapes.into_iter().filter_map(from_core).collect();
+            let s = 0.24;
+            let cam = Camera {
+                scale: s,
+                ox: -b.x1 * s,
+                oy: -b.y1 * s,
+            };
+            for p in prims(&shapes, &cam, 2000.0, 2000.0, &c, None) {
+                let Prim::Text {
+                    text,
+                    x,
+                    y,
+                    font,
+                    align,
+                    ..
+                } = p
+                else {
+                    continue;
+                };
+                // 電源名寫在軌上，不在這裡看
+                if text.starts_with('V') {
+                    continue;
+                }
+                let px: f64 = font
+                    .split("px")
+                    .next()
+                    .unwrap()
+                    .rsplit(' ')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                // 字框：上緣在基線上 0.72 個字，每個字寬抓 0.56 個字
+                let wide = 0.56 * px * text.len() as f64;
+                let left = match align {
+                    TextAlign::Left => x,
+                    TextAlign::Right => x - wide,
+                    _ => x - wide / 2.0,
+                };
+                let t = [left, y - px * 0.72, left + wide, y];
+                let hit = |x1: f64, y1: f64, x2: f64, y2: f64| {
+                    let (a, z) = (cam.pt(x1, y1), cam.pt(x2, y2));
+                    t[0] < a.0.max(z.0) - 0.3
+                        && a.0.min(z.0) < t[2] - 0.3
+                        && t[1] < a.1.max(z.1) - 0.3
+                        && a.1.min(z.1) < t[3] - 0.3
+                };
+                for shape in &shapes {
+                    let bad = match *shape {
+                        Shape::Rect {
+                            layer: PIN_LAYER,
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                            ..
+                        } => hit(x1, y1, x2, y2),
+                        Shape::Wire { x1, y1, x2, y2, .. } if y1 == y2 => {
+                            hit(x1, y1 - 1.0, x2, y2 + 1.0)
+                        }
+                        _ => false,
+                    };
+                    assert!(!bad, "{text} 在 ({x:.1}, {y:.1}) 壓到 {shape:?}");
+                }
+            }
+        }
+    }
 
     // mutation：兩條線疊在一起、節點沒接上、源汲接錯 → view 回錯
     #[test]
