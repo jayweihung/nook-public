@@ -617,10 +617,13 @@ impl Words {
         Ok(Look { words, soon: false })
     }
 
-    /// 查到的字存過，例句、圖比手上的清單新：換上（舊的後端什麼都沒給，不動）
+    /// 查到的字存過，例句、圖、歌比手上的清單新：換上（舊的後端什麼都沒給，不動）
     fn dress(&self, api: &Client, got: &[Lookup]) {
         let new = |l: &&Lookup| {
-            !l.examples.is_empty() || l.illustration.is_some() || !l.making.is_empty()
+            !l.examples.is_empty()
+                || l.illustration.is_some()
+                || l.song.is_some()
+                || !l.making.is_empty()
         };
         let got: Vec<(i64, &Lookup)> = (got.iter().filter(new))
             .filter_map(|l| Some((l.mine.as_ref()?.id, l)))
@@ -631,7 +634,7 @@ impl Words {
         self.change(api, |i| {
             for (id, l) in &got {
                 if let Some(x) = i.list.items.iter_mut().find(|x| x.id == *id) {
-                    x.dress(&l.examples, &l.illustration, &l.making);
+                    x.dress(&l.examples, &l.illustration, &l.song, &l.making);
                 }
             }
             self.write(LIST, &i.list);
@@ -1153,10 +1156,10 @@ impl Inner {
         let Some(s) = &mut self.state.session else {
             return;
         };
-        // 例句和圖是存了字以後才做好的：手上的牌也換成新的
+        // 例句、圖、歌是存了字以後才做好的：手上的牌也換成新的
         for w in s.cards.iter_mut().filter_map(|c| c.word.as_mut()) {
             if let Some(i) = self.list.items.iter().find(|i| i.id == w.id) {
-                w.dress(&i.examples, &i.illustration, &i.making);
+                w.dress(&i.examples, &i.illustration, &i.song, &i.making);
             }
         }
         let s = &*s;

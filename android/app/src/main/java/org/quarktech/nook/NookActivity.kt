@@ -1500,6 +1500,12 @@ class NookActivity : Activity() {
                 minHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; contentDescription = "改動紀錄：每一版改了什麼"
                 setOnClickListener { changesHistory() }
             }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            // 授權條件：App 裡也要列是用哪個工具做的
+            addView(LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(text("單字歌的音樂", 14f, col(R.color.muted)))
+                JSONObject(NativeNook.wordsSee("song-by", 0, "")).let { addView(siteLink(it.getString("text"), it.getString("url"))) }
+            })
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(16), dp(4), dp(16), 0) })
     }
 
@@ -1855,6 +1861,12 @@ class NookActivity : Activity() {
     internal fun openLink(url: String?) {
         if (url.isNullOrEmpty() || !url.startsWith("https://", ignoreCase = true)) return
         browse(url)
+    }
+
+    /** 點了開網站的字 */
+    internal fun siteLink(name: String, url: String) = text("$name  ›", 14f, col(R.color.accent), true).apply {
+        minHeight = dp(48); gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), 0, dp(8), 0); contentDescription = "$name：開它的網站"
+        setOnClickListener { openLink(url) }
     }
 
     internal fun browse(url: String) {

@@ -89,6 +89,16 @@ fn rrg_matches_site() {
                 failed.push(format!("{name} 提示框 {i}: {texts:?} ≠ 答案 {lines:?}"));
             }
         }
+        // 象限名字跟網站不同：網站的灰字在淺色的象限底色上對比不到 4.5，這裡換深字（rrg 的測試另外擋）
+        for (_, prims, _) in &mut frames {
+            for p in prims {
+                if let Prim::Text { text, color, .. } = p {
+                    if ["領先", "轉弱", "落後", "改善"].contains(&text.as_str()) {
+                        color.clone_from(&rrg.options.muted);
+                    }
+                }
+            }
+        }
         compare(frames, &mut failed);
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));

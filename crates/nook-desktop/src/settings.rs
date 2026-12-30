@@ -496,6 +496,14 @@ impl Root {
                                         ),
                                 )
                                 .child(self.update_rows(row(t, false), t, cx))
+                                // 授權條件：App 裡也要列是用哪個工具做的
+                                .child(row(t, false).child(label("單字歌的音樂", None, t)).child(
+                                    ui::site(
+                                        "song-by",
+                                        nook_core::words::SONG_BY.0,
+                                        nook_core::words::SONG_BY.1,
+                                    ),
+                                ))
                                 .when(update::from_dmg(), |d| {
                                     d.child(row(t, false).child(
                                         "現在這支是從下載的安裝檔裡直接開的。把 Nook 拖進「應用程式」，之後從那裡開，換新版才換得到",

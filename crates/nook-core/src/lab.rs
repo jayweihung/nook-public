@@ -109,6 +109,59 @@ impl Knob {
     }
 }
 
+/// 電阻的色環（不含誤差環）：兩位有效就兩個數字加倍率，三位的三個加倍率；寫不出來的是空的。
+/// 名字跟 `tools/parts/style.json` 的 `bands` 一樣，平面圖、立體圖同一份
+pub fn bands(ohm: f64) -> Vec<&'static str> {
+    if !(ohm.is_finite() && ohm >= 0.1) {
+        return vec![];
+    }
+    // 三位有效
+    let mut exp = ohm.log10().floor() as i32 - 2;
+    let mut n = (ohm / 10f64.powi(exp)).round() as usize;
+    if n >= 1000 {
+        n /= 10;
+        exp += 1;
+    }
+    let mut digits = vec![n / 100, n / 10 % 10, n % 10];
+    if digits[2] == 0 {
+        digits.pop();
+        exp += 1;
+    }
+    let mult = match exp {
+        -1 => "gold",
+        -2 => "silver",
+        e @ 0..=9 => BAND[e as usize].0,
+        _ => return vec![],
+    };
+    let mut out: Vec<_> = digits.iter().map(|d| BAND[*d].0).collect();
+    out.push(mult);
+    out
+}
+
+/// 色環 0–9 和中文
+pub const BAND: [(&str, &str); 10] = [
+    ("black", "黑"),
+    ("brown", "棕"),
+    ("red", "紅"),
+    ("orange", "橙"),
+    ("yellow", "黃"),
+    ("green", "綠"),
+    ("blue", "藍"),
+    ("violet", "紫"),
+    ("grey", "灰"),
+    ("white", "白"),
+];
+
+/// 色環寫給人看：`橙 橙 棕`
+pub fn bands_say(b: &[&str]) -> String {
+    let zh = |c: &&str| match BAND.iter().find(|x| x.0 == *c) {
+        Some(x) => x.1,
+        None if *c == "gold" => "金",
+        None => "銀",
+    };
+    b.iter().map(zh).collect::<Vec<_>>().join(" ")
+}
+
 /// 這版會畫的零件：代號、編號的字母、放桌上（不插麵包板）、加的時候怎麼說第一支腳
 const KNOWN: [(&str, &str, bool, &str); 7] = [
     ("battery", "B", true, ""),
@@ -1011,6 +1064,33 @@ mod tests {
 
     fn tap(l: &mut Lab, p: (f64, f64)) -> bool {
         l.tap(p.0 + 0.2, p.1 - 0.2, 0.6)
+    }
+
+    // mutation：次方算錯一位、進位沒處理、0.1 Ω 沒有銀色 → 顏色不對
+    #[test]
+    fn 色環照阻值() {
+        for (ohm, want) in [
+            (330., "橙 橙 棕"),
+            (1000., "棕 黑 紅"),
+            (4700., "黃 紫 紅"),
+            (1e7, "棕 黑 藍"),
+            (1., "棕 黑 金"),
+            (0.1, "棕 黑 銀"),
+            (99.96, "棕 黑 棕"),
+            // 三位有效是五環
+            (4990., "黃 白 白 棕"),
+            (0., ""),
+            (-1., ""),
+            (f64::NAN, ""),
+            (f64::INFINITY, ""),
+            (1e13, ""),
+        ] {
+            assert_eq!(bands_say(&bands(ohm)), want, "{ohm}");
+        }
+        // 撥得到的每一格都是四環（立體圖只有四環的電阻）
+        let t = sample_table();
+        let k = &t.parts.iter().find(|k| k.kind == "resistor").unwrap().set[0];
+        assert!(k.stops().iter().all(|v| bands(*v).len() == 3));
     }
 
     #[test]

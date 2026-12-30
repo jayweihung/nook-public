@@ -70,7 +70,7 @@ fn open(path: &str, w: i32, h: i32) -> Value {
         Ok(g) => g,
         Err(e) => return fail(e.to_string()),
     };
-    let v = json!({ "gpu": gpu.gpu_name, "w": w, "h": h, "ms": t.elapsed().as_secs_f64() * 1e3 });
+    let v = json!({ "gpu": gpu.gpu.name, "w": w, "h": h, "ms": t.elapsed().as_secs_f64() * 1e3 });
     *slot = Some(Live {
         path: path.into(),
         avatar,
@@ -128,7 +128,7 @@ fn stats() -> Option<Value> {
     let mut slot = av();
     let l = slot.as_mut()?;
     let v = json!({
-        "gpu": l.gpu.gpu_name, "w": l.w, "h": l.h, "frames": l.total.len(),
+        "gpu": l.gpu.gpu.name, "w": l.w, "h": l.h, "frames": l.total.len(),
         "p50": pct(&l.total, 0.5), "p95": pct(&l.total, 0.95),
         "gpu_p50": pct(&l.gpu_ms, 0.5), "gpu_p95": pct(&l.gpu_ms, 0.95),
     });

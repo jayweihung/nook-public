@@ -527,11 +527,13 @@ fn face(mood: Mood, variant: u8) -> Parts {
             &[
                 ("Fcl_BRW_Joy", 0.9),
                 ("Fcl_EYE_Surprised", 0.6),
-                ("Fcl_MTH_Large", 0.6),
+                // 嘴要張開：只拉寬（MTH_Large）是一條平線，看起來像不高興
+                ("Fcl_MTH_Surprised", 0.6),
             ],
             &[
                 ("Fcl_BRW_Surprised", 0.9),
-                ("Fcl_EYE_Joy", 0.6),
+                // 全瞇成彎彎的；半瞇看起來像沒睡飽
+                ("Fcl_EYE_Joy", 1.0),
                 ("Fcl_MTH_Joy", 0.7),
             ],
         ],

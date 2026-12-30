@@ -16,7 +16,9 @@ use nook_core::media::{Cue, Illustration};
 use nook_core::wiki_read::Grade;
 use nook_core::words::store::{Synced, View, Words};
 use nook_core::words::text::Pick;
-use nook_core::words::{say, sound, Ask, Draft, Item, Line, Lookup, NewLine, Sense, WordCard};
+use nook_core::words::{
+    say, sound, Ask, Draft, Item, Line, Lookup, NewLine, Sense, Song, WordCard, SONG_BY,
+};
 use serde_json::{json, Value};
 
 use crate::media::u16_at;
@@ -347,8 +349,21 @@ fn line(l: &Line) -> Value {
         .and_then(|(u, a, b)| Some(json!([api().ok()?.media_url(u)?, a, b])));
     json!({
         "text": l.text, "at": l.at().map(|r| span(&l.text, &r)), "zh": l.zh, "place": l.place(), "source": l.source(),
-        "vid": to.map(|t| t.0), "ms": to.and_then(|t| t.1), "clip": clip,
+        "vid": to.map(|t| t.0), "ms": to.and_then(|t| t.1), "clip": clip, "play": l.play_label(),
     })
+}
+
+/// 單字歌：跟 [`line`] 一樣給播放用的，多 `"about","lyrics":[[英文,中文|null]],"credit":{"text","url"}`
+fn song(s: &Song) -> Value {
+    let mut j = line(&s.line());
+    let c = s.credit.as_ref();
+    j["place"] = json!(c.map(|c| &c.text));
+    j["about"] = json!(s.about());
+    j["lyrics"] = (s.lines.iter().filter(|l| !l.en.is_empty()))
+        .map(|l| json!([l.en, l.zh]))
+        .collect();
+    j["credit"] = json!(c);
+    j
 }
 
 fn means(v: &[(Option<&str>, &str)]) -> Value {
@@ -403,7 +418,7 @@ fn item(i: &Item) -> Value {
         "id": i.id, "word": i.word, "about": i.about(), "sound": i.sound(), "means": means(&i.means()), "edit": edit(i),
         "lines": i.lines.iter().map(line).collect::<Vec<_>>(),
         "examples": i.more().iter().map(line).collect::<Vec<_>>(),
-        "next": i.next_line(), "off": i.retired(), "sent": i.id > 0,
+        "next": i.next_line(), "off": i.retired(), "sent": i.id > 0, "song": i.song.as_ref().map(song),
     });
     extras(&mut j, i);
     j
@@ -509,6 +524,7 @@ pub fn see(what: &str, id: i64, q: &str) -> Value {
             let own = !q.trim().is_empty();
             (lock(&CARD).as_ref()).map_or(Value::Null, |c| c.json(own))
         }
+        "song-by" => json!({ "text": SONG_BY.0, "url": SONG_BY.1 }),
         "seen" => json!(v.seen().into_iter().take(50).collect::<Vec<_>>()),
         // 每次畫面重排都問：分頁上的張數、在不在複習、還有沒有沒送的
         _ => json!({

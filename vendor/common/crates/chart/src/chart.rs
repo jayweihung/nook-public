@@ -942,8 +942,15 @@ impl ChartOptions {
     }
 }
 
+/// css 顏色進、css 顏色出（`Chart::set_line_paint`）
+pub type ColorPaint = std::sync::Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 pub struct Chart {
     options: ChartOptions,
+    /// `set_line_paint`
+    line_paint: Option<ColorPaint>,
+    /// `set_text_paint`
+    text_paint: Option<ColorPaint>,
     measurer: Box<dyn TextMeasurer>,
     width: f64,
     height: f64,
@@ -970,6 +977,8 @@ pub struct Chart {
     axis_pills: Vec<AxisPill>,
     left_axis_pills: Vec<AxisPill>,
     pane_pills: Vec<AxisPill>,
+    /// `set_pane_pill_column`
+    pane_pill_column: f64,
     markers: Vec<SeriesMarker>,
     drawings: Vec<Drawing>,
     volume_profile: Option<VolumeProfile>,
@@ -1028,6 +1037,8 @@ impl Chart {
         let left_scale = PriceScale::new(options.left_price_scale.clone(), options.font_size);
         let mut c = Self {
             options,
+            line_paint: None,
+            text_paint: None,
             measurer,
             width: suggest_chart_size(width),
             height: suggest_chart_size(height),
@@ -1050,6 +1061,7 @@ impl Chart {
             axis_pills: Vec::new(),
             left_axis_pills: Vec::new(),
             pane_pills: Vec::new(),
+            pane_pill_column: 0.0,
             markers: Vec::new(),
             drawings: Vec::new(),
             volume_profile: None,
@@ -1235,7 +1247,8 @@ impl Chart {
         self.pane_width = pane_width;
         let reserve = self
             .right_reserve
-            .unwrap_or_else(|| self.vp_reserve_width());
+            .unwrap_or_else(|| self.vp_reserve_width())
+            .max(self.pane_pill_column);
         self.time_scale.set_width(if reserve < pane_width {
             pane_width - reserve
         } else {
@@ -1787,6 +1800,7 @@ impl Chart {
                 } else {
                     &lo.crosshair_marker_background_color
                 };
+                let line_color = &self.paint(line_color);
                 let back_color = if lo.crosshair_marker_border_color.is_empty() {
                     &self.options.background
                 } else {
@@ -1854,6 +1868,14 @@ impl Chart {
             additional_padding_bottom: pad,
         };
         let ro = self.renderer_options();
+        self.cover_pills_under(
+            &mut ctx,
+            &scope,
+            left,
+            y,
+            label.height(&ro),
+            &label.background,
+        );
         price_axis_view::draw(
             &mut ctx,
             &scope,
@@ -1864,6 +1886,36 @@ impl Chart {
             axis_label_align(left),
         );
         ctx.prims
+    }
+
+    /// 十字線價格框比膠囊窄，只蓋掉膠囊的一半（名字第一個字不見）：框碰到膠囊時，先用框的底色鋪滿整條軸寬、
+    /// 上下蓋住那顆。用框的底色是因為 App 的圖底是透明的（底色由元件畫在後面），拿圖底色蓋等於沒蓋
+    fn cover_pills_under(
+        &self,
+        ctx: &mut Canvas,
+        scope: &Scope,
+        left: bool,
+        y: f64,
+        height: f64,
+        color: &str,
+    ) {
+        // 現價那顆外面多 1px 白框
+        let half = axis_pills::PILL_H / 2.0 + 1.0;
+        let (mut top, mut bottom) = (y - height / 2.0, y + height / 2.0);
+        let mut touched = false;
+        for p in self.placed_pills(left) {
+            if (p.y - y).abs() < half + height / 2.0 {
+                touched = true;
+                top = top.min(p.y - half);
+                bottom = bottom.max(p.y + half);
+            }
+        }
+        if touched {
+            let top = (top * scope.vertical_pixel_ratio).floor();
+            let bottom = (bottom * scope.vertical_pixel_ratio).ceil();
+            ctx.set_fill_style(color);
+            ctx.fill_rect(0.0, top, scope.bitmap_width, bottom - top);
+        }
     }
 
     /// 時間軸上層：十字線的時間標籤（CrosshairTimeAxisView＋TimeAxisViewRenderer）
@@ -2447,6 +2499,106 @@ impl Chart {
         self.pane_pills = pills;
     }
 
+    /// 圖區右邊固定留一欄（CSS px，0＝不留）給 `set_pane_pills` 的名牌：時間軸、線和帶狀填色只畫到欄的左邊，
+    /// 拖到哪裡都留著。名牌左緣對齊、只上下錯開，各用一條同色細線接到自己那條線在畫面最右的點；
+    /// 那一點不是線的最新一筆時只寫名字；高度放不下的，`emphasis` 的先留、其他照清單順序。
+    /// 只給線圖用（K 棒、直方圖不裁）；名牌的值要是 `PillValue::Line`／`LineLast`
+    pub fn set_pane_pill_column(&mut self, width: f64) {
+        self.pane_pill_column = width.max(0.0);
+    }
+
+    /// 欄開著時，x 超過圖區（欄左緣）的點不畫
+    fn left_of_column(&self, index: i64) -> bool {
+        self.pane_pill_column == 0.0
+            || self.time_scale.index_to_coordinate_f(index as f64) <= self.time_scale.width()
+    }
+
+    /// 欄裡的名牌和它們的接線
+    fn draw_pill_column(&self, ctx: &mut Canvas, scope: &Scope) {
+        let right = match self.time_scale.visible_strict_range() {
+            Some((_, r)) if r >= 0 => r,
+            _ => return,
+        };
+        // (清單裡第幾個, 接線起點, 名牌)
+        let mut items: Vec<(usize, (f64, f64), Pill)> = (self.pane_pills.iter().enumerate())
+            .filter_map(|(k, a)| {
+                let (PillValue::Line(li) | PillValue::LineLast(li)) = a.value else {
+                    return None;
+                };
+                let vals = &self.lines.get(li)?.values;
+                let (j, v) = (0..vals.len() as i64)
+                    .rev()
+                    .filter(|&j| j <= right && self.left_of_column(j))
+                    .find_map(|j| Some((j, vals[j as usize]?)))?;
+                let mut pill = self.position_pills(std::slice::from_ref(a), false).pop()?;
+                let (fv, _) = self.line_first_value(li)?;
+                pill.y = self.scale_of(Source::Line(li))?.price_to_coordinate(v, fv);
+                if vals.iter().rposition(Option::is_some) != Some(j as usize) {
+                    pill.text.clear();
+                }
+                let from = (self.time_scale.index_to_coordinate(j), pill.y);
+                Some((k, from, pill))
+            })
+            .collect();
+        let (top, bottom) = (self.pill_top(), self.price_area_bottom());
+        let room = ((bottom - top) / axis_pills::MIN_GAP).max(0.0) as usize;
+        if items.len() > room {
+            items.sort_by_key(|(k, _, p)| (!p.emphasis, *k));
+            items.truncate(room);
+        }
+        items.sort_by(|a, b| a.2.y.total_cmp(&b.2.y));
+        let mut pills: Vec<Pill> = items.iter().map(|i| i.2.clone()).collect();
+        axis_pills::de_overlap(&mut pills, top, bottom);
+        let edge = self.pane_width - self.pane_pill_column;
+        ctx.save();
+        ctx.scale(scope.horizontal_pixel_ratio, scope.vertical_pixel_ratio);
+        ctx.set_line_width(1.0);
+        for ((_, (x, y), _), p) in items.iter().zip(&pills) {
+            ctx.set_stroke_style(&p.color);
+            ctx.begin_path();
+            ctx.move_to(*x, *y);
+            ctx.line_to(edge + axis_pills::LEFT_INSET, p.y);
+            ctx.stroke();
+        }
+        ctx.restore();
+        axis_pills::draw_sized(
+            ctx,
+            scope,
+            self.pane_width,
+            Some(edge),
+            &pills,
+            self.measurer.as_ref(),
+            self.options.pill_font_size,
+        );
+    }
+
+    /// 畫線之前先過一次的顏色函式（例如換主題後，跟圖底分不開的固定線色調深或調亮）。套在線、
+    /// 線的十字線圓點和最新值、價格軸膠囊；原色照留，換掉函式下一次畫就生效。跟 K 棒漲跌色一樣的不經過它。
+    /// 圖例用 `paint` 拿同一個結果
+    pub fn set_line_paint(&mut self, paint: Option<ColorPaint>) {
+        self.line_paint = paint;
+    }
+
+    /// 細框膠囊（`outline_on`）的字色：字要的對比比線高，跟 `set_line_paint` 分開給。吃膠囊原本的顏色；
+    /// 框和線照 `paint`。None（預設）＝字跟框同色。K 棒漲跌色一樣不經過
+    pub fn set_text_paint(&mut self, paint: Option<ColorPaint>) {
+        self.text_paint = paint;
+    }
+
+    /// 這個顏色的線實際畫出來的顏色
+    pub fn paint(&self, color: &str) -> String {
+        self.painted(&self.line_paint, color)
+            .unwrap_or_else(|| color.to_string())
+    }
+
+    /// `color` 過 `f` 的結果；沒給函式、或是 K 棒漲跌色就 None
+    fn painted(&self, f: &Option<ColorPaint>, color: &str) -> Option<String> {
+        let c = &self.options.candlestick;
+        (f.as_ref())
+            .filter(|_| color != c.up_color && color != c.down_color)
+            .map(|f| f(color))
+    }
+
     /// 貼整張圖左緣的膠囊（網站 AxisPills `axis: 'left'`，基本面雙軸圖）；跟右邊的分開去重疊
     pub fn set_left_axis_pills(&mut self, pills: Vec<AxisPill>) {
         self.left_axis_pills = pills;
@@ -2641,6 +2793,7 @@ impl Chart {
         let (from, to) = extended_range(&idx, l, r);
         idx[from..to]
             .iter()
+            .filter(|&&i| self.left_of_column(i))
             .map(|&i| (i, self.value_at(s, i).unwrap()))
             .collect()
     }
@@ -3629,7 +3782,7 @@ impl Chart {
             if !self.options.dropped_pills_in_pane || self.options.hide_dropped_pills {
                 dropped.clear();
             }
-            if !left {
+            if !left && self.pane_pill_column == 0.0 {
                 dropped.extend(self.position_pills(&self.pane_pills, false));
             }
             if !dropped.is_empty() {
@@ -3677,6 +3830,9 @@ impl Chart {
                     );
                 }
             }
+        }
+        if self.pane_pill_column > 0.0 {
+            self.draw_pill_column(&mut ctx, &scope);
         }
         ctx.prims
     }
@@ -3821,9 +3977,10 @@ impl Chart {
                         .format
                         .as_ref()
                         .map_or_else(|| axis_pills::format_price(v), |f| f.format(v)),
-                    color: p.color.clone(),
+                    color: self.paint(&p.color),
                     emphasis: p.emphasis,
                     outline_on: p.outline_on.clone(),
+                    ink: self.painted(&self.text_paint, &p.color),
                 })
             })
             .collect()
@@ -3850,7 +4007,7 @@ impl Chart {
                     .flatten()
                     .unwrap_or_else(|| h.options.color.clone())
             }
-            Source::Line(li) => self.lines[li].options.bar_color(v).to_string(),
+            Source::Line(li) => self.paint(self.lines[li].options.bar_color(v)),
             _ => return None,
         };
         Some((v, self.scale_of(s)?.price_to_coordinate(v, fv), color))
@@ -5002,6 +5159,9 @@ impl Chart {
         let from = (l - 1).max(0) as usize;
         let to = ((r + 2).max(0) as usize).min(up.len()).min(lo.len());
         for i in from..to {
+            if !self.left_of_column(i as i64) {
+                break;
+            }
             let (Some(yu), Some(yl)) = (up[i], lo[i]) else {
                 fill(&top, &bot, prev.is_some_and(|p| p.1 <= p.2));
                 (top, bot, prev) = (Vec::new(), Vec::new(), None);
@@ -5038,6 +5198,7 @@ impl Chart {
         } else {
             Vec::new()
         };
+        let start = ctx.prims.len();
         if idx.len() != pts.len() {
             line_render::draw(ctx, scope, &data);
         } else {
@@ -5065,6 +5226,13 @@ impl Chart {
         }
         self.draw_series_price_line(ctx, scope, Source::Line(li));
         self.draw_price_lines(ctx, scope, Source::Line(li));
+        if self.line_paint.is_some() {
+            for p in &mut ctx.prims[start..] {
+                if let Prim::Stroke { color, .. } | Prim::Fill { color, .. } = p {
+                    *color = self.paint(color);
+                }
+            }
+        }
     }
 }
 

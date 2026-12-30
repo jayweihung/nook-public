@@ -6,6 +6,7 @@
 
 use super::text::{make_font, measure_text, TextMeasurer};
 use super::{Canvas, Scope, TextAlign, TextBaseline};
+use crate::helpers::color::parse_color;
 use crate::helpers::js::{number_to_string, to_fixed};
 
 pub const PILL_H: f64 = 18.0;
@@ -13,7 +14,7 @@ pub const PILL_H: f64 = 18.0;
 pub const MIN_GAP: f64 = 19.0;
 pub const RIGHT_INSET: f64 = 3.0;
 /// 左軸膠囊（網站 AxisPills `axis: 'left'`）離整張圖左緣
-const LEFT_INSET: f64 = 3.0;
+pub(crate) const LEFT_INSET: f64 = 3.0;
 const PAD_X: f64 = 6.0;
 const GAP: f64 = 4.0;
 const RADIUS: f64 = 6.0;
@@ -29,6 +30,8 @@ pub struct Pill {
     pub color: String,
     pub emphasis: bool,
     pub outline_on: Option<String>,
+    /// 細框膠囊的字色；None＝跟框同色（`color`）
+    pub ink: Option<String>,
 }
 
 /// 去重疊（AxisPills 的 deOverlap）：照 y 排，往下推到至少隔 MIN_GAP、不超過上緣，
@@ -63,19 +66,15 @@ pub fn de_overlap(pills: &mut [Pill], top: f64, h: f64) {
     }
 }
 
-/// pickTextColor：亮底黑字、暗底白字；不是 #rrggbb 一律白字
+/// pickTextColor：亮底黑字、暗底白字。看得懂 `parse_color` 認得的寫法（#rrggbb、rgba()…）；
+/// 看不懂、或半透明到底色看得比它多（不知道底色）就白字
 pub fn text_color(color: &str) -> &'static str {
-    let hex = color.strip_prefix('#').unwrap_or(color);
-    let Ok(n) = u32::from_str_radix(hex, 16) else {
+    let Some([r, g, b, a]) = parse_color(color) else {
         return "#ffffff";
     };
-    if hex.len() != 6 {
-        return "#ffffff";
-    }
-    let c = |s: u32| ((n >> s) & 255) as f64;
-    let lum = (0.299 * c(16) + 0.587 * c(8) + 0.114 * c(0)) / 255.0;
+    let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
     // 0.6：藍 #60a5fa（0.604）用黑字，白字對比只有 2.5（網站 pickTextColor 一起改）
-    if lum > 0.6 {
+    if lum > 0.6 && a >= 0.5 {
         "#0a0a0a"
     } else {
         "#ffffff"
@@ -106,7 +105,11 @@ pub fn pill_width_sized(
     let size = font_size + if emphasis { 1.0 } else { 0.0 };
     let label_font = make_font(size, MONO_FONT, emphasis.then_some("600"));
     let value_font = make_font(size, MONO_FONT, Some("600"));
-    let gap = if label.is_empty() { 0.0 } else { GAP };
+    let gap = if label.is_empty() || text.is_empty() {
+        0.0
+    } else {
+        GAP
+    };
     PAD_X * 2.0 + measure_text(m, label, &label_font) + gap + measure_text(m, text, &value_font)
 }
 
@@ -166,16 +169,16 @@ pub fn draw_sized(
             ctx.set_line_width(1.0);
             ctx.stroke();
             ctx.set_font(&label_font);
-            ctx.set_fill_style(&p.color);
+            ctx.set_fill_style(p.ink.as_ref().unwrap_or(&p.color));
             if !p.label.is_empty() {
                 ctx.fill_text(&p.label, left + PAD_X, p.y);
             }
             ctx.set_font(&value_font);
-            ctx.fill_text(
-                &p.text,
-                left + PAD_X + lw + if p.label.is_empty() { 0.0 } else { GAP },
-                p.y,
-            );
+            // 只寫名字的（text 空）不送空字串
+            if !p.text.is_empty() {
+                let gap = if p.label.is_empty() { 0.0 } else { GAP };
+                ctx.fill_text(&p.text, left + PAD_X + lw + gap, p.y);
+            }
             continue;
         }
         ctx.set_fill_style(&p.color);
@@ -194,11 +197,11 @@ pub fn draw_sized(
         }
         ctx.set_font(&value_font);
         ctx.set_fill_style(fg);
-        ctx.fill_text(
-            &p.text,
-            left + PAD_X + lw + if p.label.is_empty() { 0.0 } else { GAP },
-            p.y,
-        );
+        // 只寫名字的（text 空）不送空字串
+        if !p.text.is_empty() {
+            let gap = if p.label.is_empty() { 0.0 } else { GAP };
+            ctx.fill_text(&p.text, left + PAD_X + lw + gap, p.y);
+        }
     }
     ctx.restore();
 }
@@ -217,6 +220,7 @@ mod tests {
             color: "#ef5350".into(),
             emphasis: false,
             outline_on: None,
+            ink: None,
         }
     }
     fn ys(p: &[Pill]) -> Vec<f64> {
@@ -245,7 +249,12 @@ mod tests {
         assert_eq!(text_color("#ef5350"), "#ffffff");
         assert_eq!(text_color("#60a5fa"), "#0a0a0a");
         assert_eq!(text_color("rgba(1, 2, 3, 0.5)"), "#ffffff");
-        assert_eq!(text_color("#fff"), "#ffffff");
+        // rgba 也照亮度挑（淺灰底以前一律白字，看不到）
+        assert_eq!(text_color("rgba(226, 232, 240, 1)"), "#0a0a0a");
+        assert_eq!(text_color("rgb(30, 41, 59)"), "#ffffff");
+        assert_eq!(text_color("rgba(226, 232, 240, 0.15)"), "#ffffff");
+        assert_eq!(text_color("#fff"), "#0a0a0a");
+        assert_eq!(text_color("不是顏色"), "#ffffff");
         assert_eq!(format_price(2770.0), "2770");
         assert_eq!(format_price(2391.12), "2391.12");
         assert_eq!(format_price(85.5), "85.5");

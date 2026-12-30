@@ -9,10 +9,12 @@ use nook_core::api::ApiError;
 use nook_core::lab::{Knob, Lab, Pick, Tool};
 use nook_core::llm::map::Fetch;
 use nook_draw::lab as dl;
+use nook_draw::parts::Look;
 use nook_draw::wiki_chart::EstMeasurer;
 
 use super::*;
 use crate::late;
+use crate::spin::{self, Spin};
 
 const KEY: &str = "chip-lab";
 /// 連續撥旋鈕時，停手這麼久才送去算
@@ -23,6 +25,9 @@ const BUSY_MS: u64 = 1500;
 const INFO_W: f32 = 216.;
 const INFO_H: f32 = 168.;
 const DESK_MIN_W: f32 = 420.;
+/// 選著的零件的立體圖：右邊那欄放最上面，放在下面時擺左邊
+const PART_W: f32 = 168.;
+const PART_LOW: f32 = 128.;
 
 #[derive(Default)]
 pub(super) struct Panel {
@@ -38,6 +43,8 @@ pub(super) struct Panel {
     note: Option<String>,
     /// 右邊那欄的滑桿是哪個零件的
     bars: Option<(String, Vec<Bar>)>,
+    /// 選著的零件的立體圖
+    spin: Option<Spin>,
     area: Rc<Cell<Bounds<Pixels>>>,
 }
 
@@ -45,6 +52,10 @@ struct Bar {
     key: String,
     at: gpui_kit::Entity<SliderState>,
     _sub: gpui_kit::Subscription,
+}
+
+fn slot(r: &mut Root) -> &mut Option<Spin> {
+    &mut r.chip.lab.spin
 }
 
 impl Root {
@@ -70,6 +81,22 @@ impl Root {
             self.lab_load(cx);
         }
         self.lab_bars(cx);
+        self.lab_spin(cx);
+    }
+
+    /// 選著的零件長什麼樣；阻值、開關、亮不亮變了跟著換
+    fn lab_spin(&mut self, cx: &mut Context<Self>) {
+        let look = (self.chip.lab.lab.as_ref().filter(|_| self.lab_on())).and_then(|b| {
+            let p = b.picked()?;
+            Some((p.id.clone(), Look::of(b, p)?))
+        });
+        match look {
+            Some((id, look)) => {
+                let now = look.key();
+                self.spin_open(slot, id, now, move || Some(look.part()?.model), cx);
+            }
+            None => self.spin_close(slot, cx),
+        }
     }
 
     fn lab_load(&mut self, cx: &mut Context<Self>) {
@@ -363,7 +390,7 @@ impl Root {
         });
         let tray = (div().flex().flex_none().flex_wrap().gap(px(2.))).children(tray);
         let desk = self.lab_desk(b, cx);
-        let info = self.lab_info(b, t, cx);
+        let info = self.lab_info(b, t, wide, cx);
         let info = (div().id("lab-info").flex_none().overflow_y_scroll()).child(info);
         let body = (div().flex_1().min_h_0().flex().gap(px(16.)))
             .when(!wide, |d| d.flex_col())
@@ -372,7 +399,8 @@ impl Root {
                 true => info.w(px(INFO_W)),
                 false => info.h(px(INFO_H)),
             });
-        page(bar)
+        let held = l.spin.as_ref().is_some_and(Spin::held);
+        spin::follow(page(bar), held, slot, cx)
             .child(line)
             .child(tray)
             .child(body)
@@ -412,7 +440,7 @@ impl Root {
     }
 
     /// 選著的零件：值、旋鈕、現在幾伏幾安；沒選就說電路現在怎麼了
-    fn lab_info(&self, b: &Lab, t: &Tokens, cx: &mut Context<Self>) -> Div {
+    fn lab_info(&self, b: &Lab, t: &Tokens, wide: bool, cx: &mut Context<Self>) -> Div {
         let col = || div().flex().flex_col().gap(px(10.));
         let small = |s: String, c: u32| div().text_size(tx(13.)).text_color(rgb(c)).child(s);
         let del = |cx: &mut Context<Self>| {
@@ -499,8 +527,10 @@ impl Root {
         });
         let knobs: Vec<_> = knobs.collect();
         let board = matches!(p.place, nook_core::lab::Place::Board(_));
-        col()
+        let look = Look::of(b, p).map(|l| l.say().to_owned());
+        let body = col()
             .child(head(b.title(p)))
+            .children(look.map(|s| small(s, t.muted)))
             .children(knobs)
             .children(b.facts(p).into_iter().map(|(k, v)| row(k, v)))
             .children(b.warn(&p.id).map(|w| small(w.say(), t.warn)))
@@ -518,6 +548,20 @@ impl Root {
                             .on_click(cx.listener(|r, _, _, cx| r.lab_do(Lab::swap, cx)))
                     }))
                     .child(del(cx)),
-            )
+            );
+        // 畫不出來（沒有顯示卡）就不佔位子
+        let Some(spin) = self.chip.lab.spin.as_ref().filter(|s| !s.lost) else {
+            return body;
+        };
+        let size = if wide { PART_W } else { PART_LOW };
+        let face = Spin::face(Some(spin), slot, "lab-part", size, cx);
+        match wide {
+            true => (div().flex().flex_col().gap(px(12.)))
+                .child(face)
+                .child(body),
+            false => (div().flex().gap(px(16.)))
+                .child(face)
+                .child(body.flex_1().min_w_0()),
+        }
     }
 }

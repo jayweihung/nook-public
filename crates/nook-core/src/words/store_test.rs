@@ -646,7 +646,8 @@ fn 複習到一半_別台刪掉複習過的拿掉_忘了的和多拿的留著() 
 #[test]
 fn 複習到一半例句和圖做好了_手上那張也換_關掉再開還在() {
     let done = r#","examples":[{"en":"A w1.","zh":"一","from":"editor"}],
-        "illustration":{"title":"w1","image":"/static/w1.webp"},"making":[]"#;
+        "illustration":{"title":"w1","image":"/static/w1.webp"},"making":[],
+        "song":{"url":"/static/s.mp3","credit":{"text":"ACE Music","url":"https://acemusic.ai"}}"#;
     let wait = r#","making":["examples","picture"]"#;
     let (base, h) = serve(vec![
         ok(&deck(&[1, 2])),
@@ -664,6 +665,7 @@ fn 複習到一半例句和圖做好了_手上那張也換_關掉再開還在() 
     c.words().sync(&api);
     let w = now(&c);
     assert!(!w.again(0) && w.illustration.is_some());
+    assert!(w.song.is_some());
     assert_eq!((w.more().len(), session(&c).shown), (1, true));
     let c = reopen(c);
     let v = c.words().view();
@@ -687,6 +689,10 @@ fn 點字查到的例句和圖比清單新_存過的那張換上_舊的後端沒
         list(&[item(1, "w1", ""), item(2, "w2", "")]),
         hit(mine, half),
         hit(mine, ""),
+        hit(
+            mine,
+            r#","song":{"url":"/static/s.mp3","credit":{"text":"A","url":"https://a.b"}}"#,
+        ),
         hit("null", r#","examples":[{"en":"別人的","from":"editor"}]"#),
         hit(
             mine,
@@ -704,6 +710,10 @@ fn 點字查到的例句和圖比清單新_存過的那張換上_舊的後端沒
     assert_eq!((w.more().len(), w.drawing(), w.writing()), (1, true, false));
     look();
     assert_eq!(now(), w);
+    // 只有歌是新的也換
+    look();
+    let w = now();
+    assert!(w.song.is_some());
     look();
     assert_eq!(now(), w);
     // 壞的值當沒有，字照樣查得到

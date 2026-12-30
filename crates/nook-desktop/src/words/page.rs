@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use nook_core::words::say::{self, hits, MORE, TRY};
 use nook_core::words::store::View;
-use nook_core::words::{Item, Line};
+use nook_core::words::{Item, Line, Song};
 
 use super::{means, senses, sentence, small, toggle, Edit};
 use crate::media::width_probe;
@@ -513,7 +513,7 @@ impl Root {
                         r.words_do(|w, api| w.delete(api, id), cx);
                     })),
             );
-        ui::card(t)
+        let card = ui::card(t)
             .id("word-item")
             .min_h_0()
             .overflow_y_scroll()
@@ -525,13 +525,63 @@ impl Root {
             .children(say_err)
             .child(mean)
             .children(pic)
+            .children(i.song.as_ref().map(|s| self.words_song(s, t, cx)))
             .children(lines)
             .when(!more.is_empty(), |d| {
                 d.child(small("例句", t)).children(more)
             })
             .when(i.writing(), |d| d.child(small(say::WRITING, t)))
-            .child(foot)
+            .child(foot);
+        // 歌在播：捲到哪都看得到誰做的（授權條件）、按得到停
+        let bar = (i.song.as_ref().filter(|s| self.clip_is(&s.line()))).map(|s| {
+            (ui::card(t).flex_none().px(px(PAD)).py(px(8.)))
+                .child(self.song_row("song-bar", s, t, cx))
+        });
+        div()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .when(bar.is_some(), |d| d.pb(px(16.)))
+            .child(card)
+            .children(bar)
             .into_any_element()
+    }
+
+    /// 單字歌：聽歌、誰做的、歌詞
+    fn words_song(&self, s: &Song, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let lines = s.lines.iter().filter(|l| !l.en.is_empty()).map(|l| {
+            div()
+                .child(
+                    div()
+                        .text_size(tx(15.))
+                        .line_height(tx(23.))
+                        .child(l.en.clone()),
+                )
+                .children(l.zh.clone().map(|z| small(z, t).text_size(tx(13.))))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(self.song_row("song", s, t, cx))
+            .child(small(s.about(), t))
+            .children(lines)
+    }
+
+    /// 聽歌和「ACE Music」（點了開它的網站）放同一排
+    fn song_row(&self, id: &'static str, s: &Song, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .children(self.clip_button(id, &s.line(), t, cx))
+            .children(
+                s.credit
+                    .clone()
+                    .map(|c| ui::site((id, 1usize), c.text, c.url)),
+            )
     }
 
     /// 一句：字標出來、中譯、從哪來、聽原句、（`go`）跳回那集

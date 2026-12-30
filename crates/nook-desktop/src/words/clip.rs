@@ -74,7 +74,7 @@ impl Root {
             return;
         }
         let Some(url) = api.media_url(url) else {
-            self.words.clip_err = Some((l.text.clone(), "這句的聲音放不了".into()));
+            self.words.clip_err = Some((l.text.clone(), "聲音放不了".into()));
             return;
         };
         if let Some(s) = &self.wiki.speaker {
@@ -156,7 +156,7 @@ impl Root {
                 self.clip_renew(cx);
             }
             PlayerMsg::Error(0) => self.clip_lost("沒有播出來，再按一次"),
-            PlayerMsg::Error(_) => self.clip_lost("現在聽不到這句，連上網路再試"),
+            PlayerMsg::Error(_) => self.clip_lost("現在聽不到，連上網路再試"),
         }
         cx.notify();
     }
@@ -186,7 +186,7 @@ impl Root {
                     },
                     Ok(None) => r.clip_lost("那集已經不在了"),
                     Err(ApiError::Unauthorized) => r.expired(),
-                    Err(_) => r.clip_lost("現在聽不到這句，連上網路再試"),
+                    Err(_) => r.clip_lost("現在聽不到，連上網路再試"),
                 }
                 cx.notify();
             });
@@ -194,7 +194,12 @@ impl Root {
         .detach();
     }
 
-    /// 「聽原句」；沒有聲音的句子就不出
+    /// 正在播的就是這句（這首）
+    pub(super) fn clip_is(&self, l: &Line) -> bool {
+        self.words.clip.as_ref().is_some_and(|c| c.text == l.text)
+    }
+
+    /// 「聽原句」「聽歌」；沒有聲音的句子就不出
     pub(super) fn clip_button(
         &self,
         id: impl Into<gpui_kit::ElementId>,
@@ -222,7 +227,7 @@ impl Root {
                 (_, true) => b.icon(IconName::Pause),
                 _ => b.icon(IconName::Play),
             })
-            .label(if c.is_some() { "停" } else { "聽原句" })
+            .label(if c.is_some() { "停" } else { l.play_label() })
             .on_click(cx.listener(move |r, _, window, cx| r.clip_play(&line, window, cx)));
         Some(
             div()

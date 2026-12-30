@@ -7,6 +7,7 @@
 //! 網站都是 DOM，這裡照 Tailwind 的值換成座標（CSS 像素，原點在圖左上角），字放在那一行正中間。
 //! 每格的名稱、順序、哪幾天有多少損益都由呼叫端給（網站前端自己從交易加總，App 拿後端算好的）。
 //! shortcut: 沒有 hover 變亮、月份前後鍵、「隱藏金額」開關本身，App 自己畫；`hide` 只管金額要不要印
+use crate::helpers::color::readable;
 use crate::helpers::js::number_to_string;
 use crate::render::text::{make_font, measure_text, TextMeasurer};
 use crate::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
@@ -578,6 +579,11 @@ impl Trifecta {
         } else {
             ((13, 148, 136), (217, 119, 6), (255, 255, 255))
         };
+        // 0.2、0.333…：四捨五入到小數三位，顏色字串才不會帶浮點尾巴
+        let fill_of = |color, score: u32| {
+            let alpha = ((0.2 + 0.8 * score as f64 / 6.0) * 1000.0).round() / 1000.0;
+            rgba(color, alpha)
+        };
         let (top, left, right) = ((100.0, 12.0), (16.0, 168.0), (184.0, 168.0));
         let (m_tl, m_tr, m_lr) = ((58.0, 90.0), (142.0, 90.0), (100.0, 168.0));
         let tri = |p: [(f64, f64); 3]| {
@@ -608,9 +614,7 @@ impl Trifecta {
             ([right, m_tr, m_lr], warning, self.pl, (142.0, 146.0)),
         ];
         for (pts, color, score, _) in corners {
-            // 0.2、0.333…：四捨五入到小數三位，顏色字串才不會帶浮點尾巴
-            let alpha = ((0.2 + 0.8 * score as f64 / 6.0) * 1000.0).round() / 1000.0;
-            block(tri(pts), rgba(color, alpha));
+            block(tri(pts), fill_of(color, score));
         }
         block(tri([m_tl, m_tr, m_lr]), rgba(t.surface2, 1.0));
         let mut label = |s: String, at: (f64, f64), size: f64, weight: &str, fam: &str, color| {
@@ -624,9 +628,11 @@ impl Trifecta {
                 baseline: TextBaseline::Alphabetic,
             });
         };
+        let page = [back.0, back.1, back.2].map(f64::from);
         for (_, color, score, at) in corners {
             let ink = if score >= 4 { back } else { color };
-            label(score.to_string(), at, 17.0 * k, "700", MONO, rgba(ink, 1.0));
+            let ink = readable(&rgba(ink, 1.0), &fill_of(color, score), page);
+            label(score.to_string(), at, 17.0 * k, "700", MONO, ink);
         }
         let total = self.consistency + self.win + self.pl;
         label(
@@ -643,7 +649,7 @@ impl Trifecta {
             (7.0 * k).max(11.0),
             "400",
             SANS,
-            rgba(t.muted, 1.0),
+            readable(&rgba(t.muted, 1.0), &rgba(t.surface2, 1.0), page),
         );
         out
     }
@@ -1039,7 +1045,8 @@ mod tests {
             (texts[0].0, texts[0].1, texts[0].2, texts[0].3),
             ("6", 200.0, 128.0, "rgb(9, 9, 11)")
         );
-        assert_eq!(texts[1].3, "rgb(239, 83, 80)");
+        // 紅字疊紅底分不開：換白字
+        assert_eq!(texts[1].3, "#ffffff");
         assert_eq!(texts[2].3, "rgb(245, 158, 11)");
         assert_eq!((texts[3].0, texts[3].1, texts[3].2), ("9", 200.0, 262.0));
         assert!(texts[3].4.contains("40px"), "{}", texts[3].4);
@@ -1066,8 +1073,10 @@ mod tests {
                 })
                 .unwrap()
         };
-        assert_eq!(ink("4"), "rgb(255, 255, 255)");
-        assert_eq!(ink("3"), "rgb(217, 119, 6)");
+        // 白字在這塊淺色的底上也分不開
+        assert_eq!(ink("4"), "#000000");
+        // 橘字疊淡橘底分不開：換黑字
+        assert_eq!(ink("3"), "#000000");
     }
     #[test]
     fn gain_tiles_wrap_grow_by_worth_and_fade_by_gain() {

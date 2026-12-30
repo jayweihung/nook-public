@@ -16,6 +16,10 @@ jay 的書庫、影音、Wiki、熱門和 Natasha 的 App。桌面（Mac、Windo
 
 資料和計算在 home 後端，打網頁現在用的同一批 API；App 只畫。
 
+## 用到的音樂
+
+單字歌的音樂是用 [ACE Music](https://acemusic.ai) 做的，AI 唱的。
+
 ## 打包 Mac 版
 
 全綠後 CI 在 Mac Studio 跑 `scripts/mac-dmg.sh <sha> <commit 數> <資料夾>`，編好 Nook.app、包成 `Nook-0.1.<commit 數>.dmg`，放進網站的 `nook-mac/`。手動包也用它：要在沒有未 commit 檔案的工作樹跑，子模組 `vendor/common`（跟 qt-app 共用的登入、圖表） 要先拿好。

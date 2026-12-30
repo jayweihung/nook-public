@@ -45,6 +45,40 @@ pub fn parse_color(s: &str) -> Option<Rgba> {
     }
 }
 
+/// WCAG 相對亮度
+fn luminance(c: [f64; 3]) -> f64 {
+    let f = |v: f64| {
+        let v = v / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
+}
+
+/// 半透明的 `top` 疊在不透明的 `base` 上
+fn over(top: Rgba, base: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| top[i] * top[3] + base[i] * (1.0 - top[3]))
+}
+
+/// 色塊上的字：`fg` 對「`fill` 疊在 `page` 上」的對比有 4.5 就照用，不到就換白或黑（取對比高的）
+pub(crate) fn readable(fg: &str, fill: &str, page: [f64; 3]) -> String {
+    let (Some(f), Some(b)) = (parse_color(fg), parse_color(fill)) else {
+        return fg.into();
+    };
+    let bg = over(b, page);
+    let (a, b) = (luminance(over(f, bg)), luminance(bg));
+    if (a.max(b) + 0.05) / (a.min(b) + 0.05) >= 4.5 {
+        fg.into()
+    } else if 1.05 / (b + 0.05) > (b + 0.05) / 0.05 {
+        "#ffffff".into()
+    } else {
+        "#000000".into()
+    }
+}
+
 /// generateContrastColors：(背景 `rgb(r, g, b)`, 前景 black/white)
 pub fn contrast_colors(background: &str) -> (String, String) {
     let c = parse_color(background).unwrap_or([0.0, 0.0, 0.0, 1.0]);

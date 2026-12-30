@@ -5,6 +5,7 @@
 //! 座標是 CSS 像素，原點在表左上角；大小照 Tailwind 的值換算，字放在格子正中間。
 //! 每月報酬、相關係數由後端算好給（網站的月報酬是前端自己從權益曲線算的）。
 //! shortcut: 相關係數表下面那排圖例（-1／0／+1 三個色塊）沒畫，App 自己放；欄太多超出寬度時由 App 橫向捲
+use crate::helpers::color::readable;
 use crate::helpers::js::{number_to_string, to_fixed};
 use crate::render::text::make_font;
 use crate::render::{PathOp, Prim, TextAlign, TextBaseline};
@@ -41,6 +42,15 @@ pub struct CellGrid {
     pub row_font: String,
     pub row_color: String,
     pub label_pad: f64,
+}
+
+/// 格子後面的頁面底色（網站 --background）
+fn page(dark: bool) -> [f64; 3] {
+    if dark {
+        [9.0, 9.0, 11.0]
+    } else {
+        [255.0; 3]
+    }
 }
 
 impl CellGrid {
@@ -127,8 +137,10 @@ impl CellGrid {
     }
 
     /// 月報酬率：`months` 是（年, 月 1–12, 報酬 %）；報酬 None＝策略還沒開始交易的月份，印「—」；沒給的月份是空格。
-    /// 新的年在上面。底色：漲紅跌綠，|報酬| 0～40% 對到濃度 0.15～0.8；|報酬| 超過 10% 字用白的。
+    /// 新的年在上面。底色：漲紅跌綠，|報酬| 0～40% 對到濃度 0.15～0.8；|報酬| 超過 10% 字用白的；
+    /// 跟色塊分不開（對比不到 4.5）就改用黑或白裡分得開的那個。
     pub fn monthly_returns(dark: bool, width: f64, months: &[(i32, u32, Option<f64>)]) -> Self {
+        let page = page(dark);
         let (fg, muted) = if dark {
             ("rgb(250, 250, 250)", "135, 135, 135")
         } else {
@@ -152,20 +164,22 @@ impl CellGrid {
                             Some(r) => {
                                 let a = 0.15 + r.abs().min(40.0) / 40.0 * 0.65;
                                 let a = number_to_string(a);
+                                let bg = if *r > 0.0 {
+                                    Some(format!("rgba(239, 83, 80, {a})"))
+                                } else if *r < 0.0 {
+                                    Some(format!("rgba(38, 166, 154, {a})"))
+                                } else {
+                                    None
+                                };
+                                let ink = if r.abs() > 10.0 { "#ffffff" } else { fg };
                                 GridCell {
+                                    fg: readable(ink, bg.as_deref().unwrap_or("transparent"), page),
                                     text: format!(
                                         "{}{}%",
                                         if *r >= 0.0 { "+" } else { "" },
                                         to_fixed(*r, 1)
                                     ),
-                                    bg: if *r > 0.0 {
-                                        Some(format!("rgba(239, 83, 80, {a})"))
-                                    } else if *r < 0.0 {
-                                        Some(format!("rgba(38, 166, 154, {a})"))
-                                    } else {
-                                        None
-                                    },
-                                    fg: if r.abs() > 10.0 { "#ffffff" } else { fg }.into(),
+                                    bg,
                                 }
                             }
                         })
@@ -235,15 +249,19 @@ impl CellGrid {
                                 bg: Some(none_bg.into()),
                                 fg: none_fg.into(),
                             },
-                            Some(v) => GridCell {
-                                text: to_fixed(*v, 2),
-                                bg: Some(format!(
+                            Some(v) => {
+                                let bg = format!(
                                     "rgba({}, {})",
                                     if *v > 0.0 { pos } else { neg },
                                     number_to_string(k * alpha)
-                                )),
-                                fg: if k > 0.6 { strong } else { normal }.into(),
-                            },
+                                );
+                                let ink = if k > 0.6 { strong } else { normal };
+                                GridCell {
+                                    text: to_fixed(*v, 2),
+                                    fg: readable(ink, &bg, page(dark)),
+                                    bg: Some(bg),
+                                }
+                            }
                         })
                     })
                     .collect()
@@ -358,7 +376,7 @@ mod tests {
         let g = CellGrid::correlation(true, 300.0, &a, &m);
         assert_eq!(
             cell(&g, 0, 0),
-            ("1.00", Some("rgba(34, 197, 94, 0.7)"), "#f9fafb")
+            ("1.00", Some("rgba(34, 197, 94, 0.7)"), "#000000")
         );
         assert_eq!(
             cell(&g, 0, 1),

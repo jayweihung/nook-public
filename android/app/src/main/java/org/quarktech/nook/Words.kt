@@ -680,7 +680,7 @@ internal class Words(private val act: NookActivity) {
         val p = JSONObject(see("page", 0, box.text.toString()))
         val item = sel?.let(::one)
         if (item == null) sel = null
-        if (item != null && !side) return act.keepPage("word-item-$sel", act.narrow(item(item, false)))
+        if (item != null && !side) return withSong(item, act.keepPage("word-item-$sel", act.narrow(item(item, false))))
         val h = head
         h.removeAllViews()
         h.addView(top)
@@ -708,7 +708,7 @@ internal class Words(private val act: NookActivity) {
         if (item == null) return left
         return LinearLayout(act).apply {
             addView(left, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
-            addView(act.keepPage("word-item-$sel", item(item, true)), LinearLayout.LayoutParams(dp(360), MATCH_PARENT))
+            addView(withSong(item, act.keepPage("word-item-$sel", item(item, true))), LinearLayout.LayoutParams(dp(360), MATCH_PARENT))
         }
     }
 
@@ -813,6 +813,7 @@ internal class Words(private val act: NookActivity) {
         })
         addView(meaning(i.getJSONObject("edit"), i.optJSONArray("means"), "還沒有意思", 17f))
         picture(this, i)
+        i.optJSONObject("song")?.let { addView(song(it)) }
         val ls = i.optJSONArray("lines") ?: JSONArray()
         for (k in 0 until ls.length()) addView(sentence(ls.getJSONObject(k), true))
         val es = i.optJSONArray("examples") ?: JSONArray()
@@ -829,6 +830,32 @@ internal class Words(private val act: NookActivity) {
                 if (!sure) { sure = true; act.render() } else { put(op("delete").put("id", id)); push(); choose(null) }
             }.apply { setTextColor(col(if (sure) R.color.bad else R.color.muted)) })
         })
+    }
+
+    /** 單字歌：聽歌、誰做的、歌詞 */
+    private fun song(s: JSONObject): View = column(8).apply {
+        addView(songRow(s))
+        clipNote(s)?.let { addView(small(it)) }
+        addView(small(s.optString("about")))
+        val ls = s.optJSONArray("lyrics") ?: JSONArray()
+        for (k in 0 until ls.length()) ls.getJSONArray(k).let { l ->
+            addView(column().apply { addView(text(l.optString(0), 15f, col(R.color.fg))); if (!l.isNull(1)) addView(small(l.optString(1))) })
+        }
+    }
+
+    /** 聽歌和「ACE Music」（點了開它的網站）放同一排 */
+    private fun songRow(s: JSONObject): View = line(8).apply {
+        clipButton(s)?.let { addView(it) }
+        s.optJSONObject("credit")?.let { addView(act.siteLink(it.optString("text"), it.optString("url"))) }
+    }
+
+    /** 歌在播：捲到哪都看得到誰做的（授權條件）、按得到停 */
+    private fun withSong(i: JSONObject, page: View): View {
+        val s = i.optJSONObject("song")?.takeIf { clip != null && clip?.text == it.optString("text") } ?: return page
+        return column().apply {
+            addView(page, full(0).apply { weight = 1f })
+            addView(songRow(s).apply { setBackgroundColor(act.tone("card")); setPadding(dp(16), dp(4), dp(16), dp(4)) }, full())
+        }
     }
 
     /** 意思，和「改意思」；改的時候換成挑意思、自己寫 */
@@ -990,7 +1017,7 @@ internal class Words(private val act: NookActivity) {
 
     // ---- 聽原句：就是那一集的那幾秒，用播影音的同一個播放器，不剪檔 ----
 
-    private class Clip(val text: String, val vid: String?, val from: Long, val to: Long, val speed: Float) {
+    private class Clip(val text: String, val play: String, val vid: String?, val from: Long, val to: Long, val speed: Float) {
         val since = SystemClock.elapsedRealtime()
         /** 真的開始出聲了 */
         var on = false
@@ -1004,7 +1031,7 @@ internal class Words(private val act: NookActivity) {
     private fun clipButton(l: JSONObject): View? {
         if (l.optJSONArray("clip") == null) return null
         val on = clip?.text == l.optString("text")
-        return act.soft(if (on) "停" else "聽原句") { play(l) }.apply {
+        return act.soft(if (on) "停" else l.optString("play")) { play(l) }.apply {
             setCompoundDrawablesRelative(act.getDrawable(if (on) R.drawable.ic_pause_fill else R.drawable.ic_play_fill)!!.mutate().apply { setBounds(0, 0, dp(16), dp(16)); setTint(col(R.color.fg)) }, null, null, null)
             compoundDrawablePadding = dp(6)
         }
@@ -1022,7 +1049,7 @@ internal class Words(private val act: NookActivity) {
         val a = l.optJSONArray("clip")
         if (same || a == null || act.ep != null) return act.render()
         act.quietHer()
-        val c = Clip(l.optString("text"), str(l, "vid"), a.optLong(1), a.optLong(2), act.speed)
+        val c = Clip(l.optString("text"), l.optString("play"), str(l, "vid"), a.optLong(1), a.optLong(2), act.speed)
         clip = c
         act.render()
         load(c, a.optString(0), str(l, "place"))
@@ -1032,7 +1059,7 @@ internal class Words(private val act: NookActivity) {
     private fun load(c: Clip, url: String, place: String?) = act.withCtl { p ->
         if (clip !== c) return@withCtl
         p.setPlaybackSpeed(1f)
-        p.setMediaItem(MediaItem.Builder().setMediaId("clip:${c.from}").setUri(url).setMediaMetadata(MediaMetadata.Builder().setTitle("聽原句").setArtist(place).build()).build(), c.from)
+        p.setMediaItem(MediaItem.Builder().setMediaId("clip:${c.from}").setUri(url).setMediaMetadata(MediaMetadata.Builder().setTitle(c.play).setArtist(place).build()).build(), c.from)
         p.prepare(); p.play()
     }
 
@@ -1048,7 +1075,7 @@ internal class Words(private val act: NookActivity) {
                         p.clearMediaItems()
                         net(op("clip").put("vid", c.vid)) { j -> if (clip === c) str(j, "url")?.let { load(c, it, null) } ?: fail(c, j.optString("error")) }
                     }
-                    e != null -> return fail(c, if (e.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED until PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED) "現在聽不到這句，連上網路再試" else "沒有播出來，再按一次")
+                    e != null -> return fail(c, if (e.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED until PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED) "現在聽不到，連上網路再試" else "沒有播出來，再按一次")
                     // 念到句尾、放完了、被別的停掉了
                     c.on && (ms >= c.to || p.playbackState == Player.STATE_ENDED || !p.playWhenReady) -> { stopClip(); return act.render() }
                     p.isPlaying && ms + 700 >= c.from -> c.on = true

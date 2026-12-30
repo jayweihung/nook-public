@@ -1,5 +1,7 @@
 //! 用 wgpu 在畫面外畫 Natasha，畫完讀回 RGBA（預乘 alpha）。桌面拿這張圖給 gpui；Android 之後改成直接畫在 Surface 上，
 //! 畫的部分（pipeline、draw）共用。
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
@@ -88,11 +90,28 @@ struct GpuPrim {
     morphs: bool,
 }
 
-pub struct Offscreen {
+/// 開好的 GPU 和編好的畫法，跟畫哪個模型、多大無關。開一次比畫一張慢得多：
+/// 會一直換模型的地方留著它，每次用 [`Offscreen::on`]
+#[derive(Clone)]
+pub struct Gpu {
     /// 用的是哪張 GPU（效能紀錄要寫哪台機器）
-    pub gpu_name: String,
+    pub name: String,
+    lost: Arc<AtomicBool>,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    g_layout: wgpu::BindGroupLayout,
+    j_layout: wgpu::BindGroupLayout,
+    m_layout: wgpu::BindGroupLayout,
+    solid_cull: wgpu::RenderPipeline,
+    solid_both: wgpu::RenderPipeline,
+    blend: wgpu::RenderPipeline,
+    outline: wgpu::RenderPipeline,
+}
+
+pub struct Offscreen {
+    pub gpu: Gpu,
+    /// 同 `gpu.name`；用的地方都換過去再拿掉
+    pub gpu_name: String,
     width: u32,
     height: u32,
     /// 左邊多留的像素，給抬起來指內容的手；人在剩下那塊的中間，大小不變（網頁 castCamera 的 right）
@@ -106,28 +125,12 @@ pub struct Offscreen {
     joints: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     materials: Vec<wgpu::BindGroup>,
     prims: Vec<GpuPrim>,
-    solid_cull: wgpu::RenderPipeline,
-    solid_both: wgpu::RenderPipeline,
-    blend: wgpu::RenderPipeline,
-    outline: wgpu::RenderPipeline,
     last_morph: Vec<Vec<f32>>,
 }
 
-fn row_bytes(w: u32) -> u32 {
-    (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
-}
-
-impl Offscreen {
-    /// 畫布的寬高
-    pub fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
-    /// 開 GPU、把模型的頂點和貼圖傳上去。width、height 是裝置像素
-    pub fn new(model: &Model, width: u32, height: u32) -> Result<Offscreen, RenderError> {
-        if width == 0 || height == 0 {
-            return Err(RenderError::BadSize(width, height));
-        }
+impl Gpu {
+    /// 開 GPU、編畫法
+    pub fn open() -> Result<Gpu, RenderError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
@@ -140,58 +143,6 @@ impl Offscreen {
             ..Default::default()
         }))
         .map_err(|e| RenderError::NoDevice(e.to_string()))?;
-        let max = device.limits().max_texture_dimension_2d;
-        if width.max(height) > max {
-            return Err(RenderError::BadSize(width, height));
-        }
-        if let Some(i) = model.images.iter().find(|i| i.width.max(i.height) > max) {
-            return Err(RenderError::BadTexture(i.width, i.height));
-        }
-
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let target = |label, format, samples, usage| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size,
-                mip_level_count: 1,
-                sample_count: samples,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-                texture_binding_view_dimension: None,
-            })
-        };
-        let msaa = target(
-            "msaa",
-            COLOR,
-            SAMPLES,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        )
-        .create_view(&Default::default());
-        let resolve = target(
-            "resolve",
-            COLOR,
-            1,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        );
-        let depth = target(
-            "depth",
-            DEPTH,
-            SAMPLES,
-            wgpu::TextureUsages::RENDER_ATTACHMENT,
-        )
-        .create_view(&Default::default());
-        let readback = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: row_bytes(width) as u64 * height as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
 
         let uniform_layout = |vis| wgpu::BindGroupLayoutEntry {
             binding: 0,
@@ -254,6 +205,176 @@ impl Offscreen {
             ],
         });
 
+        let shader = device.create_shader_module(wgpu::include_wgsl!("avatar.wgsl"));
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&g_layout), Some(&j_layout), Some(&m_layout)],
+            immediate_size: 0,
+        });
+        let buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: 24,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Fixed>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &wgpu::vertex_attr_array![2 => Float32x2, 3 => Uint16x4, 4 => Float32x4],
+            }),
+        ];
+        let pipeline = |vs: &str, fs: &str, cull: Option<wgpu::Face>, blend: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers: &buffers,
+                },
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: cull,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH,
+                    depth_write_enabled: Some(!blend),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: SAMPLES,
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: COLOR,
+                        blend: blend.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let solid_cull = pipeline("vs_main", "fs_main", Some(wgpu::Face::Back), false);
+        let solid_both = pipeline("vs_main", "fs_main", None, false);
+        let blend = pipeline("vs_main", "fs_main", None, true);
+        let outline = pipeline("vs_outline", "fs_outline", Some(wgpu::Face::Front), false);
+
+        let lost = Arc::new(AtomicBool::new(false));
+        let mark = lost.clone();
+        device.set_device_lost_callback(move |_, _| mark.store(true, Ordering::SeqCst));
+        Ok(Gpu {
+            lost,
+            name: format!(
+                "{} ({:?})",
+                adapter.get_info().name,
+                adapter.get_info().backend
+            ),
+            device,
+            queue,
+            g_layout,
+            j_layout,
+            m_layout,
+            solid_cull,
+            solid_both,
+            blend,
+            outline,
+        })
+    }
+}
+
+impl Gpu {
+    /// GPU 掉了（驅動重來、系統收走）：留著的要丟掉重開
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
+    }
+}
+
+fn row_bytes(w: u32) -> u32 {
+    (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
+}
+
+impl Offscreen {
+    /// 畫布的寬高
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// 開 GPU、把模型的頂點和貼圖傳上去。width、height 是裝置像素
+    pub fn new(model: &Model, width: u32, height: u32) -> Result<Offscreen, RenderError> {
+        // 寬高 0 不用開 GPU 就擋下
+        if width == 0 || height == 0 {
+            return Err(RenderError::BadSize(width, height));
+        }
+        Offscreen::on(&Gpu::open()?, model, width, height)
+    }
+
+    /// 同 [`Offscreen::new`]，用開好的 GPU：只傳這個模型的頂點和貼圖
+    pub fn on(gpu: &Gpu, model: &Model, width: u32, height: u32) -> Result<Offscreen, RenderError> {
+        if width == 0 || height == 0 {
+            return Err(RenderError::BadSize(width, height));
+        }
+        let Gpu { device, queue, .. } = gpu;
+        let max = device.limits().max_texture_dimension_2d;
+        if width.max(height) > max {
+            return Err(RenderError::BadSize(width, height));
+        }
+        if let Some(i) = model.images.iter().find(|i| i.width.max(i.height) > max) {
+            return Err(RenderError::BadTexture(i.width, i.height));
+        }
+
+        let size = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let target = |label, format, samples, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size,
+                mip_level_count: 1,
+                sample_count: samples,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+        };
+        let msaa = target(
+            "msaa",
+            COLOR,
+            SAMPLES,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        )
+        .create_view(&Default::default());
+        let resolve = target(
+            "resolve",
+            COLOR,
+            1,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let depth = target(
+            "depth",
+            DEPTH,
+            SAMPLES,
+            wgpu::TextureUsages::RENDER_ATTACHMENT,
+        )
+        .create_view(&Default::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: row_bytes(width) as u64 * height as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             size: std::mem::size_of::<Globals>() as u64,
@@ -262,7 +383,7 @@ impl Offscreen {
         });
         let globals_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &g_layout,
+            layout: &gpu.g_layout,
             entries: &[wgpu::BindGroupEntry {
                 binding: 0,
                 resource: globals.as_entire_binding(),
@@ -280,7 +401,7 @@ impl Offscreen {
                 });
                 let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
-                    layout: &j_layout,
+                    layout: &gpu.j_layout,
                     entries: &[wgpu::BindGroupEntry {
                         binding: 0,
                         resource: buf.as_entire_binding(),
@@ -381,7 +502,7 @@ impl Offscreen {
                 });
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: None,
-                    layout: &m_layout,
+                    layout: &gpu.m_layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
@@ -456,76 +577,9 @@ impl Offscreen {
                 .unwrap_or(false)
         });
 
-        let shader = device.create_shader_module(wgpu::include_wgsl!("avatar.wgsl"));
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[Some(&g_layout), Some(&j_layout), Some(&m_layout)],
-            immediate_size: 0,
-        });
-        let buffers = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: 24,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<Fixed>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![2 => Float32x2, 3 => Uint16x4, 4 => Float32x4],
-            }),
-        ];
-        let pipeline = |vs: &str, fs: &str, cull: Option<wgpu::Face>, blend: bool| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(fs),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some(vs),
-                    compilation_options: Default::default(),
-                    buffers: &buffers,
-                },
-                primitive: wgpu::PrimitiveState {
-                    cull_mode: cull,
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH,
-                    depth_write_enabled: Some(!blend),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: wgpu::MultisampleState {
-                    count: SAMPLES,
-                    ..Default::default()
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(fs),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: COLOR,
-                        blend: blend.then_some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let solid_cull = pipeline("vs_main", "fs_main", Some(wgpu::Face::Back), false);
-        let solid_both = pipeline("vs_main", "fs_main", None, false);
-        let blend = pipeline("vs_main", "fs_main", None, true);
-        let outline = pipeline("vs_outline", "fs_outline", Some(wgpu::Face::Front), false);
-
         Ok(Offscreen {
-            gpu_name: format!(
-                "{} ({:?})",
-                adapter.get_info().name,
-                adapter.get_info().backend
-            ),
-            device,
-            queue,
+            gpu_name: gpu.name.clone(),
+            gpu: gpu.clone(),
             width,
             height,
             hand_room: 0,
@@ -538,10 +592,6 @@ impl Offscreen {
             joints,
             materials,
             prims,
-            solid_cull,
-            solid_both,
-            blend,
-            outline,
             last_morph: vec![],
         })
     }
@@ -556,7 +606,9 @@ impl Offscreen {
                     pose::morphed(&model.meshes[p.mesh].prims[p.prim], &frame.morph[p.mesh]);
                 let pn: Vec<[f32; 3]> =
                     pos.into_iter().zip(nor).flat_map(|(a, b)| [a, b]).collect();
-                self.queue.write_buffer(&p.pn, 0, bytemuck::cast_slice(&pn));
+                self.gpu
+                    .queue
+                    .write_buffer(&p.pn, 0, bytemuck::cast_slice(&pn));
             }
             self.last_morph.clone_from(&frame.morph);
         }
@@ -580,15 +632,18 @@ impl Offscreen {
             view_proj: (proj * view).to_cols_array_2d(),
             light: LIGHT.normalize().extend(0.0).to_array(),
         };
-        self.queue
+        self.gpu
+            .queue
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
         for ((buf, _), mats) in self.joints.iter().zip(&frame.joints) {
             let flat: Vec<[[f32; 4]; 4]> = mats.iter().map(|m| m.to_cols_array_2d()).collect();
-            self.queue.write_buffer(buf, 0, bytemuck::cast_slice(&flat));
+            self.gpu
+                .queue
+                .write_buffer(buf, 0, bytemuck::cast_slice(&flat));
         }
 
         let resolve_view = self.resolve.create_view(&Default::default());
-        let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("natasha"),
@@ -622,13 +677,13 @@ impl Offscreen {
                 pass.set_vertex_buffer(1, p.fixed.slice(..));
                 pass.set_index_buffer(p.index.slice(..), wgpu::IndexFormat::Uint32);
                 if m.outline_width > 0.0 && m.alpha != Alpha::Blend {
-                    pass.set_pipeline(&self.outline);
+                    pass.set_pipeline(&self.gpu.outline);
                     pass.draw_indexed(0..p.count, 0, 0..1);
                 }
                 pass.set_pipeline(match (m.alpha, m.double_sided) {
-                    (Alpha::Blend, _) => &self.blend,
-                    (_, true) => &self.solid_both,
-                    (_, false) => &self.solid_cull,
+                    (Alpha::Blend, _) => &self.gpu.blend,
+                    (_, true) => &self.gpu.solid_both,
+                    (_, false) => &self.gpu.solid_cull,
                 });
                 pass.draw_indexed(0..p.count, 0, 0..1);
             }
@@ -655,10 +710,10 @@ impl Offscreen {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit([enc.finish()]);
+        self.gpu.queue.submit([enc.finish()]);
         let slice = self.readback.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
         let mut out = Vec::with_capacity(self.width as usize * self.height as usize * 4);
         // 讀回失敗（GPU 掉了）給一張全透明的，不讓 App 當掉；回報 Failed 事件之後接
         match slice.get_mapped_range() {

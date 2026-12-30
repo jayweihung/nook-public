@@ -8,7 +8,7 @@ import android.widget.ImageView
 import java.nio.ByteBuffer
 
 /** 重點旁邊可以轉的立體模型（#1127）：畫法在 nook-jni 的 prop.rs。兩張輪流，畫面在用的那張不動 */
-internal class Spin(val no: Int, private val side: Int) {
+internal class Spin(val no: Int, private val side: Int, private val paint: (Int, Float, Float, ByteBuffer) -> Boolean = NativeNook::propDraw) {
     private val buf = ByteBuffer.allocateDirect(side * side * 4)
     private val two = Array(2) { Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888) }
     private var next = 0
@@ -18,7 +18,7 @@ internal class Spin(val no: Int, private val side: Int) {
 
     /** 在 [Deep.DRAW] 叫；已經換掉是 null */
     fun draw(yaw: Float, pitch: Float): Bitmap? {
-        if (!NativeNook.propDraw(no, yaw, pitch, buf)) return null
+        if (!paint(no, yaw, pitch, buf)) return null
         buf.rewind()
         return two[next].also { it.copyPixelsFromBuffer(buf); next = 1 - next }
     }

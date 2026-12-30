@@ -100,6 +100,18 @@ class Bad(Exception):
         self.code, self.why = code, why
 
 
+def song(url):
+    return {"id": 1, "url": url, "language": "en", "words": ["loss", "curve", "predict", "stack"], "ai": True,
+            "credit": {"text": "ACE Music", "url": "https://acemusic.ai"},
+            "lines": [{"en": e, "zh": z} for e, z in [
+                ("I follow the curve as it bends to the ground", "我跟著曲線，一路彎到底"),
+                ("Every small loss makes a softer sound", "每一次小小的損失，聲音都更輕"),
+                ("Stack up the days and I start to see", "把日子一天天疊起來，我開始看見"),
+                ("I can predict what tomorrow will be", "我猜得到明天的樣子"),
+                ("Oh, the curve, the curve, it is turning for me", "喔，那條曲線，正為我轉彎"),
+                ("Oh, the loss, the loss, I will let it be", "喔，那些損失，就讓它去吧")]]}
+
+
 class Words:
     def __init__(self, cues, title):
         self.cues, self.title = cues, title
@@ -126,6 +138,10 @@ class Words:
         add("tokenizer", 4000, state="learning", interval_days=2, due=day(0), lapses=9)
         add("loss", 27000, state="learning", interval_days=11, due=day(5), _ids=["s1", "p0"], zh="損失、喪失；損失函數", zh_from="dict", zh_picked=True)
         add("stack", 17500, state="learning", interval_days=11, due=day(8), zh_picked=True)
+        # 單字歌：loss、curve 同一首，stack 的檔壞了
+        for i in self.items:
+            if i["word"] in ("loss", "curve", "stack"):
+                i["song"] = song("/static/v1.wav?song=1" if i["word"] != "stack" else "/static/none.mp3")
         if MODE == "many":
             for n, w in enumerate(EXTRA[:55]):
                 i = self.make(w, "意思 %d" % (n + 1), [])

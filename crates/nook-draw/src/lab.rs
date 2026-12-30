@@ -3,7 +3,9 @@
 //! 開關通斷、LED 極性、電容正負除了顏色也看形狀和字。
 use std::f64::consts::{PI, TAU};
 
-use nook_core::lab::{desk_at, si, Hole, Lab, Part, Pick, Place, Spot, Tint, Tool, COLS};
+use nook_core::lab::{
+    bands, desk_at, si, Hole, Lab, Part, Pick, Place, Spot, Tint, Tool, BAND, COLS,
+};
 use qt_chart::render::text::{make_font, TextMeasurer};
 use qt_chart::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
 
@@ -47,32 +49,12 @@ impl Camera {
     }
 }
 
-/// 阻值的色環（不含誤差環）：兩位有效就兩個數字加倍率，三位的三個加倍率
-fn bands(ohm: f64) -> Vec<u32> {
-    if !(ohm.is_finite() && ohm >= 0.1) {
-        return vec![];
+fn band(name: &str) -> u32 {
+    match BAND.iter().position(|b| b.0 == name) {
+        Some(i) => BANDS[i],
+        None if name == "gold" => GOLD,
+        None => SILVER,
     }
-    // 三位有效
-    let mut exp = ohm.log10().floor() as i32 - 2;
-    let mut n = (ohm / 10f64.powi(exp)).round() as u32;
-    if n >= 1000 {
-        n /= 10;
-        exp += 1;
-    }
-    let mut digits = vec![n / 100, n / 10 % 10, n % 10];
-    if digits[2] == 0 {
-        digits.pop();
-        exp += 1;
-    }
-    let mult = match exp {
-        -1 => GOLD,
-        -2 => SILVER,
-        e @ 0..=9 => BANDS[e as usize],
-        _ => return vec![],
-    };
-    let mut out: Vec<u32> = digits.iter().map(|d| BANDS[*d as usize]).collect();
-    out.push(mult);
-    out
 }
 
 struct Pen<'a> {
@@ -317,7 +299,7 @@ impl Pen<'_> {
                 let step = half * 1.3 / 4.0;
                 for (i, color) in colors.iter().enumerate() {
                     let s = -half * 0.8 + step * i as f64;
-                    self.fill(&quad(s, s + step * 0.55, 0.45), *color);
+                    self.fill(&quad(s, s + step * 0.55, 0.45), band(color));
                 }
                 // 誤差環固定金色，離其他環遠一點
                 self.fill(&quad(half * 0.65, half * 0.65 + step * 0.55, 0.45), GOLD);
@@ -628,16 +610,13 @@ mod tests {
         l
     }
 
+    // mutation：名字對錯顏色、金銀沒分 → 紅
     #[test]
-    fn 色環照阻值() {
-        let names = |v: f64| bands(v);
-        let n = |i: &[usize]| i.iter().map(|&i| BANDS[i]).collect::<Vec<_>>();
-        assert_eq!(names(330.0), n(&[3, 3, 1]), "橙橙棕");
-        assert_eq!(names(4700.0), n(&[4, 7, 2]));
-        assert_eq!(names(4990.0), n(&[4, 9, 9, 1]), "三位有效是五環");
-        assert_eq!(names(1.0), vec![BANDS[1], BANDS[0], GOLD]);
-        assert_eq!(names(0.1), vec![BANDS[1], BANDS[0], SILVER]);
-        assert!(names(0.0).is_empty() && names(f64::NAN).is_empty());
+    fn 色環的顏色() {
+        let of = |v: f64| bands(v).iter().map(|b| band(b)).collect::<Vec<_>>();
+        assert_eq!(of(330.0), [BANDS[3], BANDS[3], BANDS[1]], "橙橙棕");
+        assert_eq!(of(1.0), [BANDS[1], BANDS[0], GOLD]);
+        assert_eq!(of(0.1), [BANDS[1], BANDS[0], SILVER]);
     }
 
     // mutation：開關只換顏色、LED 不看電流、電表不寫讀數、警告不畫 → 這裡會紅

@@ -18,8 +18,8 @@ use gpui_kit::component::{Disableable, IconName, Sizable};
 use gpui_kit::{
     canvas, div, img, prelude::*, rgb, rgba, Anchor, Animation, AnimationExt, AnyElement, App,
     Bounds, Context, Entity, FontWeight, HighlightStyle, Image, ImageFormat, ImageSource,
-    MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, Pixels, ScrollHandle, SharedString,
-    StyledText, Subscription, Window,
+    MouseMoveEvent, ObjectFit, Pixels, ScrollHandle, SharedString, StyledText, Subscription,
+    Window,
 };
 use nook_core::api::{ApiError, Client, Result as ApiResult};
 use nook_core::cache::BookKind;
@@ -322,7 +322,7 @@ impl Root {
         self.classroom.seat = None;
         self.classroom.anim = None;
         self.classroom.ask_natasha = false;
-        self.spin_close(cx);
+        self.spin_close(spin::seat, cx);
         cx.notify();
     }
 
@@ -1363,15 +1363,9 @@ impl Root {
                     r.deep_look(ev.position, w, cx);
                 }))
             })
-            // 拖著模型轉：滑鼠跑出那一格也照樣跟
-            .when(self.spin_held(), |d| {
-                d.on_mouse_move(cx.listener(|r, ev: &MouseMoveEvent, _, cx| {
-                    r.spin_drag(ev.position, ev.dragging(), cx);
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|r, _, _, cx| r.spin_grab(None, cx)),
-                )
+            .map(|d| {
+                let held = self.classroom.spin.as_ref().is_some_and(|s| s.held());
+                spin::follow(d, held, spin::seat, cx)
             })
             .child(self.seg_bar(s, t, cx))
             .child(page)
@@ -1645,35 +1639,13 @@ impl Root {
             return small("（立體模型拿不到，翻到別張再翻回來會再試一次）".into())
                 .into_any_element();
         }
-        let shown = spin.and_then(|s| s.frame());
-        let ready = shown.is_some();
-        let how = if ready {
-            "按住拖著轉"
-        } else {
-            "載入中…"
+        let how = match spin.and_then(|s| s.frame()) {
+            Some(_) => "按住拖著轉",
+            None => "載入中…",
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .id("seat-spin")
-                    .flex_none()
-                    .size(px(spin::SIZE))
-                    .rounded(px(crate::ui::CARD_R))
-                    .bg(rgb(nook_draw::avatar::prop::PAPER))
-                    .when(ready, |d| {
-                        d.cursor_grab().on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|r, ev: &MouseDownEvent, _, cx| {
-                                r.spin_grab(Some(ev.position), cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                    })
-                    .children(shown.map(|i| img(ImageSource::Render(i)).size_full())),
-            )
+        let face = spin::Spin::face(spin, spin::seat, "seat-spin", spin::SIZE, cx);
+        (div().flex().flex_col().gap(px(6.)))
+            .child(face)
             .child(small(format!("{}（{how}）", p.told())))
             .into_any_element()
     }

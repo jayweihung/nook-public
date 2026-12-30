@@ -22,7 +22,7 @@ fn draw(part: &Part, view: [f32; 2]) -> (Vec<u8>, f64) {
     ms.sort_by(f64::total_cmp);
     println!(
         "  畫一幀 {SIDE}×{SIDE}：60 次 p50 {:.2}ms p95 {:.2}ms（{}）",
-        ms[30], ms[56], gpu.gpu_name
+        ms[30], ms[56], gpu.gpu.name
     );
     (gpu.draw(&part.model, &frame).0, ms[30])
 }

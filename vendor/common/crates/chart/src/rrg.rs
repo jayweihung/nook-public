@@ -3,6 +3,7 @@
 //!
 //! 座標都是 CSS 像素，原點在整張圖左上角。網站轉 90 度的縱軸標題（「RS-Momentum 相對動能 →」）Prim 畫不了旋轉的字，
 //! App 可開 `vertical_title` 改成貼左緣逐字直排「↑相對動能」。
+use crate::helpers::color::{parse_color, readable};
 use crate::helpers::js::to_fixed;
 use crate::render::text::{make_font, measure_text, TextMeasurer};
 use crate::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
@@ -275,6 +276,7 @@ impl Rrg {
             Quadrant::Lagging,
             Quadrant::Improving,
         ];
+        let page = parse_color(&o.surface).map_or([0.0; 3], |c| [c[0], c[1], c[2]]);
         for (q, x, y, w, h, lx, ly, al) in quads {
             if w > 0.0 && h > 0.0 {
                 out.push(Prim::Rect {
@@ -290,7 +292,7 @@ impl Rrg {
                 lx,
                 ly,
                 font(11.0, SANS, None),
-                &o.muted,
+                &readable(&o.muted, &o.quad_fill[q], page),
                 al,
             ));
         }
@@ -801,5 +803,38 @@ mod tests {
                 ("改".into(), TextAlign::Start)
             ]
         );
+    }
+
+    /// 象限名字在自己那塊底色上分得開（對比 4.5 以上），深淺兩套
+    #[test]
+    fn quadrant_labels_are_legible() {
+        for dark in [true, false] {
+            let o = RrgOptions::quarktech(dark, 600.0);
+            let page = parse_color(&o.surface).unwrap();
+            let prims = Rrg {
+                options: o.clone(),
+                series: Vec::new(),
+            }
+            .render(None);
+            for (q, fill) in [
+                Quadrant::Leading,
+                Quadrant::Weakening,
+                Quadrant::Lagging,
+                Quadrant::Improving,
+            ]
+            .iter()
+            .zip(&o.quad_fill)
+            {
+                let color = prims
+                    .iter()
+                    .find_map(|p| match p {
+                        Prim::Text { text, color, .. } if text == q.label() => Some(color),
+                        _ => None,
+                    })
+                    .unwrap();
+                let page = [page[0], page[1], page[2]];
+                assert_eq!(&readable(color, fill, page), color, "{dark} {fill}");
+            }
+        }
     }
 }

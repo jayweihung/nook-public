@@ -23,6 +23,8 @@ const MINE: &str = "/knowledge/words/mine";
 const REVIEW: &str = "/knowledge/wiki/review";
 /// 原句的聲音最長幾毫秒（後端同樣的上限）
 const MAX_CLIP_MS: i64 = 20_000;
+/// 單字歌整首放：後端給 10 到 75 秒的，壞掉的檔也不會一直放
+const MAX_SONG_MS: i64 = 180_000;
 /// 他自己寫的意思最多幾個字
 pub const MAX_ZH: usize = 200;
 /// 忘了這麼多次，翻面後提醒換個意思、加一句，或不再出
@@ -193,6 +195,8 @@ pub struct Lookup {
     pub examples: Vec<Example>,
     #[serde(deserialize_with = "art")]
     pub illustration: Option<Illustration>,
+    #[serde(deserialize_with = "sung")]
+    pub song: Option<Song>,
     #[serde(deserialize_with = "crate::api::lenient")]
     pub making: Vec<String>,
 }
@@ -279,7 +283,20 @@ impl Line {
     pub fn clip(&self) -> Option<(&str, i64, i64)> {
         let url = self.audio_url.as_deref().filter(|u| !u.is_empty())?;
         let (a, b) = (self.start_ms?, self.end_ms?);
-        (a >= 0 && b > a).then_some((url, a, b.min(a + MAX_CLIP_MS)))
+        let max = if self.kind == SONG {
+            MAX_SONG_MS
+        } else {
+            MAX_CLIP_MS
+        };
+        (a >= 0 && b > a).then_some((url, a, b.min(a + max)))
+    }
+
+    /// 播放鈕上的字
+    pub fn play_label(&self) -> &'static str {
+        match self.kind == SONG {
+            true => "聽歌",
+            false => "聽原句",
+        }
     }
 
     /// 「TED Talks Daily · 2:14」
@@ -343,6 +360,74 @@ impl Example {
     }
 }
 
+/// [`Line::kind`]：整首歌
+const SONG: &str = "song";
+
+/// 單字歌（#1127）：幾個字一起寫的一首，AI 唱的
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Song {
+    #[serde(deserialize_with = "nul")]
+    pub url: String,
+    /// 這首用到的字
+    #[serde(deserialize_with = "crate::api::lenient")]
+    pub words: Vec<String>,
+    #[serde(deserialize_with = "crate::api::lenient")]
+    pub lines: Vec<Lyric>,
+    #[serde(deserialize_with = "crate::api::lenient_one")]
+    pub credit: Option<Credit>,
+}
+
+/// 歌詞一句
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lyric {
+    #[serde(deserialize_with = "nul")]
+    pub en: String,
+    pub zh: Option<String>,
+}
+
+/// 用哪個工具做的。授權要求播歌的地方一直看得到、點得到，沒有就整首不放
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Credit {
+    pub text: String,
+    pub url: String,
+}
+
+/// 設定頁也要列的那一個（授權條件）
+pub const SONG_BY: (&str, &str) = ("ACE Music", "https://acemusic.ai");
+
+impl Song {
+    /// 跟原句用同一個播放：整首，字換成網址（畫面照它認是哪一首）
+    pub fn line(&self) -> Line {
+        Line {
+            kind: SONG.into(),
+            text: self.url.clone(),
+            start_ms: Some(0),
+            end_ms: Some(MAX_SONG_MS),
+            audio_url: Some(self.url.clone()),
+            ..Line::default()
+        }
+    }
+
+    /// 「AI 唱的，用到 thrive、brisk」
+    pub fn about(&self) -> String {
+        match self.words.is_empty() {
+            true => "AI 唱的".into(),
+            false => format!("AI 唱的，用到 {}", self.words.join("、")),
+        }
+    }
+}
+
+/// 讀不懂、不是我們網站的檔、沒寫用哪個工具做的，都當沒有歌
+fn sung<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Song>, D::Error> {
+    let got: Option<Song> = crate::api::lenient_one(d)?;
+    Ok(got.filter(|s| {
+        let named = |c: &Credit| !c.text.trim().is_empty() && c.url.starts_with("https://");
+        s.url.starts_with("/static/") && s.credit.as_ref().is_some_and(named)
+    }))
+}
+
 /// 單字圖：讀不懂、不安全、沒有圖的都當沒有
 fn art<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<Illustration>, D::Error> {
     let got: Option<Illustration> = crate::api::lenient_one(d)?;
@@ -394,6 +479,8 @@ pub struct Item {
     pub examples: Vec<Example>,
     #[serde(deserialize_with = "art")]
     pub illustration: Option<Illustration>,
+    #[serde(deserialize_with = "sung")]
+    pub song: Option<Song>,
     /// 後端還在做的：examples、picture；做完是空的
     #[serde(deserialize_with = "crate::api::lenient")]
     pub making: Vec<String>,
@@ -501,10 +588,17 @@ impl Item {
         self.writing() || (self.drawing() && beat.is_multiple_of(3))
     }
 
-    /// 例句和圖換成新拿到的
-    pub(crate) fn dress(&mut self, ex: &[Example], art: &Option<Illustration>, making: &[String]) {
+    /// 例句、圖、歌換成新拿到的
+    pub(crate) fn dress(
+        &mut self,
+        ex: &[Example],
+        art: &Option<Illustration>,
+        song: &Option<Song>,
+        making: &[String],
+    ) {
         self.examples = ex.to_vec();
         self.illustration.clone_from(art);
+        self.song.clone_from(song);
         self.making = making.to_vec();
     }
 
@@ -1284,6 +1378,48 @@ mod tests {
         assert_eq!(w.zh.as_deref(), Some("堆疊"));
         let w: VocabWord = serde_json::from_str(r#"{"word":"stack","zh":null}"#).unwrap();
         assert_eq!(w.zh, None);
+    }
+
+    #[test]
+    fn 單字歌_整首放_沒寫誰做的不放() {
+        let read = |song: &str| {
+            let j = format!(r#"{{"id":1,"word":"thrive","song":{song}}}"#);
+            serde_json::from_str::<Item>(&j).unwrap()
+        };
+        let by = r#""credit":{"text":"ACE Music","url":"https://acemusic.ai"}"#;
+        let i = read(&format!(
+            r#"{{"id":9,"url":"/static/songs/9.mp3","language":"en","words":["thrive","brisk"],"ai":true,
+            "lines":[{{"en":"We thrive","zh":"我們長得好"}},{{"en":"So brisk","zh":null}},7],{by}}}"#
+        ));
+        let s = i.song.as_ref().unwrap();
+        assert_eq!(
+            (s.lines.len(), &*s.about()),
+            (2, "AI 唱的，用到 thrive、brisk")
+        );
+        let c = s.credit.as_ref().unwrap();
+        assert_eq!((&*c.text, &*c.url), SONG_BY);
+        // 整首放，不像原句只放 20 秒
+        let l = s.line();
+        assert_eq!(l.clip(), Some(("/static/songs/9.mp3", 0, MAX_SONG_MS)));
+        assert_eq!(
+            (l.play_label(), Line::default().play_label()),
+            ("聽歌", "聽原句")
+        );
+        assert_eq!(
+            serde_json::from_str::<Item>(&serde_json::to_string(&i).unwrap()).unwrap(),
+            i
+        );
+        for bad in [
+            "null".into(),
+            "3".into(),
+            r#"{"url":"/static/a.mp3"}"#.into(),
+            r#"{"url":"/static/a.mp3","credit":{"text":" ","url":"https://a.b"}}"#.into(),
+            r#"{"url":"/static/a.mp3","credit":{"text":"A","url":"javascript:x"}}"#.into(),
+            format!(r#"{{"url":"https://a.b/c.mp3",{by}}}"#),
+            format!(r#"{{"url":null,{by}}}"#),
+        ] {
+            assert!(read(&bad).song.is_none(), "{bad}");
+        }
     }
 
     #[test]

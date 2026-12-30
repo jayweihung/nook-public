@@ -13,6 +13,7 @@ use nook_core::lab::{si, Knob, Lab, Part, Pick, Place, Tool};
 use nook_core::llm::map::Fetch;
 use nook_draw::chip_theme;
 use nook_draw::lab as dl;
+use nook_draw::parts::Look;
 use nook_draw::wiki_chart::EstMeasurer;
 use serde_json::{json, Value};
 
@@ -37,6 +38,14 @@ struct Desk {
 pub(crate) fn forget() {
     LOGIN.fetch_add(1, Ordering::SeqCst);
     *lock(&DESK) = Desk::default();
+    crate::prop::part_close();
+}
+
+/// 選著的零件長什麼樣；沒選、還沒有立體圖是 None
+pub(crate) fn look() -> Option<Look> {
+    let d = lock(&DESK);
+    let b = d.lab.as_ref().filter(|_| d.on)?;
+    Look::of(b, b.picked()?)
 }
 
 /// 給 Natasha：開著這頁時桌上有什麼、量到多少
@@ -73,6 +82,7 @@ fn info(b: &Lab) -> Value {
         let lines: Vec<_> = b.facts(p).into_iter().map(|(k, v)| row(k, v)).collect();
         return json!({"id": p.id, "title": b.title(p), "knobs": knobs, "lines": lines,
             "warns": b.warn(&p.id).map(|w| w.say()).into_iter().collect::<Vec<_>>(),
+            "part": Look::of(b, p).map(|l| json!({"look": l.key(), "say": l.say()})),
             "about": k.map(|k| k.about.as_str()).filter(|s| !s.is_empty()),
             "swap": matches!(p.place, Place::Board(_)), "remove": true});
     }
@@ -198,7 +208,13 @@ fn act(what: &str, key: &str, w: f64, x: f64, y: f64) -> Value {
                 _ => {}
             }
         }
+        if d.on {
+            drop(d);
+            return view();
+        }
     }
+    // 這一頁關了：立體圖的顯示記憶體還回去
+    crate::prop::part_close();
     view()
 }
 

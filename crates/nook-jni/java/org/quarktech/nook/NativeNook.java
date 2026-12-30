@@ -509,6 +509,11 @@ public final class NativeNook {
 
     /** 轉到 yaw（左右）、pitch（上下）弧度畫一張 RGBA 進 out（side×side×4）；已經換掉是 false */
     public static native boolean propDraw(int no, float yaw, float pitch, java.nio.ByteBuffer out);
+
+    /** 實驗桌選著的零件的立體圖（#1452）：先領編號，再開成一邊 side 像素的正方形 */
+    public static native int partNext();
+    public static native boolean partOpen(int no, int side);
+    public static native boolean partDraw(int no, float yaw, float pitch, java.nio.ByteBuffer out);
     /** 舉手那幾題的回答裡 key 那張圖，同 natashaFigure */
     public static native byte[] lessonHandFigure(long key, int w, int h);
     /** 她的回答切成幾塊（不連網，UI 執行緒可叫）：{"blocks":[{"text","spans":[[開始,結束,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]} */

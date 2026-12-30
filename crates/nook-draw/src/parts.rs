@@ -5,6 +5,7 @@
 use common_avatar::model::{LoadError, Model};
 use common_avatar::prop;
 use glam::{Mat4, Vec3};
+use nook_core::lab::{bands, bands_say, Lab};
 use serde_json::Value;
 
 const STYLE: &str = include_str!("../../../tools/parts/style.json");
@@ -36,6 +37,94 @@ pub const BUILTIN: [(&str, &[u8], &[&str]); 4] = [
         &["body", "actuator", "pin1", "common", "pin3"],
     ),
 ];
+
+/// 實驗桌上一個零件現在長什麼樣：阻值換了色環跟著換、開關撥過去、LED 亮起來。一樣就不用重畫
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    file: &'static str,
+    /// 不含誤差環
+    bands: Vec<&'static str>,
+    on: bool,
+    say: String,
+}
+
+impl Look {
+    /// 還沒有立體圖的零件是 None
+    pub fn of(lab: &Lab, p: &nook_core::lab::Part) -> Option<Self> {
+        let set = |key: &str| {
+            let init = || Some(lab.kind(&p.kind)?.set.iter().find(|k| k.key == key)?.init);
+            p.set.get(key).copied().or_else(init)
+        };
+        let none = Vec::new;
+        let (file, bands, on, say) = match p.kind.as_str() {
+            "battery" => ("battery", none(), false, cells(set("v")?)),
+            "resistor" => {
+                let b = Some(bands(set("ohm")?)).filter(|b| b.len() == 3)?;
+                let say = format!("色環：{} 金（±5%）", bands_say(&b));
+                ("resistor", b, false, say)
+            }
+            "switch" => {
+                let say = "中間那支腳共用，撥到哪邊就跟哪邊接通；這裡只用到一邊";
+                ("switch", none(), set("on")? > 0.5, say.into())
+            }
+            // 跟桌上的圖同一條線：再暗就當沒亮
+            "led_red" => {
+                let on = lab.glow(&p.id) > 0.02;
+                ("led", none(), on, "長腳是＋，平的那邊是−".into())
+            }
+            _ => return None,
+        };
+        Some(Self {
+            file,
+            bands,
+            on,
+            say,
+        })
+    }
+
+    /// 樣子一樣就一樣：不用重開模型（電池撥電壓，圖不變）
+    pub fn key(&self) -> String {
+        format!("{} {:?} {}", self.file, self.bands, self.on)
+    }
+
+    /// 圖底下那句
+    pub fn say(&self) -> &str {
+        &self.say
+    }
+
+    /// 開檔、上色；要一點時間，不要在畫面那條執行緒叫
+    pub fn part(&self) -> Option<Part> {
+        let mut p = Part::load(BUILTIN.iter().find(|b| b.0 == self.file)?.1).ok()?;
+        let gold = (!self.bands.is_empty()).then_some("gold");
+        for (i, c) in self.bands.iter().copied().chain(gold).enumerate() {
+            p.paint(&format!("band{}", i + 1), &named("bands", c)?);
+        }
+        if self.file == "led" {
+            p.paint("lens", &named("led", "red")?);
+            p.paint("flange", &named("led", "red")?);
+            if self.on {
+                p.glow("lens");
+                p.glow("flange");
+            }
+        }
+        if self.file == "switch" && self.on {
+            p.flip("actuator", "body");
+        }
+        Some(p)
+    }
+}
+
+/// 圖上是一顆 3 號電池，桌上的電壓可以撥：說清楚差在哪
+fn cells(v: f64) -> String {
+    let n = v / 1.5;
+    if (n - 1.0).abs() < 1e-6 {
+        "3 號電池，一顆 1.5 V".into()
+    } else if n > 1.0 && (n - n.round()).abs() < 1e-6 {
+        format!("圖是一顆 1.5 V 的 3 號電池，{v} V 要 {n:.0} 顆串起來")
+    } else {
+        format!("圖是一顆 1.5 V 的 3 號電池，{v} V 要用可調電源")
+    }
+}
 
 pub struct Part {
     /// 直接交給 [`common_avatar::render::Offscreen`] 畫；改過顏色要重開一個畫布
@@ -119,6 +208,25 @@ impl Part {
             m.base_color = [c[0], c[1], c[2], m.base_color[3]];
             m.shade_color = c;
         })
+    }
+
+    /// 一個部位平移到另一個部位中心線的對面（撥桿撥過去）
+    fn flip(&mut self, part: &str, about: &str) {
+        let names = &self.names;
+        let is = |m: usize, want: &str| names.get(m).is_some_and(|n| n == want);
+        let mid = |model: &Model, want: &str| {
+            let xs = (model.meshes.iter().flat_map(|m| &m.prims))
+                .filter(|p| is(p.material, want))
+                .flat_map(|p| p.positions.iter().map(|v| v[0]));
+            let (lo, hi) = xs.fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
+            (lo + hi) / 2.0
+        };
+        let by = 2.0 * (mid(&self.model, about) - mid(&self.model, part));
+        for p in self.model.meshes.iter_mut().flat_map(|m| &mut m.prims) {
+            if is(p.material, part) {
+                p.positions.iter_mut().for_each(|v| v[0] += by);
+            }
+        }
     }
 
     /// 畫面上的 (x, y)（0–1，左上是 0）點到哪個部位；轉角跟畫的時候一樣
@@ -235,6 +343,61 @@ mod tests {
                 }
             }
             assert!(left.is_empty(), "{name} 點不到：{left:?}");
+        }
+    }
+
+    // mutation：色環沒跟阻值、亮不亮沒算進去、撥桿沒動、沒有圖的零件硬給一張 → 不一樣
+    #[test]
+    fn 實驗桌上的零件長什麼樣() {
+        use nook_core::lab::{sample_table, Lab, Pick};
+        let mut l = Lab::first(sample_table());
+        let look = |l: &Lab, id: &str| Look::of(l, l.part(id).unwrap());
+        let r = look(&l, "R1").unwrap();
+        assert_eq!(r.say(), "色環：橙 橙 棕 金（±5%）");
+        l.pick = Some(Pick::Part("R1".into()));
+        l.turn("ohm", 1000.0);
+        let r2 = look(&l, "R1").unwrap();
+        assert!(r != r2 && r2.say().contains("棕 黑 紅"));
+        let color = |p: &Part, name: &str| {
+            let i = p.names.iter().position(|n| n == name).unwrap();
+            p.model.materials[i].base_color
+        };
+        let (a, b) = (r.part().unwrap(), r2.part().unwrap());
+        assert_eq!(
+            color(&b, "band1")[..3],
+            linear(&named("bands", "brown").unwrap()).unwrap()
+        );
+        assert_ne!(color(&a, "band1"), color(&b, "band1"));
+        // 開關撥過去：撥桿換邊、本體不動
+        let mid = |p: &Part, name: &str| {
+            let i = p.names.iter().position(|n| n == name).unwrap();
+            let xs = (p.model.meshes.iter().flat_map(|m| &m.prims))
+                .filter(|q| q.material == i)
+                .flat_map(|q| q.positions.iter().map(|v| v[0]));
+            let (lo, hi) = xs.fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(x), b.max(x)));
+            (lo + hi) / 2.0
+        };
+        let off = look(&l, "S1").unwrap();
+        l.pick = Some(Pick::Part("S1".into()));
+        l.turn("on", 1.0);
+        let on = look(&l, "S1").unwrap();
+        assert_ne!(off, on);
+        let (off, on) = (off.part().unwrap(), on.part().unwrap());
+        let c = mid(&off, "body");
+        assert_eq!(c, mid(&on, "body"));
+        let (x, y) = (mid(&off, "actuator") - c, mid(&on, "actuator") - c);
+        assert!(x < -0.01 && (x + y).abs() < 1e-4, "{x} {y}");
+        for (v, want) in [(1.5, "一顆 1.5 V"), (9.0, "6 顆"), (5.0, "可調電源")] {
+            assert!(cells(v).contains(want), "{v}");
+        }
+        assert!(look(&l, "D1").unwrap().part().is_some() && look(&l, "B1").is_some());
+        for k in sample_table().parts {
+            let have = ["battery", "resistor", "switch", "led_red"].contains(&k.kind.as_str());
+            let p = nook_core::lab::Part {
+                kind: k.kind.clone(),
+                ..l.part("R1").unwrap().clone()
+            };
+            assert_eq!(Look::of(&l, &p).is_some(), have, "{}", k.kind);
         }
     }
 

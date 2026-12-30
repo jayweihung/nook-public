@@ -71,7 +71,7 @@ fn main() {
     }
     println!(
         "GPU：{}　{}×{}　{} 幀（前一半閒著、後一半講話）",
-        gpu.gpu_name, w, h, n
+        gpu.gpu.name, w, h, n
     );
     println!("讀模型 {load_ms:.0}ms、開 GPU＋傳貼圖 {init_ms:.0}ms");
     for (name, v) in [

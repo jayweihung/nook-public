@@ -37,6 +37,11 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
     private var last: Bitmap? = null
     /** 圖橫著捲到哪：整頁重建時接回去 */
     private var scrolled = 0
+    /** 選著的零件的立體圖：畫在哪、是哪個零件、什麼樣子；樣子變了換一個，角度留著 */
+    private var partView: SpinView? = null
+    private var part: Spin? = null
+    private var partOf = "" to ""
+    @Volatile private var partNo = 0
     /** 開著的那頁：收新樣子的 */
     private var fill: (() -> Unit)? = null
 
@@ -48,7 +53,7 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
     private fun stack() = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
     private fun LinearLayout.put(x: View, top: Int = 0, w: Int = MATCH_PARENT) = addView(x, LinearLayout.LayoutParams(w, WRAP_CONTENT).apply { topMargin = dp(top) })
 
-    fun reset() { epoch++; runs++; j = JSONObject(); asked = false; sending = false; last = null; scrolled = 0; fill = null; rest.removeCallbacksAndMessages(null) }
+    fun reset() { epoch++; runs++; j = JSONObject(); asked = false; sending = false; last = null; scrolled = 0; fill = null; dropPart(); rest.removeCallbacksAndMessages(null) }
 
     /** 全圖底下的入口；後端還沒有實驗桌就不出現 */
     fun door(): View? {
@@ -86,7 +91,7 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
     /** 選著東西、手上拿著零件：先放下；都沒有才離開 */
     fun back() {
         j = JSONObject(NativeNook.labDo("back", "", 0.0, 0.0, 0.0))
-        if (shown) fill?.invoke() else { fill = null; act.render(); act.syncBack() }
+        if (shown) fill?.invoke() else left()
     }
 
     /** 收新樣子；接法、旋鈕變了才送去算 */
@@ -146,12 +151,13 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
             post { scrollTo(scrolled, 0); setOnScrollChangeListener { _, x, _, _, _ -> scrolled = x } }
         }
         val info = stack().apply { setPadding(dp(16), dp(12), dp(16), dp(24)) }
+        val two = act.roomW >= 840
         var held: String? = null
         var shape = ""
         var put: (JSONObject) -> Unit = {}
         fill = {
             j.optJSONObject("desk")?.let { d ->
-                hint.text = d.optString("hint"); hint.setTextColor(if (d.optBoolean("warn")) act.tone("warn") else col(R.color.fg))
+                hint.text = brief(d).takeIf { !two } ?: d.optString("hint"); hint.setTextColor(if (d.optBoolean("warn")) act.tone("warn") else col(R.color.fg))
                 again.visibility = if (d.optBoolean("retry") && !sending) View.VISIBLE else View.GONE
                 busy.visibility = if (sending) View.VISIBLE else View.INVISIBLE
                 for ((b, k) in listOf(undo to "undo", clear to "clear")) { b.isEnabled = d.optBoolean(k); b.alpha = if (b.isEnabled) 1f else .38f }
@@ -170,18 +176,57 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
             }
         }
         fill?.invoke()
-        val two = act.roomW >= 840
         val body: Array<View> = if (!two) arrayOf(desk, act.narrow(info)) else arrayOf(LinearLayout(act).apply {
             addView(desk, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(info, LinearLayout.LayoutParams(dp(280), WRAP_CONTENT))
         })
         return act.keepPage(KEY, bar, say, tray, *body)
     }
 
-    private fun leave() { j = JSONObject(NativeNook.labDo("close", "", 0.0, 0.0, 0.0)); fill = null; act.render(); act.syncBack() }
+    /** 一欄時旋鈕和讀數在桌子底下、要捲才看得到：點了零件先在上面寫一句 */
+    private fun brief(d: JSONObject): String? {
+        val i = d.getJSONObject("info")
+        val rows = objs(i.optJSONArray("lines")).take(2)
+        if (i.optJSONArray("knobs")?.length() == 0 || rows.isEmpty() || d.optBoolean("warn")) return null
+        return act.str(i, "title") + "：" + rows.joinToString("，") { it.optString("label") + " " + it.optString("value") } + "。往下捲可以調"
+    }
+
+    private fun model(id: String, look: String) {
+        val v = partView ?: return
+        if (partOf == id to look) { if (v.spin !== part) v.spin = part; return }
+        val was = part?.takeIf { partOf.first == id }
+        partOf = id to look
+        if (was == null) part = null
+        val (e, side) = epoch to dp(PART)
+        val no = NativeNook.partNext().also { partNo = it }
+        Deep.DRAW.execute {
+            // 旋鈕撥得快：只開最後那個
+            if (no != partNo) return@execute
+            val ok = NativeNook.partOpen(no, side)
+            act.ui.post {
+                if (act.isDestroyed || e != epoch || no != partNo) return@post
+                part = if (ok) Spin(no, side, NativeNook::partDraw).also { s -> was?.let { s.yaw = it.yaw; s.pitch = it.pitch } } else null
+                partView?.let { it.spin = part; it.visibility = if (ok) View.VISIBLE else View.GONE }
+            }
+        }
+    }
+
+    private fun leave() { j = JSONObject(NativeNook.labDo("close", "", 0.0, 0.0, 0.0)); left() }
+
+    /** 離開了（返回、關掉都走這裡）：Rust 那邊的模型已經放掉，舊的編號畫不出來，再進來要重拿 */
+    private fun left() { dropPart(); fill = null; act.render(); act.syncBack() }
+    private fun dropPart() { part = null; partOf = "" to ""; partView = null }
 
     /** 桌子底下那塊：選著的零件（旋鈕、讀數、說明、對調、拿掉）或全部的讀數；回的是換新值的 */
     private fun info(box: LinearLayout, i: JSONObject): (JSONObject) -> Unit {
-        act.str(i, "title")?.let { box.put(act.text(it, 16f, col(R.color.fg), true)) }
+        val name = act.str(i, "title")?.let { act.text(it, 16f, col(R.color.fg), true) }
+        val say = act.text("", 14f, col(R.color.muted))
+        val solid = i.optJSONObject("part") != null
+        partView = if (solid) SpinView(act).apply { background = act.round(ROW_R, NativeNook.propPaper()); contentDescription = "${act.str(i, "title")}的立體圖，拖著可以轉" } else null
+        if (solid) box.put(LinearLayout(act).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(partView, LinearLayout.LayoutParams(dp(PART), dp(PART)).apply { marginEnd = dp(16) })
+            addView(stack().apply { name?.let { put(it) }; put(say, 4) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }) else name?.let { box.put(it) }
         val knobs = objs(i.optJSONArray("knobs")).map { math.knob(it, box, { k, x -> JSONObject(NativeNook.labDo("set", k, 0.0, x, 0.0)) }, ::got) }
         val warns = act.text("", 14f, act.tone("warn")); box.put(warns, 4)
         val lines = stack(); box.put(lines, 4)
@@ -191,6 +236,7 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
             addView(act.soft("拿掉") { go("remove") })
         }, 8)
         return { n ->
+            n.optJSONObject("part")?.let { p -> say.text = p.optString("say"); model(n.optString("id"), p.optString("look")) }
             objs(n.optJSONArray("knobs")).forEachIndexed { at, k -> knobs.getOrNull(at)?.invoke(k) }
             val w = n.optJSONArray("warns").let { a -> (0 until (a?.length() ?: 0)).joinToString("\n") { a!!.optString(it) } }
             warns.text = w; warns.visibility = if (w.isEmpty()) View.GONE else View.VISIBLE
@@ -249,5 +295,6 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
         const val REST_MS = 150L
         const val BUSY_MS = 1500L
         const val MIN_W = 640
+        const val PART = 136
     }
 }

@@ -17,7 +17,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::skeleton::Skeleton;
-use gpui_kit::component::{Icon, Selectable, Sizable};
+use gpui_kit::component::{Icon, IconName, Selectable, Sizable};
 use gpui_kit::{
     div, ease_out_quint, hsla, point, prelude::*, relative, rgb, rgba, Anchor, Animation,
     AnimationExt, App, BoxShadow, Div, ElementId, FontWeight, Hsla, Rgba, SharedString, Stateful,
@@ -244,6 +244,21 @@ pub fn empty(
 /// 等內容時的一塊灰：慢慢一明一暗（系統關掉動畫就不動）
 pub fn bone() -> Skeleton {
     Skeleton::new().rounded(px(R_IN))
+}
+
+/// 點了用瀏覽器開網站的字
+pub fn site(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    url: impl Into<String>,
+) -> Button {
+    let url = url.into();
+    Button::new(id)
+        .ghost()
+        .small()
+        .label(name)
+        .icon(IconName::ExternalLink)
+        .on_click(move |_, _, cx| cx.open_url(&url))
 }
 
 /// 等回答的那一行字：光慢慢掃過去，看得出還在處理（系統關掉動畫就不動）。`id` 固定，秒數變了不會重來

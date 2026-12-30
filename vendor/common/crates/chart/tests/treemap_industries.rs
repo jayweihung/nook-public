@@ -141,3 +141,23 @@ fn backend_merged_other() {
     let t = Treemap::industries_with_other(true, 1920.0, 1080.0, &top, None, "ROE", "%", 1);
     assert_eq!((t.items.len(), t.other), (14, None));
 }
+
+/// 淺色配色：最淺格、灰格的字是深色（不是固定白字）
+#[test]
+fn light_palette_pale_cells_get_dark_text() {
+    let t = Treemap::industries(false, 1920.0, 1080.0, &tiles(), "ROE", "%", 2, None);
+    let pale = t.items.iter().find(|i| i.label == "I7").unwrap();
+    let gray = t.items.iter().find(|i| i.label == "I18").unwrap();
+    assert_eq!(
+        (pale.color.as_str(), gray.color.as_str()),
+        ("#dce6f5", "#d4d7dc")
+    );
+    let prims = t.render(&FixedWidthMeasurer);
+    for label in ["I7", "I18"] {
+        let color = prims.iter().find_map(|p| match p {
+            Prim::Text { text, color, .. } if text == label => Some(color.as_str()),
+            _ => None,
+        });
+        assert_eq!(color, Some("black"), "{label}");
+    }
+}

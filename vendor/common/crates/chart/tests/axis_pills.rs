@@ -1,11 +1,11 @@
 //! 價格軸膠囊的值取畫面最右邊那根（網站 valueAtVisibleRight）。資料在這裡造，預期值手算。
 use common_chart::chart::{
-    AxisPill, Bar, Chart, ChartOptions, Histogram, HistogramOptions, Line, LineOptions, PillValue,
-    VolumeProfile, VpLevel, VpMode,
+    AxisPill, Bar, Chart, ChartOptions, ColorPaint, Histogram, HistogramOptions, Line, LineOptions,
+    PillValue, VolumeProfile, VpLevel, VpMode,
 };
 use common_chart::model::horz_scale_time::HorzTime;
 use common_chart::render::text::FixedWidthMeasurer;
-use common_chart::render::Prim;
+use common_chart::render::{PathOp, Prim};
 
 /// 粗體字的 Prim 就是膠囊上的價格
 fn pill_values(frame: &common_chart::chart::Frame) -> Vec<String> {
@@ -1300,4 +1300,244 @@ fn pill_thinning_can_be_turned_off_after_build() {
     assert!(!in_axis(&mut c));
     c.set_pill_thinning(0, false);
     assert!(in_axis(&mut c));
+}
+
+/// 十字線價格框碰到膠囊時鋪滿整條軸寬（框比膠囊窄，只蓋一半會缺第一個字）；沒碰到的不動。
+/// 照 App 的透明圖底測：蓋的顏色要是不透明的
+#[test]
+fn crosshair_label_covers_the_pill_it_touches() {
+    let mut options = ChartOptions::quarktech(common_chart::chart::Theme::Dark);
+    // 價格標籤只有電腦版開
+    options.crosshair.horz_line.label_visible = true;
+    let mut chart = Chart::new(options, Box::new(FixedWidthMeasurer), 640.0, 400.0);
+    chart.set_data(bars30());
+    chart.set_axis_pills(vec![AxisPill {
+        label: "很長很長的名字".into(),
+        color: "#ff9800".into(),
+        value: PillValue::Fixed(115.0),
+        emphasis: false,
+        outline_on: None,
+        format: None,
+    }]);
+    // 吸附模式會把 y 拉到游標那根的收盤
+    chart.set_crosshair_mode(common_chart::chart::CrosshairMode::Normal);
+    chart.fit_content();
+    chart.render();
+    let y_of = |chart: &Chart, price: f64| {
+        chart
+            .series_price_to_y(common_chart::chart::Source::Candles, price)
+            .unwrap()
+    };
+    // (上緣, 下緣, 顏色)：從軸左緣鋪起的那塊
+    let cover = |chart: &mut Chart, y: f64| {
+        chart.set_crosshair_position(100.0, y);
+        chart.render().price_axis_top.iter().find_map(|p| match p {
+            Prim::Rect {
+                x, y, w, h, color, ..
+            } if *x == 0.0 && *w > 20.0 && *h > 10.0 => Some((*y, *y + *h, color.clone())),
+            _ => None,
+        })
+    };
+    let pill_y = y_of(&chart, 115.0);
+    // 差半顆：整顆膠囊（中心上下 8.5＋白框 1）都要在蓋住的範圍裡
+    for dy in [-9.0, 0.0, 9.0] {
+        let (top, bottom, color) = cover(&mut chart, pill_y + dy).unwrap();
+        assert!(
+            top <= pill_y - 9.0 && bottom >= pill_y + 9.0,
+            "{dy}: {top}..{bottom}"
+        );
+        assert!(color.starts_with("rgb("), "{color}");
+    }
+    let far = y_of(&chart, 105.0);
+    assert_eq!(cover(&mut chart, far), None);
+}
+
+/// `set_line_paint`：線、膠囊、`paint` 拿到同一個結果；K 棒漲跌色不經過；拿掉函式就是原色
+#[test]
+fn line_paint_covers_lines_and_pills_not_candle_colors() {
+    let mut chart = chart30();
+    chart.set_lines(vec![Line {
+        values: (0..30).map(|i| Some(105.0 + i as f64)).collect(),
+        options: LineOptions::moving_average("#d0d4da"),
+    }]);
+    chart.set_axis_pills(vec![AxisPill {
+        label: "中位".into(),
+        color: "#d0d4da".into(),
+        value: PillValue::Line(0),
+        emphasis: false,
+        outline_on: None,
+        format: None,
+    }]);
+    chart.fit_content();
+    let colors = |chart: &mut Chart| {
+        let f = chart.render();
+        let line = f.pane.iter().filter_map(|p| match p {
+            Prim::Stroke { color, .. } => Some(color.clone()),
+            _ => None,
+        });
+        let pill = f.overlay.iter().filter_map(|p| match p {
+            Prim::Fill { color, .. } => Some(color.clone()),
+            _ => None,
+        });
+        (line.collect::<Vec<_>>(), pill.collect::<Vec<_>>())
+    };
+    let has = |v: &[String], c: &str| v.iter().any(|x| x == c);
+    chart.set_line_paint(Some(std::sync::Arc::new(|_: &str| "#123456".to_string())));
+    let (line, pill) = colors(&mut chart);
+    assert!(has(&line, "#123456") && !has(&line, "#d0d4da"), "{line:?}");
+    assert!(has(&pill, "#123456"), "{pill:?}");
+    assert_eq!(chart.paint("#d0d4da"), "#123456");
+    let up = ChartOptions::default().candlestick.up_color;
+    assert_eq!(chart.paint(&up), up);
+    chart.set_line_paint(None);
+    let (line, pill) = colors(&mut chart);
+    assert!(has(&line, "#d0d4da") && has(&pill, "#d0d4da"));
+}
+
+/// `set_text_paint`：只換細框膠囊的字；框照線色。沒給就跟框同色
+#[test]
+fn text_paint_only_changes_outline_pill_text() {
+    let mut chart = chart30();
+    chart.set_axis_pills(vec![AxisPill {
+        label: "最貴".into(),
+        color: "#d0d4da".into(),
+        value: PillValue::Fixed(115.0),
+        emphasis: false,
+        outline_on: Some("#ffffff".into()),
+        format: None,
+    }]);
+    chart.fit_content();
+    // (框色, 兩段字的顏色)
+    let colors = |chart: &mut Chart| {
+        let f = chart.render();
+        let frame = f.overlay.iter().find_map(|p| match p {
+            Prim::Stroke { color, .. } => Some(color.clone()),
+            _ => None,
+        });
+        let text: Vec<String> = f
+            .overlay
+            .iter()
+            .filter_map(|p| match p {
+                Prim::Text { color, .. } => Some(color.clone()),
+                _ => None,
+            })
+            .collect();
+        (frame.unwrap(), text)
+    };
+    let paint =
+        |c: &'static str| Some(std::sync::Arc::new(move |_: &str| c.to_string()) as ColorPaint);
+    chart.set_line_paint(paint("#888888"));
+    assert_eq!(
+        colors(&mut chart),
+        ("#888888".into(), vec!["#888888".into(); 2])
+    );
+    chart.set_text_paint(paint("#333333"));
+    assert_eq!(
+        colors(&mut chart),
+        ("#888888".into(), vec!["#333333".into(); 2])
+    );
+}
+
+/// 名牌固定一欄：往回拖之後每顆左緣一樣、不重疊、只寫名字，線停在欄的左邊、各有一條接線；
+/// 放不下時 emphasis 的先留。關掉就跟以前一樣
+#[test]
+fn pane_pill_column_aligns_names_and_keeps_lines_out() {
+    let chart = |height: f64| {
+        let mut chart = Chart::new(
+            ChartOptions::default(),
+            Box::new(FixedWidthMeasurer),
+            640.0,
+            height,
+        );
+        chart.set_data(bars30());
+        chart.set_lines(
+            (0..6)
+                .map(|k| Line {
+                    values: (0..30).map(|i| Some((100 + i + k) as f64)).collect(),
+                    options: LineOptions {
+                        last_value_visible: false,
+                        ..LineOptions::moving_average("#123456")
+                    },
+                })
+                .collect(),
+        );
+        chart.set_pane_pills(
+            (0..6)
+                .map(|k| AxisPill {
+                    label: format!("名{k}"),
+                    color: "#123456".into(),
+                    value: PillValue::Line(k),
+                    emphasis: k == 5,
+                    outline_on: None,
+                    format: None,
+                })
+                .collect(),
+        );
+        chart.set_pane_pill_column(90.0);
+        // 右緣在第 15 根附近：後面還有資料
+        chart.set_visible_logical_range(0.0, 15.0);
+        chart
+    };
+    // (字, x, y)；名字開頭的那些
+    let names = |f: &common_chart::chart::Frame| -> Vec<(String, f64, f64)> {
+        f.pane
+            .iter()
+            .chain(&f.overlay)
+            .filter_map(|p| match p {
+                Prim::Text { text, x, y, .. } if text.starts_with('名') => {
+                    Some((text.clone(), *x, *y))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let mut c = chart(400.0);
+    let f = c.render();
+    let edge = f.layout.pane_width - 90.0;
+    let n = names(&f);
+    assert_eq!(n.len(), 6);
+    assert!(n.iter().all(|a| a.1 == n[0].1 && a.1 > edge), "{n:?}");
+    let mut ys: Vec<f64> = n.iter().map(|a| a.2).collect();
+    ys.sort_by(f64::total_cmp);
+    assert!(ys.windows(2).all(|w| w[1] - w[0] >= 18.0), "{ys:?}");
+    // 只寫名字：膠囊上沒有任何價格
+    assert!(
+        pill_values(&f).iter().all(|t| t.starts_with('名')),
+        "{:?}",
+        pill_values(&f)
+    );
+    // 線停在欄左緣；接線的終點在欄裡
+    let mut leaders = 0;
+    for p in f.pane.iter().chain(&f.overlay) {
+        let Prim::Stroke { path, color, .. } = p else {
+            continue;
+        };
+        if color != "#123456" {
+            continue;
+        }
+        let xs: Vec<f64> = path
+            .iter()
+            .filter_map(|op| match op {
+                PathOp::MoveTo(x, _) | PathOp::LineTo(x, _) => Some(*x),
+                _ => None,
+            })
+            .collect();
+        if xs.len() == 2 && xs[1] > edge {
+            leaders += 1;
+            assert!(xs[0] <= edge, "{xs:?}");
+        } else {
+            assert!(xs.iter().all(|&x| x <= edge + 0.5), "{xs:?}");
+        }
+    }
+    assert_eq!(leaders, 6);
+    // 矮到放不下 6 顆：emphasis 的（最後一個）一定留
+    let short = names(&chart(100.0).render());
+    assert!(
+        short.len() < 6 && short.iter().any(|a| a.0 == "名5"),
+        "{short:?}"
+    );
+    // 關掉：時間軸回到整個圖區
+    c.set_pane_pill_column(0.0);
+    let f = c.render();
+    assert!(pill_values(&f).iter().any(|t| t.parse::<f64>().is_ok()));
 }
