@@ -24,6 +24,14 @@ impl Root {
         (self.chip.board.play.now.as_ref()).filter(|p| p.wave() == Some(&o.path))
     }
 
+    /// 「看哪裡」的標題：裡面寫的時間是範例那份波形的，自己撥出來的對不上，講清楚是哪一份
+    pub(super) fn play_look(&self) -> &'static str {
+        match self.chip.cur.as_ref() {
+            Some(Doc::Wave(o)) if self.play_on(o).is_some() => "看哪裡（講的是原來的波形）",
+            _ => "看哪裡",
+        }
+    }
+
     /// 第一次跑還沒有波形：在等、沒跑成的那句
     pub(super) fn play_first(&self, o: &Opened) -> Option<String> {
         let p = self.chip.board.play.now.as_ref()?;

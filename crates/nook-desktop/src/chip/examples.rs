@@ -1421,7 +1421,7 @@ impl Root {
             )
             .when(!x.story.trim().is_empty(), |d| d.child(para(&x.story)))
             .when(!x.look_at.trim().is_empty(), |d| {
-                d.child(part("看哪裡", &x.look_at, t))
+                d.child(part(self.play_look(), &x.look_at, t))
             })
             .when(!x.concepts.is_empty(), |d| {
                 d.child(

@@ -144,8 +144,9 @@ pub fn slots(w: &Wave, file: &str, spec: Option<&Spec>) -> Vec<Slot> {
 }
 
 /// 剛開檔先勾哪幾條：最上層有訊號的模組，照因果排——時脈、重設、輸入、輸出（同板子的順序），
-/// 其餘照檔裡的順序，最多 [`FIRST_ROWS`] 條
-pub fn first_rows(w: &Wave, slots: &[Slot]) -> Vec<SigId> {
+/// 其餘照檔裡的順序，最多 [`FIRST_ROWS`] 條。`said` 是畫面上「看哪裡」那段：裡面點名的訊號一定要在，
+/// 最上層沒有就往裡面找（紅綠燈的 state、counter），不然照著看會找不到
+pub fn first_rows(w: &Wave, slots: &[Slot], said: &str) -> Vec<SigId> {
     let Some(m) = w.tree().iter().find(|m| !m.signals.is_empty()) else {
         return vec![];
     };
@@ -162,6 +163,23 @@ pub fn first_rows(w: &Wave, slots: &[Slot]) -> Vec<SigId> {
             1
         } else {
             (on.iter().position(|&x| x == line(s.id))).map_or(usize::MAX, |i| i + 2)
+        }
+    });
+    let words: HashSet<&str> = said
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .collect();
+    let named = |n: &str| words.contains(n);
+    for x in w.tree().iter().flat_map(|m| &m.signals) {
+        if named(&x.name) && !l.iter().any(|y| y.name == x.name) {
+            l.push(x);
+        }
+    }
+    let mut room = FIRST_ROWS.saturating_sub(l.iter().filter(|s| named(&s.name)).count());
+    l.retain(|s| {
+        let fits = room > 0;
+        named(&s.name) || {
+            room = room.saturating_sub(1);
+            fits
         }
     });
     l.iter().take(FIRST_ROWS).map(|s| s.id).collect()
@@ -560,7 +578,7 @@ bz1 *
     fn 剛開檔先勾的照時脈_重設_輸入_輸出排() {
         let name = |src: &str| -> Vec<String> {
             let w = wave(src);
-            let ids = first_rows(&w, &slots(&w, "a.vcd", None));
+            let ids = first_rows(&w, &slots(&w, "a.vcd", None), "");
             let top = &w.tree()[0].signals;
             (ids.iter())
                 .map(|&i| top.iter().find(|s| s.id == i).unwrap().name.clone())
@@ -581,6 +599,28 @@ bz1 *
         );
         let reset = LIGHT.replace("reg 1 & YEXPECTED", "reg 1 & sys_rst_n");
         assert_eq!(name(&reset)[..3], ["clk", "sys_rst_n", "go"]);
+    }
+
+    // mutation：不往裡面找 → 沒有 state；不看文字 → 滿 8 條時 s9 進不來；整段比對不切字 → 兩個都沒有
+    #[test]
+    fn 看哪裡點名的訊號一開檔就勾() {
+        let top: String = (0..10)
+            .map(|i| format!("$var wire 1 t{i} s{i} $end\n"))
+            .collect();
+        let w = wave(&format!(
+            "$timescale 1ns $end\n$scope module Top $end\n$var wire 1 c clk $end\n{top}$scope module t $end\n$var wire 1 c clk $end\n$var reg 2 q state $end\n$var reg 2 r spare $end\n$upscope $end\n$upscope $end\n$enddefinitions $end\n#0\n0c\n"
+        ));
+        let names = |said: &str| -> Vec<String> {
+            let all: Vec<_> = w.tree().iter().flat_map(|m| &m.signals).collect();
+            (first_rows(&w, &[], said).iter())
+                .map(|&i| all.iter().find(|s| s.id == i).unwrap().name.clone())
+                .collect()
+        };
+        assert_eq!(
+            names("看 clk 的上升緣，再看state：0 是紅燈；s9 最後才變"),
+            ["clk", "s0", "s1", "s2", "s3", "s4", "s9", "state"]
+        );
+        assert_eq!(names("沒有點名").last().unwrap(), "s6");
     }
 
     // mutation：不看範例說的 → 名字變回 go、開關在前；配不到還硬用 → 空板子

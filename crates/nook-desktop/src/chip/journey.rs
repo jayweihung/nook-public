@@ -511,7 +511,7 @@ impl Root {
                 if two {
                     d.flex_none().w(px(words_w))
                 } else {
-                    d.max_w(px(PAGE_W))
+                    d.w_full().max_w(px(PAGE_W)) // 不寫寬度會照最長那行撐開，選項多出打勾時右邊被切掉
                 }
             })
             .children(due_line)

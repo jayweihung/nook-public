@@ -477,6 +477,7 @@ impl Root {
         let ex = self.ex_of(&path);
         let said = ex.and_then(|x| x.board_for(&file_name(&path)));
         let fsm = ex.and_then(|x| x.fsm_for(&file_name(&path)));
+        let look = (self.ex_here(&path)).map_or_else(String::new, |x| x.look_at.clone());
         cx.spawn(async move |this, cx| {
             let p = path.clone();
             let got = cx
@@ -488,7 +489,7 @@ impl Root {
                         .map(|mut w| {
                             let (tree, range, scale) = (w.tree().to_vec(), w.range(), w.scale());
                             let slots = nook_core::board::slots(&w, &name, said.as_ref());
-                            let first = nook_core::board::first_rows(&w, &slots);
+                            let first = nook_core::board::first_rows(&w, &slots, &look);
                             let machine = (fsm.as_ref())
                                 .and_then(|f| nook_core::fsm::Machine::load(&mut w, &name, f));
                             let start = nook_core::board::start(&mut w, &slots, range);
@@ -1698,7 +1699,7 @@ impl Root {
                             .flex()
                             .flex_col()
                             .gap(px(12.))
-                            .child(part("看哪裡", &x.look_at, t).max_w(px(LOOK_W)))
+                            .child(part(self.play_look(), &x.look_at, t).max_w(px(LOOK_W)))
                             .child((div().flex().flex_wrap().gap(px(16.))).children(
                                 (x.concepts.iter()).map(|c| part(&c.term, &c.text, t).w(px(240.))),
                             )),

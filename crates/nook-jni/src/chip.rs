@@ -745,7 +745,7 @@ fn load(path: &Path, ex: Option<&Example>) -> Result<Body, String> {
             let slots = cb::slots(&w, &name, board.as_ref());
             let machine =
                 (ex.and_then(|x| x.fsm_for(&name))).and_then(|f| Machine::load(&mut w, &name, &f));
-            let picked = cb::first_rows(&w, &slots);
+            let picked = cb::first_rows(&w, &slots, ex.map_or("", |x| &x.look_at));
             let start = cb::start(&mut w, &slots, range);
             Ok(Body::Wave(Box::new(Opened {
                 wave: w,

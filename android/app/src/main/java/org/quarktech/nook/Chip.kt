@@ -477,7 +477,8 @@ internal class Chip(private val act: NookActivity) {
             act.chip(b.optString("label"), b.optBoolean("on")) { if (!b.optBoolean("on")) open(ex!!, f) }
         }, 8))
         if (plain) str(d, "look_at")?.let { s ->
-            root.addView(text("看哪裡：$s", 13f, col(R.color.muted)).apply {
+            val of = if (d.optJSONObject("play")?.optBoolean("on") == true) "（講的是原來的波形）" else "" // 自己撥的時間對不上
+            root.addView(text("看哪裡$of：$s", 13f, col(R.color.muted)).apply {
                 maxLines = 2; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(16), dp(2), dp(16), dp(6))
                 setOnClickListener { maxLines = if (maxLines == 2) 40 else 2 } // 點一下看全文
             })
@@ -1076,10 +1077,10 @@ internal class Chip(private val act: NookActivity) {
         val img = BoardImg().also { board = it }
         img.contentDescription = "板子：" + (0 until names.length()).joinToString("、") { names.optString(it) }
         spotWas = -1.0
-        // 零件多的在裡面捲，波形至少留一半（有狀態圖的留五分之二，狀態圖要一眼看得到整張）
+        // 零件多的在裡面捲，波形至少留五分之二：外螢幕排成兩排的零件、狀態圖都要一眼看得到整張
         into.addView(object : ScrollView(act) {
             override fun onMeasure(w: Int, h: Int) {
-                val cap = View.MeasureSpec.getSize(h) * (if (fsm) 3 else 2) / (if (fsm) 5 else 4)
+                val cap = View.MeasureSpec.getSize(h) * 3 / 5
                 if (cap != boardCap) { boardCap = cap; post { redraw() } }
                 super.onMeasure(w, View.MeasureSpec.makeMeasureSpec(cap, View.MeasureSpec.AT_MOST))
             }
