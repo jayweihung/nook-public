@@ -141,7 +141,7 @@ pub(crate) const WIKI_TOC_LOW: Pane = Pane {
 pub(crate) const INK: Pane = Pane {
     right: false,
     inner: false,
-    ..row("ink", 260., 140., 900., 0.5)
+    ..row("ink", 260., 140., 1400., 0.7)
 };
 
 /// LLM 設計台左邊的旋鈕

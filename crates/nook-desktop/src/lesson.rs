@@ -52,7 +52,7 @@ pub(crate) const WRITE: f32 = 0.35;
 /// 一行字最寬：再寬眼睛找不到下一行
 pub(crate) const LINE_W: f32 = 820.;
 /// 上課頁這麼寬就分兩欄（黑板、講解和舉手問過的）
-const TWO_W: f32 = 960.;
+pub(crate) const TWO_W: f32 = 960.;
 /// 黑板和講解中間
 const TWO_GAP: f32 = 24.;
 /// 念稿時多久看一次念完沒
@@ -1283,9 +1283,15 @@ impl Root {
         // 夠寬就分兩欄：講解、舉手問過的在黑板右邊；沒有東西放右邊時黑板用滿
         let talk = explain(s, slide, t, cx);
         let hand = self.hand_view(s, t, window, cx);
-        let two = width >= TWO_W && (talk.is_some() || hand.is_some());
+        // 板子放大：先換掉左邊的投影片，老師的講解和回答還在右邊
+        let ink = self.ink_big_view(With::Teacher, t, cx);
+        let two = width >= TWO_W && (talk.is_some() || hand.is_some() || ink.is_some());
         let text = if two {
-            self.seat_board_w(board_auto(width, slide))
+            let w = self.seat_board_w(board_auto(width, slide));
+            match ink {
+                Some(_) => w.max(width * 0.58),
+                None => w,
+            }
         } else {
             width
         };
@@ -1310,7 +1316,10 @@ impl Root {
                 .ml(px(-BLEED))
                 .pl(px(BLEED))
                 .pt(px(2.))
-                .child(left.min_h_full().pb(px(24.)));
+                .map(|d| match ink {
+                    Some(ink) => d.child(ink),
+                    None => d.child(left.min_h_full().pb(px(24.))),
+                });
             (Some(board), col().children(talk).children(hand))
         } else {
             (None, left.children(talk).children(hand))

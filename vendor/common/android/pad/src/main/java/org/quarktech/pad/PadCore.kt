@@ -9,6 +9,8 @@ object PadCore {
     external fun act(key: String, what: Int)
     external fun setOff(key: String, off: Boolean)
     external fun asked(key: String)
+    /** 這一份（[freeze] 的號碼）跟著問出去了：再寫之前 [state] 沒有 FRESH。ok 是 false：沒送成，放開讓他再按 */
+    external fun told(no: Long, ok: Boolean)
     external fun state(key: String): Int
     external fun height(key: String, w: Float): Float
     external fun hersTall(key: String, w: Float): Float
@@ -18,5 +20,5 @@ object PadCore {
     external fun picture(no: Long): ByteArray?
 
     const val UP = 0; const val CANCEL = 1; const val UNDO = 2; const val CLEAR = 3
-    const val INK = 1; const val CAN_UNDO = 2; const val OFF = 4
+    const val INK = 1; const val CAN_UNDO = 2; const val OFF = 4; const val FRESH = 8
 }

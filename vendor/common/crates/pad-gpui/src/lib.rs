@@ -36,9 +36,17 @@ pub enum Asked {
     Close,
 }
 
+/// 按了放大（或縮回）：App 換地方、換大小。只有 [`Board::big`] 有值才看得到那顆
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resize;
+
 pub struct Board {
     pub pad: Pad,
     pub carry: Carry,
+    /// App 自己在板子旁邊放送出鈕：工具列就不寫「帶給誰」、不放那個勾
+    pub plain: bool,
+    /// 現在是不是放大的；None 沒有放大鈕
+    pub big: Option<bool>,
     /// 這塊板跟誰談（「Natasha」「老師」）：送出前看得到送給誰
     who: SharedString,
     tool: Tool,
@@ -58,6 +66,7 @@ pub struct Board {
 }
 
 impl EventEmitter<Asked> for Board {}
+impl EventEmitter<Resize> for Board {}
 
 impl Board {
     /// `look`、`zoom` 每次畫都問：換主題、改縮放不用重建
@@ -70,6 +79,8 @@ impl Board {
         Self {
             pad,
             carry: Carry::default(),
+            plain: false,
+            big: None,
             who: who.into(),
             tool: Tool::Pen,
             full: false,
@@ -203,6 +214,12 @@ impl Board {
             _ => format!("帶給{}", spaced(&self.who)).into(),
         };
         let mark = if off { SKIP } else { CHECK };
+        // 寫滿了不管誰放送出鈕都要說
+        let said = !self.plain || self.full;
+        let grow = self.big.map(|big| match big {
+            true => ("縮回來", SHRINK),
+            false => ("放大，寫得下比較多", GROW),
+        });
         div()
             .flex_none()
             .flex()
@@ -262,7 +279,7 @@ impl Board {
                 },
             ))
             .child(div().flex_1())
-            .child(
+            .children(said.then(|| {
                 div()
                     .id("pad-carry")
                     .role(gpui_kit::Role::Button)
@@ -289,8 +306,13 @@ impl Board {
                         let c = if off { l.muted } else { l.accent };
                         d.child(img(draw(mark, c)).size(px(14. * z)).flex_none())
                     })
-                    .child(div().truncate().child(words)),
-            )
+                    .child(div().truncate().child(words))
+            }))
+            .children(grow.map(|(tip, icon)| {
+                self.key("pad-big", icon, tip, false, false, cx, |_, cx| {
+                    cx.emit(Resize);
+                })
+            }))
             .child(self.key(
                 "pad-close",
                 CLOSE,
@@ -434,6 +456,10 @@ const TRASH: &str = r#"<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 
 const CHECK: &str = r#"<path d="M20 6 9 17l-5-5"/>"#;
 const SKIP: &str = r#"<circle cx="12" cy="12" r="9"/><path d="m5.7 5.7 12.6 12.6"/>"#;
 const CLOSE: &str = r#"<path d="M18 6 6 18"/><path d="m6 6 12 12"/>"#;
+const GROW: &str =
+    r#"<path d="M15 3h6v6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/><path d="M9 21H3v-6"/>"#;
+const SHRINK: &str =
+    r#"<path d="m14 10 7-7"/><path d="M20 10h-6V4"/><path d="m3 21 7-7"/><path d="M4 14h6v6"/>"#;
 /// App 放在輸入列「打開手寫板」那顆的圖
 pub const HAND: &str = r#"<path d="M12 20h9"/><path d="M16.376 3.622a1 1 0 0 1 3.002 3.002L7.368 18.635a2 2 0 0 1-.855.506l-2.872.838.838-2.872a2 2 0 0 1 .506-.854z"/>"#;
 

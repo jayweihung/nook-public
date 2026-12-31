@@ -40,6 +40,10 @@ class PadView(ctx: Context, private val key: String, who: String, private val lo
         fun close()
         /** 寫了、清掉了、帶不帶變了：App 的送出鈕可能要換 */
         fun changed()
+        /** App 自己在板子旁邊放送出鈕：工具列不寫「帶給誰」，換成放大鈕 */
+        val plain: Boolean get() = false
+        /** 放大、縮回來了：記著的話用 [big] 還原 */
+        fun big(on: Boolean) {}
         /** 他拖成多高（dp）：App 記著，下次用 */
         fun tall(dp: Int)
     }
@@ -51,7 +55,15 @@ class PadView(ctx: Context, private val key: String, who: String, private val lo
     /** 剛那一下寫不下 */
     private var full = false
     private var want = dp(tall)
+    /** 鋪滿到輸入列上面 */
+    var big = false
+        set(v) { if (field != v) { field = v; requestLayout(); fill() } }
 
+    /** App 給了整格（高度由外面定）：不用拖高、放大 */
+    var fills = false
+        set(v) { field = v; grip.visibility = if (v) GONE else VISIBLE; grow.visibility = grip.visibility; requestLayout() }
+
+    private val grip = Grip()
     private val pen = key(R.drawable.pad_pen, "筆") { eraser = false }
     private val rub = key(R.drawable.pad_eraser, "橡皮擦：碰到的那一筆整筆擦掉") { eraser = true }
     private val undo = key(R.drawable.pad_undo, "退一筆") { PadCore.act(key, PadCore.UNDO) }
@@ -62,17 +74,19 @@ class PadView(ctx: Context, private val key: String, who: String, private val lo
         minHeight = dp(48); compoundDrawablePadding = dp(4); setPadding(dp(6), 0, dp(6), 0)
         setOnClickListener { PadCore.setOff(key, PadCore.state(key) and PadCore.OFF == 0); full = false; fill(); on.changed() }
     }
+    private val grow = key(R.drawable.pad_grow, "放大，寫得下比較多") { big = !big; on.big(big) }
     private val paper = Paper()
 
     init {
         PadCore.open(key, UUID.randomUUID().toString())
         orientation = VERTICAL
-        addView(Grip(), LayoutParams(LayoutParams.MATCH_PARENT, dp(20)))
+        addView(grip, LayoutParams(LayoutParams.MATCH_PARENT, dp(20)))
         addView(LinearLayout(ctx).apply {
             gravity = Gravity.CENTER_VERTICAL
             for (b in listOf(pen, rub, undo, clear)) addView(b, LayoutParams(dp(44), dp(48)))
             // 字靠右、勾緊跟著字：外面那層佔滿，裡面照字寬
             addView(LinearLayout(ctx).apply { gravity = Gravity.END; addView(words, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT)) }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            if (on.plain) addView(grow, LayoutParams(dp(44), dp(48)))
             addView(key(R.drawable.pad_close, "收起手寫板（寫的留著）") { on.close() }, LayoutParams(dp(44), dp(48)))
             setPadding(dp(8), 0, dp(8), 0)
         }, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
@@ -89,7 +103,7 @@ class PadView(ctx: Context, private val key: String, who: String, private val lo
     /** 最高佔六成：上面的對話、鍵盤出來時的輸入框都還看得到 */
     override fun onMeasure(ws: Int, hs: Int) {
         val room = if (MeasureSpec.getMode(hs) == MeasureSpec.UNSPECIFIED) Int.MAX_VALUE else MeasureSpec.getSize(hs)
-        val h = if (room == Int.MAX_VALUE) want else min(want, max(dp(LOW), (room * .6f).toInt())).coerceAtMost(room)
+        val h = if (fills && MeasureSpec.getMode(hs) == MeasureSpec.EXACTLY) room else if (room == Int.MAX_VALUE) want else if (big) max(dp(LOW), room - dp(UNDER)) else min(want, max(dp(LOW), min((room * .6f).toInt(), if (on.plain) room - dp(UNDER) else room))).coerceAtMost(room)
         super.onMeasure(ws, MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY))
     }
 
@@ -114,6 +128,10 @@ class PadView(ctx: Context, private val key: String, who: String, private val lo
         val c = if (blank || off) look.muted else look.accent
         words.setTextColor(c)
         words.isClickable = !blank
+        words.visibility = if (on.plain && !full) INVISIBLE else VISIBLE
+        grow.setImageResource(if (big) R.drawable.pad_shrink else R.drawable.pad_grow)
+        grow.contentDescription = if (big) "縮回來" else "放大，寫得下比較多"
+        grow.tooltipText = grow.contentDescription
         val mark = if (blank || full) null else context.getDrawable(if (off) R.drawable.pad_skip else R.drawable.pad_check)!!.mutate().apply { setTint(c); setBounds(0, 0, dp(16), dp(16)) }
         words.setCompoundDrawablesRelative(mark, null, null, null)
     }
@@ -128,7 +146,7 @@ class PadView(ctx: Context, private val key: String, who: String, private val lo
         override fun onTouchEvent(e: MotionEvent): Boolean {
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> { parent.requestDisallowInterceptTouchEvent(true); y0 = e.rawY; h0 = this@PadView.height }
-                MotionEvent.ACTION_MOVE -> { want = max(dp(LOW), (h0 + y0 - e.rawY).toInt()); this@PadView.requestLayout() }
+                MotionEvent.ACTION_MOVE -> { if (big) { big = false; on.big(false) }; want = max(dp(LOW), (h0 + y0 - e.rawY).toInt()); this@PadView.requestLayout() }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> { want = this@PadView.height; on.tall((want / den).roundToInt()) }
             }
             return true
@@ -271,5 +289,7 @@ class PadView(ctx: Context, private val key: String, who: String, private val lo
     companion object {
         /** 最矮（dp）：工具列加一兩行字 */
         private const val LOW = 170
+        /** 放大時下面留給送出那排、輸入列（dp） */
+        private const val UNDER = 206
     }
 }

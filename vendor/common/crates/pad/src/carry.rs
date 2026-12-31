@@ -20,6 +20,8 @@ pub struct Carry {
     sent: Option<(u64, i64, u64)>,
     /// 她上次寫的：同一份再來一次不動（他清掉了就不會又冒出來）
     wrote: Wrote,
+    /// 上次問出去時帶的是哪一版：[`Carry::fresh`] 看有沒有再改
+    told: Option<u64>,
 }
 
 /// 送出那一刻的板子：之後他再寫、清掉都不影響這份；再送一次用同一份
@@ -119,13 +121,34 @@ impl Carry {
         self.off = false;
     }
 
+    /// 這一份跟著問出去了：按下去那一刻就叫，連按兩下才不會送兩次。先送的晚到不蓋掉比較新的
+    pub fn told(&mut self, f: &Frozen) {
+        self.told = self.told.max(Some(f.pad.revision()));
+    }
+
+    /// 這一份沒送成：放開，讓他再按
+    pub fn untold(&mut self, f: &Frozen) {
+        if self.told == Some(f.pad.revision()) {
+            self.told = None;
+        }
+    }
+
+    /// 他寫了還沒送過的：App 的「送給誰」那顆亮著。她寫回來的不算
+    pub fn fresh(&self, pad: &Pad) -> bool {
+        !pad.written().is_empty() && self.told != Some(pad.revision())
+    }
+
     /// 她回的寫到板上；別塊板的、跟上次一樣的不動。回 true＝要重畫
     pub fn wrote(&mut self, pad: &mut Pad, w: &Wrote) -> bool {
         if w.0["id"] != pad.id() || *w == self.wrote {
             return false;
         }
         self.wrote = w.clone();
+        let same = self.told == Some(pad.revision());
         pad.set_marks(&w.0["marks"]);
+        if same {
+            self.told = Some(pad.revision());
+        }
         true
     }
 
@@ -171,6 +194,32 @@ mod tests {
         assert!(c.freeze(&p, 0).is_some(), "只管那一句");
         p.clear();
         assert!(c.freeze(&p, 0).is_none(), "清掉了");
+    }
+
+    /// 送過沒再寫就不算新的；她寫回來的不算他寫的
+    #[test]
+    fn fresh_until_told_and_again_after_he_writes() {
+        let (mut p, mut c) = (Pad::new("b", "d"), Carry::default());
+        assert!(!c.fresh(&p), "空的沒得送");
+        write(&mut p);
+        assert!(c.fresh(&p));
+        c.told(&c.freeze(&p, 0).unwrap());
+        assert!(!c.fresh(&p), "送過了");
+        let hers =
+            json!({"id": "b", "marks": [{"kind": "text", "text": "對", "x": 0.1, "y": 0.1}]});
+        assert!(c.wrote(&mut p, &Wrote(hers)));
+        assert!(!c.fresh(&p), "只多了她寫的");
+        let old = c.freeze(&p, 0).unwrap();
+        c.told(&old);
+        write(&mut p);
+        assert!(c.fresh(&p), "他又寫了");
+        let new = c.freeze(&p, 0).unwrap();
+        c.told(&new);
+        c.told(&old);
+        c.untold(&old);
+        assert!(!c.fresh(&p), "先送的晚到，不動新的");
+        c.untold(&new);
+        assert!(c.fresh(&p), "沒送成，再按一次");
     }
 
     /// 邊寫邊講話：講完時筆還沒提

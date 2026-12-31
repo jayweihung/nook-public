@@ -318,7 +318,7 @@ class NookActivity : Activity() {
     internal val boards by lazy { Boards(this) }
     /** 手寫板多高（dp），他拖過就記著 */
     internal var padTall: Int
-        get() = natPrefs.getInt("pad", 260)
+        get() = natPrefs.getInt("pad", 280)
         set(v) = natPrefs.edit().putInt("pad", v).apply()
     internal val pictures by lazy { Pictures(this, ::picturesChanged, { natNote = it; natFill() }) { if (natNote == Pictures.FITTING) { natNote = null; natFill() } } }
     private var natPartial = ""
@@ -378,7 +378,13 @@ class NookActivity : Activity() {
     internal var natSheet = false
         private set
     /** 浮著的她佔多高：他拉過的記住，攤開折起共用 */
-    internal val natTall get() = if (tab == 3 && hot.watching) SHEET_VIDEO else natTallSet
+    internal val natTall get() = if (tab == 3 && hot.watching) SHEET_VIDEO else if (natLift && Boards.isOpen("")) SHEET_MAX else natTallSet
+    /** 開著手寫板時先升到最高，不然板子把對話整個擠掉；他自己拉過、收起板子就照他原本的 */
+    private var natLift = true
+    private var natTallNow: (() -> Unit)? = null
+    /** 浮著的她多寬：大螢幕開著手寫板時用整個寬度，左邊對話、右邊板子 */
+    private val natCardW get() = if (resources.configuration.screenWidthDp > 760 && !Boards.isOpen("")) dp(720) else MATCH_PARENT
+    internal fun natPadFlip(on: Boolean) { natLift = on; if (tab == 4 && !natSheet && natW == 0 && wide) render() else natTallNow?.invoke() }
     /** 最矮：扣掉標題、念稿、輸入那幾列，對話還看得到一張小圖和圖說（折起、橫放時比例要高一點） */
     private val natLow get() = (440f / resources.configuration.screenHeightDp).coerceIn(SHEET_MIN, SHEET)
     private var natTallSet
@@ -636,6 +642,9 @@ class NookActivity : Activity() {
     private var fillPractice: (() -> Unit)? = null
     /** 練習時鍵盤一開就收起來的控制項（橫放時它們會把題目和輸入框擠到看不見） */
     internal var kbHide = emptyList<View>()
+    /** 打字時 [kbHide] 都讓開；開著手寫板、上下疊時人物讓開，對話才看得到 */
+    internal fun kbFit(kb: Boolean = window.decorView.rootWindowInsets?.isVisible(WindowInsets.Type.ime()) == true) =
+        kbHide.forEach { it.visibility = if (kb || it is Figure && boards.stacked) View.GONE else View.VISIBLE }
     /** 影音頁上面的分頁：0 影音資料、1 聽力測驗、2 單字庫、3 統計 */
     internal var study = 0
         private set
@@ -1151,7 +1160,7 @@ class NookActivity : Activity() {
             bottomInset = s.bottom
             handle?.translationY = -s.bottom / 2f // 根只避開上面：扣掉底部，把手才跟選單一樣在正中間
             val kb = ins.isVisible(WindowInsets.Type.ime())
-            kbHide.forEach { it.visibility = if (kb) View.GONE else View.VISIBLE }
+            kbFit(kb)
             hot.place(); words.place()
             ins
         }
@@ -2849,7 +2858,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                 if (!above) addView(natGrip(this), 0, LinearLayout.LayoutParams(MATCH_PARENT, dp(24)))
                 isClickable = true // 點到空白不要點到下面那頁
                 background = round(24, col(R.color.bg)).apply { setStroke(dp(1), col(R.color.line)) }; clipToOutline = true; elevation = dp(12).toFloat() // 深色時影子看不到，靠框線分出來
-            }, LinearLayout.LayoutParams(if (resources.configuration.screenWidthDp > 760) dp(720) else MATCH_PARENT, 0, natTall).apply { gravity = Gravity.END; setMargins(dp(8), dp(8), dp(8), dp(8)) })
+            }, LinearLayout.LayoutParams(natCardW, 0, natTall).apply { gravity = Gravity.END; setMargins(dp(8), dp(8), dp(8), dp(8)) })
         }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
     }
 
@@ -2860,16 +2869,17 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         addView(View(context).apply { background = round(2, col(R.color.line)) }, FrameLayout.LayoutParams(dp(40), dp(4), Gravity.CENTER))
         fun tall(v: Float) {
             val box = card.parent as? ViewGroup ?: return
-            (card.layoutParams as LinearLayout.LayoutParams).weight = v
+            (card.layoutParams as LinearLayout.LayoutParams).run { weight = v; width = natCardW }
             (box.getChildAt(0).layoutParams as LinearLayout.LayoutParams).weight = 1 - v
             box.getChildAt(0).requestLayout(); card.requestLayout()
         }
-        fun keep(v: Float) { tall(v); natTallSet = v; natUnder?.requestLayout(); natFigs.fit() }
-        setOnClickListener { keep(if (natTallSet > SHEET + .01f) SHEET else SHEET_MAX) }
+        fun keep(v: Float) { tall(v); natLift = false; natTallSet = v; natUnder?.requestLayout(); natFigs.fit() }
+        natTallNow = { tall(natTall); natUnder?.requestLayout(); natFigs.fit() }
+        setOnClickListener { keep(if (natTall > SHEET + .01f) SHEET else SHEET_MAX) }
         var from = 0f; var was = 0f; var now = 0f; var moved = false
         setOnTouchListener { v, e ->
             when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> { from = e.rawY; was = natTallSet; now = was; moved = false }
+                MotionEvent.ACTION_DOWN -> { from = e.rawY; was = natTall; now = was; moved = false }
                 MotionEvent.ACTION_MOVE -> {
                     val d = from - e.rawY
                     if (moved || abs(d) > ViewConfiguration.get(context).scaledTouchSlop) {
@@ -3153,7 +3163,8 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
 
     private fun natSend() {
         val b = natBox ?: return
-        if (!natTell(b.text.toString().trim(), "type")) return
+        val said = b.text.toString().trim().ifEmpty { if (boards.fresh("")) Boards.LOOK else "" } // 只寫了板子：不用再想一句話
+        if (!natTell(said, "type")) return
         b.setText("")
         getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(b.windowToken, 0) // 鍵盤會蓋住回答，同上課舉手
     }
@@ -3169,7 +3180,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         if (why != null || s.isEmpty()) return false
         // 用講的、等著聽：她先回一句短的
         val along = pictures.take(ink)
-        boards.asked("")
+        boards.asked("", ink)
         if (by == null) natSay(s, along = along, spoken = true)
         else chatAsk(false, by) { natSay(s, along = along, spoken = by == "say" && (natChatting || look.getBoolean("voice"))) }
         return true
@@ -3253,6 +3264,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             ui.post {
                 if (isDestroyed || natSeq != seq) return@post
                 natAsking = false; natLate = null
+                if (j.has("error")) { org.quarktech.pad.PadCore.told(along.ink, false); boards.refresh() } // 圖沒傳成也算：放開，讓他再按
                 if (j.has("error")) natUnsent = Unsent(own, t, here, along, "沒送出：" + j.optString("error")).current(pictures.cache).takeIf { natNotes == null } // 整理重點有自己的鈕
                 if (natErr(j, "沒送出：")) {
                     if (old >= 0 && !j.optBoolean("login")) { natFollow(old, seq); natFill() } // 收起來的那輪後端還會回，接著等
@@ -4129,7 +4141,9 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         }
     }
     /** 右邊那顆：有字、有圖是送出，空的是一直聊 */
-    private fun natGoIcon() { natGoing?.let { goIcon(it, natBox?.text?.isNotBlank() == true || pictures.any || pictures.fitting > 0) } }
+    private fun natGoIcon() { natGoing?.let { goIcon(it, natBox?.text?.isNotBlank() == true || pictures.any || pictures.fitting > 0 || boards.fresh("")) } }
+    /** 板子有沒有東西可以送變了：輸入列右邊那顆跟著換 */
+    internal fun padInk(k: String) { if (k.isEmpty()) natGoIcon() else teacher.goIcon() }
     internal fun goIcon(v: android.widget.ImageView, send: Boolean) { v.setImageResource(if (send) R.drawable.ic_arrow_up else R.drawable.ic_audio_lines); v.contentDescription = if (send) "送出" else "一直聊"; chatShow() }
 
     /** 放開：送去聽寫，聽到的字直接說給她（cancel：往上滑或被系統打斷，丟掉） */
@@ -4457,7 +4471,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         orientation = LinearLayout.VERTICAL
         background = GradientDrawable().apply { cornerRadius = dp(26).toFloat(); setColor(tone("card")) }
         elevation = dp(3).toFloat()
-        val (pad, hand) = boards.place(if (who) teacher.padKey else "", if (who) "老師" else "Natasha")
+        val (pad, hand) = boards.place(if (who) teacher.padKey else "", if (who) "老師" else "Natasha") { if (who) teacher.askTyped() else natSend() }
         addView(pad, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         tray?.let { addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { marginStart = dp(16); marginEnd = dp(16) }) }
         addView(ChatBar(who, box, hint, talk, go, plus, hand))
@@ -4503,6 +4517,8 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
      *  打字時她先讓開，字才看得多。side：在書上或別頁旁邊那欄，同一種排法 */
     private fun natashaView(side: Boolean) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
+        val slot = if (resources.configuration.screenWidthDp > 760 && natW == 0 && (!side || natSheet)) LinearLayout(context) else null
+        boards.slot("", slot)
         val back = when {
             side && natW == 0 && !natSheet -> iconButton(R.drawable.ic_chevron_left, "回書", col(R.color.fg)) { natHide() }
             side -> iconButton(R.drawable.ic_x, "收起 Natasha", col(R.color.fg)) { natHide() }
@@ -4530,11 +4546,16 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         // 念稿像字幕接在她旁邊，不加底色：字和人在同一個畫面裡
         val bar = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), 0, dp(8), 0); natBar = this; natBarDrawn = null }
         natTight = fig != null && (side || !wide)
-        val big = !side && wide
+        val big = !side && wide && !(slot != null && Boards.isOpen("")) // 板子佔了右半：輸入框用左半整個寬度
         val ask = natComposer("跟 Natasha 說…")
-        addView(besideFigure(scroll, bar, fig, big, ask.takeIf { big }), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        val body = if (slot == null) this else LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(besideFigure(scroll, bar, fig, big, ask.takeIf { big }), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         kbHide = listOfNotNull(fig)
-        if (!big) addView(ask, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), 0, dp(12), dp(12)) })
+        if (!big) body.addView(ask, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), 0, dp(12), dp(12)) })
+        if (slot != null) addView(LinearLayout(context).apply {
+            addView(body, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+            addView(slot, LinearLayout.LayoutParams(0, MATCH_PARENT, 1.1f).apply { setMargins(0, 0, dp(12), dp(12)) })
+        }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         natFill()
         natBarTick()
     }

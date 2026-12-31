@@ -632,6 +632,7 @@ pub fn say(
         let said = a.say(text, seen, pictures, How { spoken, follow }, &current)?;
         Ok(json!({"job":said.job, "inkId":current().map(|(id,_)| id)}))
     });
+    common_pad_jni::told(ink, sent.is_ok());
     match sent {
         Ok(reply) => reply,
         Err(e) => {

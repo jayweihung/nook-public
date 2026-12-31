@@ -16,7 +16,7 @@ use gpui_kit::{
 use nook_core::eda::Leaf;
 use nook_core::lab::Course;
 use nook_core::llm::code::Code;
-use nook_core::llm::map::{home, Bpe, Fetch, Lesson, Make, Map, Tour, CHIP};
+use nook_core::llm::map::{home, Bpe, Fetch, Lesson, Make, Map, Tour, CHIP, MYTH, MYTH_OPEN, NOTE};
 
 use crate::chip::journey::Jr;
 use crate::theme::{px, tx, Tokens};
@@ -42,6 +42,8 @@ pub(crate) struct Panel {
     from_chip: bool,
     /// BPE 走到第幾步（換課從頭）
     bpe: usize,
+    /// 打開了這課的「常見的誤會」（換課又收起來）
+    myth: bool,
     /// 開著的數學課的互動（#1210）
     pub(super) toy: Option<super::math::Toy>,
     /// 開著的課的「從原理推」
@@ -127,7 +129,7 @@ impl Root {
         let p = &mut self.llm.map;
         p.from_chip = home(&key) == CHIP;
         if p.tour.open.as_deref() != Some(key.as_str()) {
-            p.bpe = 0;
+            (p.bpe, p.myth) = (0, false);
             p.due.take();
             self.llm.jr.more.clear();
             (p.lesson_scroll).set_offset(gpui_kit::point(px(0.), px(0.)));
@@ -645,8 +647,29 @@ impl Root {
             .children(body.into_iter().flatten())
         });
         let read = self.jr_read(&l.read, t, cx);
-        let credits = (!l.credits.is_empty())
-            .then(|| self.map_credits(&l.credits, "llm-lesson-credit", t, cx));
+        let cited = l.cited();
+        let credits =
+            (!cited.is_empty()).then(|| self.map_credits(&cited, "llm-lesson-credit", t, cx));
+        let notes = l.notes();
+        let note = (!notes.is_empty()).then(|| {
+            (div().flex().flex_col().gap(px(10.))).children(notes.iter().map(|p| para(p)))
+        });
+        let myth = (!l.myth.is_empty()).then(|| {
+            let d = (div().flex().flex_col().items_start().gap(px(8.))).child(ui::heading(MYTH));
+            match self.llm.map.myth {
+                true => d.child(para(&l.myth)),
+                false => d.child(
+                    Button::new("llm-lesson-myth")
+                        .secondary()
+                        .small()
+                        .label(MYTH_OPEN)
+                        .on_click(cx.listener(|r, _, _, cx| {
+                            r.llm.map.myth = true;
+                            cx.notify();
+                        })),
+                ),
+            }
+        });
         let (prev, next) = tour.near(map);
         let chip = home(&l.key) == CHIP;
         let nav =
@@ -673,7 +696,13 @@ impl Root {
             nav("llm-next", next, "下一課", true),
         );
         (div().flex().flex_col().gap(px(24.)))
-            .children(needs)
+            .when(needs.is_some() || !l.goal.is_empty(), |d| {
+                d.child(
+                    (div().flex().flex_col().gap(px(4.)))
+                        .children((!l.goal.is_empty()).then(|| para(&format!("學完：{}", l.goal))))
+                        .children(needs),
+                )
+            })
             .child(step(
                 "問題",
                 para(if l.problem.is_empty() {
@@ -683,10 +712,12 @@ impl Root {
                 }),
             ))
             .child(step("自己做", build))
+            .children(note.map(|n| step(NOTE, n)))
             .children(derive.map(|d| step(Leaf::Derive.name(), d)))
             .children(real.map(|r| step(l.real_name(), r)))
             .children((!l.keep.is_empty()).then(|| step("留下的", para(&l.keep))))
             .children(labs)
+            .children(myth)
             .children(terms)
             .children(read)
             .children(credits)

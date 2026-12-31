@@ -2523,14 +2523,33 @@ impl Render for Root {
             - if side && dock { natasha_w } else { 0. }
             - if strip { natasha::STRIP_W } else { 0. };
         self.local_prepare(cx);
+        self.ink.room = match (
+            self.in_lesson() && !self.classroom.ask_natasha,
+            side && !dock,
+        ) {
+            // 上課：夠寬分兩欄才放大，板子換掉左邊那欄
+            (true, _) if self.main_w < lesson::TWO_W => 0.,
+            (_, true) => self.main_w - natasha_w,
+            _ if self.section == Section::Natasha => self.main_w * 0.55,
+            _ => self.main_w,
+        };
+        let ink_big = (self.ink_big_view(natasha::With::Natasha, t, cx)).map(|d| d.p(px(14.)));
+        let inked = ink_big.is_some();
+        let (ink_page, ink_over) = match self.section {
+            Section::Natasha => (ink_big, None),
+            _ => (None, ink_big),
+        };
         let natasha_page = (self.section == Section::Natasha).then(|| {
-            let body = self.natasha_body(self.main_w + 64., t, window, cx);
+            let whole = self.main_w + 64.;
+            let w = if inked { whole * 0.45 } else { whole };
+            let body = self.natasha_body(w, t, window, cx);
             div()
                 .relative()
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .flex_col()
+                .when(!inked, |d| d.flex_col())
+                .children(ink_page.map(|b| b.w(px(whole - w)).flex_none()))
                 .child(body)
                 .child(
                     div().absolute().top(px(8.)).right(px(8.)).child(
@@ -2571,6 +2590,7 @@ impl Render for Root {
             || podcasts.is_some()
             || anna.is_some()
             || upload.is_some()
+            || ink_over.is_some()
             || wiki_queue.is_some()
             || palette.is_some()
             || whats_new.is_some()
@@ -2978,7 +2998,16 @@ impl Render for Root {
                         ),
                 )
             })
-            .when(show_video, |d| d.children(self.video_notes(t, cx)));
+            .when(show_video, |d| d.children(self.video_notes(t, cx)))
+            // 放大的手寫板蓋住這一頁，右邊的對話照樣看得到
+            .relative()
+            .children(ink_over.map(|b| {
+                b.absolute()
+                    .inset_0()
+                    .when(side && !dock, |d| d.right(px(natasha_w)))
+                    .bg(rgb(t.bg))
+                    .occlude()
+            }));
 
         // 蓋在內容上面的東西（中、窄的右欄，窄的抽屜）
         // 擋住底下的：按在浮著的欄上，不能也算按在內文上

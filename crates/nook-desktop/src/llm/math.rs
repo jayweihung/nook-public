@@ -297,7 +297,17 @@ impl Root {
                 (div().flex().flex_col().gap(px(4.)))
                     .children(p.lines.iter().map(|l| toy_line(l, t))),
             )
-            .children(p.knobs.iter().map(|k| self.toy_knob(x, k, t, cx)));
+            .children(
+                // 連著的按鈕排同一列
+                (p.knobs
+                    .chunk_by(|a, b| matches!((a, b), (Knob::Press { .. }, Knob::Press { .. }))))
+                .map(|ks| {
+                    (div().flex().flex_wrap().gap(px(8.))).children(ks.iter().map(|k| {
+                        self.toy_knob(x, k, t, cx)
+                            .when(!matches!(k, Knob::Press { .. }), |d| d.w_full())
+                    }))
+                }),
+            );
         (div().flex().flex_wrap().items_start().gap(px(20.)))
             .p(px(16.))
             .rounded(px(nook_draw::shape::CARD_R))

@@ -55,7 +55,7 @@ use crate::voice::{self, Ears, Mic, Recorder, Speaker, Talk};
 use crate::wiki::Maths;
 use crate::{askpick, late, ui, Root, Section};
 
-mod chat;
+pub(crate) mod chat;
 mod handoff;
 mod stops;
 #[cfg(debug_assertions)]
@@ -969,10 +969,17 @@ impl Root {
     pub(crate) fn natasha_zoom_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let m = &ev.keystroke.modifiers;
         let plain = !(m.control || m.alt || m.platform || m.shift);
-        if ev.keystroke.key != "escape" || !plain || self.section != Section::Natasha {
+        if ev.keystroke.key != "escape" || !plain {
             return false;
         }
         if self.palette.is_some() || self.natasha.rec.is_some() {
+            return false;
+        }
+        // 放大的手寫板先縮回來
+        if self.ink_shrink(cx) {
+            return true;
+        }
+        if self.section != Section::Natasha {
             return false;
         }
         self.natasha_unzoom(cx);
@@ -1502,6 +1509,20 @@ impl Root {
         self.natasha.noting(id)
     }
 
+    /// 排著要送的每一句、有沒有帶板子
+    #[cfg(test)]
+    pub(crate) fn natasha_out(&self) -> Vec<(String, bool)> {
+        let n = &self.natasha;
+        (n.outbox.iter().chain(&n.unsent))
+            .map(|o| (o.text.clone(), o.along.ink.is_some()))
+            .collect()
+    }
+
+    /// 正在聽寫：這時不送別的
+    pub(crate) fn natasha_hearing(&self) -> bool {
+        self.natasha.hearing
+    }
+
     /// 說一句：她還在念、在寫就先停（後端也會打斷上一輪）
     pub(crate) fn natasha_say(&mut self, text: String, cx: &mut Context<Self>) {
         let seeing = self.seeing(cx);
@@ -1546,7 +1567,7 @@ impl Root {
         self.chat_auto(With::Natasha, by, cx);
         let shots = std::mem::take(&mut self.natasha.shots);
         let seeing = self.seeing(cx);
-        self.ink_asked(With::Natasha, cx);
+        self.ink_asked(With::Natasha, ink.as_ref(), cx);
         self.natasha_say_with(text, seeing, Along { shots, ink }, Ask::Told { spoken }, cx);
         true
     }
@@ -1886,9 +1907,12 @@ impl Root {
         if !self.same_api(api) || self.natasha.outbox.front().map(|f| f.id) != Some(id) {
             return;
         }
+        let mut o = self.natasha.outbox.pop_front().expect("剛看過");
+        if let Some(i) = o.along.ink.as_ref().filter(|_| got.is_ok()) {
+            self.ink_told(With::Natasha, i, true, cx);
+        }
         let n = &mut self.natasha;
         n.sending = false;
-        let mut o = n.outbox.pop_front().expect("剛看過");
         let (said, ids) = match got {
             Ok(v) => v,
             Err(ApiError::Unauthorized) => return self.expired(),
@@ -1908,10 +1932,16 @@ impl Root {
                         unsent.push(o);
                     }
                 }
+                let inks: Vec<_> = (unsent.iter())
+                    .filter_map(|o| o.along.ink.clone())
+                    .collect();
                 n.unsent = unsent;
                 n.restore(over);
                 if !n.waiting() {
                     n.asked = None;
+                }
+                for i in &inks {
+                    self.ink_told(With::Natasha, i, false, cx);
                 }
                 if lost {
                     self.ink_lost(With::Natasha, cx);
@@ -2896,7 +2926,11 @@ impl Root {
         }
     }
 
-    fn natasha_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+    pub(crate) fn natasha_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
         if let Some(q) = self.natasha.input.clone() {
             if let Some(said) = self.natasha.unsaid.take() {
                 q.update(cx, |s, cx| {
@@ -2939,9 +2973,13 @@ impl Root {
         q
     }
 
-    fn natasha_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn natasha_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(q) = self.natasha.input.clone() {
-            let text = q.read(cx).value().to_string();
+            let mut text = q.read(cx).value().to_string();
+            // 只寫了板子：不用再想一句話
+            if text.trim().is_empty() && self.ink_fresh(With::Natasha, cx) {
+                text = crate::ink::LOOK.into();
+            }
             if self.natasha_tell(text, false, By::Type, cx) {
                 q.update(cx, |s, cx| s.set_value("", window, cx));
             }
@@ -3580,8 +3618,10 @@ impl Root {
             );
         let focused = input.read(cx).focus_handle(cx).is_focused(window);
         // 有字、有圖是送出，空的是一直聊
-        let send =
-            !input.read(cx).value().trim().is_empty() || !n.shots.is_empty() || n.fitting > 0;
+        let send = !input.read(cx).value().trim().is_empty()
+            || !n.shots.is_empty()
+            || n.fitting > 0
+            || self.ink_fresh(With::Natasha, cx);
         let bar = self.chat_bar(With::Natasha, t, cx);
         let chatting = bar.is_some();
         let row = composer_row()

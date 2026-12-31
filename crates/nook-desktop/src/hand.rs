@@ -149,11 +149,14 @@ impl Root {
         }
     }
 
-    fn hand_send_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn hand_send_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(q) = self.classroom.seat.as_ref().and_then(|s| s.hand_q.clone()) else {
             return;
         };
-        let raw = q.read(cx).value().to_string();
+        let mut raw = q.read(cx).value().to_string();
+        if raw.trim().is_empty() && self.ink_fresh(With::Teacher, cx) {
+            raw = crate::ink::LOOK.into();
+        }
         if self.hand_tell(raw, false, By::Type, cx) {
             q.update(cx, |q, cx| q.set_value("", window, cx));
         }
@@ -181,9 +184,9 @@ impl Root {
     /// 他問的這句，手寫板開著就一起送
     fn hand_say_it(&mut self, raw: String, spoken: bool, by: By, cx: &mut Context<Self>) -> bool {
         let ink = self.ink_now(With::Teacher, cx);
-        let told = self.hand_send(raw, spoken, Some(by), ink, cx);
+        let told = self.hand_send(raw, spoken, Some(by), ink.clone(), cx);
         if told {
-            self.ink_asked(With::Teacher, cx);
+            self.ink_asked(With::Teacher, ink.as_ref(), cx);
         }
         told
     }
@@ -413,6 +416,7 @@ impl Root {
                 };
                 let ink = ink.filter(PendingInk::live);
                 let went = went.filter(|_| ink.is_some());
+                let (ok, asked) = (got.is_ok(), ink.clone());
                 match got {
                     Ok((id, err)) => {
                         s.hand.sent(&key, id, q, err);
@@ -449,6 +453,9 @@ impl Root {
                             r.ink_went(With::Teacher, rev, picture, cx);
                         }
                     }
+                }
+                if let Some(i) = asked {
+                    r.ink_told(With::Teacher, &i, ok, cx);
                 }
                 r.hand_go(cx);
                 r.hand_tick(cx);
@@ -962,6 +969,7 @@ impl Root {
             let focused = q.focus_handle(cx).is_focused(window);
             (!q.value().trim().is_empty(), focused)
         });
+        let typed = typed || self.ink_fresh(With::Teacher, cx);
         // 跟 Natasha 同一條：打字、說話、一直聊；聊著的時候上面多一排「在聽」
         let bar = self.chat_bar(With::Teacher, t, cx);
         let chatting = bar.is_some();

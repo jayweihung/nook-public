@@ -7,7 +7,7 @@ use jni::objects::{JFloatArray, JObject, JString};
 use jni::sys::{jboolean, jbyteArray, jfloat, jint, jlong};
 use jni::JNIEnv;
 
-use crate::{asked, draw, freeze, open, pack, tool, with, Side};
+use crate::{asked, draw, freeze, open, pack, told, tool, with, Side};
 
 fn safe<T>(env: &mut JNIEnv, none: T, f: impl FnOnce(&mut JNIEnv) -> jni::errors::Result<T>) -> T {
     match catch_unwind(AssertUnwindSafe(|| f(&mut *env))) {
@@ -135,7 +135,18 @@ pub extern "system" fn Java_org_quarktech_pad_PadCore_asked<'l>(
     })
 }
 
-/// 1 他寫了字、2 退得了、4 這句不帶；沒有這塊是 0
+/// 第 `no` 份跟著問出去了；`ok` 是 false：沒送成
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_pad_PadCore_told(
+    _: JNIEnv<'_>,
+    _: JObject<'_>,
+    no: jlong,
+    ok: jboolean,
+) {
+    told(no, ok != 0)
+}
+
+/// 1 他寫了字、2 退得了、4 這句不帶、8 寫了還沒送過；沒有這塊是 0
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_pad_PadCore_state<'l>(
     env: JNIEnv<'l>,
@@ -146,6 +157,7 @@ pub extern "system" fn Java_org_quarktech_pad_PadCore_state<'l>(
         jint::from(!s.pad.is_empty())
             | jint::from(s.pad.can_undo()) << 1
             | jint::from(s.carry.off()) << 2
+            | jint::from(s.carry.fresh(&s.pad)) << 3
     })
 }
 

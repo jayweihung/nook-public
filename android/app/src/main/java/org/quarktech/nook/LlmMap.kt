@@ -30,6 +30,8 @@ internal class LlmMap(
     private var v = JSONObject()
     /** 從「今天再考」點進來的那題：課畫出來時捲到它，捲過就清掉 */
     private var due: String? = null
+    /** 打開了哪一課的「常見的誤會」 */
+    private var myth: String? = null
     /** 哪一天問過：開著過夜，隔天要再考的題才會出來 */
     private var asked: LocalDate? = null
     /** 從全圖（課頁）切到設計台那頁 */
@@ -135,6 +137,7 @@ internal class LlmMap(
     private fun open(key: String, lab: String? = null, seen: Boolean = lab == null) {
         code.want = null
         if (lab != null || str(v, "open") != key) due = lab
+        if (str(v, "open") != key) myth = null
         v = JSONObject(NativeNook.mapDo(if (seen) "open" else "review", key, 0))
         deskOn = false; fromChip = v.optBoolean("chip")
         act.scrolledTo.remove(LESSON_KEY); act.wait(LESSON_KEY)
@@ -260,9 +263,16 @@ internal class LlmMap(
             on.put(body, 8)
         }
         left.put(text(l.optString("title"), 20f, col(R.color.fg), true), 4)
+        str(l, "goal")?.let { left.put(text(it, 15f, col(R.color.fg)), 8) }
         str(l, "needs")?.let { left.put(muted(it), 4) }
         step(left, "問題", text(l.optString("problem"), 15f, col(R.color.fg)))
         step(left, "自己做", build(l.optString("key"), l.optJSONObject("build") ?: JSONObject()))
+        l.optJSONObject("note")?.let { x ->
+            val all = x.optJSONArray("paras")
+            step(left, x.optString("name"), stack().apply {
+                for (i in 0 until (all?.length() ?: 0)) put(text(all!!.optString(i), 15f, col(R.color.fg)), if (i == 0) 0 else 10)
+            })
+        }
         str(l, "derive")?.let { t ->
             step(left, "從原理推", stack().apply {
                 put(text(t, 15f, col(R.color.fg)))
@@ -274,6 +284,12 @@ internal class LlmMap(
         val labs = objs(l.optJSONArray("labs"))
         if (labs.isNotEmpty()) head(right, "題目")
         labs.forEach { right.put(journey.lab(it).apply { tag = "lab-" + it.optString("id") }, 10) }
+        // 會先講出猜題的答案：收著，按了才看；換一課又收起來
+        l.optJSONObject("myth")?.let { x ->
+            head(right, x.optString("name"))
+            if (myth == key) right.put(text(x.optString("text"), 15f, col(R.color.fg)), 8)
+            else right.put(act.soft(x.optString("open")) { myth = key; act.render() }, 8, WRAP_CONTENT)
+        }
         val terms = objs(l.optJSONArray("terms"))
         if (terms.isNotEmpty()) head(right, "名詞")
         terms.forEach { t ->

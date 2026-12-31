@@ -7,7 +7,7 @@
 //! 網站都是 DOM，這裡照 Tailwind 的值換成座標（CSS 像素，原點在圖左上角），字放在那一行正中間。
 //! 每格的名稱、順序、哪幾天有多少損益都由呼叫端給（網站前端自己從交易加總，App 拿後端算好的）。
 //! shortcut: 沒有 hover 變亮、月份前後鍵、「隱藏金額」開關本身，App 自己畫；`hide` 只管金額要不要印
-use crate::helpers::color::readable;
+use crate::helpers::color::{page, readable};
 use crate::helpers::js::number_to_string;
 use crate::render::text::{make_font, measure_text, TextMeasurer};
 use crate::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
@@ -495,9 +495,19 @@ impl MonthCalendar {
                     _ => 0.15,
                 }
             };
-            if level > 0.0 {
-                out.push(round_rect(c.x, c.y, c.w, c.h, rgba(tone(d.net), level)));
+            let fill = (level > 0.0).then(|| rgba(tone(d.net), level));
+            if let Some(f) = &fill {
+                out.push(round_rect(c.x, c.y, c.w, c.h, f.clone()));
             }
+            // 紅底紅字、綠底綠字看不清：有底色的格子字一律用主題前景色（深色白、淺色黑），
+            // 使用者自訂的底色讓它對比不到 4.5 時 readable 換另一個。素底照原色
+            let ink = |a: f64| match &fill {
+                Some(f) => {
+                    let fg = if self.dark { "#ffffff" } else { "#000000" };
+                    readable(fg, f, page(self.dark))
+                }
+                None => rgba(tone(d.net), a),
+            };
             let cx = c.x + c.w / 2.0;
             // 兩行都是 11px（不小於 11px）；只有一行時放格子正中間
             let amount_y = if d.count > 0 {
@@ -513,7 +523,7 @@ impl MonthCalendar {
                     cx,
                     amount_y,
                     small_mono.clone(),
-                    rgba(tone(d.net), 1.0),
+                    ink(1.0),
                     TextAlign::Center,
                 ));
             }
@@ -527,7 +537,7 @@ impl MonthCalendar {
                         c.y + 22.0
                     },
                     small_mono.clone(),
-                    rgba(tone(d.net), 0.6),
+                    ink(0.6),
                     TextAlign::Center,
                 ));
             }
@@ -909,6 +919,47 @@ mod tests {
         assert_eq!(c.hit(60.0, 50.0), None);
     }
 
+    /// 深淺兩套、三種深淺的紅底綠底：格子裡的字對底色的對比都有 4.5（`readable` 不用再換）
+    #[test]
+    fn calendar_cell_text_is_readable_on_its_fill() {
+        for dark in [true, false] {
+            let mut c = cal(&[
+                (3, 100.0, 1),
+                (4, 500.0, 1),
+                (5, 1000.0, 1),
+                (10, -100.0, 1),
+                (11, -500.0, 1),
+                (12, -1000.0, 1),
+            ]);
+            c.dark = dark;
+            let mut fill = String::new();
+            let mut seen = 0;
+            for p in c.render() {
+                match p {
+                    Prim::Fill { color, .. } => fill = color,
+                    // 週合計靠右、在素底上，不算
+                    Prim::Text {
+                        text, color, align, ..
+                    } if align == TextAlign::Center
+                        && !fill.is_empty()
+                        && (text.ends_with('k') || text.ends_with('筆')) =>
+                    {
+                        // 同一張月曆只有一種字色
+                        assert_eq!(color, if dark { "#ffffff" } else { "#000000" }, "{text}");
+                        assert_eq!(
+                            readable(&color, &fill, page(dark)),
+                            color,
+                            "{text} {color} on {fill} dark={dark}"
+                        );
+                        seen += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(seen, 12);
+        }
+    }
+
     #[test]
     fn calendar_colors_by_share_of_month_max_and_sums_weeks() {
         let c = cal(&[(3, 1000.0, 1), (7, -3000.0, 2), (12, 1250.0, 3)]);
@@ -931,9 +982,10 @@ mod tests {
             .collect();
         assert_eq!(texts[0].0, "2026 年 8 月");
         assert_eq!(texts[1], ("-750", "rgb(38, 166, 154)"));
-        assert!(texts.contains(&("-3k", "rgb(38, 166, 154)")));
-        assert!(texts.contains(&("1.3k", "rgb(239, 83, 80)"))); // 1250 → 12.5 四捨五入 13 → 1.3k
-        assert!(texts.contains(&("2 筆", "rgba(38, 166, 154, 0.6)")));
+        // 格子裡的字在自己的底色上看得清（顏色見 calendar_cell_text_is_readable_on_its_fill）
+        assert!(texts.iter().any(|t| t.0 == "-3k"));
+        assert!(texts.iter().any(|t| t.0 == "1.3k")); // 1250 → 12.5 四捨五入 13 → 1.3k
+        assert!(texts.iter().any(|t| t.0 == "2 筆"));
         // 週合計：第一週 1000 − 3000、第二週 1250
         assert!(texts.contains(&("-2,000", "rgb(38, 166, 154)")));
         assert!(texts.contains(&("+1,250", "rgb(239, 83, 80)")));

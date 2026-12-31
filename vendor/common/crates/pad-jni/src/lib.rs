@@ -77,6 +77,27 @@ pub fn asked(key: &str) {
     with(key, |s| s.carry.asked());
 }
 
+/// 他寫了還沒送過的
+pub fn fresh(key: &str) -> bool {
+    with(key, |s| s.carry.fresh(&s.pad)).unwrap_or(false)
+}
+
+/// 第 `no` 份跟著問出去了（`ok`）：沒再寫之前不算新的；沒送成就放開，讓他再按
+pub fn told(no: i64, ok: bool) {
+    let mut d = desk();
+    let Some((key, ink)) =
+        (d.cold.iter().find(|c| c.no == no)).map(|c| (c.key.clone(), c.ink.clone()))
+    else {
+        return;
+    };
+    if let Some(s) = d.sides.get_mut(&key) {
+        match ok {
+            true => s.carry.told(&ink),
+            false => s.carry.untold(&ink),
+        }
+    }
+}
+
 /// 他按下送出、講完了：凍結這一刻的板子，回號碼；沒寫字、他關掉了是 0
 pub fn freeze(key: &str) -> i64 {
     let mut d = desk();

@@ -14,7 +14,7 @@ use nook_core::api::ApiError;
 use nook_core::eda::Leaf;
 use nook_core::journey::LLM;
 use nook_core::lab::Course;
-use nook_core::llm::map::{home, Bpe, Fetch, Lesson, Make, Map, Tour, CHIP};
+use nook_core::llm::map::{home, Bpe, Fetch, Lesson, Make, Map, Tour, CHIP, MYTH, MYTH_OPEN, NOTE};
 use nook_core::natasha::{ChipAt, NO_FILE};
 use serde_json::{json, Value};
 
@@ -184,6 +184,9 @@ fn lesson(g: &Seat, l: &Lesson) -> Value {
     json!({
         "key": l.key, "no": l.no, "title": l.title,
         "needs": (!l.needs.is_empty()).then(|| format!("先學過：{needs}")),
+        "goal": (!l.goal.is_empty()).then(|| format!("學完：{}", l.goal)),
+        "note": (!l.note.is_empty()).then(|| json!({"name": NOTE, "paras": l.notes()})),
+        "myth": (!l.myth.is_empty()).then(|| json!({"name": MYTH, "open": MYTH_OPEN, "text": l.myth})),
         "problem": if l.problem.is_empty() { "（這課的問題還沒寫）" } else { &l.problem },
         "build": {
             "kind": kind, "say": b.say, "look": look, "desk": g.tour.desk_says(),
@@ -202,7 +205,7 @@ fn lesson(g: &Seat, l: &Lesson) -> Value {
         "keep": l.keep,
         "terms": l.terms.iter().map(|t| json!({"term": t.term, "one": t.one})).collect::<Vec<_>>(),
         "read": read.collect::<Vec<_>>(),
-        "credits": credits(&l.credits),
+        "credits": credits(&l.cited()),
         "prev": prev, "next": next,
     })
 }
@@ -472,6 +475,8 @@ mod tests {
         let n = lock(&MAP).want.clone().unwrap().0;
         let l = serde_json::from_value(json!({
             "key": "tokens", "no": "1.1", "title": "字怎麼變成數字", "problem": "電腦只認數字",
+            "goal": "會切字", "note": "一段。\n\n二段。", "myth": "一個字一塊",
+            "sources": [{"title": "論文", "url": "https://arxiv.org/abs/1"}],
             "build": {"kind": "magic", "say": "看就好"},
             "labs": [{"id": "tok-1", "kind": "calc", "q": "幾塊？", "unit": "塊"}],
             "derive": {"title": "從位元推", "md": "$$2^8 = 256$$"},
@@ -482,6 +487,10 @@ mod tests {
         assert_eq!(v["lesson_at"], "done", "{v}");
         assert_eq!(v["title"], "第 1.1 課：字怎麼變成數字");
         assert_eq!(v["lesson"]["labs"][0]["id"], "tok-1", "{v}");
+        assert_eq!(v["lesson"]["goal"], "學完：會切字");
+        assert_eq!(v["lesson"]["note"]["paras"], json!(["一段。", "二段。"]));
+        assert_eq!(v["lesson"]["myth"]["text"], "一個字一塊");
+        assert_eq!(v["lesson"]["credits"][0]["line"], "論文");
         // 不認得的動手種類當沒有
         assert_eq!(v["lesson"]["build"]["kind"], "none");
         // 「從原理推」那頁：Natasha 知道停在那裡，換課、回全圖就收起來

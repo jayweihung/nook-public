@@ -101,22 +101,22 @@ fn colors_and_labels() {
                 99.0,
                 99.0,
                 format!("10px {sans}"),
-                "rgb(135, 135, 135)".into()
+                "rgb(250, 250, 250)".into()
             ),
             (
                 "+6.00%".into(),
                 99.0,
                 114.0,
                 format!("600 14px {mono}"),
-                "#ff1744".into()
+                "rgb(250, 250, 250)".into()
             ),
         ]
     );
-    // B 118 寬：三行、字 12；跌 1% 第 2 級：跌色、不粗
+    // B 118 寬：三行、字 12；跌 1% 第 2 級：有底色的字同前景色、不粗
     assert_eq!(texts[5].0, "-1.00%");
     assert_eq!(
         (texts[5].3.as_str(), texts[5].4.as_str()),
-        (format!("12px {mono}").as_str(), "#26a69a")
+        (format!("12px {mono}").as_str(), "rgb(250, 250, 250)")
     );
     // C 78 寬：只有代號＋%
     let c: Vec<&str> = texts[6..].iter().map(|t| t.0.as_str()).collect();

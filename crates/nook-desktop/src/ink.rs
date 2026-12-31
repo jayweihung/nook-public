@@ -7,24 +7,36 @@ use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 use common_pad::carry::{Frozen, Packed, Wrote};
-use common_pad_gpui::{Asked, Board, Look};
+use common_pad_gpui::{Asked, Board, Look, Resize};
+use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants};
-use gpui_kit::component::Sizable;
-use gpui_kit::{div, prelude::*, AnyElement, App, Context, Entity, Subscription, Window};
+use gpui_kit::component::IconName;
+use gpui_kit::component::{Disableable, Sizable};
+use gpui_kit::{div, prelude::*, rgb, AnyElement, App, Context, Entity, Subscription, Window};
 
 use crate::natasha::With;
 use crate::picture::{self, Seen};
 use crate::split::INK;
-use crate::theme::{self, px, Tokens};
+use crate::theme::{self, px, tx, Tokens};
 use crate::Root;
 use nook_core::ink_sync::{Revoked, Sharing, BEAT};
+
+/// 沒打字就送板子，替他說的那句
+pub(crate) const LOOK: &str = "看一下我寫的";
+
+/// 放大的板子旁邊至少還要留多寬寫得下
+const BIG_MIN: f32 = 420.;
 
 /// 開過的板子：Natasha 一塊、每位老師一塊，換人不會把板子帶過去
 #[derive(Default)]
 pub(crate) struct Inks {
     boards: HashMap<String, Side>,
     full: bool,
+    /// 放大：板子鋪在左邊，對話留在右邊
+    big: bool,
+    /// 放大時左邊有多寬（main.rs 每次畫的時候算）
+    pub(crate) room: f32,
     sync: Option<(String, Sharing, gpui_kit::Task<()>)>,
     /// 用講的：講完那一刻的板子，等聽寫回來才送
     held: Option<(With, Option<PendingInk>)>,
@@ -110,8 +122,16 @@ impl Root {
                 With::Natasha => "Natasha",
                 With::Teacher => "老師",
             };
-            let board =
-                cx.new(|_| Board::new(nook_core::picture::board("d"), who, look, theme::zoom));
+            let board = cx.new(|_| {
+                let mut b = Board::new(nook_core::picture::board("d"), who, look, theme::zoom);
+                b.plain = true;
+                b
+            });
+            cx.subscribe(&board, |r, _, Resize, cx| {
+                r.ink.big = !r.ink.big;
+                cx.notify();
+            })
+            .detach();
             let sub = cx.subscribe(&board, move |r, _, Asked::Close, cx| {
                 if let Some(s) = r.ink.boards.get_mut(&key) {
                     s.open = false;
@@ -150,6 +170,51 @@ impl Root {
         self.ink_pending(w, b.carry.freeze(&b.pad, crate::hand::now_ms())?)
     }
 
+    /// 板子上有他寫了還沒送的、也沒說不帶：不用打字也送得出去
+    pub(crate) fn ink_fresh(&self, w: With, cx: &App) -> bool {
+        self.ink_visible(w)
+            && self.ink_side(w).is_some_and(|s| {
+                let b = s.board.read(cx);
+                !b.carry.off() && b.carry.fresh(&b.pad)
+            })
+    }
+
+    /// 板子下面「送給誰」：這一刻的板子，連同他打到一半的字，接在同一串對話裡。
+    /// 沒寫、不帶、送過沒改、看不到都不送
+    fn ink_send(&mut self, w: With, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ink_fresh(w, cx) {
+            return;
+        }
+        match w {
+            With::Natasha => self.natasha_send(window, cx),
+            With::Teacher => self.hand_send_input(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// 放大的是跟誰的那塊；左邊不夠寬、那塊看不到就是沒放大
+    pub(crate) fn ink_big(&self) -> Option<With> {
+        let w = match self.in_lesson() && !self.classroom.ask_natasha {
+            true => With::Teacher,
+            false => With::Natasha,
+        };
+        (self.ink.big && self.ink_roomy() && self.ink_visible(w)).then_some(w)
+    }
+
+    fn ink_roomy(&self) -> bool {
+        self.ink.room >= BIG_MIN
+    }
+
+    /// Esc：先縮回來。回 true＝縮了
+    pub(crate) fn ink_shrink(&mut self, cx: &mut Context<Self>) -> bool {
+        let was = self.ink_big().is_some();
+        if was {
+            self.ink.big = false;
+            cx.notify();
+        }
+        was
+    }
+
     pub(crate) fn ink_pending(&self, w: With, frozen: Frozen) -> Option<PendingInk> {
         let side = self.ink.boards.get(&self.ink_key(w)?)?;
         Some(PendingInk {
@@ -177,12 +242,26 @@ impl Root {
         self.ink.held = None;
     }
 
-    /// 這句送出去了：「這句不帶」只管這一句
-    pub(crate) fn ink_asked(&mut self, w: With, cx: &mut Context<Self>) {
+    /// 這句送出去了：「這句不帶」只管這一句；`ink` 是跟著去的那份
+    pub(crate) fn ink_asked(&mut self, w: With, ink: Option<&PendingInk>, cx: &mut Context<Self>) {
         if let Some(s) = self.ink_side(w) {
             s.board.clone().update(cx, |b, cx| {
                 b.carry.asked();
+                if let Some(i) = ink {
+                    b.carry.told(&i.frozen);
+                }
                 cx.notify();
+            });
+        }
+    }
+
+    /// 帶著板子的那句送到了（`ok`）；沒送成就放開，讓他再按
+    pub(crate) fn ink_told(&self, w: With, ink: &PendingInk, ok: bool, cx: &mut Context<Self>) {
+        let side = self.ink_key(w).and_then(|k| self.ink.boards.get(&k));
+        if let Some(s) = side.filter(|s| ink.belongs_to(s)) {
+            s.board.update(cx, |b, _| match ok {
+                true => b.carry.told(&ink.frozen),
+                false => b.carry.untold(&ink.frozen),
             });
         }
     }
@@ -394,8 +473,20 @@ impl Root {
         let Some(board) = self.ink_side(w).map(|s| s.board.clone()) else {
             return Vec::new();
         };
-        // 她寫的放不下就長高（框線上下各 1）；他拖過就照他拖的
-        let h = self.pane_auto(&INK, INK.def.max(board.read(cx).tall() + 2.));
+        let big = self.ink_big() == Some(w);
+        let roomy = self.ink_roomy();
+        board.update(cx, |b, _| b.big = roomy.then_some(big));
+        if big {
+            // 在左邊（[`Root::ink_big_view`]）
+            return Vec::new();
+        }
+        // 四成多：上面的對話還看得到幾句；上課時上面還有投影片，少一點。她寫的放不下就長高（框線上下各 1）；他拖過就照他拖的
+        let part = match w {
+            With::Natasha => 0.42,
+            With::Teacher => 0.36,
+        };
+        let auto = INK.def.max(self.view_h * part);
+        let h = self.pane_auto(&INK, auto.max(board.read(cx).tall() + 2.));
         let pane = div()
             .flex_none()
             .h(px(h))
@@ -406,31 +497,141 @@ impl Root {
             // 在板子上寫不清掉 Wiki 頁上選的字
             .keep_text_selection("ink-board")
             .child(board);
-        let mut out = vec![self.splitter_at(&INK, h, t, cx).into_any_element()];
-        if self.ink_visible(w) {
-            let sync = self
-                .ink
-                .sync
-                .as_ref()
-                .filter(|(k, _, _)| Some(k) == self.ink_key(w).as_ref());
-            let label = sync.map_or("跟其他裝置同步", |(_, s, _)| s.label());
-            let id = if w == With::Natasha {
-                "natasha-sync"
-            } else {
-                "teacher-sync"
-            };
-            out.push(
-                Button::new(id)
+        vec![
+            self.splitter_at(&INK, h, t, cx).into_any_element(),
+            pane.into_any_element(),
+            self.ink_row(w, t, cx),
+        ]
+    }
+
+    /// 板子下面那一排：怎麼交給她、這句帶不帶、同步、送出
+    fn ink_row(&self, w: With, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let Some(side) = self.ink_side(w).filter(|_| self.ink_visible(w)) else {
+            return div().into_any_element();
+        };
+        let (natasha, who) = match w {
+            With::Natasha => (true, "Natasha"),
+            With::Teacher => (false, "老師"),
+        };
+        let b = side.board.read(cx);
+        let (blank, off) = (b.pad.is_empty(), b.carry.off());
+        let fresh = b.carry.fresh(&b.pad);
+        let busy = match w {
+            With::Natasha => self.natasha_hearing(),
+            With::Teacher => (self.classroom.seat.as_ref()).is_some_and(|s| s.hand_hearing),
+        };
+        let words = match (blank, off, fresh) {
+            (true, ..) => "公式、圖用寫的，寫好按右邊",
+            (_, true, _) => "下一句不帶板子",
+            (.., true) => "打字、用講的也會帶著",
+            _ => "送過了，再寫就能再送",
+        };
+        let sync = (self.ink.sync.as_ref())
+            .filter(|(k, _, _)| Some(k) == self.ink_key(w).as_ref())
+            .map(|(_, s, _)| s.label());
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .px(px(12.))
+            .py(px(8.))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(tx(12.))
+                    .text_color(rgb(t.muted))
+                    .child(words),
+            )
+            .when(!blank, |d| {
+                d.child(
+                    Button::new(if natasha {
+                        "natasha-ink-off"
+                    } else {
+                        "hand-ink-off"
+                    })
                     .ghost()
-                    .small()
-                    .label(label)
-                    .tooltip("只同步這塊手寫板，收起就停止")
-                    .on_click(cx.listener(move |r, _, _, cx| r.ink_sync(w, cx)))
-                    .into_any_element(),
-            );
+                    .xsmall()
+                    .label(if off { "改成要帶" } else { "不帶" })
+                    .tooltip("只管下一句：板子先留著，不跟著送")
+                    .on_click(cx.listener(move |r, _, _, cx| {
+                        if let Some(s) = r.ink_side(w) {
+                            s.board.clone().update(cx, |b, _| {
+                                let off = b.carry.off();
+                                b.carry.set_off(!off);
+                            });
+                        }
+                        cx.notify();
+                    })),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                Button::new(if natasha {
+                    "natasha-sync"
+                } else {
+                    "teacher-sync"
+                })
+                .ghost()
+                .small()
+                .map(|b| match sync {
+                    Some(s) => b.label(s),
+                    None => b.icon(Lucide::MonitorSmartphone),
+                })
+                .tooltip("跟手機、別台電腦同步這塊板，收起就停止")
+                .on_click(cx.listener(move |r, _, _, cx| r.ink_sync(w, cx))),
+            )
+            .child(
+                Button::new(if natasha {
+                    "natasha-ink-send"
+                } else {
+                    "hand-ink-send"
+                })
+                .primary()
+                .small()
+                .icon(IconName::ArrowUp)
+                .label(match w {
+                    With::Natasha => format!("送給 {who}"),
+                    With::Teacher => format!("送給{who}"),
+                })
+                .tooltip("板子和打到一半的字一起送，接在現在的對話裡")
+                .disabled(!fresh || off || busy)
+                .on_click(cx.listener(move |r, _, window, cx| r.ink_send(w, window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// 放大的板子：填滿給它的那格，下面同一排
+    pub(crate) fn ink_big_view(
+        &self,
+        w: With,
+        t: &Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Div> {
+        if self.ink_big() != Some(w) {
+            return None;
         }
-        out.push(pane.into_any_element());
-        out
+        let board = self.ink_side(w)?.board.clone();
+        board.update(cx, |b, _| b.big = Some(true));
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(crate::ui::tint(t.fg, 0x14))
+                        .rounded(px(crate::ui::CARD_R))
+                        .keep_text_selection("ink-board")
+                        .child(board),
+                )
+                .child(self.ink_row(w, t, cx)),
+        )
     }
 }
 
@@ -847,6 +1048,143 @@ mod tests {
             r.ink_toggle(With::Natasha, cx);
         });
         assert_eq!(sends(&r, cx), None, "板子收著");
+    }
+
+    /// 送板子跟打字一樣：按過「結束」、念稿關著時不開麥克風（當成按鈕就會開）
+    fn types_only() {
+        use nook_core::open_mic::{start, By, Now, Start};
+        let by = crate::natasha::chat::BY.take().expect("問過要不要聽");
+        assert!(by == By::Type);
+        let on = Now {
+            never: false,
+            ended: false,
+            voice: true,
+            busy: false,
+            playing: false,
+            other: false,
+        };
+        assert_eq!(start(by, Now { ended: true, ..on }), Start::No);
+        assert_eq!(start(by, Now { voice: false, ..on }), Start::No);
+    }
+
+    /// 「送給誰」和空著按 Enter：有新寫的才送、不用打字，麥克風不會因此打開
+    #[gpui_kit::test]
+    fn the_button_sends_the_board_once(cx: &mut gpui_kit::TestAppContext) {
+        let (r, cx) = root(cx);
+        crate::swap::tests::offline(&r, cx);
+        r.update(cx, |r, cx| {
+            r.section = crate::Section::Wiki;
+            r.natasha_open = true;
+            r.ink_toggle(With::Natasha, cx);
+        });
+        cx.run_until_parked();
+        let press = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                r.update(cx, |r, cx| {
+                    r.natasha_input(window, cx);
+                    r.ink_send(With::Natasha, window, cx);
+                    r.natasha_send(window, cx);
+                    r.natasha_out()
+                })
+            })
+        };
+        let off = |off, cx: &mut gpui_kit::VisualTestContext| {
+            r.update(cx, |r, cx| {
+                let b = r.ink.boards[""].board.clone();
+                b.update(cx, |b, _| b.carry.set_off(off));
+            })
+        };
+        assert_eq!(press(cx), [], "還沒寫字");
+        r.update(cx, |r, cx| {
+            let b = r.ink.boards[""].board.clone();
+            b.update(cx, |b, _| {
+                b.pad.down(5., 5., 0, 400., common_pad::Tool::Pen)
+            });
+        });
+        assert_eq!(press(cx), [], "第一筆還沒寫完");
+        write(&r, With::Natasha, 10., cx);
+        off(true, cx);
+        assert_eq!(press(cx), [], "說了不帶");
+        off(false, cx);
+        r.update(cx, |r, _| r.natasha_open = false);
+        assert_eq!(press(cx), [], "那一欄收起來了");
+        r.update(cx, |r, _| r.natasha_open = true);
+        let one = vec![(LOOK.to_string(), true)];
+        assert_eq!(press(cx), one, "鈕和 Enter 接著按也只送一次");
+        types_only();
+        assert_eq!(press(cx), one, "還在傳");
+        assert!(r.read_with(cx, |r, cx| !r.ink_fresh(With::Natasha, cx)));
+        cx.run_until_parked();
+        let fresh = r.read_with(cx, |r, cx| r.ink_fresh(With::Natasha, cx));
+        assert!(fresh, "沒送成（沒連線）：放開，讓他再按");
+        r.update(cx, |r, _| r.drop_account());
+        assert_eq!(press(cx), [], "登出了");
+    }
+
+    /// 上課也一樣：只按那顆就送給老師，連按不會多送
+    #[gpui_kit::test]
+    fn the_button_asks_the_teacher_once(cx: &mut gpui_kit::TestAppContext) {
+        let (r, cx) = root(cx);
+        crate::swap::tests::offline(&r, cx);
+        let w = With::Teacher;
+        r.update(cx, |r, cx| {
+            let mut s = crate::lesson::Seat::default();
+            s.tutor = "math".into();
+            s.slides.push(Default::default());
+            s.hand.open("1:a".into());
+            r.classroom.seat = Some(s);
+            r.section = crate::Section::Classroom;
+            r.ink_toggle(w, cx);
+        });
+        cx.run_until_parked();
+        let press = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.update(|window, cx| {
+                r.update(cx, |r, cx| {
+                    r.hand_prepare(window, cx);
+                    r.ink_send(w, window, cx);
+                    r.hand_send_input(window, cx);
+                    let s = r.classroom.seat.as_ref().unwrap();
+                    (s.hand.asks.iter())
+                        .map(|a| (a.question.clone(), a.pictures.len()))
+                        .collect::<Vec<_>>()
+                })
+            })
+        };
+        assert_eq!(press(cx), [], "還沒寫字");
+        write(&r, w, 10., cx);
+        let one = vec![(LOOK.to_string(), 1)];
+        assert_eq!(press(cx), one);
+        types_only();
+        assert_eq!(press(cx), one, "還在傳");
+        cx.run_until_parked();
+        assert!(r.read_with(cx, |r, cx| r.ink_fresh(w, cx)), "沒送成：放開");
+    }
+
+    /// 放大的那塊跟著原本的規則收：欄收起、登出、換到別人那裡都不留在左邊
+    #[gpui_kit::test]
+    fn the_big_board_goes_away_with_its_column(cx: &mut gpui_kit::TestAppContext) {
+        let (r, cx) = root(cx);
+        crate::swap::tests::offline(&r, cx);
+        r.update(cx, |r, cx| {
+            r.section = crate::Section::Wiki;
+            r.natasha_open = true;
+            r.ink_toggle(With::Natasha, cx);
+            r.ink.room = 800.;
+            assert_eq!(r.ink_big(), None);
+            r.ink.big = true;
+            assert_eq!(r.ink_big(), Some(With::Natasha));
+            assert!(r.ink.sync.is_none(), "放大不會自己開同步");
+            r.ink.room = 200.;
+            assert_eq!(r.ink_big(), None, "左邊太窄");
+            r.ink.room = 800.;
+            r.natasha_open = false;
+            assert_eq!(r.ink_big(), None, "欄收起來");
+            r.natasha_open = true;
+            assert!(r.ink_shrink(cx) && !r.ink_shrink(cx), "Esc 只縮一次");
+            r.ink.big = true;
+            r.drop_account();
+            assert_eq!(r.ink_big(), None, "登出");
+        });
     }
 
     /// 用講的帶講完那一刻的板子；聽寫回來前按了「這句不帶」就不帶；送完了下一句是現在的板子

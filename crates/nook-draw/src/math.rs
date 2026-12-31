@@ -11,6 +11,8 @@ mod adam;
 mod arch;
 mod batch;
 mod bigram;
+mod bits;
+mod budget;
 mod confuse;
 mod deriv;
 mod descent;
@@ -23,6 +25,7 @@ mod inference;
 mod latency;
 mod line;
 mod load;
+mod loglog;
 mod lora;
 mod losses;
 mod lowrank;
@@ -30,9 +33,11 @@ mod mask;
 mod matmul;
 mod passrate;
 mod sample;
+mod scale;
 mod sched;
 mod shape;
 mod softmax;
+mod sweep;
 mod systolic;
 mod tile;
 mod transform;
@@ -132,6 +137,11 @@ enum Kind {
     Rope(arch::Rope),
     Glu(arch::Glu),
     Gqa(arch::Gqa),
+    Budget(budget::Budget),
+    Bits(bits::Bits),
+    Loglog(loglog::Loglog),
+    Scale(scale::Scale),
+    Sweep(sweep::Sweep),
     // 放堆上：不然 math 的 Kind 整個被它撐大
     Ablate(Box<arch::Ablate>),
 }
@@ -196,6 +206,11 @@ impl Math {
             "glu" => Kind::Glu(arch::Glu::new(params)),
             "gqa" => Kind::Gqa(arch::Gqa::new(params)),
             "ablate" => Kind::Ablate(Box::new(arch::Ablate::new(params)?)),
+            "budget" => Kind::Budget(budget::Budget::new(params)),
+            "bits" => Kind::Bits(bits::Bits::new()),
+            "loglog" => Kind::Loglog(loglog::Loglog::new(params)),
+            "scale" => Kind::Scale(scale::Scale::new(params)?),
+            "sweep" => Kind::Sweep(sweep::Sweep::new(params)?),
             _ => return None,
         };
         Some(Math { kind })
@@ -241,6 +256,11 @@ impl Math {
             Kind::Rope(p) => p,
             Kind::Glu(p) => p,
             Kind::Gqa(p) => p,
+            Kind::Budget(p) => p,
+            Kind::Bits(p) => p,
+            Kind::Loglog(p) => p,
+            Kind::Scale(p) => p,
+            Kind::Sweep(p) => p,
             Kind::Ablate(p) => p.as_ref(),
         }
     }
@@ -285,13 +305,35 @@ impl Math {
             Kind::Rope(p) => p,
             Kind::Glu(p) => p,
             Kind::Gqa(p) => p,
+            Kind::Budget(p) => p,
+            Kind::Bits(p) => p,
+            Kind::Loglog(p) => p,
+            Kind::Scale(p) => p,
+            Kind::Sweep(p) => p,
             Kind::Ablate(p) => p.as_mut(),
         }
     }
 
     /// 一段一個，順序同 params.steps
     pub fn parts(&self) -> Vec<Part> {
-        self.panel().parts()
+        let parts = self.panel().parts();
+        // 參數順序寫反也編得過（預算圖的層數顯示成 48）：測試和測試版每次畫都核一次
+        #[cfg(debug_assertions)]
+        for k in parts.iter().flat_map(|p| &p.knobs) {
+            if let Knob::Slide {
+                key,
+                lo,
+                hi,
+                v,
+                step,
+                ..
+            } = k
+            {
+                let ok = lo <= hi && *v >= lo - step && *v <= hi + step && *step > 0.;
+                assert!(ok, "滑桿 {key} 的值不在範圍裡：{lo}–{hi}，現在 {v}");
+            }
+        }
+        parts
     }
 
     pub fn height(&self, part: usize, w: f64) -> f64 {
@@ -1179,7 +1221,7 @@ pub(super) mod tests {
     /// 每種互動圖，旋鈕推到頭：大的數字都有千分位，跟課文一樣（#1210）
     #[test]
     fn big_numbers_have_commas() {
-        let kinds = "matmul shape deriv grad descent graph sample gelu load batch entropy sched adam lora mask winrate lowrank passrate dpo";
+        let kinds = "matmul shape deriv grad descent graph sample gelu load batch entropy sched adam lora mask winrate lowrank passrate dpo budget bits loglog";
         for kind in kinds.split(' ') {
             let mut m = Math::new(kind, &Value::Null).unwrap();
             assert_eq!(bare(&m, 4), [""; 0], "{kind}");

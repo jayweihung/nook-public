@@ -167,3 +167,22 @@ fn 手機登出時手寫板清掉() {
     assert!(part(set, "if !same {", "\n    }\n").contains("common_pad_jni::forget();"));
     assert!(part(APP, "private fun natReset()", "\n    }\n").contains("boards.reset();"));
 }
+
+/// 手機送手寫板跟打字一樣（#1501）：按過「結束」、念稿關著時不開麥克風。當成按鈕（"button"）就會開
+#[test]
+fn 手機送板子算打字() {
+    const PHONE: &str =
+        include_str!("../../../android/app/src/main/java/org/quarktech/nook/NookActivity.kt");
+    const LESSON: &str =
+        include_str!("../../../android/app/src/main/java/org/quarktech/nook/Lesson.kt");
+    let one = |src: &'static str, f: &str| {
+        let s = &src[src.find(f).unwrap_or_else(|| panic!("沒有 {f}"))..];
+        &s[..s.find("\n    }\n").unwrap()]
+    };
+    assert!(PHONE.contains("if (who) teacher.askTyped() else natSend()"));
+    let send = one(PHONE, "private fun natSend()");
+    assert!(send.contains(r#"natTell(said, "type")"#) && send.contains(r#"boards.fresh("")"#));
+    let ask = one(LESSON, "internal fun askTyped()");
+    assert!(ask.contains("say(q, false)") && ask.contains("boards.fresh(padKey)"));
+    assert!(LESSON.contains(r#"fun say(q: String, spoken: Boolean, by: String = "type""#));
+}

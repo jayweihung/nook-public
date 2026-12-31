@@ -21,6 +21,12 @@ pub(crate) enum With {
     Teacher,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// 上一次問「要不要開始聽」時，他是怎麼問的
+    pub(crate) static BY: std::cell::Cell<Option<By>> = const { std::cell::Cell::new(None) };
+}
+
 impl With {
     fn other(self) -> With {
         match self {
@@ -275,6 +281,8 @@ impl Root {
     /// 他做了一件事（問了一句、按開她那欄…），要不要自己開始一直聊（#1260，規則都在 [`open_mic`]）。
     /// 暫停在另一段的，也換到這一段接著聽
     pub(crate) fn chat_auto(&mut self, w: With, by: By, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        BY.set(Some(by));
         // 真的在聽才算；暫停著的可能是去開會了，要再查一次
         let on = self.chat_with(w).is_some_and(|c| !c.paused());
         let now = Now {

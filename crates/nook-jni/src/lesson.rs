@@ -384,6 +384,7 @@ pub fn hand() -> Value {
             return json!({});
         };
         let s = g.as_mut().expect("sitting");
+        common_pad_jni::told(ink, got.is_ok());
         match got {
             Ok(((id, err), picture)) => {
                 s.hand.sent(&key, id, q, err);
@@ -1506,6 +1507,34 @@ mod tests {
                 assert_eq!(count(), 1);
                 assert_eq!(lock(&log).last().unwrap(), "ink true false [23]");
             }
+            set_token(&site, None).unwrap();
+        }
+    }
+
+    /// 「送給誰」按下去就擋住，連按不會多送；送到了等他再寫，沒送成就放開
+    #[test]
+    fn a_sent_board_waits_for_new_ink_and_a_failed_one_does_not() {
+        use common_pad_jni::{fresh, told};
+        let _g = test_global();
+        for (status, again) in [("200 OK", false), ("422 Unprocessable Entity", true)] {
+            let (site, _) = server(status);
+            set_token(&site, Some("ink-once".into())).unwrap();
+            load("fin");
+            for teacher in [false, true] {
+                common_pad_jni::forget();
+                let no = ink();
+                assert!(fresh("t"));
+                told(no, true);
+                assert!(!fresh("t"), "按下去那一刻就擋");
+                if teacher {
+                    super::ask("看一下我寫的", false, -1, 0, no).unwrap();
+                    hand();
+                } else {
+                    crate::natasha::say("看一下我寫的", "{}", &[], false, no, "{}");
+                }
+                assert_eq!(fresh("t"), again, "{status} 老師 {teacher}");
+            }
+            common_pad_jni::forget();
             set_token(&site, None).unwrap();
         }
     }

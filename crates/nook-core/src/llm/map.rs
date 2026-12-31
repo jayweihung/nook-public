@@ -254,6 +254,15 @@ pub struct Lesson {
     pub prev: Option<String>,
     #[serde(default, deserialize_with = "lenient_one")]
     pub next: Option<String>,
+    /// 學完會什麼
+    #[serde(default, deserialize_with = "text")]
+    pub goal: String,
+    /// 主要的說明，一大段（[`Lesson::notes`]）
+    #[serde(default, deserialize_with = "text")]
+    pub note: String,
+    /// 常見的誤會：會先講出猜題的答案，收著、按了才看
+    #[serde(default, deserialize_with = "text")]
+    pub myth: String,
     /// 第一步：做 LLM 時真的會卡住的一件事
     #[serde(default, deserialize_with = "text")]
     pub problem: String,
@@ -277,11 +286,59 @@ pub struct Lesson {
     pub read: Vec<Read>,
     #[serde(default, deserialize_with = "lenient")]
     pub credits: Vec<Credit>,
+    /// 課裡的數字和說法從哪來
+    #[serde(default, deserialize_with = "lenient")]
+    pub sources: Vec<Credit>,
     #[serde(default = "yes", deserialize_with = "flag")]
     pub ready: bool,
 }
 
+/// 說明那段的名字；常見的誤會收著時那顆按鈕
+pub const NOTE: &str = "說明";
+pub const MYTH: &str = "常見的誤會";
+pub const MYTH_OPEN: &str = "做完題目再打開";
+/// 沒分段的說明，一段滿這麼多字就在下一個句號分開
+const PARA: usize = 110;
+
 impl Lesson {
+    /// 說明一段一段：寫的人空行分好的照分；一整坨沒分的，在句號的地方分成好讀的長度
+    pub fn notes(&self) -> Vec<String> {
+        let cut = |p: &str| {
+            let mut out = vec![String::new()];
+            for s in p.split_inclusive(['。', '？', '！']) {
+                let last = out.last_mut().unwrap();
+                match last.chars().count() >= PARA && s.chars().count() > 1 {
+                    true => out.push(s.to_owned()),
+                    false => last.push_str(s),
+                }
+            }
+            // 最後剩一小句的併回去，不要孤零零一行
+            if out.len() > 1 && out.last().unwrap().chars().count() < PARA / 4 {
+                let tail = out.pop().unwrap();
+                out.last_mut().unwrap().push_str(&tail);
+            }
+            out
+        };
+        let said: Vec<&str> = (self.note.split('\n').map(str::trim))
+            .filter(|p| !p.is_empty())
+            .collect();
+        match said[..] {
+            [one] => cut(one),
+            _ => said.into_iter().map(str::to_owned).collect(),
+        }
+    }
+
+    /// 出處和授權：抄來的和引用的一起列，同一個網址只列一次
+    pub fn cited(&self) -> Vec<Credit> {
+        let mut out: Vec<Credit> = vec![];
+        for c in self.credits.iter().chain(&self.sources) {
+            if c.url.is_none() || out.iter().all(|x| x.url != c.url) {
+                out.push(c.clone());
+            }
+        }
+        out
+    }
+
     /// 「第 1.2 課：BPE」；先修的數學課沒有課號（空的或 `math.1` 這種代號），只有課名
     pub fn name(&self) -> String {
         if self.no.starts_with(|c: char| c.is_ascii_digit()) {
@@ -342,7 +399,7 @@ pub enum Make {
 }
 
 /// 數學課的互動種類
-const MATH: [&str; 39] = [
+const MATH: [&str; 44] = [
     "vector",
     "matmul",
     "tile",
@@ -382,6 +439,11 @@ const MATH: [&str; 39] = [
     "glu",
     "gqa",
     "ablate",
+    "budget",
+    "bits",
+    "loglog",
+    "scale",
+    "sweep",
 ];
 
 impl<'de> Deserialize<'de> for Make {
@@ -1525,6 +1587,62 @@ mod tests {
 
     fn lesson(v: Value) -> Lesson {
         serde_json::from_value(v).unwrap()
+    }
+
+    const UNSEEN: [&str; 2] = ["one", "runs"];
+
+    /// 後端送的每一欄都要有人收：45 課的說明、目標、誤會送了好幾天，App 沒收也沒人知道（#1500）。
+    /// 這裡是正式站真的一課有的欄位；`tools/llmlive.sh` 拿正式站每一課的欄位跟這份比
+    #[test]
+    fn 課的每一欄都收了() {
+        let v = json!({
+            "key": "arch-1", "step": "arch", "no": "11.2", "title": "t", "one": "全圖那行",
+            "needs": ["design"], "unlocks": ["chip"], "prev": "arch", "next": "math-24",
+            "goal": "會手算", "myth": "少了減平均就比較差", "note": "一。", "problem": "p",
+            "build": {"kind": "norm"}, "derive": {"title": "推", "md": "m"},
+            "real": {"title": "r", "rows": [["a"]]}, "keep": "k",
+            "labs": [{"id": "a", "q": "?"}], "terms": [{"term": "x", "one": "y"}],
+            "read": [{"kind": "wiki", "slug": "s"}], "ready": true,
+            "sources": [{"url": "https://arxiv.org/abs/1910.07467", "license": "只引用", "version": "v", "title": "論文"}],
+            "credits": [{"url": "https://arxiv.org/abs/1910.07467", "title": "同一篇"}, {"title": "沒網址"}],
+            "runs": ["量的紀錄，給審查看，不畫"],
+        });
+        let l = lesson(v.clone());
+        let got = format!("{l:?}");
+        // one 在全圖那行、runs 是審查用的：這兩欄課頁不收
+        for k in v
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| !UNSEEN.contains(&k.as_str()))
+        {
+            assert!(got.contains(&format!(" {k}: ")), "{k}");
+        }
+        assert_eq!((l.goal.as_str(), l.myth.is_empty()), ("會手算", false));
+        let cited: Vec<_> = l.cited().into_iter().map(|c| c.title).collect();
+        assert_eq!(cited, ["同一篇", "沒網址"], "同一個網址只列一次");
+    }
+
+    #[test]
+    fn 說明分段() {
+        let of = |note: &str| lesson(json!({"key": "a", "note": note})).notes();
+        assert!(of("").is_empty());
+        assert_eq!(
+            of("第一段。\n\n第二段。"),
+            ["第一段。", "第二段。"],
+            "照寫的人分的"
+        );
+        let s = |n: usize| format!("{}。", "字".repeat(n - 1));
+        let one = format!("{}{}{}{}", s(60), s(60), s(60), s(60));
+        let got = of(&one);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!(got.concat(), one, "一個字都不少");
+        assert_eq!(
+            of(&format!("{}{}", s(120), s(10))).len(),
+            1,
+            "剩一小句的不自己一段"
+        );
+        assert_eq!(of(&s(500)).len(), 1, "沒有句號就不硬切");
     }
 
     #[test]

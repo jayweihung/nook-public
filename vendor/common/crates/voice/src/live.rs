@@ -112,6 +112,8 @@ const PATIENT: Duration = Duration::from_secs(12);
 const RETRY: Duration = Duration::from_secs(1);
 /// 聽寫回空的那句，有聲音的滿這麼多格（1 秒）才跟他說沒聽清楚
 const SPOKE: usize = SEC;
+/// 同一句連幾次聽寫都沒有字，又有聲音就把前面那段丟掉（[`Chat::blank`]）
+const BLANKS: u32 = 2;
 /// 聽寫那邊沒接上，試過還是不行
 pub const LOST: &str = "聽寫沒接上，這句沒聽到。麥克風還開著，再說一次或打字";
 pub const UNCLEAR: &str = "這句沒聽清楚，再說一次";
@@ -348,6 +350,10 @@ pub struct Chat {
     sent: u32,
     early: Option<u32>,
     wait: usize,
+    /// 最近送的那次：第幾次、那時這一句從第幾格起、最後有聲音是第幾格；這一句連幾次沒聽到字、丟掉過夠長的一段
+    mark: (u32, usize, usize),
+    blanks: u32,
+    skipped: bool,
     /// 算數的，照講的順序；交出去就拿掉
     done: BTreeSet<u32>,
     /// 還沒拿走的聲音
@@ -569,6 +575,9 @@ impl Chat {
             sent: 0,
             early: None,
             wait: PAUSE,
+            mark: (0, 0, 0),
+            blanks: 0,
+            skipped: false,
             done: BTreeSet::new(),
             pcm: BTreeMap::new(),
             flying: 0,
@@ -808,6 +817,7 @@ impl Chat {
         self.last = self.at;
         self.wait = PAUSE;
         self.from = from;
+        (self.blanks, self.skipped) = (0, false);
     }
 
     fn talk(&mut self, first: usize, v: f32, floor: f32) -> Option<Event> {
@@ -852,6 +862,7 @@ impl Chat {
         let at = |i: usize| (i.saturating_sub(self.base) * FRAME).min(self.buf.len());
         let s = self.buf[at(first.saturating_sub(HEAD))..at(self.last + TAIL)].to_vec();
         self.sent += 1;
+        self.mark = (self.sent, first, self.last);
         self.flying += 1;
         self.calls.push_back(self.at);
         self.pcm.insert(self.sent, s);
@@ -890,6 +901,23 @@ impl Chat {
         if self.settled(n) != Some(false) {
             self.lost = lost;
         }
+    }
+
+    /// 第 `n` 次有沒有聽到字。旁邊的聲音會讓同一句一直接下去：越接越長、每停一下整段重送，他真的開口時前面還黏著十幾秒。
+    /// 連 [`BLANKS`] 次都沒有字、又有聲音了，就把聽過是空的那段丟掉，從它後面接著聽；聽到過字的不丟。
+    /// `long`：那段聲音夠長。回這一句有沒有丟掉過夠長的，講完還是沒有字時照樣要跟他說沒聽清楚
+    fn blank(&mut self, n: u32, none: bool, long: bool) -> bool {
+        let (sent, first, last) = self.mark;
+        if sent != n {
+            return false;
+        }
+        self.blanks = if none { self.blanks + 1 } else { 0 };
+        if self.blanks >= BLANKS && self.early != Some(n) && self.first == Some(first) {
+            self.first = Some(last);
+            self.trim(last.saturating_sub(HEAD));
+            self.skipped |= long;
+        }
+        none && self.skipped
     }
 
     /// 第 `n` 次算不算數：還不知道（他可能還要講、前一句還沒交）是 `None`，作廢是 `false`
@@ -1137,9 +1165,14 @@ impl Live {
                 ended(t, *turn)
             }
         });
-        if self.with(|c| c.got(n, end, lost)).is_none() {
+        let none = matches!(&got, Ok((t, _)) if t.trim().is_empty() || made_up(t));
+        let long_enough = sounding(&pcm) >= SPOKE;
+        let Some(skipped) = self.with(|c| {
+            c.got(n, end, lost);
+            got.is_ok() && c.blank(n, none, long_enough)
+        }) else {
             return Said::Drop;
-        }
+        };
         let got = got.map(|(t, _)| t);
         loop {
             match self.with(|c| c.settled(n)) {
@@ -1152,7 +1185,7 @@ impl Live {
         let mut sure = true;
         let out = match got {
             // 真的講了一段卻聽不出字：要說，不然看起來像她不理人。咳一聲、碰到桌子不說
-            Ok(t) if t.trim().is_empty() && sounding(&pcm) >= SPOKE => Said::Error {
+            Ok(t) if t.trim().is_empty() && (long_enough || skipped) => Said::Error {
                 why: UNCLEAR.to_owned(),
                 login: false,
             },
@@ -1438,6 +1471,113 @@ mod tests {
         assert_eq!(c.settled(1), Some(false));
         assert!(c.take(2).unwrap().len() > 16_000 * 3, "從頭整句");
         assert_eq!(c.wait, PAUSE, "上一次的級數不留到後面");
+    }
+
+    /// 旁邊的聲音一陣一陣、每次都聽到空的：不能越接越長；他真的開口時前面不黏著一長串雜音，字一個都不少
+    #[test]
+    fn 連兩次聽到空的_前面那段丟掉() {
+        let secs = |c: &mut Chat, n| c.take(n).unwrap().len() as f32 / 16_000.0;
+        let burst = sound(&[(0.6, 0.0), (0.5, 0.3)]);
+        let go = |none: &dyn Fn(u32) -> bool| {
+            let mut c = Chat::new(true);
+            run(&mut c, &sound(&[(1.0, 0.0), (0.5, 0.3)]), QUIET);
+            let (mut n, mut got) = (0, Vec::new());
+            for _ in 0..12 {
+                // 停一下就先送；回來時旁邊又有聲音了
+                for (_, e) in run(&mut c, &burst, QUIET) {
+                    let Event::Send(k) = e else { continue };
+                    n = k;
+                    got.push(secs(&mut c, k));
+                }
+                c.got(n, Some(Ended::Unsure), false);
+                c.blank(n, none(n), true);
+            }
+            assert!(c.talking(), "一直是同一句");
+            // 丟掉的真的從記憶體拿掉，不是只跳過（t9）
+            let held = c.buf.len() as f32 / 16_000.0;
+            assert!(
+                held < got.last().unwrap() + 1.5,
+                "還留著 {held} 秒：{got:?}"
+            );
+            (got, c.skipped)
+        };
+        let (got, skipped) = go(&|_| true);
+        assert!(got.len() >= 10 && skipped, "{got:?}");
+        assert!(got.iter().all(|s| *s < 3.5), "越接越長：{got:?}");
+        // 第一次有字就全部留著；中間只空一次也留著
+        let (got, skipped) = go(&|_| false);
+        assert!(got.last().unwrap() > &10.0 && !skipped, "{got:?}");
+        let (got, skipped) = go(&|n| n % 2 == 0);
+        assert!(got.last().unwrap() > &10.0 && !skipped, "{got:?}");
+    }
+
+    /// 丟過夠長的一段、最後還是沒有字：剩下那聲再短也要跟他說沒聽清楚，不能默默不理
+    #[test]
+    fn 丟過一長段_最後還是沒有字要說() {
+        let live = Arc::new(Live::open(true, &Slips::default()));
+        let mut said = Vec::new();
+        let long = (0.3, 0.0);
+        let s = sound(&[
+            (1.0, 0.0),
+            (1.5, 0.3),
+            (0.6, 0.0),
+            (1.5, 0.3),
+            (0.6, 0.0),
+            (0.3, 0.3),
+            long,
+            long,
+            (2.0, 0.0),
+        ]);
+        for b in s.chunks(1600) {
+            if let Some(Event::Send(n)) = live.hear(b, Hers::Quiet).unwrap().event {
+                let l = live.clone();
+                said.push(std::thread::spawn(move || {
+                    l.say(n, "", |_| {
+                        // 回來時旁邊又有聲音了
+                        std::thread::sleep(Duration::from_millis(80));
+                        Ok(Some(String::new()))
+                    })
+                }));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let said: Vec<_> = said.into_iter().map(|t| t.join().unwrap()).collect();
+        let (last, before) = said.split_last().unwrap();
+        assert!(before.iter().all(|s| *s == Said::Drop), "{said:?}");
+        let why = UNCLEAR.to_owned();
+        assert_eq!(*last, Said::Error { why, login: false }, "{said:?}");
+    }
+
+    /// 丟掉的是聽過是空的那段：之後開口的從頭都在。下一句重新算；作廢很久的、別句的不影響這句
+    #[test]
+    fn 丟掉雜音_之後講的從頭都在() {
+        let mut c = Chat::new(true);
+        run(&mut c, &sound(&[(1.0, 0.0), (0.6, 0.3), (0.5, 0.0)]), QUIET);
+        c.got(1, Some(Ended::Unsure), false);
+        assert!(!c.blank(1, true, true), "才一次");
+        run(&mut c, &sound(&[(0.3, 0.0), (0.6, 0.3), (0.5, 0.0)]), QUIET);
+        // 還沒再出聲就不丟：先送的那次講完了要算數
+        c.got(2, Some(Ended::Unsure), false);
+        assert!(!c.blank(2, true, true));
+        run(&mut c, &sound(&[(0.3, 0.0), (0.6, 0.3), (0.5, 0.0)]), QUIET);
+        run(&mut c, &sound(&[(0.3, 0.0), (0.3, 0.3)]), QUIET);
+        c.got(3, Some(Ended::Unsure), false);
+        c.blank(1, false, true);
+        assert!(c.blank(3, true, true), "舊的那次不算數，這次丟");
+        let at = c.first.unwrap();
+        assert_eq!(at, c.mark.2, "從聽過的那段後面接");
+        let e = run(&mut c, &sound(&[(1.5, 0.3), (2.0, 0.0)]), QUIET);
+        let Some((_, Event::Send(n))) = e.last() else {
+            panic!("{e:?}")
+        };
+        let s = c.take(*n).unwrap().len() as f32 / 16_000.0;
+        assert!(
+            (1.8..3.2).contains(&s),
+            "他講的 1.8 秒都在，前面的不在：{s}"
+        );
+        c.close(*n);
+        run(&mut c, &sound(&[(0.5, 0.0), (1.0, 0.3)]), QUIET);
+        assert_eq!((c.blanks, c.skipped), (0, false), "下一句重新算");
     }
 
     /// 等他想的那 3.5 秒裡按了結束、換到本機檔：馬上停，聽到一半的不交出去

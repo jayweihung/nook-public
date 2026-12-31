@@ -347,7 +347,7 @@ internal class Lesson(private val act: NookActivity) {
 
     /** 問過的題、送問題、等老師答都不排在 net：存進度卡住時照樣用得了（同聽寫） */
     private fun hand() = work({ NativeNook.lessonHand() }, act.load) { got ->
-        if (got.optBoolean("ink")) act.boards.refresh(true)
+        act.boards.refresh(got.optBoolean("ink")) // 沒送成的也要放開那顆鈕
         got.optJSONArray("renamed")?.let { act.pictures.sent(it.getLong(0), it.getLong(1)) }
         if (!got.has("at")) return@work
         // 路上又問了、停了、翻了張：畫面照現在的，不照這次的
@@ -631,7 +631,7 @@ internal class Lesson(private val act: NookActivity) {
         var ok = false
         if (act.teacherChatting && spoken) ok = ask(q, spoken, ink) // 聊天裡講的一句
         else act.chatAsk(true, by) { ok = ask(q, spoken || by == "say" && act.teacherChatting, ink) }
-        if (ok) act.boards.asked(padKey) // 再送一次的不算：他剛按的「這句不帶」是下一句的
+        if (ok) act.boards.asked(padKey, ink) // 再送一次的不算：他剛按的「這句不帶」是下一句的
         return ok
     }
 
@@ -813,9 +813,9 @@ internal class Lesson(private val act: NookActivity) {
         return true
     }
 
-    private fun askTyped() {
+    internal fun askTyped() {
         val box = handQ ?: return
-        val q = box.text.toString()
+        val q = box.text.toString().ifBlank { if (act.boards.fresh(padKey)) Boards.LOOK else "" }
         if (q.isBlank() || !say(q, false)) return
         box.setText("")
         act.getSystemService(android.view.inputmethod.InputMethodManager::class.java).hideSoftInputFromWindow(box.windowToken, 0) // 鍵盤會蓋住回答
@@ -859,7 +859,7 @@ internal class Lesson(private val act: NookActivity) {
             goIcon(); tipFill(); drawMic()
         }
     }
-    private fun goIcon() { handGo?.let { act.goIcon(it, handQ?.text?.isNotBlank() == true) } }
+    internal fun goIcon() { handGo?.let { act.goIcon(it, handQ?.text?.isNotBlank() == true || act.boards.fresh(padKey)) } }
 
     private fun tipFill() {
         val b = handTip ?: return
@@ -1019,7 +1019,7 @@ internal class Lesson(private val act: NookActivity) {
                 maxLines = 1; setAutoSizeTextTypeUniformWithConfiguration(9, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP) },
                 LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { leftMargin = dp(8) })
             // 外螢幕放不下：點上面亮著的最後那格就是重聽
-            if (act.wide) addView(b(R.drawable.ic_rotate_ccw, "重聽這句") { lineDo("seek", at) })
+            if (wideHere) addView(b(R.drawable.ic_rotate_ccw, "重聽這句") { lineDo("seek", at) })
             if (JSONObject(NativeNook.natashaVoice("")).optString("pace").isNotEmpty()) addView(act.dropdown("語速", listOf("" to ""), "") {}.apply { contentDescription = "老師念多快"; setOnClickListener { act.voiceMenu(this) { paced() } } })
             addView(b(if (voice) R.drawable.ic_volume_2 else R.drawable.ic_volume_x, if (voice) "靜音" else "念出來") { toggleVoice() })
         })
@@ -1030,8 +1030,18 @@ internal class Lesson(private val act: NookActivity) {
     /** 整頁重畫（打開 Natasha、看完 Wiki 回來）還是同一張：捲到哪留著，板書不從頭再寫一次 */
     fun page(): View = box().also { host = it; fill(); if (front) j?.let(::timers) }
 
+    /** 大螢幕開著手寫板：左邊課、右邊板子，課那半照一半的寬度排（同電腦版） */
+    private val split get() = act.roomW >= 760 && act.boards.opened(padKey)
+    private var splitDrawn = false
+    private val roomW get() = if (split) act.roomW / 2 else act.roomW
+    private val wideHere get() = roomW >= 600
+
     private fun fill() {
-        val h = host ?: return
+        val whole = host ?: return
+        splitDrawn = split
+        val slot = if (splitDrawn) LinearLayout(act) else null
+        act.boards.slot(padKey, slot)
+        val h = if (slot == null) whole else box()
         val v = j
         val at = v?.optInt("at") ?: -1
         // 同一張重畫（作答、翻開）捲到哪留著，換張從頭
@@ -1042,7 +1052,11 @@ internal class Lesson(private val act: NookActivity) {
         drawnAt = at; main = null; words = null; ctl = null; handBox = null; answerBox = null; answerMore = null; lowBox = null; talkSaid = null; handGo = null; handMic = null; handTip = null; askRich.clear(); marked = null
         if (fresh) { if (answering) hush(); handFollow = false; talkAway = false; wait = false; handNote = null }
         if (rec != null) act.ui.post { micSeen() } // 這張沒有舉手區就關
-        h.removeAllViews()
+        whole.removeAllViews()
+        if (slot != null) whole.addView(LinearLayout(act).apply {
+            addView(h, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+            addView(slot, LinearLayout.LayoutParams(0, MATCH_PARENT, 1.1f).apply { setMargins(dp(4), dp(8), dp(12), dp(12)) })
+        }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         val head = top(v)
         // 進度沒存到：放在底部那條上面，捲到哪都看得到
         val warn = v?.let { str(it, "writeNote") }?.let { text(it, 12f, col(R.color.warn)).apply { setPadding(dp(16), dp(6), dp(16), 0) } }
@@ -1055,11 +1069,11 @@ internal class Lesson(private val act: NookActivity) {
             if (note != null) h.addView(act.button("再試一次", false) { load() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
             return
         }
-        val wide = act.roomW >= 800
+        val wide = roomW >= 800
         talkBox = null
         val talk = v.optJSONObject("explain")?.let(::explain)
         // 橫放時矮：問過的題也放右邊，不用往下捲；直放的放黑板下面
-        val lying = wide && act.roomW > act.resources.configuration.screenHeightDp
+        val lying = wide && roomW > act.resources.configuration.screenHeightDp
         val left = box(12).apply { setPadding(dp(16), 0, dp(if (wide && (talk != null || lying && v.has("hand"))) 8 else 16), dp(12)); addView(board(v, wide, fresh)); v.optJSONObject("end")?.let { addView(end(it)) } }
         // 頂列、黑板、解釋整頁一起捲；寬的解釋在黑板右邊
         val body = LinearLayout(act)
@@ -1068,7 +1082,7 @@ internal class Lesson(private val act: NookActivity) {
         // 問老師的那一列捲到哪都看得到（同 Natasha）：內螢幕在老師旁邊，外螢幕窄，接在老師下面
         val ask = if (v.has("hand")) askRow() else null
         // 先換成這次的框：handArea 就會把延伸問題畫進去
-        handMore = if (act.wide) box().apply { setPadding(dp(16), 0, dp(8), 0) } else null
+        handMore = if (wideHere) box().apply { setPadding(dp(16), 0, dp(8), 0) } else null
         val hand = if (v.has("hand")) handArea(v) else null
         if (!lying) hand?.let(left::addView)
         val side = listOfNotNull(talk.takeIf { wide }, hand.takeIf { lying })
@@ -1086,9 +1100,9 @@ internal class Lesson(private val act: NookActivity) {
         val f = teacher()
         val turn = bar(v)
         // 打字時地方小：人先讓開，外螢幕連講解的鈕、分段列也讓開
-        act.kbHide = listOfNotNull(f, low.takeIf { !act.wide }, turn.takeIf { !act.wide })
-        h.addView(act.besideFigure(act.scrollPage(head, body).also(::handWatch), low, f, act.wide, ask.takeIf { act.wide }), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        if (!act.wide) ask?.let { h.addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), dp(8), dp(12), dp(4)) }) }
+        act.kbHide = listOfNotNull(f, low.takeIf { !wideHere }, turn.takeIf { !wideHere })
+        h.addView(act.besideFigure(act.scrollPage(head, body).also(::handWatch), low, f, wideHere, ask.takeIf { wideHere }), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        if (!wideHere) ask?.let { h.addView(it, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { setMargins(dp(12), dp(8), dp(12), dp(4)) }) }
         h.addView(turn)
         h.post { main?.scrollTo(0, keep) }
         tick()
@@ -1096,7 +1110,10 @@ internal class Lesson(private val act: NookActivity) {
     }
 
     /** 手寫板開著時，建議問題那排讓開：黑板上的題目要看得到 */
-    internal fun padFlip() { handMore?.visibility = if (act.boards.opened(padKey)) View.GONE else View.VISIBLE }
+    internal fun padFlip() {
+        if (host != null && split != splitDrawn) { splitDrawn = split; act.ui.post { fill() } }
+        handMore?.visibility = if (act.boards.opened(padKey)) View.GONE else View.VISIBLE
+    }
 
     /** 變高變矮（念稿列、提示、鍵盤、答案變長）就重算該停在哪；手指捲過才算他自己捲走 */
     @android.annotation.SuppressLint("ClickableViewAccessibility")
@@ -1161,7 +1178,7 @@ internal class Lesson(private val act: NookActivity) {
         if (v != null) addView(act.iconButton(R.drawable.ic_message_circle, "問 Natasha") { act.opening(false) { hold(); act.natGo() } })
         val s = v?.optJSONObject("study") ?: return@apply
         addView(text(s.optString("head"), 13f, col(R.color.accent)))
-        if (act.roomW < 800) return@apply
+        if (roomW < 800) return@apply
         str(s, "tail")?.let { addView(text(it, 12f, col(R.color.muted)).apply { setPadding(dp(8), 0, 0, 0) }) }
         val days = s.optJSONArray("days") ?: return@apply
         addView(LinearLayout(act).apply {
@@ -1190,7 +1207,7 @@ internal class Lesson(private val act: NookActivity) {
     private fun board(v: JSONObject, wide: Boolean, fresh: Boolean) = box(10).apply {
         background = act.round(CARD_R, ink("bg")).apply { if (!act.look.getBoolean("dark")) setStroke(dp(1), ink("rule")) }
         val pad = dp(if (wide) 22 else 16)
-        setPadding(pad, pad, pad, pad); minimumHeight = dp(if (act.wide) 180 else 260)
+        setPadding(pad, pad, pad, pad); minimumHeight = dp(if (wideHere) 180 else 260)
         val paint = v.optBoolean("paint")
         val model = str(v, "prop")
         fun LinearLayout.model() = model?.let { prop(this, it, v.optInt("at")) }
@@ -1327,7 +1344,7 @@ internal class Lesson(private val act: NookActivity) {
         val lost = "（立體模型拿不到，翻到別張再翻回來會再試一次）"
         val had = spin?.takeIf { it.first == at && (it.second?.no ?: spinNo) == spinNo }
         if (had != null && had.second == null) return b.addView(text(lost, 13f, ink("faint")))
-        val side = dp(if (act.roomW >= 800) 200 else 240) // 分兩欄時一欄放得下
+        val side = dp(if (roomW >= 800) 200 else 240) // 分兩欄時一欄放得下
         val img = SpinView(act).apply { contentDescription = "$what，拖著可以轉"; background = act.round(ROW_R, NativeNook.propPaper()) }
         val told = text(if (had == null) "$what（載入中…）" else "$what（拖著可以轉）", 13f, ink("faint"))
         b.addView(img, LinearLayout.LayoutParams(side, side).apply { gravity = Gravity.CENTER_HORIZONTAL })
@@ -1361,7 +1378,7 @@ internal class Lesson(private val act: NookActivity) {
     }
 
     /** 圖最多多寬、多高（像素）；矮的螢幕留地方給字幕 */
-    private fun figSize(wide: Boolean) = dp(act.roomW * (if (wide) 60 else 100) / 100) to dp((act.resources.configuration.screenHeightDp * 3 / 10).coerceIn(200, 320))
+    private fun figSize(wide: Boolean) = dp(roomW * (if (wide) 60 else 100) / 100) to dp((act.resources.configuration.screenHeightDp * 3 / 10).coerceIn(200, 320))
 
     private fun figView(told: String, tall: Int, v: ImageView = ImageView(act)) = v.apply {
         scaleType = ImageView.ScaleType.FIT_CENTER; adjustViewBounds = true; maxHeight = tall

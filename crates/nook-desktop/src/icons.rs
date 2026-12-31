@@ -34,6 +34,7 @@ gpui_kit::assets::icon_assets!(
         LogOut,
         MessageCircle,
         Mic,
+        MonitorSmartphone,
         NotebookPen,
         Pin,
         PinOff,

@@ -196,10 +196,6 @@ fn truncate(m: &dyn TextMeasurer, s: &str, font: &str, max: f64) -> String {
 struct Colors {
     up: (u8, u8, u8),
     down: (u8, u8, u8),
-    up_muted: &'static str,
-    down_muted: &'static str,
-    up_bright: &'static str,
-    down_bright: &'static str,
     surface2: &'static str,
     foreground: &'static str,
     muted: &'static str,
@@ -211,10 +207,6 @@ fn colors(dark: bool) -> Colors {
         Colors {
             up: (239, 83, 80),
             down: (38, 166, 154),
-            up_muted: "rgba(239,83,80,0.6)",
-            down_muted: "rgba(38,166,154,0.6)",
-            up_bright: "#ff1744",
-            down_bright: "#00e676",
             surface2: "#141416",
             foreground: "rgb(250, 250, 250)",
             muted: "rgb(135, 135, 135)",
@@ -223,10 +215,6 @@ fn colors(dark: bool) -> Colors {
         Colors {
             up: (220, 38, 38),
             down: (22, 163, 74),
-            up_muted: "rgba(220,38,38,0.6)",
-            down_muted: "rgba(22,163,74,0.6)",
-            up_bright: "#991b1b",
-            down_bright: "#166534",
             surface2: "#f7f7f8",
             foreground: "rgb(9, 9, 11)",
             muted: "rgb(113, 113, 122)",
@@ -280,23 +268,17 @@ impl HoldingsHeatmap {
         for r in self.layout() {
             let cell = &self.cells[r.index];
             let (dir, level) = tone(cell.change_pct);
-            let (bg, pct_color, bold) = if self.non_trading || dir == 0 {
-                (c.surface2.to_string(), c.muted.to_string(), false)
+            // ink＝名字和 % 的字色。有漲跌底色的格子跟代號同一個前景色（紅底紅字、紅底灰字看不清）
+            let (bg, ink, bold) = if self.non_trading || dir == 0 {
+                (c.surface2.to_string(), c.muted, false)
             } else {
-                let (rgb, muted, bright) = if dir > 0 {
-                    (c.up, c.up_muted, c.up_bright)
-                } else {
-                    (c.down, c.down_muted, c.down_bright)
-                };
-                let (cr, cg, cb) = rgb;
+                let (cr, cg, cb) = if dir > 0 { c.up } else { c.down };
                 let alpha = [0.1, 0.2, 0.35, 0.5][level];
-                let solid = format!("#{cr:02x}{cg:02x}{cb:02x}");
-                let text = match level {
-                    0 => muted.to_string(),
-                    3 => bright.to_string(),
-                    _ => solid,
-                };
-                (format!("rgba({cr}, {cg}, {cb}, {alpha})"), text, level >= 2)
+                (
+                    format!("rgba({cr}, {cg}, {cb}, {alpha})"),
+                    c.foreground,
+                    level >= 2,
+                )
             };
             out.push(Prim::Fill {
                 path: vec![PathOp::RoundRect(r.x, r.y, r.w, r.h, [RADIUS; 4])],
@@ -325,11 +307,11 @@ impl HoldingsHeatmap {
             if lvl == 3 && !cell.name.is_empty() {
                 let font = make_font(10.0, SANS, None);
                 let name = truncate(m, &cell.name, &font, r.w - 8.0);
-                lines.push((name, font, 10.0, c.muted.into()));
+                lines.push((name, font, 10.0, ink.into()));
             }
             if lvl >= 2 {
                 let font = make_font(size, MONO, bold.then_some("600"));
-                lines.push((value, font, size, pct_color));
+                lines.push((value, font, size, ink.into()));
             }
             // flex-col 置中，每行高 字級 × 1.25
             let total: f64 = lines.iter().map(|l| l.2 * LEADING).sum();
@@ -348,5 +330,51 @@ impl HoldingsHeatmap {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helpers::color::{page, readable};
+    use crate::render::text::FixedWidthMeasurer;
+
+    #[test]
+    fn cell_text_is_readable_on_every_level() {
+        for dark in [true, false] {
+            let pcts = [0.0, 0.2, 1.0, 3.0, 6.0, -0.2, -1.0, -3.0, -6.0];
+            let map = HoldingsHeatmap {
+                width: 900.0,
+                height: 600.0,
+                cells: pcts
+                    .iter()
+                    .map(|&p| HoldingCell {
+                        code: "2330".into(),
+                        name: "台積電".into(),
+                        weight: 100.0 / pcts.len() as f64,
+                        change_pct: Some(p),
+                    })
+                    .collect(),
+                non_trading: false,
+                dark,
+            };
+            let mut fill = String::new();
+            let mut seen = 0;
+            for p in map.render(&FixedWidthMeasurer) {
+                match p {
+                    Prim::Fill { color, .. } => fill = color,
+                    Prim::Text { text, color, .. } => {
+                        assert_eq!(
+                            readable(&color, &fill, page(dark)),
+                            color,
+                            "{text} {color} on {fill} dark={dark}"
+                        );
+                        seen += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(seen, pcts.len() * 3, "每格代號、名字、% 都要畫到");
+        }
     }
 }
