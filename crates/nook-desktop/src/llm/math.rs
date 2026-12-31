@@ -207,6 +207,17 @@ impl Root {
         cx.notify();
     }
 
+    /// 互動圖的對照數字，跟規格表同一種樣子
+    pub(crate) fn toy_table(&self) -> Option<nook_core::llm::map::Real> {
+        let x = self.llm.map.toy.as_ref()?.math.table()?;
+        Some(nook_core::llm::map::Real {
+            title: x.title,
+            cols: x.cols,
+            rows: x.rows,
+            ..Default::default()
+        })
+    }
+
     /// 「自己做」那塊：還不會畫這種時說明照寫，不留空框
     pub(crate) fn toy_view(&self, b: &Build, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let small = |s: &'static str| {

@@ -779,7 +779,13 @@ impl Root {
                 Some(x) => col.child(self.map_bpe(&x, t, cx)),
                 None => col,
             },
-            Make::Math(_) => col.child(self.toy_view(b, t, cx)),
+            Make::Math(_) => {
+                let table = self.toy_table();
+                col.child(self.toy_view(b, t, cx)).children(
+                    // 自己一個 id：同一頁還有規格表
+                    table.map(|x| (div().id("toy-table")).child(self.map_real(&x, t, cx))),
+                )
+            }
             Make::Bench => {
                 let done = self.lab_done(&l.key);
                 let tasks = (b.tasks().into_iter().enumerate())

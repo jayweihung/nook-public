@@ -53,6 +53,14 @@ pub struct Part {
     pub lines: Vec<Line>,
 }
 
+/// 撥了也不變的對照數字：放在拉桿和式子下面，用字排（選得到、複製得了）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Table {
+    pub title: String,
+    pub cols: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Knob {
     /// 對數的由這裡換算：`v` 是指數，`text` 是換算好要顯示的字
@@ -151,6 +159,9 @@ trait Panel {
     fn parts(&self) -> Vec<Part>;
     fn height(&self, part: usize, w: f64) -> f64;
     fn prims(&self, part: usize, w: f64, c: &WaveColors, m: &dyn TextMeasurer) -> Vec<Prim>;
+    fn table(&self) -> Option<Table> {
+        None
+    }
     fn tap(&mut self, _part: usize, _w: f64, _x: f64, _y: f64) {}
     fn down(&mut self, _part: usize, _w: f64, _x: f64, _y: f64) -> bool {
         false
@@ -338,6 +349,10 @@ impl Math {
 
     pub fn height(&self, part: usize, w: f64) -> f64 {
         self.panel().height(part, w)
+    }
+
+    pub fn table(&self) -> Option<Table> {
+        self.panel().table()
     }
 
     pub fn prims(&self, part: usize, w: f64, c: &WaveColors, m: &dyn TextMeasurer) -> Vec<Prim> {

@@ -193,7 +193,7 @@ fn lesson(g: &Seat, l: &Lesson) -> Value {
             "bpe": b.bpe().map(|x| bpe(&x, g.bpe)),
             "math": matches!(b.kind, Make::Math(_) | Make::Bench).then(|| json!({
                 "guess": b.guess(), "steps": b.steps(), "formula": b.formula(),
-                "parts": crate::llm_math::parts(&l.key),
+                "parts": crate::llm_math::parts(&l.key), "table": crate::llm_math::table(&l.key),
             })),
             "tasks": tasks,
         },

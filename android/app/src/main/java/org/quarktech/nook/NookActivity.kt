@@ -870,6 +870,7 @@ class NookActivity : Activity() {
         if (tab == 6) out.putString("lesson", classroom.lesson.tutor)
         if (tab == Llm.TAB) out.putString("llmAt", llm.at())
         if (tab == Chip.TAB) out.putString("chipAt", chip.at())
+        out.putString("spots", JSONObject(scrolledTo as Map<*, *>).toString()); out.putString("folds", chip.folds())
         out.putInt("tab", tab); out.putBoolean("natDock", natDock); out.putBoolean("natMoved", natMoved); if (natSheet) out.putString("natSheet", natSheetAt)
         reading?.let { out.putString("book", it.toString()); out.putString("bookFrom", readFrom?.let(NativeNook::bookFrom)); out.putBoolean("readFull", readFull); out.putInt("bookTab", bookTab) }
         saveBookOf?.let { out.putString("saveBookOf", it.toString()) }
@@ -965,6 +966,8 @@ class NookActivity : Activity() {
                 signedIn = NativeNook.setToken(site, k) == null && k != null
         }
         val at = b ?: if (signedIn) lastPlace() else null
+        at?.getString("spots")?.let { s -> JSONObject(s).let { j -> j.keys().forEach { scrolledTo[it] = j.optInt(it) } } } // 每一頁捲到哪
+        at?.getString("folds")?.let(chip::folds)
         natDock = at?.getBoolean("natDock") == true
         natMoved = at?.getBoolean("natMoved") == true
         b?.getInt("settings", -1)?.takeIf { it >= 0 }?.let { tab = 5; scrolledTo["設定"] = it }

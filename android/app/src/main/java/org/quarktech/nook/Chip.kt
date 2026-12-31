@@ -163,7 +163,7 @@ internal class Chip(private val act: NookActivity) {
     fun reset() {
         writeRow = null; writeEx = null; writeOut = null; writePumping = 0
         epoch++; list = null; mineDay = null; map = JSONObject(); mapDay = null; station = null; note = null; doc = null; busy = null; wave = null; board = null; curve = null; knobs = null; said = null; playing = 0; pumping = 0; code = null; drawn = null; picked = null; labWave = false; labEnd = false; leaf = ""; leafPage.drop()
-        box.setText(""); journey.reset(); lab.reset(); mine.reset()
+        box.setText(""); journey.reset(); lab.reset(); mine.reset(); course.reset()
     }
 
     /** 開著的是範例的第幾個檔；-1 是說不上來（沒有檔的那一步） */
@@ -176,6 +176,10 @@ internal class Chip(private val act: NookActivity) {
         val ex = doc?.takeIf { opened }?.let { str(it, "example") }
         return if (ex != null) "ex:${fileAt(doc!!)}:$ex" else if (opened) null else if (lab.shown) "lab" else if (mine.shown) "mine" else null
     }
+
+    /** 全圖哪幾段展開 */
+    fun folds() = course.folds()
+    fun folds(s: String) = course.folds(s)
 
     /** 回到 [at] 記的；還開著就不動 */
     fun restore(s: String) {

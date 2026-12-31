@@ -68,6 +68,16 @@ pub(crate) fn parts(key: &str) -> Value {
     (lock(&TOY).as_ref().filter(|t| t.key == key)).map_or(Value::Null, |t| all(&t.math))
 }
 
+/// 對照的那張表，跟規格表同一種樣子
+pub(crate) fn table(key: &str) -> Value {
+    let g = lock(&TOY);
+    let t = (g.as_ref().filter(|t| t.key == key)).and_then(|t| t.math.table());
+    t.map_or(
+        Value::Null,
+        |t| json!({"title": t.title, "cols": t.cols, "rows": t.rows}),
+    )
+}
+
 fn all(m: &Math) -> Value {
     m.parts().iter().map(part).collect()
 }

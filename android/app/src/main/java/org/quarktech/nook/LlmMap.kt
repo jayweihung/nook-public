@@ -7,6 +7,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import org.json.JSONArray
 import org.json.JSONObject
@@ -64,13 +65,21 @@ internal class LlmMap(
 
     /** 開著哪題、哪課：關掉再開照這份回來；在全圖是 null */
     fun at(): String? = code.at()?.let { "code:$it" }
-        ?: JSONObject(NativeNook.mapView()).takeIf { !deskOn && !it.isNull("open") }?.let { "lesson:" + it.optString("open") }
+        ?: JSONObject(NativeNook.mapView()).takeIf { !deskOn && !it.isNull("open") }?.let { (if (fromChip) "chip:" else "lesson:") + it.optString("open") }
 
-    /** 回到 [at] 記的；摺疊換螢幕時還開著就不動 */
+    /** 回到 [at] 記的。畫面重建時核心還開著同一課：不重拿，但從哪一頁點進來是畫面自己記的，要接回來 */
     fun restore(s: String) {
         if (s == at()) return
         val key = s.substringAfter(':')
-        if (s.startsWith("code:")) code.want = key else open(key, seen = false)
+        if (s.startsWith("code:")) { code.want = key; return }
+        val now = JSONObject(NativeNook.mapView())
+        if (str(now, "open") == key) { v = now; fromChip = now.optBoolean("chip") } else {
+            val y = act.scrolledTo[LESSON_KEY]
+            open(key, seen = false)
+            y?.let { act.scrolledTo[LESSON_KEY] = it } // 同一課，捲到哪也接回來
+        }
+        if (s.startsWith("chip:")) fromChip = true
+        act.render(); act.syncBack() // 導覽列在接回來之前就畫了
     }
 
     /** 晶片全圖點了這裡的一課；[lab] 是「今天再考」的那題 */
@@ -338,7 +347,10 @@ internal class LlmMap(
                 ), 0, 8), 6)
             }
             "bpe" -> b.optJSONObject("bpe")?.let { put(bpe(it), 8) }
-            "math" -> b.optJSONObject("math")?.let { put(math.view(key, it), 12) }
+            "math" -> b.optJSONObject("math")?.let { m ->
+                put(math.view(key, m), 12)
+                m.optJSONObject("table")?.let { put(real(it), 16) }
+            }
             "bench" -> {
                 b.optJSONObject("math")?.let { put(math.view(key, it), 12) }
                 put(stack().also { Lab.tasks(act, it, b.optJSONArray("tasks")) }, 12)
@@ -380,13 +392,19 @@ internal class LlmMap(
     /** 真的工具：一張表，下面寫出處 */
     private fun real(x: JSONObject) = stack().apply {
         str(x, "title")?.let { put(text(it, 15f, col(R.color.fg))) }
-        fun row(cells: List<String>, head: Boolean) = put(LinearLayout(act).apply {
-            setPadding(0, dp(6), 0, dp(6))
-            cells.forEach { c -> addView(text(c, 13f, col(if (head) R.color.muted else R.color.fg)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { rightMargin = dp(8) }) }
-        }, 2)
         val cols = strs(x.optJSONArray("cols"))
+        val wide = cols.size > 4 // 平分的話一個數字會斷成兩行：每欄留夠寬，左右滑
+        val grid = stack()
+        fun row(cells: List<String>, head: Boolean) = grid.put(LinearLayout(act).apply {
+            setPadding(0, dp(6), 0, dp(6))
+            cells.forEachIndexed { i, c ->
+                val lp = if (wide) LinearLayout.LayoutParams(dp(if (i == 0) 104 else 84), WRAP_CONTENT) else LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
+                addView(text(c, 13f, col(if (head) R.color.muted else R.color.fg)), lp.apply { rightMargin = dp(8) })
+            }
+        }, 2)
         if (cols.isNotEmpty()) row(cols, true)
         x.optJSONArray("rows")?.let { rs -> for (i in 0 until rs.length()) row(strs(rs.optJSONArray(i)), false) }
+        put(if (wide) HorizontalScrollView(act).apply { addView(grid); isHorizontalFadingEdgeEnabled = true; setFadingEdgeLength(dp(32)) } else grid) // 右邊淡出：看得出還有
         str(x, "note")?.let { put(muted(it), 6) }
         str(x, "link")?.let { u ->
             put(text("出處：$u", 13f, col(R.color.accent)).apply {

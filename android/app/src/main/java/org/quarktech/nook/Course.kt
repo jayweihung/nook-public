@@ -47,6 +47,11 @@ internal class Course(private val act: NookActivity) {
     /** 段很多的那張（晶片）：一段一條，收得起來 */
     private val folds = HashMap<String, Boolean>()
 
+    /** 哪幾段開著、收著：畫面重建、關掉再開照這份 */
+    fun reset() = folds.clear()
+    fun folds() = JSONObject(folds as Map<*, *>).toString()
+    fun folds(s: String) = JSONObject(s).let { j -> j.keys().forEach { folds[it] = j.optBoolean(it) } }
+
     /** 可以收合的全圖：現在學的那段先打開，其他點標題才展開；[under] 是點了哪一課、它底下要寫的那句（打開中、打不開） */
     fun folded(m: JSONObject, card: View, under: Pair<String, View>?, open: (String) -> Unit): View {
         val all = objs(m.optJSONArray("rails"))

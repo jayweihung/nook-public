@@ -7,7 +7,6 @@ const PRECISIONS: [&str; 3] = ["FP32", "BF16（autocast）", "全部 BF16"];
 const PARTS: [&str; 6] = ["權重", "梯度", "AdamW", "副本", "暫存", "分數"];
 const GIB: f64 = (1u64 << 30) as f64;
 const HEIGHT: f64 = 214.0;
-const ROW: f64 = 22.0;
 
 /// 一組設定（旋鈕上的，或量過的一列）
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -249,10 +248,22 @@ impl Panel for Budget {
     }
 
     fn height(&self, _part: usize, _w: f64) -> f64 {
-        match self.rows().len() {
-            0 => HEIGHT,
-            n => HEIGHT + 56.0 + ROW * n as f64,
-        }
+        HEIGHT
+    }
+
+    /// 不畫進圖裡：夾在圖和拉桿中間的話，手機上拉的時候看不到長條
+    fn table(&self) -> Option<Table> {
+        let rows: Vec<Vec<String>> = (self.rows().into_iter())
+            .map(|(name, cells)| {
+                let cells = cells.map(|c| c.unwrap_or_else(|| "未量".into()));
+                [name].into_iter().chain(cells).collect()
+            })
+            .collect();
+        (!rows.is_empty()).then(|| Table {
+            title: "量過的（GiB）：算的／量到的".into(),
+            cols: ["大小", "autocast", "FP32"].map(Into::into).into(),
+            rows,
+        })
     }
 
     fn prims(&self, _part: usize, w: f64, c: &WaveColors, m: &dyn TextMeasurer) -> Vec<Prim> {
@@ -301,30 +312,6 @@ impl Panel for Budget {
             if over { c.z } else { c.c.muted },
             TextAlign::Left,
         );
-        let rows = self.rows();
-        if !rows.is_empty() {
-            let (auto, full) = (w - 102.0, w - 10.0);
-            let head = HEIGHT + 8.0;
-            text(
-                &mut out,
-                "量過的（GiB）：算的／量到的",
-                10.0,
-                head,
-                c.c.muted,
-                TextAlign::Left,
-            );
-            let y = head + ROW;
-            text(&mut out, "autocast", auto, y, c.c.muted, TextAlign::Right);
-            text(&mut out, "FP32", full, y, c.c.muted, TextAlign::Right);
-            for (i, (name, cells)) in rows.into_iter().enumerate() {
-                let y = head + ROW * (i + 2) as f64;
-                text(&mut out, name, 10.0, y, c.c.fg, TextAlign::Left);
-                for (cell, x) in cells.into_iter().zip([auto, full]) {
-                    let cell = cell.unwrap_or_else(|| "未量".into());
-                    text(&mut out, cell, x, y, c.c.fg, TextAlign::Right);
-                }
-            }
-        }
         out
     }
 
@@ -440,6 +427,16 @@ mod tests {
             "一二三四五六七八九十甲乙…"
         );
         super::super::tests::clean(&m, 1);
+        // mutation：表畫回圖裡（圖變高、拉的時候看不到）、少一欄、沒量過的留空白 → 紅
+        assert_eq!(m.height(0, 300.0), HEIGHT);
+        let t = m.table().unwrap();
+        assert!(t.rows.iter().all(|r| r.len() == t.cols.len()));
+        assert_eq!(t.rows[1], ["GPT-2 批 4", "未量", &t.rows[1][2]]);
+        assert!(t.rows[1][2].ends_with("／放不下"));
+        assert_eq!(
+            Math::new("budget", &json!({})).and_then(|m| m.table()),
+            None
+        );
         m.set("layers", 48.0);
         m.set("width", 4096.0);
         super::super::tests::clean(&m, 1);
