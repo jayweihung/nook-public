@@ -141,7 +141,7 @@ fn act(what: &str, key: &str, at: usize, w: f64, x: f64, y: f64) -> Value {
         let now = (what != "reset").then(|| t.math.save());
         Toys::stored(dir).put(&t.key, now, Some(dir));
     }
-    json!({"grab": grab, "parts": all(&t.math)})
+    json!({"grab": grab, "parts": all(&t.math), "playing": t.math.playing()})
 }
 
 /// 第 `at` 張圖：w 寬（dp）、dpr 倍的 PNG，多高照圖

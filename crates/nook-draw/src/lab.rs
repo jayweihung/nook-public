@@ -547,7 +547,8 @@ impl Pen<'_> {
             if let Some(s) = lab.scope(&p.id) {
                 let v = View::of(s);
                 let top = v.volts.iter().fold(0.0f64, |a, &b| a.max(b)) * DIV_Y / 2.0;
-                for (trace, color, dash) in [(&s.ch1, CH1, vec![]), (&s.ch2, CH2, vec![3.0, 2.0])] {
+                let both = [(&s.ch1, CH1, vec![]), (&s.ch2, CH2, vec![3.0, 2.0])];
+                for ((trace, color, dash), _) in both.into_iter().zip(v.off).filter(|x| !x.1) {
                     let pts: Vec<_> = (v.points(&s.t, &trace.v).into_iter())
                         .map(|(tx, value)| {
                             let up =
@@ -707,6 +708,8 @@ struct View {
     volts: [f64; 2],
     /// 正中間那條是幾伏。平常是 0；訊號小、墊得高的時候移過去，兩路同一個刻度
     mid: f64,
+    /// 中線移走後，一直是 0 V 的那一路畫不下：不畫線，改用字寫
+    off: [bool; 2],
 }
 
 impl View {
@@ -747,6 +750,7 @@ impl View {
             time,
             volts,
             mid: 0.0,
+            off: [false; 2],
         };
         // 小訊號墊在高的電壓上（0.5 V 墊 2 V），0 V 放中間會擠成一條：中線移到訊號那裡、兩路一起放大。
         // 擺不到 5% 的當直流，不放大：一點點漣波不該看起來像大波浪
@@ -760,6 +764,7 @@ impl View {
             let per = step125(wide / (DIV_Y * 0.75));
             view.volts = [per; 2];
             view.mid = ((lo + hi) / 2.0 / per).round() * per;
+            view.off = peaks.map(|p| p <= 1e-6);
         }
         view
     }
@@ -798,9 +803,13 @@ pub fn scope_chart(s: &Scope, w: f64, h: f64, c: &Colors, m: &dyn TextMeasurer) 
         [CH1, CH2]
     };
     // 下面的刻度放不下一行就換行
+    let per = |i: usize| match view.off[i] {
+        true => format!("CH{} 0 V", i + 1),
+        false => format!("CH{} {}/格", i + 1, si(view.volts[i], "V")),
+    };
     let mut says = vec![
-        (format!("CH1 {}/格", si(view.volts[0], "V")), colors[0]),
-        (format!("CH2 {}/格", si(view.volts[1], "V")), colors[1]),
+        (per(0), colors[0]),
+        (per(1), colors[1]),
         (format!("時間 {}/格", si(view.time, "s")), c.fg),
     ];
     if view.mid != 0.0 {
@@ -880,7 +889,7 @@ pub fn scope_chart(s: &Scope, w: f64, h: f64, c: &Colors, m: &dyn TextMeasurer) 
             .map(|(x, v)| (left + x * pw, y_of(v, view.volts[i])))
             .collect();
         let dash = if i == 1 { vec![7.0, 3.0] } else { vec![] };
-        if pts.len() > 1 {
+        if pts.len() > 1 && !view.off[i] {
             line(&mut out, &pts, colors[i], 2.0, dash);
             tails[i] = pts.last().copied();
         }
@@ -1272,6 +1281,15 @@ mod tests {
         }
         let t = texts(&scope_chart(&up, 360.0, 240.0, &WAVE.c, &Em));
         assert!(t.iter().any(|x| x.starts_with("中線 ")), "{t:?}");
+        // 另一路沒接（0 V）：畫在最下緣會讀成別的電壓，不畫、寫「CH2 0 V」
+        let mut one = up.clone();
+        one.ch2.v.fill(0.0);
+        assert!(View::of(&one).mid > 1.0);
+        let t = texts(&scope_chart(&one, 360.0, 240.0, &WAVE.c, &Em));
+        assert!(
+            t.iter().any(|x| x == "CH2 0 V") && !t.iter().any(|x| x == "CH2"),
+            "{t:?}"
+        );
         // 0 V 上下的、幾乎是直流的：中線還是 0 V
         assert_eq!(
             (View::of(&s).mid, View::of(&lift(&s, 0.02)).mid),

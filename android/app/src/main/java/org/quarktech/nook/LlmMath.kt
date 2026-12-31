@@ -19,6 +19,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
+/** 互動圖播放時一步多久 */
+private const val TICK = 400L
+
 /** 小工具圖的顏色：底、字、淡字、線、強調、紅、藍 */
 internal fun palette(act: NookActivity) = intArrayOf(act.tone("card"), act.col(R.color.fg), act.col(R.color.muted), act.col(R.color.line), act.col(R.color.accent), act.col(R.color.bad), act.col(R.color.blue))
 
@@ -49,7 +52,17 @@ internal class LlmMath(private val act: NookActivity) {
         val parts = objs(m.optJSONArray("parts"))
         val fills = ArrayList<(JSONObject) -> Unit>()
         /** Rust 回的新樣子：每一段的旋鈕、數字、圖一起換（一段撥了，別段可能跟著變） */
-        val got = { r: JSONObject -> objs(r.optJSONArray("parts")).forEachIndexed { i, p -> fills.getOrNull(i)?.invoke(p) } }
+        // 會播的圖（換迴圈順序）：Rust 說在播，就隔一下叫它走一步；離開這一頁就停
+        var tick: Runnable? = null
+        var got: (JSONObject) -> Unit = {}
+        got = { r: JSONObject ->
+            objs(r.optJSONArray("parts")).forEachIndexed { i, p -> fills.getOrNull(i)?.invoke(p) }
+            tick?.let { removeCallbacks(it) }
+            if (r.optBoolean("playing")) {
+                tick = Runnable { if (isAttachedToWindow) got(set("tick", 0.0)) }
+                postDelayed(tick, TICK)
+            }
+        }
         // 還不會畫這種：說明照寫，不留空框
         for (i in 0 until maxOf(steps.size, parts.size)) {
             put(text(steps.getOrElse(i) { "" }, 14f, col(R.color.muted)), if (i == 0) 12 else 24)
@@ -111,6 +124,10 @@ internal class LlmMath(private val act: NookActivity) {
             (row.getChildAt(0) as android.widget.TextView).text = l.optString("label")
             (row.getChildAt(1) as android.widget.TextView).apply {
                 text = l.optString("value")
+                // 值是一整句時改由值占剩下的寬度折行，名字才不會被擠不見
+                val long = text.length > 16
+                row.getChildAt(0).layoutParams = LinearLayout.LayoutParams(if (long) WRAP_CONTENT else 0, WRAP_CONTENT, if (long) 0f else 1f)
+                layoutParams = LinearLayout.LayoutParams(if (long) 0 else WRAP_CONTENT, WRAP_CONTENT, if (long) 1f else 0f)
                 setTextColor(when (l.optString("tone")) { "good" -> act.tone("ok"); "bad" -> act.tone("warn"); else -> col(R.color.fg) })
             }
         }

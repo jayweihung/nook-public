@@ -33,6 +33,8 @@ pub(crate) struct Toy {
     /// 每張圖在畫面上的位置
     areas: Vec<Rc<Cell<Bounds<Pixels>>>>,
     dials: Vec<Dial>,
+    /// 播放的計時器已經在跑
+    ticking: bool,
     /// 按著的是第幾張圖、按在哪、抓到東西了沒（沒抓到、沒移動就放開是「點」）
     press: Option<(usize, Point<Pixels>, bool)>,
 }
@@ -55,6 +57,7 @@ impl Toy {
             areas: math.parts().iter().map(|_| Rc::default()).collect(),
             math,
             dials: vec![],
+            ticking: false,
             press: None,
         })
     }
@@ -86,6 +89,37 @@ impl Root {
             f(&mut t.math);
             cx.notify();
         }
+        self.toy_tick(cx);
+    }
+
+    /// 圖說在播就每 0.4 秒走一步，播完或換了課就停
+    fn toy_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.llm.map.toy.as_mut().filter(|t| !t.ticking) else {
+            return;
+        };
+        if !t.math.playing() {
+            return;
+        }
+        t.ticking = true;
+        let key = t.key.clone();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(400))
+                .await;
+            let more = this.update(cx, |r, cx| {
+                let Some(t) = r.llm.map.toy.as_mut().filter(|t| t.key == key) else {
+                    return false;
+                };
+                t.math.set("tick", 0.0);
+                t.ticking = t.math.playing();
+                cx.notify();
+                t.ticking
+            });
+            if !more.unwrap_or(false) {
+                break;
+            }
+        })
+        .detach();
     }
 
     /// 撥到哪記在這台；None 是回到一開始，不記

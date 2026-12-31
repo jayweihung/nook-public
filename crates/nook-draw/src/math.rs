@@ -17,7 +17,10 @@ mod confuse;
 mod deriv;
 mod descent;
 mod dpo;
+mod dram;
 mod entropy;
+mod expo;
+mod eye;
 mod gelu;
 mod grad;
 mod graph;
@@ -26,12 +29,16 @@ mod latency;
 mod line;
 mod load;
 mod loglog;
+mod loops;
 mod lora;
 mod losses;
 mod lowrank;
 mod mask;
 mod matmul;
+mod noise;
 mod passrate;
+mod pll;
+mod process;
 mod sample;
 mod scale;
 mod sched;
@@ -150,6 +157,13 @@ enum Kind {
     Loglog(loglog::Loglog),
     Scale(scale::Scale),
     Sweep(sweep::Sweep),
+    Noise(noise::Noise),
+    Expo(expo::Expo),
+    Loops(loops::Loops),
+    Pll(pll::Pll),
+    Dram(dram::Dram),
+    Eye(eye::Eyes),
+    Process(process::Process),
     // 放堆上：不然 math 的 Kind 整個被它撐大
     Ablate(Box<arch::Ablate>),
 }
@@ -168,6 +182,10 @@ trait Panel {
     }
     fn drag(&mut self, _part: usize, _w: f64, _x: f64, _y: f64) {}
     fn up(&mut self) {}
+    /// true＝正在播：畫面隔一下送一次 `set("tick")`，播完自己變 false
+    fn playing(&self) -> bool {
+        false
+    }
     fn set(&mut self, key: &str, v: f64);
     fn save(&self) -> Value;
     fn load(&mut self, v: &Value);
@@ -222,6 +240,13 @@ impl Math {
             "loglog" => Kind::Loglog(loglog::Loglog::new(params)),
             "scale" => Kind::Scale(scale::Scale::new(params)?),
             "sweep" => Kind::Sweep(sweep::Sweep::new(params)?),
+            "noise" => Kind::Noise(noise::Noise::new(params)),
+            "process" => Kind::Process(process::Process::new(params)),
+            "expo" => Kind::Expo(expo::Expo::new(params)),
+            "loops" => Kind::Loops(loops::Loops::new(params)),
+            "pll" => Kind::Pll(pll::Pll::new(params)),
+            "dram" => Kind::Dram(dram::Dram::new(params)),
+            "eye" => Kind::Eye(eye::Eyes::new(params)),
             _ => return None,
         };
         Some(Math { kind })
@@ -272,6 +297,13 @@ impl Math {
             Kind::Loglog(p) => p,
             Kind::Scale(p) => p,
             Kind::Sweep(p) => p,
+            Kind::Noise(p) => p,
+            Kind::Process(p) => p,
+            Kind::Expo(p) => p,
+            Kind::Loops(p) => p,
+            Kind::Pll(p) => p,
+            Kind::Dram(p) => p,
+            Kind::Eye(p) => p,
             Kind::Ablate(p) => p.as_ref(),
         }
     }
@@ -321,6 +353,13 @@ impl Math {
             Kind::Loglog(p) => p,
             Kind::Scale(p) => p,
             Kind::Sweep(p) => p,
+            Kind::Noise(p) => p,
+            Kind::Process(p) => p,
+            Kind::Expo(p) => p,
+            Kind::Loops(p) => p,
+            Kind::Pll(p) => p,
+            Kind::Dram(p) => p,
+            Kind::Eye(p) => p,
             Kind::Ablate(p) => p.as_mut(),
         }
     }
@@ -375,6 +414,10 @@ impl Math {
 
     pub fn up(&mut self) {
         self.panel_mut().up()
+    }
+
+    pub fn playing(&self) -> bool {
+        self.panel().playing()
     }
 
     /// 滑桿、選第幾個、按鈕都走這支；超出範圍夾住
