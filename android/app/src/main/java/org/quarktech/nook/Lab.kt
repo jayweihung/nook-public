@@ -3,6 +3,7 @@ package org.quarktech.nook
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.view.GestureDetector
@@ -46,6 +47,8 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
     private var fill: (() -> Unit)? = null
 
     val shown get() = j.optBoolean("on")
+    /** 從哪一課來的；自己的桌子是 null */
+    private val course get() = j.optJSONObject("course")
 
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
@@ -88,10 +91,18 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
         act.render(); act.syncBack(); run(0)
     }
 
+    /** 課頁按「打開實驗桌」：開著的那課擺好的桌子，他自己的收著 */
+    fun lesson() {
+        if (!asked && act.signedIn) load()
+        j = JSONObject(NativeNook.labDo("lesson", "", 0.0, 0.0, 0.0)); last = null; scrolled = 0
+        act.goTab(Chip.TAB); act.syncBack(); run(0)
+    }
+
     /** 選著東西、手上拿著零件：先放下；都沒有才離開 */
     fun back() {
+        val from = course
         j = JSONObject(NativeNook.labDo("back", "", 0.0, 0.0, 0.0))
-        if (shown) fill?.invoke() else left()
+        if (shown) fill?.invoke() else left(from)
     }
 
     /** 收新樣子；接法、旋鈕變了才送去算 */
@@ -128,10 +139,12 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
     fun page(): View {
         val undo = act.button("復原", false) { go("undo") }
         val clear = act.button("清空", false) { go("clear") }
-        val bar = act.topBar(act.iconButton(R.drawable.ic_chevron_left, "返回", col(R.color.fg)) { leave() }, act.title("實驗桌", true), undo, clear)
+        val restart = act.button("從頭", false) { go("again") }.apply { contentDescription = "回到這課的起點"; if (course == null) visibility = View.GONE }
+        val bar = act.topBar(act.iconButton(R.drawable.ic_chevron_left, "返回", col(R.color.fg)) { leave() }, act.title(course?.optString("title") ?: "實驗桌", true), undo, restart, clear)
         if (j.optJSONObject("desk") == null) {
-            undo.visibility = View.GONE; clear.visibility = View.GONE; fill = null
-            val s = if (j.optString("at") == "fail") "無法載入零件表：" + j.optString("error") else "載入中…"
+            undo.visibility = View.GONE; clear.visibility = View.GONE; restart.visibility = View.GONE; fill = null
+            if (course?.optBoolean("bad") == true) return act.keepPage(KEY, bar, act.text(BAD, 15f, act.tone("warn")).apply { setPadding(dp(16), dp(16), dp(16), 0) })
+            val s = if (j.optString("at") == "gone") "後端還沒有實驗桌" else if (j.optString("at") == "fail") "無法載入零件表：" + j.optString("error") else "載入中…"
             return act.keepPage(KEY, bar, act.say(KEY, s) { load() })
         }
         val hint = act.text("", 15f, col(R.color.fg))
@@ -143,6 +156,8 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
             addView(hint, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(again)
             addView(busy, LinearLayout.LayoutParams(dp(36), WRAP_CONTENT))
         }
+        val goals = stack().apply { setPadding(dp(16), 0, dp(16), dp(4)) }
+        var ticks = ""
         val tray = LlmMap.Wrap(act, dp(2)).apply { setPadding(dp(12), 0, dp(12), 0) }
         val pic = Picture()
         val desk = HorizontalScrollView(act).apply {
@@ -151,6 +166,8 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
             post { scrollTo(scrolled, 0); setOnScrollChangeListener { _, x, _, _, _ -> scrolled = x } }
         }
         val info = stack().apply { setPadding(dp(16), dp(12), dp(16), dp(24)) }
+        // 一欄時旋鈕在很下面，看不到上面打勾：剛做到的和現在這件在旋鈕旁邊再寫一次
+        val near = stack().apply { setPadding(dp(16), dp(8), dp(16), 0) }
         val two = act.roomW >= 840
         var held: String? = null
         var shape = ""
@@ -161,6 +178,12 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
                 again.visibility = if (d.optBoolean("retry") && !sending) View.VISIBLE else View.GONE
                 busy.visibility = if (sending) View.VISIBLE else View.INVISIBLE
                 for ((b, k) in listOf(undo to "undo", clear to "clear")) { b.isEnabled = d.optBoolean(k); b.alpha = if (b.isEnabled) 1f else .38f }
+                val all = d.optJSONArray("tasks")
+                if (all.toString() != ticks) {
+                    ticks = all.toString(); goals.removeAllViews(); tasks(act, goals, all)
+                    val n = objs(all).count { it.optBoolean("done") }
+                    near.removeAllViews(); tasks(act, near, JSONArray(objs(all).filterIndexed { i, _ -> i == n - 1 || i == n }))
+                }
                 val kinds = objs(d.optJSONArray("tray"))
                 val now = kinds.joinToString("|") { it.optString("kind") + it.optBoolean("held") }
                 if (now != held) {
@@ -176,10 +199,10 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
             }
         }
         fill?.invoke()
-        val body: Array<View> = if (!two) arrayOf(desk, act.narrow(info)) else arrayOf(LinearLayout(act).apply {
+        val body: Array<View> = if (!two) arrayOf(desk, act.narrow(near), act.narrow(info)) else arrayOf(LinearLayout(act).apply {
             addView(desk, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(info, LinearLayout.LayoutParams(dp(280), WRAP_CONTENT))
         })
-        return act.keepPage(KEY, bar, say, tray, *body)
+        return act.keepPage(KEY, bar, goals, say, tray, *body)
     }
 
     /** 一欄時旋鈕和讀數在桌子底下、要捲才看得到：點了零件先在上面寫一句 */
@@ -210,10 +233,13 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
         }
     }
 
-    private fun leave() { j = JSONObject(NativeNook.labDo("close", "", 0.0, 0.0, 0.0)); left() }
+    private fun leave() { val from = course; j = JSONObject(NativeNook.labDo("close", "", 0.0, 0.0, 0.0)); left(from) }
 
     /** 離開了（返回、關掉都走這裡）：Rust 那邊的模型已經放掉，舊的編號畫不出來，再進來要重拿 */
-    private fun left() { dropPart(); fill = null; act.render(); act.syncBack() }
+    private fun left(from: JSONObject?) {
+        dropPart(); fill = null; last = null
+        if (from != null) act.llm.backTo(from.optString("key")) else { act.render(); act.syncBack() }
+    }
     private fun dropPart() { part = null; partOf = "" to ""; partView = null }
 
     /** 桌子底下那塊：選著的零件（旋鈕、讀數、說明、對調、拿掉）或全部的讀數；回的是換新值的 */
@@ -289,12 +315,30 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
         }
     }
 
-    private companion object {
-        const val KEY = "chip-lab"
+    companion object {
+        /** 要做到的幾件事，做到的打勾，還沒輪到的字淡一點（課頁和桌子上同一份） */
+        fun tasks(act: NookActivity, box: LinearLayout, all: JSONArray?) = (0 until (all?.length() ?: 0)).map { all!!.getJSONObject(it) }.let { list ->
+            val now = list.indexOfFirst { !it.optBoolean("done") }
+            list.forEachIndexed { n, t ->
+                val done = t.optBoolean("done")
+                box.addView(LinearLayout(act).apply {
+                    setPadding(0, act.dp(4), 0, act.dp(4)); contentDescription = t.optString("say") + if (done) "，做到了" else "，還沒做到"
+                    val mark = if (done) act.icon(R.drawable.ic_check, act.col(R.color.ok), 18) else View(act).apply {
+                        background = GradientDrawable().apply { cornerRadius = act.dp(4).toFloat(); setStroke(act.dp(1), act.col(R.color.muted)) }
+                    }
+                    addView(mark, LinearLayout.LayoutParams(act.dp(18), act.dp(18)).apply { topMargin = act.dp(2); marginEnd = act.dp(10) })
+                    addView(act.text(t.optString("say"), 15f, act.col(if (now in 0 until n) R.color.muted else R.color.fg)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                })
+            }
+        }
+
+        /** 同電腦版 chip/lab.rs 的 BAD */
+        private const val BAD = "這課的桌子這版 Nook 還擺不出來，更新 Nook 再試"
+        private const val KEY = "chip-lab"
         /** 連續撥旋鈕時停手這麼久才送；後端說太多次了隔這麼久再送（同電腦版 chip/lab.rs） */
-        const val REST_MS = 150L
-        const val BUSY_MS = 1500L
-        const val MIN_W = 640
-        const val PART = 136
+        private const val REST_MS = 150L
+        private const val BUSY_MS = 1500L
+        private const val MIN_W = 640
+        private const val PART = 136
     }
 }

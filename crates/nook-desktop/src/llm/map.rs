@@ -13,9 +13,10 @@ use gpui_kit::{
     canvas, div, prelude::*, rgb, AnyElement, App, Bounds, Context, Div, FontWeight, Pixels,
     SharedString, Window,
 };
-use nook_core::journey::LLM;
+use nook_core::eda::Leaf;
+use nook_core::lab::Course;
 use nook_core::llm::code::Code;
-use nook_core::llm::map::{Bpe, Fetch, Lesson, Make, Map, Tour};
+use nook_core::llm::map::{home, Bpe, Fetch, Lesson, Make, Map, Tour, CHIP};
 
 use crate::chip::journey::Jr;
 use crate::theme::{px, tx, Tokens};
@@ -43,6 +44,8 @@ pub(crate) struct Panel {
     bpe: usize,
     /// 開著的數學課的互動（#1210）
     pub(super) toy: Option<super::math::Toy>,
+    /// 開著的課的「從原理推」
+    derive: crate::chip::Prose,
     /// 全圖、課頁各捲各的：回全圖還在原來的地方
     scroll: gpui_kit::ScrollHandle,
     lesson_scroll: gpui_kit::ScrollHandle,
@@ -122,7 +125,7 @@ impl Root {
     fn map_enter(&mut self, key: String, lab: Option<String>, seen: bool, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         let p = &mut self.llm.map;
-        p.from_chip = false;
+        p.from_chip = home(&key) == CHIP;
         if p.tour.open.as_deref() != Some(key.as_str()) {
             p.bpe = 0;
             p.due.take();
@@ -158,6 +161,11 @@ impl Root {
                 r.llm.jr.more = (p.tour.lesson.as_ref()).map_or(vec![], |l| l.labs.clone());
                 let old = p.toy.take();
                 p.toy = (p.tour.lesson.as_ref()).and_then(|l| super::math::open(old, l));
+                let md = (p.tour.lesson.as_ref()).and_then(|l| l.derivation());
+                if let Some((_, md)) = md {
+                    r.prose_lay(|r| &mut r.llm.map.derive, md, cx);
+                }
+                let p = &mut r.llm.map;
                 if p.tour.place(&mut r.llm.desk) {
                     r.llm.copied = false;
                     r.llm_store();
@@ -172,11 +180,11 @@ impl Root {
         // 沒記成不吵：下次照後端記到的
         self.jr_send(
             Jr::Llm,
-            move |a| a.eda_station(LLM, &at),
-            move |r, n, got, _| {
-                if let Ok(p) = got {
-                    r.llm.jr.study.moved(n, p);
-                }
+            move |a| a.lesson_seen(&at),
+            move |r, n, got, _| match got {
+                Ok(Some(p)) => r.llm.jr.study.moved(n, p),
+                Ok(None) => r.cm_changed(),
+                Err(_) => {}
             },
             cx,
         );
@@ -192,23 +200,48 @@ impl Root {
         )
     }
 
-    /// 回全圖：這課撥過的設計台留著；答過題就再拿一次全圖
-    fn map_close(&mut self, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub(crate) fn map_mark_chip(&mut self) {
+        self.llm.map.from_chip = true;
+    }
+
+    /// 開著的課是從晶片全圖點進來的
+    pub(crate) fn map_chip(&self) -> bool {
+        let p = &self.llm.map;
+        p.from_chip && p.tour.open.is_some() && !p.desk
+    }
+
+    /// 收起開著的課：這課撥過的設計台留著；答過題就再拿一次全圖
+    pub(crate) fn map_leave(&mut self, cx: &mut Context<Self>) {
         let p = &mut self.llm.map;
         p.tour.close(&self.llm.desk);
+        p.from_chip = false;
         self.llm.jr.more.clear();
-        let back = std::mem::take(&mut p.from_chip);
         if p.stale {
             self.map_load(cx);
-        }
-        if back {
-            self.go(crate::Section::Chip, cx);
         }
         cx.notify();
     }
 
-    /// 剛開的這課是從晶片全圖點進來的
-    pub(crate) fn map_from_chip(&mut self) {
+    /// 回全圖：從哪張點進來就回哪張
+    pub(crate) fn map_close(&mut self, cx: &mut Context<Self>) {
+        let back = self.llm.map.from_chip;
+        self.map_leave(cx);
+        if back {
+            self.go(crate::Section::Chip, cx);
+        }
+    }
+
+    /// 從晶片全圖點進來的一課：返回回那裡。`lab` 是「今天再考」的那題
+    pub(crate) fn map_from_chip(
+        &mut self,
+        key: String,
+        lab: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.llm.jr.study.redo(lab.as_slice());
+        let seen = lab.is_none();
+        self.map_enter(key, lab, seen, cx);
         self.llm.map.from_chip = true;
     }
 
@@ -463,7 +496,7 @@ impl Root {
         let title = match l {
             Some(l) => l.name(),
             None => (tour.open.as_ref())
-                .and_then(|k| tour.map.as_ref()?.find(k))
+                .and_then(|k| tour.atlas(self.cm_map())?.find(k))
                 .map_or_else(String::new, |b| b.title),
         };
         let top = (div()
@@ -528,7 +561,7 @@ impl Root {
 
     fn map_lesson_body(&self, l: &Lesson, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let tour = &self.llm.map.tour;
-        let map = tour.map.as_ref();
+        let map = tour.atlas(self.cm_map());
         let name = |k: &String| map.map_or_else(|| k.clone(), |m| m.name(k));
         let needs = (!l.needs.is_empty()).then(|| {
             muted(
@@ -539,7 +572,9 @@ impl Root {
                 t,
             )
         });
-        let step = |n: usize, head: &str, body: Div| {
+        let mut n = 0;
+        let mut step = |head: &str, body: Div| {
+            n += 1;
             (div().flex().flex_col().gap(px(8.)))
                 .child(
                     (div().flex().items_center().gap(px(8.)))
@@ -596,10 +631,24 @@ impl Root {
         });
         let real = l.real.as_ref().map(|x| self.map_real(x, t, cx));
         let build = self.map_build(l, t, cx);
+        let derive = l.derivation().map(|(title, _)| {
+            let body = self.llm.map.derive.view("llm-lesson-derive", t, cx);
+            (div()
+                .flex()
+                .flex_col()
+                .max_w(px(crate::chip::WIDE))
+                .text_size(tx(14.)))
+            .children(
+                (!title.is_empty()).then(|| div().font_weight(FontWeight::MEDIUM).child(title)),
+            )
+            .when(body.is_none(), |d| d.child(muted("排版中…", t)))
+            .children(body.into_iter().flatten())
+        });
         let read = self.jr_read(&l.read, t, cx);
         let credits = (!l.credits.is_empty())
             .then(|| self.map_credits(&l.credits, "llm-lesson-credit", t, cx));
-        let (prev, next) = tour.near();
+        let (prev, next) = tour.near(map);
+        let chip = home(&l.key) == CHIP;
         let nav =
             |id: &'static str, n: Option<nook_core::llm::map::Near>, word: &str, primary: bool| {
                 n.map(|n| {
@@ -607,7 +656,11 @@ impl Root {
                     let b = Button::new(id)
                         .small()
                         .label(format!("{word}：{}", n.title))
-                        .on_click(cx.listener(move |r, _, _, cx| r.map_open(key.clone(), cx)));
+                        .on_click(cx.listener(move |r, _, _, cx| match chip {
+                            // 晶片全圖的下一課可能是範例、Wiki
+                            true => r.cm_open(key.clone(), cx),
+                            false => r.map_open(key.clone(), cx),
+                        }));
                     if primary {
                         b.primary()
                     } else {
@@ -622,7 +675,6 @@ impl Root {
         (div().flex().flex_col().gap(px(24.)))
             .children(needs)
             .child(step(
-                1,
                 "問題",
                 para(if l.problem.is_empty() {
                     "（這課的問題還沒寫）"
@@ -630,9 +682,10 @@ impl Root {
                     &l.problem
                 }),
             ))
-            .child(step(2, "自己做", build))
-            .children(real.map(|r| step(3, "真的工具", r)))
-            .children((!l.keep.is_empty()).then(|| step(4, "留下的", para(&l.keep))))
+            .child(step("自己做", build))
+            .children(derive.map(|d| step(Leaf::Derive.name(), d)))
+            .children(real.map(|r| step(l.real_name(), r)))
+            .children((!l.keep.is_empty()).then(|| step("留下的", para(&l.keep))))
             .children(labs)
             .children(terms)
             .children(read)
@@ -696,6 +749,28 @@ impl Root {
                 None => col,
             },
             Make::Math(_) => col.child(self.toy_view(b, t, cx)),
+            Make::Bench => {
+                let done = self.lab_done(&l.key);
+                let tasks = (b.tasks().into_iter().enumerate())
+                    .map(|(i, s)| (s.to_owned(), done.get(i) == Some(&true)));
+                let c = Course {
+                    key: l.key.clone(),
+                    title: l.title.clone(),
+                    params: b.params.clone(),
+                };
+                col.child(self.toy_view(b, t, cx))
+                    .child(crate::chip::tasks_view(tasks, t))
+                    .child(
+                        div().flex().child(
+                            Button::new("llm-lesson-bench")
+                                .small()
+                                .label("打開實驗桌")
+                                .on_click(
+                                    cx.listener(move |r, _, _, cx| r.lab_lesson(c.clone(), cx)),
+                                ),
+                        ),
+                    )
+            }
             Make::Attn => col
                 .child(muted(
                     "先看設計台現在這個模型：每多看一個字，KV 快取就多存一份",

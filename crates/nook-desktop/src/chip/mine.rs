@@ -26,7 +26,7 @@ const CODE_MIN_W: f32 = 420.;
 
 #[derive(Default)]
 pub(super) struct Panel {
-    on: bool,
+    pub(super) on: bool,
     m: Mine,
     boxes: Option<Boxes>,
     /// 從這裡打開的波形、電路圖、版圖：關掉回這頁，也不把內容給 Natasha

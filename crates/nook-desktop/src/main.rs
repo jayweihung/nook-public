@@ -870,6 +870,28 @@ impl Root {
         }
     }
 
+    /// 側欄亮的、標題寫的：晶片全圖點進來的課跟 LLM 的課同一種頁，但他人在「晶片」
+    fn face(&self) -> Section {
+        match self.page() {
+            Section::Llm if self.map_chip() => Section::Chip,
+            s => s,
+        }
+    }
+
+    /// 他自己按的換頁（側欄、快捷鍵、選單、Cmd K）。開著一課晶片的：從別頁按「晶片」回那課，
+    /// 已經在那課就回全圖；按「LLM」是 LLM 自己的全圖
+    pub(crate) fn visit(&mut self, s: Section, cx: &mut Context<Self>) {
+        if self.map_chip() {
+            match s {
+                Section::Chip if self.section != Section::Llm => return self.go(Section::Llm, cx),
+                Section::Chip => return self.map_close(cx),
+                Section::Llm => self.map_leave(cx),
+                _ => {}
+            }
+        }
+        self.go(s, cx);
+    }
+
     /// 背景拿的東西回來時，還是不是送出時那把金鑰（中間登出、換金鑰就丟掉）
     pub(crate) fn same_api(&self, a: &Arc<Client>) -> bool {
         self.api.as_ref().is_some_and(|x| Arc::ptr_eq(x, a))
@@ -2169,7 +2191,7 @@ impl Root {
     fn sidebar(&self, t: &Tokens, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let row = |s: Section, cx: &mut Context<Self>| {
             // 放大 Natasha 時亮的是底下那頁
-            let on = s == self.page();
+            let on = s == self.face();
             // 後面的記號：沒看過的幾則、有新版。要注意的（新報告、Reddit 擋了）才用警告色
             let mark = match s {
                 Section::Hot => self.hot_badge().map(|(n, alert)| {
@@ -2198,7 +2220,7 @@ impl Root {
                         d.hover(|d| d.bg(rgb(t.hover)).text_color(rgb(t.fg)))
                     }
                 })
-                .on_click(cx.listener(move |r, _, _, cx| r.go(s, cx)))
+                .on_click(cx.listener(move |r, _, _, cx| r.visit(s, cx)))
                 .when(compact, |d| {
                     let tip: SharedString = match mark {
                         Some((n, _)) if n > 0 => format!("{}（{n} 則沒看過）", s.title()).into(),
@@ -2735,7 +2757,7 @@ impl Render for Root {
                             div()
                                 .text_size(tx(22.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.section.title()),
+                                .child(self.face().title()),
                         )
                         .when_some(
                             self.hot.as_ref().filter(|_| in_hot && self.api.is_some()),
@@ -2943,8 +2965,8 @@ impl Render for Root {
             .on_action(cx.listener(|r, _: &ShowWiki, _, cx| r.go(Section::Wiki, cx)))
             .on_action(cx.listener(|r, _: &ShowHot, _, cx| r.go(Section::Hot, cx)))
             .on_action(cx.listener(|r, _: &ShowClassroom, _, cx| r.go(Section::Classroom, cx)))
-            .on_action(cx.listener(|r, _: &ShowChip, _, cx| r.go(Section::Chip, cx)))
-            .on_action(cx.listener(|r, _: &ShowLlm, _, cx| r.go(Section::Llm, cx)))
+            .on_action(cx.listener(|r, _: &ShowChip, _, cx| r.visit(Section::Chip, cx)))
+            .on_action(cx.listener(|r, _: &ShowLlm, _, cx| r.visit(Section::Llm, cx)))
             .on_action(cx.listener(|r, _: &ShowSettings, _, cx| r.go(Section::Settings, cx)))
             .on_action(cx.listener(|r, _: &ZoomIn, w, cx| r.set_look(|l| l.zoom_by(1), w, cx)))
             .on_action(cx.listener(|r, _: &ZoomOut, w, cx| r.set_look(|l| l.zoom_by(-1), w, cx)))

@@ -434,11 +434,15 @@ pub fn starters(topic: Option<&str>, doing: Doing) -> &'static [&'static str] {
             "從我讀過的內容考我三題",
         ],
         // LLM 頁的課、程式題、設計台、學習路都是這一串
-        _ if topic.is_some_and(|t| t.strip_prefix("chip:") == Some(crate::journey::LLM)) => &[
-            "這裡在講什麼？",
-            "用數字算一個例子給我看",
-            "給我一點提示，先不要說答案",
-        ],
+        _ if (topic.and_then(|t| t.strip_prefix("chip:")))
+            .is_some_and(|k| k == crate::journey::LLM || k == crate::llm::map::CHIP) =>
+        {
+            &[
+                "這裡在講什麼？",
+                "用數字算一個例子給我看",
+                "給我一點提示，先不要說答案",
+            ]
+        }
         Some("chip") => match doing {
             Doing::Look => &[
                 "這個設計在做什麼？",

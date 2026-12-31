@@ -6,7 +6,7 @@ use std::time::Duration;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::Div;
 use nook_core::api::ApiError;
-use nook_core::lab::{Knob, Lab, Pick, Tool};
+use nook_core::lab::{Course, Knob, Lab, Pick, Shelf, Tool};
 use nook_core::llm::map::Fetch;
 use nook_draw::lab as dl;
 use nook_draw::parts::Look;
@@ -34,6 +34,8 @@ pub(super) struct Panel {
     /// 開著這一頁（開著檔時先看檔，關了檔回來還在）
     pub(super) on: bool,
     lab: Option<Lab>,
+    /// 課的桌子和他自己的換著放
+    shelf: Shelf,
     /// 零件表
     table: Fetch,
     /// 送出去第幾次；晚回來的不要
@@ -54,6 +56,33 @@ struct Bar {
     _sub: gpui_kit::Subscription,
 }
 
+/// 課的零件這版還不認得（同手機版 Lab.kt）
+const BAD: &str = "這課的桌子這版 Nook 還擺不出來，更新 Nook 再試";
+
+/// 要做到的幾件事，做到的打勾，還沒輪到的字淡一點（課頁和桌子上同一份）
+pub(crate) fn tasks_view(all: impl Iterator<Item = (String, bool)>, t: &Tokens) -> Div {
+    let mut open = 0;
+    (div().flex().flex_col().gap(px(4.))).children(all.map(|(say, done)| {
+        open += usize::from(!done);
+        let ink = if open > 1 { t.muted } else { t.fg };
+        (div()
+            .flex()
+            .gap(px(8.))
+            .text_size(tx(14.))
+            .text_color(rgb(ink)))
+        .child(
+            (div().flex_none().size(px(20.)).flex().items_center())
+                .children(
+                    done.then(|| Icon::new(Lucide::Check).size(px(16.)).text_color(rgb(t.ok))),
+                )
+                .children((!done).then(|| {
+                    (div().size(px(14.)).rounded(px(3.)).border_1()).border_color(rgb(t.muted))
+                })),
+        )
+        .child(div().flex_1().min_w_0().child(say))
+    }))
+}
+
 fn slot(r: &mut Root) -> &mut Option<Spin> {
     &mut r.chip.lab.spin
 }
@@ -63,10 +92,16 @@ impl Root {
         self.chip.lab.on && self.chip.cur.is_none() && !self.mychip_on()
     }
 
+    /// 從課來的：問 Natasha 算那一課的
+    pub(crate) fn lab_at(&self) -> Option<nook_core::natasha::ChipAt> {
+        self.chip.lab.shelf.at()
+    }
+
     /// 給 Natasha：桌上有什麼、量到多少
     pub(crate) fn lab_seen(&self) -> Vec<String> {
         let l = &self.chip.lab;
-        let mut v = l.lab.as_ref().map(Lab::seen).unwrap_or_default();
+        let mut v: Vec<_> = l.shelf.seen().into_iter().collect();
+        v.extend(l.lab.as_ref().map(Lab::seen).unwrap_or_default());
         let why = (l.lab.as_ref()).and_then(|b| b.fault.as_ref().map(|f| f.message.clone()));
         v.extend(
             why.or_else(|| l.note.clone())
@@ -115,7 +150,7 @@ impl Root {
                 let l = &mut r.chip.lab;
                 l.table = match got {
                     Ok(t) => {
-                        l.lab = Some(Lab::first(t));
+                        l.shelf.loaded(&mut l.lab, t);
                         Fetch::Done
                     }
                     Err(ApiError::Http(404)) => Fetch::Gone,
@@ -131,10 +166,44 @@ impl Root {
     }
 
     fn lab_open(&mut self, cx: &mut Context<Self>) {
-        self.chip.lab.on = true;
+        let l = &mut self.chip.lab;
+        l.shelf.leave(&mut l.lab);
+        l.on = true;
         self.chip.jr.open = false;
         self.lab_send(0, cx);
         cx.notify();
+    }
+
+    /// 課頁按「打開實驗桌」：這課擺好的那張蓋在最上面，他自己的桌子收著
+    pub(crate) fn lab_lesson(&mut self, c: Course, cx: &mut Context<Self>) {
+        let p = &mut self.chip;
+        p.lab.shelf.open(&mut p.lab.lab, c);
+        (p.lab.on, p.lab.bars, p.lab.note) = (true, None, None);
+        (p.cur, p.drag, p.own, p.mine.on, p.jr.open) = (None, None, false, false, false);
+        self.go(crate::Section::Chip, cx);
+        self.lab_send(0, cx);
+    }
+
+    /// 返回：從課來的回那課，桌上換回他自己的
+    fn lab_leave(&mut self, cx: &mut Context<Self>) {
+        let l = &mut self.chip.lab;
+        l.on = false;
+        let from = l.shelf.course.as_ref().map(|c| c.key.clone());
+        l.shelf.leave(&mut l.lab);
+        (l.bars, l.note) = (None, None);
+        if let Some(key) = from {
+            self.go(crate::Section::Llm, cx);
+            if self.map_open_key().as_ref() != Some(&key) {
+                self.map_back(key, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 課頁上的任務做到了哪幾件
+    pub(crate) fn lab_done(&self, key: &str) -> Vec<bool> {
+        let l = &self.chip.lab;
+        l.shelf.done(l.lab.as_ref(), key)
     }
 
     /// 全圖上的入口：一行說明、一個鈕
@@ -299,6 +368,7 @@ impl Root {
 
     pub(super) fn lab_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let l = &self.chip.lab;
+        let course = l.shelf.course.as_ref();
         let small = |s: String, c: u32| div().text_size(tx(13.)).text_color(rgb(c)).child(s);
         let bar = (div()
             .flex()
@@ -312,19 +382,18 @@ impl Root {
                 .small()
                 .icon(Lucide::ArrowLeft)
                 .label("返回")
-                .on_click(cx.listener(|r, _, _, cx| {
-                    r.chip.lab.on = false;
-                    cx.notify();
-                })),
+                .on_click(cx.listener(|r, _, _, cx| r.lab_leave(cx))),
         )
         .child(
             (div().flex_1().min_w_0().text_size(tx(15.)))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child("實驗桌"),
+                .child(course.map_or("實驗桌".into(), |c| format!("實驗桌：{}", c.title))),
         );
         let page = |bar: Div| (div().size_full().flex().flex_col().gap(px(10.))).child(bar);
         let Some(b) = &l.lab else {
             let body = match &l.table {
+                _ if l.shelf.bad => small(BAD.into(), t.warn).into_any_element(),
+                Fetch::Gone => small("後端還沒有實驗桌".into(), t.warn).into_any_element(),
                 Fetch::Fail(e) => (div().flex().flex_wrap().items_center().gap(px(12.)))
                     .child(small(format!("零件表讀不到：{e}"), t.warn))
                     .child(late::retry(KEY, cx, Self::lab_load))
@@ -344,6 +413,18 @@ impl Root {
                     .disabled(!b.can_undo())
                     .on_click(cx.listener(|r, _, _, cx| r.lab_undo(cx))),
             )
+            .children(course.map(|_| {
+                Button::new("lab-restart")
+                    .ghost()
+                    .small()
+                    .label("回到這課的起點")
+                    .on_click(cx.listener(|r, _, _, cx| {
+                        let l = &mut r.chip.lab;
+                        l.shelf.again(&mut l.lab);
+                        l.bars = None;
+                        r.lab_send(0, cx);
+                    }))
+            }))
             .child(
                 Button::new("lab-clear")
                     .ghost()
@@ -400,7 +481,9 @@ impl Root {
                 false => info.h(px(INFO_H)),
             });
         let held = l.spin.as_ref().is_some_and(Spin::held);
+        let tasks = b.tasks.iter().map(|x| (x.say.clone(), x.done));
         spin::follow(page(bar), held, slot, cx)
+            .children((!b.tasks.is_empty()).then(|| tasks_view(tasks, t).flex_none()))
             .child(line)
             .child(tray)
             .child(body)

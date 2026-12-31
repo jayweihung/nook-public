@@ -222,12 +222,16 @@ pub(crate) fn llm_redo(labs: &[String]) {
     lock(&LLM_STATE).study.redo(labs);
 }
 
-/// 後端記下 LLM 那條看到 `key` 這課（連網，全圖開一課時），下次從這接；沒記成不吵
+/// 後端記下看到 `key` 這課（連網，全圖開一課時），下次從這接；沒記成不吵
 pub(crate) fn llm_mark(key: &str) {
     let _ = send(
         LLM,
-        |a| a.eda_station(LLM, key),
-        |g, n, p| g.study.moved(n, p),
+        |a| a.lesson_seen(key),
+        |g, n, p| {
+            if let Some(p) = p {
+                g.study.moved(n, p)
+            }
+        },
         api_err,
     );
 }
@@ -570,6 +574,8 @@ pub fn answer(ex: &str, lab: &str, pick: i32, fill: Option<&str>) -> Value {
         g.tries += 1;
         (ex, l, g.tries)
     };
+    let home = (line == LLM).then(|| crate::llm_map::lab_home(&lab.id));
+    let ex = home.flatten().map_or(ex, Into::into);
     let mut right = None;
     let mut v = send(
         line,

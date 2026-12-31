@@ -682,6 +682,12 @@ pub struct DeriveSource {
 }
 
 impl Derive {
+    /// 標題和整頁的 [`Derive::page`]；沒寫是 None
+    pub fn sheet(&self) -> Option<(String, String)> {
+        let some = !self.md.trim().is_empty();
+        some.then(|| (self.title.trim().to_owned(), self.page()))
+    }
+
     /// 整頁的 markdown（還沒 [`crate::wiki::prepare`]）：推導、再往下的 Wiki、來源。
     /// Wiki 的連結是 `wiki:頁#節`，用 [`Deep::of_link`] 拆
     pub fn page(&self) -> String {
@@ -1704,9 +1710,7 @@ impl Example {
     /// 這一課的這一頁：標題和整頁的 markdown；沒寫的是 None
     pub fn leaf(&self, leaf: Leaf) -> Option<(String, String)> {
         match leaf {
-            Leaf::Derive => (self.derive.as_ref())
-                .filter(|d| !d.md.trim().is_empty())
-                .map(|d| (d.title.clone(), d.page())),
+            Leaf::Derive => self.derive.as_ref()?.sheet(),
             Leaf::Hookup => {
                 let parts: Vec<_> = (self.hookup.iter())
                     .filter(|h| !h.text.trim().is_empty())

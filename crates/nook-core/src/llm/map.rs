@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use super::Desk;
 use crate::api::{lenient, lenient_one, ApiError, Client, Result};
-use crate::eda::web_link;
-use crate::journey::{Lab, Read, LLM};
+use crate::eda::{web_link, Derive};
+use crate::journey::{Lab, Progress, Read, LLM};
 use crate::links::safe_id;
 
 /// 全圖：我的模型到哪、五個主題的軌、下一課、今天再考
@@ -155,7 +155,16 @@ pub enum Go {
 }
 
 /// 晶片全圖在後端的範例 id
-const CHIP: &str = "chip";
+pub const CHIP: &str = "chip";
+
+/// 這課在哪個範例底下：課文、題目、記到哪都從那裡拿。晶片課的 key 一定是 `chip-` 開頭（後端存課時擋別的）
+pub fn home(key: &str) -> &'static str {
+    if key.starts_with("chip-") {
+        CHIP
+    } else {
+        LLM
+    }
+}
 
 impl Go {
     /// 這版還不會開的是 None：畫成淡的、點不進去
@@ -251,6 +260,9 @@ pub struct Lesson {
     /// 第二步：自己做
     #[serde(default, deserialize_with = "or_default")]
     pub build: Build,
+    /// 晶片課的「從原理推」：跟範例的同一種（[`Derive`]）
+    #[serde(default, deserialize_with = "lenient_one")]
+    pub derive: Option<Derive>,
     /// 第三步：同一件事在真模型上的數字
     #[serde(default, deserialize_with = "lenient_one")]
     pub real: Option<Real>,
@@ -277,6 +289,19 @@ impl Lesson {
         } else {
             self.title.clone()
         }
+    }
+
+    /// 第三步的名字：LLM 是真的工具上的數字，晶片課是買得到的零件、量得到的數字
+    pub fn real_name(&self) -> &'static str {
+        match home(&self.key) == CHIP {
+            true => "真的零件",
+            false => "真的工具",
+        }
+    }
+
+    /// 「從原理推」的標題和整頁的字；沒寫是 None
+    pub fn derivation(&self) -> Option<(String, String)> {
+        self.derive.as_ref()?.sheet()
     }
 }
 
@@ -308,6 +333,8 @@ pub enum Make {
     Bpe,
     /// 注意力：先畫說明，接設計台推論那組
     Attn,
+    /// 擺好的實驗桌和要量到的讀數（#1452，[`crate::lab::Shelf`]）
+    Bench,
     /// 數學課拉的、按的（#1210）：哪一種。圖和算式在 `nook_draw::math`
     Math(&'static str),
 }
@@ -357,6 +384,7 @@ impl<'de> Deserialize<'de> for Make {
             "desk" => Make::Desk,
             "bpe" => Make::Bpe,
             "attn" => Make::Attn,
+            "bench" => Make::Bench,
             k => (MATH.iter().find(|m| **m == k)).map_or(Make::None, |m| Make::Math(m)),
         })
     }
@@ -368,7 +396,7 @@ pub struct Build {
     pub kind: Make,
     #[serde(deserialize_with = "text")]
     pub say: String,
-    /// desk：設計台匯出的 nook-llm 設定；bpe：{text, merges}
+    /// desk：設計台匯出的 nook-llm 設定；bpe：{text, merges}；bench：桌上擺什麼、任務
     pub params: Value,
     /// 擺好之後看設計台哪一塊：params、flops、kv（沒寫：desk 看 params、attn 看 kv）
     #[serde(deserialize_with = "text")]
@@ -392,6 +420,13 @@ impl Build {
 
     pub fn steps(&self) -> Vec<&str> {
         self.lines("steps")
+    }
+
+    /// 實驗桌的課要做到的幾件事
+    pub fn tasks(&self) -> Vec<&str> {
+        (self.params.get("tasks").and_then(Value::as_array)).map_or(vec![], |a| {
+            a.iter().filter_map(|t| t.get("say")?.as_str()).collect()
+        })
     }
 
     /// 每行式子切成一段一段的（字、是不是下標）
@@ -981,6 +1016,13 @@ fn toys_path(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join("llm").join("math.json")
 }
 
+fn atlas_name(key: &str) -> &'static str {
+    match home(key) {
+        CHIP => "晶片全圖",
+        _ => " LLM 全圖",
+    }
+}
+
 /// 拿的狀態：還沒問、在拿、後端沒有、拿不到、拿到了
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Fetch {
@@ -1115,13 +1157,27 @@ impl Tour {
         }
     }
 
+    /// 開著的課在哪張全圖上：晶片課看晶片那張（`chip`），其他看這張
+    pub fn atlas<'a>(&'a self, chip: Option<&'a Map>) -> Option<&'a Map> {
+        match self.open.as_deref().map(home) {
+            Some(CHIP) => chip,
+            _ => self.map.as_ref(),
+        }
+    }
+
+    /// 這題是開著的課的：在哪個範例底下（送答案用）
+    pub fn lab_home(&self, lab: &str) -> Option<&'static str> {
+        let l = self.lesson.as_ref()?;
+        l.labs.iter().any(|x| x.id == lab).then(|| home(&l.key))
+    }
+
     /// 上一課、下一課：後端給的；那課在全圖上還沒準備好就往前（往後）找準備好的。後端沒給照全圖那條軌
-    pub fn near(&self) -> (Option<Near>, Option<Near>) {
+    /// `map` 是 [`Tour::atlas`]
+    pub fn near(&self, map: Option<&Map>) -> (Option<Near>, Option<Near>) {
         let Some(key) = self.open.as_deref() else {
             return (None, None);
         };
         let l = self.lesson.as_ref().filter(|l| l.key == key);
-        let map = self.map.as_ref();
         let pick = |want: Option<&String>, back: bool| -> Option<Near> {
             // 後端說的那課不在全圖上：信後端
             if let Some(w) = want.filter(|w| !w.is_empty()) {
@@ -1172,7 +1228,7 @@ impl Tour {
         let Some(l) = self.lesson.as_ref().filter(|_| self.open.is_some()) else {
             return self.map.as_ref().map(Map::seen);
         };
-        let mut say = vec![format!("LLM 全圖的一課：{}", l.name())];
+        let mut say = vec![format!("{}的一課：{}", atlas_name(&l.key).trim(), l.name())];
         let mut put = |k: &str, v: &str| {
             if !v.is_empty() {
                 say.push(format!("{k}：{}", v.chars().take(90).collect::<String>()));
@@ -1188,7 +1244,8 @@ impl Tour {
     pub fn ask(&self) -> Option<String> {
         let l = self.lesson.as_ref()?;
         Some(format!(
-            "我們來上 LLM 全圖的「{}」。先用一個比方講這課的問題，再考我一題，一次問一題",
+            "我們來上{}的「{}」。先用一個比方講這課的問題，再考我一題，一次問一題",
+            atlas_name(&l.key),
             l.name()
         ))
     }
@@ -1235,6 +1292,13 @@ impl Client {
         }
     }
 
+    /// 記下看到這課，下次從這接。晶片課記在晶片全圖那邊，不是學習路的進度：回 None
+    pub fn lesson_seen(&self, key: &str) -> Result<Option<Progress>> {
+        let ex = home(key);
+        let p = self.eda_station(ex, key)?;
+        Ok((ex == LLM).then_some(p))
+    }
+
     /// 一課的內容；後端沒有這課（還沒準備好）是 None
     pub fn llm_lesson(&self, key: &str) -> Result<Option<Lesson>> {
         safe_id(key)?;
@@ -1244,7 +1308,7 @@ impl Client {
             #[serde(deserialize_with = "lenient_one")]
             lesson: Option<Lesson>,
         }
-        let path = format!("/api/v1/eda/examples/{LLM}");
+        let path = format!("/api/v1/eda/examples/{}", home(key));
         let q = [("panel", "lesson".into()), ("lesson", key.to_owned())];
         match self.get_json::<Got>(&path, &q) {
             Ok(g) => Ok(g.lesson),
@@ -1593,39 +1657,89 @@ mod tests {
         t
     }
 
+    fn near(t: Tour) -> (Option<Near>, Option<Near>) {
+        t.near(t.atlas(None))
+    }
+
+    // mutation：晶片課查 LLM 那張、題目送到 llm-from-scratch → 名字變 key、答案送錯地方
+    #[test]
+    fn 晶片課看晶片那張全圖() {
+        assert_eq!((home("chip-power-01"), home("math-02")), (CHIP, LLM));
+        let chip: Map = serde_json::from_value(chip_sample_json()).unwrap();
+        let mut t = tour("chip-power-01", None, Some("rc-charge"));
+        t.lesson.as_mut().unwrap().labs = vec![lab("p1")];
+        assert!(t.atlas(None).is_none(), "晶片那張還沒拿到，不拿 LLM 的充數");
+        let (_, n) = t.near(t.atlas(Some(&chip)));
+        assert_eq!(n.unwrap().title, chip.find("rc-charge").unwrap().title);
+        assert_eq!((t.lab_home("p1"), t.lab_home("p2")), (Some(CHIP), None));
+        assert!(t.ask().unwrap().starts_with("我們來上晶片全圖的「"));
+        assert!(t.seen().unwrap()[0].starts_with("晶片全圖的一課："));
+        let t = tour("math-4", None, None);
+        assert!(t.atlas(Some(&chip)) == t.map.as_ref());
+        assert!(t.ask().unwrap().starts_with("我們來上 LLM 全圖的「"));
+    }
+
+    // mutation：不看 md 是不是空的 → 沒寫推導的課多一段空的「從原理推」
+    #[test]
+    fn 課的從原理推跟範例同一種() {
+        let l = |v: Value| -> Lesson { serde_json::from_value(v).unwrap() };
+        let x = l(
+            json!({"key": "chip-resistor-01", "derive": {"title": " 歐姆定律 ", "from": "電荷守恆",
+            "md": "$$I = nqvA$$", "sources": [{"title": "Kuphaldt", "page": "第 2 章", "license": "CC BY 4.0"}]}}),
+        );
+        let (title, md) = x.derivation().unwrap();
+        assert_eq!((title.as_str(), x.real_name()), ("歐姆定律", "真的零件"));
+        assert!(
+            md.starts_with("$$I = nqvA$$") && md.contains("Kuphaldt，第 2 章，CC BY 4.0"),
+            "{md}"
+        );
+        for d in [
+            json!(null),
+            json!({"title": "空的", "md": "  "}),
+            json!("壞的"),
+        ] {
+            let x = l(json!({"key": "math-1", "derive": d}));
+            assert_eq!((x.derivation(), x.real_name()), (None, "真的工具"));
+        }
+    }
+
+    fn lab(id: &str) -> Lab {
+        serde_json::from_value(json!({"id": id, "q": "?"})).unwrap()
+    }
+
     #[test]
     fn 上一課下一課跳過沒準備好的() {
         // 後端給的就照後端
-        let (p, n) = tour("text-2", Some("tokens"), Some("next")).near();
+        let (p, n) = near(tour("text-2", Some("tokens"), Some("next")));
         assert_eq!(
             (p.unwrap().key, n.unwrap().key),
             ("tokens".into(), "next".into())
         );
         // 後端給的下一課在全圖上還沒準備好：往後找準備好的（gpt-embed、gpt-norm 都還沒好）
-        let (_, n) = tour("attention", None, Some("attn-2")).near();
+        let (_, n) = near(tour("attention", None, Some("attn-2")));
         assert_eq!(
             n.unwrap().key,
             "stack",
             "attn-2、gpt-embed、gpt-norm 都還沒好，跨到 stack"
         );
-        let (p, _) = tour("stack", Some("gpt-norm"), None).near();
+        let (p, _) = near(tour("stack", Some("gpt-norm"), None));
         assert_eq!(p.unwrap().key, "attention");
         // 後端沒給：照全圖那條軌（不跨到別條軌）
-        let (p, n) = tour("tokens", None, None).near();
+        let (p, n) = near(tour("tokens", None, None));
         assert_eq!((p, n.unwrap().key), (None, "text-2".into()));
-        let (p, n) = tour("math-4", None, None).near();
+        let (p, n) = near(tour("math-4", None, None));
         assert_eq!(
             (p.unwrap().key, n),
             ("math-3".into(), None),
             "math-5 還沒好，也不跳到程式設計"
         );
         // 後端給的在下一站：照後端跨過去，回來也一樣
-        let (_, n) = tour("stack", None, Some("spec")).near();
+        let (_, n) = near(tour("stack", None, Some("spec")));
         assert_eq!(n.unwrap().title, "定規格");
-        let (p, _) = tour("spec", Some("stack"), None).near();
+        let (p, _) = near(tour("spec", Some("stack"), None));
         assert_eq!(p.unwrap().key, "stack");
         // 後端給的不在全圖上：信後端
-        let (_, n) = tour("math-4", None, Some("math-9")).near();
+        let (_, n) = near(tour("math-4", None, Some("math-9")));
         assert_eq!(n.unwrap().key, "math-9");
     }
 

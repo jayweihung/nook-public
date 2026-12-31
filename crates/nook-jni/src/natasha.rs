@@ -448,6 +448,15 @@ pub(crate) fn seeing_of(here: &Value, full: bool) -> Seeing {
                     out.visible = if full { say } else { vec![] };
                 }
             }
+            // 課的實驗桌：算那一課的（我的晶片蓋在上面時不算）
+            if out.chip.is_none() && crate::mychip::seen().is_none() {
+                if let Some(at) = crate::lab::at() {
+                    out.chip = Some(at);
+                    if full {
+                        out.visible = crate::lab::seen().unwrap_or_default();
+                    }
+                }
+            }
             if out.chip.is_none() {
                 out.screen = "natasha";
                 // 開著我的晶片（只說跑到哪，不帶他寫的字）、實驗桌是那一頁的，不然是晶片全圖（同電腦版）；
@@ -531,7 +540,10 @@ fn label(t: Option<&str>) -> String {
     natasha::topic_label(t, |kind, key| match kind {
         "chip" => crate::chip::title_of(key).or_else(|| {
             use nook_core::journey::{name, EXAMPLE, LLM};
-            [EXAMPLE, LLM].contains(&key).then(|| name(key).into())
+            use nook_core::llm::map::CHIP;
+            [EXAMPLE, LLM, CHIP]
+                .contains(&key)
+                .then(|| name(key).into())
         }),
         "wiki" => crate::wiki::title_of(key),
         "book" => crate::book_title_of(key),

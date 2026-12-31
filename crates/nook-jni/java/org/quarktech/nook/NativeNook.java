@@ -431,10 +431,10 @@ public final class NativeNook {
     public static native String labLoad();
     /** 把桌上的送去算（會連網）。回的同 labView；太多次是 {"busy":true}，等一下再叫 */
     public static native String labRun();
-    /** 實驗桌現在的樣子（不連網）：{at（同 map_at，gone 是後端還沒有）,error,on（開著）,desk（零件表還沒拿到是 null）:{rev（變了才要 labRun）,hint,warn,retry,undo,clear,
+    /** 實驗桌現在的樣子（不連網）：{at（同 map_at，gone 是後端還沒有）,error,on（開著）,course（從課來的，自己的桌子是 null）:{key,title,bad（這版擺不出來）},desk（零件表還沒拿到是 null）:{rev（變了才要 labRun）,tasks:[{say,done}],hint,warn,retry,undo,clear,
      *  tray:[{kind,title,held}],info:{id,title,knobs（同 mapView 的 math.parts，滑桿多 fine：兩邊有 −＋）,lines:[{label,value,tone}],warns:[],about,swap,remove}}} */
     public static native String labView();
-    /** 動桌子（不連網）：open、close、back（先放下手上的）、take（拿 key 那種零件）、tap（點在 w 寬的圖上，dp）、set（撥 key 到第 x 格）、swap、remove、undo、clear。回的同 labView */
+    /** 動桌子（不連網）：open、lesson（開著的課擺好的那張）、again（回到這課的起點）、close、back（先放下手上的）、take（拿 key 那種零件）、tap（點在 w 寬的圖上，dp）、set（撥 key 到第 x 格）、swap、remove、undo、clear。回的同 labView */
     public static native String labDo(String what, String key, double w, double x, double y);
     /** 整張桌子（PNG，w 是 dp，高照圖）；沒有是 null。不要在 UI 執行緒叫 */
     public static native byte[] labPng(double w, double dpr);
@@ -456,19 +456,21 @@ public final class NativeNook {
     public static native byte[] minePng(String kind, double w, double dpr);
     /** LLM 全圖現在的樣子（不連網）：{map_at（idle、wait、gone 是後端沒有全圖、fail、done）,map_error,
      *  map:{title,one,progress,head,next,now,again,due:[{lab,lesson,label}],rails:[{key,title,one,progress,steps:[{key,title,one,ready,count,needs,
-     *  lessons:[{key,title,done,ready,now}]}]}],credits:[{line,url}]},open（開著的課 key）,title,lesson_at,lesson_error,stale（回全圖要再拿一次）,ask,
-     *  lesson:{key,no,title,needs,problem,build:{kind（desk、bpe、attn、math、none）,say,look（同 journeyView 的 st.look）,bpe:{text,at,last,line,words:[[{t,new}]]},
+     *  lessons:[{key,title,done,ready,now}]}]}],credits:[{line,url}]},open（開著的課 key）,title,lesson_at,lesson_error,stale（回全圖要再拿一次）,ask,chip（這課在晶片全圖上）,leaf（停在「從原理推」那頁）,
+     *  lesson:{key,no,title,needs,problem,build:{kind（desk、bpe、attn、math、bench 是實驗桌、none）,tasks（bench 才有）:[{say,done}],say,look（同 journeyView 的 st.look）,bpe:{text,at,last,line,words:[[{t,new}]]},
      *  math:{guess,steps:[說明],formula:[[[字,是不是下標]…]一行一個],parts（App 還不會畫這種是 null）:[{knobs:[{t:slide,key,label,lo,step,last,at,text}、{t:pick,key,label,options,at}、{t:press,key,label}],
      *  lines:[{label,value,tone（plain、good、bad）}]}]}},
-     *  real:{title,cols,rows,note,link},keep,labs（同 journeyView 的 st.labs，用 journeyAnswer("llm-from-scratch", …) 答）,terms:[{term,one}],read:[{slug,title}],credits,prev:{key,title},next:{key,title}}} */
+     *  derive（「從原理推」的標題，沒寫是 null；整頁用 mapLeaf 拿）,real:{name（這一步的名字）,title,cols,rows,note,link},keep,labs（同 journeyView 的 st.labs，用 journeyAnswer("llm-from-scratch", …) 答）,terms:[{term,one}],read:[{slug,title}],credits,prev:{key,title},next:{key,title}}} */
     public static native String mapView();
     /** 拿 mapDo("open") 開的那課（會連網），順便記下看到這課。回的同 mapView；登入過期是 {"error","login"} */
     public static native String mapLesson();
     /** 不連網：open（key 那課，接著叫 mapLesson）、close（回全圖）、redo（key 那題今天再考）、bpe（a＝第幾步）、reset-desk（設計台回這課的起點）、
-     *  answered（答了一題，回全圖時再拿一次）。回的同 mapView */
+     *  answered（答了一題，回全圖時再拿一次）、leaf（key 是 derive 停在「從原理推」、空字是收起來）。回的同 mapView */
     public static native String mapDo(String what, String key, int a);
     /** 「請 Natasha 講這課」問的那句；沒開課是 null */
     public static native String mapAsk();
+    /** 開著的課的「從原理推」（mapView 的 lesson.derive 是標題），排成網頁：同 chipLeaf */
+    public static native String mapLeaf();
     /** 數學課的互動（#1210，不連網）：tap、down、drag、up（手指在第 part 張圖、圖寬 w、位置 x,y，都是 dp）、set（撥 key 到 x：滑桿的值、選第幾個、按鈕不看）、
      *  reset（回到一開始）。回 {grab（down 抓到東西，頁面不要跟著捲）,parts（同 mapView 的 math.parts）} */
     public static native String mathDo(String what, String key, int part, double w, double x, double y);

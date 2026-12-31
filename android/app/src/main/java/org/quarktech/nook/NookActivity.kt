@@ -1224,11 +1224,14 @@ class NookActivity : Activity() {
         if (i == 5) { setDot = dot; if (up != null) dot.visibility = View.VISIBLE }
     }
 
+    /** 導覽列亮哪一頁：晶片全圖點進來的課跟 LLM 的課同一種頁，但他人在「晶片」 */
+    private val face get() = if (tab == Llm.TAB && llm.chipOpen) Chip.TAB else tab
+
     private fun navItems(go: (Int) -> Unit = ::tapTab) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(0, dp(8), 0, dp(8))
         for (i in ORDER) {
-            val on = i == tab
+            val on = i == face
             if (i == 5) addView(View(context), LinearLayout.LayoutParams(0, 0, 1f)) // 設定靠底，同桌面
             addView(LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
@@ -1253,7 +1256,15 @@ class NookActivity : Activity() {
     }
 
     /** 他自己按的換頁：到 Natasha 那頁、教室就開始聽。還原畫面、連結、返回走 [goTab]，不會開麥克風 */
-    internal fun tapTab(i: Int) = if (i == 4 || i == 6) opening(i == 6) { goTab(i) } else goTab(i)
+    internal fun tapTab(i: Int) {
+        if (i == 4 || i == 6) return opening(i == 6) { goTab(i) }
+        // 開著一課晶片的：從別頁按「晶片」回那課，已經在那課就回全圖；按「LLM」是 LLM 自己的全圖
+        if (llm.chipOpen) {
+            if (i == Chip.TAB) return if (tab == Llm.TAB) { llm.leaveChip(); chip.fromLlm() } else goTab(Llm.TAB)
+            if (i == Llm.TAB) { llm.leaveChip(); if (tab == i) return render() }
+        }
+        goTab(i)
+    }
 
     internal fun goTab(i: Int) {
         if (tab == i) { if (i != 4) toTop(page); return }
@@ -1261,7 +1272,7 @@ class NookActivity : Activity() {
         if (i == 4) { natLeft = if (tab == 5) null else onScreen(pageNow); natFrom = tab } else wikiSel = null // 換到 Natasha 那頁問的還算，去別頁就不帶了
         if (tab == 6) teacher.leave() // 換到別頁：老師先不念
         tab = i; wikiFrom = -1; bookTab = -1
-        if (i != 5) look = lookDo(this, "last:$i")
+        if (i != 5) look = lookDo(this, "last:$face") // 開著晶片的課：下次打開是「晶片」
         when {
             i == 3 -> { hot.opened(); render() }
             i == 1 && media == null && ep == null && mediaNote != "載入中…" -> loadMedia() // 還在讀的不重來，「比平常久」才算得到
@@ -3021,7 +3032,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     /** 問她算哪一串；一般那串寫現在這頁的名字（同電腦版 natasha_label_of） */
     private fun natTopicOf(here: String) = JSONObject(NativeNook.natashaTopic(here)).also { t ->
         val page = if (tab == 4) natFrom else tab
-        if (str(t, "topic") == null && page != 4) t.put("label", TABS[page])
+        if (str(t, "topic") == null && page != 4) t.put("label", TABS[if (page == tab) face else page])
     }
 
     /** 換了在看的東西（#870、#1317）：對話留著，多一段「現在在看：…」；30 分鐘沒說話才整條換成那一串。

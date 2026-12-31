@@ -10,6 +10,7 @@ use crate::api::{check, lenient, lenient_one, ApiError, Client, Result};
 use crate::eda::{web_link, Example};
 use crate::flow::{self, Flow};
 use crate::links::safe_id;
+use crate::llm::map::CHIP;
 use crate::natasha::Doing;
 use crate::wave::{sig_at, Module, SigId};
 
@@ -22,6 +23,8 @@ pub const LLM: &str = "llm-from-scratch";
 pub fn name(ex: &str) -> &'static str {
     if ex == LLM {
         "LLM 學習路"
+    } else if ex == CHIP {
+        "晶片課"
     } else {
         "一顆晶片的旅程"
     }
@@ -750,7 +753,12 @@ impl Client {
             Answer::Num(n) => serde_json::json!({ "answer": n }),
         };
         let path = format!("/api/v1/eda/examples/{ex}/labs/{lab}");
-        Ok(check(self.post(&path, &body)?)?.body_mut().read_json()?)
+        let mut v: Verdict = check(self.post(&path, &body)?)?.body_mut().read_json()?;
+        // 晶片課的進度在晶片全圖那邊，不能蓋掉學習路的
+        if ex == CHIP {
+            v.journey = None;
+        }
+        Ok(v)
     }
 
     /// 看到哪一站了
@@ -945,6 +953,8 @@ mod tests {
             reply("200 OK", "", flat.as_bytes()),
             reply("200 OK", "", ans.as_bytes()),
             reply("200 OK", "", flat.as_bytes()),
+            reply("200 OK", "", ans.as_bytes()),
+            reply("200 OK", "", flat.as_bytes()),
         ]);
         let c = client(&base);
         let p = c.eda_station(EXAMPLE, "timing").unwrap();
@@ -956,12 +966,18 @@ mod tests {
         assert_eq!(v.journey, Some(p));
         // LLM 學習路記看到哪一站，記在它自己那條（#1195）
         c.eda_station(LLM, "tokens").unwrap();
+        // 晶片課（#1452）：送到晶片全圖那邊，回來的進度不混進學習路
+        let v = c.eda_answer(CHIP, "p1", Answer::Pick(0)).unwrap();
+        assert!(v.ok && v.journey.is_none());
+        assert!(c.lesson_seen("chip-power-01").unwrap().is_none());
         let sent = h.join().unwrap();
         assert!(sent[0].starts_with("post /api/v1/eda/examples/counter-4bit/journey "));
         assert!(sent[0].contains(r#""at": "timing""#));
         assert!(sent[1].starts_with("post /api/v1/eda/examples/adder/labs/t "));
         assert!(sent[1].contains(r#""answer": 2.5"#));
         assert!(sent[2].starts_with("post /api/v1/eda/examples/llm-from-scratch/journey "));
+        assert!(sent[3].starts_with("post /api/v1/eda/examples/chip/labs/p1 "));
+        assert!(sent[4].starts_with("post /api/v1/eda/examples/chip/journey "));
     }
 
     #[test]

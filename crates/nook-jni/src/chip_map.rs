@@ -9,7 +9,7 @@ use jni::objects::{JClass, JString};
 use jni::sys::jstring;
 use jni::JNIEnv;
 use nook_core::api::ApiError;
-use nook_core::llm::map::{Go, Map, Tour};
+use nook_core::llm::map::{home, Go, Map, Tour, CHIP};
 use serde_json::{json, Value};
 
 use crate::{api, api_err, call, lock, string, text};
@@ -23,6 +23,11 @@ static LOGIN: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn forget() {
     LOGIN.fetch_add(1, Ordering::SeqCst);
     *lock(&MAP) = Tour::default();
+}
+
+/// 看一下這張全圖（llm_map.rs 開著晶片課時查名字、下一課）；`f` 裡不要再鎖這裡
+pub(crate) fn with<T>(f: impl FnOnce(Option<&Map>) -> T) -> T {
+    f(lock(&MAP).map.as_ref())
 }
 
 /// 給 Natasha：全圖做到哪；還沒有這張是空的
@@ -58,7 +63,9 @@ fn load() -> Value {
 /// 點了一課：開哪裡（`example`、`station`、`llm`、`wiki`）；不會開的是空的
 fn go(key: &str) -> &'static str {
     let g = lock(&MAP);
-    match g.map.as_ref().and_then(|m| m.go(key)) {
+    // 全圖還沒拿到（重開接回來的）也認得晶片課
+    let own = (home(key) == CHIP).then_some(Go::Llm);
+    match g.map.as_ref().and_then(|m| m.go(key)).or(own) {
         Some(Go::Example) => "example",
         Some(Go::Station) => "station",
         Some(Go::Llm) => "llm",

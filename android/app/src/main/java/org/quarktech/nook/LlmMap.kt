@@ -71,20 +71,37 @@ internal class LlmMap(
         if (s.startsWith("code:")) code.want = key else open(key, seen = false)
     }
 
-    /** 晶片全圖點了這裡的一課 */
-    fun openLesson(key: String) { open(key); fromChip = true }
+    /** 晶片全圖點了這裡的一課；[lab] 是「今天再考」的那題 */
+    fun openLesson(key: String, lab: String? = null) {
+        if (lab != null) NativeNook.mapDo("redo", lab, 0)
+        open(key, lab); fromChip = true
+    }
 
-    fun reset() { epoch++; v = JSONObject(); asked = null; deskOn = false; fromChip = false; code.reset() }
+    /** 從那課的實驗桌回來：課還開著就不重拿 */
+    fun backTo(key: String) {
+        if (str(JSONObject(NativeNook.mapView()), "open") != key) open(key, seen = false) // 算不算晶片的課看課本身，不看剛才在哪
+        deskOn = false; act.goTab(Llm.TAB); act.syncBack()
+    }
+
+    fun reset() { epoch++; leafPage.drop(); v = JSONObject(); asked = null; deskOn = false; fromChip = false; code.reset() }
 
     /** 返回：課頁回全圖、設計台回全圖（課頁） */
     fun back() {
         if (code.shown) return code.back()
-        if (deskOn) deskOn = false else {
+        if (deskOn) deskOn = false else if (v.optBoolean("leaf")) { v = JSONObject(NativeNook.mapDo("leaf", "", 0)) } else {
             close()
             if (fromChip) { fromChip = false; return act.chip.fromLlm() }
         }
         act.render(); act.syncBack()
     }
+
+    /** 開著的課是從晶片全圖點進來的：導覽列亮「晶片」 */
+    val chipOpen get() = fromChip && !deskOn && !code.shown && !v.isNull("open")
+
+    /** 收起晶片的課，留在 LLM 自己的全圖 */
+    fun leave() { close(); fromChip = false }
+
+    private val leafPage = LeafPage(act)
 
     private fun drawNow() { if (act.tab == Llm.TAB) act.refresh() }
 
@@ -116,10 +133,10 @@ internal class LlmMap(
 
     /** 開一課：拿內容，後端記下看到這課。[lab]：從「今天再考」來，直接捲到那題。[seen] 是 false（再考、關掉再開接回來）：「下一課」不動 */
     private fun open(key: String, lab: String? = null, seen: Boolean = lab == null) {
-        code.want = null; fromChip = false
+        code.want = null
         if (lab != null || str(v, "open") != key) due = lab
         v = JSONObject(NativeNook.mapDo(if (seen) "open" else "review", key, 0))
-        deskOn = false
+        deskOn = false; fromChip = v.optBoolean("chip")
         act.scrolledTo.remove(LESSON_KEY); act.wait(LESSON_KEY)
         act.render(); act.syncBack()
         val n = ++lessons
@@ -207,7 +224,7 @@ internal class LlmMap(
     private fun lessonPage(): View {
         val key = v.optString("open")
         val bar = act.topBar(
-            act.iconButton(R.drawable.ic_chevron_left, "全圖", col(R.color.fg)) { back() },
+            act.iconButton(R.drawable.ic_chevron_left, if (v.optBoolean("leaf")) "回這課" else "全圖", col(R.color.fg)) { back() },
             act.title(v.optString("title"), true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END },
         )
         val l = v.optJSONObject("lesson")
@@ -221,12 +238,18 @@ internal class LlmMap(
             }
             else -> null
         }
+        if (v.optBoolean("leaf")) return stack().apply {
+            addView(bar)
+            addView(leafPage.view(key, { NativeNook.mapLeaf() }, { back() }, ::drawNow), LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        }
         if (l == null) return act.keepPage(LESSON_KEY, *listOfNotNull(bar, state).toTypedArray())
         val two = two()
         val left = column()
         val right = if (two) column() else left
         fun head(on: LinearLayout, s: String) = on.put(text(s, 16f, col(R.color.fg), true), 24)
-        fun step(on: LinearLayout, n: Int, name: String, body: View) {
+        var n = 0
+        fun step(on: LinearLayout, name: String, body: View) {
+            n++
             on.put(LinearLayout(act).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(text(n.toString(), 12f, col(R.color.fg), true).apply {
@@ -238,10 +261,16 @@ internal class LlmMap(
         }
         left.put(text(l.optString("title"), 20f, col(R.color.fg), true), 4)
         str(l, "needs")?.let { left.put(muted(it), 4) }
-        step(left, 1, "問題", text(l.optString("problem"), 15f, col(R.color.fg)))
-        step(left, 2, "自己做", build(l.optString("key"), l.optJSONObject("build") ?: JSONObject()))
-        l.optJSONObject("real")?.let { step(left, 3, "真的工具", real(it)) }
-        str(l, "keep")?.let { step(left, 4, "留下的", text(it, 15f, col(R.color.fg))) }
+        step(left, "問題", text(l.optString("problem"), 15f, col(R.color.fg)))
+        step(left, "自己做", build(l.optString("key"), l.optJSONObject("build") ?: JSONObject()))
+        str(l, "derive")?.let { t ->
+            step(left, "從原理推", stack().apply {
+                put(text(t, 15f, col(R.color.fg)))
+                put(act.button("一步一步推", false) { v = JSONObject(NativeNook.mapDo("leaf", "derive", 0)); act.render(); act.syncBack() }, 8, WRAP_CONTENT)
+            })
+        }
+        l.optJSONObject("real")?.let { step(left, it.optString("name"), real(it)) }
+        str(l, "keep")?.let { step(left, "留下的", text(it, 15f, col(R.color.fg))) }
         val labs = objs(l.optJSONArray("labs"))
         if (labs.isNotEmpty()) head(right, "題目")
         labs.forEach { right.put(journey.lab(it).apply { tag = "lab-" + it.optString("id") }, 10) }
@@ -263,9 +292,10 @@ internal class LlmMap(
             })
         }
         credits(l.optJSONArray("credits"))?.let { right.put(it, 24) }
+        fun near(key: String) = if (v.optBoolean("chip")) act.chip.openKey(key) else open(key)
         val nav = listOfNotNull(
-            l.optJSONObject("prev")?.let { p -> act.soft("上一課：" + p.optString("title")) { open(p.optString("key")) } },
-            l.optJSONObject("next")?.let { n -> act.button("下一課：" + n.optString("title"), true) { open(n.optString("key")) } },
+            l.optJSONObject("prev")?.let { p -> act.soft("上一課：" + p.optString("title")) { near(p.optString("key")) } },
+            l.optJSONObject("next")?.let { n -> act.button("下一課：" + n.optString("title"), true) { near(n.optString("key")) } },
         )
         // 兩欄一起捲、長短不一：這排放兩欄底下，讀到哪一欄的底都看得到
         val foot = if (two) column().apply { setPadding(dp(24), 0, dp(24), dp(24)) } else left
@@ -293,6 +323,11 @@ internal class LlmMap(
             }
             "bpe" -> b.optJSONObject("bpe")?.let { put(bpe(it), 8) }
             "math" -> b.optJSONObject("math")?.let { put(math.view(key, it), 12) }
+            "bench" -> {
+                b.optJSONObject("math")?.let { put(math.view(key, it), 12) }
+                put(stack().also { Lab.tasks(act, it, b.optJSONArray("tasks")) }, 12)
+                put(act.button("打開實驗桌", true) { act.chip.lesson() }, 8, WRAP_CONTENT)
+            }
             "attn" -> {
                 put(muted("先看設計台現在這個模型：每多看一個字，KV 快取就多存一份"), 8)
                 look?.let { put(it, 8) }

@@ -11,8 +11,10 @@ use jni::objects::{JClass, JString};
 use jni::sys::{jint, jstring};
 use jni::JNIEnv;
 use nook_core::api::ApiError;
+use nook_core::eda::Leaf;
 use nook_core::journey::LLM;
-use nook_core::llm::map::{Bpe, Fetch, Lesson, Make, Map, Tour};
+use nook_core::lab::Course;
+use nook_core::llm::map::{home, Bpe, Fetch, Lesson, Make, Map, Tour, CHIP};
 use nook_core::natasha::{ChipAt, NO_FILE};
 use serde_json::{json, Value};
 
@@ -31,6 +33,8 @@ struct Seat {
     stale: bool,
     /// 開課時拿到的號碼和哪課：mapLesson 照它拿
     want: Option<(u64, String)>,
+    /// 停在這課的「從原理推」那頁
+    leaf: bool,
 }
 
 /// 登出、換帳號
@@ -56,8 +60,12 @@ pub(crate) fn seen() -> Option<(ChipAt, Vec<String>)> {
     let g = lock(&MAP);
     let mut say = g.tour.seen()?;
     say.extend((g.tour.open.iter()).flat_map(|k| crate::llm_math::seen(k)));
+    let sheet = (g.tour.lesson.as_ref()).filter(|_| g.leaf);
+    if let Some((title, _)) = sheet.and_then(Lesson::derivation) {
+        say.extend(Leaf::Derive.say(&title));
+    }
     let at = ChipAt {
-        design: LLM.into(),
+        design: g.tour.open.as_deref().map_or(LLM, home).into(),
         file: NO_FILE.into(),
         lesson: g.tour.open.clone(),
         ..Default::default()
@@ -117,38 +125,70 @@ fn bpe(x: &Bpe, at: usize) -> Value {
 }
 
 /// 課頁要的字；題目另外從 journey.rs 補（`labs`）
+/// 開著的課在哪張全圖上，拿來看一下
+fn atlas<T>(t: &Tour, f: impl FnOnce(Option<&Map>) -> T) -> T {
+    crate::chip_map::with(|chip| f(t.atlas(chip)))
+}
+
+/// 這題是開著的課的：在哪個範例底下
+pub(crate) fn lab_home(lab: &str) -> Option<&'static str> {
+    lock(&MAP).tour.lab_home(lab)
+}
+
+/// 開著的課擺好的那張桌子（lab.rs 打開）
+pub(crate) fn bench() -> Option<Course> {
+    let g = lock(&MAP);
+    let l = (g.tour.lesson.as_ref()).filter(|l| l.build.kind == Make::Bench)?;
+    Some(Course {
+        key: l.key.clone(),
+        title: l.title.clone(),
+        params: l.build.params.clone(),
+    })
+}
+
 fn lesson(g: &Seat, l: &Lesson) -> Value {
-    let map = g.tour.map.as_ref();
-    let name = |k: &String| map.map_or_else(|| k.clone(), |m| m.name(k));
+    let (needs, (prev, next)) = atlas(&g.tour, |map| {
+        let name = |k: &String| map.map_or_else(|| k.clone(), |m| m.name(k));
+        let needs: Vec<_> = l.needs.iter().map(name).collect();
+        (needs.join("、"), g.tour.near(map))
+    });
     let b = &l.build;
     let kind = match b.kind {
         Make::Desk => "desk",
         Make::Bpe => "bpe",
         Make::Attn => "attn",
         Make::Math(_) => "math",
+        Make::Bench => "bench",
         Make::None => "none",
     };
     let look = match b.kind {
         Make::Desk | Make::Attn => crate::llm::look(b.look()),
         _ => Value::Null,
     };
-    let (prev, next) = g.tour.near();
+    let done = crate::lab::done(&l.key);
+    let tasks = b.tasks().into_iter().enumerate();
+    let tasks: Vec<_> = tasks
+        .map(|(i, s)| json!({"say": s, "done": done.get(i) == Some(&true)}))
+        .collect();
     let read = (l.read.iter())
         .filter(|r| r.kind == "wiki" && !r.slug.is_empty())
         .map(|r| json!({"slug": r.slug, "title": if r.title.is_empty() { &r.slug } else { &r.title }}));
     json!({
         "key": l.key, "no": l.no, "title": l.title,
-        "needs": (!l.needs.is_empty()).then(|| format!("先學過：{}", l.needs.iter().map(name).collect::<Vec<_>>().join("、"))),
+        "needs": (!l.needs.is_empty()).then(|| format!("先學過：{needs}")),
         "problem": if l.problem.is_empty() { "（這課的問題還沒寫）" } else { &l.problem },
         "build": {
             "kind": kind, "say": b.say, "look": look,
             "bpe": b.bpe().map(|x| bpe(&x, g.bpe)),
-            "math": matches!(b.kind, Make::Math(_)).then(|| json!({
+            "math": matches!(b.kind, Make::Math(_) | Make::Bench).then(|| json!({
                 "guess": b.guess(), "steps": b.steps(), "formula": b.formula(),
                 "parts": crate::llm_math::parts(&l.key),
             })),
+            "tasks": tasks,
         },
+        "derive": l.derivation().map(|(title, _)| title),
         "real": l.real.as_ref().map(|x| json!({
+            "name": l.real_name(),
             "title": x.title, "cols": x.cols, "rows": x.rows, "note": x.note, "link": x.link(),
         })),
         "keep": l.keep,
@@ -156,6 +196,17 @@ fn lesson(g: &Seat, l: &Lesson) -> Value {
         "read": read.collect::<Vec<_>>(),
         "credits": credits(&l.credits),
         "prev": prev, "next": next,
+    })
+}
+
+/// 開著的課的「從原理推」，排成網頁（同 chipLeaf）；沒有是 null
+fn leaf() -> Value {
+    let page = {
+        let t = &lock(&MAP).tour;
+        (t.lesson.as_ref().filter(|_| t.open.is_some())).and_then(Lesson::derivation)
+    };
+    page.map_or(Value::Null, |(title, md)| {
+        crate::wiki::plain_page(&title, &md)
     })
 }
 
@@ -167,7 +218,7 @@ fn view_of(g: &Seat, labs: Vec<Value>) -> Value {
     let title = match t.lesson.as_ref() {
         Some(l) => l.name(),
         None => (t.open.as_ref())
-            .and_then(|k| t.map.as_ref()?.find(k))
+            .and_then(|k| atlas(t, |m| m?.find(k)))
             .map_or_else(String::new, |b| b.title),
     };
     let mut l = t.lesson.as_ref().map(|l| lesson(g, l));
@@ -177,7 +228,8 @@ fn view_of(g: &Seat, labs: Vec<Value>) -> Value {
     json!({
         "map_at": map_at, "map_error": map_err, "map": t.map.as_ref().map(|m| whole(m, m.head())),
         "open": t.open, "title": title, "lesson_at": lesson_at, "lesson_error": lesson_err,
-        "lesson": l, "stale": g.stale, "ask": t.ask(),
+        "lesson": l, "leaf": g.leaf, "stale": g.stale, "ask": t.ask(),
+        "chip": t.open.as_deref().is_some_and(|k| home(k) == CHIP),
     })
 }
 
@@ -185,8 +237,9 @@ fn view_of(g: &Seat, labs: Vec<Value>) -> Value {
 pub fn view() -> Value {
     let due: Vec<String> = {
         let g = lock(&MAP);
-        let m = g.tour.map.as_ref();
-        m.map_or(vec![], |m| m.due().iter().map(|a| a.lab.clone()).collect())
+        atlas(&g.tour, |m| {
+            m.map_or(vec![], |m| m.due().iter().map(|a| a.lab.clone()).collect())
+        })
     };
     let labs = crate::journey::llm_labs(&due);
     view_of(&lock(&MAP), labs)
@@ -267,6 +320,7 @@ fn act(what: &str, key: &str, a: i32) -> Value {
                 if fresh {
                     g.bpe = 0;
                 }
+                g.leaf = false;
                 // 換課：設計台上一課撥到哪記下來
                 crate::llm::with_desk(|d| g.tour.hold(d));
                 g.stale = true;
@@ -278,7 +332,12 @@ fn act(what: &str, key: &str, a: i32) -> Value {
             "close" => {
                 crate::llm::with_desk(|d| g.tour.close(d));
                 g.want = None;
+                g.leaf = false;
                 true
+            }
+            "leaf" => {
+                g.leaf = Leaf::of(key) == Some(Leaf::Derive);
+                false
             }
             "bpe" => {
                 g.bpe = a.max(0) as usize;
@@ -347,6 +406,14 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_mapDo<'l>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_mapLeaf<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jstring {
+    call(env, |_| Ok(text(leaf())))
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_mapAsk<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
@@ -399,6 +466,7 @@ mod tests {
             "key": "tokens", "no": "1.1", "title": "字怎麼變成數字", "problem": "電腦只認數字",
             "build": {"kind": "magic", "say": "看就好"},
             "labs": [{"id": "tok-1", "kind": "calc", "q": "幾塊？", "unit": "塊"}],
+            "derive": {"title": "從位元推", "md": "$$2^8 = 256$$"},
         }))
         .unwrap();
         took(n, "tokens", Ok(Some(l)));
@@ -408,8 +476,18 @@ mod tests {
         assert_eq!(v["lesson"]["labs"][0]["id"], "tok-1", "{v}");
         // 不認得的動手種類當沒有
         assert_eq!(v["lesson"]["build"]["kind"], "none");
+        // 「從原理推」那頁：Natasha 知道停在那裡，換課、回全圖就收起來
+        assert_eq!(v["lesson"]["derive"], "從位元推");
+        assert_eq!(act("leaf", "derive", 0)["leaf"], true);
+        assert!(leaf()["html"].as_str().unwrap().contains("從位元推"));
+        let s = see(json!({"screen": "llm", "desk": false}));
+        assert!(
+            s.visible.iter().any(|l| l.contains("正在看「從原理推」")),
+            "{s:?}"
+        );
         let v = act("close", "", 0);
-        assert!(v["open"].is_null());
+        assert!(v["open"].is_null() && v["leaf"] == false, "{v}");
+        assert!(leaf().is_null());
         assert_eq!(v["stale"], true);
         assert!(crate::journey::llm_labs(&[]).is_empty());
         forget();

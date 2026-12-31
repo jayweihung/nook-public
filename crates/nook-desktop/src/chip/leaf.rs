@@ -1,5 +1,5 @@
 //! 「從原理推」「實際接」分頁（#1452）：整頁都是字的那幾頁（[`Leaf`]）。
-//! 內容是 Markdown 加 LaTeX，跟 Wiki 頁、本機 Natasha 的回答同一種排法（[`Body`]）。
+//! 內容是 Markdown 加 LaTeX（[`Prose`]，晶片課的推導也用），跟 Wiki 頁、本機 Natasha 的回答同一種排法（[`Body`]）。
 
 use std::path::Path;
 use std::sync::Arc;
@@ -13,13 +13,11 @@ use crate::wiki::{Body, Figs, Maths};
 use crate::Root;
 
 /// 一行太長不好讀，跟手機的 Wiki 頁一樣寬
-const WIDE: f32 = 720.;
+pub(crate) const WIDE: f32 = 720.;
 
+/// 一段 Markdown 加數學式排好的樣子：範例的分頁、晶片課的「從原理推」（llm/map.rs）都用這份
 #[derive(Default)]
-pub(super) struct Page {
-    /// 分頁停在這裡（`about` 也開著時才算）
-    pub(super) on: Option<Leaf>,
-    title: String,
+pub(crate) struct Prose {
     /// 排的是哪一份
     md: String,
     laid: Option<Laid>,
@@ -27,10 +25,49 @@ pub(super) struct Page {
     task: Option<Task<()>>,
 }
 
+#[derive(Default)]
+pub(super) struct Page {
+    /// 分頁停在這裡（`about` 也開著時才算）
+    pub(super) on: Option<Leaf>,
+    title: String,
+    prose: Prose,
+}
+
 struct Laid {
     sections: Vec<wiki::Section>,
     figs: Figs,
     maths: Arc<Maths>,
+}
+
+impl Prose {
+    /// 還沒排好是 None
+    pub(crate) fn view(
+        &self,
+        id: &'static str,
+        t: &Tokens,
+        cx: &mut Context<Root>,
+    ) -> Option<Vec<AnyElement>> {
+        let me = cx.entity().downgrade();
+        let p = self.laid.as_ref()?;
+        let body = Body {
+            figs: &p.figs,
+            maths: &p.maths,
+            imgs: &Default::default(),
+            charts: &self.charts,
+            zoom: 0.875,
+            link: Arc::new(move |url, cx| {
+                let _ = me.update(cx, |r, cx| r.leaf_link(&url, cx));
+            }),
+            peeks: None,
+        };
+        let parts = body.parts(id, &p.sections, t);
+        Some(
+            parts
+                .into_iter()
+                .map(IntoElement::into_any_element)
+                .collect(),
+        )
+    }
 }
 
 impl Root {
@@ -49,7 +86,7 @@ impl Root {
         Some(self.leaf_now()?.say(&self.chip.leaf.title))
     }
 
-    /// 打開；排版（數學式、流程圖）在背景做，同一份不重排
+    /// 打開
     pub(super) fn leaf_open(&mut self, leaf: Leaf, cx: &mut Context<Self>) {
         let page = (self.chip.cur.as_ref())
             .and_then(|d| self.ex_here(d.path()))
@@ -58,6 +95,17 @@ impl Root {
         let p = &mut self.chip.leaf;
         p.title = title;
         (self.chip.about, p.on) = (true, Some(leaf));
+        self.prose_lay(|r| &mut r.chip.leaf.prose, md, cx);
+    }
+
+    /// 排版（數學式、流程圖）在背景做，同一份不重排
+    pub(crate) fn prose_lay(
+        &mut self,
+        at: fn(&mut Root) -> &mut Prose,
+        md: String,
+        cx: &mut Context<Self>,
+    ) {
+        let p = at(self);
         if p.md == md {
             return;
         }
@@ -70,7 +118,7 @@ impl Root {
             };
             let (sections, figs, maths) = cx.background_executor().spawn(work).await;
             let _ = this.update(cx, |r, cx| {
-                r.chip.leaf.laid = Some(Laid {
+                at(r).laid = Some(Laid {
                     sections,
                     figs: Figs::new(figs),
                     maths: Maths::new(maths),
@@ -81,21 +129,7 @@ impl Root {
     }
 
     pub(super) fn leaf_view(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let me = cx.entity().downgrade();
-        let body = self.chip.leaf.laid.as_ref().map(|p| {
-            Body {
-                figs: &p.figs,
-                maths: &p.maths,
-                imgs: &Default::default(),
-                charts: &self.chip.leaf.charts,
-                zoom: 0.875,
-                link: Arc::new(move |url, cx| {
-                    let _ = me.update(cx, |r, cx| r.leaf_link(&url, cx));
-                }),
-                peeks: None,
-            }
-            .parts("chip-leaf", &p.sections, t)
-        });
+        let body = self.chip.leaf.prose.view("chip-leaf", t, cx);
         div()
             .id(self.chip.leaf.on.map_or("chip-leaf", Leaf::key))
             .size_full()

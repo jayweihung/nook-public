@@ -73,7 +73,10 @@ internal class Llm(private val act: NookActivity) {
     fun restore(s: String) = map.restore(s)
 
     /** 從晶片全圖點過來的一課 */
-    fun openLesson(key: String) = map.openLesson(key)
+    fun openLesson(key: String, lab: String? = null) = map.openLesson(key, lab)
+    fun backTo(key: String) = map.backTo(key)
+    val chipOpen get() = map.chipOpen
+    fun leaveChip() = map.leave()
 
     /** 返回：學習路的站頁回設計台；課頁、設計台回全圖 */
     fun close() = if (journey.shown) journey.back() else map.back()

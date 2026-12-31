@@ -28,6 +28,8 @@ mod trig;
 mod write;
 
 use examples::{explain, para, part};
+pub(crate) use lab::tasks_view;
+pub(crate) use leaf::{Prose, WIDE};
 
 use std::cell::Cell;
 use std::collections::HashMap;

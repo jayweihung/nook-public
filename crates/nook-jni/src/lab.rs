@@ -9,8 +9,9 @@ use jni::objects::{JClass, JString};
 use jni::sys::{jbyteArray, jdouble, jstring};
 use jni::JNIEnv;
 use nook_core::api::ApiError;
-use nook_core::lab::{si, Knob, Lab, Part, Pick, Place, Tool};
+use nook_core::lab::{si, Knob, Lab, Part, Pick, Place, Shelf, Tool};
 use nook_core::llm::map::Fetch;
+use nook_core::natasha::ChipAt;
 use nook_draw::chip_theme;
 use nook_draw::lab as dl;
 use nook_draw::parts::Look;
@@ -28,6 +29,8 @@ struct Desk {
     /// 開著這一頁
     on: bool,
     lab: Option<Lab>,
+    /// 課的桌子和他自己的換著放
+    shelf: Shelf,
     /// 零件表；後端還沒有就不出現入口
     table: Fetch,
     /// 沒連上（接法算不成的原因在 `Lab::fault`）
@@ -48,11 +51,17 @@ pub(crate) fn look() -> Option<Look> {
     Look::of(b, b.picked()?)
 }
 
+/// 從課來的：問 Natasha 算那一課的（同電腦版 lab_at）
+pub(crate) fn at() -> Option<ChipAt> {
+    let d = lock(&DESK);
+    d.shelf.at().filter(|_| d.on)
+}
+
 /// 給 Natasha：開著這頁時桌上有什麼、量到多少
 pub(crate) fn seen() -> Option<Vec<String>> {
     let d = lock(&DESK);
     let lab = d.lab.as_ref().filter(|_| d.on)?;
-    let mut v = lab.seen();
+    let mut v: Vec<_> = d.shelf.seen().into_iter().chain(lab.seen()).collect();
     let why = (lab.fault.as_ref().map(|f| &f.message)).or(d.note.as_ref());
     v.extend(why.map(|s| format!("算不成：{s}")));
     Some(v)
@@ -106,7 +115,13 @@ fn info(b: &Lab) -> Value {
         "warns": warns.collect::<Vec<_>>(), "lines": lines.collect::<Vec<_>>()})
 }
 
-/// `{at,error,on,desk}`；`rev` 變了才要再送去算
+/// 課頁上的任務做到了哪幾件
+pub(crate) fn done(key: &str) -> Vec<bool> {
+    let d = lock(&DESK);
+    d.shelf.done(d.lab.as_ref(), key)
+}
+
+/// `{at,error,on,course,desk}`；`rev` 變了才要再送去算
 fn view() -> Value {
     let d = lock(&DESK);
     let (at, error) = crate::llm_map::fetch(&d.table);
@@ -120,10 +135,14 @@ fn view() -> Value {
         });
         json!({"rev": b.rev(), "hint": bad.cloned().unwrap_or_else(|| b.hint()),
             "warn": bad.is_some() || b.oops.is_some(), "retry": bad.is_some() && d.note.is_some(),
+            "tasks": b.tasks.iter().map(|t| json!({"say": t.say, "done": t.done})).collect::<Vec<_>>(),
             "undo": b.can_undo(), "clear": !b.parts.is_empty(),
             "tray": tray.collect::<Vec<_>>(), "info": info(b)})
     });
-    json!({"at": at, "error": error, "on": d.on, "desk": desk})
+    // 從課來的：返回要回哪課；`bad` 是這課的零件這版還不認得
+    let course = (d.shelf.course.as_ref())
+        .map(|c| json!({"key": c.key, "title": c.title, "bad": d.shelf.bad}));
+    json!({"at": at, "error": error, "on": d.on, "course": course, "desk": desk})
 }
 
 fn load() -> Value {
@@ -139,8 +158,8 @@ fn load() -> Value {
         }
         d.table = match got {
             Ok(t) => {
-                // 重拿零件表：桌上擺好的留著
-                d.lab.get_or_insert_with(|| Lab::first(t));
+                let d = &mut *d;
+                d.shelf.loaded(&mut d.lab, t);
                 Fetch::Done
             }
             Err(ApiError::Http(404)) => Fetch::Gone,
@@ -179,16 +198,35 @@ fn run() -> Value {
     view()
 }
 
-/// open、close、back（先放下手上的、再取消選取；都沒有才關）、take（拿 `key` 那種零件）、tap（點在寬 `w` 的圖上）、
+/// 關掉這頁：桌上換回他自己的
+fn leave(d: &mut Desk) {
+    (d.on, d.note) = (false, None);
+    d.shelf.leave(&mut d.lab);
+}
+
+/// open、lesson（開著的課擺好的那張）、again（回到這課的起點）、close、back（先放下手上的、再取消選取；都沒有才關）、take（拿 `key` 那種零件）、tap（點在寬 `w` 的圖上）、
 /// set（撥 `key` 到第 `x` 格）、swap、remove、undo、clear
-fn act(what: &str, key: &str, w: f64, x: f64, y: f64) -> Value {
+fn act(mut what: &str, key: &str, w: f64, x: f64, y: f64) -> Value {
+    let course = (what == "lesson").then(crate::llm_map::bench).flatten();
     {
         let mut d = lock(&DESK);
+        let d = &mut *d;
         let idle = (d.lab.as_ref()).is_none_or(|b| b.tool == Tool::Idle && b.pick.is_none());
         match what {
-            "open" => d.on = true,
-            "close" => d.on = false,
-            "back" if idle => d.on = false,
+            // 換螢幕接回來的還開著：不動
+            "open" if !d.on => {
+                d.shelf.leave(&mut d.lab);
+                d.on = true;
+            }
+            "lesson" => {
+                if let Some(c) = course {
+                    d.shelf.open(&mut d.lab, c);
+                    (d.on, d.note) = (true, None);
+                }
+            }
+            "again" => d.shelf.again(&mut d.lab),
+            "close" => leave(d),
+            "back" if idle => leave(d),
             _ => {}
         }
         if let Some(b) = &mut d.lab {
@@ -209,9 +247,11 @@ fn act(what: &str, key: &str, w: f64, x: f64, y: f64) -> Value {
             }
         }
         if d.on {
-            drop(d);
-            return view();
+            what = "";
         }
+    }
+    if what.is_empty() {
+        return view();
     }
     // 這一頁關了：立體圖的顯示記憶體還回去
     crate::prop::part_close();
@@ -332,6 +372,37 @@ mod tests {
             (&json!(true), &json!(""))
         );
         assert_eq!(act("back", "", 0., 0., 0.)["on"], false);
+        // 課的桌子：任務看得到、點「從頭」擺回來；返回換回他自己的，課頁記得做到了
+        let c = nook_core::lab::Course {
+            key: "chip-x-01".into(),
+            title: "課".into(),
+            params: json!({"parts": [{"id": "B1", "kind": "battery"}],
+                "tasks": [{"say": "量到 9 V", "part": "B1", "read": "v", "min": 8, "max": 10}]}),
+        };
+        {
+            let d = &mut *lock(&DESK);
+            d.shelf.open(&mut d.lab, c);
+            d.on = true;
+            let b = d.lab.as_mut().unwrap();
+            let now = json!({"now": {"B1": {"v": 9., "i": 0.}}});
+            b.got(b.rev(), Ok(serde_json::from_value(now).unwrap()));
+        }
+        let v = act("open", "", 0., 0., 0.);
+        assert_eq!(v["course"]["key"], "chip-x-01", "還開著就不換");
+        assert_eq!(
+            v["desk"]["tasks"],
+            json!([{"say": "量到 9 V", "done": true}])
+        );
+        assert!(seen().unwrap()[0].contains("課"));
+        let a = at().unwrap();
+        assert_eq!(
+            (a.design.as_str(), a.lesson.as_deref()),
+            ("chip", Some("chip-x-01"))
+        );
+        let v = act("close", "", 0., 0., 0.);
+        assert!(v["course"].is_null() && v["desk"]["tasks"] == json!([]));
+        assert!(at().is_none());
+        assert_eq!(done("chip-x-01"), [true]);
         forget();
         assert!(view()["desk"].is_null() && png(640., 1.).is_none());
     }

@@ -4,12 +4,15 @@
 //! 座標一格是 2.54 mm（麵包板的孔距），x 往右、y 往下。
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api::{check, lenient, ApiError, Client, Result};
 use crate::journey::or_default;
+use crate::llm::map::home;
+use crate::natasha::{ChipAt, NO_FILE};
 
 /// 麵包板：30 欄；上下各兩條長排（＋、−），中間 a–e、f–j 兩半
 pub const COLS: u8 = 30;
@@ -201,12 +204,27 @@ impl Hole {
         }
     }
 
-    /// `5c`、`上面的＋排`
+    /// 課裡寫的孔：`c5`；上面的長排是 `+5`、`-5`（下面那兩排後端還不收）
+    fn parse(s: &str) -> Option<Hole> {
+        let row = match s.chars().next()? {
+            '+' => 0,
+            '-' => 1,
+            c @ 'a'..='j' => c as u8 - b'a' + 2,
+            _ => return None,
+        };
+        let n = s[1..]
+            .strip_prefix(|c: char| c.is_ascii_digit())
+            .map(|_| &s[1..])?;
+        let col = n.parse().ok().filter(|c| (1..=COLS).contains(c))?;
+        Some(Hole { row, col })
+    }
+
+    /// `c5`、`上面的＋排`
     pub fn name(self) -> String {
         match self.row {
             0 => "上面的＋排".into(),
             1 => "上面的−排".into(),
-            r @ 2..=11 => format!("{}{}", self.col, char::from(b'a' + r - 2)),
+            r @ 2..=11 => format!("{}{}", char::from(b'a' + r - 2), self.col),
             12 => "下面的＋排".into(),
             _ => "下面的−排".into(),
         }
@@ -295,6 +313,128 @@ pub enum Tool {
 pub enum Pick {
     Part(String),
     Wire(usize),
+}
+
+/// 課擺好的桌子要做到的一件事：哪個零件的電壓（v）或電流（i）落在範圍裡，正負都算
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Task {
+    pub say: String,
+    part: String,
+    read: String,
+    min: f64,
+    max: f64,
+    /// 做到過就一直打勾，之後再改桌子也不收回
+    #[serde(skip)]
+    pub done: bool,
+}
+
+/// 課裡寫的那張桌子（`build.params`）
+#[derive(Deserialize)]
+struct Setup {
+    parts: Vec<SetPart>,
+    #[serde(default)]
+    wires: Vec<[String; 2]>,
+    #[serde(default)]
+    tasks: Vec<Task>,
+}
+
+#[derive(Deserialize)]
+struct SetPart {
+    id: String,
+    kind: String,
+    /// 插在哪兩個孔；放桌上的（電池、電表）不寫
+    at: Option<[String; 2]>,
+    #[serde(default)]
+    set: BTreeMap<String, f64>,
+}
+
+/// 從哪一課打開的
+#[derive(Clone, Debug, PartialEq)]
+pub struct Course {
+    pub key: String,
+    pub title: String,
+    pub params: Value,
+}
+
+/// 課的桌子和他自己的桌子換著放：開課時自己的收起來，離開就擺回去；同一課再進來還是上次的樣子
+#[derive(Debug, Default)]
+pub struct Shelf {
+    pub course: Option<Course>,
+    /// 這課的桌子這版擺不出來（零件還不認得）：桌上是空的，只剩返回
+    pub bad: bool,
+    own: Option<Lab>,
+    past: Option<(String, Lab)>,
+}
+
+impl Shelf {
+    /// 開一課的桌子；零件表還沒到就先記著，等 [`Shelf::loaded`]
+    pub fn open(&mut self, lab: &mut Option<Lab>, c: Course) {
+        self.leave(lab);
+        if let Some(own) = lab.take() {
+            let past = self.past.take().filter(|p| p.0 == c.key).map(|p| p.1);
+            *lab = past.or_else(|| Lab::course(own.table.clone(), &c.params));
+            self.bad = lab.is_none();
+            self.own = Some(own);
+        }
+        self.course = Some(c);
+    }
+
+    /// 零件表到了：第一次就擺好，重拿的不動桌上的
+    pub fn loaded(&mut self, lab: &mut Option<Lab>, table: Table) {
+        if lab.is_some() || self.own.is_some() {
+            return;
+        }
+        *lab = Some(Lab::first(table));
+        if let Some(c) = self.course.take() {
+            self.open(lab, c);
+        }
+    }
+
+    /// 回到這課一開始的樣子；做到過的任務不收回
+    pub fn again(&mut self, lab: &mut Option<Lab>) {
+        let (Some(c), Some(b)) = (&self.course, lab) else {
+            return;
+        };
+        if let Some(mut new) = Lab::course(b.table.clone(), &c.params) {
+            for (t, was) in new.tasks.iter_mut().zip(&b.tasks) {
+                t.done = was.done;
+            }
+            *b = new;
+        }
+    }
+
+    pub fn leave(&mut self, lab: &mut Option<Lab>) {
+        let c = self.course.take();
+        self.bad = false;
+        if let Some(own) = self.own.take() {
+            self.past = c.zip(lab.replace(own)).map(|(c, l)| (c.key, l));
+        }
+    }
+
+    /// 課頁上的任務做到了哪幾件；這課的桌子還沒開過是空的
+    pub fn done(&self, lab: Option<&Lab>, key: &str) -> Vec<bool> {
+        let now = (self.course.as_ref().filter(|c| c.key == key)).and(lab);
+        let past = self.past.as_ref().filter(|p| p.0 == key).map(|p| &p.1);
+        now.or(past)
+            .map_or(vec![], |l| l.tasks.iter().map(|t| t.done).collect())
+    }
+
+    /// 從課來的桌子：問 Natasha 算那一課的（跟課頁同一串），她照課帶任務和題目
+    pub fn at(&self) -> Option<ChipAt> {
+        let c = self.course.as_ref()?;
+        Some(ChipAt {
+            design: home(&c.key).into(),
+            file: NO_FILE.into(),
+            lesson: Some(c.key.clone()),
+            ..ChipAt::default()
+        })
+    }
+
+    /// 給 Natasha：這是哪一課的桌子
+    pub fn seen(&self) -> Option<String> {
+        let c = self.course.as_ref()?;
+        Some(format!("這張桌子是課「{}」擺好的", c.title))
+    }
 }
 
 /// 後端算出來的
@@ -400,11 +540,26 @@ pub struct Lab {
     pub oops: Option<String>,
     pub reply: Option<Reply>,
     pub fault: Option<Fault>,
+    /// 這一課要做到的；自己的桌子是空的
+    pub tasks: Vec<Task>,
     undo: Vec<(Vec<Part>, Vec<Wire>)>,
-    /// 接法改一次加一：晚回來的那次不蓋掉
+    /// 接法改一次換一個號碼（[`fresh`]）：晚回來的那次不蓋掉
     rev: u64,
     /// 上一次轉的是哪個零件的哪個旋鈕、那時的 rev
     turned: (String, String, u64),
+}
+
+/// 零件的代號，跟後端收的同一種：英文字母開頭，最多 8 個英文字母或數字
+fn is_id(s: &str) -> bool {
+    s.len() <= 8
+        && s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// 每張桌子共用、不重複的號碼：換桌子時，上一張送去算的答案不會對上新的這張
+fn fresh() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 fn near(a: (f64, f64), b: (f64, f64)) -> f64 {
@@ -427,6 +582,7 @@ impl Lab {
     pub fn new(table: Table) -> Lab {
         Lab {
             table,
+            rev: fresh(),
             ..Lab::default()
         }
     }
@@ -456,6 +612,60 @@ impl Lab {
         }
         (l.undo, l.pick) = (vec![], None);
         l
+    }
+
+    /// 課裡寫的那張桌子。零件不認得、孔寫錯、線接不到、值超出範圍，整張不要。
+    /// 任務看的零件可以還不在桌上（要他自己加的電表），線也可以直接接零件的腳：跟後端收的一樣
+    pub fn course(table: Table, params: &Value) -> Option<Lab> {
+        let set = Setup::deserialize(params).ok()?;
+        let mut l = Lab::new(table);
+        let hole = |s: &String| Hole::parse(s);
+        for p in &set.parts {
+            let k = l.kind(&p.kind)?.clone();
+            let (_, _, desk, _) = known(&k.kind)?;
+            let legs = match &p.at {
+                Some([a, b]) => Some([hole(a)?, hole(b)?]),
+                None => None,
+            };
+            if *desk == legs.is_some() || l.part(&p.id).is_some() {
+                return None;
+            }
+            if legs.is_some_and(|h| h[0] == h[1] || h.iter().any(|h| l.taken(*h))) {
+                return None;
+            }
+            l.put(&k, legs);
+            let new = l.parts.last_mut()?;
+            new.id.clone_from(&p.id);
+            for (key, v) in &p.set {
+                let k = k.set.iter().find(|k| k.key == *key)?;
+                if !(k.min..=k.max).contains(v) {
+                    return None;
+                }
+                new.set.insert(key.clone(), *v);
+            }
+        }
+        for [a, b] in &set.wires {
+            let spot = |s: &String| match s.split_once('.') {
+                Some((id, pin)) => {
+                    let p = l.part(id)?;
+                    let n = l.kind(&p.kind)?.pins.iter().position(|x| x == pin)?;
+                    Some(Spot::Pin(id.into(), n))
+                }
+                None => hole(s).filter(|h| !l.taken(*h)).map(Spot::Hole),
+            };
+            let (a, b) = (spot(a)?, spot(b)?);
+            if a == b {
+                return None;
+            }
+            l.join(a, b);
+        }
+        let ok = |t: &Task| is_id(&t.part) && matches!(&*t.read, "v" | "i") && t.min <= t.max;
+        if !set.tasks.iter().all(ok) {
+            return None;
+        }
+        l.tasks = set.tasks;
+        (l.undo, l.pick) = (vec![], None);
+        Some(l)
     }
 
     pub fn kind(&self, kind: &str) -> Option<&Kind> {
@@ -503,11 +713,11 @@ impl Lab {
     }
 
     fn touch(&mut self) {
-        self.rev += 1;
+        self.rev = fresh();
         self.fault = None;
     }
 
-    /// 接法、旋鈕動一次加一：變了才要重算
+    /// 接法、旋鈕動一次就換：變了才要重算
     pub fn rev(&self) -> u64 {
         self.rev
     }
@@ -903,7 +1113,17 @@ impl Lab {
             return;
         }
         match got {
-            Ok(r) => (self.reply, self.fault) = (Some(r), None),
+            Ok(r) => {
+                // 照順序一次一件：撥旋鈕時路過後面那件的範圍不算
+                if let Some(t) = self.tasks.iter_mut().find(|t| !t.done) {
+                    let x = r
+                        .now
+                        .get(&t.part)
+                        .map(|n| if t.read == "v" { n.v } else { n.i });
+                    t.done = x.is_some_and(|x| (t.min..=t.max).contains(&x.abs()));
+                }
+                (self.reply, self.fault) = (Some(r), None);
+            }
             Err(f) => (self.reply, self.fault) = (None, Some(f)),
         }
     }
@@ -970,6 +1190,10 @@ impl Lab {
             return vec!["實驗桌：空的".into()];
         }
         let mut out = vec!["實驗桌上的電路（數字是模擬算的）：".into()];
+        for t in &self.tasks {
+            let at = if t.done { "做到了" } else { "還沒做到" };
+            out.push(format!("這一課要做的：{}（{at}）", t.say));
+        }
         for p in &self.parts {
             let mut s = self.title(p);
             for k in self.kind(&p.kind).map_or(&[][..], |k| &k.set) {
@@ -1292,5 +1516,216 @@ mod tests {
             assert!(matches!(c.lab_run(&json!({})), Err(ApiError::Http(429))));
         }
         assert!(asked.join().unwrap()[0].contains("/api/v1/eda/bench"));
+    }
+
+    fn led() -> Value {
+        serde_json::json!({
+            "parts": [
+                {"id": "B1", "kind": "battery", "set": {"v": 9}},
+                {"id": "R1", "kind": "resistor", "at": ["c3", "c8"], "set": {"ohm": 1000}},
+                {"id": "D1", "kind": "led_red", "at": ["d8", "d10"]},
+            ],
+            "wires": [["B1.+", "+5"], ["+3", "a3"]],
+            "tasks": [{"say": "LED 調到 5 到 10 mA", "part": "D1", "read": "i", "min": 0.005, "max": 0.01}],
+        })
+    }
+
+    fn reply(i: f64) -> std::result::Result<Reply, Fault> {
+        Ok(serde_json::from_value(serde_json::json!({"now": {"D1": {"v": 2., "i": i}}})).unwrap())
+    }
+
+    // mutation：長排的列對錯、欄沒擋 → 孔不對
+    #[test]
+    fn 課裡寫的孔() {
+        let at = |s: &str| Hole::parse(s).map(|h| (h.row, h.col));
+        for (s, want) in [
+            ("a5", Some((2, 5))),
+            ("j30", Some((11, 30))),
+            ("+5", Some((0, 5))),
+            ("-5", Some((1, 5))),
+            ("B+5", None),
+            ("a0", None),
+            ("a31", None),
+            ("k5", None),
+            ("5a", None),
+            ("+", None),
+            ("", None),
+            ("é5", None),
+            ("a+5", None),
+        ] {
+            assert_eq!(at(s), want, "{s}");
+        }
+        // 板上的孔名字念回來是同一個
+        for row in 2..12 {
+            let h = Hole { row, col: 7 };
+            assert_eq!(Hole::parse(&h.name()), Some(h));
+        }
+    }
+
+    // mutation：不看範圍、不擋占用、任務不查零件 → 寫壞的課也擺出來
+    #[test]
+    fn 課的桌子_寫壞的整張不要() {
+        let ok = Lab::course(sample_table(), &led()).unwrap();
+        assert_eq!((ok.parts.len(), ok.wires.len()), (3, 2));
+        assert_eq!(ok.part("R1").unwrap().set["ohm"], 1000.);
+        assert!(!ok.can_undo() && ok.pick.is_none(), "擺好的不能復原成空的");
+        let bad = |path: &str, v: Value| {
+            let mut c = led();
+            *c.pointer_mut(path).unwrap() = v;
+            assert!(Lab::course(sample_table(), &c).is_none(), "{path}");
+        };
+        bad("/parts/1/kind", "laser".into());
+        bad("/parts/1/id", "B1".into());
+        bad("/parts/1/set", serde_json::json!({"ohm": -1}));
+        bad("/parts/1/set", serde_json::json!({"volt": 1}));
+        bad("/parts/1/at", serde_json::json!(["c3", "c3"]));
+        bad("/parts/1/at", Value::Null);
+        bad("/parts/2/at", serde_json::json!(["c8", "d10"]));
+        bad("/wires/0/0", "B1.x".into());
+        bad("/wires/0/0", "R1.9".into());
+        bad("/wires/0/0", "R9.1".into());
+        bad("/wires/0/1", "c3".into());
+        bad("/tasks/0/part", "9D".into());
+        bad("/tasks/0/part", "".into());
+        bad("/tasks/0/part", "ABCDEFGHI".into());
+        bad("/tasks/0/read", "w".into());
+        bad("/tasks/0/min", 1.into());
+        bad("/parts", Value::Null);
+    }
+
+    // mutation：任務的零件要先在桌上、線不能接零件的腳 → 後端收得下的課，App 打不開
+    #[test]
+    fn 後端收的桌子這裡也擺得出來() {
+        let mut c = led();
+        c["tasks"][0] =
+            serde_json::json!({"say": "量電池", "part": "V1", "read": "v", "min": 6, "max": 9.1});
+        c["wires"][1] = serde_json::json!(["+3", "R1.1"]);
+        let mut l = Lab::course(sample_table(), &c).unwrap();
+        let sent = l.ask().unwrap().1["wires"].to_string();
+        assert!(sent.contains(r#"["bb.TP","R1.1"]"#), "{sent}");
+        let volt = |v: f64| {
+            let r = serde_json::json!({"now": {"V1": {"v": v, "i": 0.}}});
+            Ok(serde_json::from_value(r).unwrap())
+        };
+        l.got(l.rev, reply(0.007));
+        assert!(!l.tasks[0].done, "電表還沒放");
+        l.take("voltmeter");
+        assert!(l.part("V1").is_some(), "他放的第一個電壓表就是課說的那個");
+        l.got(l.rev, volt(9.));
+        assert!(l.tasks[0].done);
+    }
+
+    // mutation：每張桌子各自從頭數 → 上一張的答案讓新的這張誤打勾
+    #[test]
+    fn 換桌子前送出的答案不算() {
+        let c = |key: &str| Course {
+            key: key.into(),
+            title: String::new(),
+            params: led(),
+        };
+        let (mut s, mut lab) = (Shelf::default(), Some(Lab::first(sample_table())));
+        let mut sent = vec![lab.as_ref().unwrap().rev];
+        let mut late = |lab: &mut Option<Lab>, say: &str| {
+            let l = lab.as_mut().unwrap();
+            for rev in &sent {
+                l.got(*rev, reply(0.007));
+            }
+            assert!(
+                l.reply.is_none() && l.tasks.iter().all(|t| !t.done),
+                "{say}"
+            );
+            sent.push(l.rev);
+        };
+        s.open(&mut lab, c("a"));
+        late(&mut lab, "開課");
+        s.open(&mut lab, c("b"));
+        late(&mut lab, "換課");
+        s.again(&mut lab);
+        late(&mut lab, "從頭");
+        s.leave(&mut lab);
+        let own = lab.as_mut().unwrap();
+        for rev in &sent[1..] {
+            own.got(*rev, reply(0.007));
+        }
+        assert!(own.reply.is_none(), "回到自己的桌子");
+    }
+
+    // mutation：不照順序、不取絕對值、離開範圍就收回、舊答案也算 → 勾錯
+    #[test]
+    fn 任務讀數到了打勾_做到過就留著() {
+        let mut l = Lab::course(sample_table(), &led()).unwrap();
+        let mut go = |i: f64| {
+            let rev = l.rev;
+            l.got(rev, reply(i));
+            l.tasks[0].done
+        };
+        assert!(!go(0.0049) && !go(0.0101) && go(-0.007) && go(0.));
+        // 從小調到大：路過第二件的範圍不算，做完第一件再回來才算
+        let mut c = led();
+        let next = serde_json::json!({"say": "一半", "part": "D1", "read": "i", "min": 0.003, "max": 0.004});
+        c["tasks"].as_array_mut().unwrap().push(next);
+        let mut l = Lab::course(sample_table(), &c).unwrap();
+        for (i, want) in [
+            (0.0035, [false, false]),
+            (0.007, [true, false]),
+            (0.0035, [true, true]),
+        ] {
+            l.got(l.rev, reply(i));
+            assert_eq!([l.tasks[0].done, l.tasks[1].done], want, "{i}");
+        }
+        let mut l = Lab::course(sample_table(), &led()).unwrap();
+        l.got(l.rev + 1, reply(0.007));
+        assert!(!l.tasks[0].done, "別次的答案");
+    }
+
+    // mutation：開課不收自己的、離開不擺回、重來的號碼倒退 → 他的桌子不見或舊答案算進來
+    #[test]
+    fn 課的桌子不蓋掉他自己的() {
+        let c = |key: &str, params: Value| Course {
+            key: key.into(),
+            title: "發光二極體".into(),
+            params,
+        };
+        let mut own = Lab::first(sample_table());
+        own.clear();
+        let (mut s, mut lab) = (Shelf::default(), Some(own));
+        s.open(&mut lab, c("a", led()));
+        assert_eq!(lab.as_ref().unwrap().parts.len(), 3);
+        assert_eq!(s.done(lab.as_ref(), "a"), [false]);
+        assert!(s.done(lab.as_ref(), "b").is_empty());
+        let l = lab.as_mut().unwrap();
+        let rev = l.rev;
+        l.got(rev, reply(0.007));
+        l.clear();
+        // 離開：自己的回來；課頁還看得到做到了；再進來是剛剛的樣子
+        s.leave(&mut lab);
+        assert!(lab.as_ref().unwrap().tasks.is_empty() && s.seen().is_none());
+        assert_eq!(s.done(lab.as_ref(), "a"), [true]);
+        s.open(&mut lab, c("a", led()));
+        assert!(lab.as_ref().unwrap().parts.is_empty());
+        let rev = lab.as_ref().unwrap().rev;
+        s.again(&mut lab);
+        let l = lab.as_ref().unwrap();
+        assert!(l.parts.len() == 3 && l.tasks[0].done && l.rev > rev);
+        // 課裡直接換一課：自己的還在
+        s.open(
+            &mut lab,
+            c(
+                "b",
+                serde_json::json!({"parts": [{"id": "X", "kind": "laser"}]}),
+            ),
+        );
+        assert!(s.bad && lab.is_none(), "擺不出來就空著");
+        s.loaded(&mut lab, sample_table());
+        assert!(lab.is_none());
+        s.leave(&mut lab);
+        assert!(!s.bad && lab.as_ref().unwrap().tasks.is_empty());
+        // 零件表晚到：先記著，到了就擺
+        let (mut s, mut lab) = (Shelf::default(), None);
+        s.open(&mut lab, c("a", led()));
+        s.loaded(&mut lab, sample_table());
+        assert_eq!(lab.as_ref().unwrap().tasks.len(), 1);
+        s.leave(&mut lab);
+        assert_eq!(lab.unwrap().parts, Lab::first(sample_table()).parts);
     }
 }

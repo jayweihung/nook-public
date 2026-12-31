@@ -27,10 +27,6 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.EditorInfo
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -42,7 +38,6 @@ import android.widget.SeekBar
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.ByteArrayInputStream
 import java.time.LocalDate
 import java.time.ZoneId
 import java.util.Locale
@@ -165,7 +160,7 @@ internal class Chip(private val act: NookActivity) {
 
     fun reset() {
         writeRow = null; writeEx = null; writeOut = null; writePumping = 0
-        epoch++; list = null; mineDay = null; map = JSONObject(); mapDay = null; station = null; note = null; doc = null; busy = null; wave = null; board = null; curve = null; knobs = null; said = null; playing = 0; pumping = 0; code = null; drawn = null; picked = null; labWave = false; labEnd = false; leaf = ""; dropLeaf()
+        epoch++; list = null; mineDay = null; map = JSONObject(); mapDay = null; station = null; note = null; doc = null; busy = null; wave = null; board = null; curve = null; knobs = null; said = null; playing = 0; pumping = 0; code = null; drawn = null; picked = null; labWave = false; labEnd = false; leaf = ""; leafPage.drop()
         box.setText(""); journey.reset(); lab.reset(); mine.reset()
     }
 
@@ -188,6 +183,15 @@ internal class Chip(private val act: NookActivity) {
             s == "mine" -> mine.open()
             s.startsWith("ex:") -> s.split(":", limit = 3).let { (_, file, id) -> open(id, file.toIntOrNull() ?: -1) }
         }
+    }
+
+    /** 晶片課的上一課、下一課：可能是範例、Wiki，照全圖開 */
+    fun openKey(key: String) { act.goTab(TAB); go(key) }
+
+    /** 課頁打開那課的桌子：開著的檔先關掉，不然蓋在上面 */
+    fun lesson() {
+        if (opened) { doc = JSONObject(NativeNook.chipDo("close", 0.0, 0.0)); busy = null; playing = 0; leaf = "" }
+        lab.lesson()
     }
 
     /** 從全圖點去 LLM 頁的課看完回來：做完幾課可能變了 */
@@ -280,17 +284,17 @@ internal class Chip(private val act: NookActivity) {
     }
 
     /** 開全圖的一課：開在它自己的頁。[at] 是從哪裡點的（卡片上、那一課），「打開中」寫在那裡；[again] 直接到要再考的題 */
-    private fun go(key: String, at: String = "$MAP/$key", again: Boolean = false) {
+    private fun go(key: String, at: String = "$MAP/$key", again: String? = null) {
         station = null; journey.forget()
         when (JSONObject(NativeNook.chipMapGo(key)).optString("go")) {
-            "example" -> open(0, at) { if (again) NativeNook.chipAgain(key) else NativeNook.chipOpen(key, -1) }
+            "example" -> open(0, at) { if (again != null) NativeNook.chipAgain(key) else NativeNook.chipOpen(key, -1) }
             "station" -> {
                 tapped = at; busy = null; retry = { go(key, at, again) }
                 station = OPEN_NOTE; act.wait("chipOpen")
                 journey.openStation({ JSONObject(NativeNook.chipMapGo(key)).let { if (it.isNull("station")) null else it.optInt("station") } }) { why -> station = "打不開：$why" }
                 if (journey.shown) station = null else act.render()
             }
-            "llm" -> { act.goTab(Llm.TAB); act.llm.openLesson(key) }
+            "llm" -> { act.llm.openLesson(key, again); act.goTab(Llm.TAB) }
             "wiki" -> act.openWikiTab(key)
         }
     }
@@ -301,7 +305,7 @@ internal class Chip(private val act: NookActivity) {
         if (l != null && (str(l, "q") != null || str(l, "source") != null || l.optBoolean("wave"))) return null
         val say = (station ?: busy?.takeIf { it != "讀取中…" })?.takeIf { tapped?.startsWith(MAP) == true }?.let { placed = true; opening(it) }
         val top = "$MAP-top"
-        val card = course.card(m, "接著學", map, { go(it, top) }, { d -> go(d.optString("lesson"), top, true) }, say?.takeIf { tapped == top }) { mapDay = null; act.render() }
+        val card = course.card(m, "接著學", map, { go(it, top) }, { d -> go(d.optString("lesson"), top, d.optString("lab")) }, say?.takeIf { tapped == top }) { mapDay = null; act.render() }
         // 兩個入口緊跟在最上面那張卡底下（同電腦版）：放在課表後面要捲過幾十課
         val head = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; addView(card); lab.door()?.let(::addView); mine.door()?.let(::addView) }
         return act.narrow(course.folded(m, head, say?.takeIf { tapped != top }?.let { tapped!!.substringAfter('/') to it }) { go(it) })
@@ -652,54 +656,10 @@ internal class Chip(private val act: NookActivity) {
     /** 停在「從原理推」「實際接」（key）；蓋在這一課的其他頁上面，返回就收起來 */
     private var leaf = ""
         set(key) { field = key; NativeNook.chipLeafOn(key) }
-    /** 排好的那頁留著，換分頁回來還在讀到的地方；[leafFor] 是哪一課的哪一頁、什麼外觀 */
-    private var leafWeb: WebView? = null
-    private var leafFor = ""
+    private val leafPage = LeafPage(act)
 
-    private fun dropLeaf() { leafWeb?.let(act::drop); leafWeb = null; leafFor = "" }
-
-    /** 跟 Wiki 頁同一種排法（樣式、CSP、不開 JS） */
-    private fun leafView(ex: String, at: String): View {
-        val now = act.wikiDoc("", "")
-        val key = "$ex\n$at\n$now"
-        leafWeb?.takeIf { leafFor == key }?.let { (it.parent as? ViewGroup)?.removeView(it); return it }
-        dropLeaf(); leafFor = key
-        val web = WebView(act).apply {
-            settings.javaScriptEnabled = false; settings.allowFileAccess = false; settings.allowContentAccess = false
-            with(act) { scaleText() }
-            setBackgroundColor(col(R.color.bg))
-        }.also { leafWeb = it }
-        act.load.execute {
-            val j = NativeNook.chipLeaf(at).takeIf { it != "null" }?.let(::JSONObject)
-            act.ui.post {
-                if (leafWeb !== web) return@post
-                if (j == null) { leaf = ""; act.render(); return@post }
-                val page = act.wikiDoc(j.optString("html"), "").toByteArray()
-                web.webViewClient = object : WebViewClient() {
-                    override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest) =
-                        if (r.isForMainFrame && r.url.toString() == LEAF_URL) WebResourceResponse("text/html", "utf-8", 200, "OK",
-                            mapOf("Content-Security-Policy" to j.optString("csp"), "Cache-Control" to "no-store"), ByteArrayInputStream(page))
-                        else act.notFound()
-                    // wiki:頁#節 在 App 裡開，返回就回這裡；https 交給系統瀏覽器
-                    override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean {
-                        val u = r.url
-                        if (r.isForMainFrame) when (u.scheme) {
-                            "wiki" -> u.schemeSpecificPart?.let { act.openWikiTab(it, u.fragment ?: "") }
-                            "https" -> act.openLink(u.toString())
-                        }
-                        return true
-                    }
-                    // 網頁程序死了：不接的話整個 App 跟著閃退
-                    override fun onRenderProcessGone(v: WebView, d: android.webkit.RenderProcessGoneDetail): Boolean {
-                        if (leafWeb === v) dropLeaf() else act.drop(v)
-                        drawNow(); return true
-                    }
-                }
-                web.loadUrl(LEAF_URL)
-            }
-        }
-        return web
-    }
+    private fun leafView(ex: String, at: String) =
+        leafPage.view("$ex\n$at", { NativeNook.chipLeaf(at) }, { leaf = ""; act.render() }, ::drawNow)
 
     // ---- 動手題 ----
 
@@ -1927,7 +1887,6 @@ internal class Chip(private val act: NookActivity) {
         const val ROW_DP = 28.0
         /** nook-draw chip_theme 的底色（還沒畫好時先塗這個，不閃白） */
         const val BG = 0xFF14171C.toInt()
-        const val LEAF_URL = "https://appassets.androidplatform.net/leaf"
         val KIND = mapOf("wave" to "波形", "src" to "原始碼", "gds" to "版圖", "sch" to "電路圖")
     }
 }

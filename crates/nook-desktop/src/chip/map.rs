@@ -8,7 +8,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::Sizable;
 use gpui_kit::{div, prelude::*, rgb, AnyElement, Context, Div, FontWeight, SharedString};
-use nook_core::llm::map::{Fetch, Go, Map, Tour};
+use nook_core::llm::map::{home, Fetch, Go, Map, Tour, CHIP};
 
 use super::journey::Jr;
 use crate::course::Folds;
@@ -34,7 +34,7 @@ pub(super) struct Panel {
 }
 
 impl Root {
-    pub(super) fn cm_map(&self) -> Option<&Map> {
+    pub(crate) fn cm_map(&self) -> Option<&Map> {
         self.chip.map.tour.map.as_ref()
     }
 
@@ -118,14 +118,17 @@ impl Root {
     }
 
     /// 開一課（過關作品也是）
-    pub(super) fn cm_open(&mut self, key: String, cx: &mut Context<Self>) {
-        self.cm_go(key, false, cx);
+    pub(crate) fn cm_open(&mut self, key: String, cx: &mut Context<Self>) {
+        self.cm_go(key, None, cx);
     }
 
-    fn cm_go(&mut self, key: String, again: bool, cx: &mut Context<Self>) {
+    /// `again`：從「今天再考」來的那題
+    fn cm_go(&mut self, key: String, again: Option<String>, cx: &mut Context<Self>) {
         (self.chip.map.note, self.chip.map.want) = (None, None);
-        match self.cm_map().and_then(|m| m.go(&key)) {
-            Some(Go::Example) => self.chip_lesson(&key, again, cx),
+        // 全圖還沒拿到（重開接回來的）也認得晶片課
+        let own = (home(&key) == CHIP).then_some(Go::Llm);
+        match self.cm_map().and_then(|m| m.go(&key)).or(own) {
+            Some(Go::Example) => self.chip_lesson(&key, again.is_some(), cx),
             Some(Go::Station) => {
                 let j = &self.chip.jr;
                 if j.study.all.find(&key).is_none() && !j.loading {
@@ -136,8 +139,7 @@ impl Root {
             }
             Some(Go::Llm) => {
                 self.go(Section::Llm, cx);
-                self.map_open(key, cx);
-                self.map_from_chip();
+                self.map_from_chip(key, again, cx);
             }
             Some(Go::Wiki) => {
                 self.go(Section::Wiki, cx);
@@ -211,8 +213,8 @@ impl Root {
                     .child(super::examples::para(&next))
                     .children(go),
             )
-            .children(course::again(m, "chip", t, cx, |r, _, lesson, cx| {
-                r.cm_go(lesson, true, cx)
+            .children(course::again(m, "chip", t, cx, |r, lab, lesson, cx| {
+                r.cm_go(lesson, Some(lab), cx)
             }))
             .children(stale)
             .children(busy)
@@ -314,6 +316,33 @@ mod tests {
             assert!(r.chip.jr.open && r.chip.jr.study.at == 1);
             r.cm_open("spec".into(), cx);
             assert!(r.section == crate::Section::Llm);
+        });
+    }
+
+    /// 晶片全圖點進來的課：左欄亮「晶片」；按「晶片」回全圖、從別頁按回那課、按「LLM」是 LLM 的全圖
+    // mutation：visit 直接 go → 按「LLM」還停在晶片的課
+    #[gpui_kit::test]
+    fn chip_lesson_belongs_to_chip(cx: &mut gpui_kit::TestAppContext) {
+        use crate::Section;
+        let (r, cx) = root(cx);
+        r.update(cx, |r, cx| {
+            let open = |r: &mut crate::Root, cx: &mut _| {
+                r.section = Section::Llm;
+                r.llm.map.tour.ask_lesson("chip-resistor-01");
+                r.map_mark_chip();
+                assert!(r.face() == Section::Chip);
+                let _: &mut gpui_kit::Context<crate::Root> = cx;
+            };
+            open(r, cx);
+            r.visit(Section::Wiki, cx);
+            assert!(r.face() == Section::Wiki);
+            r.visit(Section::Chip, cx);
+            assert!(r.section == Section::Llm && r.map_chip(), "回那課");
+            r.visit(Section::Chip, cx);
+            assert!(r.section == Section::Chip && !r.map_chip(), "回全圖");
+            open(r, cx);
+            r.visit(Section::Llm, cx);
+            assert!(r.face() == Section::Llm && !r.map_chip());
         });
     }
 }

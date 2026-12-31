@@ -282,9 +282,12 @@ impl Root {
     }
 
     fn jr_answer(&mut self, w: Jr, id: String, a: Answer, cx: &mut Context<Self>) {
-        let Some((ex, lab)) = self.jp(w).lab(w.ex(), &id) else {
+        let Some((mut ex, lab)) = self.jp(w).lab(w.ex(), &id) else {
             return;
         };
+        if let Some(home) = (self.llm.map.tour.lab_home(&id)).filter(|_| w == Jr::Llm) {
+            ex = home.into();
+        }
         self.jp_mut(w).failed.remove(&id);
         self.wait(w.lab_key(), cx);
         cx.notify();

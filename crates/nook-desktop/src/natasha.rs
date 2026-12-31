@@ -1058,7 +1058,7 @@ impl Root {
     /// 一段的名字（「在聊：…」「現在在看：…」）：一般那串寫現在這頁
     fn natasha_label_of(&self, topic: Option<&str>) -> String {
         if topic.is_none() {
-            return match self.page() {
+            return match self.face() {
                 Section::Natasha => "一般".into(),
                 Section::Chip if self.mychip_on() => "我的晶片".into(),
                 Section::Chip if self.lab_on() => "實驗桌".into(),
@@ -1068,7 +1068,10 @@ impl Root {
         natasha::topic_label(topic, |kind, key| match kind {
             "chip" => (self.chip_example_title(key)).or_else(|| {
                 use nook_core::journey::{name, EXAMPLE, LLM};
-                [EXAMPLE, LLM].contains(&key).then(|| name(key).into())
+                use nook_core::llm::map::CHIP;
+                [EXAMPLE, LLM, CHIP]
+                    .contains(&key)
+                    .then(|| name(key).into())
             }),
             "wiki" => self.wiki_title_of(key),
             "book" => (self.reading.as_ref())
@@ -1178,8 +1181,13 @@ impl Root {
                     }
                 } else if full && self.mychip_on() {
                     s.visible = self.mychip_seen();
-                } else if full && self.lab_on() {
-                    s.visible = self.lab_seen();
+                } else if self.lab_on() {
+                    if let Some(c) = self.lab_at() {
+                        (s.screen, s.chip) = ("chip", Some(c));
+                    }
+                    if full {
+                        s.visible = self.lab_seen();
+                    }
                 } else if full {
                     // 還沒開檔、沒點範例：範例清單（#1196；後端的 chip 要有設計，畫面留 natasha）
                     s.visible = self.cm_seen().unwrap_or_else(|| self.ex_seen());
@@ -1198,13 +1206,18 @@ impl Root {
             // 後端的 screen 是固定名單，沒有這一頁：畫面留 natasha，設計用文字帶
             // 開著學習路的一站：算晶片頁那條的 llm-from-scratch，後端照它帶題目和進度（#1195）
             Section::Llm => {
+                use nook_core::llm::map::home;
                 let j = &self.llm.jr;
                 let station = (j.study.ask(nook_core::journey::LLM)).filter(|_| j.open);
                 // 全圖、全圖開著一課（#1195）也算 llm-from-scratch
                 let code = self.map_mine();
                 let station = station.map(|(_, say)| say).or_else(|| self.map_seen());
                 if let Some(say) = &station {
-                    let design = nook_core::journey::LLM.to_owned();
+                    let lesson = (j.study.key().filter(|_| j.open)).or_else(|| self.map_open_key());
+                    let design = lesson
+                        .as_deref()
+                        .map_or(nook_core::journey::LLM, home)
+                        .into();
                     let file = code.map_or(nook_core::natasha::NO_FILE.into(), |c| c.file());
                     s.screen = "chip";
                     // 開著程式練習：他問的這一次帶上框裡的字
@@ -1213,11 +1226,7 @@ impl Root {
                         None => ChipAt {
                             design,
                             file,
-                            lesson: j
-                                .study
-                                .key()
-                                .filter(|_| j.open)
-                                .or_else(|| self.map_open_key()),
+                            lesson,
                             ..Default::default()
                         },
                     });
