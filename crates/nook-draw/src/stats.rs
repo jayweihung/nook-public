@@ -94,6 +94,9 @@ pub fn date_str(z: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// 年曆四級的深淺（強調色占多少）
+const LEVELS: [f64; 4] = [0.45, 0.63, 0.81, 1.0];
+
 /// 0 = 星期日
 fn weekday(z: i64) -> i64 {
     (z + 4).rem_euclid(7)
@@ -271,7 +274,9 @@ impl CalendarHeat {
         let max = sum.values().copied().fold(0.0, f64::max);
         let selected = selected.and_then(day_number);
         let since = self.since.as_deref().and_then(day_number);
-        let unrecorded = mix(c.bg, c.line, 0.4);
+        // 沒聽的日子墊淡一點，最淺的一級深一點，兩個才分得出來（深淺主題都是）
+        let unrecorded = mix(c.bg, c.line, 0.25);
+        let none = mix(c.bg, c.line, 0.75);
         let cell = g.pitch * 0.8;
         let mut out = vec![];
         for col in 0..g.cols {
@@ -295,11 +300,11 @@ impl CalendarHeat {
                 let v = sum.get(&z).copied().unwrap_or(0.0);
                 let color = if v > 0.0 && max > 0.0 {
                     let level = ((v / max) * 4.0).ceil().clamp(1.0, 4.0) as usize;
-                    mix(c.bg, c.accent, [0.3, 0.55, 0.8, 1.0][level - 1])
+                    mix(c.bg, c.accent, LEVELS[level - 1])
                 } else if since.is_some_and(|s| z < s) {
                     unrecorded
                 } else {
-                    c.line
+                    none
                 };
                 let (x, y) = (col as f64 * g.pitch, MONTH_H + row as f64 * g.pitch);
                 out.push(Prim::Rect {
@@ -612,7 +617,7 @@ mod tests {
         assert_eq!(last.4, "#884400");
         assert_eq!(r.len() as f64, (cols - 1.0) * 7.0 + 3.0);
         // 12/1 合計 900 秒（1/4 最多）→ 第 1 級；選中的有外框
-        let first_level = format!("#{:06x}", mix(C.bg, C.accent, 0.3));
+        let first_level = format!("#{:06x}", mix(C.bg, C.accent, LEVELS[0]));
         assert_eq!(r.iter().filter(|x| x.4 == first_level).count(), 1);
         assert_eq!(
             ps.iter()
@@ -642,8 +647,8 @@ mod tests {
         };
         let ps = cal.prims(w, h, &C, None);
         let r = rects(&ps);
-        let line = format!("#{:06x}", C.line);
-        let faint = format!("#{:06x}", mix(C.bg, C.line, 0.4));
+        let line = format!("#{:06x}", mix(C.bg, C.line, 0.75));
+        let faint = format!("#{:06x}", mix(C.bg, C.line, 0.25));
         assert_ne!(faint, line);
         let n = |color: &str| r.iter().filter(|x| x.4 == color).count();
         assert_eq!(n(&line), 1, "只有 12/14");
@@ -655,6 +660,27 @@ mod tests {
         }
         .prims(w, h, &C, None)
         .is_empty());
+    }
+
+    // mutation：最淺那級太淡、沒聽的格太深（兩個分不出來）→ 紅
+    #[test]
+    fn 年曆沒聽和聽一點分得出來() {
+        let bright = |c: u32| {
+            let [_, r, g, b] = c.to_be_bytes().map(|v| (f64::from(v) / 255.0).powf(2.2));
+            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+        };
+        // App 預設的淺色、深色：(底, 線, 強調)
+        for (bg, line, accent) in [
+            (0x00fb_faf7, 0x00e4_dfd4, 0x008a_5a2b),
+            (0x001b_1a18, 0x0033_302b, 0x00d9_a066),
+        ] {
+            let (none, little) = (
+                bright(mix(bg, line, 0.75)),
+                bright(mix(bg, accent, LEVELS[0])),
+            );
+            let ratio = none.max(little) / none.min(little);
+            assert!(ratio > 1.4, "{bg:06x} {ratio}");
+        }
     }
 
     // mutation：壞值不當 0、顏色不照長短、選中不變色、hit 回錯 key → 紅

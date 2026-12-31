@@ -369,7 +369,7 @@ impl Panel for Eyes {
                 ),
                 pick(
                     "levels",
-                    "",
+                    "電壓種類",
                     vec!["兩種電壓".into(), "四種電壓".into()],
                     usize::from(self.four),
                 ),

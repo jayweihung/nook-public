@@ -332,6 +332,7 @@ impl Panel for Loops {
                     self.step = 0;
                 }
             }
+            "pause" => self.playing = false,
             "tick" if self.playing => {
                 self.go(self.step + 1);
                 self.playing = self.step < self.total();
@@ -404,6 +405,24 @@ mod tests {
         let mut m = Math::new("loops", &json!({})).unwrap();
         m.set("tick", 0.0);
         assert_eq!(m.parts()[0].lines[0].value, "0／32");
+        // 手機回到這一課時送的：按鈕要回到「播放」
+        let button = |m: &Math| {
+            (m.parts()[0].knobs.iter())
+                .find_map(|k| match k {
+                    Knob::Press { key, label } if key == "play" => Some(label.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(button(&m), "播放");
+        m.set("play", 0.0);
+        assert_eq!(button(&m), "停");
+        m.set("play", 0.0);
+        assert_eq!(button(&m), "播放");
+        m.set("play", 0.0);
+        m.set("pause", 0.0);
+        assert_eq!(button(&m), "播放");
+        assert!(!m.playing());
         m.set("play", 0.0);
         for _ in 0..32 {
             assert!(m.playing());

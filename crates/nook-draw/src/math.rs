@@ -39,6 +39,7 @@ mod noise;
 mod passrate;
 mod pll;
 mod process;
+mod ring;
 mod sample;
 mod scale;
 mod sched;
@@ -163,6 +164,7 @@ enum Kind {
     Pll(pll::Pll),
     Dram(dram::Dram),
     Eye(eye::Eyes),
+    Ring(ring::Ring),
     Process(process::Process),
     // 放堆上：不然 math 的 Kind 整個被它撐大
     Ablate(Box<arch::Ablate>),
@@ -247,6 +249,7 @@ impl Math {
             "pll" => Kind::Pll(pll::Pll::new(params)),
             "dram" => Kind::Dram(dram::Dram::new(params)),
             "eye" => Kind::Eye(eye::Eyes::new(params)),
+            "ring" => Kind::Ring(ring::Ring::new(params)),
             _ => return None,
         };
         Some(Math { kind })
@@ -304,6 +307,7 @@ impl Math {
             Kind::Pll(p) => p,
             Kind::Dram(p) => p,
             Kind::Eye(p) => p,
+            Kind::Ring(p) => p,
             Kind::Ablate(p) => p.as_ref(),
         }
     }
@@ -360,6 +364,7 @@ impl Math {
             Kind::Pll(p) => p,
             Kind::Dram(p) => p,
             Kind::Eye(p) => p,
+            Kind::Ring(p) => p,
             Kind::Ablate(p) => p.as_mut(),
         }
     }

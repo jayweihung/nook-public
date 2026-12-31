@@ -71,6 +71,8 @@ internal class LlmMath(private val act: NookActivity) {
         val formula = m.optJSONArray("formula") ?: JSONArray()
         if (formula.length() > 0) put(text("式子", 14f, col(R.color.fg), true), 20)
         for (i in 0 until formula.length()) put(text("", 15f, col(R.color.fg)).apply { val r = formula.getJSONArray(i); text = line(r); contentDescription = aloud(r); Rich.fit(this) }, 4)
+        // 播到一半離開再回來：停下來，按鈕回到「播放」（離開時計時已經斷了）
+        if (parts.isNotEmpty()) got(set("pause", 0.0))
         if (parts.isNotEmpty()) put(act.soft("回到一開始") { got(JSONObject(NativeNook.mathDo("reset", "", 0, 0.0, 0.0, 0.0))) }, 8, WRAP_CONTENT)
     }
 
@@ -193,7 +195,9 @@ internal class LlmMath(private val act: NookActivity) {
             else -> { // 連著的按鈕排同一行，放不下才換行；一顆一行會把圖擠出畫面
                 val row = (box.getChildAt(box.childCount - 1) as? LlmMap.Wrap)?.takeIf { it.tag == "press" }
                     ?: LlmMap.Wrap(act, act.dp(8)).also { it.tag = "press"; box.put(it, 4) }
-                row.addView(act.soft(label) { got(set(key, 0.0)) }); return {}
+                // 按鈕的字會變（播放／停）：建一次，之後跟著換
+                val button = act.soft(label) { got(set(key, 0.0)) }
+                row.addView(button); return { j -> button.text = j.optString("label") }
             }
         }
     }

@@ -134,14 +134,16 @@ fn act(what: &str, key: &str, at: usize, w: f64, x: f64, y: f64) -> Value {
         }
         _ => {}
     }
-    if let (true, Some(dir)) = (
-        matches!(what, "up" | "tap" | "set" | "reset"),
-        crate::chip::dir(),
-    ) {
+    if let (true, Some(dir)) = (keeps(what, key), crate::chip::dir()) {
         let now = (what != "reset").then(|| t.math.save());
         Toys::stored(dir).put(&t.key, now, Some(dir));
     }
     json!({"grab": grab, "parts": all(&t.math), "playing": t.math.playing()})
+}
+
+/// 這一下要不要記在這台。"pause" 是畫面每次打開課都送的，不是他撥的：記了，課改起始值後他還看到舊的
+fn keeps(what: &str, key: &str) -> bool {
+    matches!(what, "up" | "tap" | "set" | "reset") && key != "pause"
 }
 
 /// 第 `at` 張圖：w 寬（dp）、dpr 倍的 PNG，多高照圖
@@ -225,4 +227,14 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_mathPng<'l>(
             None => std::ptr::null_mut(),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn opening_a_lesson_keeps_nothing() {
+        assert!(!super::keeps("set", "pause"));
+        assert!(super::keeps("set", "play"));
+        assert!(super::keeps("reset", ""));
+    }
 }
