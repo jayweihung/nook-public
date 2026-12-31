@@ -139,6 +139,7 @@ impl Root {
             .min_w_0()
             .h(px(HEIGHT))
             .cursor_pointer()
+            .on_mouse_down(gpui_kit::MouseButton::Left, crate::ui::own_drag)
             .on_mouse_down(MouseButton::Left, {
                 let hit = hit.clone();
                 cx.listener(move |r, ev: &MouseDownEvent, _, cx| {

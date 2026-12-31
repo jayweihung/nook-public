@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -13,8 +12,8 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, IconName, Sizable};
 use gpui_kit::{
-    div, prelude::*, rgb, AnyElement, Context, Focusable, FontWeight, ImageSource, MouseButton,
-    ScrollHandle, Window,
+    div, prelude::*, rgb, AnyElement, Context, Focusable, FontWeight, MouseButton, ScrollHandle,
+    Window,
 };
 use nook_core::api::ApiError;
 use nook_core::chat::{go_on_only, hold_only};
@@ -851,7 +850,10 @@ impl Root {
             let last = i + 1 == h.asks.len();
             // 正在念最新那題：keep_up 顧著那句，晚到的圖不另外往回捲
             let pin = (said.is_none() || !last || s.away).then_some((&s.page, 0.5));
-            let fig = (a.figure.as_ref()).and_then(|f| s.hand_figs.view(a.id, f, w, pin, t, cx));
+            let fig = (a.figure.as_ref()).and_then(|f| {
+                s.hand_figs
+                    .view(a.id, f, w, pin, self.fig_spin.as_ref(), t, cx)
+            });
             d = d.child(ask_card(
                 i,
                 last,
@@ -942,6 +944,7 @@ impl Root {
                 Tooltip::new("按一下問老師，講完自動送出；也可以按住說、放開送出。老師會先停下來")
                     .build(w, cx)
             })
+            .on_mouse_down(gpui_kit::MouseButton::Left, crate::ui::own_drag)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|r, _, _, cx| r.hand_talk_down(cx)),
@@ -1040,9 +1043,11 @@ fn ask_card(
         .child(if a.waiting() {
             ui::waiting(("hand-wait", i), words, t)
         } else {
-            let from = said.as_ref().map(|at| at.start).filter(|_| running || last);
             let id = ("hand-answer", i);
-            let md = said_view(id, &words, said, t.accent, page.is_some(), window, cx);
+            let follow = page.is_some();
+            let laid = said_view(id, &words, running, said, t.accent, follow, window, cx);
+            let md = laid.md.clone();
+            let from = laid.from.filter(|_| running || last);
             if let (Some(from), Some(page)) = (from, &page) {
                 keep_up(Some((md.clone(), from)), page.clone(), window);
             }
@@ -1058,7 +1063,9 @@ fn ask_card(
                         })
                         .selectable(true)
                         .stream_fade(running)
-                        .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
+                        .image_source(
+                            laid.pictures(tx(14.).into(), if failed { t.muted } else { t.fg }),
+                        )
                         // 寫到一半的連結不開，等答完、出處核過
                         .link(move |l, _| (!running && opens(&l.url, &sources)).then(|| l.clone()))
                         .on_link_click(move |url, _, window, cx| {

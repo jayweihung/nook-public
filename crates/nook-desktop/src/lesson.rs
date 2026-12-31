@@ -1467,7 +1467,9 @@ impl Root {
                         .w(tx(56.))
                         .pt(px(3.))
                         .child(b.label.clone()),
-                    None => div().text_color(rgb(c.good)).child("•"),
+                    None => div()
+                        .text_color(rgb(c.good))
+                        .child(crate::ui::unpicked("•")),
                 };
                 let l = step.map_or(l, |b| b.text.clone());
                 let on = said.as_ref().filter(|m| m.block == i);

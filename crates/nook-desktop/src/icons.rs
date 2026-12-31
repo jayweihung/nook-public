@@ -45,6 +45,7 @@ gpui_kit::assets::icon_assets!(
         SlidersHorizontal,
         Telescope,
         Trash,
+        Upload,
         Volume2,
         VolumeX,
         X,

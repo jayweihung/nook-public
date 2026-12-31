@@ -54,6 +54,7 @@ mod rich;
 mod study;
 mod thread;
 mod trend;
+mod upload;
 mod wiki;
 mod wiki_log;
 mod wiki_src;
@@ -884,6 +885,7 @@ pub fn sign_out() -> Option<String> {
     study::forget();
     wiki::forget();
     words::forget();
+    upload::forget(); // 傳到一半的書馬上停
     avatar::close(); // 人物的 GPU 和模型也放掉；模型檔由 avatarForget 刪（§5.4）
     forget_shelf();
     let api = API.write().unwrap_or_else(|e| e.into_inner()).take();

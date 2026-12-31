@@ -32,9 +32,12 @@ mod login;
 mod media;
 mod natasha;
 mod palette;
+#[cfg(test)]
+mod pick;
 mod picture;
 mod podcast;
 mod settings;
+mod shapes;
 mod shelf;
 mod spin;
 mod split;
@@ -47,6 +50,7 @@ mod theme;
 mod trend;
 mod ui;
 mod update;
+mod upload;
 mod voice;
 mod web;
 mod whatsnew;
@@ -66,9 +70,9 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable, TitleBar};
 use gpui_kit::{
-    actions, canvas, div, prelude::*, rgb, size, App, Bounds, Context, Entity, FocusHandle,
-    FontWeight, Image, KeyBinding, Menu, MenuItem, Pixels, SharedString, Size, Subscription, Task,
-    TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions,
+    actions, canvas, div, prelude::*, rgb, size, App, Bounds, Context, Entity, ExternalPaths,
+    FocusHandle, FontWeight, Image, KeyBinding, Menu, MenuItem, Pixels, SharedString, Size,
+    Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowKind, WindowOptions,
 };
 use nook_core::api::{Annotation, ApiError, Book, Client, Got, Token};
 use nook_core::cache::BookKind;
@@ -352,6 +356,10 @@ struct Root {
     /// 影音頁齒輪開的播客來源設定；None 是沒開
     podcasts: Option<podcast::Podcasts>,
     anna: Option<anna::Anna>,
+    /// 上傳到一半的書（關掉小窗也還在傳）
+    upload: Option<upload::UpBox>,
+    /// 回答裡拖著轉的那個零件
+    fig_spin: Option<spin::Spin>,
     /// 書庫、影音標題列的「整理名單」；None 是沒開
     wiki_queue: Option<wiki_queue::WikiQueue>,
     /// ⌘K 快速跳到；開著才有
@@ -634,6 +642,8 @@ impl Root {
             catalog: catalog::Catalog::default(),
             podcasts: None,
             anna: None,
+            upload: None,
+            fig_spin: None,
             wiki_queue: None,
             palette: None,
             recent: Vec::new(),
@@ -1713,6 +1723,8 @@ impl Root {
         self.catalog = catalog::Catalog::default();
         self.podcasts = None;
         self.anna = None;
+        self.upload = None;
+        self.fig_spin = None;
         self.wiki_queue = None;
         self.palette = None;
         self.recent.clear();
@@ -1956,7 +1968,7 @@ impl Root {
                                 .line_height(tx(25.))
                                 .line_clamp(4)
                                 .text_ellipsis()
-                                .child(ui::clip(&a.selected_text, line, 4)),
+                                .child(ui::clipped(&a.selected_text, line, 4)),
                         )
                         .children(a.note.clone().filter(|n| !n.is_empty()).map(|n| {
                             div()
@@ -2542,6 +2554,8 @@ impl Render for Root {
         }
         let podcasts = self.podcasts_view(t, window, cx);
         let anna = self.anna_view(t, window, cx);
+        let upload = self.upload_view(t, cx);
+        let hover = t.hover;
         let wiki_queue = self.wiki_queue_view(t, window, cx);
         let palette = self.palette_view(t, window, cx);
         let whats_new = self.whats_new_view(t, window, cx);
@@ -2556,6 +2570,7 @@ impl Render for Root {
         let covered = (lay == Layout::Narrow && self.drawer_open)
             || podcasts.is_some()
             || anna.is_some()
+            || upload.is_some()
             || wiki_queue.is_some()
             || palette.is_some()
             || whats_new.is_some()
@@ -2913,7 +2928,13 @@ impl Render for Root {
                 None if self.wiki_src.tab.is_some() => {
                     d.child(ui::enter("in-src", self.wiki_src_view(t, cx)))
                 }
-                None => d.child(ui::enter("in-shelf", self.shelf_view(t, cx))),
+                // 檔案拖進書架：選好，還要按「上傳」才會讀
+                None => d
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(rgb(hover)))
+                    .on_drop(cx.listener(|r, p: &ExternalPaths, window, cx| {
+                        r.upload_take(p.paths(), window, cx)
+                    }))
+                    .child(ui::enter("in-shelf", self.shelf_view(t, cx))),
             })
             .when(in_hot && report.is_none() && video.is_none(), |d| {
                 d.child(ui::enter("in-hot", self.hot_view(t, cx)))
@@ -2965,12 +2986,14 @@ impl Render for Root {
 
         div()
             .track_focus(&self.focus)
+            .map(|d| self.shapes_follow(d, cx))
             // 按住說話的鍵先攔（輸入框有焦點也算）
             .capture_key_down(cx.listener(|r, ev: &gpui_kit::KeyDownEvent, _, cx| {
                 if bigfig::key(ev, cx)
                     || r.anim_key(ev, cx)
                     || r.whats_new_key(ev, cx)
                     || r.wiki_queue_key(ev, cx)
+                    || r.upload_key(ev, cx)
                     || r.natasha_key_down(ev, cx)
                 {
                     cx.stop_propagation();
@@ -3023,12 +3046,19 @@ impl Render for Root {
                     .min_h_0()
                     .flex()
                     .when(lay != Layout::Narrow && !full, |d| {
-                        d.child(self.sidebar(t, lay == Layout::Mid, cx))
+                        d.child(ui::apart(
+                            "pick-sidebar",
+                            self.sidebar(t, lay == Layout::Mid, cx),
+                        ))
                     })
                     .when(lay == Layout::Wide && !full, |d| {
                         d.child(self.splitter(&split::SIDEBAR, t, cx))
                     })
-                    .child(center.text_selection_scope(Pane::Main.scope(cx)))
+                    // 反白只在按下去的那一欄裡：從內容拖出去不會連側欄的字一起選
+                    .child(ui::apart(
+                        "pick-main",
+                        center.text_selection_scope(Pane::Main.scope(cx)),
+                    ))
                     .children(natasha_strip)
                     .when_some(natasha_panel, |d, panel| {
                         if dock {
@@ -3038,23 +3068,25 @@ impl Render for Root {
                         }
                     })
                     .when(lay == Layout::Narrow && self.drawer_open, |d| {
-                        d.child(crate::ui::scrim("drawer-scrim").on_click(cx.listener(
-                            |r, _, _, cx| {
+                        d.child(crate::ui::scrim(
+                            "drawer-scrim",
+                            cx.listener(|r, _, _, cx| {
                                 r.drawer_open = false;
                                 cx.notify();
-                            },
-                        )))
+                            }),
+                        ))
                         .child(overlay(div()).left_0().child(self.sidebar(t, false, cx)))
                     })
                     .children(self.split_watch(cx))
                     .children(self.ask_pick_view(t, cx))
                     .children(self.words_float(t, window, cx))
                     .children(anim)
-                    .children(podcasts)
-                    .children(anna)
-                    .children(wiki_queue)
-                    .children(palette)
-                    .children(whats_new)
+                    .children(podcasts.map(|d| ui::apart("pick-podcasts", d)))
+                    .children(anna.map(|d| ui::apart("pick-anna", d)))
+                    .children(upload.map(|d| ui::apart("pick-upload", d)))
+                    .children(wiki_queue.map(|d| ui::apart("pick-wiki-queue", d)))
+                    .children(palette.map(|d| ui::apart("pick-palette", d)))
+                    .children(whats_new.map(|d| ui::apart("pick-whats-new", d)))
                     .children(big_fig),
             )
     }
@@ -3316,6 +3348,14 @@ impl Root {
                                 window.dispatch_keystroke(k, cx);
                             }
                         }
+                        // 印出反白到的字（⌘C 會貼出來的），不動剪貼簿
+                        ("sel", _) => {
+                            let t = gpui_kit::base::TextSelection::selected_text(window, cx);
+                            // 焦點不在 App 裡時按 ⌘C 沒人接
+                            let copy = gpui_kit::component::input::Copy;
+                            let heard = window.is_action_available(&copy, cx);
+                            eprintln!("nook: SEL {t:?} copy={heard}");
+                        }
                         ("c", [x, y]) => {
                             rest.push(click(window, cx, MouseButton::Left, false, *x, *y, 1))
                         }
@@ -3449,6 +3489,11 @@ impl Root {
                         ("nk" | "nc", _) => web::real_input(kind, arg),
                         ("do", _) => {
                             let _ = this.update(cx, |r, cx| r.trace_do(arg, cx));
+                        }
+                        // 當作把這些檔（`|` 隔開）拖進書架
+                        ("up", _) => {
+                            let files: Vec<_> = arg.split('|').map(Into::into).collect();
+                            let _ = this.update(cx, |r, cx| r.upload_take(&files, window, cx));
                         }
                         ("pic", _) => {
                             let raw = vec![picture::Raw::File(arg.into())];

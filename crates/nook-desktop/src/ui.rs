@@ -20,8 +20,8 @@ use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::{Icon, IconName, Selectable, Sizable};
 use gpui_kit::{
     div, ease_out_quint, hsla, point, prelude::*, relative, rgb, rgba, Anchor, Animation,
-    AnimationExt, App, BoxShadow, Div, ElementId, FontWeight, Hsla, Rgba, SharedString, Stateful,
-    Window,
+    AnimationExt, App, BoxShadow, ClickEvent, Div, ElementId, FontWeight, Hsla, Rgba, SharedString,
+    Stateful, StyledText, Window,
 };
 
 use crate::theme::{px, tx, Tokens};
@@ -33,14 +33,25 @@ pub fn tint(c: u32, a: u8) -> Rgba {
     rgba((c << 8) | a as u32)
 }
 
-/// 小視窗後面那層暗的底。擋住滑鼠：點旁邊關掉時不會按到後面的書，滾輪也不會捲到後面
-pub fn scrim(id: &'static str) -> Stateful<Div> {
+/// 小視窗後面那層暗的底，點它就關。擋住滑鼠：點旁邊關掉時不會按到後面的書，滾輪也不會捲到後面。
+/// 在視窗裡選字、滑到外面才放開不算點旁邊，不然字還沒複製視窗就不見了
+pub fn scrim(
+    id: &'static str,
+    close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
     div()
         .id(id)
         .absolute()
         .inset_0()
         .occlude()
         .bg(gpui_kit::black().opacity(0.3))
+        .on_click(move |e, window, cx| {
+            let dragged = matches!(e, ClickEvent::Mouse(m)
+                if (m.up.position - m.down.position).magnitude() > 6.);
+            if !dragged {
+                close(e, window, cx);
+            }
+        })
 }
 
 /// 卡片：沒有框線。淺色靠一圈很淡的邊和影子浮起來，深色靠底色亮一階
@@ -389,6 +400,11 @@ pub fn clip(s: &str, line: f32, lines: u8) -> String {
     }
 }
 
+/// [`clip`] 切過的一段字：反白到「…」時貼出整段
+pub fn clipped(s: &str, line: f32, lines: u8) -> StyledText {
+    StyledText::new(clip(s, line, lines)).copy_as(s.to_owned())
+}
+
 /// 搜尋結果的兩行摘要；`width` 是清單多寬（[`crate::media::width_probe`] 量的），一列最寬 `max`
 pub fn hit_snippet(s: &str, width: f32, max: f32, t: &Tokens) -> Div {
     let line = (width.min(max) - 24.) / crate::theme::unpx(tx(13.));
@@ -399,7 +415,7 @@ pub fn hit_snippet(s: &str, width: f32, max: f32, t: &Tokens) -> Div {
         .text_color(rgb(t.muted))
         .line_clamp(2)
         .text_ellipsis()
-        .child(clip(s, line, 2))
+        .child(clipped(s, line, 2))
 }
 
 /// 滑到 `group` 那張卡片上才出的鈕；鍵盤走到它時也看得到
@@ -527,6 +543,21 @@ pub fn page_keys(h: &gpui_kit::ScrollHandle, key: &str, shift: bool) -> bool {
     true
 }
 
+/// 反白時跳過的小字（字幕前面的時間、「廣告」標籤）：複製一段字幕只要句子
+pub(crate) fn unpicked(s: impl Into<SharedString>) -> StyledText {
+    StyledText::new(s).own_selection()
+}
+
+/// 一欄、一個小視窗各自反白：在裡面按下去拖，不會連隔壁欄的字一起選
+pub(crate) fn apart(id: &'static str, e: impl IntoElement) -> impl IntoElement {
+    gpui_kit::base::contain_text_selection(id, e)
+}
+
+/// 這裡按住拖是在做別的事（拉波形、播放條、旋鈕、按住說話），不要順便把旁邊的字反白
+pub(crate) fn own_drag(_: &gpui_kit::MouseDownEvent, _: &mut Window, cx: &mut App) {
+    gpui_kit::base::GlobalState::suppress_text_selection(cx);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{clip, scrim};
@@ -546,7 +577,7 @@ mod tests {
                         .size_full()
                         .on_click(cx.listener(|t, _, _, _| t.0 += 1)),
                 )
-                .child(scrim("s").on_click(cx.listener(|t, _, _, _| t.1 += 1)))
+                .child(scrim("s", cx.listener(|t, _, _, _| t.1 += 1)))
         }
     }
 
@@ -556,6 +587,11 @@ mod tests {
         cx.run_until_parked();
         let at = gpui_kit::point(gpui_kit::px(20.), gpui_kit::px(20.));
         cx.simulate_click(at, Modifiers::default());
+        assert_eq!(v.read_with(cx, |t, _| (t.0, t.1)), (0, 1));
+        // 選字滑出來才放開：不關
+        let far = gpui_kit::point(gpui_kit::px(200.), gpui_kit::px(20.));
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(far, gpui_kit::MouseButton::Left, Modifiers::default());
         assert_eq!(v.read_with(cx, |t, _| (t.0, t.1)), (0, 1));
     }
 

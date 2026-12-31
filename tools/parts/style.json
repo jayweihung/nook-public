@@ -16,8 +16,15 @@
     "plastic_light": "#d8d5cc",
     "glass": "#e8eef2",
     "copper": "#b87333",
-    "solder": "#9aa0a6"
+    "solder": "#9aa0a6",
+    "brass": "#c9a24a",
+    "blue_coat": "#2d63b8",
+    "green_coat": "#3d6b45",
+    "cds": "#c9602a",
+    "ceramic_cap": "#d98c2b",
+    "glass_red": "#cf5a2e"
   },
+  "mark": "#19b866",
   "signal": {
     "_說明": "跟電路圖動畫（nook-core/src/anim.rs）同一組；不只靠顏色分，另外寫 + − 或形狀",
     "plus": "#f0a43c",

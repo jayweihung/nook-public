@@ -681,6 +681,7 @@ struct PaintedSelectionLayout {
     bounds: Bounds<Pixels>,
     line_height: Pixels,
     len: usize,
+    align: TextAlign,
 }
 
 impl PaintedSelectionLayout {
@@ -690,6 +691,7 @@ impl PaintedSelectionLayout {
             bounds: layout.bounds(),
             line_height: layout.line_height(),
             len: layout.len(),
+            align: layout.align(),
         }
     }
 
@@ -877,7 +879,7 @@ impl Inline {
             &self.state,
             RetainedLayout {
                 state: Arc::downgrade(&self.state),
-                styled_text: mem::replace(&mut self.styled_text, StyledText::new("")),
+                styled_text: mem::replace(&mut self.styled_text, StyledText::new("").own_selection()),
                 text: self.text.clone(),
                 runs,
                 text_style,
@@ -919,7 +921,7 @@ impl Inline {
             links: Rc::new(links),
             highlights,
             text: text.clone(),
-            styled_text: StyledText::new(text),
+            styled_text: StyledText::new(text).own_selection(),
             text_style: None,
             paint_origin: None,
             selection_bounds: None,
@@ -1486,7 +1488,7 @@ impl Element for Inline {
         };
 
         if !HAND_OVER_SHAPED_TEXT {
-            self.styled_text = StyledText::new(self.text.clone()).with_runs(runs);
+            self.styled_text = StyledText::new(self.text.clone()).own_selection().with_runs(runs);
             let (layout_id, _) =
                 self.styled_text
                     .request_layout(global_element_id, inspector_id, window, cx);
@@ -1504,7 +1506,7 @@ impl Element for Inline {
         });
         self.styled_text = match retained {
             Some(retained) => retained.styled_text.with_runs(runs.clone()),
-            None => StyledText::new(self.text.clone()).with_runs(runs.clone()),
+            None => StyledText::new(self.text.clone()).own_selection().with_runs(runs.clone()),
         };
         self.retained_key = Some((runs, text_style, scale_factor));
         let (layout_id, _) =
@@ -2173,6 +2175,8 @@ trait SelectionGeometry {
     fn len(&self) -> usize;
     fn origin(&self) -> Point<Pixels>;
     fn line_height(&self) -> Pixels;
+    /// NOOK: 怎麼對齊、在多寬裡面對齊。
+    fn align(&self) -> (TextAlign, Pixels);
     fn with_lines<R>(&self, f: impl FnOnce(&[Arc<gpui::WrappedLineLayout>]) -> R) -> R;
 }
 
@@ -2185,6 +2189,9 @@ impl SelectionGeometry for TextLayout {
     }
     fn line_height(&self) -> Pixels {
         TextLayout::line_height(self)
+    }
+    fn align(&self) -> (TextAlign, Pixels) {
+        (TextLayout::align(self), TextLayout::bounds(self).size.width)
     }
     fn with_lines<R>(&self, f: impl FnOnce(&[Arc<gpui::WrappedLineLayout>]) -> R) -> R {
         let lines = TextLayout::line_layouts(self);
@@ -2201,6 +2208,9 @@ impl SelectionGeometry for PaintedSelectionLayout {
     }
     fn line_height(&self) -> Pixels {
         self.line_height
+    }
+    fn align(&self) -> (TextAlign, Pixels) {
+        (self.align, self.bounds.size.width)
     }
     fn with_lines<R>(&self, f: impl FnOnce(&[Arc<gpui::WrappedLineLayout>]) -> R) -> R {
         f(&self.lines)
@@ -2226,6 +2236,7 @@ fn project_selection(
                     origin: text_layout.origin(),
                     line_height: text_layout.line_height(),
                     selection_bounds,
+                    align: text_layout.align(),
                 },
                 selection_start,
                 selection_end,

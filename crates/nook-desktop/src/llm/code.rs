@@ -544,7 +544,8 @@ impl Root {
                 .into_any_element()
         } else {
             (div().flex_1().min_h_0().flex())
-                .child(
+                .child(crate::ui::apart(
+                    "pick-code-task",
                     (div()
                         .id("code-task")
                         .flex_none()
@@ -554,7 +555,7 @@ impl Root {
                     .track_scroll(&self.llm.code.scroll)
                     .pb(px(24.))
                     .child(task),
-                )
+                ))
                 .child(
                     (div().flex_none().h_full().px(px(10.)))
                         .child(self.splitter(&CODE_TASK, t, cx)),

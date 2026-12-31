@@ -22,13 +22,14 @@ use gpui_kit::{
     div, img, linear_color_stop, linear_gradient, prelude::*, rgb, rgba, Anchor, AnyElement, App,
     Bounds, Context, Div, Entity, Focusable, Hsla, ImageSource, KeyDownEvent, KeyUpEvent,
     MouseButton, MouseDownEvent, PathPromptOptions, Pixels, PlatformInput, RenderImage,
-    ScrollEvent, ScrollHandle, SharedString, Stateful, Subscription, Task, Window,
+    ScrollEvent, ScrollHandle, SharedString, SharedUri, Stateful, Subscription, Task, Window,
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::chat::stay::{self, Move, Place, Stay};
 use nook_core::chat::turns::{Act, Turns};
 use nook_core::chat::{go_on_only, hold_only, Event, Hers, Said};
 use nook_core::look::{mix, Figure};
+use nook_core::math::Answer;
 use nook_core::natasha::{
     self, BookAt, ChipAt, Cut, Follow, HearAt, How, Line, Live, MediaAt, MoodAt, Seeing, Speech,
     TrendAt, WikiAt,
@@ -51,6 +52,7 @@ use crate::picture::{self, Raw, Seen, Shot, Thumb};
 use crate::stage::{self, Stage};
 use crate::theme::{self, px, tx, Tokens};
 use crate::voice::{self, Ears, Mic, Recorder, Speaker, Talk};
+use crate::wiki::Maths;
 use crate::{askpick, late, ui, Root, Section};
 
 mod chat;
@@ -589,18 +591,63 @@ pub(crate) fn hear(api: &Client, rec: Recorder, at: &HearAt) -> Result<String, O
     }
 }
 
-/// 對話串裡一則的字（`id` 是第幾則）；`said`（原文 byte 範圍）是正在念的那句，標淡底（同老師講課的那句），`follow` 時換句就捲到看得到。
+/// 排好的一則（[`said_view`]）
+pub(crate) struct Laid {
+    pub(crate) md: Entity<TextViewState>,
+    maths: Arc<Maths>,
+    /// 正在念的那句從排好的字的哪裡起
+    pub(crate) from: Option<usize>,
+}
+
+impl Laid {
+    /// 給 `TextView::image_source`：只畫公式（字級 `size`、顏色 `color`）；模型寫的圖片網址不抓
+    pub(crate) fn pictures(
+        &self,
+        size: f32,
+        color: u32,
+    ) -> impl Fn(&SharedUri) -> ImageSource + 'static {
+        let (maths, color) = (self.maths.clone(), format!("#{color:06x}"));
+        move |url| match maths.at(url, size, &color) {
+            Some(m) => ImageSource::Image(m),
+            None => ImageSource::Custom(Arc::new(|_, _| None)),
+        }
+    }
+}
+
+/// 對話串裡一則的字（`id` 是第幾則），公式排成數學的樣子；`writing`：還在寫，寫到一半的公式先不出來。`said`（原文 byte 範圍）是正在念的那句，標淡底（同老師講課的那句），`follow` 時換句就捲到看得到。
 /// 標記只在變了的時候換：每換一次元件就重畫一次
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn said_view(
     id: (&'static str, usize),
     body: &str,
+    writing: bool,
     said: Option<Range<usize>>,
     accent: u32,
     follow: bool,
     window: &mut Window,
     cx: &mut App,
-) -> Entity<TextViewState> {
-    let (body, at) = nook_core::bold::bold_said(body, said.clone().unwrap_or_default());
+) -> Laid {
+    // 每一格畫面都會來：字沒變就用排好的
+    let laid = window.use_keyed_state(
+        id,
+        cx,
+        |_, _| None::<(String, bool, Arc<Answer>, Arc<Maths>)>,
+    );
+    let old = (laid.read(cx).as_ref()).filter(|(b, w, ..)| b == body && *w == writing);
+    let (answer, maths) = match old {
+        Some((_, _, a, m)) => (a.clone(), m.clone()),
+        None => {
+            let mut a = Answer::new(body, writing);
+            let m = Maths::new(std::mem::take(&mut a.maths));
+            let a = Arc::new(a);
+            let now = Some((body.to_owned(), writing, a.clone(), m.clone()));
+            laid.update(cx, |l, _| *l = now);
+            (a, m)
+        }
+    };
+    let said = said.map(|at| answer.at(at));
+    let (body, at) = nook_core::bold::bold_said(&answer.md, said.clone().unwrap_or_default());
+    let from = said.as_ref().map(|_| at.start);
     let (body, said) = (body.as_str(), said.map(|_| at));
     let md = window.use_keyed_state(id, cx, |_, cx| {
         TextViewState::markdown(body, cx).hit_testable(true)
@@ -624,7 +671,7 @@ pub(crate) fn said_view(
         });
         mark.update(cx, |m, _| *m = now);
     }
-    md
+    Laid { md, maths, from }
 }
 
 /// 跟著最新的：每次畫都往下捲到底。`said`：正在念最後這則的哪裡（原文第幾個 byte 起），那句不捲出去。
@@ -3018,6 +3065,11 @@ impl Root {
         let said = self.natasha_reading();
         let (follow, scroll) = (!self.natasha.away, &self.natasha.scroll);
         let written = self.natasha.lines.lines().len();
+        // 存好了、字還在補的那則
+        let filling = self.natasha.tail.as_ref().and_then(|(body, _)| {
+            let lines = self.natasha.lines.lines();
+            (lines.iter().rposition(Line::hers)).filter(|i| lines[*i].body == *body)
+        });
         // 在念的是最後這則（或還在寫的）就連那句一起顧；在重念以前那則，畫面留在那則
         let newest = if self.natasha.wrote().is_empty() {
             written.saturating_sub(1)
@@ -3069,7 +3121,7 @@ impl Root {
             Some((line, _)) if *line != newest && i < *line => Some(f32::INFINITY),
             _ => None,
         };
-        let figs = &self.natasha.figs;
+        let (figs, spin) = (&self.natasha.figs, self.fig_spin.as_ref());
         let mut bubble = |i: usize,
                           body: &str,
                           hers: bool,
@@ -3083,13 +3135,14 @@ impl Root {
                     f,
                     (w - 32.).min(820.),
                     pin(i).map(|at| (scroll, at)),
+                    spin,
                     t,
                     cx,
                 )
             });
             let sources = src.map(<[Source]>::to_vec);
-            // 還在寫的那則：連結等存好、出處核過才開
-            let writing = i == written;
+            // 還在寫、還在補字的那則：連結等存好、出處核過才開；寫到一半的公式先不出來
+            let writing = i == written || Some(i) == filling;
             let again = redo.then(|| {
                 let me = me.clone();
                 Button::new(("natasha-replay", i))
@@ -3110,11 +3163,11 @@ impl Root {
             let tap = (hers && !writing).then(|| (me.clone(), vid.clone()));
             let said = said.as_ref().filter(|(line, _)| *line == i);
             let said = said.map(|(_, at)| at.clone());
-            let from = said.as_ref().filter(|_| i == newest && follow);
-            let from = from.map(|at| at.start);
-            let md = said_view(("natasha-md", i), body, said, t.accent, follow, window, cx);
+            let id = ("natasha-md", i);
+            let laid = said_view(id, body, writing, said, t.accent, follow, window, cx);
+            let md = laid.md.clone();
             let scroll = scroll.clone();
-            if let Some(from) = from {
+            if let Some(from) = laid.from.filter(|_| i == newest && follow) {
                 keep_up(Some((md.clone(), from)), scroll.clone(), window);
             }
             let body = md.clone();
@@ -3122,7 +3175,7 @@ impl Root {
                 .selectable(true)
                 .stream_fade(writing)
                 .on_reveal(move |line, window, _| reveal(line, &scroll, window))
-                .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
+                .image_source(laid.pictures(tx(14.).into(), t.fg))
                 // 模型寫的網址，不在出處裡的畫成一般字
                 .link(move |l, _| {
                     let ok = !writing && sources.as_ref().is_none_or(|s| opens(&l.url, s));
@@ -3235,8 +3288,7 @@ impl Root {
                 list = list.child(result_row(l, lit, t));
                 continue;
             }
-            let last = i + 1 == end || !n.lines.lines()[i + 1..].iter().any(Line::hers);
-            let tail = (n.tail.as_ref()).filter(|(body, _)| last && l.hers() && *body == l.body);
+            let tail = n.tail.as_ref().filter(|_| filling == Some(i));
             let body = tail.map(|(body, at)| typing::tidy(body, *at));
             list = list.child(bubble(
                 i,
@@ -3513,6 +3565,7 @@ impl Root {
                 })
                 .build(w, cx)
             })
+            .on_mouse_down(gpui_kit::MouseButton::Left, crate::ui::own_drag)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|r, _, _, cx| r.natasha_talk_down(cx)),

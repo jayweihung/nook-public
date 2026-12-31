@@ -1,7 +1,7 @@
 //! 重點旁邊可以轉的立體模型（#1127）：拿 GLB、開 GPU，照 Kotlin 給的角度畫一張出去。
 //! 畫法在 nook_draw::avatar::prop（跟桌面同一份）。一次只留一個，哪一個算數看 hold.rs。
 
-use jni::objects::{JByteBuffer, JClass};
+use jni::objects::{JByteBuffer, JClass, JString};
 use jni::sys::{jboolean, jfloat, jint, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use nook_draw::avatar::model::Model;
@@ -22,6 +22,9 @@ struct Live {
 static PROP: Hold<Live> = Hold::new();
 /// 實驗桌選著的零件（#1452）：另外一個，不把老師那張換掉
 static PART: Hold<Live> = Hold::new();
+
+/// 回答裡手指抓著的那個零件（#1497）
+static SHAPE: Hold<Live> = Hold::new();
 
 /// 開好的 GPU：點別的零件、撥旋鈕只換模型。每次重開要零點幾秒到一秒，整個畫面跟著停
 static KIT: Kit<Gpu> = Kit::new();
@@ -100,9 +103,27 @@ fn draw(at: &Hold<Live>, no: i32, yaw: f32, pitch: f32, out: &mut [u8]) -> bool 
     drawn.unwrap_or(false)
 }
 
+/// 回答裡的一個零件：只收名字和要標的部位，查自己的表；不認得是 None
+fn shape(piece: &str) -> Option<Model> {
+    let piece = serde_json::from_str(piece).ok()?;
+    let shape = nook_draw::parts::Shape::all(&[piece]).pop()?;
+    Some(shape.part()?.model)
+}
+
+/// 剛打開的角度畫一張，畫完就放掉
+fn still(model: &Model, out: &mut [u8], side: u32) -> Option<()> {
+    let (was, kept) = KIT.get();
+    let gpu = kept.filter(|g| !g.lost()).or_else(|| Gpu::open().ok())?;
+    let mut at = Offscreen::on(&gpu, model, side, side).ok()?;
+    KIT.keep(was, gpu);
+    let (px, _) = at.draw(model, &prop::frame(0.6, 0.35));
+    (out.len() == px.len()).then(|| out.copy_from_slice(&px))
+}
+
 /// 下課、登出：放掉
 pub fn close() {
     PROP.close();
+    SHAPE.close();
     KIT.drop();
 }
 
@@ -157,6 +178,63 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_partDraw<'l>(
         } else {
             JNI_FALSE
         })
+    })
+}
+
+/// 領下一個編號（回答裡的零件）
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_shapeNext<'l>(
+    _: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jint {
+    SHAPE.next()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_shapeOpen<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    no: jint,
+    piece: JString<'l>,
+    side: jint,
+) -> jboolean {
+    guard(&mut env, JNI_FALSE, |env| {
+        let model = shape(&crate::string(env, &piece)?);
+        Ok(open(&SHAPE, no, model, u32::try_from(side).unwrap_or(0)).into())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_shapeDraw<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    no: jint,
+    yaw: jfloat,
+    pitch: jfloat,
+    out: JByteBuffer<'l>,
+) -> jboolean {
+    guard(&mut env, JNI_FALSE, |env| {
+        // SAFETY: 只有畫圖那條執行緒碰這塊 buffer，等這裡回去才讀
+        let out = unsafe { crate::deep::bytes(env, &out)? };
+        Ok(draw(&SHAPE, no, yaw, pitch, out).into())
+    })
+}
+
+/// 沒人碰的時候那一張
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_shapeStill<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    piece: JString<'l>,
+    side: jint,
+    out: JByteBuffer<'l>,
+) -> jboolean {
+    guard(&mut env, JNI_FALSE, |env| {
+        let model = shape(&crate::string(env, &piece)?);
+        // SAFETY: 只有畫圖那條執行緒碰這塊 buffer，等這裡回去才讀
+        let out = unsafe { crate::deep::bytes(env, &out)? };
+        let side = u32::try_from(side).unwrap_or(0);
+        Ok(model.and_then(|m| still(&m, out, side)).is_some().into())
     })
 }
 

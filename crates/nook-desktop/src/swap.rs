@@ -210,6 +210,7 @@ pub(crate) fn half(r: &Root, cx: &App) -> Option<&'static str> {
             r.podcasts.is_some() || r.anna.is_some() || r.wiki_queue.is_some(),
             "開著對話框",
         ),
+        (r.upload.as_ref().is_some_and(|u| u.half()), "在上傳書"),
         // 這兩個切到別頁也算
         (r.chip_kept(), "晶片頁有還沒存的"),
         (r.llm_kept(), "LLM 頁有還沒存的"),

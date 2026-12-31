@@ -100,6 +100,7 @@ internal class Figs(
         init {
             orientation = VERTICAL
             setPadding(0, act.dp(8), 0, act.dp(4))
+            j.optJSONArray("shapes")?.let { addView(ShapeRow(act, it), LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = act.dp(8) }) }
             addView(img, LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             addView(hint)
             if (what != null || link != null) addView(told)

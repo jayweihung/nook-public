@@ -389,6 +389,7 @@ impl Root {
                     .rounded(px(6.))
                     .when(covered, |d| {
                         d.cursor(gpui_kit::CursorStyle::Crosshair)
+                            .on_mouse_down(gpui_kit::MouseButton::Left, crate::ui::own_drag)
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|r, ev: &MouseDownEvent, _, cx| {
@@ -419,7 +420,10 @@ impl Root {
         }
         let side_w = self.pane_w(&SWEEP_SIDE);
         (div().size_full().flex())
-            .child(side.flex_none().w(px(side_w)).h_full().overflow_y_scroll())
+            .child(crate::ui::apart(
+                "pick-sweep-side",
+                side.flex_none().w(px(side_w)).h_full().overflow_y_scroll(),
+            ))
             .child(
                 (div().flex_none().h_full().px(px(10.))).child(self.splitter(&SWEEP_SIDE, t, cx)),
             )

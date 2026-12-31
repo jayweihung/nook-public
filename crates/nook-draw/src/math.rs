@@ -21,6 +21,7 @@ mod grad;
 mod graph;
 mod inference;
 mod latency;
+mod line;
 mod load;
 mod lora;
 mod losses;
@@ -36,6 +37,7 @@ mod systolic;
 mod tile;
 mod transform;
 mod winrate;
+mod xbar;
 mod xent;
 pub use inference::roof_chart;
 
@@ -117,6 +119,8 @@ enum Kind {
     Roof(inference::Roof),
     Tile(tile::Tile),
     Systolic(systolic::Systolic),
+    Line50(line::Line50),
+    Xbar(Box<xbar::Xbar>),
     Latency(latency::Latency),
     Passrate(passrate::Passrate),
     Lowrank(lowrank::Lowrank),
@@ -184,6 +188,8 @@ impl Math {
             "roof" => Kind::Roof(inference::Roof::new(params)?),
             "tile" => Kind::Tile(tile::Tile::new(params)?),
             "systolic" => Kind::Systolic(systolic::Systolic::new(params)),
+            "line" => Kind::Line50(line::Line50::new(params)),
+            "xbar" => Kind::Xbar(Box::new(xbar::Xbar::new(params))),
             "latency" => Kind::Latency(latency::Latency::new(params)?),
             "norm" => Kind::Norm(arch::Norm::new(params)),
             "rope" => Kind::Rope(arch::Rope::new(params)),
@@ -222,6 +228,8 @@ impl Math {
             Kind::Roof(p) => p,
             Kind::Tile(p) => p,
             Kind::Systolic(p) => p,
+            Kind::Line50(p) => p,
+            Kind::Xbar(p) => p.as_ref(),
             Kind::Latency(p) => p,
             Kind::Passrate(p) => p,
             Kind::Lowrank(p) => p,
@@ -264,6 +272,8 @@ impl Math {
             Kind::Roof(p) => p,
             Kind::Tile(p) => p,
             Kind::Systolic(p) => p,
+            Kind::Line50(p) => p,
+            Kind::Xbar(p) => p.as_mut(),
             Kind::Latency(p) => p,
             Kind::Passrate(p) => p,
             Kind::Lowrank(p) => p,

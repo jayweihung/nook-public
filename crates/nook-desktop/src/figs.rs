@@ -24,6 +24,7 @@ use crate::bigfig::BigFig;
 use crate::lesson::{chalky, fig_back, fit, svg_image, FIG_H};
 use crate::natasha::With;
 use crate::picture::{self, Thumb};
+use crate::spin::Spin;
 use crate::theme::{px, tx, Tokens};
 use crate::Root;
 
@@ -122,12 +123,14 @@ impl Figs {
 
     /// 一則回答下面的圖和圖說，寬度用滿（`w`：大概多寬，圖照它縮）。`pin`：捲這一塊時，圖晚到、插在畫面多高（0 到 1）以上，
     /// 就往回捲一樣多，正在看、正在念的不動
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn view(
         &self,
         id: i64,
         f: &Figure,
         w: f32,
         pin: Option<(&ScrollHandle, f32)>,
+        spin: Option<&Spin>,
         t: &Tokens,
         cx: &mut Context<Root>,
     ) -> Option<Div> {
@@ -166,6 +169,7 @@ impl Figs {
         let keep = keep.map(|((scroll, pin), late)| stay(scroll.clone(), pin, late));
         Some(
             (div().relative().w_full().flex().flex_col().gap(px(GAP)))
+                .children(crate::shapes::row(id, f, w, spin, cx))
                 .child(pic)
                 .children(what)
                 .children(keep),

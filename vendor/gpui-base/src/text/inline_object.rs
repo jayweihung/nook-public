@@ -132,6 +132,7 @@ impl MeasuredInlineObject {
             );
         }
         let text = StyledText::new(self.text.clone())
+            .own_selection()
             .with_runs(vec![self.text_style.to_run(self.text.len())]);
         (
             div()

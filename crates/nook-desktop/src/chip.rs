@@ -1280,7 +1280,7 @@ impl Root {
             .flex_1()
             .min_h_0()
             .flex()
-            .children(side)
+            .children(side.map(|s| crate::ui::apart("pick-chip-list", s)))
             .children(line)
             .children(main.map(|m| {
                 (div().flex_1().min_w_0().flex().flex_col())
@@ -1682,7 +1682,9 @@ impl Root {
                     .flex()
                     // 窄視窗題目在上、波形在下
                     .when(tight && drill.is_some(), |d| d.flex_col())
-                    .children(drill.map(|x| self.jr_drill_view(x, tight, t, cx)))
+                    .children(drill.map(|x| {
+                        crate::ui::apart("pick-chip-drill", self.jr_drill_view(x, tight, t, cx))
+                    }))
                     .when(!tight && drill.is_some(), |d| {
                         d.child((div().flex_none().h_full().px(px(8.))).child(self.splitter(
                             &crate::split::CHIP_DRILL,
@@ -1690,7 +1692,7 @@ impl Root {
                             cx,
                         )))
                     })
-                    .children(left)
+                    .children(left.map(|l| crate::ui::apart("pick-chip-left", l)))
                     .when(line, |d| {
                         d.child((div().flex_none().h_full().px(px(8.))).child(self.splitter(
                             &crate::split::CHIP_LEFT,
@@ -2006,6 +2008,7 @@ impl Root {
                 cx.stop_propagation();
                 r.chip_scroll(ev, cx);
             }))
+            .on_mouse_down(gpui_kit::MouseButton::Left, crate::ui::own_drag)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|r, ev: &MouseDownEvent, _, _| {

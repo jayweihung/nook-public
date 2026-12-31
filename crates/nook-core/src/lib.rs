@@ -57,6 +57,7 @@ pub mod thread;
 pub mod trend;
 pub mod tutor_books;
 pub mod typing;
+pub mod upload;
 pub mod voices;
 pub mod wave;
 pub mod wiki;

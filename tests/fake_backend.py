@@ -187,6 +187,19 @@ def ask_row(a):
             "quote": None, "questions": v.get("questions", [])}
 
 
+WANTED = [
+    {"id": 91, "tutor": "cook", "title": "On Food and Cooking: The Science and Lore of the Kitchen", "author": "Harold McGee",
+     "kind": "new", "origin": "syllabus", "unit_no": 3, "stage": "failed", "todo": True, "error": "對方回了 404",
+     "reason": "講蛋白質遇熱怎麼變，第 3 單元的實驗都拿它對答案。",
+     "candidates": [{"title": "On Food and Cooking (2004)", "host": "archive.org"}], "chosen": 0},
+    {"id": 92, "tutor": "cook", "title": "Ratio", "author": "Michael Ruhlman", "kind": "new", "stage": "pending", "todo": True,
+     "reason": "用比例記麵團和醬汁，補第 5 單元。"},
+    {"id": 93, "tutor": "cook", "title": "Kitchen Chemistry", "kind": "resource", "origin": "syllabus", "stage": "choose", "todo": True,
+     "candidates": [{"title": "Kitchen Chemistry 講義", "host": "mit.edu"}, {"title": "Lecture 2", "host": "mit.edu"}]},
+    {"id": 94, "tutor": "cook", "title": "鹽油酸熱", "author": "Samin Nosrat", "kind": "library", "stage": "done", "todo": False},
+]
+
+
 class H(http.server.BaseHTTPRequestHandler):
     record = None
 
@@ -251,6 +264,10 @@ class H(http.server.BaseHTTPRequestHandler):
         if p == "/knowledge/agents/tutor/roster":
             return self.send(200, {"tutors": {"cook": {"topic": "料理", "college": "life"}},
                                    "colleges": [{"id": "life", "name": "生活", "order": ["cook"]}]})
+        # 老師想加的書（教室找書清單）：下載失敗、等批准、挑檔案、標成不用的各一本
+        if p == "/knowledge/agents" and q.get("view", [""])[0] == "class":
+            return self.send(200, {"books": WANTED, "skipped_books": [
+                {"id": 95, "tutor": "cook", "title": "Modernist Cuisine at Home", "author": "Nathan Myhrvold"}]})
         if p == "/knowledge/agents/tutor/courses":
             return self.send(200, {"cook": {}})
         if p == "/knowledge/agents/tutor/courses/mine":

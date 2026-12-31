@@ -288,6 +288,8 @@ internal class Words(private val act: NookActivity) {
 
     private fun spoken(v: TextView, x: Float, y: Float, from: JSONObject) {
         val k = letter(v, x, y) ?: return
+        // 公式底下的 LaTeX 不是英文字
+        if ((v.text as? Spanned)?.getSpans(k, k + 1, Rich.Formula::class.java)?.isNotEmpty() == true) return
         // 連結照舊是開連結
         if ((v.text as? Spanned)?.getSpans(k, k + 1, ClickableSpan::class.java)?.isNotEmpty() == true) return
         if (!put(op("said").put("text", v.text.toString()).put("at", k).put("said", from)).optBoolean("card")) return

@@ -3,13 +3,15 @@
 
 use markdown::{mdast::Node, to_mdast, ParseOptions};
 use nook_core::lesson::{runs, RunKind};
+use nook_core::math::{Answer, Math, MATH_URL};
 use nook_core::spot::{opens, Source};
 use serde_json::{json, Value};
 
 use crate::{call, string, text};
 use jni::objects::{JClass, JString};
-use jni::sys::{jint, jstring};
+use jni::sys::{jboolean, jbyteArray, jfloat, jint, jstring};
 use jni::JNIEnv;
+use resvg::{tiny_skia, usvg};
 
 /// 一塊字：內容和 `[開始, 結束, 種類(, 網址)]`，位置是 UTF-16（Java 的 String）
 #[derive(Default)]
@@ -68,7 +70,13 @@ pub(crate) fn script_said(text: &str, said: std::ops::Range<usize>) -> Value {
     v
 }
 
+/// 內文裡圖的網址是第幾條公式；不是公式給一個不會有的
+fn math_no(url: &str) -> usize {
+    (url.strip_prefix(MATH_URL).and_then(|n| n.parse().ok())).unwrap_or(usize::MAX)
+}
+
 struct Doc<'a> {
+    maths: &'a [Math],
     md: &'a str,
     /// 正在念的那句在 `md` 的哪裡（byte）：畫出來的字標成 "said"
     said: std::ops::Range<usize>,
@@ -79,11 +87,14 @@ struct Doc<'a> {
 }
 
 /// `[{"text","spans":[[a,b,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]`，表格第一列是欄名。
-/// `said`：正在念的那句（`md` 的 byte 範圍），另外標成 "said"；沒有給空的範圍
-pub fn blocks(md: &str, said: std::ops::Range<usize>, sources: &[Source]) -> Value {
-    let (md, said) = nook_core::bold::bold_said(md, said);
+/// 公式是一段 LaTeX 原文標成 "m"，後面帶 1＝自成一行（圖跟 [`formula`] 拿）。
+/// `said`：正在念的那句（`md` 的 byte 範圍），另外標成 "said"；沒有給空的範圍。`live`：還在寫，寫到一半的公式先不出來
+pub fn blocks(md: &str, said: std::ops::Range<usize>, sources: &[Source], live: bool) -> Value {
+    let answer = Answer::new(md, live);
+    let (md, said) = nook_core::bold::bold_said(&answer.md, answer.at(said));
     let md = md.as_str();
     let mut d = Doc {
+        maths: &answer.maths,
         md,
         said,
         sources,
@@ -244,12 +255,56 @@ impl Doc<'_> {
                     self.mark("a", Some(&l.url), |d| d.inline(&l.children))
                 }
                 Node::Link(l) => self.inline(&l.children),
-                Node::Image(i) => self.run.push(&i.alt),
+                Node::Image(i) => match self.maths.get(math_no(&i.url)) {
+                    Some(m) => {
+                        let a = self.run.len;
+                        self.put(n, &format!("${}$", m.tex));
+                        let tex = &m.tex;
+                        let own = u8::from(m.block);
+                        self.run.spans.push(json!([a, self.run.len, "m", own, tex]));
+                    }
+                    None => self.run.push(&i.alt),
+                },
                 Node::Break(_) => self.run.push("\n"),
                 _ => self.raw(n),
             }
         }
     }
+}
+
+/// 一條公式畫成圖（[`blocks`] 的 "m"）：`em` 內文字級幾像素、`color` 0xRRGGBB。
+/// 前 4 個 byte 是基線以下幾像素（big-endian），後面是 PNG；畫不出來是 None，Kotlin 就留 LaTeX 原文
+fn formula(tex: &str, own: bool, em: f32, color: u32) -> Option<Vec<u8>> {
+    let (svg, w, h, down) =
+        nook_core::math::typeset(tex, own)?.svg_line(em, &format!("#{color:06x}"));
+    // 字形都是線條，不用載系統字型；一條最長 4 KB，寬的也留得下
+    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).ok()?;
+    let px = |x: f32| (x.ceil() as u32).clamp(1, 8192);
+    let mut map = tiny_skia::Pixmap::new(px(w), px(h))?;
+    resvg::render(&tree, tiny_skia::Transform::identity(), &mut map.as_mut());
+    let mut out = (down.round() as i32).to_be_bytes().to_vec();
+    out.extend(map.encode_png().ok()?);
+    Some(out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_formulaPng<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    tex: JString<'l>,
+    own: jboolean,
+    em: jfloat,
+    color: jint,
+) -> jbyteArray {
+    crate::guard(&mut env, std::ptr::null_mut(), |env| {
+        let tex = string(env, &tex)?;
+        Ok(
+            match formula(&tex, own != 0, em, color as u32 & 0xff_ffff) {
+                Some(b) => env.byte_array_from_slice(&b)?.into_raw(),
+                None => std::ptr::null_mut(),
+            },
+        )
+    })
 }
 
 /// Natasha 的連結點回哪裡（[`nook_core::spot`]）：`{"book":id,"kind","from"}`（from 是劃線那種位置字串，給 openBook）、
@@ -303,6 +358,7 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaRich<'l>(
     from: jint,
     to: jint,
     sources: JString<'l>,
+    live: jboolean,
 ) -> jstring {
     call(env, |env| {
         let md = string(env, &md)?;
@@ -310,7 +366,9 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaRich<'l>(
         let sources: Vec<Source> =
             serde_json::from_str(&string(env, &sources)?).unwrap_or_default();
         let said = from.max(0) as usize..to.max(0) as usize;
-        Ok(text(json!({ "blocks": blocks(&md, said, &sources) })))
+        Ok(text(
+            json!({ "blocks": blocks(&md, said, &sources, live != 0) }),
+        ))
     })
 }
 
@@ -323,7 +381,7 @@ mod tests {
         use nook_core::typing::{first_visible, tidy};
         for text in ["`[0,` 是開頭", "`[0, 1)` 是半開區間", "`[a](b)` 是原文"] {
             let visible = tidy(text, first_visible(text));
-            assert_eq!(blocks(&visible, 0..0, &[])[0]["text"], "[");
+            assert_eq!(blocks(&visible, 0..0, &[], false)[0]["text"], "[");
         }
         assert_eq!(first_visible("[字]("), 0);
     }
@@ -393,7 +451,7 @@ mod tests {
         let md = "𠮷先看**均線**。\n\n1. 再看 `ma(20)` 和[頁](wiki:a)。\n   完了。\n2. 甲\\*乙。";
         let said = |x: &str| {
             let a = md.find(x).unwrap();
-            let b = blocks(md, a..a + x.len(), &[]);
+            let b = blocks(md, a..a + x.len(), &[], false);
             marked(&b[0])
                 .into_iter()
                 .filter(|(k, _)| k == "said")
@@ -409,12 +467,12 @@ mod tests {
         assert_eq!(said("完了。"), ["完了。"]);
         // 跳脫過的字對不上原文長度：整塊標，不會標歪
         assert_eq!(said("甲\\*乙。"), ["甲*乙。"]);
-        assert!(!blocks(md, 0..0, &[]).to_string().contains("said"));
+        assert!(!blocks(md, 0..0, &[], false).to_string().contains("said"));
     }
 
     #[test]
     fn 標題_程式碼_表格各成一塊_位置照_utf16() {
-        let b = blocks("## 𠮷 重點\n先看**均線**\n再看 `ma(20)`\n\n```py\nx = 1\n\ny\n```\n\n| 股 | 價 |\n|--|--|\n| **甲** | 1 |\n\n完 [頁](wiki:a) <b>", 0..0, &[]);
+        let b = blocks("## 𠮷 重點\n先看**均線**\n再看 `ma(20)`\n\n```py\nx = 1\n\ny\n```\n\n| 股 | 價 |\n|--|--|\n| **甲** | 1 |\n\n完 [頁](wiki:a) <b>", 0..0, &[], false);
         assert_eq!(b.as_array().unwrap().len(), 4, "{b}");
         assert_eq!(b[0]["text"], "𠮷 重點\n先看均線\n再看 ma(20)");
         assert_eq!(
@@ -434,6 +492,7 @@ mod tests {
             "1. 甲\n   - **乙**\n   - 丙\n2. 丁\n\n   ```\n   cmd\n   ```\n\n> 引用",
             0..0,
             &[],
+            false,
         );
         assert_eq!(b.as_array().unwrap().len(), 1, "{b}");
         assert_eq!(b[0]["text"], "1. 甲\n　• 乙\n　• 丙\n2. 丁\n　cmd\n\n引用");
@@ -453,6 +512,7 @@ mod tests {
             "[甲](https://a.com/x) [乙](https://b.com) https://c.com",
             0..0,
             &s,
+            false,
         );
         assert_eq!(b[0]["text"], "甲 乙 https://c.com");
         assert_eq!(b[0]["spans"], json!([[0, 1, "a", "https://a.com/x"]]));
@@ -468,6 +528,7 @@ mod tests {
             "看 ![圖說](https://a.com/x.png) 和 ![](https://b.com/y.png)。",
             0..0,
             &s,
+            false,
         );
         assert_eq!(b[0]["text"], "看 圖說 和 。");
         assert!(!b.to_string().contains("http"), "{b}");
@@ -475,10 +536,13 @@ mod tests {
 
     #[test]
     fn 寫到一半的照原文_程式碼先當程式碼() {
-        assert_eq!(blocks("看 **均", 0..0, &[])[0]["text"], "看 **均");
-        assert_eq!(blocks("```py\nx =", 0..0, &[])[0]["code"], "x =");
-        assert_eq!(blocks("", 0..0, &[]), json!([]));
-        assert_eq!(blocks("一行\n兩行", 0..0, &[])[0]["text"], "一行\n兩行");
+        assert_eq!(blocks("看 **均", 0..0, &[], false)[0]["text"], "看 **均");
+        assert_eq!(blocks("```py\nx =", 0..0, &[], false)[0]["code"], "x =");
+        assert_eq!(blocks("", 0..0, &[], false), json!([]));
+        assert_eq!(
+            blocks("一行\n兩行", 0..0, &[], false)[0]["text"],
+            "一行\n兩行"
+        );
     }
     #[test]
     fn nested_link_destination_is_shown_in_one_step() {
@@ -503,7 +567,7 @@ mod tests {
         }
         let first = h.asks[0].words(10);
         assert_eq!(first, "[說明](abc(def)ghi)");
-        assert_eq!(blocks(&first, 0..0, &[])[0]["text"], "說明");
+        assert_eq!(blocks(&first, 0..0, &[], false)[0]["text"], "說明");
     }
 
     #[test]
@@ -530,7 +594,7 @@ mod tests {
                 10,
             );
             let first = h.asks[0].words(10);
-            let b = blocks(&first, 0..0, &[]);
+            let b = blocks(&first, 0..0, &[], false);
             if !b
                 .as_array()
                 .unwrap()
@@ -571,7 +635,7 @@ mod tests {
                     },
                     10,
                 );
-                let render = |h: &Hand| blocks(&h.asks[0].words(10), 0..0, &[]);
+                let render = |h: &Hand| blocks(&h.asks[0].words(10), 0..0, &[], false);
                 let b = render(&h);
                 assert!(
                     b[0]["text"] == first || b[0]["code"] == first,
@@ -580,7 +644,7 @@ mod tests {
                 for _ in 0..30 {
                     h.step(50);
                 }
-                assert_eq!(render(&h), blocks(s, 0..0, &[]), "{phase:?} {s}");
+                assert_eq!(render(&h), blocks(s, 0..0, &[], false), "{phase:?} {s}");
             }
         }
     }
@@ -617,14 +681,14 @@ mod tests {
                 let waiting = phase == Phase::Writing && expected.starts_with('（');
                 assert_eq!(a.waiting(), waiting, "{s}");
                 if expected == "熱鍋" {
-                    assert_eq!(blocks(&a.words(10), 0..0, &[])[0]["text"], "熱");
+                    assert_eq!(blocks(&a.words(10), 0..0, &[], false)[0]["text"], "熱");
                 }
                 for _ in 0..30 {
                     h.step(50);
                 }
                 if !waiting {
                     assert_eq!(
-                        blocks(&h.asks[0].words(1510), 0..0, &[])[0][kind],
+                        blocks(&h.asks[0].words(1510), 0..0, &[], false)[0][kind],
                         expected,
                         "{s}"
                     );
@@ -655,7 +719,7 @@ mod tests {
             for _ in 0..15 {
                 let a = &h.asks[0];
                 assert_eq!(a.waiting(), phase == Phase::Writing);
-                let b = blocks(&a.words(10), 0..0, &[]);
+                let b = blocks(&a.words(10), 0..0, &[], false);
                 assert!(
                     b[0]["text"].as_str().is_some_and(|s| !s.trim().is_empty())
                         && !b.to_string().contains("http")
@@ -694,12 +758,12 @@ mod tests {
                     if &s[..end] == "![](/x)" {
                         assert!(a.waiting());
                     }
-                    let b = blocks(&a.words(10), 0..0, &[]);
+                    let b = blocks(&a.words(10), 0..0, &[], false);
                     assert!(!b.as_array().unwrap().is_empty(), "{s} {end}");
                 }
                 for tick in 0..15 {
                     let a = &h.asks[0];
-                    let b = blocks(&a.words(10 + tick * 50), 0..0, &[]);
+                    let b = blocks(&a.words(10 + tick * 50), 0..0, &[], false);
                     assert!(
                         !a.waiting() && b[0]["text"].as_str().is_some_and(|t| t.starts_with(first)),
                         "{s} {tick} {b}"
@@ -748,7 +812,7 @@ mod tests {
                 h.status("k", 1, reply, 10);
                 let a = &h.asks[0];
                 let md = a.words(10);
-                let b = blocks(&md, 0..0, &[]);
+                let b = blocks(&md, 0..0, &[], false);
                 if a.waiting()
                     || !b.as_array().unwrap().iter().any(|v| {
                         ["code", "text"]

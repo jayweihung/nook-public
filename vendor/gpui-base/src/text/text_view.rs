@@ -1240,10 +1240,11 @@ impl Element for TextView {
                 bounds: Bounds::from_corners(bounds.origin, point(bounds.right(), clip_bottom)),
             };
             window.with_content_mask(Some(mask), |window| {
-                request_layout.element.paint(window, cx);
+                gpui::without_plain_text(|| request_layout.element.paint(window, cx));
             });
         } else {
-            request_layout.element.paint(window, cx);
+            // NOOK: 清單的「•」不要被當成另外的一段字（正文自己管選字）
+            gpui::without_plain_text(|| request_layout.element.paint(window, cx));
         }
         GlobalState::global(cx).pop_text_view_state();
 

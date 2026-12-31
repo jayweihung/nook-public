@@ -222,6 +222,7 @@ class NookActivity : Activity() {
     /** 熱門（清單、影片、報告、播放器）：狀態在 Rust，畫面在 Hot.kt */
     private val hot by lazy { Hot(this) }
     private val anna by lazy { Anna(this) }
+    private val upload by lazy { Upload(this) }
     private val wikiQueue by lazy { WikiQueue(this) }
     internal val classroom by lazy { Classroom(this) }
     private val links by lazy { Links(this) }
@@ -743,12 +744,14 @@ class NookActivity : Activity() {
                 playFrom(cueAdapter.getItem(i).getLong(0))
                 nextBlank(i)?.takeIf { it.first == i }?.let { pickBlank(it) }
             }
-            // 長按一句：只看這句的中譯，再長按收起來（網頁是滑過去看）
-            setOnItemLongClickListener { v, _, at, _ ->
+            // 長按一句：複製，或只看這句的中譯（網頁是滑過去看）
+            setOnItemLongClickListener { _, v, at, _ ->
                 val i = at - headerViewsCount
-                if (i !in 0 until cueAdapter.count || zhAll || mode != 0 || cueAdapter.getItem(i).isNull(4)) return@setOnItemLongClickListener false
-                v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
-                toggleZhOne(i); true
+                val r = v.tag as? CueRow
+                if (i !in 0 until cueAdapter.count || r == null || mode != 0) return@setOnItemLongClickListener false
+                val zh = if (zhAll || cueAdapter.getItem(i).isNull(4)) null
+                    else Pair(if (i == zhOne) "收起中譯" else "看這句的中譯") { toggleZhOne(i) }
+                pick.ask(v, listOf(r.line, r.zh).filter { it.visibility == View.VISIBLE }.joinToString("\n") { it.text }, zh)
             }
         }
     }
@@ -1168,10 +1171,10 @@ class NookActivity : Activity() {
     /** 背景拿到的結果要重畫：正在打的字不掉焦點；按著說話時等放開再畫，不然會被當成取消 */
     private var redraw = false
     /** 剛才等著的那次重畫（說完話、寫完那一筆） */
-    internal fun drawLate() { if (redraw && rec == null && !boards.writing) { redraw = false; ui.post { if (!isDestroyed) refresh() } } }
+    internal fun drawLate() { if (redraw && rec == null && !boards.writing && !pick.on) { redraw = false; ui.post { if (!isDestroyed) refresh() } } }
     internal fun hideKeys() { currentFocus?.let { getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0) } }
     internal fun refresh() {
-        if (rec != null || boards.writing) { redraw = true; return }
+        if (rec != null || boards.writing || pick.on) { redraw = true; return }
         val f = currentFocus as? EditText
         render()
         if (f != null && f.isAttachedToWindow && !f.hasFocus()) f.requestFocus()
@@ -1180,7 +1183,12 @@ class NookActivity : Activity() {
     internal fun text(s: String, size: Float, c: Int, bold: Boolean = false) = TextView(this).apply {
         text = s; textSize = size; setTextColor(c)
         if (bold) typeface = SEMI
+        addOnAttachStateChangeListener(pick)
     }
+    /** 每個地方的字都能複製 */
+    internal val pick = Pick(this)
+    override fun onActionModeStarted(mode: ActionMode) { super.onActionModeStarted(mode); pick.on = true }
+    override fun onActionModeFinished(mode: ActionMode) { super.onActionModeFinished(mode); pick.on = false; drawLate() }
 
     /** 開始等：[say] 的 8 秒從這裡算 */
     internal fun wait(key: String) { waits[key] = SystemClock.elapsedRealtime() }
@@ -1473,14 +1481,14 @@ class NookActivity : Activity() {
             row("下載過的書", (if (n == 0) "還沒有" else "$n 本，%.1f MB".format(b.getLong("size") / 1048576.0)) + "。書庫、劃線、看到哪都在網站上，不會不見", if (n == 0) null else button("清掉", false) {
                 android.app.AlertDialog.Builder(this@NookActivity).setMessage("清掉這支手機上的 $n 本書？要看時再下載")
                     .setPositiveButton("清掉") { _, _ -> JSONObject(NativeNook.savedBooks(true)).let { r -> if (!r.isNull("error")) toast(r.getString("error")) }; render() }
-                    .setNegativeButton("不要", null).show()
+                    .setNegativeButton("不要", null).open()
             }))
         links.rows()?.let { (name, rows) -> group(name, *rows.toTypedArray()) }
         group("帳號",
             row("已連結 QuarkTech", linkNote ?: "權限有變、或要換帳號時，重新連結換一把新的金鑰", button("重新連結", false) { signIn() }),
             row("登出", listOfNotNull("這支手機上的金鑰會刪掉", words.held?.let { "單字庫$it，現在登出、重新連結會一起清掉" }).joinToString("。"), button("登出", false) {
                 android.app.AlertDialog.Builder(this@NookActivity).setMessage("登出這支手機？要再用得重新連結")
-                    .setPositiveButton("登出") { _, _ -> signOut(null) }.setNegativeButton("不要", null).show()
+                    .setPositiveButton("登出") { _, _ -> signOut(null) }.setNegativeButton("不要", null).open()
             }))
         if (settingsTwo) {
             val sides = listOf((0 until cut), (cut until childCount)).map { it.map(::getChildAt) }
@@ -1665,6 +1673,7 @@ class NookActivity : Activity() {
         head.addView(topBar(
             title("館藏"),
             iconButton(R.drawable.ic_download, "找書") { anna.open() },
+            iconButton(R.drawable.ic_upload, "上傳") { upload.open() },
             iconButton(R.drawable.ic_list_checks, "整理名單") { wikiQueue.open(false) { loadShelf(quiet = true) } },
             iconButton(R.drawable.ic_highlighter, "我的劃線") { mineBox = null; mineRgb = ""; mine = JSONArray(); scrolledTo.remove("劃線"); loadMine() },
             iconButton(R.drawable.ic_refresh_cw, "重新整理") { loadShelf(now = true) },
@@ -4182,7 +4191,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     private fun natHers(box: LinearLayout, line: Int, s: String, sources: JSONArray? = null) {
         // 寫完的才能點字；在影音聽著哪一集，存那句時一起記
         val vid = ep?.let { str(it, "video_id") }
-        natRich[line] = s to Rich(this, sources, live = line < 0) { if (line >= 0) words.pick(it, words.hers(vid)) }.apply { fill(box, s) }
+        natRich[line] = s to Rich(this, sources, live = line < 0 || natTail?.line == line) { if (line >= 0) words.pick(it, words.hers(vid)) }.apply { fill(box, s) }
         if (natMarked?.first == line) natMarked = null
     }
 
@@ -4583,7 +4592,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     private fun linkFailed(why: String) = linkSay(if (signedIn) "沒有重新連結：$why。照用現在的連結" else why)
 
     /** 登入；已經登入時是重新連結：拿到新金鑰才換，取消或失敗照用現在的（同桌面 sign_in） */
-    private fun signIn() {
+    internal fun signIn() {
         val j = JSONObject(NativeNook.loginStart(site, CLIENT, Build.MODEL))
         getSharedPreferences("link", MODE_PRIVATE).edit().putString("v", j.getString("verifier"))
             .putString("s", j.getString("state")).putLong("t", System.currentTimeMillis()).apply()
@@ -4700,7 +4709,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         library.reset(); links.reset(); wikiSrc.reset(); scrolledTo.clear()
         signedIn = false; reading = null; readFull = false; bookTab = -1; books = JSONArray(); resume = JSONArray(); domains = null; shelfTotal = 0; shelfPick.clear(); shelfPick.sort = null; shelfBox?.setText(""); mine = null; hot.reset(); classroom.reset(); chip.reset(); llm.reset(); covers.clear(); note = say
         media = null; ep = null; epNote = null; mediaNote = null; mediaSrc = null; mediaCat = null; sugAll = false; thumbs.evictAll(); thumbBad.clear(); epShown = JSONArray(); epAdapter.notifyDataSetChanged()
-        podDlg?.dismiss(); podDlg = null; peekDlg?.dismiss(); anna.close(); wikiQueue.close(); find.close(); wikiFind.reset()
+        podDlg?.dismiss(); podDlg = null; peekDlg?.dismiss(); anna.close(); upload.close(); wikiQueue.close(); find.close(); wikiFind.reset()
         setMode(0); study = 0; stats.reset(); words.reset(); quiz = null; quizNote = null; voc = null; vocNote = null; vocSrc = null; vocBox.setText(""); mediaBox.setText("")
         wiki = null; wikiSel = null; wikiNote = null; wikiTrail.clear(); wikiSpots.clear(); wikiFrom = -1; wikiHits = null; wikiCame = null; wikiBooks = null; wikiShowBooks = false; wikiByBook = false; wikiTree.reset(); wikiReview = false; review.reset(); wikiSeq++; wikiListSeq++; wikiQ = ""; wikiBox?.setText("")
         wikiWeb?.loadUrl("about:blank")
@@ -5072,6 +5081,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         @Suppress("DEPRECATION") super.onActivityResult(req, code, data)
         if (req == Pictures.REQ_PICK || req == Pictures.REQ_PHOTO) return pictures.back(req, code, data)
         if (req == LlmRun.REQ_PICK) return llm.back(code, data)
+        if (req == Upload.REQ_PICK) return upload.back(code, data)
         if (req == REQ_SAVE_BOOK) {
             val b = saveBookOf.also { saveBookOf = null } ?: return
             data?.data?.takeIf { code == RESULT_OK }?.let { saveBookTo(b, it) }

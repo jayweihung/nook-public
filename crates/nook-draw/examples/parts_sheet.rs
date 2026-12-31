@@ -1,6 +1,6 @@
-//! 零件立體圖的總表（#1452）：用 App 畫立體道具的同一套畫四個零件，深淺色各一張，並核對「畫出來的」
+//! 零件立體圖的總表（#1452、#1497）：用 App 畫立體道具的同一套畫做好的零件（一排四個），深淺色各一張，並核對「畫出來的」
 //! 和「點到的」是同一個部位、印畫一幀的 p50／p95。`cargo run --release -p nook-draw --example parts_sheet -- <輸出資料夾>`
-//! 上排：打開時的樣子（電阻是 1 kΩ 的棕黑紅金）；下排：轉一個角度，LED 亮著。
+//! 上半：打開時的樣子（電阻是 1 kΩ 的棕黑紅金）；下半：轉一個角度，LED 亮著。
 use std::time::Instant;
 
 use common_avatar::{prop, render::Offscreen};
@@ -60,7 +60,8 @@ fn check(glb: &[u8], name: &str, view: [f32; 2]) -> (usize, usize) {
 
 fn main() {
     let out = std::env::args().nth(1).expect("要給輸出資料夾");
-    let (w, h) = (SIDE * 4 + 100, SIDE * 2 + 60);
+    let lines = BUILTIN.len().div_ceil(4) as u32;
+    let (w, h) = (SIDE * 4 + 100, (SIDE + 20) * lines * 2 + 20);
     let paper: [u32; 3] = [0xf3, 0xf0, 0xe8];
     let mut tiles = vec![];
     for (row, view) in VIEW.into_iter().enumerate() {
@@ -75,7 +76,8 @@ fn main() {
                 p.glow("lens");
             }
             println!("{name}");
-            tiles.push((col as u32, row as u32, draw(&p, view).0));
+            let cell = (col % 4, row as u32 * lines + col as u32 / 4);
+            tiles.push((cell.0 as u32, cell.1, draw(&p, view).0));
             if row == 0 {
                 for part in parts {
                     let (good, all) = check(glb, part, view);

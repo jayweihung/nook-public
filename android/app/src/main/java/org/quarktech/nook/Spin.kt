@@ -25,7 +25,7 @@ internal class Spin(val no: Int, private val side: Int, private val paint: (Int,
 }
 
 /** 手指拖著轉；沒人碰不重畫 */
-internal class SpinView(ctx: Context) : ImageView(ctx) {
+internal open class SpinView(ctx: Context) : ImageView(ctx) {
     var spin: Spin? = null
         set(v) { field = v; turn() }
     private var busy = false
@@ -50,17 +50,19 @@ internal class SpinView(ctx: Context) : ImageView(ctx) {
         }
     }
 
+    protected fun roll(s: Spin, dx: Float, dy: Float) {
+        s.yaw += dx * perPx
+        s.pitch = (s.pitch + dy * perPx).coerceIn(-1.2f, 1.2f)
+        turn()
+    }
+
     @SuppressLint("ClickableViewAccessibility") // 點一下沒有動作，只有拖
     override fun onTouchEvent(e: MotionEvent): Boolean {
         val s = spin ?: return super.onTouchEvent(e)
         when (e.actionMasked) {
             // 手指在模型上：左右拖不翻頁、上下拖不捲
             MotionEvent.ACTION_DOWN -> parent.requestDisallowInterceptTouchEvent(true)
-            MotionEvent.ACTION_MOVE -> {
-                s.yaw += (e.x - last[0]) * perPx
-                s.pitch = (s.pitch + (e.y - last[1]) * perPx).coerceIn(-1.2f, 1.2f)
-                turn()
-            }
+            MotionEvent.ACTION_MOVE -> roll(s, e.x - last[0], e.y - last[1])
         }
         last[0] = e.x; last[1] = e.y
         return true

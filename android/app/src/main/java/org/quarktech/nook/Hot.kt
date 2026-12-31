@@ -2,8 +2,6 @@ package org.quarktech.nook
 
 import android.annotation.SuppressLint
 import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -11,7 +9,6 @@ import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
-import android.os.Build
 import android.os.Message
 import android.text.TextUtils
 import android.util.LruCache
@@ -348,7 +345,7 @@ internal class Hot(private val act: NookActivity) {
             val src = arr(v!!, "sources")
             if (src.isEmpty()) setTextIsSelectable(true) else {
                 minHeight = dp(40); gravity = Gravity.CENTER_VERTICAL
-                setOnClickListener { AlertDialog.Builder(act).setTitle("各來源").setMessage(src.joinToString("\n") { x -> x.optString("text") + (str(x, "why")?.let { "：$it" } ?: "") }).setPositiveButton("好", null).show() }
+                setOnClickListener { AlertDialog.Builder(act).setTitle("各來源").setMessage(src.joinToString("\n") { x -> x.optString("text") + (str(x, "why")?.let { "：$it" } ?: "") }).setPositiveButton("好", null).open() }
             }
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         // 有問題的來源：一個寫名字，多個寫幾個；點左邊那句看全部和原因
@@ -405,7 +402,7 @@ internal class Hot(private val act: NookActivity) {
         if (o.optBoolean("listen")) line.addView(bare("連續播", col(R.color.fg)) { play("", true) })
         mine.firstOrNull { it.optBoolean("on") }?.optString("q")?.let { q ->
             line.addView(bare("拿掉這個主題", col(R.color.muted)) {
-                AlertDialog.Builder(act).setMessage("拿掉主題「$q」？其他裝置上的也會拿掉").setPositiveButton("拿掉") { _, _ -> go("word", "q" to q, "on" to false) }.setNegativeButton("取消", null).show()
+                AlertDialog.Builder(act).setMessage("拿掉主題「$q」？其他裝置上的也會拿掉").setPositiveButton("拿掉") { _, _ -> go("word", "q" to q, "on" to false) }.setNegativeButton("取消", null).open()
             })
         }
         // 內螢幕放得下：主題和排序同一排
@@ -422,13 +419,10 @@ internal class Hot(private val act: NookActivity) {
         addView(text(s, size, textColor))
     }
 
-    private fun copy(s: String) {
-        act.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Nook", s))
-        if (Build.VERSION.SDK_INT < 33) act.toast("已複製") // 13 起系統自己會說
-    }
+    private fun copy(s: String) = act.pick.copy(s)
 
     private fun tell(title: String, s: String) {
-        AlertDialog.Builder(act).setTitle(title).setMessage(s).setPositiveButton("好", null).setNeutralButton("複製") { _, _ -> copy("$title：$s") }.show()
+        AlertDialog.Builder(act).setTitle(title).setMessage(s).setPositiveButton("好", null).setNeutralButton("複製") { _, _ -> copy("$title：$s") }.open()
     }
 
     private fun addTopic() {
@@ -450,7 +444,7 @@ internal class Hot(private val act: NookActivity) {
         val q = x.optString("q")
         AlertDialog.Builder(act).setTitle(q).setMessage(x.optString("why"))
             .setPositiveButton("加主題") { _, _ -> go("word", "q" to q, "on" to true) }
-            .setNegativeButton("不想看") { _, _ -> go("word", "q" to q, "on" to true, "mute" to true) }.show()
+            .setNegativeButton("不想看") { _, _ -> go("word", "q" to q, "on" to true, "mute" to true) }.open()
     }
 
     private fun mutes(m: JSONArray) {

@@ -312,7 +312,10 @@ impl Root {
                 .child(top)
                 .child(
                     (div().flex_1().min_h_0().flex())
-                        .child(page("llm-side").w(px(side_w)).flex_none().child(knobs))
+                        .child(crate::ui::apart(
+                            "pick-llm-side",
+                            page("llm-side").w(px(side_w)).flex_none().child(knobs),
+                        ))
                         .child(
                             (div().flex_none().h_full().px(px(GAP / 2.)))
                                 .child(self.splitter(&LLM_SIDE, t, cx)),

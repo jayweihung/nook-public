@@ -2,6 +2,8 @@
 //! 讀檔和畫沿用立體道具那套（[`common_avatar::prop`]），這裡只加零件要的：照部位名字換色、發亮，和
 //! 「點到哪個部位」。顏色、邊線、明暗讀 `tools/parts/style.json`，跟建模同一份。電腦版、手機同一份。
 
+use std::sync::LazyLock;
+
 use common_avatar::model::{LoadError, Model};
 use common_avatar::prop;
 use glam::{Mat4, Vec3};
@@ -9,13 +11,15 @@ use nook_core::lab::{bands, bands_say, Lab};
 use serde_json::Value;
 
 const STYLE: &str = include_str!("../../../tools/parts/style.json");
+/// 零件名單（中文名、電路符號、部位中文名，#1497）：後端的 `parts3d.json` 照這份
+pub const LIST: &str = include_str!("../../../tools/parts/parts3d.json");
 /// 下面三個照 common-avatar 的鏡頭和道具大小（`render.rs` 的 CAM_BACK、FOV_DEG，`prop.rs` 的 RADIUS）
 const EYE: Vec3 = Vec3::new(0.0, 0.0, 2.0);
 const FOV_DEG: f32 = 24.0;
 const RADIUS: f32 = 0.4;
 
-/// 做好的四個零件和它們的部位名字（`tools/parts/build.py` 出的；重建後蓋掉 `assets/parts/`）
-pub const BUILTIN: [(&str, &[u8], &[&str]); 4] = [
+/// 做好的零件和它們的部位名字（`tools/parts/build.py` 出的；重建後蓋掉 `assets/parts/`）
+pub const BUILTIN: [(&str, &[u8], &[&str]); 20] = [
     (
         "resistor",
         include_bytes!("../assets/parts/resistor.glb"),
@@ -35,6 +39,115 @@ pub const BUILTIN: [(&str, &[u8], &[&str]); 4] = [
         "switch",
         include_bytes!("../assets/parts/switch.glb"),
         &["body", "actuator", "pin1", "common", "pin3"],
+    ),
+    (
+        "tapped_resistor",
+        include_bytes!("../assets/parts/tapped_resistor.glb"),
+        &["body", "winding", "end1", "tap", "end2"],
+    ),
+    (
+        "rheostat_slide",
+        include_bytes!("../assets/parts/rheostat_slide.glb"),
+        &[
+            "core",
+            "winding",
+            "frame",
+            "rod",
+            "slider",
+            "knob",
+            "terminal_a",
+            "terminal_b",
+        ],
+    ),
+    (
+        "rheostat_rotary",
+        include_bytes!("../assets/parts/rheostat_rotary.glb"),
+        &[
+            "base",
+            "core",
+            "winding",
+            "wiper",
+            "shaft",
+            "knob",
+            "end",
+            "wiper_pin",
+        ],
+    ),
+    (
+        "potentiometer",
+        include_bytes!("../assets/parts/potentiometer.glb"),
+        &[
+            "body", "bushing", "shaft", "slot", "board", "pin1", "wiper", "pin3",
+        ],
+    ),
+    (
+        "trimmer",
+        include_bytes!("../assets/parts/trimmer.glb"),
+        &["body", "screw", "slot", "pin1", "wiper", "pin3"],
+    ),
+    (
+        "thermistor",
+        include_bytes!("../assets/parts/thermistor.glb"),
+        &["body", "lead1", "lead2"],
+    ),
+    (
+        "photoresistor",
+        include_bytes!("../assets/parts/photoresistor.glb"),
+        &["body", "track", "lead1", "lead2"],
+    ),
+    (
+        "varistor",
+        include_bytes!("../assets/parts/varistor.glb"),
+        &["body", "lead1", "lead2"],
+    ),
+    (
+        "diode",
+        include_bytes!("../assets/parts/diode.glb"),
+        &["body", "band", "anode", "cathode"],
+    ),
+    (
+        "zener",
+        include_bytes!("../assets/parts/zener.glb"),
+        &["glass", "band", "anode", "cathode"],
+    ),
+    (
+        "capacitor_electrolytic",
+        include_bytes!("../assets/parts/capacitor_electrolytic.glb"),
+        &[
+            "body",
+            "top",
+            "stripe",
+            "stripe_mark",
+            "positive",
+            "negative",
+        ],
+    ),
+    (
+        "capacitor_ceramic",
+        include_bytes!("../assets/parts/capacitor_ceramic.glb"),
+        &["body", "lead1", "lead2"],
+    ),
+    (
+        "inductor",
+        include_bytes!("../assets/parts/inductor.glb"),
+        &["core", "winding", "lead1", "lead2"],
+    ),
+    (
+        "to92",
+        include_bytes!("../assets/parts/to92.glb"),
+        &["body", "pin1", "pin2", "pin3"],
+    ),
+    (
+        "to220",
+        include_bytes!("../assets/parts/to220.glb"),
+        &["body", "tab", "pin1", "pin2", "pin3"],
+    ),
+    (
+        "dip8",
+        include_bytes!("../assets/parts/dip8.glb"),
+        &[
+            "body", "notch", "dot", "pin1", "pin2", "pin3", "pin4", "pin5", "pin6", "pin7", "pin8",
+        ],
     ),
 ];
 
@@ -109,6 +222,69 @@ impl Look {
         }
         if self.file == "switch" && self.on {
             p.flip("actuator", "body");
+        }
+        Some(p)
+    }
+}
+
+/// 回答裡的一個零件（#1497）：打開時的樣子，標出來的部位換一個顏色
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Shape {
+    id: &'static str,
+    marks: Vec<&'static str>,
+}
+
+impl Shape {
+    /// 有一個 App 沒有的就全部不畫：少畫一個，跟下面的符號對不起來。不認得的部位不標
+    pub fn all(pieces: &[nook_core::lesson::Piece]) -> Vec<Self> {
+        let one = |p: &nook_core::lesson::Piece| {
+            let (id, _, parts) = BUILTIN.iter().find(|b| b.0 == p.id)?;
+            let marks = parts.iter().copied();
+            let marks = marks.filter(|m| p.mark.iter().any(|x| x == m)).collect();
+            Some(Self { id, marks })
+        };
+        pieces
+            .iter()
+            .map(one)
+            .collect::<Option<_>>()
+            .unwrap_or_default()
+    }
+
+    fn entry(&self) -> Option<&'static Value> {
+        static ALL: LazyLock<Value> =
+            LazyLock::new(|| serde_json::from_str(LIST).unwrap_or_default());
+        ALL.as_array()?.iter().find(|e| e["id"] == self.id)
+    }
+
+    /// 照這個再拿得回同一個（手機把它繞過畫面傳回來）
+    pub fn piece(&self) -> Value {
+        serde_json::json!({ "id": self.id, "mark": self.marks })
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.entry()
+            .and_then(|e| e["name"].as_str())
+            .unwrap_or(self.id)
+    }
+
+    /// 開檔、上色；要一點時間，不要在畫面那條執行緒叫
+    pub fn part(&self) -> Option<Part> {
+        // 電阻畫成 1 kΩ 的色環
+        let bands = if self.id == "resistor" {
+            vec!["brown", "black", "red"]
+        } else {
+            Vec::new()
+        };
+        let look = Look {
+            file: self.id,
+            bands,
+            on: false,
+            say: String::new(),
+        };
+        let mut p = look.part()?;
+        let hex = style()["mark"].as_str().unwrap_or("#19b866").to_owned();
+        for m in &self.marks {
+            p.paint(m, &hex);
         }
         Some(p)
     }
@@ -343,6 +519,69 @@ mod tests {
                 }
             }
             assert!(left.is_empty(), "{name} 點不到：{left:?}");
+        }
+    }
+
+    // mutation：名單和模型對不上、代號打錯、GLB 連到檔外 → 紅（後面兩條是資安條件）
+    #[test]
+    fn 名單跟模型一致() {
+        let list: Value = serde_json::from_str(LIST).unwrap();
+        let list = list.as_array().unwrap();
+        assert_eq!(list.len(), BUILTIN.len());
+        let key = |k: &str| {
+            k.len() <= 24
+                && k.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        };
+        const SYMBOLS: &str =
+            "r r_var pot r_tap thermistor ldr varistor c c_pol l d zener led npn nmos battery switch ic";
+        for (name, glb, parts) in BUILTIN {
+            let e = list.iter().find(|e| e["id"] == name).expect(name);
+            assert!(key(name) && e["name"].as_str().is_some_and(|n| !n.is_empty()));
+            let symbol = e["symbol"].as_str().unwrap();
+            assert!(SYMBOLS.split(' ').any(|s| s == symbol), "{name} {symbol}");
+            let have = e["parts"].as_object().unwrap();
+            assert_eq!(have.len(), parts.len(), "{name}");
+            for p in parts {
+                assert!(
+                    key(p) && have.get(*p).is_some_and(Value::is_string),
+                    "{name} {p}"
+                );
+            }
+            let doc = gltf::Gltf::from_slice(glb).unwrap();
+            assert!(doc
+                .buffers()
+                .all(|b| matches!(b.source(), gltf::buffer::Source::Bin)));
+            assert!(doc
+                .images()
+                .all(|i| matches!(i.source(), gltf::image::Source::View { .. })));
+        }
+    }
+
+    // mutation：不認得的零件跳過不管、標的部位沒換色 → 紅
+    #[test]
+    fn 回答裡的零件只查自己的表() {
+        let p = |id: &str, mark: &[&str]| nook_core::lesson::Piece {
+            id: id.into(),
+            mark: mark.iter().map(|m| (*m).to_owned()).collect(),
+        };
+        let v = Shape::all(&[p("rheostat_rotary", &["wiper", "nope"]), p("led", &[])]);
+        assert_eq!((v.len(), v[0].name()), (2, "環形可變電阻"));
+        assert_eq!((v[0].marks.len(), v[1].marks.len()), (1, 0));
+        let back = serde_json::from_value(v[0].piece()).unwrap();
+        assert_eq!(Shape::all(&[back])[0], v[0]);
+        assert!(Shape::all(&[p("led", &[]), p("flux_capacitor", &[])]).is_empty());
+        let color = |s: &Shape, name: &str| {
+            let p = s.part().unwrap();
+            let at = p.names.iter().position(|n| n == name).unwrap();
+            p.model.materials[at].base_color
+        };
+        let plain = &Shape::all(&[p("rheostat_rotary", &[])])[0];
+        assert_ne!(color(&v[0], "wiper"), color(plain, "wiper"));
+        assert_eq!(color(&v[0], "base"), color(plain, "base"));
+        // 每一個都開得了
+        for (id, _, parts) in BUILTIN {
+            assert!(Shape::all(&[p(id, parts)])[0].part().is_some(), "{id}");
         }
     }
 

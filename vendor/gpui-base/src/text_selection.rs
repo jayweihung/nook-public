@@ -518,6 +518,7 @@ fn selection_range_for_run(
             origin: run.layout.bounds().origin,
             line_height: run.layout.line_height(),
             selection_bounds: None,
+            align: (run.layout.align(), run.layout.bounds().size.width),
         },
         selection_start,
         selection_end,
@@ -532,6 +533,8 @@ pub(crate) struct SelectionLayout<'a> {
     pub(crate) origin: Point<Pixels>,
     pub(crate) line_height: Pixels,
     pub(crate) selection_bounds: Option<Bounds<Pixels>>,
+    /// NOOK: 怎麼對齊、在多寬裡面對齊。
+    pub(crate) align: (gpui::TextAlign, Pixels),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1003,7 +1006,8 @@ pub(crate) fn project_selection_lines(
             end: line.wrap_boundaries.get(row_ix).copied(),
             is_last_row: row_ix + 1 == row_count,
             has_newline,
-            origin_x: layout.origin.x,
+            origin_x: layout.origin.x
+                + gpui::row_shift(line, row_ix, layout.align.0, layout.align.1),
             line_height: layout.line_height,
         };
 
@@ -1212,23 +1216,50 @@ pub enum TextSelectionEvent {
 
 struct CopyItem {
     document_order: u64,
+    /// NOOK: 畫在哪，同一行並排的字接在一起、不換行
+    bounds: Bounds<Pixels>,
     callback: Option<CopyCallback>,
     fallback: String,
 }
 
 fn resolve_copy_items(mut items: Vec<CopyItem>, cx: &mut App) -> String {
     items.sort_by_key(|item| item.document_order);
-    items
-        .into_iter()
-        .map(|item| {
-            item.callback
-                .map(|callback| callback(cx))
-                .unwrap_or(item.fallback)
-        })
-        .filter(|text| !text.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    // NOOK: 上游每段都換行；一般文字也能選以後，「作者」「2023」這種並排的字要接在同一行
+    let mut out = String::new();
+    let mut last: Option<Bounds<Pixels>> = None;
+    for item in items {
+        let text = item
+            .callback
+            .map(|callback| callback(cx))
+            .unwrap_or(item.fallback);
+        if text.trim().is_empty() {
+            continue;
+        }
+        if let Some(last) = last {
+            out.push(if beside(last, item.bounds) { ' ' } else { '\n' });
+        }
+        last = Some(item.bounds);
+        out.push_str(&text);
+    }
+    out
 }
+
+/// NOOK: `next` 接在 `last` 右邊、同一行。
+fn beside(last: Bounds<Pixels>, next: Bounds<Pixels>) -> bool {
+    let height = last.size.height.min(next.size.height);
+    height > px(0.)
+        && last.size.height.max(next.size.height) < px(48.)
+        && (last.center().y - next.center().y).abs() < height / 2.
+        && next.left() >= last.right() - px(1.)
+}
+
+/// NOOK: 這個視窗有沒有選字層。
+pub(crate) fn has_layer(window: &Window, cx: &App) -> bool {
+    WindowSelectionState::existing(window, cx).is_some()
+}
+
+/// NOOK: 按下去之後移動超過這麼多、而且碰到了字，才算拖著選字。
+const DRAG_SELECT: Pixels = px(8.);
 
 fn dispatch_clear_handlers(handlers: Vec<ClearHandler>, cx: &mut App) {
     for handler in handlers {
@@ -1398,6 +1429,7 @@ impl SelectableTextState {
     fn copy_item(&self, document_order: u64) -> Option<CopyItem> {
         (self.snapshot.is_some() || self.local_selection).then(|| CopyItem {
             document_order,
+            bounds: Bounds::default(),
             callback: self.copy.clone(),
             fallback: self
                 .projected_copy_text
@@ -1545,6 +1577,11 @@ impl TextSelectionHandle {
     /// Projects the current snapshot onto plain-text runs and caches their copy text.
     pub fn update_runs(&self, runs: &[TextSelectionRun], cx: &mut App) -> TextSelectionProjection {
         self.0.read(cx).update_runs(runs)
+    }
+
+    /// NOOK: 貼出來的字跟畫面上的不一樣（被「…」截掉的）。
+    pub(crate) fn set_projected_copy_text(&self, text: String, cx: &App) {
+        *self.0.read(cx).projected_copy_text.borrow_mut() = Some(text);
     }
 
     /// The projected text this participant adds to the window's selected
@@ -1917,6 +1954,8 @@ struct WindowSelectionState {
     #[cfg(test)]
     snapshot_visits: Cell<usize>,
     mouse_down_prepared: bool,
+    /// NOOK: 這次在哪裡按下去的
+    pressed_at: Cell<Option<Point<Pixels>>>,
     mouse_lifecycle: Vec<Subscription>,
     auto_scroll: AutoScroll,
     /// Where the anchor's text was when the last synthetic wheel went out,
@@ -2382,7 +2421,9 @@ impl WindowSelectionState {
             .values()
             .filter_map(|registration| {
                 let participant = registration.participant.upgrade()?;
-                participant.read(cx).copy_item(registration.document_order)
+                let mut item = participant.read(cx).copy_item(registration.document_order)?;
+                item.bounds = registration.registration.bounds;
+                Some(item)
             })
             .collect()
     }
@@ -3029,6 +3070,24 @@ impl WindowSelectionState {
         self.publish_snapshots(cx);
     }
 
+    /// NOOK: 從字旁邊的空白起拖、一路沒壓到字：跨過一段字就算選到（同網頁），只在空白裡拖不算。
+    fn crossed_text(&self, to: &SelectionEndpoint) -> bool {
+        let Some(from) = &self.anchor else {
+            return false;
+        };
+        if from.entity_id() != to.entity_id() {
+            return true;
+        }
+        let height = to.entity_id().and_then(|id| {
+            let participants = self.participants.borrow();
+            Some(participants.get(&id)?.registration.bounds.size.height)
+        });
+        height.is_some_and(|height| {
+            (from.point.y < height) != (to.point.y < height)
+                || (from.point.y < px(0.)) != (to.point.y < px(0.))
+        })
+    }
+
     fn update_impl(&mut self, position: Point<Pixels>, window: Option<&Window>, cx: &mut App) {
         if !self.is_selecting {
             return;
@@ -3042,7 +3101,7 @@ impl WindowSelectionState {
         match self.unit.clone() {
             Some(unit) => self.extend_unit(&unit, position, endpoint, cx),
             None => {
-                self.did_hit_text |= endpoint.inside_text;
+                self.did_hit_text |= endpoint.inside_text || self.crossed_text(&endpoint);
                 self.cursor = Some(endpoint);
             }
         }
@@ -3090,9 +3149,17 @@ impl WindowSelectionState {
             }
             if participant_geometry.bounds.top() <= position.y
                 && predecessor.as_ref().is_none_or(|best| {
-                    participant_geometry.bounds.top() > best.registration.bounds.top()
-                        || (participant_geometry.bounds.top() == best.registration.bounds.top()
-                            && registration.document_order < best.document_order)
+                    // NOOK: 同一排有好幾段（書架一排書名）：取游標左邊最近的，不是第一段
+                    let near = |bounds: &Bounds<Pixels>| {
+                        let gap = position.x - bounds.left();
+                        (gap < px(0.), gap.abs())
+                    };
+                    let (this, that) = (&participant_geometry.bounds, &best.registration.bounds);
+                    this.top() > that.top()
+                        || (this.top() == that.top()
+                            && (near(this) < near(that)
+                                || (near(this) == near(that)
+                                    && registration.document_order < best.document_order)))
                 })
             {
                 predecessor = Some(registration.clone());
@@ -3842,9 +3909,10 @@ pub(crate) fn text_selection_scope(
     }
 }
 
-pub(crate) fn contain_text_selection(id: ElementId, element: impl IntoElement) -> impl IntoElement {
+/// NOOK: 同 [`crate::ElementExt::contain_text_selection`]，給不是 div 的（已經包好的整塊）用。
+pub fn contain_text_selection(id: impl Into<ElementId>, element: impl IntoElement) -> impl IntoElement {
     TextSelectionContainment {
-        id,
+        id: id.into(),
         element: element.into_any_element(),
     }
 }
@@ -4055,6 +4123,7 @@ impl Element for TextSelectionLayer {
     ) -> Self::PrepaintState {
         GlobalState::init(cx);
         let state = retain_text_selection_state(global_id, window, cx);
+        crate::plain_text::begin_frame(window);
         state.read(cx).layer_painted.set(true);
         // The handles and the menu register again as they paint this frame.
         if state.read(cx).touch.painted_any() {
@@ -4212,6 +4281,13 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
     window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
         if event.button != MouseButton::Left {
             return;
+        }
+        // NOOK
+        if phase.capture() {
+            gpui::set_click_is_drag(false);
+            if let Some(state) = mouse_down_state.upgrade() {
+                state.read(cx).pressed_at.set(Some(event.position));
+            }
         }
         // Windows reports presses on the native title bar and resize frame
         // in client coordinates outside the viewport. Those start a window
@@ -4421,13 +4497,23 @@ fn paint_text_selection(state: &Entity<WindowSelectionState>, window: &mut Windo
     });
 
     let mouse_up_state = state.downgrade();
-    window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
         // Capture, not bubble: a control under the pointer (a button, a
         // terminal) may stop the release from propagating, and the selection
         // must still end.
         if phase.capture()
             && let Some(state) = mouse_up_state.upgrade()
         {
+            // NOOK: 可點的整列上拖著選字，放開時不要當成點了那列
+            let dragged = {
+                let state = state.read(cx);
+                state.is_selecting
+                    && state.did_hit_text
+                    && state.pressed_at.get().is_some_and(|at| {
+                        (event.position - at).magnitude() > f64::from(DRAG_SELECT)
+                    })
+            };
+            gpui::set_click_is_drag(dragged);
             state.update(cx, |state, cx| state.end(cx));
         }
     });
@@ -5262,6 +5348,7 @@ mod tests {
             origin: point(px(10.), px(20.)),
             line_height: px(20.),
             selection_bounds: None,
+            align: (gpui::TextAlign::Left, px(32.)),
         };
 
         // Drag across the first two visual glyphs on row 0 ('ו' at 11..13 and 'ה' at 9..11).

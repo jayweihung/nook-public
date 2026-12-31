@@ -637,8 +637,7 @@ impl Root {
             .child(body);
 
         Some(
-            crate::ui::scrim("anna-scrim")
-                .on_click(cx.listener(|r, _, _, cx| r.close_anna(cx)))
+            crate::ui::scrim("anna-scrim", cx.listener(|r, _, _, cx| r.close_anna(cx)))
                 .child(panel)
                 .into_any_element(),
         )

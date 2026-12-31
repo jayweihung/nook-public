@@ -2284,7 +2284,7 @@ impl Root {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .line_clamp(2)
                                         .text_ellipsis()
-                                        .child(ui::clip(&title, line, 2)),
+                                        .child(ui::clipped(&title, line, 2)),
                                 )
                                 .children(rep.at.as_ref().and_then(trend::value_ms).map(|a| {
                                     div()
@@ -2779,7 +2779,7 @@ impl Root {
                         .line_height(tx(21.))
                         .line_clamp(3)
                         .text_ellipsis()
-                        .child(ui::clip(&w, line, 3))
+                        .child(ui::clipped(&w, line, 3))
                 }))
                 .children(dive_note)
                 .when(!opened, |d| {
@@ -2790,7 +2790,7 @@ impl Root {
                             .text_color(rgb(t.muted))
                             .line_clamp(2)
                             .text_ellipsis()
-                            .child(ui::clip(&b, line, 2))
+                            .child(ui::clipped(&b, line, 2))
                     }))
                 })
                 .children(r.also.iter().enumerate().map(|(k, a)| {
@@ -3341,7 +3341,11 @@ impl Root {
                                     .font_weight(FontWeight::MEDIUM)
                                     .line_clamp(2)
                                     .text_ellipsis()
-                                    .child(ui::clip(x.title.as_deref().unwrap_or(&x.id), line, 2)),
+                                    .child(ui::clipped(
+                                        x.title.as_deref().unwrap_or(&x.id),
+                                        line,
+                                        2,
+                                    )),
                             )
                             .when(!meta.is_empty(), |d| d.child(small(meta)))
                             .when(!found.is_empty(), |d| d.child(small(found))),

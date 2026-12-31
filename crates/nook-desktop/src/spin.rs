@@ -15,11 +15,11 @@ use crate::Root;
 
 /// 畫面上多大（點）；畫的時候多一倍才不糊
 pub(crate) const SIZE: f32 = 240.;
-const CANVAS: u32 = 480;
+pub(crate) const CANVAS: u32 = 480;
 /// 拖一點轉多少弧度：拖過整張大約半圈
 const PER_PX: f32 = 0.012;
 /// 一打開的角度：斜斜往下看，看得出是立體的
-const START: [f32; 2] = [0.6, 0.35];
+pub(crate) const START: [f32; 2] = [0.6, 0.35];
 /// 上下最多轉多少：不翻到底朝天
 const PITCH: f32 = 1.2;
 
@@ -77,23 +77,32 @@ fn draw(ask: mpsc::Receiver<Ask>, out: async_channel::Sender<Arc<RenderImage>>) 
         let Some((model, gpu)) = &mut on else {
             continue;
         };
-        let (mut px, _) = gpu.draw(model, &prop::frame(at[0], at[1]));
-        // gpui 要 BGRA
-        px.as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .for_each(|p| p.swap(0, 2));
-        let Some(buf) = image::RgbaImage::from_raw(CANVAS, CANVAS, px) else {
+        let Some(img) = shot(gpu, model, at) else {
             return;
         };
-        let img = Arc::new(RenderImage::new([image::Frame::new(buf)]));
         if out.send_blocking(img).is_err() {
             return;
         }
     }
 }
 
+/// 照這個角度畫一張
+pub(crate) fn shot(gpu: &mut Offscreen, model: &Model, at: [f32; 2]) -> Option<Arc<RenderImage>> {
+    let (mut px, _) = gpu.draw(model, &prop::frame(at[0], at[1]));
+    // gpui 要 BGRA
+    px.as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .for_each(|p| p.swap(0, 2));
+    let buf = image::RgbaImage::from_raw(CANVAS, CANVAS, px)?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(buf)])))
+}
+
 impl Spin {
+    pub(crate) fn is(&self, who: &str) -> bool {
+        self.who == who
+    }
+
     pub(crate) fn frame(&self) -> Option<Arc<RenderImage>> {
         self.shown.clone()
     }

@@ -1,0 +1,22 @@
+[
+ {"id": "resistor", "name": "固定電阻", "symbol": "r", "parts": {"body": "本體", "band1": "第一色環", "band2": "第二色環", "band3": "倍率環", "band4": "誤差環", "lead1": "腳1", "lead2": "腳2"}},
+ {"id": "tapped_resistor", "name": "抽頭電阻", "symbol": "r_tap", "parts": {"body": "瓷管", "winding": "電阻絲", "end1": "端子1", "tap": "抽頭", "end2": "端子2"}},
+ {"id": "rheostat_slide", "name": "直線型可變電阻", "symbol": "r_var", "parts": {"core": "瓷管", "winding": "電阻絲", "frame": "支架", "rod": "導桿", "slider": "滑臂", "knob": "旋鈕", "terminal_a": "端子A", "terminal_b": "端子B"}},
+ {"id": "rheostat_rotary", "name": "環形可變電阻", "symbol": "r_var", "parts": {"base": "底座", "core": "瓷環", "winding": "電阻絲", "wiper": "滑臂", "shaft": "轉軸", "knob": "旋鈕", "end": "固定端腳", "wiper_pin": "滑臂腳"}},
+ {"id": "potentiometer", "name": "電位器", "symbol": "pot", "parts": {"body": "外殼", "bushing": "軸套", "shaft": "轉軸", "slot": "起子溝", "board": "接線板", "pin1": "第1腳", "wiper": "中間腳（滑臂）", "pin3": "第3腳"}},
+ {"id": "trimmer", "name": "微調電阻", "symbol": "pot", "parts": {"body": "本體", "screw": "調整螺絲", "slot": "起子溝", "pin1": "第1腳", "wiper": "中間腳（滑臂）", "pin3": "第3腳"}},
+ {"id": "thermistor", "name": "熱敏電阻", "symbol": "thermistor", "parts": {"body": "熱敏圓片", "lead1": "腳1", "lead2": "腳2"}},
+ {"id": "photoresistor", "name": "光敏電阻", "symbol": "ldr", "parts": {"body": "瓷片", "track": "感光軌", "lead1": "腳1", "lead2": "腳2"}},
+ {"id": "varistor", "name": "壓敏電阻", "symbol": "varistor", "parts": {"body": "壓敏圓片", "lead1": "腳1", "lead2": "腳2"}},
+ {"id": "led", "name": "LED", "symbol": "led", "parts": {"lens": "燈罩", "flange": "底緣", "anode": "陽極（長腳）", "cathode": "陰極（短腳）"}},
+ {"id": "battery", "name": "3 號電池", "symbol": "battery", "parts": {"body": "本體", "label": "正極端色帶", "positive": "正極", "negative": "負極"}},
+ {"id": "switch", "name": "滑動開關", "symbol": "switch", "parts": {"body": "外殼", "actuator": "撥桿", "pin1": "第1腳", "common": "中間腳（共用）", "pin3": "第3腳"}},
+ {"id": "diode", "name": "二極體", "symbol": "d", "parts": {"body": "本體", "band": "陰極色帶", "anode": "陽極", "cathode": "陰極"}},
+ {"id": "zener", "name": "稽納二極體", "symbol": "zener", "parts": {"glass": "玻璃殼", "band": "陰極色帶", "anode": "陽極", "cathode": "陰極"}},
+ {"id": "capacitor_electrolytic", "name": "電解電容", "symbol": "c_pol", "parts": {"body": "本體", "top": "頂蓋", "stripe": "負極條", "stripe_mark": "負號", "positive": "正極（長腳）", "negative": "負極（短腳）"}},
+ {"id": "capacitor_ceramic", "name": "陶瓷電容", "symbol": "c", "parts": {"body": "陶瓷圓片", "lead1": "腳1", "lead2": "腳2"}},
+ {"id": "inductor", "name": "線圈", "symbol": "l", "parts": {"core": "骨架", "winding": "繞線", "lead1": "腳1", "lead2": "腳2"}},
+ {"id": "to92", "name": "TO-92 外殼", "symbol": "ic", "parts": {"body": "外殼", "pin1": "第1腳", "pin2": "第2腳", "pin3": "第3腳"}},
+ {"id": "to220", "name": "TO-220 外殼", "symbol": "ic", "parts": {"body": "外殼", "tab": "散熱片", "pin1": "第1腳", "pin2": "第2腳", "pin3": "第3腳"}},
+ {"id": "dip8", "name": "DIP-8 積體電路", "symbol": "ic", "parts": {"body": "本體", "notch": "缺口", "dot": "第1腳記號", "pin1": "第1腳", "pin2": "第2腳", "pin3": "第3腳", "pin4": "第4腳", "pin5": "第5腳", "pin6": "第6腳", "pin7": "第7腳", "pin8": "第8腳"}}
+]

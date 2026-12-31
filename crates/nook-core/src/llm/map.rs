@@ -342,11 +342,13 @@ pub enum Make {
 }
 
 /// 數學課的互動種類
-const MATH: [&str; 37] = [
+const MATH: [&str; 39] = [
     "vector",
     "matmul",
     "tile",
     "systolic",
+    "line",
+    "xbar",
     "transform",
     "shape",
     "deriv",

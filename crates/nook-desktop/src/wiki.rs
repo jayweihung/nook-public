@@ -29,7 +29,7 @@ use gpui_kit::{
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::audio;
-use nook_core::math::Math;
+use nook_core::math::{Math, MATH_URL};
 use nook_core::natasha::VISIBLE_MAX;
 use nook_core::wiki::{self, Hit, Node};
 use nook_core::wiki_read;
@@ -234,6 +234,11 @@ impl Maths {
         })
     }
 
+    /// 內文裡圖的網址是第幾條公式就畫哪條；不是公式回 None
+    pub(crate) fn at(&self, url: &str, px: f32, color: &str) -> Option<Arc<gpui_kit::Image>> {
+        self.get(url.strip_prefix(MATH_URL)?.parse().ok()?, px, color)
+    }
+
     /// `px` 是內文字級、`color` 是內文顏色
     fn get(&self, n: usize, px: f32, color: &str) -> Option<Arc<gpui_kit::Image>> {
         let m = self.list.get(n)?;
@@ -357,6 +362,8 @@ impl Cols {
         let line =
             |i: usize, p, w0| split::line(p, w0, self.max[i], self.on[i], self.root.clone(), t);
         // 兩欄中間的空，線在正中
+        let tree = tree.map(|e| crate::ui::apart("pick-wiki-tree", e).into_any_element());
+        let low = low.map(|e| crate::ui::apart("pick-wiki-low", e).into_any_element());
         let gap = || div().flex_none().h_full().px(px(14.));
         (div().flex_1().min_h_0().flex())
             .when_some(tree, |d, tree| {
@@ -552,7 +559,12 @@ fn tree_items<V: Tree>(
             })
             .cursor_pointer()
             .child(arrow)
-            .child(div().min_w_0().truncate().child(name))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(crate::ui::clipped(&n.title, room + 1.5, 1)),
+            )
             .when_some(full, |d, full| {
                 d.tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
             })

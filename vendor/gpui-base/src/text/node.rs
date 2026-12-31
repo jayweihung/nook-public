@@ -632,7 +632,7 @@ impl BlockNode {
             }
             BlockNode::Paragraph(paragraph) => {
                 let block_text = match kind {
-                    BlockTextKind::All => paragraph.text(),
+                    BlockTextKind::All => paragraph.whole_text(),
                     BlockTextKind::Selected => paragraph.selected_text(),
                     BlockTextKind::SelectedSource => paragraph.selected_source(),
                 };
@@ -645,7 +645,7 @@ impl BlockNode {
                 level, children, ..
             } => {
                 let block_text = match kind {
-                    BlockTextKind::All => children.text(),
+                    BlockTextKind::All => children.whole_text(),
                     BlockTextKind::Selected => children.selected_text(),
                     BlockTextKind::SelectedSource => children.selected_source(),
                 };
@@ -711,20 +711,31 @@ impl BlockNode {
                     }
                 } else {
                     let mut block_text = String::new();
+                    // NOOK: 只有公式的格子自己沒有選取，夾在選到的格子中間或接在同一列後面才補上
+                    let mut selected = match kind {
+                        BlockTextKind::All => vec![],
+                        _ => with_formulas(
+                            (table.children.iter().enumerate())
+                                .flat_map(|(ix, row)| row.children.iter().map(move |c| (ix, c)))
+                                .map(|(row, cell)| Piece {
+                                    row,
+                                    selected: cell.children.selected_text(),
+                                    whole: cell.children.whole_text(),
+                                    only_formulas: cell.children.only_formulas(),
+                                })
+                                .collect(),
+                        ),
+                    }
+                    .into_iter();
                     for row in table.children.iter() {
                         let mut row_texts = vec![];
                         for cell in row.children.iter() {
                             match kind {
-                                BlockTextKind::All => row_texts.push(cell.children.text()),
+                                BlockTextKind::All => row_texts.push(cell.children.whole_text()),
                                 // Source is handled above; only Selected reaches
                                 // here. A cell with nothing selected adds nothing,
                                 // so a selection in one cell copies only its text.
-                                _ => {
-                                    let selected = cell.children.selected_text();
-                                    if !selected.is_empty() {
-                                        row_texts.push(selected);
-                                    }
-                                }
+                                _ => row_texts.extend(selected.next().filter(|s| !s.is_empty())),
                             }
                         }
                         if !row_texts.is_empty() {
@@ -772,12 +783,34 @@ impl BlockNode {
     }
 
     fn children_text(children: &[BlockNode], kind: BlockTextKind) -> String {
+        // NOOK: 清單、引言裡只有公式的那段，前後都選到就補上
+        if matches!(kind, BlockTextKind::Selected) {
+            let pieces = children.iter().enumerate().map(|(row, child)| Piece {
+                row,
+                selected: child.text_by_kind(kind),
+                whole: child.text_by_kind(BlockTextKind::All),
+                only_formulas: child.only_formulas(),
+            });
+            return with_formulas(pieces.collect()).concat();
+        }
+
         let mut text = String::new();
         for child in children.iter() {
             text.push_str(&child.text_by_kind(kind));
         }
 
         text
+    }
+
+    /// NOOK: 見 [`Paragraph::only_formulas`]
+    fn only_formulas(&self) -> bool {
+        match self {
+            BlockNode::Paragraph(paragraph) => paragraph.only_formulas(),
+            BlockNode::ListItem { children, .. } => {
+                !children.is_empty() && children.iter().all(Self::only_formulas)
+            }
+            _ => false,
+        }
     }
 
     /// Synchronously clear the selection stored in every inline state.
@@ -1469,6 +1502,50 @@ fn emit_run(
     selected
 }
 
+/// NOOK: 一塊字（清單的一段、表格的一格）選到什麼；`row` 同一列的才會往旁邊接
+struct Piece {
+    row: usize,
+    selected: String,
+    whole: String,
+    only_formulas: bool,
+}
+
+/// NOOK: 只有公式的那幾塊沒有字、不會自己有選取：夾在選到的中間，或緊接在同一列選到底的旁邊，就整條算選到
+fn with_formulas(pieces: Vec<Piece>) -> Vec<String> {
+    let on = |p: &Piece| !p.selected.is_empty();
+    let (Some(first), Some(last)) = (pieces.iter().position(on), pieces.iter().rposition(on))
+    else {
+        return pieces.into_iter().map(|p| p.selected).collect();
+    };
+    let beside = |p: &Piece, of: usize| p.only_formulas && p.row == pieces[of].row;
+    let (mut lo, mut hi) = (first, last);
+    if pieces[first].whole.starts_with(&pieces[first].selected) {
+        while lo > 0 && beside(&pieces[lo - 1], first) {
+            lo -= 1;
+        }
+    }
+    if pieces[last].whole.ends_with(&pieces[last].selected) {
+        while pieces.get(hi + 1).is_some_and(|p| beside(p, last)) {
+            hi += 1;
+        }
+    }
+    (pieces.into_iter().enumerate())
+        .map(|(ix, p)| match p.selected.is_empty() && p.only_formulas {
+            true if (lo..=hi).contains(&ix) => p.whole,
+            _ => p.selected,
+        })
+        .collect()
+}
+
+/// NOOK: 這張圖是 Nook 排的公式就給原文（`$x^2$`），一般的圖沒有
+fn formula_text(image: &ImageNode) -> Option<String> {
+    let alt = image.alt.as_ref()?;
+    image
+        .url
+        .starts_with("nook-math:")
+        .then(|| format!("${alt}$"))
+}
+
 /// The Markdown source for an inline image, e.g. `![alt](url "title")`.
 fn image_markdown(image: &ImageNode) -> String {
     let alt = image.alt.clone().unwrap_or_default();
@@ -1997,14 +2074,37 @@ impl Paragraph {
 
     pub(super) fn selected_text(&self) -> String {
         let mut text = String::new();
+        // NOOK: 公式是圖，選取跨過去時補上原文（`$x^2$`），貼出來才不會少一塊。
+        // 圖自己沒有選取，看它前後的字：前面那段選到底，或後面那段從頭選起
+        let mut formulas = String::new();
+        let mut enters = false;
+        let mut take = |state: &InlineState, text: &mut String, formula: Option<String>| {
+            match &state.selection {
+                Some(selection) if selection.start < selection.end => {
+                    if selection.start == 0 || enters {
+                        text.push_str(&formulas);
+                    }
+                    formulas.clear();
+                    text.push_str(&state.text[selection.start..selection.end]);
+                    enters = selection.end >= state.text.len();
+                }
+                _ if !state.text.is_empty() => {
+                    if enters {
+                        text.push_str(&formulas);
+                    }
+                    formulas.clear();
+                    enters = false;
+                }
+                _ => {}
+            }
+            formulas.extend(formula);
+        };
 
         for c in self.children.iter() {
             let Ok(state) = c.state.lock() else {
                 continue;
             };
-            if let Some(selection) = &state.selection {
-                text.push_str(&state.text[selection.start..selection.end]);
-            }
+            take(&state, &mut text, c.image.as_ref().and_then(formula_text));
             if let Some(custom) = &c.custom
                 && c.custom_selection.lock().is_ok_and(|selected| *selected)
             {
@@ -2012,13 +2112,28 @@ impl Paragraph {
             }
         }
 
-        if let Ok(state) = self.state.lock()
-            && let Some(selection) = &state.selection
-        {
-            text.push_str(&state.text[selection.start..selection.end]);
+        if let Ok(state) = self.state.lock() {
+            take(&state, &mut text, None);
+        }
+        if enters {
+            text.push_str(&formulas);
         }
 
         text
+    }
+
+    /// NOOK: 整段的字，公式寫回原文；[`Self::text`] 沒有公式（那是拿來對位置的）
+    fn whole_text(&self) -> String {
+        let formula = |c: &InlineNode| c.image.as_ref().and_then(formula_text);
+        self.children
+            .iter()
+            .map(|c| formula(c).unwrap_or_else(|| c.text.to_string()))
+            .collect()
+    }
+
+    /// NOOK: 這段只有公式、沒有字：自己不會有選取，前後都選到才算
+    fn only_formulas(&self) -> bool {
+        self.text().trim().is_empty() && !self.whole_text().trim().is_empty()
     }
 
     /// Map the current rendered selection to its exact Markdown source range.
@@ -3438,7 +3553,11 @@ impl Paragraph {
                     alt: image.alt.clone().unwrap_or_default(),
                     width: image.width,
                     height: image.height,
-                    vertical_align: image.vertical_align,
+                    // NOOK: 公式的圖上下補過空白，正中間就是那一行的正中間（`Math::svg_px`）
+                    vertical_align: match formula_text(image) {
+                        Some(_) => VerticalAlign::Middle,
+                        None => image.vertical_align,
+                    },
                     span: image.span.map(|span| span.start..span.end),
                 });
             }

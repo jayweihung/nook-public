@@ -107,7 +107,11 @@ impl Root {
                         .flex()
                         .gap(px(8.))
                         .line_height(tx(21.))
-                        .child(div().text_color(rgb(t.accent)).child("•"))
+                        .child(
+                            div()
+                                .text_color(rgb(t.accent))
+                                .child(crate::ui::unpicked("•")),
+                        )
                         .child(div().flex_1().min_w_0().child(s.clone()))
                 }))
         };
@@ -171,10 +175,12 @@ impl Root {
                 ),
             );
         Some(
-            crate::ui::scrim("whatsnew-scrim")
-                .on_click(cx.listener(|r, _, _, cx| r.close_whats_new(cx)))
-                .child(panel)
-                .into_any_element(),
+            crate::ui::scrim(
+                "whatsnew-scrim",
+                cx.listener(|r, _, _, cx| r.close_whats_new(cx)),
+            )
+            .child(panel)
+            .into_any_element(),
         )
     }
 }

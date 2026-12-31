@@ -57,6 +57,7 @@ mod observe;
 mod otp_input;
 mod overscroll;
 mod pagination;
+mod plain_text;
 pub mod plot;
 mod popover;
 mod popup;
@@ -221,6 +222,7 @@ pub use text::{
     TextViewMotion, TextViewPlugin, TextViewSelection, TextViewState, TextViewStyle, html,
     markdown, markdown_ast,
 };
+pub use text_selection::contain_text_selection;
 pub use text_selection::{
     TextSelection, TextSelectionContentKey, TextSelectionCoverage, TextSelectionEndpoint,
     TextSelectionEvent, TextSelectionHandle, TextSelectionLayer, TextSelectionProjection,
@@ -286,6 +288,8 @@ pub fn init(cx: &mut App) {
     grid_layout::init(cx);
     text::init(cx);
     root::init(cx);
+    // NOOK: 一般文字預設能反白、複製
+    plain_text::init();
 }
 
 #[cfg(feature = "test-support")]

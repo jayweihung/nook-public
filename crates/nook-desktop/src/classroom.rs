@@ -2026,7 +2026,7 @@ impl Root {
                     body.text_color(rgb(t.muted))
                         .line_clamp(2)
                         .text_ellipsis()
-                        .child(ui::clip(&d.conclusion, line, 2))
+                        .child(ui::clipped(&d.conclusion, line, 2))
                 })
                 .when(open, |r| {
                     r.children(d.dissent.iter().map(|x| {
@@ -2826,7 +2826,7 @@ impl Root {
                         .top(px(5.))
                         .text_size(tx(12.))
                         .line_height(tx(16.))
-                        .child(ui::clip(&title, (m.node_w - 20.) / 12., 2)),
+                        .child(ui::clipped(&title, (m.node_w - 20.) / 12., 2)),
                 )
                 .child(
                     div()

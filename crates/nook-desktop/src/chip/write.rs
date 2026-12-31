@@ -460,7 +460,8 @@ impl Root {
                 .into_any_element();
         }
         (div().size_full().flex())
-            .child(
+            .child(crate::ui::apart(
+                "pick-write-task",
                 (div()
                     .id("write-task")
                     .flex_none()
@@ -468,7 +469,7 @@ impl Root {
                     .h_full())
                 .overflow_y_scroll()
                 .child(task),
-            )
+            ))
             .child(
                 (div().flex_none().h_full().px(px(10.))).child(self.splitter(&WRITE_TASK, t, cx)),
             )

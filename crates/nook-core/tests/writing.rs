@@ -17,14 +17,24 @@ fn 電腦版_還在寫時連結不能點_圖片都不載入() {
         let view = &src[src.find(fade).unwrap()..];
         let view = &view[..view.find(".on_link_click(").unwrap()];
         assert!(view.contains(gate), "{view}");
-        assert!(view.contains(".image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))"));
+        // 圖只有一個來源：我們自己排的公式（`Laid::pictures`，#1498），其他網址一律不抓
+        let pictures = view.split(".image_source(").nth(1).unwrap();
+        assert!(
+            pictures.trim_start().starts_with("laid.pictures("),
+            "{view}"
+        );
     }
+    let pictures = &NATASHA[NATASHA.find("fn pictures(").unwrap()..];
+    let pictures = &pictures[..pictures.find("\n    }\n").unwrap()];
+    assert!(pictures.contains("match maths.at(url, size, &color) {"));
+    assert!(pictures.contains("None => ImageSource::Custom(Arc::new(|_, _| None)),"));
+    assert_eq!(pictures.matches("ImageSource::").count(), 2, "{pictures}");
 }
 
 #[test]
 fn 手機_還在寫時連結只上色() {
     assert!(RICH.contains("\"a\" -> if (live) listOf(ForegroundColorSpan("));
     assert_eq!(RICH.matches("listOf(Link(").count(), 1);
-    assert!(CHAT.contains("live = line < 0)"));
+    assert!(CHAT.contains("live = line < 0 || natTail?.line == line)"));
     assert!(SEAT.contains("live = running)"));
 }

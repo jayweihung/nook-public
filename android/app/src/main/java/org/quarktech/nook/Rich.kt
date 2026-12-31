@@ -1,5 +1,11 @@
 package org.quarktech.nook
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.Spannable
@@ -13,6 +19,7 @@ import android.text.style.ClickableSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.MetricAffectingSpan
 import android.text.style.RelativeSizeSpan
+import android.text.style.ReplacementSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
@@ -24,18 +31,19 @@ import android.widget.LinearLayout
 import android.widget.TableLayout
 import android.widget.TableRow
 import android.widget.TextView
+import android.util.LruCache
 import org.json.JSONArray
 import org.json.JSONObject
 
 /** Natasha、老師的回答：nook-jni 的 rich.rs 切好一塊一塊（字、程式碼、表格），這裡照位置套字型，不經過 HTML */
-internal class Rich(private val act: NookActivity, /** 回答的出處（lines、asks 帶的 sources）：外面的網址只有這些做成連結 */ private val sources: JSONArray? = null, /** 還在寫：連結先不能點，等存好、出處核過 */ private val live: Boolean = false, /** 排好的每塊字再加什麼（點英文字出單字小卡） */ private val also: (TextView) -> Unit = {}) {
+internal class Rich(private val act: NookActivity, /** 回答的出處（lines、asks 帶的 sources）：外面的網址只有這些做成連結 */ private val sources: JSONArray? = null, /** 還在寫：連結先不能點，等存好、出處核過；寫到一半的公式先不出來。存好了還在補字時也算 */ private val live: Boolean = false, /** 排好的每塊字再加什麼（點英文字出單字小卡） */ private val also: (TextView) -> Unit = {}) {
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
 
     /** 排出來的每一塊字（表格是每一格），順序同 blocks；[mark] 照它標 */
     private val lines = mutableListOf<TextView>()
 
-    private fun blocks(md: String, from: Int = 0, to: Int = 0) = JSONObject(NativeNook.natashaRich(md, from, to, (sources ?: JSONArray()).toString())).optJSONArray("blocks") ?: JSONArray()
+    private fun blocks(md: String, from: Int = 0, to: Int = 0) = JSONObject(NativeNook.natashaRich(md, from, to, (sources ?: JSONArray()).toString(), live)).optJSONArray("blocks") ?: JSONArray()
 
     /** 正在念的那句（md 的 byte 範圍）在排好的字上換底色，from＝to 是拿掉；回第一個標到的字和位置 */
     fun mark(md: String, from: Int, to: Int): Pair<TextView, Int>? {
@@ -65,6 +73,7 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
 
     /** 一塊一個 View，上下排；box 只放這個。再叫一次（字變長了）前面一樣的留著不動 */
     fun fill(box: LinearLayout, md: String, c: Int = col(R.color.fg)) {
+        if (box.width > 0) room = box.width - box.paddingLeft - box.paddingRight
         val b = blocks(md)
         var same = 0
         while (same < drawn.size && same < b.length() && drawn[same].first == b.getJSONObject(same).toString()) same++
@@ -82,6 +91,9 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
             drawn += x.toString() to lines.size - had
         }
     }
+
+    /** 一條公式最寬幾像素：再寬就整條縮小。還沒排過版時先照螢幕扣掉泡泡的邊 */
+    private var room = minOf(act.resources.displayMetrics.widthPixels - dp(96), dp(640))
 
     /** 太寬的程式碼、表格自己左右捲，不折行 */
     private fun wide(v: View) = HorizontalScrollView(act).apply {
@@ -110,6 +122,7 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
                 "a" -> if (live) listOf(ForegroundColorSpan(col(R.color.accent))) else { link = true; listOf(Link(p.optString(3))) }
                 "sub" -> { low = true; listOf(Script(.3f)) }
                 "sup" -> listOf(Script(-.32f))
+                "m" -> listOf(Formula(p.optString(4), p.optInt(3) == 1, room))
                 // 老師正在講的這句（#762）：強調色字＋淡底，同影音逐字稿正在念的那句
                 "said" -> if (said) listOf(Said(col(R.color.accent))) else emptyList()
                 "h1" -> listOf(StyleSpan(Typeface.BOLD), RelativeSizeSpan(1.3f))
@@ -123,7 +136,54 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
 
     /** 正在念的字：強調色＋淡底 */
     private class Said(private val c: Int) : CharacterStyle(), UpdateAppearance {
-        override fun updateDrawState(p: TextPaint) { p.color = c; p.bgColor = (c and 0xffffff) or 0x2e000000 }
+        val wash get() = (c and 0xffffff) or 0x2e000000
+        override fun updateDrawState(p: TextPaint) { p.color = c; p.bgColor = wash }
+    }
+
+    /** 一條數學公式：底下的字還是 `$原文$`（複製、唸給螢幕報讀用），畫面上換成排好的圖、對齊基線。排不出來就照原文寫 */
+    internal class Formula(private val tex: String, private val own: Boolean, private val room: Int) : ReplacementSpan() {
+        private class Pic(val map: Bitmap, val down: Int)
+
+        private fun pic(p: Paint): Pic? {
+            val key = "$own ${p.textSize} ${p.color} $tex"
+            kept.get(key)?.let { return it as? Pic }
+            val got = NativeNook.formulaPng(tex, own, p.textSize, p.color)?.let { b ->
+                BitmapFactory.decodeByteArray(b, 4, b.size - 4)?.let { Pic(it, java.nio.ByteBuffer.wrap(b).int) }
+            }
+            kept.put(key, got ?: NONE)
+            return got
+        }
+
+        private fun scale(m: Pic) = if (m.map.width > room) room.toFloat() / m.map.width else 1f
+
+        override fun getSize(p: Paint, s: CharSequence, from: Int, to: Int, fm: Paint.FontMetricsInt?): Int {
+            val m = pic(p) ?: return p.measureText(s, from, to).toInt()
+            val k = scale(m)
+            if (fm != null) {
+                p.getFontMetricsInt(fm)
+                val down = kotlin.math.ceil(m.down * k).toInt()
+                val up = kotlin.math.ceil(m.map.height * k).toInt() - down
+                fm.ascent = minOf(fm.ascent, -up); fm.top = minOf(fm.top, -up)
+                fm.descent = maxOf(fm.descent, down); fm.bottom = maxOf(fm.bottom, down)
+            }
+            return kotlin.math.ceil(m.map.width * k).toInt()
+        }
+
+        override fun draw(c: Canvas, s: CharSequence, from: Int, to: Int, x: Float, top: Int, y: Int, bottom: Int, p: Paint) {
+            val m = pic(p) ?: return c.drawText(s, from, to, x, y.toFloat(), p)
+            val k = scale(m)
+            val low = y + m.down * k
+            val at = RectF(x, low - m.map.height * k, x + m.map.width * k, low)
+            // 正在念的那句：字有淡底，公式也要有
+            (s as? Spanned)?.getSpans(from, to, Said::class.java)?.firstOrNull()?.let { c.drawRect(at, Paint().apply { color = it.wash }) }
+            c.drawBitmap(m.map, null as Rect?, at, Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
+        }
+
+        private companion object {
+            val NONE = Any()
+            /** 排過的留著：邊寫邊出時每次只多排新的那條 */
+            val kept = LruCache<String, Any>(200)
+        }
     }
 
     /** 上下標：縮成 .68、移本文字級的幾成（同 nook_core::lesson 的 SCRIPT_SCALE、SUB_DROP、SUP_RISE） */

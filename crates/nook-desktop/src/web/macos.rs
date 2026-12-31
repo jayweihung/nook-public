@@ -162,16 +162,31 @@ pub fn real_input(step: &str, arg: &str) {
     };
     let mut events = Vec::new();
     if step == "nk" {
+        // `cmd-z`：按著 ⌘
+        let (flags, arg) = match arg.strip_prefix("cmd-") {
+            Some(k) => (NSEventModifierFlags::Command, k),
+            None => (NSEventModifierFlags::empty(), arg),
+        };
         let (chars, code) = match arg {
             "backspace" => ("\u{7f}".to_owned(), 51),
             "left" => ("\u{f702}".to_owned(), 123),
             "right" => ("\u{f703}".to_owned(), 124),
-            c => (c.to_owned(), 0),
+            // gpui 認 ⌘ 組合看的是鍵的位置，不是字
+            c => (
+                c.to_owned(),
+                match c {
+                    "b" => 11,
+                    "c" => 8,
+                    "d" => 2,
+                    "z" => 6,
+                    _ => 0,
+                },
+            ),
         };
         let s = NSString::from_str(&chars);
         for t in [NSEventType::KeyDown, NSEventType::KeyUp] {
             events.push(NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
-                t, NSPoint::ZERO, NSEventModifierFlags::empty(), 0., w.windowNumber(), None, &s, &s, false, code,
+                t, NSPoint::ZERO, flags, 0., w.windowNumber(), None, &s, &s, false, code,
             ));
         }
     } else if let Some((x, y)) = arg.split_once(',') {

@@ -828,6 +828,12 @@ pub(crate) fn with_fig(mut x: Value, f: Option<&Figure>) -> Value {
             Some(_) => f.tool == "diagram",
             None => f.tool != "wiki",
         });
+        // 可以轉的零件（#1497），符號圖上面那排；同電腦版 shapes.rs
+        let shapes = nook_draw::parts::Shape::all(&f.parts);
+        if !shapes.is_empty() {
+            let one = |s: &nook_draw::parts::Shape| json!({"name": s.name(), "piece": s.piece().to_string()});
+            x["shapes"] = shapes.iter().map(one).collect();
+        }
     }
     x
 }

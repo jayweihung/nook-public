@@ -69,5 +69,262 @@
     "pin_pitch": 2.54,
     "chosen": { "pin_pitch": "原廠是 2.5，畫成麵包板的 2.54（兩外腳差 0.08）" },
     "check": { "x": "body_length", "y": "body_width" }
+  },
+  "tapped_resistor": {
+    "model": "瓷管繞線抽頭電阻（功率型）",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "body_length": 50,
+    "body_diameter": 12,
+    "wire_diameter": 0.7,
+    "turns": 30,
+    "tap_at": 0.12,
+    "band_width": 3,
+    "lug_width": 3,
+    "stand_height": 14,
+    "chosen": {
+      "全部": "畫圖用"
+    },
+    "check": {}
+  },
+  "rheostat_slide": {
+    "model": "實驗室滑線變阻器",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "tube_length": 80,
+    "tube_diameter": 22,
+    "wire_diameter": 1.0,
+    "turns": 45,
+    "end_width": 6,
+    "stand_height": 18,
+    "rod_gap": 8,
+    "slider_at": 0.14,
+    "chosen": {
+      "全部": "畫圖用；比實物短胖，零件小圖才看得清楚"
+    },
+    "check": {}
+  },
+  "rheostat_rotary": {
+    "model": "環形繞線可變電阻（開蓋）",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "ring_radius": 14,
+    "ring_thickness": 5,
+    "wire_diameter": 0.45,
+    "turns": 70,
+    "wiper_angle": 60,
+    "stand_height": 10,
+    "chosen": {
+      "全部": "畫圖用；蓋子拿掉才看得到電阻絲和滑臂"
+    },
+    "check": {}
+  },
+  "potentiometer": {
+    "model": "16 mm 旋轉電位器",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "body_diameter": 16,
+    "body_height": 8,
+    "bushing_diameter": 7,
+    "bushing_height": 6,
+    "shaft_diameter": 6,
+    "shaft_length": 14,
+    "pin_pitch": 5.08,
+    "pin_width": 1.2,
+    "pin_length": 7,
+    "chosen": {
+      "pin_pitch": "原物約 5，畫成 2 格"
+    },
+    "check": {}
+  },
+  "trimmer": {
+    "model": "3296 型多圈微調電阻",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "body_length": 9.5,
+    "body_width": 4.8,
+    "body_height": 10,
+    "screw_diameter": 2.4,
+    "screw_height": 1.2,
+    "pin_pitch": 2.54,
+    "pin_diameter": 0.5,
+    "pin_length": 5,
+    "chosen": {
+      "全部": "畫圖用"
+    },
+    "check": {
+      "x": "body_length",
+      "y": "body_width"
+    }
+  },
+  "thermistor": {
+    "model": "NTC 圓片熱敏電阻",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "disc_diameter": 6,
+    "disc_thickness": 2.5,
+    "lead_pitch": 5.08,
+    "lead_diameter": 0.5,
+    "lead_length": 8,
+    "chosen": {
+      "全部": "畫圖用"
+    },
+    "check": {
+      "x": "disc_diameter"
+    }
+  },
+  "photoresistor": {
+    "model": "5 mm 光敏電阻（CdS）",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "disc_diameter": 5.1,
+    "disc_thickness": 2.0,
+    "lead_pitch": 2.54,
+    "lead_diameter": 0.45,
+    "lead_length": 7,
+    "chosen": {
+      "lead_pitch": "原物約 3.4，畫成 1 格"
+    },
+    "check": {
+      "x": "disc_diameter"
+    }
+  },
+  "varistor": {
+    "model": "10 mm 壓敏電阻（MOV）",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "disc_diameter": 11,
+    "disc_thickness": 4,
+    "lead_pitch": 7.62,
+    "lead_diameter": 0.8,
+    "lead_length": 9,
+    "chosen": {
+      "lead_pitch": "原物 7.5，畫成 3 格"
+    },
+    "check": {
+      "x": "disc_diameter"
+    }
+  },
+  "diode": {
+    "model": "1N4007（DO-41）",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "body_length": 5.2,
+    "body_diameter": 2.7,
+    "lead_diameter": 0.8,
+    "bend_pitch_grids": 4,
+    "stand_height": 6,
+    "lead_down": 6,
+    "chosen": {
+      "全部": "畫圖用"
+    },
+    "check": {
+      "y": "body_diameter"
+    }
+  },
+  "zener": {
+    "model": "玻璃封裝稽納（DO-35）",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "body_length": 3.8,
+    "body_diameter": 1.9,
+    "lead_diameter": 0.5,
+    "bend_pitch_grids": 3,
+    "stand_height": 5,
+    "lead_down": 5,
+    "chosen": {
+      "全部": "畫圖用"
+    },
+    "check": {
+      "y": "body_diameter"
+    }
+  },
+  "capacitor_electrolytic": {
+    "model": "直立鋁電解電容",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "diameter": 8,
+    "height": 11.5,
+    "lead_diameter": 0.6,
+    "lead_pitch": 2.54,
+    "anode_length": 10,
+    "cathode_length": 8,
+    "chosen": {
+      "全部": "畫圖用"
+    },
+    "check": {}
+  },
+  "capacitor_ceramic": {
+    "model": "陶瓷圓片電容",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "disc_diameter": 6,
+    "disc_thickness": 2.2,
+    "lead_pitch": 5.08,
+    "lead_diameter": 0.5,
+    "lead_length": 7,
+    "chosen": {
+      "全部": "畫圖用"
+    },
+    "check": {
+      "x": "disc_diameter"
+    }
+  },
+  "inductor": {
+    "model": "空心線圈（示意）",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "coil_diameter": 7,
+    "coil_length": 10,
+    "wire_diameter": 0.8,
+    "turns": 9,
+    "bend_pitch_grids": 6,
+    "stand_height": 7,
+    "lead_down": 6,
+    "lead_diameter": 0.8,
+    "chosen": {
+      "全部": "畫圖用"
+    },
+    "check": {}
+  },
+  "to92": {
+    "model": "TO-92 小訊號電晶體",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "body_diameter": 4.8,
+    "body_height": 4.8,
+    "flat_depth": 1.2,
+    "pin_pitch": 2.54,
+    "pin_width": 0.45,
+    "pin_thickness": 0.4,
+    "pin_length": 7,
+    "chosen": {
+      "全部": "畫圖用"
+    },
+    "check": {}
+  },
+  "to220": {
+    "model": "TO-220 功率電晶體／穩壓器",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "body_width": 10,
+    "body_thickness": 4.5,
+    "body_height": 9,
+    "tab_height": 6.5,
+    "tab_thickness": 1.3,
+    "hole_diameter": 3.6,
+    "pin_pitch": 2.54,
+    "pin_width": 0.8,
+    "pin_thickness": 0.4,
+    "pin_length": 9,
+    "chosen": {
+      "全部": "畫圖用"
+    },
+    "check": {
+      "x": "body_width"
+    }
+  },
+  "dip8": {
+    "model": "DIP-8 積體電路",
+    "source": "外形示意：常見尺寸，沒有讀規格書",
+    "body_length": 9.8,
+    "body_width": 6.4,
+    "body_height": 3.3,
+    "stand_height": 2.5,
+    "pin_pitch": 2.54,
+    "row_spacing": 7.62,
+    "pin_width": 0.6,
+    "pin_thickness": 0.3,
+    "chosen": {
+      "全部": "畫圖用"
+    },
+    "check": {
+      "x": "body_length"
+    }
   }
 }

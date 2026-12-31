@@ -234,6 +234,15 @@ public final class NativeNook {
     public static native String mediaCloze(String level);
     /** 填空答對沒（大小寫、標點不算） */
     public static native boolean mediaClozeOk(String answer, String word);
+    /** 上傳一本書：JSON 格式寫在 nook-jni 的 upload.rs。選檔只給檔名和大小；start 才給 fd（detachFd 的，Rust 關），都不等網路 */
+    public static native String uploadPick(String file, long size);
+
+    public static native String uploadStart(String name, int fd);
+
+    public static native String uploadLook();
+
+    public static native String uploadStop(boolean keep);
+
     /** 書庫找書（Anna）：都是 JSON 字串，格式寫在 nook-jni 的 anna.rs；都會連網，別在主執行緒叫 */
     public static native String annaSearch(String q);
 
@@ -519,6 +528,12 @@ public final class NativeNook {
     /** 轉到 yaw（左右）、pitch（上下）弧度畫一張 RGBA 進 out（side×side×4）；已經換掉是 false */
     public static native boolean propDraw(int no, float yaw, float pitch, java.nio.ByteBuffer out);
 
+    /** 回答裡可以轉的零件（#1497）：piece 是那則的 shapes[].piece。still 是沒人碰時那一張；抓住了才領編號、開、照角度畫 */
+    public static native int shapeNext();
+    public static native boolean shapeOpen(int no, String piece, int side);
+    public static native boolean shapeDraw(int no, float yaw, float pitch, java.nio.ByteBuffer out);
+    public static native boolean shapeStill(String piece, int side, java.nio.ByteBuffer out);
+
     /** 實驗桌選著的零件的立體圖（#1452）：先領編號，再開成一邊 side 像素的正方形 */
     public static native int partNext();
     public static native boolean partOpen(int no, int side);
@@ -526,7 +541,10 @@ public final class NativeNook {
     /** 舉手那幾題的回答裡 key 那張圖，同 natashaFigure */
     public static native byte[] lessonHandFigure(long key, int w, int h);
     /** 她的回答切成幾塊（不連網，UI 執行緒可叫）：{"blocks":[{"text","spans":[[開始,結束,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]} */
-    public static native String natashaRich(String md, int from, int to, String sources);
+    public static native String natashaRich(String md, int from, int to, String sources, boolean live);
+
+    /** 一條公式：前 4 個 byte 是基線以下幾像素（big-endian），後面是 PNG；排不出來是 null */
+    public static native byte[] formulaPng(String tex, boolean own, float em, int color);
     public static native String spot(String url);
     /** 她以前的一則回答切成念稿的句子（[[句子,原文從哪,到哪,語氣|null]]，跟念新回答同一套切法），不連網、不動正在念的那輪；moods 是那則的 "moods" 原樣 JSON */
     public static native String natashaSentences(String body, String moods);

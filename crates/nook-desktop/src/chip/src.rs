@@ -350,6 +350,7 @@ impl Root {
                 .track_scroll(&self.chip.src_scroll),
             )
             // 在字上按住拖：選一片字（像一般編輯器），複製鈕、⌘C／Ctrl+C 拿走；行號那欄照舊點選整行
+            .on_mouse_down(gpui_kit::MouseButton::Left, crate::ui::own_drag)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|r, ev: &gpui_kit::MouseDownEvent, _, cx| {

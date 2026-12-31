@@ -62,6 +62,7 @@ pub(crate) fn drawn<'de, D: serde::Deserializer<'de>>(
     if let Value::String(svg) = v {
         v = serde_json::json!({ "tool": "sketch", "svg": svg });
     }
+    let parts = (v["tool"] == "component").then(|| v["src"]["items"].take());
     let src = (v["tool"] == "diagram").then(|| v["src"].as_str().map(str::to_owned));
     let Ok(mut f) = serde_json::from_value::<Figure>(v) else {
         return Ok(None);
@@ -73,6 +74,7 @@ pub(crate) fn drawn<'de, D: serde::Deserializer<'de>>(
         f.svg = figs.first().map(|s| crate::wiki::unvar(s));
     }
     f.svg = f.svg.filter(|s| crate::wiki::safe_svg(s));
+    f.parts = parts.map(crate::lesson::Piece::list).unwrap_or_default();
     Ok(Some(f))
 }
 
@@ -1227,6 +1229,7 @@ mod tests {
                 depth: None,
                 what: Some("時脈".into()),
                 link: None,
+                parts: Vec::new(),
             }),
             anim: Some(Anim {
                 id: 1,
@@ -1292,6 +1295,21 @@ mod tests {
             assert_eq!(a.figure.as_ref().unwrap().svg.as_deref(), Some(svg));
             assert_eq!(a.figure_line(), None);
         }
+        // 零件：名字和部位留著查自己的表；像路徑的、太多個的整份不要，符號照畫
+        let parts = |items: serde_json::Value| {
+            let a =
+                ask(serde_json::json!({"tool": "component", "src": {"items": items}, "svg": svg}));
+            assert!(has(&a));
+            a.figure.unwrap().parts
+        };
+        let one = serde_json::json!({"id": "led", "name": "LED", "label": "", "symbol": "led", "mark": ["anode"]});
+        let p = parts(serde_json::json!([one, {"id": "resistor"}]));
+        assert_eq!((p[0].id.as_str(), p[0].mark[0].as_str()), ("led", "anode"));
+        assert_eq!((p.len(), p[1].mark.len()), (2, 0));
+        assert!(parts(serde_json::json!([one, {"id": "../led"}])).is_empty());
+        assert!(parts(serde_json::json!([{"id": "led", "mark": ["https://a"]}])).is_empty());
+        assert!(parts(serde_json::json!([one, one, one, one, one])).is_empty());
+        assert!(parts(serde_json::json!("led")).is_empty());
         // 結構圖：Mermaid 原稿在 App 畫
         let a = ask(
             serde_json::json!({"tool": "diagram", "src": "flowchart TD\n  A[\"取指令\"] --> B[\"解碼\"]"}),

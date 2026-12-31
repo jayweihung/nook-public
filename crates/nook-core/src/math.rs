@@ -10,6 +10,7 @@ use ratex_types::display_item::{DisplayItem, DisplayList};
 use ratex_types::path_command::PathCommand;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 /// 換上的圖的網址開頭（後面接第幾條）
@@ -56,6 +57,16 @@ impl Math {
         self.wrap(&format!("{size} color=\"{color}\""), up, down, color)
     }
 
+    /// 給手機的回答：基線放在字的基線上。`em` 是內文字級幾個像素；回 SVG、整張多寬多高、基線以下多少（像素）
+    pub fn svg_line(&self, em: f32, color: &str) -> (String, f32, f32, f32) {
+        let (up, down) = (self.height + PAD, self.depth + PAD);
+        let k = f64::from(em * SCALE) / 1000.0;
+        let (w, h) = ((self.width + 2.0 * PAD) * k, (up + down) * k);
+        let size = format!("width=\"{w:.2}\" height=\"{h:.2}\" color=\"{color}\"");
+        let svg = self.wrap(&size, up, down, color);
+        (svg, w as f32, h as f32, (down * k) as f32)
+    }
+
     /// 給手機的網頁：大小跟著字級（em）、顏色跟著內文
     pub fn svg_em(&self) -> String {
         let (up, down) = (self.height + PAD, self.depth + PAD);
@@ -85,6 +96,8 @@ impl Math {
 #[derive(Default)]
 pub struct Maths {
     pub list: Vec<Math>,
+    /// 行內簡單的（`$x_1$`）也用數學字排；沒開就換成一般字，一頁幾百條才不會慢
+    all: bool,
     /// 同一條只排一次
     seen: HashMap<(String, bool), Option<usize>>,
     spent: Duration,
@@ -92,12 +105,15 @@ pub struct Maths {
 
 impl Maths {
     pub fn replace(&mut self, md: &str) -> String {
-        if !md.contains('$') {
-            return md.into();
-        }
+        self.swap(md, &find(md)).0
+    }
+
+    /// 換好的字，和每一條在 `md`、在換好的字裡各是哪一段
+    fn swap(&mut self, md: &str, all: &[Found]) -> (String, Vec<[Range<usize>; 2]>) {
         let mut out = String::with_capacity(md.len());
+        let mut moved = Vec::with_capacity(all.len());
         let (mut at, mut line) = (0, 0);
-        for f in find(md) {
+        for f in all {
             // 這一行的開頭：只看上一條之後的，一行很多條也不會每次都掃整行
             line = md[at..f.start].rfind('\n').map_or(line, |i| at + i + 1);
             out.push_str(&md[at..f.start]);
@@ -114,9 +130,11 @@ impl Maths {
                     .is_empty();
             let text =
                 || unicode(&tex).map(|t| escape_text(&t).replace('|', "\\|").replace('$', "\\$"));
-            let simple = (!block).then(text).flatten();
+            let simple = (!block && !self.all).then(text).flatten();
+            let mut from = out.len();
             if let Some(t) = simple {
                 out.push_str(&t);
+                moved.push([f.start..f.end, from..out.len()]);
                 continue;
             }
             match self.draw(&tex, block) {
@@ -126,6 +144,7 @@ impl Maths {
                     if own {
                         out.truncate(out.len() - before.len());
                         let _ = write!(out, "\n{before}");
+                        from = out.len();
                     }
                     let _ = write!(out, "![{}]({MATH_URL}{n})", alt(&tex));
                     if own {
@@ -134,9 +153,10 @@ impl Maths {
                 }
                 None => out.push_str(&text().unwrap_or_else(|| raw.into())),
             }
+            moved.push([f.start..f.end, from..out.len()]);
         }
         out.push_str(&md[at..]);
-        out
+        (out, moved)
     }
 
     fn draw(&mut self, tex: &str, block: bool) -> Option<usize> {
@@ -156,6 +176,52 @@ impl Maths {
         });
         self.seen.insert(key, n);
         n
+    }
+}
+
+/// 回答（Natasha、老師）排好的樣子（#1498）。`writing` 是還在寫：寫到一半的那條先不給看，收尾了才整條出來
+pub struct Answer {
+    pub md: String,
+    pub maths: Vec<Math>,
+    moved: Vec<[Range<usize>; 2]>,
+}
+
+impl Answer {
+    pub fn new(md: &str, writing: bool) -> Self {
+        let (mut all, half) = scan(md);
+        let md = &md[..half.filter(|_| writing).unwrap_or(md.len())];
+        // 沒收尾的 `$$` 後面還會接著找：截掉之後的那幾條也先不出來
+        all.retain(|f| f.end <= md.len());
+        let mut maths = Maths {
+            all: true,
+            ..Default::default()
+        };
+        let (md, moved) = maths.swap(md, &all);
+        Answer {
+            md,
+            maths: maths.list,
+            moved,
+        }
+    }
+
+    /// 原文的一段（正在念的那句）在排好的字裡是哪一段；切在公式中間的算整條
+    pub fn at(&self, said: Range<usize>) -> Range<usize> {
+        let to = |i: usize, end: bool| {
+            let past = self.moved.partition_point(|[a, _]| a.end <= i);
+            if let Some([a, b]) = self.moved.get(past).filter(|[a, _]| a.start < i) {
+                debug_assert!(a.contains(&i));
+                return if end { b.end } else { b.start };
+            }
+            let (from, now) = (past.checked_sub(1)).map_or((0, 0), |n| {
+                let [a, b] = &self.moved[n];
+                (a.end, b.end)
+            });
+            (now + (i - from)).min(self.md.len())
+        };
+        if said.is_empty() {
+            return 0..0;
+        }
+        to(said.start, false)..to(said.end, true)
     }
 }
 
@@ -211,6 +277,12 @@ struct Found {
 /// 找出每一條。行內程式碼、`[[連結]]`、網址、`\$` 跳過；`$…$` 照 pandoc 的規矩分辨錢號：
 /// 裡面頭尾不能是空白、不跨行、收尾後面不能接英文數字，前面也不能（US$）；`\text{}` 外面有中文的不算
 fn find(md: &str) -> Vec<Found> {
+    scan(md).0
+}
+
+/// [`find`]，再加最後一條寫到一半的從哪裡開始（後面還可能收尾的）
+fn scan(md: &str) -> (Vec<Found>, Option<usize>) {
+    let mut half = None;
     let b = md.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -272,6 +344,9 @@ fn find(md: &str) -> Vec<Found> {
                     }
                     Some(_) => i += 2,
                     None => {
+                        if para == b.len() {
+                            half = half.or(Some(i));
+                        }
                         no_block = para;
                         i += 2;
                     }
@@ -286,12 +361,29 @@ fn find(md: &str) -> Vec<Found> {
                     });
                     i = end;
                 }
-                None => i += 1,
+                None => {
+                    if half.is_none() && may_close(md, i) {
+                        half = Some(i);
+                    }
+                    i += 1;
+                }
             },
             _ => i += 1,
         }
     }
-    out
+    (out, half)
+}
+
+/// 從這個 `$` 到結尾像是寫到一半的公式：同一行、沒有中文；數字開頭又隔空白的多半是錢（$20 a month）
+fn may_close(md: &str, i: usize) -> bool {
+    let rest = &md[i + 1..];
+    let first = rest.chars().next();
+    !(i > 0 && md.as_bytes()[i - 1].is_ascii_alphanumeric())
+        && !first.is_some_and(char::is_whitespace)
+        && !(first.is_some_and(|c| c.is_ascii_digit()) && rest.contains(' '))
+        && !rest.contains(['\n', '$', '`'])
+        && rest.len() < MAX_TEX
+        && !bare_cjk(rest)
 }
 
 fn close_code(b: &[u8], mut i: usize, end: usize, n: usize) -> Option<usize> {
@@ -380,7 +472,7 @@ fn clean(tex: &str) -> String {
 }
 
 /// 排一條。長度、`\mathchoice`、大堆疊、當掉接得住都在 common-pad 的入口裡（手寫板同一套）
-fn typeset(tex: &str, block: bool) -> Option<Math> {
+pub fn typeset(tex: &str, block: bool) -> Option<Math> {
     tex::typeset(tex, block, |list| {
         let (body, up, down) = body(list)?;
         Some(Math {
@@ -1177,6 +1269,74 @@ mod tests {
             let t = Instant::now();
             swap(&s.repeat(100_000));
             assert!(t.elapsed().as_secs() < 5, "{s}");
+        }
+    }
+
+    #[test]
+    fn answers_show_formulas_and_keep_the_sentence() {
+        let md = "都記成 $n_i$。公式 $$n_i = B T^{3/2} e^{-E_g/2kT}$$ 裡，$E_g$ 是門檻。要 NT$20。";
+        let a = Answer::new(md, false);
+        assert_eq!(a.maths.len(), 3);
+        assert!(!a.md.contains("$n_i") && a.md.contains("NT$20"), "{}", a.md);
+        let find = |s: &str, w: &str| s.find(w).unwrap();
+        // 念到公式那句：從「公式」標到句點；前一句、最後一句也對得上
+        let z = find(md, "門檻。") + "門檻。".len();
+        let got = &a.md[a.at(find(md, "公式")..z)];
+        assert!(
+            got.starts_with("公式 ![") && got.ends_with("門檻。"),
+            "{got}"
+        );
+        assert_eq!(
+            &a.md[a.at(0..find(md, "公式"))],
+            "都記成 ![n\\_i](nook-math:0)。"
+        );
+        assert_eq!(&a.md[a.at(z..md.len())], "要 NT$20。");
+        // 句子切在公式中間（公式裡有句點）：整條都算
+        let cut = find(md, "B T");
+        assert!(a.md[a.at(cut..z)].starts_with("!["));
+        assert_eq!(a.at(0..0), 0..0);
+    }
+
+    /// 一個字一個字長出來：看不到半截的 LaTeX，錢、一般的字照出
+    #[test]
+    fn a_half_written_formula_waits() {
+        let md = "能隙 $E_g$ 在 $$e^{-E_g/2kT}$$ 的指數上，換成 $\\frac{a}{b}$。每月 $20 美元";
+        for (i, _) in md.char_indices().chain([(md.len(), ' ')]) {
+            let a = Answer::new(&md[..i], true);
+            let seen = each_alt(&a.md, |_| String::new());
+            assert!(!seen.contains(['^', '_', '\\', '{']), "{seen}");
+            let n = a.moved.len();
+            assert!(n <= 3);
+        }
+        assert!(Answer::new(md, true).md.ends_with("$20 美元"));
+        assert!(
+            Answer::new("差 $x 就", true).md.ends_with("$x 就"),
+            "中文出來就不是公式"
+        );
+        assert_eq!(
+            Answer::new("寫壞的 $x", false).md,
+            "寫壞的 $x",
+            "寫完了照原文"
+        );
+        assert_eq!(Answer::new("用 `$dump` 存", true).md, "用 `$dump` 存");
+        assert_eq!(Answer::new("一段\n\n$$\nx^2", true).md, "一段\n\n");
+    }
+
+    /// `$$` 還沒收尾、後面又有完整的 `$x$`：每長一個字都排得出來，寫完了那幾條都在
+    #[test]
+    fn an_open_block_with_formulas_after_it_grows_safely() {
+        for (md, n) in [
+            ("溫度 $$n_i 裡，$E_g$", 1),
+            ("美元寫成 $$ 也行，$E_g$ 是門檻。", 1),
+            ("公式 $$n = \\text{若 $x$ 大}$", 1),
+            ("$$\nn_i = B\n其中 $E_g$ 是", 1),
+            ("$a$ 和 $$b $c$ 再 $d$", 3),
+        ] {
+            for (i, _) in md.char_indices().chain([(md.len(), ' ')]) {
+                let a = Answer::new(&md[..i], true);
+                assert!(a.at(0..i).end <= a.md.len(), "{}", &md[..i]);
+            }
+            assert_eq!(Answer::new(md, false).maths.len(), n, "{md}");
         }
     }
 }

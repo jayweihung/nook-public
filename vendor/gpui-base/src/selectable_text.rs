@@ -37,7 +37,8 @@ struct RevealedRange(Range<usize>);
 impl SelectableText {
     /// Creates a run that owns its own selection.
     pub fn new(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Self {
-        Self::build(id.into(), None, text.into())
+        // NOOK: 單獨一段的照畫面順序，才能跟旁邊的一般文字一起選
+        Self::build(id.into(), None, text.into()).in_paint_order()
     }
 
     /// Creates a run that joins the document `handle` belongs to.
@@ -53,7 +54,7 @@ impl SelectableText {
         Self {
             id,
             handle,
-            styled_text: StyledText::new(text.clone()),
+            styled_text: StyledText::new(text.clone()).own_selection(),
             text,
             document_order: Some(0),
             text_style: None,
@@ -180,7 +181,7 @@ impl SelectableText {
         handle.register(registration, window, cx);
     }
 
-    fn paint_selection(
+    pub(crate) fn paint_selection(
         layout: &gpui::TextLayout,
         range: Range<usize>,
         color: Hsla,

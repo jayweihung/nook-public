@@ -360,10 +360,12 @@ impl Root {
             .children(parts);
 
         Some(
-            crate::ui::scrim("wiki-queue-scrim")
-                .on_click(cx.listener(|r, _, _, cx| r.close_wiki_queue(cx)))
-                .child(panel)
-                .into_any_element(),
+            crate::ui::scrim(
+                "wiki-queue-scrim",
+                cx.listener(|r, _, _, cx| r.close_wiki_queue(cx)),
+            )
+            .child(panel)
+            .into_any_element(),
         )
     }
 }

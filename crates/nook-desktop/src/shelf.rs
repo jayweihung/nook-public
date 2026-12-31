@@ -363,6 +363,7 @@ impl Root {
                 .tooltip("到 Anna 找書、匯入書庫")
                 .on_click(cx.listener(|r, _, window, cx| r.open_anna(window, cx)))
                 .into_any_element(),
+            self.upload_button(cx),
             crate::wiki_queue::button(false, cx).into_any_element(),
             Button::new("shelf-refresh")
                 .ghost()
@@ -429,7 +430,7 @@ impl Root {
                 return ui::empty(
                     Lucide::BookOpenText,
                     "書架是空的",
-                    Some("到「圖書館」挑一本加進來，或在網頁上傳自己的書".into()),
+                    Some("到「圖書館」挑一本加進來，或按上面的「上傳」放自己的書".into()),
                     t,
                 )
                 .child(retry("shelf-retry", "重新整理", cx))

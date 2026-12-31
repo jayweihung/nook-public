@@ -273,6 +273,7 @@ impl Root {
             .flex()
             .child(paint))
         .cursor_pointer()
+        .on_mouse_down(gpui_kit::MouseButton::Left, crate::ui::own_drag)
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |r, ev: &MouseDownEvent, _, cx| r.toy_down(i, ev.position, cx)),

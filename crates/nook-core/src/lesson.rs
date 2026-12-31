@@ -230,6 +230,34 @@ pub struct Figure {
     /// 回答裡的圖從哪來：`book:12#p=153`、`wiki:<slug>`（[`crate::spot`]），點圖說就去那裡
     #[serde(default)]
     pub link: Option<String>,
+    /// 這張講的是哪幾個零件（tool＝component，#1497）：svg 是它們的電路符號，App 另外畫可以轉的立體圖
+    #[serde(skip)]
+    pub parts: Vec<Piece>,
+}
+
+/// 圖裡的一個零件：名字和要標出來的部位，都只拿來查 App 自己的表（nook_draw::parts）
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Piece {
+    pub id: String,
+    #[serde(default)]
+    pub mark: Vec<String>,
+}
+
+impl Piece {
+    /// 一到四個；格式不對就整張不畫立體的，只有電路符號
+    pub(crate) fn list(items: serde_json::Value) -> Vec<Self> {
+        let key = |s: &String| {
+            let ok = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+            (1..=24).contains(&s.len()) && s.bytes().all(ok)
+        };
+        let v: Vec<Self> = serde_json::from_value(items).unwrap_or_default();
+        let ok = v.len() <= 4 && v.iter().all(|p| key(&p.id) && p.mark.iter().all(key));
+        if ok {
+            v
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 impl Figure {

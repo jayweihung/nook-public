@@ -371,10 +371,12 @@ impl Root {
             );
 
         Some(
-            crate::ui::scrim("podcast-scrim")
-                .on_click(cx.listener(|r, _, _, cx| r.close_podcasts(cx)))
-                .child(panel)
-                .into_any_element(),
+            crate::ui::scrim(
+                "podcast-scrim",
+                cx.listener(|r, _, _, cx| r.close_podcasts(cx)),
+            )
+            .child(panel)
+            .into_any_element(),
         )
     }
 }
