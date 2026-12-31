@@ -172,12 +172,26 @@ pub fn start_name(id: &str) -> &str {
         "sync-fifo" => "先進先出佇列",
         "uart" => "UART 收發",
         "mac-unit" => "乘加單元",
+        "handshake" => "握手",
+        "axi-lite" => "AXI-Lite",
         id => id,
     }
 }
 
 /// 第幾拍、哪支輸入、什麼值；照拍數排，同一拍同一支只有一筆
 pub type Poke = (u32, String, u64);
+
+/// 撥動超過這麼多拍，先列前幾拍，其餘按了才展開
+pub const FEW_BEATS: usize = 6;
+
+/// 大的值寫 16 進位，才看得出是哪幾個位元
+fn poke_value(v: u64) -> String {
+    if v > 255 {
+        format!("0x{v:X}")
+    } else {
+        v.to_string()
+    }
+}
 
 /// 使用者改得到的那幾欄
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -546,6 +560,41 @@ impl Mine {
             d.pokes.insert(at, (beat, name.into(), value));
         });
         Ok(())
+    }
+
+    /// 他打的字：第幾拍、值，值可以寫 `0x1F`
+    pub fn poke_typed(
+        &mut self,
+        beat: &str,
+        name: &str,
+        value: &str,
+    ) -> std::result::Result<(), String> {
+        let why = "第幾拍、值都要填 0 以上的整數，值也可以寫 0x1F";
+        let value = value.trim().replace('_', "");
+        let hex = (value.strip_prefix("0x")).or_else(|| value.strip_prefix("0X"));
+        let value = match hex {
+            Some(h) if !h.starts_with('+') => u64::from_str_radix(h, 16),
+            Some(_) => return Err(why.into()),
+            None => value.parse(),
+        };
+        let (Ok(beat), Ok(value)) = (beat.trim().parse::<u64>(), value) else {
+            return Err(why.into());
+        };
+        self.poke(u32::try_from(beat).unwrap_or(u32::MAX), name, value)
+    }
+
+    /// 撥動照拍數分組：第幾拍、那拍的每一筆（`unpoke` 要的編號、`a = 3`）
+    pub fn beats(&self) -> Vec<(u32, Vec<(usize, String)>)> {
+        let mut out: Vec<(u32, Vec<_>)> = vec![];
+        let pokes = self.draft().map_or(&[][..], |d| &d.pokes);
+        for (i, (at, name, v)) in pokes.iter().enumerate() {
+            let one = (i, format!("{name} = {}", poke_value(*v)));
+            match out.last_mut().filter(|b| b.0 == *at) {
+                Some(b) => b.1.push(one),
+                None => out.push((*at, vec![one])),
+            }
+        }
+        out
     }
 
     pub fn unpoke(&mut self, i: usize) {
@@ -1571,6 +1620,41 @@ mod tests {
             panic!()
         };
         assert_eq!(body["pokes"], json!([[1, "d", 15], [4, "d", 7]]));
+    }
+
+    /// 跑之前就看得到、同一拍排一組；打的字認得 16 進位
+    #[test]
+    fn 撥動照拍數分組_值可以打十六進位() {
+        let mut m = opened(at("none", "none", "none"));
+        m.poke_typed("4", "d", "0xF").unwrap();
+        m.poke_typed(" 1 ", "d", "1_0").unwrap();
+        assert_eq!(
+            m.poke_typed("4", "d", "0x1F").unwrap_err(),
+            "d 是 4 位元，最大 15"
+        );
+        for bad in ["", "-1", "1.5", "0x", "0xG", "0x-1", "0x+1", "+0x1"] {
+            assert!(m.poke_typed("1", "d", bad).is_err(), "{bad}");
+        }
+        assert!(
+            m.poke_typed("", "d", "1").is_err() && m.poke_typed("99999999999", "d", "1").is_err()
+        );
+        m.edit(|d| {
+            d.pokes = vec![
+                (0, "rst".into(), 1),
+                (1, "rst".into(), 0),
+                (1, "data".into(), 0xDEAD_BEEF),
+                (9, "a".into(), 255),
+            ];
+        });
+        let one = |i: usize, s: &str| (i, s.to_owned());
+        assert_eq!(
+            m.beats(),
+            [
+                (0, vec![one(0, "rst = 1")]),
+                (1, vec![one(1, "rst = 0"), one(2, "data = 0xDEADBEEF")]),
+                (9, vec![one(3, "a = 255")]),
+            ]
+        );
     }
 
     #[test]

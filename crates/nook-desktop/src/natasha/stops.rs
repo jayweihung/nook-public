@@ -1,9 +1,12 @@
 //! 她念到一半停下來的紀錄：下次說「打斷不了」時查得出那時怎麼了（#1244）。
 //! 只有時刻、停還是接著念、哪一種停法、麥克風多大聲（減掉她的聲音之後、之前）；沒有聲音、沒有字。
+//! 每次送聽寫也一行：她在不在念、幾秒、多大聲、他平常多大聲、跟她正在放的有多像、開麥幾秒、送了沒（#1488 冒出他沒說的字）。
 //! 只留在這台，登出就刪。
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+
+use nook_core::chat::{Said, Size, HER_SOUND, TOO_FAINT, UNCLEAR};
 
 /// 滿了就把前一份換掉重寫：最多留兩份
 const MAX: u64 = 64 * 1024;
@@ -18,6 +21,34 @@ pub(super) fn note(what: &str, layer: &str, now: f32, raw: f32) {
         // 記不進去不影響聊天
         let _ = add(&p, &line(what, layer, now, raw));
     }
+}
+
+/// 一段聲音聽寫完了
+pub(super) fn heard(s: &Size, got: &Said) {
+    if let Some(p) = file() {
+        let _ = add(&p, &size(s, got));
+    }
+}
+
+fn size(s: &Size, got: &Said) -> String {
+    let what = match got {
+        Said::Text(_) => "當成他說的",
+        Said::Hold => "等一下",
+        Said::Again => "不是他或沒字",
+        Said::Drop => "作廢",
+        Said::Error { why, .. } if why == TOO_FAINT => "太小聲",
+        Said::Error { why, .. } if why == HER_SOUND => "像她的聲音",
+        Said::Error { why, .. } if why == UNCLEAR => "聽不出字",
+        Said::Error { .. } => "沒接上",
+    };
+    let her = if s.over { "她在念" } else { "她沒在念" };
+    let usual = s.usual.map_or("不知道".into(), |u| format!("{u:.4}"));
+    let alike = s.alike.map_or("沒比".into(), |a| format!("{a:.2}"));
+    let at = chrono::Local::now().format("%m-%d %H:%M:%S%.3f");
+    format!(
+        "{at} 聽寫 {her} 秒 {:.1} 最大 {:.4} 平常 {usual} 像 {alike} 開麥 {:.1} {what}\n",
+        s.secs, s.level, s.open
+    )
 }
 
 fn line(what: &str, layer: &str, now: f32, raw: f32) -> String {
@@ -58,6 +89,40 @@ mod tests {
         let l = line("停", "確認才停", 0.0312, 0.);
         assert_eq!(l.split(' ').count(), 6, "{l}");
         assert!(l.ends_with(" 停 確認才停 0.0312 0.0000\n"), "{l}");
+    }
+
+    #[test]
+    fn 聽寫那行只有數字_不帶他說的字() {
+        let s = Size {
+            over: true,
+            secs: 0.9,
+            level: 0.0112,
+            usual: None,
+            alike: None,
+            open: 1.2,
+        };
+        let l = size(&s, &Said::Text("那麼快點".into()));
+        assert!(
+            l.ends_with(
+                " 聽寫 她在念 秒 0.9 最大 0.0112 平常 不知道 像 沒比 開麥 1.2 當成他說的\n"
+            ),
+            "{l}"
+        );
+        let s = Size {
+            alike: Some(0.912),
+            ..s
+        };
+        let hers = Said::Error {
+            why: HER_SOUND.into(),
+            login: false,
+        };
+        let l = size(&s, &hers);
+        assert!(l.contains(" 像 0.91 開麥 1.2 像她的聲音\n"), "{l}");
+        let other = Said::Error {
+            why: "伺服器說了什麼".into(),
+            login: false,
+        };
+        assert!(size(&s, &other).ends_with(" 沒接上\n"));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::alike::Trace;
 use crate::ear::{Floor, FRAME};
 use crate::ended::{ended, Ended};
 use crate::silent::Dead;
@@ -120,6 +121,10 @@ const FAINT: f32 = 0.25;
 const FAINT_LONG: usize = 2 * SEC;
 const USUAL: usize = 5;
 pub const TOO_FAINT: &str = "這句很小聲，沒當成你說的；是你說的就大聲一點再說一次";
+/// 她停下來聽到的短句，音量起伏跟她剛剛放的一樣（[`crate::alike`]）：不小聲也多半是她漏進麥克風的
+pub const HER_SOUND: &str = "這句聽起來是喇叭裡她的聲音，沒當成你說的；是你說的就再說一次";
+/// 在她聲音變小前幾格就開口了：停的那格是開口再加這麼多（確認才停的更前面）
+const AHEAD: usize = 16;
 
 /// 她現在在做什麼
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +170,8 @@ struct Slip {
     stall: Stall,
     /// 還沒告訴他的那句
     note: Option<&'static str>,
+    /// 他平常多大聲、是哪支麥克風量的（[`Live::device`]）：暫停再回來是同一支就接著用
+    usual: Option<(String, VecDeque<f32>)>,
 }
 
 /// 只多試一次：每次都不啟動的那台，不要每次重開麥克風都白等
@@ -314,6 +321,9 @@ pub struct Chat {
     spoke: Option<usize>,
     from: From,
     froms: BTreeMap<u32, From>,
+    /// 最近每格聽到多大聲、她放多大聲；送出去的每一次有多像、是不是她的
+    trace: Trace,
+    likes: BTreeMap<u32, (f32, bool)>,
     /// 聽過她自己的聲音多大聲：插話要比這大聲
     bar: f32,
     peak: [f32; HOLD],
@@ -347,8 +357,11 @@ pub struct Chat {
     calls: VecDeque<usize>,
     /// 上一句聽寫沒接上
     lost: bool,
-    /// 他最近幾句最大多大聲：只算她安靜時講的。只在記憶體，換裝置就重來
+    /// 他最近幾句最大多大聲：只算她安靜時講的。這裡只留在記憶體，換裝置就重來（App 可以把 [`Live::sized`] 的數字記一行）；
+    /// 同一次聊天重開麥克風接著用（[`Slip::usual`]），不然剛回來時她漏回來的小聲會當成他說的（#1488）
     usual: VecDeque<f32>,
+    /// 每次送出去的多長、多大聲（[`Live::sized`]），App 還沒拿走的
+    sizes: BTreeMap<u32, Size>,
 }
 
 /// 從叫她小聲到麥克風裡的回音真的小下去要幾格。每台、每副耳機都不一樣，她念的時候自己量：
@@ -537,6 +550,8 @@ impl Chat {
             spoke: None,
             from: From::Quiet,
             froms: BTreeMap::new(),
+            trace: Trace::default(),
+            likes: BTreeMap::new(),
             bar: 0.0,
             peak: [0.0; HOLD],
             dip: None,
@@ -560,6 +575,7 @@ impl Chat {
             calls: VecDeque::new(),
             lost: false,
             usual: VecDeque::new(),
+            sizes: BTreeMap::new(),
         }
     }
 
@@ -602,6 +618,7 @@ impl Chat {
         let v = rms(f);
         let floor = self.floor.next(v);
         self.leak.next();
+        self.trace.push(v, self.leak.now);
         self.peak[self.at % HOLD] = v;
         if hers != Hers::Quiet || !self.done.is_empty() {
             self.busy = self.at;
@@ -676,7 +693,11 @@ impl Chat {
         self.lap.tap = None;
         self.leak.held = std::mem::take(&mut self.leak.fresh);
         // 確認才停的晚一點才停，句首在更前面
-        self.begin(if firm { SURE + 16 } else { 16 }, From::Over);
+        self.begin(if firm { SURE + AHEAD } else { AHEAD }, From::Over);
+        // 確認才停的本來就不會被她自己的聲音停掉，不判
+        if !firm {
+            self.trace.cut();
+        }
         Some(Event::Cut)
     }
 
@@ -807,6 +828,7 @@ impl Chat {
             };
             self.done.insert(n);
             self.first = None;
+            self.trace.done();
             self.loud = 0;
             return new.then_some(Event::Send(n));
         }
@@ -834,6 +856,9 @@ impl Chat {
         self.calls.push_back(self.at);
         self.pcm.insert(self.sent, s);
         self.froms.insert(self.sent, self.from);
+        if let Some(l) = self.trace.alike(self.last.saturating_sub(first + AHEAD)) {
+            self.likes.insert(self.sent, l);
+        }
         self.sent
     }
 
@@ -881,13 +906,21 @@ impl Chat {
         if self.usual.len() > USUAL {
             self.usual.pop_front();
         }
+        if !self.device.is_empty() {
+            self.slips.get().usual = Some((self.device.clone(), self.usual.clone()));
+        }
+    }
+
+    /// 他平常多大聲；還沒聽過他在她安靜時講話是 `None`
+    fn normal(&self) -> Option<f32> {
+        let mut u: Vec<f32> = self.usual.iter().copied().collect();
+        u.sort_by(f32::total_cmp);
+        (!u.is_empty()).then(|| u[(u.len() - 1) / 2])
     }
 
     /// 比他平常小聲很多；還不知道他平常多大聲就不擋
     fn faint(&self, v: f32) -> bool {
-        let mut u: Vec<f32> = self.usual.iter().copied().collect();
-        u.sort_by(f32::total_cmp);
-        !u.is_empty() && v < u[(u.len() - 1) / 2] * FAINT
+        self.normal().is_some_and(|u| v < u * FAINT)
     }
 
     /// 第 `n` 次交出去了，換下一句
@@ -912,6 +945,21 @@ pub struct Heard {
     pub dead: bool,
     /// 全是 0，還不能說壞了：不要寫「開口就能插話」，要給他按得到的
     pub unsure: bool,
+}
+
+/// 送去聽寫的那一段，只有數字
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Size {
+    /// 開口時她在念（或剛停）
+    pub over: bool,
+    pub secs: f32,
+    /// 最大多大聲、他平常多大聲（還不知道是 `None`）
+    pub level: f32,
+    pub usual: Option<f32>,
+    /// 跟她正在放的有多像（1 是一模一樣），沒判的是 `None`
+    pub alike: Option<f32>,
+    /// 麥克風開了幾秒
+    pub open: f32,
 }
 
 /// 一句聽寫的結果
@@ -960,7 +1008,14 @@ impl Live {
             }
             c.device = name.to_owned();
             (c.lap, c.leak) = (Lap::default(), Leak::default());
-            c.usual.clear();
+            // 先拿出來再放手：同一支就接著用，不同支的不留
+            let was = c.slips.get().usual.take();
+            c.usual = (was.filter(|(d, _)| !name.is_empty() && d == name))
+                .map(|(_, u)| u)
+                .unwrap_or_default();
+            if !c.usual.is_empty() {
+                c.slips.get().usual = Some((name.to_owned(), c.usual.clone()));
+            }
             if name.is_empty() {
                 return;
             }
@@ -1018,6 +1073,11 @@ impl Live {
         })
     }
 
+    /// 第 `n` 次送出去的那段多長、多大聲，給 App 記一行數字；拿走就不留，作廢的沒有
+    pub fn sized(&self, n: u32) -> Option<Size> {
+        self.with(|c| c.sizes.remove(&n)).flatten()
+    }
+
     /// 同 [`Live::say_heard`]，聽寫只回字
     pub fn say(
         &self,
@@ -1041,6 +1101,8 @@ impl Live {
             return Said::Drop;
         };
         let over = matches!(from, From::Over | From::Near);
+        let like = self.with(|c| c.likes.remove(&n)).flatten();
+        let her_sound = |t: &str| like.is_some_and(|l| l.1) && !replies(t);
         // 她是在這段聲音開頭停下來的，不是聽寫回來的時候
         let long = Duration::from_millis(20) * (pcm.len() / FRAME) as u32;
         let cut = Instant::now().checked_sub(long);
@@ -1066,7 +1128,8 @@ impl Live {
         };
         let lost = matches!(got, Err(Fail::Lost));
         // 聽到的是她自己：不用等他，早點接著念
-        let hers_own = |t: &str| made_up(t) || over && (echo(t, hers) || word_echo(t, hers));
+        let hers_own =
+            |t: &str| made_up(t) || her_sound(t) || over && (echo(t, hers) || word_echo(t, hers));
         let end = got.as_ref().ok().map(|(t, turn)| {
             if hers_own(t) {
                 Ended::Yes
@@ -1114,6 +1177,10 @@ impl Live {
                     login: false,
                 }
             }
+            Ok(t) if her_sound(&t) => Said::Error {
+                why: HER_SOUND.to_owned(),
+                login: false,
+            },
             Ok(t) => Said::Text(t.trim().to_owned()),
             Err(e) => Said::Error {
                 why: match &e {
@@ -1126,10 +1193,24 @@ impl Live {
         };
         let none = match &out {
             Said::Again => true,
-            Said::Error { why, .. } => why == UNCLEAR || why == TOO_FAINT,
+            Said::Error { why, .. } => [UNCLEAR, TOO_FAINT, HER_SOUND].contains(&why.as_str()),
             _ => false,
         };
         self.with(|c| {
+            c.sizes.insert(
+                n,
+                Size {
+                    over,
+                    secs: long.as_secs_f32(),
+                    level: loudest(&pcm),
+                    usual: c.normal(),
+                    alike: like.map(|l| l.0),
+                    open: c.at as f32 / SEC as f32,
+                },
+            );
+            while c.sizes.len() > FLYING {
+                c.sizes.pop_first();
+            }
             if from == From::Over && !matches!(out, Said::Error { .. }) {
                 c.leak.judged(sure && out == Said::Again);
             }
@@ -1219,6 +1300,35 @@ const REPLIES: &[&str] = &[
     "暫停", "謝謝",
 ];
 
+/// 回她的話：叫停、反對、催她、應聲，照送
+fn replies(said: &str) -> bool {
+    let t: String = letters(said).collect();
+    common_chat::hold_only(said)
+        || t.starts_with(['不', '別', '沒', '停', '太', '好', '對'])
+        || REPLIES.contains(&t.as_str())
+        || [
+            "no",
+            "yes",
+            "ok",
+            "okay",
+            "stop",
+            "stopit",
+            "shutup",
+            "quiet",
+            "wait",
+            "goon",
+            "やめて",
+            "いや",
+            "違う",
+            "はい",
+            "그만",
+            "아니",
+            "아니요",
+            "네",
+        ]
+        .contains(&t.as_str())
+}
+
 /// 只聽到兩個字、她這兩句裡正好有（「輸入。」）：[`echo`] 說太短不猜的這種。
 /// 她在問的時候不算：他多半是在回答；照她的詞來問的、「等等」「不是」這類回她的話也不算，
 /// 寧可多送一句，不要把他的話默默丟掉
@@ -1229,9 +1339,7 @@ fn word_echo(said: &str, hers: &str) -> bool {
         && !word.is_ascii()
         && !asks(said)
         && !asks(hers)
-        && !common_chat::hold_only(said)
-        && !word.starts_with(['不', '別', '沒', '停', '太', '好', '對'])
-        && !REPLIES.contains(&word.as_str())
+        && !replies(said)
         && letters(hers).collect::<String>().contains(&word)
 }
 
@@ -1529,6 +1637,135 @@ mod tests {
         assert_eq!(v, text("為什麼"));
     }
 
+    /// 照每格的音量放一段、她同時放 `played`，聽寫回 `words`；回說了什麼、記的數字
+    fn with_her(c: &crate::alike::tests::Case, words: &str, tell: bool) -> (Said, Size) {
+        with_her_on(&Live::new(true), c, words, tell)
+    }
+
+    fn with_her_on(
+        live: &Live,
+        c: &crate::alike::tests::Case,
+        words: &str,
+        tell: bool,
+    ) -> (Said, Size) {
+        with_her_from(live, 2 * SEC, 0, c, words, tell)
+    }
+
+    /// 前面先安靜 `lead` 格，這一組從第 `skip` 格放起
+    fn with_her_from(
+        live: &Live,
+        lead: usize,
+        skip: usize,
+        c: &crate::alike::tests::Case,
+        words: &str,
+        tell: bool,
+    ) -> (Said, Size) {
+        let (mut n, mut k) = (None, 0);
+        let quiet = [(0.002, 0.0); 2 * SEC];
+        let parts = c.heard.iter().copied().zip(c.played.iter().copied());
+        let lead_in = std::iter::repeat_n((0.002, 0.0), lead);
+        for (v, p) in lead_in.chain(parts.skip(skip)).chain(quiet) {
+            if tell {
+                live.played(p);
+            }
+            // 測試組的停在哪格是照那邊的底噪算的：這裡直接在那一格停
+            let at = lead + c.cut - skip;
+            if k <= at {
+                live.with(|c| {
+                    c.loud = if k == at { u32::MAX } else { 0 };
+                    c.slips.get().broken = k < at;
+                })
+                .unwrap();
+            }
+            let hers = if k <= at { Hers::Speaking } else { Hers::Quiet };
+            let f: Vec<i16> = (0..FRAME)
+                .map(|i| ((if i % 2 == 0 { v } else { -v }) * 32767.0) as i16)
+                .collect();
+            if let Some(Event::Send(m)) = live.hear(&f, hers).unwrap().event {
+                n = Some(m);
+            }
+            k += 1;
+        }
+        let n = n.expect("沒送去聽寫");
+        let said = live.say(n, "計數器加一", |_| Ok(Some(words.to_owned())));
+        (said, live.sized(n).unwrap())
+    }
+
+    /// 站長 12/31 15:16、15:17：她念到一半停下來，冒出「那麼快點。」「實際。」，都不是他說的
+    #[test]
+    fn 聽到的跟她放的一起大一起小_不當成他說的_但要說一聲() {
+        let all = crate::alike::tests::cases();
+        let (mut hers, mut his) = (0, 0);
+        for c in &all {
+            let (said, size) = with_her(c, "實際。", true);
+            // 這裡的底噪跟量的時候不同，最後有聲音那格會差幾格：是其中一格算出來的就對
+            let (mut h, mut p) = (c.heard.clone(), c.played.clone());
+            h.resize(h.len() + SEC, 0.002);
+            p.resize(h.len(), 0.0);
+            let near = size.alike.unwrap();
+            let same = |last| (crate::alike::judge(&h, &p, c.cut, last).0 - near).abs() < 0.002;
+            assert!(size.over && (c.last - 2..c.last + 15).any(same), "{near}");
+            match said {
+                Said::Error { why, login: false } if why == HER_SOUND => {
+                    hers += usize::from(c.hers)
+                }
+                Said::Text(t) if t == "實際。" => his += usize::from(!c.hers),
+                x => panic!("{x:?}"),
+            }
+            // 回她的話照送；沒說她放多大聲的平台（手機）跟以前一樣
+            let stop = ["Stop it!", "Shut up.", "Quiet.", "그만.", "やめて。"];
+            for t in ["不對。", "不然我聽不懂", "go on"].into_iter().chain(stop) {
+                let v = with_her(c, t, true).0;
+                assert!(v == Said::Text(t.into()) || v == Said::Hold, "{t}：{v:?}");
+            }
+            assert_eq!(with_her(c, "停", true).0, Said::Hold);
+            assert_eq!(with_her(c, "實際。", false).0, Said::Text("實際。".into()));
+        }
+        assert_eq!((hers, his), (12, 12));
+        // 同一次聊天裡一句接一句都要判得出來；每一句都算停錯，三次就先確認才停
+        let slips = Slips::default();
+        let live = Live::open(true, &slips);
+        for c in all.iter().filter(|c| c.hers).take(3) {
+            assert!(!slips.firm());
+            let (said, size) = with_her_on(&live, c, "那麼快點。", true);
+            let alone = with_her(c, "", true).1.alike.unwrap();
+            assert!(
+                (size.alike.unwrap() - alone).abs() < 0.001,
+                "前一句留著的混進來"
+            );
+            assert!(matches!(said, Said::Error { why, .. } if why == HER_SOUND));
+        }
+        assert!(slips.firm());
+    }
+
+    /// 算的是這支 [`Live`] 收到幾格聲音，不是麥克風哪時候開好：開了 1.12 秒（56 格）起才比，
+    /// 中間換裝置、重開收音不重算（重開那段沒聲音進來，本來就不算格數）
+    #[test]
+    fn 剛開不夠久的不比_中間重開收音不重算() {
+        let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let all = crate::alike::tests::cases();
+        let c = all.iter().find(|c| c.hers && c.cut >= 56).unwrap();
+        let hear = |frames: usize| {
+            let live = Live::new(true);
+            live.device("喇叭");
+            with_her_from(&live, 0, c.cut - frames, c, "實際。", true)
+        };
+        let (said, size) = hear(55);
+        assert_eq!((said, size.alike), (Said::Text("實際。".into()), None));
+        let (said, size) = hear(56);
+        assert!(size.alike.is_some());
+        assert!(matches!(said, Said::Error { why, .. } if why == HER_SOUND));
+        // 開了 0.7 秒時系統重開收音，再 0.42 秒停下來：從第一格算起是 56 格，照樣比
+        let live = Live::new(true);
+        for _ in 0..35 {
+            live.played(0.0);
+            live.hear(&[0; FRAME], Hers::Speaking).unwrap();
+        }
+        live.device("喇叭");
+        let (_, size) = with_her_from(&live, 0, c.cut - 21, c, "實際。", true);
+        assert!(size.alike.is_some(), "重開收音就重算了");
+    }
+
     #[test]
     fn 平常多大聲只看換他說時講的最近幾句() {
         let _g = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1550,6 +1787,33 @@ mod tests {
         live.device("耳機");
         let v = speak(&live, Hers::Speaking, 1.0, 0.08, "為什麼");
         assert_eq!(v, Said::Text("為什麼".into()));
+        // 暫停再回來是同一支：還記得，剛回來時漏回來的小聲不當成他說的（#1488）；大聲的照收
+        let back = |name: &str| {
+            let slips = Slips::default();
+            let live = Live::open(true, &slips);
+            live.device("耳機");
+            drop(speak(&live, Hers::Quiet, 2.0, 0.5, "這個怎麼做"));
+            drop(live);
+            let live = Live::open(true, &slips);
+            live.device(name);
+            live
+        };
+        let live = back("耳機");
+        let v = speak(&live, Hers::Speaking, 1.0, 0.08, "那麼快點");
+        assert!(too_faint(&v), "{v:?}");
+        let size = live.sized(1).unwrap();
+        assert!(
+            size.over && size.level < size.usual.unwrap() * FAINT,
+            "{size:?}"
+        );
+        assert_eq!(live.sized(1), None, "拿走就不留");
+        let v = speak(&back("耳機"), Hers::Speaking, 1.0, 0.3, "太快了");
+        assert_eq!(v, Said::Text("太快了".into()));
+        // 回來時換了一支、分不出是哪支：不拿來比
+        for name in ["喇叭", ""] {
+            let v = speak(&back(name), Hers::Speaking, 1.0, 0.08, "為什麼");
+            assert_eq!(v, Said::Text("為什麼".into()), "{name}");
+        }
         // 他後來都小聲講，舊的不留
         let live = usual(0.5);
         (0..5).for_each(|_| drop(speak(&live, Hers::Quiet, 2.0, 0.5, "這個怎麼做")));

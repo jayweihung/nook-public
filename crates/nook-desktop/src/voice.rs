@@ -50,7 +50,7 @@ pub fn speaker(api: Arc<Client>) -> Speaker {
         api.tts_as(who, text).map_err(|e| match e {
             ApiError::Http(503) => Some("現在念不出來，看字就好".to_string()),
             ApiError::Refused(503, _) | ApiError::Http(404 | 422) => {
-                Some("這位老師還沒有聲音，看字就好".to_string())
+                Some("這個聲音現在念不出來，看字就好".to_string())
             }
             ApiError::Http(429) => Some("念太多句了，等一分鐘".to_string()),
             ApiError::Unauthorized => None,

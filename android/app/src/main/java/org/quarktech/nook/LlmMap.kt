@@ -266,7 +266,7 @@ internal class LlmMap(
         str(l, "derive")?.let { t ->
             step(left, "從原理推", stack().apply {
                 put(text(t, 15f, col(R.color.fg)))
-                put(act.button("一步一步推", false) { v = JSONObject(NativeNook.mapDo("leaf", "derive", 0)); act.render(); act.syncBack() }, 8, WRAP_CONTENT)
+                put(act.soft("一步一步推") { v = JSONObject(NativeNook.mapDo("leaf", "derive", 0)); act.render(); act.syncBack() }, 8, WRAP_CONTENT)
             })
         }
         l.optJSONObject("real")?.let { step(left, it.optString("name"), real(it)) }

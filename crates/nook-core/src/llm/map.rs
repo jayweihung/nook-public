@@ -600,19 +600,48 @@ pub struct Near {
 type Line<'a> = (&'a str, String, &'a str, Vec<Part<'a>>, bool);
 /// 軌上的一步：主題是 None；課；後端給的做完幾課、一共幾課
 type Part<'a> = (Option<&'a Step>, &'a [Brief], Option<u32>, Option<u32>);
+/// 全圖上的一段：主題，或主線的一段
+enum Leg<'a> {
+    Topic(&'a Track),
+    Stage(&'a Stage),
+}
 
 impl Map {
-    /// 所有軌：主題、主線的段照後端的順序，「其他方向」排最後
+    /// 從別張全圖借來的主題（代號有冒號，例如 `llm:grad`）：第一段要用到它的，排在那段前面
+    fn borrowed_for(&self, t: &Track) -> Option<usize> {
+        let wants = |s: &Stage| s.steps.iter().any(|x| x.needs.contains(&t.key));
+        (t.key.contains(':'))
+            .then(|| self.stages.iter().position(wants))
+            .flatten()
+    }
+
+    /// 全圖的順序：主題、主線的段照後端的順序，「其他方向」排最後
+    fn legs(&self) -> Vec<Leg<'_>> {
+        let topics = |at: Option<usize>| {
+            (self.pre.iter())
+                .filter(move |t| t.key != "other" && self.borrowed_for(t) == at)
+                .map(Leg::Topic)
+        };
+        let mut out: Vec<_> = topics(None).collect();
+        for (i, s) in self.stages.iter().enumerate() {
+            out.extend(topics(Some(i)));
+            out.push(Leg::Stage(s));
+        }
+        out.extend(
+            (self.pre.iter())
+                .filter(|t| t.key == "other")
+                .map(Leg::Topic),
+        );
+        out
+    }
+
+    /// 所有軌，照 [`Map::legs`]
     fn tracks(&self) -> Vec<Line<'_>> {
         fn pre(t: &Track) -> Line<'_> {
             let one = vec![(None, &t.lessons[..], t.done, t.total)];
             (t.key.as_str(), t.title.clone(), t.one.as_str(), one, false)
         }
-        let mut out: Vec<_> = (self.pre.iter())
-            .filter(|t| t.key != "other")
-            .map(pre)
-            .collect();
-        out.extend(self.stages.iter().map(|s| {
+        fn stage(s: &Stage) -> Line<'_> {
             let title = match (s.no.as_str(), s.title.as_str()) {
                 ("", t) => t.to_owned(),
                 (n, "") => format!("第 {n} 段"),
@@ -622,18 +651,21 @@ impl Map {
                 .map(|x| (Some(x), &x.lessons[..], x.done, x.total))
                 .collect();
             (s.key.as_str(), title, s.one.as_str(), steps, s.branch)
-        }));
-        out.extend(self.pre.iter().filter(|t| t.key == "other").map(pre));
-        out
+        }
+        (self.legs().into_iter())
+            .map(|l| match l {
+                Leg::Topic(t) => pre(t),
+                Leg::Stage(s) => stage(s),
+            })
+            .collect()
     }
 
     /// 全部的課，照軌的順序
     pub fn lessons(&self) -> impl Iterator<Item = &Brief> {
-        let pre = self.pre.iter().flat_map(|t| &t.lessons);
-        let main = (self.stages.iter())
-            .flat_map(|s| &s.steps)
-            .flat_map(|x| &x.lessons);
-        pre.chain(main)
+        self.legs().into_iter().flat_map(|l| match l {
+            Leg::Topic(t) => t.lessons.iter().collect::<Vec<_>>(),
+            Leg::Stage(s) => s.steps.iter().flat_map(|x| &x.lessons).collect(),
+        })
     }
 
     /// 這課在全圖上（還沒準備好的步裡的課也算沒準備好）
@@ -1553,6 +1585,33 @@ mod tests {
         assert_eq!(rails[2].progress, "做完 0／133 課");
         assert_eq!(rails[0].steps[0].title, "", "主題沒有分步");
         assert_eq!(m.progress(), "做完 4／547 課");
+    }
+
+    /// 晶片全圖借 LLM 的數學：排在第一段要用到的前面，不擋在「認零件」之前；沒人要用的留在最前面
+    #[test]
+    fn 借來的數學排在要用到的那段前面() {
+        let l = |k: &str| json!([{"key": k}]);
+        let m: Map = serde_json::from_value(json!({
+            "pre": [
+                {"key": "llm:math", "lessons": l("m")},
+                {"key": "llm:grad", "lessons": l("g")},
+                {"key": "llm:x", "lessons": l("x")}
+            ],
+            "stages": [
+                {"key": "parts", "steps": [{"key": "power", "lessons": l("p")}]},
+                {"key": "circuit", "steps": [{"key": "laws", "lessons": l("c")}, {"key": "rc", "needs": ["laws", "llm:grad"]}]},
+                {"key": "ai", "steps": [{"key": "mac", "needs": ["llm:math", "llm:grad"], "lessons": l("a")}]}
+            ]
+        }))
+        .unwrap();
+        let keys: Vec<_> = m.rails().into_iter().map(|r| r.key).collect();
+        assert_eq!(
+            keys,
+            ["llm:x", "parts", "llm:grad", "circuit", "llm:math", "ai"]
+        );
+        let order: Vec<_> = m.lessons().map(|l| l.key.as_str()).collect();
+        assert_eq!(order, ["x", "p", "g", "c", "m", "a"]);
+        assert_eq!(m.after("p").unwrap().key, "g", "下一課照同一個順序");
     }
 
     /// 在全圖上問 Natasha：她知道做到哪、下一課、哪裡還沒準備好；設計台的數字只有看得到的時候帶

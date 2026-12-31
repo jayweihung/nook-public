@@ -696,7 +696,7 @@ fn live_view(l: &Live, say: Value) -> Value {
 }
 
 /// merged：這輪被收起來，跟他後面那句一起回了，改跟對話串裡那一輪。
-/// 寫到哪：`{"writing","partial","mood","looking","doing","held","rev","next","figure":先交的圖（欄位同對話串那則）|null,"say":[新寫完、可以念的句子（[`feed`]）]}`；
+/// 寫到哪：`{"writing","partial","mood","looking","doing","held","rev","next","figure":先交的圖（欄位同對話串那則）|null,"say":[新寫完、可以念的句子（[`say_in`]）]}`；
 /// 帶上次的 rev 問，後端等到有新的才回，next 毫秒後再問；writing 是 false 就叫 finish 收尾（最後幾個字等 finish 拿存好的那則再念）
 pub fn live(job: i64, rev: Option<&str>) -> Value {
     let round = TTS_ROUND.load(Ordering::SeqCst);
@@ -815,10 +815,10 @@ fn tts_open(open: impl FnOnce() -> Result<(u32, slot::Sound), ApiError> + Send +
         Ok(None) => json!({ "error": "停了", "cut": true }),
         Err(ApiError::Http(503)) => json!({ "error": "現在念不出來，看字就好", "busy": true }),
         Err(ApiError::Refused(503, _)) => {
-            json!({ "error": "這位老師還沒有聲音，看字就好", "busy": true })
+            json!({ "error": "這個聲音現在念不出來，看字就好", "busy": true })
         }
         Err(ApiError::Http(404 | 422)) => {
-            json!({ "error": "這位老師還沒有聲音，看字就好", "busy": true })
+            json!({ "error": "這個聲音現在念不出來，看字就好", "busy": true })
         }
         Err(ApiError::Http(429)) => json!({ "error": "念太多句了，等一分鐘", "busy": true }),
         Err(e) => api_err(e),
@@ -932,15 +932,16 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaCardPoll<'l>(
     call(env, |env| Ok(text(card_poll(&string(env, &topic)?))))
 }
 
-/// 這一串還沒說過話時列的幾句；`topic` 空的是一般那串
+/// 這一串還沒說過話時列的幾句；`topic` 空的是一般那串，照 `page`（同 `starters` 的頁名）給
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaStarters<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     topic: JString<'l>,
+    page: JString<'l>,
 ) -> jstring {
     call(env, |env| {
-        let t = string(env, &topic)?;
+        let (t, page) = (string(env, &topic)?, string(env, &page)?);
         let doing = match crate::chip::doing() {
             Some(d) => d.0,
             None if crate::journey::seen(nook_core::journey::EXAMPLE).is_some() => {
@@ -948,7 +949,7 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaStarters<'l>(
             }
             None => natasha::Doing::Look,
         };
-        let l = natasha::starters((!t.is_empty()).then_some(t.as_str()), doing);
+        let l = natasha::starters((!t.is_empty()).then_some(t.as_str()), &page, doing);
         Ok(text(json!(l)))
     })
 }

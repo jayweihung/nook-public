@@ -266,6 +266,23 @@ pub(crate) fn cue_of(i: usize) -> Option<(String, Cue, Option<String>)> {
     Some((p.vid.clone(), c.clone(), zh))
 }
 
+/// 開著的那集裡有哪些存過的字：（單字的編號，這集出現在幾句，現在第 `cur` 句的話下一次在第幾毫秒）
+pub(crate) fn saved_in(
+    words: &nook_core::words::text::Known,
+    cur: Option<usize>,
+) -> Vec<(i64, usize, i64)> {
+    let g = play();
+    let Some(p) = g.as_ref() else {
+        return Vec::new();
+    };
+    (words.lines(&p.cues).into_iter())
+        .map(|(id, at)| {
+            let next = nook_core::words::text::next_line(&at, cur);
+            (id, at.len(), p.cues[next].start_ms)
+        })
+        .collect()
+}
+
 /// 開著的那集的名字、聲音（存單字時一起記，後端回的之前先用）；開著的不是 vid 是 None
 pub(crate) fn from_of(vid: &str) -> (Option<String>, Option<String>) {
     let g = play();

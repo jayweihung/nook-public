@@ -134,7 +134,7 @@ fn view() -> Value {
             json!({"kind": k.kind, "title": k.title, "held": held})
         });
         json!({"rev": b.rev(), "hint": bad.cloned().unwrap_or_else(|| b.hint()),
-            "warn": bad.is_some() || b.oops.is_some(), "retry": bad.is_some() && d.note.is_some(),
+            "warn": bad.is_some() || b.loud(), "retry": bad.is_some() && d.note.is_some(),
             "tasks": b.tasks.iter().map(|t| json!({"say": t.say, "done": t.done})).collect::<Vec<_>>(),
             "undo": b.can_undo(), "clear": !b.parts.is_empty(),
             "tray": tray.collect::<Vec<_>>(), "info": info(b), "scope": b.screen().is_some()})

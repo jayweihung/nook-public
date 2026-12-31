@@ -336,7 +336,10 @@ mod tests {
             reply("304 Not Modified", ""),
             reply("500 X", ""),
             reply("200 OK\r\nETag: \"b\"", "乙"),
-            reply("404 Not Found", ""),
+            reply("404 Not Found\r\nCache-Control: private, max-age=43200", ""),
+            reply("404 Not Found\r\nCache-Control: private, max-age=600", ""),
+            reply("500 X", ""),
+            reply("200 OK\r\nETag: \"c\"", "補上了"),
             reply("200 OK", "丙"),
             reply("200 OK", "丁"),
         ]);
@@ -344,24 +347,35 @@ mod tests {
             |k: &str| (Client::new(&base, Some(Token(k.into()))).unwrap()).keep_in(books.kept());
         let a = client("k1");
         let pic = |c: &Client| c.thumbnail(3).map(|b| String::from_utf8(b).unwrap());
-        let day_later = || {
+        let later = |minutes: u64| {
             for f in fs::read_dir(d.join("last")).unwrap() {
                 let f = fs::File::options().append(true).open(f.unwrap().path());
-                let at = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
+                let at = std::time::SystemTime::now() - Duration::from_secs(minutes * 60);
                 f.unwrap().set_modified(at).unwrap();
             }
         };
         assert!(matches!(pic(&a.last()), Err(ApiError::Network(_))));
         assert_eq!(pic(&a).unwrap(), "甲\n甲");
         assert_eq!(pic(&client("k1")).unwrap(), "甲\n甲", "重開 App 不連網");
-        day_later();
+        later(25 * 60);
         assert_eq!(pic(&a).unwrap(), "甲\n甲", "304 用存的");
         assert_eq!(pic(&a).unwrap(), "甲\n甲", "問過又可以放一天");
-        day_later();
+        later(25 * 60);
         assert_eq!(pic(&a).unwrap(), "甲\n甲", "後端壞掉用存的");
         assert_eq!(pic(&a).unwrap(), "乙");
-        day_later();
-        assert!(matches!(pic(&a), Err(ApiError::Http(404))));
+        later(25 * 60);
+        let none = |c: &Client| matches!(pic(c), Err(ApiError::Http(404)));
+        assert!(none(&a));
+        later(11 * 60);
+        assert!(none(&a), "沒書檔的：後端說半天，半天內不連網");
+        assert!(none(&client("k1").last()));
+        later(13 * 60);
+        assert!(none(&a), "過了重問，這次說封面還在做");
+        later(9);
+        assert!(none(&a), "十分鐘內不連網");
+        later(11);
+        assert!(matches!(pic(&a), Err(ApiError::Http(500))), "沒有舊圖可用");
+        assert_eq!(pic(&a).unwrap(), "補上了");
         assert_eq!(pic(&client("k2")).unwrap(), "丙");
         books.clear().unwrap();
         assert_eq!(pic(&client("k1")).unwrap(), "丁");
@@ -372,8 +386,8 @@ mod tests {
         };
         let [a, b] = ["\"a\"", "\"b\""].map(|t| Some(t.to_owned()));
         assert_eq!(
-            [0, 1, 2, 3, 4, 5, 6].map(tag),
-            [None, a.clone(), a.clone(), a, b, None, None]
+            [0, 1, 2, 3, 4, 5, 6, 7, 8].map(tag),
+            [None, a.clone(), a.clone(), a, b, None, None, None, None]
         );
         fs::remove_dir_all(&d).unwrap();
     }

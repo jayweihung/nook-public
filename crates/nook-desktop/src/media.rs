@@ -329,6 +329,9 @@ struct Cloze {
     state: HashMap<(usize, usize), Blank>,
 }
 
+/// 存過的字的編號，在這集的哪幾句
+type SavedIn = Vec<(i64, Vec<usize>)>;
+
 struct Player {
     seq: u64,
     asset: Asset,
@@ -357,6 +360,9 @@ struct Player {
     asked_on: BTreeMap<usize, Vec<usize>>,
     /// 展開了哪一句的問答
     asked_open: Option<usize>,
+    /// 這集有哪些存過的字：單字庫第幾版時算的；展開了沒
+    saved: std::cell::RefCell<Option<(u64, Rc<SavedIn>)>>,
+    saved_open: bool,
     /// 框裡打開來看的舊問答（他說的那則 id）；最新的一則一直開著
     asked_old: HashSet<i64>,
     /// 按了「到對話裡看前後」沒找到的那幾則：None 是拿過前後那段還是沒有；Some 是沒拿到的原因（鈕留著再按）
@@ -422,6 +428,7 @@ impl Player {
     fn set_cues(&mut self, cues: Vec<Cue>) {
         self.words = split_words(&cues, self.lesson.as_ref());
         self.cues = cues;
+        self.saved.take();
         let m = std::mem::take(&mut self.asked);
         self.set_asked(m);
         self.relist();
@@ -888,6 +895,8 @@ impl Root {
             asked: Vec::new(),
             asked_on: BTreeMap::new(),
             asked_open: None,
+            saved: Default::default(),
+            saved_open: false,
             asked_old: HashSet::new(),
             asked_far: HashMap::new(),
             // 每句的高度一開始就量好：只量畫過的，捲軸會越捲越短、拉不到最下面
@@ -2851,7 +2860,7 @@ impl Root {
         let bar = self.seek_bar(p, now, dur, t, cx);
         let practice = self.practice_bar(p, t, cx);
         let terms = (p.mode == Mode::Normal && !p.cues.is_empty() && !p.study)
-            .then(|| term_line(p, t))
+            .then(|| self.saved_line(p, term_line(p, t), cx))
             .flatten();
         let lines = if p.study {
             self.lesson_panel(p, t, cx)
@@ -4221,6 +4230,93 @@ fn split_words(cues: &[Cue], lesson: Option<&Lesson>) -> Vec<Vec<Word>> {
     cues.iter()
         .map(|c| media::split_cue(c, if c.is_ad { &[] } else { terms }))
         .collect()
+}
+
+impl Root {
+    /// 重點詞那行右邊：這集有幾個存過的字，按了列出來，點一個就從下一次出現的那句播
+    fn saved_line(
+        &self,
+        p: &Player,
+        terms: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let v = self.words_view();
+        let fresh = (p.saved.borrow().as_ref()).is_none_or(|(rev, _)| *rev != v.rev);
+        if fresh {
+            *p.saved.borrow_mut() = Some((v.rev, Rc::new(v.words.lines(&p.cues))));
+        }
+        let saved = p.saved.borrow().as_ref().map(|s| s.1.clone())?;
+        if saved.is_empty() {
+            return terms;
+        }
+        let open = p.saved_open;
+        let btn = Button::new("media-saved")
+            .ghost()
+            .xsmall()
+            .label(format!("存過的字 {}", saved.len()))
+            .tooltip(if open {
+                "收起來"
+            } else {
+                "看這集有哪些你存過的字"
+            })
+            .selected(open)
+            .on_click(cx.listener(|r, _, _, cx| {
+                if let Some(p) = r.media.player.as_mut() {
+                    p.saved_open = !p.saved_open;
+                }
+                cx.notify();
+            }));
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().children(terms))
+            .child(btn);
+        let list = open.then(|| {
+            let words = saved.iter().enumerate().filter_map(|(k, (id, at))| {
+                let w = v.item(*id)?;
+                let mean = match w.zh.as_str() {
+                    "" => "從下一次出現的那句播".to_owned(),
+                    zh => zh.to_owned(),
+                };
+                let label = match at.len() {
+                    1 => w.word.clone(),
+                    n => format!("{} ×{n}", w.word),
+                };
+                let at = at.clone();
+                Some(
+                    Button::new(("media-saved-word", k))
+                        .secondary()
+                        .xsmall()
+                        .label(label)
+                        .tooltip(mean)
+                        .on_click(cx.listener(move |r, _, _, cx| {
+                            let to = r.media.player.as_ref().and_then(|p| {
+                                Some(
+                                    p.cues
+                                        .get(nook_core::words::text::next_line(&at, p.cur))?
+                                        .start_ms,
+                                )
+                            });
+                            if let Some(ms) = to {
+                                r.play_from(ms);
+                            }
+                            cx.notify();
+                        })),
+                )
+            });
+            div()
+                .id("media-saved-list")
+                .max_h(px(96.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .children(words.collect::<Vec<_>>())
+        });
+        let d = div().flex_none().flex().flex_col().gap(px(8.));
+        Some(d.child(row).children(list).into_any_element())
+    }
 }
 
 /// 重點詞固定佔一行（放在字幕裡的話每念到一個詞整串會跳）：沒整理進 wiki、正在念的那句的詞、或這集有幾個

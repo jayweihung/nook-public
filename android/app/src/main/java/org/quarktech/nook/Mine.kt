@@ -114,9 +114,9 @@ internal class Mine(private val act: NookActivity, private val redraw: () -> Uni
         }
     }
 
-    private fun go(what: String, key: String = "", a: Double = 0.0, b: Double = 0.0) {
+    private fun go(what: String, key: String = "", a: Double = 0.0) {
         if (what == "run") boxes?.code?.hideKeys()
-        got(JSONObject(NativeNook.mineDo(what, key, a, b)))
+        got(JSONObject(NativeNook.mineDo(what, key, a)))
     }
 
     /** 排下一步 */
@@ -363,19 +363,44 @@ internal class Mine(private val act: NookActivity, private val redraw: () -> Uni
         put(small(s.optString("about")))
         val pins = strs(s.optJSONArray("pins"))
         put(small("輸入一開始都是 0，在這裡排第幾拍撥成多少"), 12)
-        if (pins.isEmpty()) return@apply put(small("先照現在的跑一次，讀出接腳後就能排"), 4)
+        val beats = objs(s.optJSONArray("beats"))
+        if (pins.isEmpty()) {
+            if (beats.isNotEmpty()) put(beats(beats, s.optInt("few")), 4)
+            return@apply put(small(if (beats.isEmpty()) "先照現在的跑一次，讀出接腳後就能排" else "先照這些跑一次，讀出接腳後就能再加"), 4)
+        }
         val on = pin.takeIf { it in pins } ?: pins[0]
         if (pins.size > 1) put(act.sideRow(pins.map { p -> act.chip(p, p == on) { pin = p; fill?.invoke() } }, 0), 4)
         else put(act.text(on, 15f, col(R.color.fg)), 4)
         fun gap(x: View) = x.apply { layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8); marginEnd = dp(8) } }
+        // 寬的接腳常打 16 進位，換成有字母的鍵盤
+        val keys = if (on in strs(s.optJSONArray("wide"))) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS else InputType.TYPE_CLASS_NUMBER
+        if (b.value.inputType != keys) b.value.inputType = keys
         put(row(small("第"), gap(b.beat.free()), small("拍，撥成"), gap(b.value.free()), act.soft("加上去") {
-            go("poke", on, b.beat.text.toString().toDoubleOrNull() ?: -1.0, b.value.text.toString().toDoubleOrNull() ?: -1.0)
+            allBeats = true
+            go("poke", "${b.beat.text.trim()} $on ${b.value.text.trim()}")
         }), 8)
         act.str(s, "oops")?.let { put(small(it, act.tone("warn")), 4) }
-        val all = strs(s.optJSONArray("pokes"))
-        if (all.isNotEmpty()) put(LlmMap.Wrap(act, dp(8)).apply {
-            all.forEachIndexed { i, x -> addView(act.chip("$x　✕", false) { go("unpoke", a = i.toDouble()) }.apply { contentDescription = "拿掉：$x" }) }
-        }, 8)
+        if (beats.isNotEmpty()) put(beats(beats, s.optInt("few")), 8)
+    }
+
+    /** 排好的撥動很多拍時，展開看全部 */
+    private var allBeats = false
+
+    /** 排好的撥動：一拍一行，太多拍先列前幾拍 */
+    private fun beats(all: List<JSONObject>, few: Int): View = stack().apply {
+        (if (allBeats) all else all.take(few)).forEach { x ->
+            val at = "第 ${x.optInt("at")} 拍"
+            put(LinearLayout(act).apply {
+                addView(small(at).apply { minHeight = dp(40); gravity = Gravity.CENTER_VERTICAL }, LinearLayout.LayoutParams(dp(64), WRAP_CONTENT))
+                addView(LlmMap.Wrap(act, dp(8)).apply {
+                    objs(x.optJSONArray("sets")).forEach { p ->
+                        val say = p.optString("say")
+                        addView(act.chip("$say　✕", false) { go("unpoke", a = p.optDouble("i")) }.apply { contentDescription = "拿掉：$at $say" })
+                    }
+                }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            }, 4)
+        }
+        if (all.size > few) put(act.button(if (allBeats) "收起來" else "還有 ${all.size - few} 拍", false) { allBeats = !allBeats; fill?.invoke() }.apply { setPadding(0, 0, dp(14), 0) }, 0, WRAP_CONTENT)
     }
 
     /** 時脈週期、塞多滿 */

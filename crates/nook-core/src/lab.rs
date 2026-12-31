@@ -1223,10 +1223,23 @@ impl Lab {
         self.cancel();
     }
 
-    /// 上面那行：做不到的原因，或手上拿著東西時接著點哪裡
+    /// 手上沒拿東西時，桌上哪個零件超過上限；點著的那個零件旁邊已經寫了，不重複
+    fn alarm(&self) -> Option<String> {
+        let picked = self.picked().map(|p| &p.id);
+        let w = (self.reply.as_ref()?.warnings.iter())
+            .find(|w| self.tool == Tool::Idle && Some(&w.part) != picked)?;
+        Some(format!("{}：{}", self.title(self.part(&w.part)?), w.say()))
+    }
+
+    /// 上面那行是在警告：做不到，或有零件超過上限
+    pub fn loud(&self) -> bool {
+        self.oops.is_some() || self.alarm().is_some()
+    }
+
+    /// 上面那行：做不到的原因、超過上限的零件，或手上拿著東西時接著點哪裡
     pub fn hint(&self) -> String {
-        if let Some(s) = &self.oops {
-            return s.clone();
+        if let Some(s) = self.oops.clone().or_else(|| self.alarm()) {
+            return s;
         }
         match &self.tool {
             Tool::Place(k, first) => {
@@ -1728,6 +1741,15 @@ mod tests {
             .say()
             .starts_with("電流 590 mA，超過上限 30 mA"));
         assert!(l.seen().iter().any(|s| s.contains("警告")));
+        // 沒點到那顆也看得到為什麼；點著它時旁邊已經寫了；拿著零件時先說怎麼放
+        l.pick = Some(Pick::Part("B1".into()));
+        assert!(l.loud() && l.hint().contains("D1：電流 590 mA，超過上限"));
+        l.pick = Some(Pick::Part("D1".into()));
+        assert!(!l.loud() && l.hint().starts_with("點一個空的孔"));
+        l.pick = None;
+        l.tool = Tool::Place("resistor".into(), None);
+        assert!(!l.loud());
+        l.tool = Tool::Idle;
         l.got(
             rev,
             Err(Fault {

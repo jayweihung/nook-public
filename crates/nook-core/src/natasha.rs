@@ -419,9 +419,30 @@ pub enum Doing {
     Station,
 }
 
-/// 這一串還沒說過話時，列出來點了就問的幾句（電腦和手機同一份）；`doing` 只有晶片頁看
-pub fn starters(topic: Option<&str>, doing: Doing) -> &'static [&'static str] {
+/// 這一串還沒說過話時，列出來點了就問的幾句（電腦和手機同一份）；`page` 只有一般那串看
+/// （`trend`、`media`、`library`、`classroom`，其他的給一般的三句），`doing` 只有晶片頁看
+pub fn starters(topic: Option<&str>, page: &str, doing: Doing) -> &'static [&'static str] {
     match topic.and_then(|t| t.split_once(':')).map(|(k, _)| k) {
+        None if page == "trend" => &[
+            "這頁最值得看的是哪三則？為什麼？",
+            "挑一則，用白話講給我聽",
+            "哪幾則跟我最近在看的東西有關？",
+        ],
+        None if page == "media" => &[
+            "接下來看哪一集比較好？為什麼？",
+            "我最近看的那集，幫我複習重點",
+            "從我看過的影片考我三題",
+        ],
+        None if page == "library" => &[
+            "我最近在讀的書，幫我接著講重點",
+            "接下來讀哪一本比較好？為什麼？",
+            "從我讀過的內容考我三題",
+        ],
+        None if page == "classroom" => &[
+            "我上次上到哪裡？",
+            "今天先上哪一科比較好？",
+            "從我上過的課考我三題",
+        ],
         None => &[
             "我最近在讀的書，幫我接著講重點",
             "我的 Wiki 裡有哪些主題？",
@@ -1447,16 +1468,26 @@ mod tests {
         assert_eq!(topic_label(Some("wiki:zz"), none), "zz");
         assert_eq!(topic_label(Some("wiki:index"), none), "Wiki 首頁");
         // 做到一半的題只能要提示；別頁不受晶片頁影響
-        let quiz = starters(Some("chip:counter"), Doing::Quiz);
+        let quiz = starters(Some("chip:counter"), "chip", Doing::Quiz);
         assert!(quiz[0].contains("不要說答案"));
-        assert_ne!(quiz, starters(Some("chip:counter"), Doing::Look));
-        let llm = |d| starters(Some("chip:llm-from-scratch"), d);
+        assert_ne!(quiz, starters(Some("chip:counter"), "chip", Doing::Look));
+        let llm = |d| starters(Some("chip:llm-from-scratch"), "chip", d);
         assert_eq!(llm(Doing::Look), llm(Doing::Station));
         assert!(!llm(Doing::Look).iter().any(|q| q.contains("設計")));
         assert_eq!(
-            starters(Some("wiki:dram"), Doing::Quiz),
-            starters(Some("wiki:dram"), Doing::Look)
+            starters(Some("wiki:dram"), "wiki", Doing::Quiz),
+            starters(Some("wiki:dram"), "wiki", Doing::Look)
         );
+        // 一般那串照那一頁問；有自己一串的不看頁
+        let plain = |p| starters(None, p, Doing::Look);
+        assert!(plain("trend")[0].contains("這頁"));
+        for p in ["trend", "media", "classroom"] {
+            assert_ne!(plain(p), plain("natasha"), "{p}");
+            assert_eq!(
+                starters(Some("wiki:dram"), p, Doing::Look),
+                starters(Some("wiki:dram"), "wiki", Doing::Look)
+            );
+        }
         assert_eq!(topic_label(Some("book:3"), names), "CMOS VLSI Design");
         assert_eq!(topic_label(Some("media:v1"), names), "從零做 GPT");
         assert_eq!(topic_label(Some("book:3"), none), "這本書");

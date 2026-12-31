@@ -738,6 +738,9 @@ impl Root {
                 if r.chat_slot(w).as_mut().filter(mine).is_none() {
                     return;
                 }
+                if let Some(s) = live.sized(i) {
+                    stops::heard(&s, &got);
+                }
                 r.ink_with(w, ink, cx, |r, cx| r.chat_got(w, got, moved, cx));
                 cx.notify();
             });

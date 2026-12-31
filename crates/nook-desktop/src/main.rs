@@ -378,6 +378,8 @@ struct Root {
     drawer_open: bool,
     /// 中間內容區多寬（扣掉側欄、右欄、左右留白；每次畫時算）
     main_w: f32,
+    /// 全圖的「今天再考」展開看全部（LLM、晶片同一個）
+    all_due: bool,
     /// 視窗多寬（每次畫時記；分隔線照它夾欄寬）
     view_w: f32,
     /// 視窗多高（上下排的分隔線照它夾）
@@ -657,6 +659,7 @@ impl Root {
             natasha_from: Section::Library,
             drawer_open: false,
             main_w: 0.,
+            all_due: false,
             view_w: 0.,
             view_h: 0.,
             ask_pick: None,

@@ -533,6 +533,10 @@ pub fn see(what: &str, id: i64, q: &str) -> Value {
         "item" => v.item(id).map_or(Value::Null, item),
         "review" => review(&v),
         "card" => (lock(&CARD).as_ref()).map_or(Value::Null, |c| c.json(q)),
+        // 開著的那集有哪些存過的字，`id` 是現在第幾句（-1 還沒開始）：`[[字,出現在幾句,意思,下一次在第幾毫秒],…]`
+        "episode" => (media::saved_in(&v.words, usize::try_from(id).ok()).into_iter())
+            .filter_map(|(w, n, ms)| v.item(w).map(|w| json!([w.word, n, w.zh, ms])))
+            .collect(),
         "song-by" => json!({ "text": SONG_BY.0, "url": SONG_BY.1 }),
         "seen" => json!(v.seen().into_iter().take(50).collect::<Vec<_>>()),
         // 每次畫面重排都問：分頁上的張數、在不在複習、還有沒有沒送的

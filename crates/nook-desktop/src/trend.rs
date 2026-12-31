@@ -189,10 +189,12 @@ impl Got {
     /// 沒拿到的寫成一行；全部都連不上就說先看上次那份
     fn note(&self, now: i64) -> Option<String> {
         if self.bad.len() == SNAPS.len() && self.saved.at > 0 {
-            return Some(format!(
-                "連不上網站，先看 {} 存的；連上會自己更新",
-                trend::stamp(self.saved.at, now, tz_min())
-            ));
+            let at = trend::stamp(self.saved.at, now, tz_min());
+            // 網站有回、只是不給（維護中、沒權限）：寫它的原因，不說成連不上
+            return Some(match &self.bad[0].1 {
+                ApiError::Network(_) => format!("連不上網站，先看 {at} 存的；連上會自己更新"),
+                e => format!("拿不到最新的：{e}；先看 {at} 存的"),
+            });
         }
         // 同一個原因的寫在一起，斷線時才不會一句話重複七次
         let mut v: Vec<(String, Vec<&str>)> = Vec::new();
@@ -3362,6 +3364,27 @@ impl Root {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 全部拿不到時_網站有回的不說成連不上() {
+        let got = |e: fn() -> ApiError| {
+            let mut saved = Saved::default();
+            saved.at = 1_798_700_000_000;
+            Got {
+                saved,
+                snap: Snap::of(&Saved::default()),
+                bad: (0..SNAPS.len()).map(|i| (i, e())).collect(),
+            }
+            .note(1_798_700_600_000)
+            .unwrap()
+        };
+        assert!(got(|| ApiError::Network("中途斷線".into())).starts_with("連不上網站，先看 "));
+        let s = got(|| ApiError::Http(502));
+        assert!(
+            s.starts_with("拿不到最新的：") && s.contains("502") && !s.contains("連不上"),
+            "{s}"
+        );
+    }
 
     #[test]
     fn video_length_to_seconds() {

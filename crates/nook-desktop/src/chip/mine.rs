@@ -41,6 +41,8 @@ pub(super) struct Panel {
     /// 撥輸入：選了哪一支、不行的原因
     pin: Option<String>,
     oops: Option<String>,
+    /// 撥動很多拍時，展開看全部
+    all_beats: bool,
     /// 每張圖畫在哪（一站一張）
     areas: [Rc<Cell<Bounds<Pixels>>>; 6],
 }
@@ -291,19 +293,16 @@ impl Root {
     fn mychip_poke(&mut self, cx: &mut Context<Self>) {
         let p = &mut self.chip.mine;
         let Some(b) = &p.boxes else { return };
-        let num = |q: &Entity<InputState>| q.read(cx).value().trim().parse::<u64>().ok();
+        let text = |q: &Entity<InputState>| q.read(cx).value().to_string();
         let pin = p.m.inputs();
         let pin = (pin.iter())
             .find(|x| Some(&x.name) == p.pin.as_ref())
             .or(pin.first())
             .map(|x| x.name.clone());
-        let got = match (num(&b.beat), num(&b.value), pin) {
-            (Some(at), Some(v), Some(pin)) => {
-                let at = u32::try_from(at).unwrap_or(u32::MAX);
-                p.m.poke(at, &pin, v)
-            }
-            _ => Err("第幾拍、值都要填 0 以上的整數".into()),
-        };
+        let (at, v) = (text(&b.beat), text(&b.value));
+        let got = p.m.poke_typed(&at, &pin.unwrap_or_default(), &v);
+        // 剛加的那筆可能排在收起來的那幾拍裡
+        p.all_beats |= got.is_ok();
         p.oops = got.err();
         self.mychip_do(|_| {}, cx);
     }
@@ -726,8 +725,13 @@ impl Root {
         let ins = p.m.inputs();
         let col = (div().flex().flex_col().gap(px(8.)))
             .child(small("輸入一開始都是 0，在這裡排第幾拍撥成多少", t.muted));
+        let beats = self.mychip_beats(t, cx);
         if ins.is_empty() {
-            return col.child(small("先照現在的跑一次，讀出接腳後就能排", t.muted));
+            let say = match beats {
+                Some(_) => "先照這些跑一次，讀出接腳後就能再加",
+                None => "先照現在的跑一次，讀出接腳後就能排",
+            };
+            return col.children(beats).child(small(say, t.muted));
         }
         let on = (ins.iter().position(|x| Some(&x.name) == p.pin.as_ref())).unwrap_or(0);
         let pins = ins.iter().enumerate().map(|(i, x)| {
@@ -744,14 +748,6 @@ impl Root {
             ))
         });
         let num = |q: &Entity<InputState>| div().w(px(72.)).child(Input::new(q).small());
-        let pokes = p.m.draft().map_or(&[][..], |d| &d.pokes);
-        let chips = pokes.iter().enumerate().map(|(i, (at, name, v))| {
-            (Button::new(("mine-poke", i)).outline().xsmall())
-                .icon(Lucide::X)
-                .label(format!("第 {at} 拍 {name} = {v}"))
-                .tooltip("拿掉這一次")
-                .on_click(cx.listener(move |r, _, _, cx| r.mychip_do(|m| m.unpoke(i), cx)))
-        });
         col.child((div().flex().flex_wrap().gap(px(4.))).children(pins))
             .child(
                 (div().flex().flex_wrap().items_center().gap(px(8.)))
@@ -766,7 +762,54 @@ impl Root {
                     )
                     .children(p.oops.clone().map(|s| small(s, t.warn))),
             )
-            .child((div().flex().flex_wrap().gap(px(4.))).children(chips))
+            .children(beats)
+    }
+
+    /// 排好的撥動：一拍一行，太多拍先列前幾拍
+    fn mychip_beats(&self, t: &Tokens, cx: &mut Context<Self>) -> Option<Div> {
+        let p = &self.chip.mine;
+        let all = p.m.beats();
+        if all.is_empty() {
+            return None;
+        }
+        let more = all.len().saturating_sub(mc::FEW_BEATS);
+        let n = if p.all_beats {
+            all.len()
+        } else {
+            mc::FEW_BEATS
+        };
+        let rows = all.into_iter().take(n).map(|(at, sets)| {
+            let chips = sets.into_iter().map(|(i, say)| {
+                (Button::new(("mine-poke", i)).outline().xsmall())
+                    .icon(Lucide::X)
+                    .label(say)
+                    .tooltip("拿掉這一次")
+                    .on_click(cx.listener(move |r, _, _, cx| r.mychip_do(|m| m.unpoke(i), cx)))
+            });
+            (div().flex().items_start().gap(px(8.)))
+                .child(small(format!("第 {at} 拍"), t.muted).w(px(64.)).flex_none())
+                .child((div().flex_1().min_w_0().flex().flex_wrap().gap(px(4.))).children(chips))
+        });
+        let rows: Vec<_> = rows.collect();
+        let fold = (more > 0).then(|| {
+            let say = match p.all_beats {
+                true => "收起來".to_owned(),
+                false => format!("還有 {more} 拍"),
+            };
+            (div().flex()).child(
+                (Button::new("mine-beats").ghost().xsmall())
+                    .label(say)
+                    .on_click(cx.listener(|r, _, _, cx| {
+                        r.chip.mine.all_beats ^= true;
+                        cx.notify();
+                    })),
+            )
+        });
+        Some(
+            (div().flex().flex_col().gap(px(4.)))
+                .children(rows)
+                .children(fold),
+        )
     }
 
     /// 時脈週期、塞多滿

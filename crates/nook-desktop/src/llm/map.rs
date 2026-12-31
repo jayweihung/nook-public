@@ -400,7 +400,7 @@ impl Root {
                 .label("接著上")
                 .on_click(cx.listener(move |r, _, _, cx| r.map_open(k.clone(), cx)))
         });
-        let again = course::again(m, "llm", t, cx, |r, lab, lesson, cx| {
+        let again = course::again(m, self.all_due, "llm", t, cx, |r, lab, lesson, cx| {
             r.llm.jr.study.redo(std::slice::from_ref(&lab));
             r.map_enter(lesson, Some(lab), false, cx);
         });

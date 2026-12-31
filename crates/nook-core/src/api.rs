@@ -34,6 +34,10 @@ const JSON_BODY: Duration = Duration::from_secs(60);
 const MAX_THUMB_BYTES: u64 = 10 * 1024 * 1024;
 /// 封面多久內不再問後端
 const COVER_FRESH: Duration = Duration::from_secs(24 * 3600);
+/// 沒有封面的書多久後再問：後端 404 帶的 max-age（秒）；沒帶就十分鐘，最多一天
+fn no_cover(max_age: &str) -> Duration {
+    Duration::from_secs(max_age.parse().unwrap_or(600)).min(COVER_FRESH)
+}
 /// YouTube 縮圖（mqdefault 約 10 KB）
 const MAX_YT_THUMB_BYTES: u64 = 1024 * 1024;
 
@@ -1026,7 +1030,7 @@ impl Client {
 
     /// 封面圖（後端沒有就從書檔抽，外部網址會轉址過去；轉址一律不帶 Authorization，見 [`Client::new`]）
     /// 存一天（後端的 max-age）：一天內不連網；過了帶 ETag 問有沒有換，沒換（304）或連不上用存的。
-    /// 存成「ETag、換行、圖」
+    /// 存成「ETag、換行、圖」；這本沒有封面（404）記到後端說的時間（還在做的十分鐘、沒書檔的半天），存成「幾秒、換行、空的圖」
     pub fn thumbnail(&self, id: i64) -> Result<Vec<u8>> {
         let path = format!("/knowledge/documents/{id}/thumbnail");
         let slot = self.slot(&path, &[])?;
@@ -1037,9 +1041,17 @@ impl Client {
             Some((tag, b[cut + 1..].to_vec(), kept.age(name)))
         });
         let old = match old {
-            Some((_, pic, age)) if self.only_kept || age < COVER_FRESH => return Ok(pic),
+            Some((tag, pic, age)) if pic.is_empty() && (self.only_kept || age < no_cover(&tag)) => {
+                return Err(ApiError::Http(404));
+            }
+            Some((_, pic, age)) if !pic.is_empty() && (self.only_kept || age < COVER_FRESH) => {
+                return Ok(pic);
+            }
             None if self.only_kept => return Err(ApiError::Network("沒有上次的內容".into())),
-            o => o.map(|(tag, pic, _)| (tag, pic)),
+            // 上次沒封面的：重問一次，問不到就是問不到
+            o => o
+                .map(|(tag, pic, _)| (tag, pic))
+                .filter(|(_, pic)| !pic.is_empty()),
         };
         let keep = |tag: &str, pic: &[u8]| {
             if let Some((name, kept, round)) = &slot {
@@ -1058,6 +1070,14 @@ impl Client {
             if resp.status().as_u16() == 304 {
                 return Ok(None);
             }
+            if resp.status().as_u16() == 404 {
+                let for_s = (resp.headers().get("cache-control"))
+                    .and_then(|v| v.to_str().ok()?.split_once("max-age=")?.1.split(',').next())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned();
+                return Ok(Some((for_s, Vec::new())));
+            }
             let resp = check(resp)?;
             let tag = (resp.headers().get("etag"))
                 .and_then(|v| v.to_str().ok())
@@ -1070,6 +1090,9 @@ impl Client {
         match (got, old) {
             (Ok(Some((tag, pic))), _) => {
                 keep(&tag, &pic);
+                if pic.is_empty() {
+                    return Err(ApiError::Http(404));
+                }
                 Ok(pic)
             }
             (Ok(None), Some((tag, pic))) => {

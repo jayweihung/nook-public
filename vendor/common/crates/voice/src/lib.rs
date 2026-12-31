@@ -2,6 +2,7 @@
 //! 不連網、沒有金鑰、不寫檔、不寫 log；聲音只在記憶體。念稿、聽寫、播放、麥克風由 App 給。
 //! 2026-12-26 從 nook `5efe775` 的 nook-core（natasha.rs、ear.rs、chat.rs）搬來，之前的歷史在 nook。
 
+mod alike;
 pub mod ear;
 pub mod ended;
 pub mod live;

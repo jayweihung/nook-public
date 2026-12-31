@@ -301,7 +301,10 @@ class NookActivity : Activity() {
     private var natLabel = "一般"
     private var natHint: String? = null // 問她時會不會帶上他正在寫的程式（寫在「在聊」下面）
     /** 這串還沒說過話時點了就問的幾句（照在聊什麼，Rust 給） */
-    private val natStarts get() = JSONArray(NativeNook.natashaStarters(natTopic ?: "")).let { a -> (0 until a.length()).map(a::getString) }
+    private val natStarts: List<String> get() {
+        val page = when (if (tab == 4) natFrom else tab) { 0 -> "library"; 1 -> "media"; 3 -> "trend"; 6 -> "classroom"; else -> "" }
+        return JSONArray(NativeNook.natashaStarters(natTopic ?: "", page)).let { a -> (0 until a.length()).map(a::getString) }
+    }
     private var natNote: String? = null
     /** 手機自己放進對話的（剛說的、寫到一半的）用負的編號 */
     private var natOwn = -10L
@@ -601,6 +604,8 @@ class NookActivity : Activity() {
     private var seek: SeekBar? = null
     private var epNoteView: TextView? = null
     private var termView: TextView? = null
+    /** 重點詞那行右邊：這集有幾個存過的字 */
+    private var savedView: TextView? = null
     /** 練習（同桌面）：0 一般、1 聽寫、2 填空；規則在 nook_core::media，這裡只記作答 */
     internal var mode = 0
         private set
@@ -988,6 +993,7 @@ class NookActivity : Activity() {
     override fun onConfigurationChanged(c: Configuration) {
         super.onConfigurationChanged(c)
         peekDlg?.let { peekWidth(it) } // 開著時摺起、展開
+        savedPop?.dismiss() // 選單照舊螢幕的位置放，摺起來會掉到畫面外
         render()
     }
 
@@ -5352,7 +5358,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
     internal fun pausePlay() { ctl?.pause() }
     internal fun playOn() { ctl?.play() }
     internal fun quietHer() { hushWiki(); if (natSpeaker.isInitialized()) speaker.stop() }
-    internal fun cuesChanged() = cueAdapter.notifyDataSetChanged()
+    internal fun cuesChanged() { cueAdapter.notifyDataSetChanged(); fillSaved() }
 
     /** 第 i 句那行字；沒畫出來是 null */
     internal fun cueLine(i: Int): TextView? {
@@ -5506,6 +5512,30 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         dictPaused = false
         ctl?.run { seekTo(ms); if (!isPlaying) play() }
     }
+
+    private fun savedIn() = JSONArray(NativeNook.wordsSee("episode", curCue.toLong(), ""))
+
+    /** 單字庫拿到了、剛存或拿掉一個字也會換 */
+    private fun fillSaved() {
+        val v = savedView ?: return
+        val n = savedIn().length()
+        v.visibility = if (n > 0) View.VISIBLE else View.GONE
+        v.text = "存過的字 $n"; v.contentDescription = "這集有 $n 個你存過的字"
+    }
+
+    /** 這集有哪些存過的字：點一個就從下一次出現的那句播 */
+    private fun savedMenu(at: View) = android.widget.PopupMenu(this, at).run {
+        val ws = savedIn()
+        for (i in 0 until ws.length()) ws.getJSONArray(i).run {
+            val n = optInt(1)
+            menu.add(0, i, i, optString(0) + (if (n > 1) " ×$n" else "") + (if (optString(2).isEmpty()) "" else "　" + optString(2)))
+        }
+        setOnMenuItemClickListener { playFrom(ws.getJSONArray(it.itemId).getLong(3)); true }
+        setOnDismissListener { savedPop = null }
+        savedPop = this
+        show()
+    }
+    private var savedPop: android.widget.PopupMenu? = null
 
     // ---- 練習：聽寫、填空（同桌面 media.rs 的 Dictation、Cloze） ----
 
@@ -6068,13 +6098,20 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         if (wide) head.addView(sideRow(ways + (if (ways.isEmpty()) emptyList() else listOf(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(14), 1) })) + pace))
         else head.addView(sideRow(pace))
         str(loopNow, "text")?.let { head.addView(text(it, 13f, col(R.color.accent)).apply { setPadding(dp(16), 0, dp(16), dp(4)) }) }
-        fillPractice = null; termView = null
+        fillPractice = null; termView = null; savedView = null
         kbHide = if (mode == 0) emptyList() else (1 until head.childCount).map { head.getChildAt(it) } + (if (talking) emptyList() else listOf(dock))
         if (!wide && ways.isNotEmpty()) head.addView(sideRow(ways))
-        if (mode == 0 && cues != null && cues.length() > 0 && !lessonOn) termText()?.let { t ->
-            termView = text(t, 12f, col(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setPadding(dp(16), 0, dp(16), dp(6)) }
+        // 聽寫、填空、教材開著時不放：存過的字會先看到答案
+        if (mode == 0 && cues != null && cues.length() > 0 && !lessonOn) {
+            termView = text(termText() ?: "", 12f, col(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+            savedView = text("", 13f, col(R.color.fg)).apply { gravity = Gravity.CENTER; minHeight = dp(40); setPadding(dp(12), 0, dp(8), 0); setOnClickListener(::savedMenu) }
+            val row = LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(termView, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(savedView)
+            }
+            fillSaved()
             // 念到哪句就換的放在控制那條上面，捲下去也看得到
-            if (j.optBoolean("paged")) dock.addView(termView!!.apply { setPadding(dp(8), 0, dp(8), dp(4)) }, 0) else head.addView(termView)
+            if (j.optBoolean("paged")) dock.addView(row.apply { setPadding(dp(8), 0, 0, 0) }, 0) else head.addView(row.apply { setPadding(dp(16), 0, dp(8), 0) })
         }
         if (inList) {
             (cueList.parent as? ViewGroup)?.removeView(cueList)

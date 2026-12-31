@@ -11,7 +11,7 @@ use jni::JNIEnv;
 use nook_core::api::ApiError;
 use nook_core::flow;
 use nook_core::gds::Layout;
-use nook_core::mychip::{start_name, Mine, Tab, MAX_LINES};
+use nook_core::mychip::{start_name, Mine, Tab, FEW_BEATS, MAX_LINES};
 use nook_core::write::Tone;
 use serde_json::{json, Value};
 
@@ -82,9 +82,14 @@ fn stage(g: &Page, t: Tab) -> Value {
     if t == Tab::Sim {
         let pins = m.inputs();
         out["pins"] = json!(pins.iter().map(|p| &p.name).collect::<Vec<_>>());
-        let pokes = m.draft().map_or(&[][..], |d| &d.pokes);
-        let say = |(at, pin, v): &(u32, String, u64)| format!("第 {at} 拍 {pin} = {v}");
-        out["pokes"] = json!(pokes.iter().map(say).collect::<Vec<_>>());
+        out["wide"] = json!((pins.iter().filter(|p| p.width > 8))
+            .map(|p| &p.name)
+            .collect::<Vec<_>>());
+        let one = |(i, say): (usize, String)| json!({"i": i, "say": say});
+        out["beats"] = json!((m.beats().into_iter())
+            .map(|(at, v)| json!({"at": at, "sets": v.into_iter().map(one).collect::<Vec<_>>()}))
+            .collect::<Vec<_>>());
+        out["few"] = json!(FEW_BEATS);
         out["oops"] = json!(g.oops);
     } else if let (Some(c), Some(d)) = (&m.list.choices, m.draft()) {
         let mut v = vec![knob("clock_ns", "時脈週期", " ns", &c.clock_ns, d.clock_ns)];
@@ -176,7 +181,7 @@ fn step(beat: u64) -> Value {
 }
 
 /// 做了什麼見 NativeNook.mineDo
-fn act(what: &str, key: &str, a: f64, b: f64) -> Value {
+fn act(what: &str, key: &str, a: f64) -> Value {
     // 課那邊的鎖先放掉再鎖這邊
     let from = (what == "lesson").then(crate::llm_map::chip).flatten();
     let mut g = lock(&PAGE);
@@ -220,11 +225,12 @@ fn act(what: &str, key: &str, a: f64, b: f64) -> Value {
         "code" => g.m.edit(|d| d.code = key.into()),
         "clock_ns" => g.m.edit(|d| d.clock_ns = a),
         "util" => g.m.edit(|d| d.util = a),
-        "poke" if a >= 0. && (0. ..9e15).contains(&b) => {
-            let at = a.min(f64::from(u32::MAX)) as u32;
-            g.oops = g.m.poke(at, key, b as u64).err();
+        // key 是「第幾拍 接腳 值」，值照他打的（可以是 0x1F）
+        "poke" => {
+            let mut p = key.splitn(3, ' ');
+            let mut word = || p.next().unwrap_or_default();
+            g.oops = g.m.poke_typed(word(), word(), word()).err();
         }
-        "poke" => g.oops = Some("第幾拍、值都要填 0 以上的整數".into()),
         "unpoke" => g.m.unpoke(a.max(0.) as usize),
         "tab" => g.m.tab = tab.unwrap_or(g.m.tab),
         "run" => tab.into_iter().for_each(|t| g.m.run(t)),
@@ -332,11 +338,10 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_mineDo<'l>(
     what: JString<'l>,
     key: JString<'l>,
     a: jdouble,
-    b: jdouble,
 ) -> jstring {
     call(env, |env| {
         let (what, key) = (string(env, &what)?, string(env, &key)?);
-        Ok(text(act(&what, &key, a, b)))
+        Ok(text(act(&what, &key, a)))
     })
 }
 
@@ -375,7 +380,7 @@ mod tests {
         let _one = crate::test_global();
         forget();
         assert_eq!(seen(), None);
-        let v = act("open", "", 0., 0.);
+        let v = act("open", "", 0.);
         assert_eq!(
             (v["on"].as_bool(), v["in"].as_bool()),
             (Some(true), Some(false))
@@ -393,9 +398,9 @@ mod tests {
         let said = seen().expect("開著");
         assert!(!said.join("\n").contains("祕密"), "{said:?}");
         // 返回一次離開這頁；登出連清單也沒了
-        assert_eq!(act("back", "", 0., 0.)["on"], false);
+        assert_eq!(act("back", "", 0.)["on"], false);
         assert_eq!(seen(), None);
-        act("open", "", 0., 0.);
+        act("open", "", 0.);
         forget();
         assert_eq!((seen(), lock(&PAGE).m.list.chips.len()), (None, 0));
     }

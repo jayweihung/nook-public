@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::button::Button;
-use gpui_kit::component::{Disableable, Icon};
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::{div, prelude::*, rgb, AnyElement, Context, Div, FontWeight, SharedString};
 use nook_core::llm::map::{Dot, Map, Rail, Stop};
 
@@ -30,9 +30,13 @@ fn muted(s: impl Into<SharedString>, t: &Tokens) -> Div {
         .child(s.into())
 }
 
-/// `今天再考 2 題` 和那幾題；沒有是 None
+/// 今天再考的先列幾題，其餘按了才展開
+const FEW_DUE: usize = 3;
+
+/// `今天再考 2 題` 和那幾題；沒有是 None。`all`：他展開了
 pub(crate) fn again(
     m: &Map,
+    all: bool,
     id: &'static str,
     t: &Tokens,
     cx: &mut Context<Root>,
@@ -40,10 +44,25 @@ pub(crate) fn again(
 ) -> Option<Div> {
     let line = m.again_line()?;
     let due = m.due();
+    let more = due.len().saturating_sub(FEW_DUE);
+    let n = if all { due.len() } else { FEW_DUE };
+    let fold = (more > 0).then(|| {
+        let say = match all {
+            true => "收起來".to_owned(),
+            false => format!("還有 {more} 題"),
+        };
+        (Button::new(SharedString::from(format!("{id}-again-all"))).ghost())
+            .xsmall()
+            .label(say)
+            .on_click(cx.listener(|r, _, _, cx| {
+                r.all_due ^= true;
+                cx.notify();
+            }))
+    });
     Some(
         (div().flex().flex_wrap().items_center().gap(px(4.)))
             .child(muted(line, t).mr(px(4.)))
-            .children(due.iter().enumerate().map(|(i, a)| {
+            .children(due.iter().take(n).enumerate().map(|(i, a)| {
                 let (lab, lesson) = (a.lab.clone(), a.lesson.clone());
                 let q: String = a.q.chars().take(24).collect();
                 let q = if q.chars().count() < a.q.chars().count() {
@@ -52,10 +71,11 @@ pub(crate) fn again(
                     q
                 };
                 let id = SharedString::from(format!("{id}-again-{i}"));
-                ui::chip(id, q, false, t).on_click(
+                (ui::chip(id, q, false, t).tooltip(a.q.clone())).on_click(
                     cx.listener(move |r, _, _, cx| open(r, lab.clone(), lesson.clone(), cx)),
                 )
-            })),
+            }))
+            .children(fold),
     )
 }
 

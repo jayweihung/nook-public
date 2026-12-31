@@ -223,9 +223,14 @@ impl Root {
                     .child(super::examples::para(&next))
                     .children(go),
             )
-            .children(course::again(m, "chip", t, cx, |r, lab, lesson, cx| {
-                r.cm_go(lesson, Some(lab), cx)
-            }))
+            .children(course::again(
+                m,
+                self.all_due,
+                "chip",
+                t,
+                cx,
+                |r, lab, lesson, cx| r.cm_go(lesson, Some(lab), cx),
+            ))
             .children(stale)
             .children(busy)
             .children(bad);

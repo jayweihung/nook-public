@@ -434,6 +434,21 @@ impl Known {
         self.by.is_empty()
     }
 
+    /// 這集字幕裡有哪些存過的字：（單字的編號，在哪幾句），照第一次出現的順序；廣告句不算
+    pub fn lines(&self, cues: &[crate::media::Cue]) -> Vec<(i64, Vec<usize>)> {
+        let mut out: Vec<(i64, Vec<usize>)> = Vec::new();
+        for (i, c) in cues.iter().enumerate().filter(|(_, c)| !c.is_ad) {
+            for (_, id) in self.hits(&c.text) {
+                match out.iter_mut().find(|x| x.0 == id) {
+                    Some((_, at)) if at.last() == Some(&i) => {}
+                    Some((_, at)) => at.push(i),
+                    None => out.push((id, vec![i])),
+                }
+            }
+        }
+        out
+    }
+
     pub fn hits(&self, text: &str) -> Vec<(Range<usize>, i64)> {
         if self.by.is_empty() {
             return Vec::new();
@@ -464,9 +479,36 @@ impl Known {
     }
 }
 
+/// 再按一次就到下一次出現的那句，最後一次之後回到第一次；`at` 是 [`Known::lines`] 給的，不會是空的
+pub fn next_line(at: &[usize], cur: Option<usize>) -> usize {
+    (at.iter().copied().find(|&i| cur.is_none_or(|c| i > c))).unwrap_or(at[0])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 這集有哪些存過的字_一句只算一次_廣告不算_按了到下一次出現() {
+        let forms = ["coped".to_owned()];
+        let known = Known::new([(7, "cope", &forms[..]), (9, "look back", &[][..])].into_iter());
+        let cue = |t: &str, ad| crate::media::Cue::from((0, 1000, t.to_owned(), ad));
+        let cues = [
+            cue("Look back at it.", false),
+            cue("She coped, and I cope.", false),
+            cue("Cope with our sponsor.", true),
+            cue("Nothing here.", false),
+            cue("How do you cope?", false),
+        ];
+        assert_eq!(known.lines(&cues), [(9, vec![0]), (7, vec![1, 4])]);
+        assert!(Known::default().lines(&cues).is_empty());
+        let at = [1, 4];
+        let go = |cur| next_line(&at, cur);
+        assert_eq!(
+            [go(None), go(Some(0)), go(Some(1)), go(Some(4))],
+            [1, 1, 4, 1]
+        );
+    }
 
     const S: &str = "I’m looking forward to the state-of-the-art demo, 看 2 個 café’s.";
 

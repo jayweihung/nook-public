@@ -153,8 +153,15 @@ internal class LlmMath(private val act: NookActivity) {
                 }
             }
             "pick" -> {
-                if (label.isNotEmpty()) box.put(text(label, 14f, col(R.color.fg)), 8)
-                val row = LlmMap.Wrap(act, act.dp(2)); box.put(row, 4)
+                val row = LlmMap.Wrap(act, act.dp(2)); val name = text(label, 14f, col(R.color.fg))
+                // 名字和選項都短就排同一行，圖和旋鈕才看得到一起
+                if (label.length in 1..8 && strs(k.optJSONArray("options")).sumOf { it.length } <= 12) box.put(LinearLayout(act).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(name); addView(row, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dp(12) })
+                }, 4) else {
+                    if (label.isNotEmpty()) box.put(name, 8)
+                    box.put(row, 4)
+                }
                 var had = -1
                 return { j ->
                     if (j.optInt("at") != had) {
@@ -163,7 +170,11 @@ internal class LlmMath(private val act: NookActivity) {
                     }
                 }
             }
-            else -> { box.put(act.soft(label) { got(set(key, 0.0)) }, 4, WRAP_CONTENT); return {} }
+            else -> { // 連著的按鈕排同一行，放不下才換行；一顆一行會把圖擠出畫面
+                val row = (box.getChildAt(box.childCount - 1) as? LlmMap.Wrap)?.takeIf { it.tag == "press" }
+                    ?: LlmMap.Wrap(act, act.dp(8)).also { it.tag = "press"; box.put(it, 4) }
+                row.addView(act.soft(label) { got(set(key, 0.0)) }); return {}
+            }
         }
     }
 

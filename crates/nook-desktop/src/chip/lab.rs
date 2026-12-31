@@ -468,10 +468,7 @@ impl Root {
                         .label("再試一次")
                         .on_click(cx.listener(|r, _, _, cx| r.lab_send(0, cx)))
                 })),
-            None => div().child(small(
-                b.hint(),
-                if b.oops.is_some() { t.warn } else { t.fg },
-            )),
+            None => div().child(small(b.hint(), if b.loud() { t.warn } else { t.fg })),
         };
         let line = (div().flex().flex_none().items_center().gap(px(12.)))
             .min_h(px(28.))

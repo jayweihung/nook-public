@@ -3031,8 +3031,15 @@ impl Root {
         // 還沒說過話：列幾句可以直接點。還在讀、讀不到時不列：點了會接在還沒拿到的那串後面
         let mut starts = (self.natasha.lines.lines().is_empty() && self.natasha.note.is_none())
             .then(|| {
-                let starts =
-                    nook_core::natasha::starters(self.natasha.lines.topic(), self.chip_doing());
+                let page = match self.face() {
+                    Section::Hot => "trend",
+                    Section::Media => "media",
+                    Section::Library => "library",
+                    Section::Classroom => "classroom",
+                    _ => "",
+                };
+                let topic = self.natasha.lines.topic();
+                let starts = nook_core::natasha::starters(topic, page, self.chip_doing());
                 let one = |(i, q): (usize, &'static str)| {
                     ui::chip(("natasha-start", i), q, false, t)
                         .border_1()

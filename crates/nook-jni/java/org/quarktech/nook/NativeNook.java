@@ -446,14 +446,14 @@ public final class NativeNook {
      *  next:{beat,ms}（隔 ms 叫 mineStep(beat)，null 是沒事）,chips:[{id,name,line}],from:[{key,name}],full,
      *  chip:{name,top,clock,code,limit（最多幾行）,saved（存檔的那句）,marks:[第幾行],faults:[字],ports:[[名字,方向,寬度]]（還沒跑過是 null）,ports_old,clash（別台也改過）,
      *  tabs:[{key（code、sim、synth、layout）,name,on,mark,tone}],stage（寫程式時是 null）:{key,about,say,tone,busy,can,why,again（跑過）,errors:[字],log:[字],
-     *  old（結果是改之前的；沒結果是 null）,pins:[名字],pokes:[字],oops,knobs:[{what,name,all:[{label,value,on}]}],open（打開結果的鈕）,
+     *  old（結果是改之前的；沒結果是 null）,pins:[名字],wide:[超過 8 位元的名字],beats:[{at（第幾拍）,sets:[{i（unpoke 要的）,say}]}],few（先列幾拍）,oops,knobs:[{what,name,all:[{label,value,on}]}],open（打開結果的鈕）,
      *  parts:[{key,title,rows（同 flow 的 rows）,pic（path、clock、jam）,notes,gds（看版圖的鈕）,shape（版圖開在這裡）}]}}} */
     public static native String mineView();
     /** 做到了該做的時候（會連網）：送、拿、存。回的同 mineView；登入過期是 {"error","login"} */
     public static native String mineStep(long beat);
     /** 動這一頁（不連網）：open、back（先離開那顆）、new（key 是從哪個範例，空的是空白）、enter、drop（key 是哪顆）、again、theirs／ours（兩邊都改過留哪份）、
-     *  name、top、clock、code（key 是整份字）、clock_ns、util（a 是值）、poke（key 是哪支腳，第 a 拍撥成 b）、unpoke（第 a 個）、tab、run、stop（key 是哪一段）。回的同 mineView */
-    public static native String mineDo(String what, String key, double a, double b);
+     *  name、top、clock、code（key 是整份字）、clock_ns、util（a 是值）、poke（key 是「第幾拍 哪支腳 值」，值照他打的，可以是 0x1F）、unpoke（第 a 個）、tab、run、stop（key 是哪一段）。回的同 mineView */
+    public static native String mineDo(String what, String key, double a);
     /** 打開結果（會連網）：key 是 sim、synth 開成一個檔，回的同 chipView；是 parts 的 key 時把版圖放在那一站，回的同 mineView。沒成是 {"error"} */
     public static native String mineOpen(String key);
     /** 圖（PNG，w 是 dp，高照圖）：path、clock、jam、layout；沒有是 null。不要在 UI 執行緒叫 */
@@ -549,7 +549,7 @@ public final class NativeNook {
     /** 再問一次做到哪：變了才有 {"lines"} */
     public static native String natashaCardPoll(String topic);
     /** 這一串還沒說過話時列的幾句 ["…"]；topic 空的是一般那串 */
-    public static native String natashaStarters(String topic);
+    public static native String natashaStarters(String topic, String page);
     /** 這一頁（natHere 那份）歸哪一串對話，不連網：{"topic":鍵|null,"label"}（#870） */
     public static native String natashaTopic(String here);
     /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補；pictures 是 natashaSendPicture 給的 id，spoken 為用講的，ink 是待送板子編號。回 {"job","inkId"}，沒帶板子時 inkId 為 null。
