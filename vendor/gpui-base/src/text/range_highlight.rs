@@ -332,7 +332,13 @@ impl RenderedIndex {
             runs: builder.runs,
             atoms: builder.atoms,
         };
-        debug_assert_eq!(index.text.as_ref(), document.text());
+        // NOOK: `document.text()` 有公式的原文（複製用），位置這份沒有
+        debug_assert_eq!(
+            index.text.as_ref(),
+            (document.blocks.iter())
+                .map(|block| block.placed_text())
+                .collect::<String>()
+        );
         index
     }
 

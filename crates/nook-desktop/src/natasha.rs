@@ -1518,6 +1518,11 @@ impl Root {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn natasha_hears(&mut self, on: bool) {
+        self.natasha.hearing = on;
+    }
+
     /// 正在聽寫：這時不送別的
     pub(crate) fn natasha_hearing(&self) -> bool {
         self.natasha.hearing
@@ -1909,7 +1914,7 @@ impl Root {
         }
         let mut o = self.natasha.outbox.pop_front().expect("剛看過");
         if let Some(i) = o.along.ink.as_ref().filter(|_| got.is_ok()) {
-            self.ink_told(With::Natasha, i, true, cx);
+            self.ink_told(i, true, cx);
         }
         let n = &mut self.natasha;
         n.sending = false;
@@ -1941,7 +1946,7 @@ impl Root {
                     n.asked = None;
                 }
                 for i in &inks {
-                    self.ink_told(With::Natasha, i, false, cx);
+                    self.ink_told(i, false, cx);
                 }
                 if lost {
                     self.ink_lost(With::Natasha, cx);
@@ -4022,6 +4027,25 @@ impl SayBar<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// 念到有公式的那句：公式不佔位置，標的還是那幾個字
+    #[gpui_kit::test]
+    fn formulas_take_no_place(cx: &mut gpui_kit::TestAppContext) {
+        let body = "# 濃度 $n$ 高\n\n公式是 $n_i$，從 300 K 升到 400 K。\n\n- 甲 $B$ 乙\n\n| 欄 |\n|---|\n| $k$ 值 |\n\n最後一句";
+        let answer = Answer::new(body, false);
+        assert_eq!(answer.maths.len(), 4);
+        let md = answer.md.clone();
+        let state = cx.new(|cx| TextViewState::markdown(&md, cx));
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            let text = s.rendered_text();
+            for said in ["從 300 K 升到 400 K", "乙", "值", "最後一句"] {
+                let at = body.find(said).unwrap();
+                let at = text.range_for_source(answer.at(at..at + said.len()));
+                assert_eq!(&text.as_str()[at.unwrap()], said);
+            }
+        });
+    }
+
     impl Root {
         pub(crate) fn queue_board_questions(&mut self, ink: PendingInk, cx: &mut Context<Self>) {
             let full = ink.frozen.pack().unwrap().png;

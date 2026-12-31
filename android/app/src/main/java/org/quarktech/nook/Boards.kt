@@ -38,8 +38,11 @@ internal class Boards(private val act: NookActivity) {
         refresh()
     }
 
+    /** 開始聽寫、聽寫完了：那句會帶著講完那一刻的板子，這時再送一次就重複了 */
+    fun hears(k: String) { seats[k]?.let { tint(k, it) } }
+
     /** 他寫了還沒送過的、也沒說不帶，而且看得到：不用打字也送得出去 */
-    fun fresh(k: String) = act.signedIn && pad(k)?.isShown == true && PadCore.state(k).let { it and PadCore.FRESH != 0 && it and PadCore.OFF == 0 }
+    fun fresh(k: String) = act.signedIn && !act.hearing(k) && pad(k)?.isShown == true && PadCore.state(k).let { it and PadCore.FRESH != 0 && it and PadCore.OFF == 0 }
 
     /** 她寫了（`hers`）、送出了：板子和鈕重畫 */
     fun refresh(hers: Boolean = false) { if (hers) fresh += open; for ((k, s) in seats) { pad(k)?.refresh(hers); tint(k, s) } }
@@ -194,10 +197,10 @@ internal class Boards(private val act: NookActivity) {
         val ink = state and PadCore.INK != 0
         s.row?.let {
             val off = state and PadCore.OFF != 0; val new = state and PadCore.FRESH != 0
-            it.words.text = if (!ink) "公式、圖用寫的，寫好按右下" else if (off) "下一句不帶板子" else if (new) "打字、用講的也會帶著" else "送過了，再寫就能再送"
+            it.words.text = if (!ink) "公式、圖用寫的，寫好按右下" else if (off) "下一句不帶板子" else if (new) "打字、用講的也會帶著" else "送過了，再問還會帶著"
             it.off.text = if (off) "改成要帶" else "不帶"
             it.off.visibility = if (ink) android.view.View.VISIBLE else android.view.View.GONE
-            val go = new && !off
+            val go = new && !off && !act.hearing(k)
             it.go.isEnabled = go; it.go.alpha = if (go) 1f else .4f
         }
         act.padInk(k)

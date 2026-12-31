@@ -411,12 +411,14 @@ impl Root {
                         r.natasha.pictures.remove(&id);
                     }
                 }
+                let ink = ink.filter(PendingInk::live);
+                if let Some(i) = &ink {
+                    r.ink_told(i, got.is_ok(), cx);
+                }
                 let Some(s) = r.classroom.seat.as_mut().filter(|s| s.tutor == tutor) else {
                     return;
                 };
-                let ink = ink.filter(PendingInk::live);
                 let went = went.filter(|_| ink.is_some());
-                let (ok, asked) = (got.is_ok(), ink.clone());
                 match got {
                     Ok((id, err)) => {
                         s.hand.sent(&key, id, q, err);
@@ -453,9 +455,6 @@ impl Root {
                             r.ink_went(With::Teacher, rev, picture, cx);
                         }
                     }
-                }
-                if let Some(i) = asked {
-                    r.ink_told(With::Teacher, &i, ok, cx);
                 }
                 r.hand_go(cx);
                 r.hand_tick(cx);

@@ -1562,7 +1562,7 @@ pub(super) fn para(s: &str) -> gpui_kit::Div {
     div()
         .text_size(tx(13.))
         .line_height(tx(21.))
-        .child(s.to_owned())
+        .child(crate::said::said(s))
 }
 
 /// 說明卡裡有小標的一段

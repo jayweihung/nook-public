@@ -543,6 +543,9 @@ public final class NativeNook {
     /** 她的回答切成幾塊（不連網，UI 執行緒可叫）：{"blocks":[{"text","spans":[[開始,結束,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]} */
     public static native String natashaRich(String md, int from, int to, String sources, boolean live);
 
+    /** 一段課文（不是 markdown）：寫成 $…$ 的公式標成 "m"，格式同 natashaRich 的一塊 {"text","spans"} */
+    public static native String said(String s);
+
     /** 一條公式：前 4 個 byte 是基線以下幾像素（big-endian），後面是 PNG；排不出來是 null */
     public static native byte[] formulaPng(String tex, boolean own, float em, int color);
     public static native String spot(String url);

@@ -60,7 +60,7 @@ pub(super) fn para(s: &str) -> Div {
     div()
         .text_size(tx(14.))
         .line_height(tx(22.))
-        .child(s.to_owned())
+        .child(crate::said::said(s))
 }
 
 fn muted(s: impl Into<SharedString>, t: &Tokens) -> Div {
@@ -628,7 +628,10 @@ impl Root {
                 .children(l.terms.iter().map(|x| {
                     (div().flex().flex_wrap().gap_x(px(8.)).text_size(tx(14.)))
                         .child(div().font_weight(FontWeight::MEDIUM).child(x.term.clone()))
-                        .child(div().text_color(rgb(t.muted)).child(x.one.clone()))
+                        .child(
+                            (div().min_w_0().text_color(rgb(t.muted)))
+                                .child(crate::said::said(&x.one)),
+                        )
                 }))
         });
         let real = l.real.as_ref().map(|x| self.map_real(x, t, cx));
@@ -882,14 +885,18 @@ impl Root {
 
     /// 真的工具：一張表，下面寫出處
     fn map_real(&self, x: &nook_core::llm::map::Real, t: &Tokens, cx: &mut Context<Self>) -> Div {
-        let row = |cells: Vec<String>, head: bool| {
-            (div().flex().gap(px(12.)).py(px(6.)))
-                .border_b_1()
-                .border_color(rgb(t.line))
-                .text_size(tx(13.))
-                .when(head, |d| d.text_color(rgb(t.muted)))
-                .children(cells.into_iter().map(|c| div().flex_1().min_w_0().child(c)))
-        };
+        // 每列每格一個 id：兩格一樣的字不共用同一份選取
+        let row =
+            |i: usize, cells: Vec<String>, head: bool| {
+                (div().id(("llm-real", i)).flex().gap(px(12.)).py(px(6.)))
+                    .border_b_1()
+                    .border_color(rgb(t.line))
+                    .text_size(tx(13.))
+                    .when(head, |d| d.text_color(rgb(t.muted)))
+                    .children(cells.into_iter().enumerate().map(|(i, c)| {
+                        (div().id(i).flex_1().min_w_0()).child(crate::said::said(&c))
+                    }))
+            };
         let link = x.link().map(|u| {
             let shown = u.clone();
             (div().id("llm-real-src"))
@@ -902,9 +909,12 @@ impl Root {
         });
         (div().flex().flex_col().gap(px(8.)))
             .children((!x.title.is_empty()).then(|| para(&x.title)))
-            .children((!x.cols.is_empty()).then(|| row(x.cols.clone(), true)))
-            .children(x.rows.iter().map(|r| row(r.clone(), false)))
-            .children((!x.note.is_empty()).then(|| muted(x.note.clone(), t)))
+            .children((!x.cols.is_empty()).then(|| row(0, x.cols.clone(), true)))
+            .children((x.rows.iter().enumerate()).map(|(i, r)| row(i + 1, r.clone(), false)))
+            .children((!x.note.is_empty()).then(|| {
+                (div().text_size(tx(13.)).text_color(rgb(t.muted)))
+                    .child(crate::said::said(&x.note))
+            }))
             .children(link)
     }
 }

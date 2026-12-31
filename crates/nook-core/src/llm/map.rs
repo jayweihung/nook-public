@@ -192,7 +192,8 @@ pub struct Next {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Again {
     pub lab: String,
-    #[serde(default, deserialize_with = "text")]
+    /// 只放得下一行，公式換成一般字
+    #[serde(default, deserialize_with = "flat")]
     pub q: String,
     #[serde(default, deserialize_with = "text")]
     pub lesson: String,
@@ -513,7 +514,12 @@ impl Build {
 
     /// 每行式子切成一段一段的（字、是不是下標）
     pub fn formula(&self) -> Vec<Vec<(String, bool)>> {
-        self.lines("formula").into_iter().map(subs).collect()
+        let line = |s| match crate::math::bits(s) {
+            // 寫成 `$…$` 的整行排成公式，底線是 LaTeX 的下標
+            Some(_) => vec![(s.to_owned(), false)],
+            None => subs(s),
+        };
+        self.lines("formula").into_iter().map(line).collect()
     }
 
     fn lines(&self, k: &str) -> Vec<&str> {
@@ -574,6 +580,10 @@ fn plain(v: &Value) -> String {
 
 fn text<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
     Ok(plain(&Value::deserialize(d)?))
+}
+
+fn flat<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    text(d).map(|s| crate::math::flat(&s))
 }
 
 /// 是不是：寫了不是 true 就當不是（ready 沒寫才算準備好，見 [`yes`]）
@@ -1592,7 +1602,7 @@ mod tests {
     const UNSEEN: [&str; 2] = ["one", "runs"];
 
     /// 後端送的每一欄都要有人收：45 課的說明、目標、誤會送了好幾天，App 沒收也沒人知道（#1500）。
-    /// 這裡是正式站真的一課有的欄位；`tools/llmlive.sh` 拿正式站每一課的欄位跟這份比
+    /// 這裡是正式站真的一課有的欄位；出版前檢查會另外拿正式站每一課的欄位跟這份比（工具不在這個 repo）
     #[test]
     fn 課的每一欄都收了() {
         let v = json!({

@@ -331,7 +331,7 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
                         background = GradientDrawable().apply { cornerRadius = act.dp(4).toFloat(); setStroke(act.dp(1), act.col(R.color.muted)) }
                     }
                     addView(mark, LinearLayout.LayoutParams(act.dp(18), act.dp(18)).apply { topMargin = act.dp(2); marginEnd = act.dp(10) })
-                    addView(act.text(t.optString("say"), 15f, act.col(if (now in 0 until n) R.color.muted else R.color.fg)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    addView(act.said(t.optString("say"), 15f, act.col(if (now in 0 until n) R.color.muted else R.color.fg)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 })
             }
         }

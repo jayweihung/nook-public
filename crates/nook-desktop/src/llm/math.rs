@@ -395,7 +395,7 @@ fn formula_line(runs: Vec<(String, bool)>) -> Div {
         .text_size(tx(14.))
         .line_height(tx(22.)))
     .children(runs.into_iter().map(|(s, sub)| {
-        let d = div().child(s);
+        let d = div().min_w_0().child(crate::said::said(&s));
         if sub {
             d.text_size(tx(10.)).relative().top(px(4.))
         } else {

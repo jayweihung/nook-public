@@ -467,6 +467,8 @@ impl SelectionStyles {
 #[derive(Clone, Copy)]
 enum BlockTextKind {
     All,
+    /// NOOK: 同 `All`，但公式（圖）不佔字：位置都照這份算
+    Placed,
     Selected,
     /// Like `Selected`, but reconstructs Markdown source for the selection
     /// instead of the rendered plain text.
@@ -527,6 +529,11 @@ impl BlockNode {
 
     pub(super) fn text(&self) -> String {
         self.text_by_kind(BlockTextKind::All)
+    }
+
+    /// NOOK: 見 [`BlockTextKind::Placed`]
+    pub(super) fn placed_text(&self) -> String {
+        self.text_by_kind(BlockTextKind::Placed)
     }
 
     /// The selected text within this block, in `format`.
@@ -633,6 +640,7 @@ impl BlockNode {
             BlockNode::Paragraph(paragraph) => {
                 let block_text = match kind {
                     BlockTextKind::All => paragraph.whole_text(),
+                    BlockTextKind::Placed => paragraph.text(),
                     BlockTextKind::Selected => paragraph.selected_text(),
                     BlockTextKind::SelectedSource => paragraph.selected_source(),
                 };
@@ -646,6 +654,7 @@ impl BlockNode {
             } => {
                 let block_text = match kind {
                     BlockTextKind::All => children.whole_text(),
+                    BlockTextKind::Placed => children.text(),
                     BlockTextKind::Selected => children.selected_text(),
                     BlockTextKind::SelectedSource => children.selected_source(),
                 };
@@ -713,7 +722,7 @@ impl BlockNode {
                     let mut block_text = String::new();
                     // NOOK: 只有公式的格子自己沒有選取，夾在選到的格子中間或接在同一列後面才補上
                     let mut selected = match kind {
-                        BlockTextKind::All => vec![],
+                        BlockTextKind::All | BlockTextKind::Placed => vec![],
                         _ => with_formulas(
                             (table.children.iter().enumerate())
                                 .flat_map(|(ix, row)| row.children.iter().map(move |c| (ix, c)))
@@ -732,6 +741,7 @@ impl BlockNode {
                         for cell in row.children.iter() {
                             match kind {
                                 BlockTextKind::All => row_texts.push(cell.children.whole_text()),
+                                BlockTextKind::Placed => row_texts.push(cell.children.text()),
                                 // Source is handled above; only Selected reaches
                                 // here. A cell with nothing selected adds nothing,
                                 // so a selection in one cell copies only its text.
@@ -752,7 +762,7 @@ impl BlockNode {
             }
             BlockNode::CodeBlock(code_block) => {
                 let block_text = match kind {
-                    BlockTextKind::All => code_block.text(),
+                    BlockTextKind::All | BlockTextKind::Placed => code_block.text(),
                     BlockTextKind::Selected => code_block.selected_text(),
                     BlockTextKind::SelectedSource => code_block.selected_source(),
                 };
@@ -762,7 +772,7 @@ impl BlockNode {
                 }
             }
             BlockNode::Custom { node, state } => {
-                if matches!(kind, BlockTextKind::All) || state.is_selected() {
+                if matches!(kind, BlockTextKind::All | BlockTextKind::Placed) || state.is_selected() {
                     let content = match kind {
                         BlockTextKind::SelectedSource => Cow::Owned(node.to_markdown()),
                         _ => Cow::Borrowed(node.as_text()),

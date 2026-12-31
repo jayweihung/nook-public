@@ -178,7 +178,8 @@ internal class Lesson(private val act: NookActivity) {
     private var handMic: TextView? = null
     @Volatile private var rec: Recorder? = null
     private var recCancel = false
-    private var hearing = false
+    internal var hearing = false
+        private set(v) { val was = field; field = v; if (was != v) act.boards.hears(padKey) }
     /** 第幾次聽寫：聽寫中再按一下就取消，晚到的結果不理 */
     private var hears = 0
 

@@ -170,9 +170,18 @@ impl Root {
         self.ink_pending(w, b.carry.freeze(&b.pad, crate::hand::now_ms())?)
     }
 
+    /// 正在聽寫的那句會帶著講完那一刻的板子：這時再送一次就重複了
+    fn ink_hearing(&self, w: With) -> bool {
+        match w {
+            With::Natasha => self.natasha_hearing(),
+            With::Teacher => (self.classroom.seat.as_ref()).is_some_and(|s| s.hand_hearing),
+        }
+    }
+
     /// 板子上有他寫了還沒送的、也沒說不帶：不用打字也送得出去
     pub(crate) fn ink_fresh(&self, w: With, cx: &App) -> bool {
         self.ink_visible(w)
+            && !self.ink_hearing(w)
             && self.ink_side(w).is_some_and(|s| {
                 let b = s.board.read(cx);
                 !b.carry.off() && b.carry.fresh(&b.pad)
@@ -255,10 +264,10 @@ impl Root {
         }
     }
 
-    /// 帶著板子的那句送到了（`ok`）；沒送成就放開，讓他再按
-    pub(crate) fn ink_told(&self, w: With, ink: &PendingInk, ok: bool, cx: &mut Context<Self>) {
-        let side = self.ink_key(w).and_then(|k| self.ink.boards.get(&k));
-        if let Some(s) = side.filter(|s| ink.belongs_to(s)) {
+    /// 帶著板子的那句送到了（`ok`）；沒送成就放開，讓他再按。等的時候換了老師，也是原來那塊
+    pub(crate) fn ink_told(&self, ink: &PendingInk, ok: bool, cx: &mut Context<Self>) {
+        let side = self.ink.boards.values().find(|s| ink.belongs_to(s));
+        if let Some(s) = side {
             s.board.update(cx, |b, _| match ok {
                 true => b.carry.told(&ink.frozen),
                 false => b.carry.untold(&ink.frozen),
@@ -516,15 +525,12 @@ impl Root {
         let b = side.board.read(cx);
         let (blank, off) = (b.pad.is_empty(), b.carry.off());
         let fresh = b.carry.fresh(&b.pad);
-        let busy = match w {
-            With::Natasha => self.natasha_hearing(),
-            With::Teacher => (self.classroom.seat.as_ref()).is_some_and(|s| s.hand_hearing),
-        };
+        let busy = self.ink_hearing(w);
         let words = match (blank, off, fresh) {
             (true, ..) => "公式、圖用寫的，寫好按右邊",
             (_, true, _) => "下一句不帶板子",
             (.., true) => "打字、用講的也會帶著",
-            _ => "送過了，再寫就能再送",
+            _ => "送過了，再問還會帶著",
         };
         let sync = (self.ink.sync.as_ref())
             .filter(|(k, _, _)| Some(k) == self.ink_key(w).as_ref())
@@ -1117,6 +1123,11 @@ mod tests {
         cx.run_until_parked();
         let fresh = r.read_with(cx, |r, cx| r.ink_fresh(With::Natasha, cx));
         assert!(fresh, "沒送成（沒連線）：放開，讓他再按");
+        r.update(cx, |r, _| r.natasha_hears(true));
+        press(cx);
+        r.update(cx, |r, _| r.natasha_hears(false));
+        let fresh = r.read_with(cx, |r, cx| r.ink_fresh(With::Natasha, cx));
+        assert!(fresh, "聽寫中按了不送：那句已經帶著這塊");
         r.update(cx, |r, _| r.drop_account());
         assert_eq!(press(cx), [], "登出了");
     }
@@ -1158,6 +1169,30 @@ mod tests {
         assert_eq!(press(cx), one, "還在傳");
         cx.run_until_parked();
         assert!(r.read_with(cx, |r, cx| r.ink_fresh(w, cx)), "沒送成：放開");
+        let hears = |on, cx: &mut gpui_kit::VisualTestContext| {
+            r.update(cx, |r, _| {
+                r.classroom.seat.as_mut().unwrap().hand_hearing = on
+            })
+        };
+        hears(true, cx);
+        press(cx);
+        hears(false, cx);
+        let fresh = r.read_with(cx, |r, cx| r.ink_fresh(w, cx));
+        assert!(fresh, "聽寫中按了不送：那句已經帶著這塊");
+        // 還在傳就換到別位老師，又沒送成：回來那塊照樣放開
+        press(cx);
+        assert!(r.read_with(cx, |r, cx| !r.ink_fresh(w, cx)), "還在傳");
+        let math = r.update(cx, |r, _| {
+            let mut other = crate::lesson::Seat::default();
+            other.tutor = "ai".into();
+            r.classroom.seat.replace(other)
+        });
+        cx.run_until_parked();
+        r.update(cx, |r, _| r.classroom.seat = math);
+        assert!(
+            r.read_with(cx, |r, cx| r.ink_fresh(w, cx)),
+            "換了老師也放開"
+        );
     }
 
     /// 放大的那塊跟著原本的規則收：欄收起、登出、換到別人那裡都不留在左邊

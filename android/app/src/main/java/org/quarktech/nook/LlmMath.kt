@@ -34,7 +34,7 @@ internal class LlmMath(private val act: NookActivity) {
 
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
-    private fun text(s: String, size: Float, c: Int, bold: Boolean = false) = act.text(s, size, c, bold)
+    private fun text(s: String, size: Float, c: Int, bold: Boolean = false) = act.said(s, size, c, bold)
     private fun objs(a: JSONArray?) = (0 until (a?.length() ?: 0)).map { a!!.getJSONObject(it) }
     private fun strs(a: JSONArray?) = (0 until (a?.length() ?: 0)).map { a!!.optString(it) }
     private fun stack() = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }
@@ -66,7 +66,7 @@ internal class LlmMath(private val act: NookActivity) {
         for (i in 0 until runs.length()) {
             val r = runs.getJSONArray(i)
             val at = length
-            append(r.getString(0))
+            append(act.said(r.getString(0)))
             if (r.getBoolean(1)) { setSpan(SubscriptSpan(), at, length, 0); setSpan(RelativeSizeSpan(.7f), at, length, 0) }
         }
     }

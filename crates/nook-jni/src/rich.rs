@@ -3,7 +3,7 @@
 
 use markdown::{mdast::Node, to_mdast, ParseOptions};
 use nook_core::lesson::{runs, RunKind};
-use nook_core::math::{Answer, Math, MATH_URL};
+use nook_core::math::{bits, Answer, Bit, Math, MATH_URL};
 use nook_core::spot::{opens, Source};
 use serde_json::{json, Value};
 
@@ -42,6 +42,22 @@ pub(crate) fn script(text: &str) -> Value {
             RunKind::Text => {}
             RunKind::Sub => run.spans.push(json!([a, run.len, "sub"])),
             RunKind::Sup => run.spans.push(json!([a, run.len, "sup"])),
+        }
+    }
+    run.json()
+}
+
+/// 課文（不是 markdown，#1498）：`$…$` 標成 "m"，同回答裡的公式
+pub(crate) fn said(text: &str) -> Value {
+    let mut run = Run::default();
+    for b in bits(text).unwrap_or_else(|| vec![Bit::Text(text.into())]) {
+        match b {
+            Bit::Text(t) => run.push(&t),
+            Bit::Tex(tex) => {
+                let a = run.len;
+                run.push(&format!("${tex}$"));
+                run.spans.push(json!([a, run.len, "m", 0, tex]));
+            }
         }
     }
     run.json()
@@ -372,9 +388,27 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaRich<'l>(
     })
 }
 
+/// 一段課文（[`said`]）：`{"text","spans"}`
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_said<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    s: JString<'l>,
+) -> jstring {
+    call(env, |env| Ok(text(said(&string(env, &s)?))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lesson_line_marks_formulas_where_the_words_are() {
+        let v = said("電洞 $n_i^2$ 個");
+        assert_eq!(v["text"], "電洞 $n_i^2$ 個");
+        assert_eq!(v["spans"], json!([[3, 10, "m", 0, "n_i^2"]]));
+        assert_eq!(said("a_1 * b"), json!({"text": "a_1 * b", "spans": []}));
+    }
 
     #[test]
     fn first_code_bracket_is_visible() {

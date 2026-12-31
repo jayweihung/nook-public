@@ -106,9 +106,15 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
 
     /** 一塊字（rich.rs 的 {"text","spans"}）；上課的黑板字也用這個。said：正在講的那句要不要標 */
     fun line(x: JSONObject, size: Float, c: Int = col(R.color.fg), said: Boolean = true): TextView {
+        val s = spanned(x, said)
+        val low = s.getSpans(0, s.length, Script::class.java).any { it.low }
+        val link = s.getSpans(0, s.length, Link::class.java).isNotEmpty()
+        return plain(s, size, c).apply { if (low) setPadding(0, 0, 0, dp(5)) /* 最後一行的下標不被切掉 */; if (link) { movementMethod = LinkMovementMethod.getInstance(); setLinkTextColor(col(R.color.accent)) } }
+    }
+
+    /** 同 [line]，只套字型，放進哪個 TextView 由呼叫的決定 */
+    fun spanned(x: JSONObject, said: Boolean = true): SpannableStringBuilder {
         val spans = x.optJSONArray("spans") ?: JSONArray()
-        var link = false
-        var low = false
         val s = SpannableStringBuilder(x.optString("text"))
         for (i in 0 until spans.length()) {
             val p = spans.getJSONArray(i)
@@ -119,8 +125,8 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
                 "s" -> listOf(StrikethroughSpan())
                 "c" -> listOf(TypefaceSpan("monospace"), BackgroundColorSpan(col(R.color.line)), RelativeSizeSpan(.92f))
                 "q" -> listOf(ForegroundColorSpan(col(R.color.muted)))
-                "a" -> if (live) listOf(ForegroundColorSpan(col(R.color.accent))) else { link = true; listOf(Link(p.optString(3))) }
-                "sub" -> { low = true; listOf(Script(.3f)) }
+                "a" -> if (live) listOf(ForegroundColorSpan(col(R.color.accent))) else listOf(Link(p.optString(3)))
+                "sub" -> listOf(Script(.3f))
                 "sup" -> listOf(Script(-.32f))
                 "m" -> listOf(Formula(p.optString(4), p.optInt(3) == 1, room))
                 // 老師正在講的這句（#762）：強調色字＋淡底，同影音逐字稿正在念的那句
@@ -131,7 +137,7 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
             }
             on.forEach { s.setSpan(it, p.getInt(0), p.getInt(1), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
         }
-        return plain(s, size, c).apply { if (low) setPadding(0, 0, 0, dp(5)) /* 最後一行的下標不被切掉 */; if (link) { movementMethod = LinkMovementMethod.getInstance(); setLinkTextColor(col(R.color.accent)) } }
+        return s
     }
 
     /** 正在念的字：強調色＋淡底 */
@@ -140,8 +146,20 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
         override fun updateDrawState(p: TextPaint) { p.color = c; p.bgColor = wash }
     }
 
+    companion object {
+        /** 放進窄的地方（表格的一格）：知道多寬以後，太寬的公式縮到放得下 */
+        fun fit(v: TextView) = v.addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
+            val w = r - l - v.paddingLeft - v.paddingRight
+            val s = v.text as? Spanned ?: return@addOnLayoutChangeListener
+            val on = s.getSpans(0, s.length, Formula::class.java).filter { it.room != w }
+            if (w <= 0 || on.isEmpty()) return@addOnLayoutChangeListener
+            on.forEach { it.room = w }
+            v.post { v.text = v.text }
+        }
+    }
+
     /** 一條數學公式：底下的字還是 `$原文$`（複製、唸給螢幕報讀用），畫面上換成排好的圖、對齊基線。排不出來就照原文寫 */
-    internal class Formula(private val tex: String, private val own: Boolean, private val room: Int) : ReplacementSpan() {
+    internal class Formula(private val tex: String, private val own: Boolean, internal var room: Int) : ReplacementSpan() {
         private class Pic(val map: Bitmap, val down: Int)
 
         private fun pic(p: Paint): Pic? {
@@ -188,6 +206,7 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
 
     /** 上下標：縮成 .68、移本文字級的幾成（同 nook_core::lesson 的 SCRIPT_SCALE、SUB_DROP、SUP_RISE） */
     private class Script(private val down: Float) : MetricAffectingSpan() {
+        val low get() = down > 0
         override fun updateMeasureState(p: TextPaint) { p.baselineShift += (p.textSize * down).toInt(); p.textSize *= .68f }
         override fun updateDrawState(p: TextPaint) = updateMeasureState(p)
     }

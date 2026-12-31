@@ -93,7 +93,7 @@ internal class Journey(
     private fun day() = LocalDate.now(ZoneId.of("Asia/Taipei"))
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
-    private fun text(s: String, size: Float, c: Int, bold: Boolean = false) = act.text(s, size, c, bold)
+    private fun text(s: String, size: Float, c: Int, bold: Boolean = false) = act.said(s, size, c, bold)
     private fun str(o: JSONObject, k: String) = if (o.isNull(k)) null else o.optString(k).takeIf { it.isNotEmpty() }
     private fun objs(a: JSONArray?) = (0 until (a?.length() ?: 0)).map { a!!.getJSONObject(it) }
 

@@ -225,6 +225,77 @@ impl Answer {
     }
 }
 
+/// 課文（不是 markdown）的一段
+#[derive(Debug, Clone, PartialEq)]
+pub enum Bit {
+    Text(String),
+    /// `$…$` 裡面的 LaTeX
+    Tex(String),
+}
+
+/// 課文切成字和公式（#1498）；沒有公式是 None，照一般字畫
+pub fn bits(s: &str) -> Option<Vec<Bit>> {
+    let all = find(s);
+    if all.is_empty() {
+        return None;
+    }
+    let (mut out, mut at) = (Vec::new(), 0);
+    for f in all {
+        if at < f.start {
+            out.push(Bit::Text(s[at..f.start].into()));
+        }
+        out.push(Bit::Tex(clean(&s[f.start + f.fence..f.end - f.fence])));
+        at = f.end;
+    }
+    if at < s.len() {
+        out.push(Bit::Text(s[at..].into()));
+    }
+    Some(out)
+}
+
+/// 給電腦版：課文換成 markdown，公式是 `nook-math:N`。字裡的 markdown 記號都跳脫，畫出來跟原本一樣
+pub fn plain(s: &str) -> Option<(String, Vec<Math>)> {
+    let mut maths = Maths::default();
+    let mut md = String::new();
+    for b in bits(s.trim_end())? {
+        match b {
+            Bit::Tex(tex) => match maths.draw(&tex, false) {
+                Some(n) => _ = write!(md, "![{}]({MATH_URL}{n})", alt(&tex)),
+                None => literal(&mut md, &format!("${tex}$")),
+            },
+            Bit::Text(t) => literal(&mut md, &t),
+        }
+    }
+    Some((md, maths.list))
+}
+
+/// 標點都跳脫（CommonMark：ASCII 標點前面加 `\\` 就是那個字），換行照留。
+/// 行首的空白換成不斷行的：四格會變成程式碼，少一點的會被吃掉
+fn literal(out: &mut String, s: &str) {
+    for c in s.chars() {
+        let head = out.trim_end_matches('\u{a0}');
+        let head = head.is_empty() || head.ends_with('\n');
+        match c {
+            '\n' => out.push_str("\\\n"),
+            ' ' if head => out.push('\u{a0}'),
+            '\t' if head => out.push_str("\u{a0}\u{a0}\u{a0}\u{a0}"),
+            c if c.is_ascii_punctuation() => out.extend(['\\', c]),
+            c => out.push(c),
+        }
+    }
+}
+
+/// 只放得下一行字的地方（今天再考的那排）：公式換成一般字，換不了的寫「…」
+pub fn flat(s: &str) -> String {
+    let Some(all) = bits(s) else { return s.into() };
+    all.into_iter()
+        .map(|b| match b {
+            Bit::Text(t) => t,
+            Bit::Tex(t) => unicode(&t).unwrap_or_else(|| "…".into()),
+        })
+        .collect()
+}
+
 /// 圖的替代文字：LaTeX 原文（給 Natasha 看、念給人聽）。`|` 在表格裡會斷開格子，換成同義的指令
 fn alt(tex: &str) -> String {
     let s = tex.replace("\\|", "\\Vert ").replace('|', "\\vert ");
@@ -1127,6 +1198,46 @@ mod tests {
     fn swap(md: &str) -> (String, Vec<Math>) {
         let mut m = Maths::default();
         (m.replace(md), m.list)
+    }
+
+    #[test]
+    fn a_lesson_line_keeps_its_words_and_typesets_the_formulas() {
+        let s = "厚度 $\\propto\\sqrt{\\phi+V_R}$，*不是* 1. 清單 # 100 $20";
+        let (md, maths) = plain(s).unwrap();
+        assert_eq!(maths.len(), 1);
+        assert!(
+            md.starts_with("厚度 ![") && md.contains("(nook-math:0)"),
+            "{md}"
+        );
+        // 公式以外照原樣：記號都跳脫了
+        assert!(md.ends_with("，\\*不是\\* 1\\. 清單 \\# 100 \\$20"), "{md}");
+        // 行首的空白不變成程式碼、也不被吃掉；結尾的換行不多出一個「\\」
+        for (s, want) in [
+            (
+                "    四格 $x$",
+                "\u{a0}\u{a0}\u{a0}\u{a0}四格 ![x](nook-math:0)",
+            ),
+            (
+                "\t$x$ 結尾\n",
+                "\u{a0}\u{a0}\u{a0}\u{a0}![x](nook-math:0) 結尾",
+            ),
+            ("$x$\n  兩格", "![x](nook-math:0)\\\n\u{a0}\u{a0}兩格"),
+        ] {
+            assert_eq!(plain(s).unwrap().0, want);
+        }
+        // 沒有公式的照一般字，錢號、系統任務不算
+        for s in [
+            "一般的字",
+            "一顆 $20，兩顆 $40",
+            "用 $display 印，$finish 停",
+        ] {
+            assert_eq!(bits(s), None, "{s}");
+            assert_eq!(flat(s), s);
+        }
+        // 排不出來的留原文
+        let (md, maths) = plain(r"看 $\nosuch{x}$").unwrap();
+        assert!(maths.is_empty() && md.contains("nosuch"), "{md}");
+        assert_eq!(flat(r"摻了 $10^{17}$ 個，$\frac{1}{2}$"), "摻了 10¹⁷ 個，…");
     }
 
     #[test]

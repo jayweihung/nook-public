@@ -700,7 +700,7 @@ impl Root {
                         (div().flex_none().w(px(16.)).text_color(rgb(t.muted)))
                             .child(char::from(b'A' + (i as u8 % 26)).to_string()),
                     )
-                    .child(div().flex_1().min_w_0().child(o.clone()))
+                    .child(div().flex_1().min_w_0().child(crate::said::said(o)))
                     .children(mark.map(|(i, c)| Icon::new(i).size(px(16.)).text_color(rgb(c))))
             })
             .collect::<Vec<_>>();
@@ -782,7 +782,7 @@ impl Root {
                     .text_size(tx(15.))
                     .line_height(tx(23.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(l.q.clone()),
+                    .child(crate::said::said(&l.q)),
             )
             .children((!l.code.is_empty()).then(|| code(&l.code, t, cx)))
             .child(

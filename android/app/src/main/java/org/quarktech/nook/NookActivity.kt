@@ -358,6 +358,9 @@ class NookActivity : Activity() {
     @Volatile private var natLate: Pair<Int, Long>? = null
     @Volatile private var natAsking = false
     private var natHearing = false
+        set(v) { val was = field; field = v; if (was != v) boards.hears("") }
+    /** 這塊板的對象（空的是 Natasha）正在聽寫他剛講的 */
+    internal fun hearing(k: String) = if (k.isEmpty()) natHearing else teacher.hearing
     /** 第幾次聽寫：聽寫中再按一下就取消，晚到的結果不理 */
     private var natHears = 0
     private var natSeq = 0
@@ -1194,6 +1197,9 @@ class NookActivity : Activity() {
         if (bold) typeface = SEMI
         addOnAttachStateChangeListener(pick)
     }
+    /** 課文：寫成 `$…$` 的排成公式，其他同 [text] */
+    internal fun said(s: String, size: Float, c: Int, bold: Boolean = false) = text("", size, c, bold).apply { text = said(s); if ('$' in s) Rich.fit(this) }
+    internal fun said(s: String): CharSequence = if ('$' in s) Rich(this).spanned(JSONObject(NativeNook.said(s))) else s
     /** 每個地方的字都能複製 */
     internal val pick = Pick(this)
     override fun onActionModeStarted(mode: ActionMode) { super.onActionModeStarted(mode); pick.on = true }

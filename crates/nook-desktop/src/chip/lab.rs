@@ -82,7 +82,7 @@ pub(crate) fn tasks_view(all: impl Iterator<Item = (String, bool)>, t: &Tokens) 
                     (div().size(px(14.)).rounded(px(3.)).border_1()).border_color(rgb(t.muted))
                 })),
         )
-        .child(div().flex_1().min_w_0().child(say))
+        .child(div().flex_1().min_w_0().child(crate::said::said(&say)))
     }))
 }
 
