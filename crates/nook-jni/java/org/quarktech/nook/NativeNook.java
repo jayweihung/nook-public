@@ -289,10 +289,11 @@ public final class NativeNook {
      *  回的同 lessonView（hand、handIn 欄位），多了這次要念的 handSay、handFirst、handFeels、handSpots、handAsk；{"error","login"} */
     public static native String lessonHand();
     /** 問老師一句（不連網，接著叫 lessonHand 送）：回的同 lessonView，多了 cut（打斷了哪一題，拿去叫 lessonInterrupt；沒有是 null）；
-     *  沒字、沒板書是 null。over：老師在念（reading）、已經寫出字的就打斷，不是就排在後面照順序答 */
-    public static native String lessonAsk(String question, boolean spoken, boolean over, boolean reading, long ink);
-    /** 換他說（不連網）：老師寫到一半的停在那裡，回的同 lessonAsk */
-    public static native String lessonCut();
+     *  沒字、沒板書是 null。老師念到、寫到一半就打斷，還沒開口的跟這句一起答。
+     *  on、end：正在念第 on 題的第 end 個 byte；沒在念 on 是 -1，end 是寫到一半的看到哪（開著念稿是 0） */
+    public static native String lessonAsk(String question, boolean spoken, long on, int end, long ink);
+    /** 換他說（不連網）：老師寫到一半的停在那裡，還沒開口的先不動；參數和回的同 lessonAsk */
+    public static native String lessonCut(long on, int end);
     /** 課為了一句問話停著時一直問（不連網）：held 課本來在講、為了問話才停；told 答完也念完了；quiet 沒人說話、人還在教室。
      *  回 0 還不用、1 正在數那幾秒、2 現在自己接著講（只回一次）。now 是只會往前的毫秒 */
     public static native int lessonGoOn(long now, boolean held, boolean told, boolean quiet);
@@ -551,8 +552,9 @@ public final class NativeNook {
     public static native String natashaStarters(String topic);
     /** 這一頁（natHere 那份）歸哪一串對話，不連網：{"topic":鍵|null,"label"}（#870） */
     public static native String natashaTopic(String here);
-    /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補；pictures 是 natashaSendPicture 給的 id，spoken 為用講的，ink 是待送板子編號。回 {"job","inkId"}，沒帶板子時 inkId 為 null */
-    public static native String natashaSay(String text, String here, long[] pictures, boolean spoken, long ink);
+    /** 說一句；here 是 {"screen":"library|reader|media|wiki|trend|natasha","media":{"id","ms"},"wiki","selection":Wiki 講解的那段,"tab","report","video":在看影片,"notes":帶整份字幕,"visible"}，書和影片由 Rust 補；pictures 是 natashaSendPicture 給的 id，spoken 為用講的，ink 是待送板子編號。回 {"job","inkId"}，沒帶板子時 inkId 為 null。
+     *  follow 是 {"merge":她還沒開口的那句一起回,"cut":{"job":被打斷的那輪,"text":他在聽的那份字,"end":聽到第幾個 byte}} */
+    public static native String natashaSay(String text, String here, long[] pictures, boolean spoken, long ink, String follow);
     /** 上傳要附的一張（PNG 或 JPEG，已經縮小、重新編過）：{"id"} 或 {"error"} */
     public static native String natashaSendPicture(byte[] image);
     /** 登出、重新連結先清板停傳，保留連線到 signOut 結束。 */

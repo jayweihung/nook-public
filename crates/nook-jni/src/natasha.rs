@@ -15,7 +15,8 @@ use nook_core::ear::Ear;
 use nook_core::handoff::{Card, Press, DO, NO};
 use nook_core::lesson::Figure;
 use nook_core::natasha::{
-    self, BookAt, HearAt, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt, WikiAt,
+    self, BookAt, Cut, Follow, HearAt, How, Line, Live, MediaAt, MoodAt, Seeing, Speech, TrendAt,
+    WikiAt,
 };
 use nook_core::reader::At;
 use nook_core::slot::{self, Slot};
@@ -49,13 +50,15 @@ fn card<T>(topic: &str, f: impl FnOnce(&mut Card) -> T) -> T {
 }
 
 /// 那一串的卡：`{"view":[`nook_core::handoff::View`]|null,"do","no","again":幾毫秒後再問|null,"go":有一下要送}`。
-/// op：空的只看；flip（id 是哪一樣）、more、read、back；make、no 是他按了（id 是畫面上那份的 seen），
+/// op：空的只看；flip（id 是哪一樣）、more、read、back、to（開關名單）、give（id 是哪一格）；make、no 是他按了（id 是畫面上那份的 seen），
 /// go 是 true 就叫 [`card_send`]
 pub fn card_do(topic: &str, op: &str, id: &str) -> Value {
     card(topic, |c| {
         match op {
             "flip" => c.flip(id),
             "more" => c.show_all(),
+            "to" => c.choose(),
+            "give" => c.give(id),
             "read" => c.read(true),
             "back" => c.read(false),
             _ => {}
@@ -235,11 +238,30 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_boardSync<'l>(
 
 /// 切句和念到一半的都丟掉
 fn hush() {
-    // 拿著切句的鎖到最後：正在等進度的那條（[`live`]）回來看得到已經是新的一輪，不把舊的那則接進來
+    let _sp = next_round();
+    tts_stop();
+}
+
+/// 換一輪（送出新的一句、停下來）：切句重來。拿著切句的鎖加：上一輪還在等進度、等收尾的那條回來看得到已經換了，
+/// 不把舊的那則接進來。不然同樣的字會算念過了，新的那則只出字不出聲（#1474）
+fn next_round() -> MutexGuard<'static, Option<Speech>> {
     let mut sp = speech();
     *sp = None;
     TTS_ROUND.fetch_add(1, Ordering::SeqCst);
-    tts_stop();
+    sp
+}
+
+/// 第 `round` 輪新寫完、可以念的句子；已經換一輪了就沒有。done：寫完了，切句收起來
+fn say_in(round: u64, text: &str, moods: &[MoodAt], done: bool) -> Value {
+    let mut sp = speech();
+    if TTS_ROUND.load(Ordering::SeqCst) != round {
+        return json!([]);
+    }
+    let say = said_json(sp.get_or_insert_with(Speech::default), text, moods, done);
+    if done {
+        *sp = None;
+    }
+    say
 }
 
 /// 這句不念了：在等聲音的馬上放開，後端卡住也不擋下一句
@@ -323,15 +345,6 @@ fn lines(chat: &[Line]) -> Value {
 
 /// 新寫完的句子（`done` 時連最後沒句號的）：`[[句子, 原文從哪, 到哪, 語氣|null]]`，位置是 byte，
 /// Kotlin 原樣交給 natashaRich 標出正在念的那句（#917），語氣念到那句時交給人物（#1043）
-fn feed(text: &str, moods: &[MoodAt], done: bool) -> Value {
-    said_json(
-        speech().get_or_insert_with(Speech::default),
-        text,
-        moods,
-        done,
-    )
-}
-
 fn said_json(sp: &mut Speech, text: &str, moods: &[MoodAt], done: bool) -> Value {
     sp.feed_at(text, done)
         .into_iter()
@@ -579,15 +592,36 @@ pub fn around(topic: &str, id: i64) -> Value {
     }
 }
 
+/// 這句怎麼接上一輪（#1474）：`{"merge":她還沒開口的那句一起回,"cut":{"job":被打斷的那輪,"text":他在聽的那份字,"end":聽到第幾個 byte}}`；
+/// 收起來的那輪沒有 text（一個字都還沒聽到）
+fn follow_of(v: &Value) -> Follow {
+    let c = &v["cut"];
+    Follow {
+        merge: v["merge"] == true,
+        cut: c["job"].as_i64().map(|job| {
+            let end = c["end"].as_u64().unwrap_or(0) as usize;
+            Cut::at(job, c["text"].as_str().unwrap_or(""), end)
+        }),
+    }
+}
+
 /// 說一句：`{"job":…|null}`（null：她現在排不進去，下次醒來才回）。pictures 是 [`send_picture`] 拿到的 id；
-/// spoken：用講的、等著聽，她先回一句短的。ink 是待送的手寫板編號，沒帶是 0。
-pub fn say(text: &str, here: &str, pictures: &[i64], spoken: bool, ink: i64) -> Value {
+/// spoken：用講的、等著聽，她先回一句短的。ink 是待送的手寫板編號，沒帶是 0。follow 見 [`follow_of`]。
+pub fn say(
+    text: &str,
+    here: &str,
+    pictures: &[i64],
+    spoken: bool,
+    ink: i64,
+    follow: &str,
+) -> Value {
     let text = text.trim();
     if text.is_empty() {
         return fail("沒有字");
     }
     let here: Value = serde_json::from_str(here).unwrap_or(Value::Null);
-    *speech() = None;
+    drop(next_round());
+    let follow = follow_of(&serde_json::from_str(follow).unwrap_or(Value::Null));
     let seen = seeing(&here);
     // 選的字只跟著下一句送一次（審查 1d2dd8c）
     if let Some(b) = open().as_mut() {
@@ -595,7 +629,7 @@ pub fn say(text: &str, here: &str, pictures: &[i64], spoken: bool, ink: i64) -> 
     }
     let sent = api().and_then(|a| {
         let current = upload_ink(&a, ink)?;
-        let said = a.say(text, seen, pictures, spoken, &current)?;
+        let said = a.say(text, seen, pictures, How { spoken, follow }, &current)?;
         Ok(json!({"job":said.job, "inkId":current().map(|(id,_)| id)}))
     });
     match sent {
@@ -652,6 +686,7 @@ fn live_view(l: &Live, say: Value) -> Value {
         "doing": doing,
         "held": held,
         "writing": l.writing(),
+        "merged": l.merged(),
         "partial": l.partial,
         "mood": l.moods.last().and_then(|m| m.mood.as_deref()),
         "looking": l.looking(),
@@ -660,6 +695,7 @@ fn live_view(l: &Live, say: Value) -> Value {
     })
 }
 
+/// merged：這輪被收起來，跟他後面那句一起回了，改跟對話串裡那一輪。
 /// 寫到哪：`{"writing","partial","mood","looking","doing","held","rev","next","figure":先交的圖（欄位同對話串那則）|null,"say":[新寫完、可以念的句子（[`feed`]）]}`；
 /// 帶上次的 rev 問，後端等到有新的才回，next 毫秒後再問；writing 是 false 就叫 finish 收尾（最後幾個字等 finish 拿存好的那則再念）
 pub fn live(job: i64, rev: Option<&str>) -> Value {
@@ -667,14 +703,7 @@ pub fn live(job: i64, rev: Option<&str>) -> Value {
     let asked = Instant::now();
     match api().and_then(|a| Ok((a.live(job, rev)?, a))) {
         Ok((l, a)) => {
-            let mut sp = speech();
-            let say = if TTS_ROUND.load(Ordering::SeqCst) == round {
-                let sp = sp.get_or_insert_with(Speech::default);
-                said_json(sp, &l.partial, &l.moods, false)
-            } else {
-                json!([])
-            };
-            drop(sp);
+            let say = say_in(round, &l.partial, &l.moods, false);
             let mut v = live_view(&l, say);
             v["ink"] = json!(l.board.as_ref().is_some_and(common_pad_jni::wrote));
             keep(&a, l.figure.iter());
@@ -688,6 +717,7 @@ pub fn live(job: i64, rev: Option<&str>) -> Value {
 
 /// 收尾：拿問的那一串（`topic`，換了頁也是它）存好的對話，她最後那則沒念完的也交出來：`{"lines","say","reply","note"?}`；reply：這輪回的那段（字接著長要用）；note：她這輪沒寫出字
 pub fn finish(job: i64, topic: &str) -> Value {
+    let round = TTS_ROUND.load(Ordering::SeqCst);
     let api = match api() {
         Ok(a) => a,
         Err(e) => return api_err(e),
@@ -701,9 +731,8 @@ pub fn finish(job: i64, topic: &str) -> Value {
         Ok(c) => {
             card(topic, |k| k.take(c.draft, turn));
             let last = natasha::last_said(&c.chat).filter(|l| l.hers());
-            let say =
-                last.map_or_else(|| feed(&tail, &[], true), |l| feed(&l.body, &l.moods, true));
-            *speech() = None;
+            let (text, moods) = last.map_or((tail.as_str(), &[][..]), |l| (&l.body, &l.moods));
+            let say = say_in(round, text, moods, true);
             let note = natasha::no_reply(&c.chat, &tail).then_some(natasha::NO_REPLY);
             let reply = last.map_or("", |l| l.body.as_str());
             let ink = (last.and_then(|l| l.board.as_ref())).is_some_and(common_pad_jni::wrote);
@@ -985,12 +1014,14 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_natashaSay<'l>(
     pictures: JLongArray<'l>,
     spoken: jboolean,
     ink: jlong,
+    follow: JString<'l>,
 ) -> jstring {
     call(env, |env| {
         let (t, here) = (string(env, &t)?, string(env, &here)?);
+        let follow = string(env, &follow)?;
         let mut ids = vec![0; env.get_array_length(&pictures)? as usize];
         env.get_long_array_region(&pictures, 0, &mut ids)?;
-        Ok(text(say(&t, &here, &ids, spoken != 0, ink)))
+        Ok(text(say(&t, &here, &ids, spoken != 0, ink, &follow)))
     })
 }
 
@@ -1542,6 +1573,23 @@ mod tests {
         assert_eq!(got, [8, 3]);
     }
 
+    /// 他又說了一句：上一輪晚到的進度、收尾都不算念過，新的那則寫一樣的字照樣從頭念（#1474）
+    #[test]
+    fn 接著說的那句_上一輪晚到的不算念過() {
+        let _g = crate::test_global();
+        let now = || TTS_ROUND.load(Ordering::SeqCst);
+        let n = |v: Value| v.as_array().unwrap().len();
+        let text = "大火讓鍋面瞬間很燙。青菜還脆。";
+        let old = now();
+        say("第二句", "{}", &[], true, 0, r#"{"merge":true}"#); // 沒登入也一樣換一輪
+        assert_eq!(n(say_in(old, text, &[], false)), 0);
+        let new = now();
+        assert_eq!(n(say_in(new, text, &[], false)), 2);
+        assert_eq!(n(say_in(old, text, &[], true)), 0, "舊的收尾也不能清掉新的");
+        assert_eq!(n(say_in(new, text, &[], true)), 0, "念過的不再念一次");
+        forget();
+    }
+
     /// 念到一半登出：手上那句的聲音也丟掉，換人登入不會接著念
     #[test]
     fn 登出_念到一半的不再出聲() {
@@ -1923,9 +1971,27 @@ mod tests {
             json!({"screen":"reader","book":{"id":7,"cfi":"epubcfi(/6/4)","selection":"選的字"}})
         );
         // 送出一句後選字就清掉（沒登入也一樣）
-        say("這段在講什麼", r#"{"screen":"reader"}"#, &[], false, 0);
+        say(
+            "這段在講什麼",
+            r#"{"screen":"reader"}"#,
+            &[],
+            false,
+            0,
+            "{}",
+        );
         assert_eq!(open().as_ref().unwrap().selection, None);
         *open() = None;
+    }
+
+    /// 插話帶他聽到第幾個字（照字數，不照 byte）；收起來的那輪一個字都沒聽到；沒帶就是新的一句
+    #[test]
+    fn 插話帶聽到哪() {
+        let f = |v| follow_of(&v);
+        let cut = |job, heard| Some(Cut { job, heard });
+        assert_eq!(f(json!({})), Follow::default());
+        let v = f(json!({"merge":true,"cut":{"job":7,"text":"先看 RC 電路。再看","end":19}}));
+        assert_eq!((v.merge, v.cut), (true, cut(7, 9)));
+        assert_eq!(f(json!({"merge":true,"cut":{"job":8}})).cut, cut(8, 0));
     }
 
     /// 一段一段聽：講完回 2，切出來的只有講話那段；下一句重來

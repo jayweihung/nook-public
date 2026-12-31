@@ -5,7 +5,7 @@
 //! 座標是 CSS 像素，原點在表左上角；大小照 Tailwind 的值換算，字放在格子正中間。
 //! 每月報酬、相關係數由後端算好給（網站的月報酬是前端自己從權益曲線算的）。
 //! shortcut: 相關係數表下面那排圖例（-1／0／+1 三個色塊）沒畫，App 自己放；欄太多超出寬度時由 App 橫向捲
-use crate::helpers::color::readable;
+use crate::helpers::color::{page, readable};
 use crate::helpers::js::{number_to_string, to_fixed};
 use crate::render::text::make_font;
 use crate::render::{PathOp, Prim, TextAlign, TextBaseline};
@@ -42,15 +42,6 @@ pub struct CellGrid {
     pub row_font: String,
     pub row_color: String,
     pub label_pad: f64,
-}
-
-/// 格子後面的頁面底色（網站 --background）
-fn page(dark: bool) -> [f64; 3] {
-    if dark {
-        [9.0, 9.0, 11.0]
-    } else {
-        [255.0; 3]
-    }
 }
 
 impl CellGrid {

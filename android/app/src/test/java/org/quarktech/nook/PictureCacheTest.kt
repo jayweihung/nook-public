@@ -29,7 +29,7 @@ class PictureCacheTest {
         cache.track("", 4)
         cache.track("tutor:math", 5)
         val photos = arrayListOf<Pictures.Shot>()
-        val retry = NookActivity.Unsent(-11, "保留這句", "wiki", Pictures.Along(photos, 4))
+        val retry = NookActivity.Unsent(-11, "保留這句", "wiki", Pictures.Along(photos, 4), "沒送出：斷線")
         val teacher = cache.pending(5)!!
         cache.loaded(teacher, "老師的板子")
         cache.revoke("tutor:math")

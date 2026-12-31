@@ -650,6 +650,55 @@ pub struct Said {
     pub job: Option<i64>,
 }
 
+/// 他接著上一句又說了一句（#1474）：後端照這個決定一起回還是停掉，Natasha 和老師同一份。只送編號和數字，不送字
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Follow {
+    /// 上一句她還沒寫出字：收回來跟這句一起回一次，以這句為準
+    pub merge: bool,
+    /// 上一則念到一半被他打斷
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cut: Option<Cut>,
+}
+
+/// 哪一則、他聽到第幾個字（原文的 Unicode 字元數，跟後端同一種算法）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Cut {
+    pub job: i64,
+    pub heard: usize,
+}
+
+impl Cut {
+    /// `text` 念到第 `end` 個 byte
+    pub fn at(job: i64, text: &str, end: usize) -> Self {
+        let heard = text.get(..end).unwrap_or(text).chars().count();
+        Self { job, heard }
+    }
+}
+
+/// 這句怎麼說的
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct How {
+    /// 用講的、等著聽回答：先回一句短的
+    pub spoken: bool,
+    pub follow: Follow,
+}
+
+impl From<bool> for How {
+    fn from(spoken: bool) -> Self {
+        Self {
+            spoken,
+            ..Self::default()
+        }
+    }
+}
+
+impl Follow {
+    /// 沒什麼要說的就不帶
+    pub(crate) fn some(self) -> Option<Self> {
+        (self != Self::default()).then_some(self)
+    }
+}
+
 /// `live/{job}` 和 `finish` 的回應
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Live {
@@ -733,6 +782,20 @@ impl Live {
     pub fn writing(&self) -> bool {
         matches!(self.status.as_str(), "pending" | "running")
     }
+
+    /// 併到他後來說的那句一起回了（別台說的）：這一輪不會有字，不用收尾，去拿那一句的
+    pub fn merged(&self) -> bool {
+        self.status == "merged"
+    }
+}
+
+/// 聽到的字，和聽語調像不像講完了（0 還沒、1 講完；日韓英才有，#1476）
+pub type Heard = (String, Option<f32>);
+
+/// 後端給的分數：0 到 1 的數字才收，別的（字串、true、超出範圍）當沒有
+fn turn(v: &serde_json::Value) -> Option<f32> {
+    let n = v.as_f64().filter(|n| (0.0..=1.0).contains(n))?;
+    Some(n as f32)
 }
 
 impl Client {
@@ -772,22 +835,21 @@ impl Client {
         Ok(c.chat)
     }
 
-    /// 說一句；她還在回上一句的話後端先打斷那句。`pictures` 是附的圖（[`Client::send_picture`] 給的 id），
+    /// 說一句；她還在回上一句的話怎麼辦看 [`Follow`]。`pictures` 是附的圖（[`Client::send_picture`] 給的 id），
     /// 每次送出前重新確認板子還在，板圖放最後；
-    /// `spoken`：用講的、等著聽回答，她會先回一句短的
     pub fn say(
         &self,
         text: &str,
         seeing: Seeing,
         pictures: &[i64],
-        spoken: bool,
+        how: impl Into<How>,
         board: impl Fn() -> Option<(i64, serde_json::Value)>,
     ) -> Result<Said> {
         let text = text.trim();
         if text.is_empty() || text.chars().count() > SAY_MAX {
             return Err(ApiError::Parse(format!("一句要 1–{SAY_MAX} 字")));
         }
-        let seeing = seeing.fit();
+        let (seeing, how) = (seeing.fit(), how.into());
         let topic = seeing.topic();
         // 回應掉了會自己再送：後端看到同一個 key 回第一次那份，不會多一句、也不打斷正在回的
         let key = uuid::Uuid::new_v4().to_string();
@@ -796,8 +858,11 @@ impl Client {
             if let Some(t) = &topic {
                 body["topic"] = serde_json::json!(t);
             }
-            if spoken {
+            if how.spoken {
                 body["spoken"] = true.into();
+            }
+            if let Some(f) = how.follow.some() {
+                body["follow"] = serde_json::json!(f);
             }
             if let Some((id, data)) = board() {
                 body["context"]["board"] = data;
@@ -840,12 +905,12 @@ impl Client {
     /// 聽寫：16kHz 單聲道 WAV（[`wav`] 包好的）。聽寫沒開回 503，`detail.message` 是給他看的那句
     /// （`Refused(503, 那句)`）；字是空的才是沒說話
     pub fn listen(&self, wav: &[u8], at: &HearAt) -> Result<String> {
-        self.listen_in(wav, at, LISTEN_WAIT)
+        Ok(self.listen_in(wav, at, LISTEN_WAIT)?.0)
     }
 
-    /// 一直聊的一句：等短一點；前面還有兩句在聽（429 busy）是 `None`，等一下只重送最新那句。
+    /// 一直聊的一句：字和語調分數（[`Heard::turn`]）；等短一點；前面還有兩句在聽（429 busy）是 `None`，等一下只重送最新那句。
     /// 429 沒寫原因的是一分鐘講太多句，照錯誤算
-    pub fn listen_live(&self, wav: &[u8], at: &HearAt) -> Result<Option<String>> {
+    pub fn listen_live(&self, wav: &[u8], at: &HearAt) -> Result<Option<Heard>> {
         match self.listen_in(wav, at, LIVE_WAIT) {
             Err(ApiError::Refused(429, _)) => Ok(None),
             r => r.map(Some),
@@ -853,7 +918,7 @@ impl Client {
     }
 
     /// 還不收 `at` 那幾個欄位的後端回 400：不帶再送一次，收了就記住，之後都不帶
-    fn listen_in(&self, wav: &[u8], at: &HearAt, wait: Duration) -> Result<String> {
+    fn listen_in(&self, wav: &[u8], at: &HearAt, wait: Duration) -> Result<Heard> {
         let from = Instant::now();
         let at = match self.hear_plain.load(Ordering::Relaxed) {
             true => vec![],
@@ -873,7 +938,7 @@ impl Client {
     }
 
     /// 沒回應（掉在路上）就換新連線再送一次，兩次加起來最多 `wait`；聽寫兩次沒關係
-    fn listen_with(&self, wav: &[u8], at: &[(&str, String)], wait: Duration) -> Result<String> {
+    fn listen_with(&self, wav: &[u8], at: &[(&str, String)], wait: Duration) -> Result<Heard> {
         let from = Instant::now();
         match self.listen_once(self.agent(), wav, at, wait * 2 / 5) {
             Err(ApiError::Network(_)) => {
@@ -890,7 +955,7 @@ impl Client {
         wav: &[u8],
         at: &[(&str, String)],
         wait: Duration,
-    ) -> Result<String> {
+    ) -> Result<Heard> {
         if wav.len() > LISTEN_MAX {
             return Err(ApiError::TooLarge(LISTEN_MAX as u64));
         }
@@ -914,10 +979,6 @@ impl Client {
             .timeout_global(Some(wait))
             .build()
             .send(&body[..])?;
-        #[derive(Deserialize)]
-        struct Heard {
-            text: String,
-        }
         let mut resp = resp;
         if resp.status().as_u16() == 429 {
             let v = resp.body_mut().read_json::<serde_json::Value>();
@@ -937,8 +998,9 @@ impl Client {
                 ApiError::Refused(503, why.to_owned())
             });
         }
-        let h: Heard = check(resp)?.body_mut().read_json()?;
-        Ok(h.text)
+        let v: serde_json::Value = check(resp)?.body_mut().read_json()?;
+        let text = v["text"].as_str().ok_or(ApiError::Http(502))?.to_owned();
+        Ok((text, turn(&v["turn"])))
     }
 
     /// 念一句（≤200 字）：回 (取樣率, 一路讀進來的 s16le 單聲道)。念稿沒醒會等它醒（最多 40 秒）
@@ -1096,6 +1158,18 @@ fn no_voice(mut resp: Response<Body>) -> Result<Response<Body>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 語調分數只收零到一的數字() {
+        let j = |s: &str| turn(&serde_json::from_str(s).unwrap());
+        assert_eq!(
+            (j("0.25"), j("1"), j("0")),
+            (Some(0.25), Some(1.0), Some(0.0))
+        );
+        for odd in ["2", "-1", "\"0.9\"", "true", "null", "[0.5]"] {
+            assert_eq!(j(odd), None, "{odd}");
+        }
+    }
 
     #[test]
     fn 邊寫邊送的圖_沒有這欄和null都是沒圖() {
@@ -1774,6 +1848,34 @@ mod tests {
         assert_eq!(h.join().unwrap().len(), 1);
     }
 
+    /// #1474：接著說的那句帶編號和數字，不帶字；沒有上一句就跟以前一樣
+    #[test]
+    fn 插話帶他聽到第幾個字() {
+        use crate::api::tests::{client, reply, serve_many};
+        assert_eq!(Cut::at(7, "先說🙂。再說", 13).heard, 4, "照字算，不是 byte");
+        assert_eq!(Cut::at(7, "先說", 99).heard, 2);
+        let ok = || reply("200 OK", "", br#"{"id":5,"job":2}"#);
+        let (base, h) = serve_many(vec![ok(), ok(), ok()]);
+        let c = client(&base);
+        let how = How {
+            spoken: true,
+            follow: Follow {
+                merge: true,
+                cut: Some(Cut { job: 7, heard: 4 }),
+            },
+        };
+        c.say("二", Seeing::default(), &[], how, || None).unwrap();
+        let now = crate::seat::Now::default();
+        (c.ask_tutor("math", "k", &now, "問", how, || None)).unwrap();
+        c.say("一", Seeing::default(), &[], true, || None).unwrap();
+        let got: Vec<serde_json::Value> = (h.join().unwrap().iter())
+            .map(|r| serde_json::from_str(&r[r.find("\r\n{").unwrap()..]).unwrap())
+            .collect();
+        let want = serde_json::json!({"merge": true, "cut": {"job": 7, "heard": 4}});
+        assert_eq!((&got[0]["follow"], &got[1]["follow"]), (&want, &want));
+        assert!(got[2].get("follow").is_none());
+    }
+
     #[test]
     fn 書的id不到1就不帶() {
         let s = Seeing {
@@ -1867,7 +1969,10 @@ mod tests {
             Err(ApiError::Http(400))
         ));
         assert_eq!(
-            c.listen_live(b"RIFF", &wiki("latch")).unwrap().as_deref(),
+            c.listen_live(b"RIFF", &wiki("latch"))
+                .unwrap()
+                .map(|h| h.0)
+                .as_deref(),
             Some("latch")
         );
         assert_eq!(c.listen(b"RIFF", &wiki("latch")).unwrap(), "latch");

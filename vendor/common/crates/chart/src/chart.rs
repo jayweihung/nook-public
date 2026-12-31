@@ -979,6 +979,8 @@ pub struct Chart {
     pane_pills: Vec<AxisPill>,
     /// `set_pane_pill_column`
     pane_pill_column: f64,
+    /// 右緣基準固定是時間軸最後一點（`set_base_at_last_time`）
+    base_at_last_time: bool,
     markers: Vec<SeriesMarker>,
     drawings: Vec<Drawing>,
     volume_profile: Option<VolumeProfile>,
@@ -990,6 +992,7 @@ pub struct Chart {
     vp_left: bool,
     vp_width_ratio: Option<f64>,
     vp_dim_outside: bool,
+    vp_delta: bool,
     vp_reserve: bool,
     /// 右邊讓給量價分布的寬（K 棒畫到它左邊為止）；多窗格時副圖跟主圖一樣，由 stack 填
     pub(crate) right_reserve: Option<f64>,
@@ -1062,6 +1065,7 @@ impl Chart {
             left_axis_pills: Vec::new(),
             pane_pills: Vec::new(),
             pane_pill_column: 0.0,
+            base_at_last_time: false,
             markers: Vec::new(),
             drawings: Vec::new(),
             volume_profile: None,
@@ -1073,6 +1077,7 @@ impl Chart {
             vp_left: false,
             vp_width_ratio: None,
             vp_dim_outside: false,
+            vp_delta: false,
             vp_reserve: false,
             right_reserve: None,
             watermark: (String::new(), String::new()),
@@ -1258,7 +1263,7 @@ impl Chart {
 
     /// 量價分布在右邊、而且要讓位時，它佔的寬；不然 0
     pub(crate) fn vp_reserve_width(&self) -> f64 {
-        if self.vp_reserve && !self.vp_left && self.volume_profile.is_some() {
+        if self.vp_reserve && !self.vp_left && self.shown_volume_profile().is_some() {
             volume_profile::histogram_width_with(
                 self.width - self.left_axis_width,
                 self.pane_width,
@@ -2089,6 +2094,13 @@ impl Chart {
         self.refresh_base();
     }
 
+    /// 右緣基準改用時間軸最後一點，不管最後幾天有沒有值。多張圖共用同一條日期軸時用：
+    /// 資料慢幾天的那張也捲得到同一天（不然貼齊右緣會停在自己最後一個有值的點）。預設關
+    pub fn set_base_at_last_time(&mut self, on: bool) {
+        self.base_at_last_time = on;
+        self.refresh_base();
+    }
+
     /// 基準索引＝各數列最後一個有值的時間點的最大值（DataLayer._getBaseIndex），沒有值就不動
     fn refresh_base(&mut self) {
         let n = self.n_points();
@@ -2102,6 +2114,9 @@ impl Chart {
             if let Some(i) = vals[..vals.len().min(n)].iter().rposition(|v| v.is_some()) {
                 base = Some(base.map_or(i as i64, |b| b.max(i as i64)));
             }
+        }
+        if self.base_at_last_time {
+            base = n.checked_sub(1).map(|i| i as i64);
         }
         if base.is_some() {
             self.time_scale.set_base(base);
@@ -2230,10 +2245,16 @@ impl Chart {
         }
     }
 
+    /// 畫得出來的量價分布：開了買賣差、手上卻是日 K 估算（不分買賣）的不算
+    fn shown_volume_profile(&self) -> Option<&VolumeProfile> {
+        (self.volume_profile.as_ref())
+            .filter(|vp| !(self.vp_delta && vp.mode == VpMode::DailyApprox))
+    }
+
     /// 靠右的量價分布長條區（左, 右, 上, 下）：交易線的框讓開，不蓋住掛單那個價位的量
     fn volume_profile_box(&self) -> Option<(f64, f64, f64, f64)> {
         let (vp, fv) = (
-            self.volume_profile.as_ref()?,
+            self.shown_volume_profile()?,
             self.price_scale.first_value()?,
         );
         if self.vp_left || self.price_scale.is_empty() {
@@ -2286,6 +2307,11 @@ impl Chart {
     /// 價值區（`set_value_area` 給的 VAH～VAL）外面的長條畫淡；預設 false＝網站原樣。沒給價值區時沒作用
     pub fn set_volume_profile_dim_outside(&mut self, dim: bool) {
         self.vp_dim_outside = dim;
+    }
+
+    /// 量價分布改畫每個價位的外盤減內盤（`VpStyle::delta`）；預設 false。日 K 估算那種開著就什麼都不畫
+    pub fn set_volume_profile_delta(&mut self, on: bool) {
+        self.vp_delta = on;
     }
 
     /// 時間點的直線＋字（見 `TimeMark`）；空的清掉
@@ -3614,6 +3640,7 @@ impl Chart {
                         .as_ref()
                         .filter(|_| self.vp_dim_outside)
                         .map(|va| (va.high, va.low)),
+                    delta: self.vp_delta,
                 },
             );
         }
@@ -4986,7 +5013,8 @@ impl Chart {
             self.measurer.as_ref(),
         );
         let half = axis_pills::PILL_H / 2.0;
-        let start = self.pane_width - axis_pills::RIGHT_INSET;
+        // K 棒讓位給量價分布時，膠囊也靠到長條區左邊，不蓋住長條
+        let start = self.pane_width - self.vp_reserve_width() - axis_pills::RIGHT_INSET;
         let farthest = start.min(self.pane_width / 2.0 + w);
         let cost = |right: f64| {
             let r = [right - w, p.y - half, right, p.y + half];

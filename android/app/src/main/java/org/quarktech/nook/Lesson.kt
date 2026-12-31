@@ -623,22 +623,30 @@ internal class Lesson(private val act: NookActivity) {
     }
 
     /** 他打的、說的一句，回有沒有收下。「等一下」「繼續」只管停和接著講；其他的問出去就開始一直聊（by 同 Natasha 的 natTell） */
-    internal fun say(q: String, spoken: Boolean, over: Boolean, by: String = "type", board: Long = act.boards.freeze(padKey)): Boolean {
+    internal fun say(q: String, spoken: Boolean, by: String = "type", board: Long = act.boards.freeze(padKey)): Boolean {
         if (NativeNook.holdOnly(q)) { holdOn(); return true }
         if (NativeNook.goOnOnly(q) && goOn()) return true
         if (q.isBlank() || j?.has("hand") != true) return false
         val ink = act.boards.still(padKey, board)
         var ok = false
-        if (act.teacherChatting && spoken) ok = ask(q, spoken, over, ink) // 聊天裡講的一句
-        else act.chatAsk(true, by) { ok = ask(q, spoken || by == "say" && act.teacherChatting, over, ink) }
+        if (act.teacherChatting && spoken) ok = ask(q, spoken, ink) // 聊天裡講的一句
+        else act.chatAsk(true, by) { ok = ask(q, spoken || by == "say" && act.teacherChatting, ink) }
         if (ok) act.boards.asked(padKey) // 再送一次的不算：他剛按的「這句不帶」是下一句的
         return ok
     }
 
-    /** 換他說：課和回答都停下來，寫到一半的叫後端停 */
+    /** 他聽到哪：正在念第幾題的第幾個 byte；沒在念是 -1 和寫到一半的看到哪（開著念稿就是還沒聽到）。要在 [hush] 之前拿 */
+    private fun heardAt(): Pair<Long, Int> {
+        val now = voice?.now ?: 0
+        val (id, from, to) = spots.getOrNull(if (now > 0) now - 1 else answerAt)?.takeIf { answering } ?: return -1L to if (voiced) 0 else Int.MAX_VALUE
+        return id to if (now > 0) to else from
+    }
+
+    /** 換他說：課和回答都停下來，寫到一半的叫後端停；還沒開口的先不動，他真的問了才跟那句一起答 */
     internal fun cutIn() {
+        val (on, end) = heardAt()
         yieldLesson(); hush(); answerMark()
-        NativeNook.lessonCut()?.let { cutOff(JSONObject(it)) }
+        NativeNook.lessonCut(on, end)?.let { cutOff(JSONObject(it)) }
         answerFill()
     }
 
@@ -742,8 +750,7 @@ internal class Lesson(private val act: NookActivity) {
                     v.optBoolean("login") -> act.signOut("登入過期了，請重新登入")
                     v.has("error") -> tell(v.optString("error"))
                     at != drawnAt -> tell(MOVED)
-                    // 按下說話時該打斷的已經打斷了：老師還在想上一題就排在後面
-                    else -> v.optString("text").let { if (!say(it, act.look.getBoolean("voice"), false, "say", ink)) unsaid(it) }
+                    else -> v.optString("text").let { if (!say(it, act.look.getBoolean("voice"), "say", ink)) unsaid(it) }
                 }
             }
         }
@@ -785,16 +792,17 @@ internal class Lesson(private val act: NookActivity) {
         return true
     }
 
-    /** 問老師一題（[say] 和再送一次），回有沒有收下。over：老師在念、已經寫出字的就打斷；不是就排在後面照順序答 */
-    private fun ask(q: String, spoken: Boolean = false, over: Boolean = true, ink: Long = 0): Boolean {
+    /** 問老師一題（[say] 和再送一次），回有沒有收下。老師念到、寫到一半就停下來答這句，還沒開口就跟上一句一起答（#1474） */
+    private fun ask(q: String, spoken: Boolean = false, ink: Long = 0): Boolean {
         if (q.isBlank() || j?.has("hand") != true) return false
         act.talkTo(true)
         if (act.teacherChatting) yieldLesson() // 一直聊時課先停；沒在聊的等答案寫好、要念了才停
-        val fresh = over || !asking
-        val v = NativeNook.lessonAsk(q, spoken, over, answering, ink)?.let(::JSONObject) ?: return false
+        val (on, end) = heardAt()
+        val v = NativeNook.lessonAsk(q, spoken, on, end, ink)?.let(::JSONObject) ?: return false
         quiet(handTick)
-        // 問新的：上一題的答案不念了；排在後面的那種，上一題照樣念完
-        if (fresh) { if (answering) hush(); answerOn = false; answer.clear(); spots.clear(); answerMark(); handPlugged = act.audio.plugged() }
+        // 上一題的答案不念了
+        if (answering) hush()
+        answerOn = false; answer.clear(); spots.clear(); answerMark(); handPlugged = act.audio.plugged()
         wait = false; hushed = false; handNote = null
         voice?.takeIf { !held }?.pause(false)
         cutOff(v)
@@ -808,7 +816,7 @@ internal class Lesson(private val act: NookActivity) {
     private fun askTyped() {
         val box = handQ ?: return
         val q = box.text.toString()
-        if (q.isBlank() || !say(q, false, true)) return
+        if (q.isBlank() || !say(q, false)) return
         box.setText("")
         act.getSystemService(android.view.inputmethod.InputMethodManager::class.java).hideSoftInputFromWindow(box.windowToken, 0) // 鍵盤會蓋住回答
     }
@@ -917,7 +925,7 @@ internal class Lesson(private val act: NookActivity) {
         // 內螢幕就排在輸入框上面（老師旁邊）
         val at = handMore?.also { it.removeAllViews() } ?: b
         if (more.isNotEmpty()) at.addView(act.sideRow(more.map { q ->
-            act.soft(q) { say(q, false, true, "button") } // 同 Natasha 那些按鈕：問出去就開始一直聊，板子也帶
+            act.soft(q) { say(q, false, "button") } // 同 Natasha 那些按鈕：問出去就開始一直聊，板子也帶
         }, 0, 8))
         answerMark(); handAim()
     }

@@ -532,7 +532,7 @@ mod tests {
         write(&r, w, 10., cx);
         let temp = r.update(cx, |r, cx| {
             let ink = r.ink_now(w, cx).unwrap();
-            assert!(r.hand_send("原題".into(), false, false, None, Some(ink), cx));
+            assert!(r.hand_send("原題".into(), false, None, Some(ink), cx));
             r.classroom
                 .seat
                 .as_ref()
@@ -631,7 +631,7 @@ mod tests {
                 match w {
                     With::Natasha => r.ask_with_ink("這步怎麼來".into(), ink, cx),
                     With::Teacher => {
-                        assert!(r.hand_send("這步怎麼來".into(), false, false, None, Some(ink), cx))
+                        assert!(r.hand_send("這步怎麼來".into(), false, None, Some(ink), cx))
                     }
                 }
                 // 板子換一個持有人，原本那個交給假後端放掉
@@ -738,7 +738,7 @@ mod tests {
                 assert!(!r.natasha.pictures.contains_key(&old));
                 let s = r.classroom.seat.as_mut().unwrap();
                 s.hand.asking = true;
-                assert!(r.hand_send("排隊".into(), false, false, None, Some(teacher.clone()), cx));
+                assert!(r.hand_send("排隊".into(), false, None, Some(teacher.clone()), cx));
                 r.classroom.seat.as_mut().unwrap().hand_retry =
                     Some(("重試".into(), Some(teacher.clone())));
                 if w == With::Teacher {

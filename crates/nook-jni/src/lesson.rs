@@ -280,17 +280,16 @@ pub(crate) fn forget_pending_ink(tutor: Option<&str>) {
 const INK_GONE: &str = "手寫板的圖沒了，這句沒帶到；打開手寫板再問一次就會帶";
 
 /// 問老師一句（不連網，馬上看得到自己問的；接著叫 [`hand`] 送）：回 [`view`]，沒字、沒板書是 None。
-/// `over`：老師在念（`reading`）、已經寫出字的就打斷，`cut` 是要跟後端說打斷的那題（[`interrupt`]）；
-/// 還沒開口的不算打斷，這句排在後面照順序答（同桌面 hand_send）。`ink`：帶著哪一份手寫板，沒帶是 0
-pub fn ask(raw: &str, spoken: bool, over: bool, reading: bool, ink: i64) -> Option<Value> {
+/// 老師念到、寫到一半就停下來答這句，`cut` 是要跟後端說打斷的那題（[`interrupt`]）；還沒開口的跟這句一起答（同桌面 hand_send，#1474）。
+/// `on`、`end` 見 [`stopped`]。`ink`：帶著哪一份手寫板，沒帶是 0
+pub fn ask(raw: &str, spoken: bool, on: i64, end: i32, ink: i64) -> Option<Value> {
     let mut g = lock(&SEAT);
     let s = g.as_mut()?;
     s.hand_open();
     let q = s.hand.can_send(raw)?;
-    let cut = (over && (reading || s.hand.writing())).then(|| s.hand.cut());
-    if over || !(s.hand.asking || s.hand.queued()) {
-        s.hand_no += 1;
-    }
+    stopped(&mut s.hand, on, end);
+    let cut = s.hand.take_over();
+    s.hand_no += 1;
     s.hand.line_up(&q, spoken, now_ms() as u64);
     if let Some(f) = common_pad_jni::frozen(ink) {
         s.hand.attach(f, INK - ink);
@@ -300,14 +299,25 @@ pub fn ask(raw: &str, spoken: bool, over: bool, reading: bool, ink: i64) -> Opti
     }
     (s.hand_retry, s.retry_ink) = (None, 0);
     let mut v = s.view();
-    v["cut"] = json!(cut.flatten());
+    v["cut"] = json!(cut);
     Some(v)
 }
 
-/// 換他說（不連網）：寫到一半的停在那裡，回的同 [`ask`]
-pub fn cut() -> Option<Value> {
+/// 要停下來了，記下他聽到哪：正在念第 `on` 題的第 `end` 個 byte。沒在念 `on` 是負的，`end` 是寫到一半的那題看到哪（開著念稿就是還沒聽到，0）
+fn stopped(h: &mut Hand, on: i64, end: i32) {
+    let end = end.max(0) as usize;
+    if on >= 0 {
+        h.hear_to(on, end);
+    } else {
+        h.seen_to(end);
+    }
+}
+
+/// 換他說（不連網）：寫到一半的停在那裡，還沒開口的先不動。回的同 [`ask`]
+pub fn cut(on: i64, end: i32) -> Option<Value> {
     let mut g = lock(&SEAT);
     let s = g.as_mut()?;
+    stopped(&mut s.hand, on, end);
     let id = s.hand.cut();
     s.hand_no += 1;
     let mut v = s.view();
@@ -363,10 +373,10 @@ pub fn hand() -> Value {
         let ink = s.hand.sending_ink().map_or(0, |(temp, _)| INK - temp);
         Some((next, now, ink))
     });
-    if let Some(((q, spoken), now, ink)) = ask {
+    if let Some(((q, how), now, ink)) = ask {
         let got = crate::natasha::upload_ink(&api, ink).and_then(|with| {
             Ok((
-                api.ask_tutor(&tutor, &key, &now, &q, spoken, &with)?,
+                api.ask_tutor(&tutor, &key, &now, &q, how, &with)?,
                 with().map(|(id, _)| id),
             ))
         });
@@ -918,13 +928,13 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonAsk<'l>(
     _: JClass<'l>,
     question: JString<'l>,
     spoken: jboolean,
-    over: jboolean,
-    reading: jboolean,
+    on: jlong,
+    end: jint,
     ink: jlong,
 ) -> jstring {
     call(env, |env| {
         let q = string(env, &question)?;
-        Ok(ask(&q, spoken != 0, over != 0, reading != 0, ink).and_then(text))
+        Ok(ask(&q, spoken != 0, on, end, ink).and_then(text))
     })
 }
 
@@ -932,8 +942,10 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonAsk<'l>(
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_lessonCut<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
+    on: jlong,
+    end: jint,
 ) -> jstring {
-    call(env, |_| Ok(cut().and_then(text)))
+    call(env, |_| Ok(cut(on, end).and_then(text)))
 }
 
 #[no_mangle]
@@ -1033,9 +1045,9 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    /// 沒帶手寫板的
-    fn ask(q: &str, spoken: bool, over: bool, reading: bool) -> Option<Value> {
-        super::ask(q, spoken, over, reading, 0)
+    /// 沒帶手寫板、沒在念的
+    fn ask(q: &str) -> Option<Value> {
+        super::ask(q, false, -1, 0, 0)
     }
 
     const LESSON: &str = r##"{"lesson":{"id":7,"title":"損益表","content":{"v":2,"goal":{"objective":"讀損益表"},
@@ -1331,13 +1343,9 @@ mod tests {
             (&v["hand"]["lost"], &v["handIn"]),
             (&json!(false), &Value::Null)
         );
-        assert_eq!(
-            (ask("  ", false, true, false), ask("", true, false, false)),
-            (None, None),
-            "空白不送"
-        );
+        assert_eq!((ask("  "), ask("")), (None, None), "空白不送");
         // 送出：排進去就盯，先拿到寫到一半的，字一點一點長出來
-        let v = ask(" 為什麼要大火 ", false, true, false).unwrap();
+        let v = ask(" 為什麼要大火 ").unwrap();
         assert_eq!(
             (&v["hand"]["asks"][1]["q"], &v["handIn"], &v["cut"]),
             (&json!("為什麼要大火"), &json!(0), &Value::Null),
@@ -1402,7 +1410,7 @@ mod tests {
         let (site, _log) = server("200 OK");
         set_token(&site, Some("a".into())).unwrap();
         load("fin");
-        let v = super::ask("一", false, true, false, 99_999).unwrap();
+        let v = super::ask("一", false, -1, 0, 99_999).unwrap();
         assert!(v["hand"]["note"].as_str().unwrap().contains("沒帶到"));
         assert_eq!(v["hand"]["asks"][0]["q"], "一", "照問");
         set_token(&site, None).unwrap();
@@ -1425,9 +1433,9 @@ mod tests {
         let (site, log) = server("200 OK");
         set_token(&site, Some("ink-retry".into())).unwrap();
         load("fin");
-        let reply = crate::natasha::say("文字", "{}", &[23], false, ink());
+        let reply = crate::natasha::say("文字", "{}", &[23], false, ink(), "{}");
         assert!(!reply["error"].is_string() && reply["inkId"].is_null());
-        super::ask("文字", false, true, false, ink()).unwrap();
+        super::ask("文字", false, -1, 0, ink()).unwrap();
         hand();
         let posts: Vec<_> = lock(&log)
             .iter()
@@ -1463,10 +1471,10 @@ mod tests {
                     }));
                 }
                 if teacher {
-                    super::ask("文字", false, true, false, no).unwrap();
+                    super::ask("文字", false, -1, 0, no).unwrap();
                     hand();
                 } else {
-                    let reply = say("文字", "{}", &[23], false, no);
+                    let reply = say("文字", "{}", &[23], false, no, "{}");
                     assert!(!reply["error"].is_string() && reply["inkId"].is_null());
                 }
                 assert!(common_pad_jni::board(no).is_none());
@@ -1482,13 +1490,13 @@ mod tests {
             assert!(lock(&log).iter().any(|l| l == "ink true false null"));
             if key == "ink-before" {
                 let no = ink();
-                assert_eq!(say("文字", "{}", &[23], false, no)["inkId"], 70);
+                assert_eq!(say("文字", "{}", &[23], false, no, "{}")["inkId"], 70);
                 assert!(lock(&log).iter().any(|l| l == "ink true true [23,70]"));
                 // 已有圖號也必須重新核對。撤另一塊板不能影響這一塊。
                 BEFORE_INK_UPLOAD.set(Some(|| common_pad_jni::forget_board("other")));
-                assert_eq!(say("文字", "{}", &[], false, no)["inkId"], 70);
+                assert_eq!(say("文字", "{}", &[], false, no, "{}")["inkId"], 70);
                 BEFORE_INK_UPLOAD.set(Some(common_pad_jni::forget));
-                assert!(say("文字", "{}", &[23], false, no)["inkId"].is_null());
+                assert!(say("文字", "{}", &[23], false, no, "{}")["inkId"].is_null());
                 assert_eq!(count(), 1);
                 assert_eq!(lock(&log).last().unwrap(), "ink true false [23]");
             }
@@ -1504,7 +1512,7 @@ mod tests {
         set_token(&site, Some("a".into())).unwrap();
         for lost in [false, true] {
             load("fin");
-            super::ask("一", false, true, false, ink()).unwrap();
+            super::ask("一", false, -1, 0, ink()).unwrap();
             if lost {
                 common_pad_jni::forget();
             }
@@ -1526,89 +1534,52 @@ mod tests {
         let (site, log) = server("200 OK");
         set_token(&site, Some("leaving".into())).unwrap();
         load("fin");
-        super::ask("一", false, true, false, ink()).unwrap();
+        super::ask("一", false, -1, 0, ink()).unwrap();
         assert_eq!(hand(), json!({}));
         let log = lock(&log).clone();
         assert!(log.iter().any(|l| l.contains("/chat/attachments ")));
         assert!(!log.iter().any(|l| l.contains("/fin/ask ")), "{log:?}");
     }
 
-    /// 跟老師一直聊（#1251）：還沒讀過這張就問，舊的照樣讀回來；老師還在想又問一句就排在後面、不打斷；
-    /// 已經寫出字才算打斷，停在寫到的地方、跟後端說一聲，晚到的不算這次的
+    /// 跟老師一直聊（#1251、#1474）：還沒讀過這張就問，舊的照樣讀回來；老師還在想又問一句就一起答；
+    /// 寫出字、念到一半才算打斷，停在那裡、跟後端說一聲，晚到的不算這次的
     #[test]
-    fn 舉手_還在想又問排在後面_寫出字才打斷() {
+    fn 舉手_還在想又問就一起答_寫出字才打斷() {
         let _g = test_global();
         let (site, log) = server("200 OK");
         set_token(&site, Some("a".into())).unwrap();
         load("fin");
-        let q = |v: &Value| -> Vec<String> {
+        let asks = |v: &Value, k: &str| -> Vec<Value> {
             (v["hand"]["asks"].as_array().unwrap().iter())
-                .map(|a| a["q"].as_str().unwrap().to_owned())
+                .map(|a| a[k].clone())
                 .collect()
         };
-        let v = ask("一", true, true, false).unwrap();
-        assert_eq!((q(&v), &v["cut"]), (vec!["一".to_owned()], &Value::Null));
-        let no = v["handNo"].clone();
-        // 還沒送出去（在想）：排在後面，前一題寫好的照樣算數
-        let v = ask("二", true, false, false).unwrap();
-        assert_eq!((&v["cut"], &v["handIn"]), (&Value::Null, &json!(0)));
-        let v = hand();
-        assert_eq!(q(&v), ["舊的", "一", "二"]);
-        assert_eq!(v["hand"]["writing"], true);
-        let later = ask("三", true, false, false).unwrap();
+        let v = ask("一").unwrap();
         assert_eq!(
-            (&later["cut"], &later["handNo"]),
-            (&Value::Null, &v["handNo"]),
-            "沒說要打斷就不打斷"
+            (asks(&v, "q"), &v["cut"]),
+            (vec![json!("一")], &Value::Null)
         );
-        assert_eq!(v["handNo"], no, "排在後面，沒有換一輪");
+        // 第一句還沒送出去又接著說：兩句都送，只盯後面那句
+        let v = ask("二").unwrap();
+        assert_eq!((&v["cut"], &v["handIn"]), (&Value::Null, &json!(0)));
+        hand();
+        let v = hand();
+        assert_eq!(asks(&v, "q"), ["舊的", "一", "二"]);
+        assert_eq!(asks(&v, "words")[1], "跟下一句一起回");
+        assert_eq!(v["hand"]["writing"], true);
         // 老師寫出字了，他插話：停在那裡
-        let v = ask("四", true, true, false).unwrap();
-        assert_eq!(v["cut"], 5);
-        assert_ne!(v["handNo"], later["handNo"]);
-        assert_eq!(v["hand"]["asks"][1]["words"], "因為（被你打斷）");
-        interrupt(5);
+        let no = v["handNo"].clone();
+        let v = ask("三").unwrap();
+        assert_ne!(v["handNo"], no);
+        let id = v["cut"].as_i64().unwrap();
+        assert_eq!(asks(&v, "words")[2], "因為（被你打斷）");
+        interrupt(id);
         assert!(lock(&log).iter().any(|l| l.contains("interrupt")));
-        assert_eq!(q(&v), ["舊的", "一", "二", "三", "四"]);
-        // 換他說，老師還在想（排著的）：沒有要打斷的，但是在念的不念了
-        let c = cut().unwrap();
+        // 換他說，老師還沒寫字：沒有要打斷的，在念的不念了
+        let c = cut(-1, 0).unwrap();
         assert!(c["cut"].is_null() && c["handNo"] != v["handNo"]);
         close();
-        assert!(ask("沒在上課", true, true, false).is_none() && cut().is_none());
-        set_token(&site, None).unwrap();
-    }
-
-    /// 連問三題：第二題還在想就問第三題，Kotlin 把念過的清掉了，第二題要從頭念、第三題接在後面；
-    /// 排著還沒送出去的那一下也算在答（不然課會自己接著講、改跟別人說話後又念出來）
-    #[test]
-    fn 舉手_連問三題每題都念() {
-        let _g = test_global();
-        let (site, _) = server("200 OK");
-        set_token(&site, Some("a".into())).unwrap();
-        load("fin");
-        let said = || {
-            for _ in 0..40 {
-                let v = hand();
-                if v["handSay"].as_array().is_some_and(|a| !a.is_empty()) {
-                    return v;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            panic!("一直沒有要念的");
-        };
-        ask("一", true, true, false).unwrap();
-        ask("二", true, false, false).unwrap();
-        let v = said();
-        assert_eq!(v["handFirst"], true);
-        assert_eq!(v["hand"]["asking"], true, "第二題排著");
-        // 第一題念完了，第二題還沒寫字，問第三題
-        let v = ask("三", false, true, false).unwrap();
-        assert!(v["cut"].is_null());
-        assert_eq!(said()["handFirst"], true, "第二題從頭念");
-        let v = said();
-        assert_eq!(v["handFirst"], false, "第三題接在第二題後面");
-        assert_eq!(v["hand"]["asking"], false);
-        close();
+        assert!(ask("沒在上課").is_none() && cut(-1, 0).is_none());
         set_token(&site, None).unwrap();
     }
 
@@ -1619,8 +1590,8 @@ mod tests {
         let (site, _) = server("500 Oops");
         set_token(&site, Some("a".into())).unwrap();
         load("fin");
-        ask("一", false, true, false).unwrap();
-        ask("二", false, false, false).unwrap();
+        ask("一").unwrap();
+        ask("二").unwrap();
         hand();
         let v = hand();
         assert_eq!(v["hand"]["retry"], "一\n二");
@@ -1632,7 +1603,7 @@ mod tests {
         let (site, _) = server("200 OK");
         set_token(&site, Some("a".into())).unwrap();
         load("fin");
-        ask("一", false, true, false).unwrap();
+        ask("一").unwrap();
         hand();
         std::thread::sleep(std::time::Duration::from_millis(100));
         let v = hand();

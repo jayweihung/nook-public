@@ -727,7 +727,7 @@ impl Root {
         cx.spawn(async move |this, cx| {
             let (a, l) = (api.clone(), live.clone());
             let got = (cx.background_executor())
-                .spawn(async move { l.say(i, &hers, |w| Ok(a.listen_live(w, &at)?)) })
+                .spawn(async move { l.say_heard(i, &hers, |w| Ok(a.listen_live(w, &at)?)) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 let moved = page(r) != key;
@@ -785,19 +785,10 @@ impl Root {
     /// 用講的就是一句話，跟打字一樣；會改資料的照舊要在畫面上按
     fn chat_tell(&mut self, w: With, said: String, cx: &mut Context<Self>) {
         let Some(c) = self.chat_with(w) else { return };
-        let (over, held, hearing) = (c.turns.cuts(), c.turns.holds(), c.turns.hearing());
-        // 他開口時她還沒出聲出字：不算打斷，她接著把第一句講完（收著的下一幀念），這句排在後面
-        if let Some(s) = self.chat_speaker(w).filter(|_| !over && !held) {
-            s.pause(false);
-        }
+        let (held, hearing) = (c.turns.holds(), c.turns.hearing());
         let told = match w {
-            With::Natasha => {
-                self.natasha.pressed = !over;
-                let told = self.natasha_tell(said.clone(), true, By::Button, cx);
-                self.natasha.pressed = false;
-                told
-            }
-            With::Teacher => self.hand_tell(said.clone(), true, over, By::Button, cx),
+            With::Natasha => self.natasha_tell(said.clone(), true, By::Button, cx),
+            With::Teacher => self.hand_tell(said.clone(), true, By::Button, cx),
         };
         if told {
             return;
@@ -832,7 +823,7 @@ impl Root {
             }
             (Some(m), Hers::Speaking) if m.barge() => (cut_word(m.unsure()).into(), true),
             (_, Hers::Speaking) => (format!("{she}講完再聽你說").into(), true),
-            // 還沒寫出字時他直接講就好（不算打斷，她照順序回），沒有可以停的，不出「換我說」
+            // 還沒寫出字時他直接講就好（兩句一起回），沒有可以停的，不出「換我說」
             (_, Hers::Thinking) => (w.thinking(wrote, self.natasha.live.as_ref()), wrote),
             _ if (c.back).is_some_and(|t| t.elapsed() < Duration::from_secs(3)) => {
                 (stay::RESUMED.into(), false)

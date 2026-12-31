@@ -155,7 +155,7 @@ pub fn hear(id: i64, pcm: &[u8], hers: i32) -> i64 {
 fn listen(id: i64, n: u32, hers: &str, here: Option<&str>) -> Said {
     let at = crate::natasha::hear_at(here);
     let said = live(id).map_or(Said::Drop, |l| {
-        l.say(n, hers, |wav| {
+        l.say_heard(n, hers, |wav| {
             Ok(api().and_then(|a| a.listen_live(wav, &at))?)
         })
     });
@@ -545,13 +545,13 @@ mod tests {
             (200, r#"{"text":""}"#),
         ]);
         let id = start(true);
-        let n = speak(id, 1.0, 1.0).unwrap();
+        let n = speak(id, 1.0, 2.0).unwrap();
         assert_eq!(listen(id, n, "", None), Said::Text("這是什麼".into()));
-        let n = speak_when(id, 1.0, 1.0, 2).unwrap();
+        let n = speak_when(id, 1.0, 2.0, 2).unwrap();
         let v = listen(id, n, "上升邊來，計數器把 q 加一。", None);
         assert_eq!(v, Said::Again);
         assert_eq!(hear(id, &[0; 640], 2) & 32, 32, "聽到她自己也接著聽");
-        let n = speak(id, 1.0, 1.0).unwrap();
+        let n = speak(id, 1.0, 2.0).unwrap();
         // 講了一秒卻沒聽出字：要說，不能默默不理他
         let v = listen(id, n, "", None);
         assert!(
@@ -577,7 +577,7 @@ mod tests {
             (200, r#"{"text":"晚到的"}"#),
         ]);
         let id = start(false);
-        let n = speak(id, 1.0, 1.0).unwrap();
+        let n = speak(id, 1.0, 2.0).unwrap();
         assert_eq!(listen(id, n, "", None), Said::Text("這是什麼".into()));
         assert_eq!(crate::natasha::interrupt(None), None);
         assert!(
@@ -585,7 +585,7 @@ mod tests {
             "問新的一句會先打斷上一輪，聊天要接著"
         );
         for _ in 0..2 {
-            let n = speak(id, 1.0, 1.0).unwrap();
+            let n = speak(id, 1.0, 2.0).unwrap();
             let v = listen(id, n, "", None);
             assert!(matches!(v, Said::Error { login: false, .. }), "{v:?}");
             assert!(hear(id, &[0; 640], 0) >= 0, "沒聽成不結束聊天");

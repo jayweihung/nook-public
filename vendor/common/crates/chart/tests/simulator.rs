@@ -1522,6 +1522,41 @@ fn candles_make_room_for_volume_profile() {
     c.set_volume_profile_dim_outside(false);
     assert_eq!(bar(&mut c), "rgba(41, 98, 255, 0.65)");
     c.set_value_area(None);
+    // 讓位時圖內的膠囊右緣靠到長條區左邊，不蓋住長條
+    c.set_pane_pills(vec![common_chart::chart::AxisPill {
+        label: "POC".into(),
+        color: "#123456".into(),
+        value: common_chart::chart::PillValue::Fixed(500.0),
+        emphasis: false,
+        outline_on: None,
+        format: None,
+    }]);
+    let right_of = |c: &mut Chart| {
+        (c.render().overlay.iter())
+            .find_map(|p| match p {
+                Prim::Text { text, x, .. } if text.starts_with("POC") => Some(*x),
+                _ => None,
+            })
+            .expect("膠囊有畫")
+    };
+    let reserved = right_of(&mut c);
+    assert!(reserved < pw - hw, "{reserved} {pw} {hw}");
+    c.set_volume_profile_reserve(false);
+    assert!((right_of(&mut c) - reserved - hw).abs() < 1.0);
+    c.set_volume_profile_reserve(true);
+    c.set_pane_pills(Vec::new());
+    // 開買賣差、手上是日 K 估算：不畫、K 棒也不讓
+    c.set_volume_profile_delta(true);
+    c.render();
+    assert_eq!(c.time_scale().width(), pw);
+    assert!(c
+        .render()
+        .overlay
+        .iter()
+        .all(|p| !matches!(p, Prim::Rect { color, .. } if color.starts_with("rgba(41, 98, 255"))));
+    c.set_volume_profile_delta(false);
+    c.render();
+    assert_eq!(c.time_scale().width(), pw - hw);
     // 長條貼左緣、或拿掉量價分布：不讓
     c.set_volume_profile_left(true);
     c.render();

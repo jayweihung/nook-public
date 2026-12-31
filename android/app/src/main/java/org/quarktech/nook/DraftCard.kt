@@ -98,6 +98,7 @@ internal class DraftCard(
                 addView(act.text(f.getString(1), 14f, col(R.color.fg)).apply { setTextIsSelectable(true) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             })
         }
+        add(to(v.getJSONObject("to")))
         if (v.getJSONArray("rows").length() > 0 || !v.isNull("more")) add(small("附上什麼"), 12)
         v.getJSONArray("rows").each<JSONObject> { add(row(it), 0) }
         act.str(v, "more")?.let { box.addView(act.button(it, false) { act("more", "") }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT)) }
@@ -106,10 +107,30 @@ internal class DraftCard(
         val seen = v.getString("seen")
         add(LinearLayout(act).apply {
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            act.str(v, "sending")?.let { addView(small(it).apply { setPadding(0, 0, dp(8), 0) }) }
+            act.str(v, "beside")?.let { addView(small(it).apply { setPadding(0, 0, dp(8), 0) }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)) }
             addView(act.button(got.getString("no"), false) { act("no", seen) })
             addView(act.button(got.getString("do"), true) { act("make", seen) }.apply { if (!v.getBoolean("can")) { isEnabled = false; alpha = .4f } }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
         })
+    }
+
+    /** 派給誰、為什麼是它；要換才按「換人」，名單列在下面，按一格就換 */
+    private fun to(t: JSONObject) = LinearLayout(act).apply {
+        addView(small("派給").apply { setPadding(0, dp(2), 0, 0) }, LinearLayout.LayoutParams(dp(64), WRAP_CONTENT))
+        addView(LinearLayout(act).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(act.text(t.getString("name"), 14f, col(R.color.fg)))
+            act.str(t, "why")?.let { addView(small(it)) }
+            t.getJSONArray("list").each<JSONObject> { c ->
+                addView(LinearLayout(act).apply {
+                    orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL; minimumHeight = dp(48)
+                    setPadding(0, dp(6), dp(8), dp(6)); background = act.ripple(8)
+                    addView(act.text(c.getString("name"), 14f, col(R.color.accent)))
+                    c.getString("what").takeIf { it.isNotBlank() }?.let { addView(small(it)) }
+                    setOnClickListener { act("give", c.getString("at")) }
+                }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            }
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        act.str(t, "act")?.let { addView(act.button(it, false) { act("to", "") }) }
     }
 
     /** 附上的一樣；圖在自己那列上面看得到整張，她整理的那份按名字看全文 */

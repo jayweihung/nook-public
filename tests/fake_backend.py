@@ -169,6 +169,8 @@ ASKS, LOCK = [], threading.Lock()
 
 
 def ask_view(a):
+    if a.get("into"):
+        return {"phase": "merged", "into": a["into"]}
     t = time.time() - a["t"]
     if t < 2:
         return {"phase": "queued", "ahead": 1}
@@ -311,7 +313,13 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.send(422, {"detail": "缺欄位"})
             with LOCK:
                 a = {"id": len(ASKS) + 1, "key": body["slide_key"], "q": body["question"], "t": time.time()}
+                if (body.get("follow") or {}).get("merge"):
+                    # 還沒寫出字的跟這句一起答（#1474）
+                    for b in ASKS:
+                        if b["key"] == a["key"] and time.time() - b["t"] < 4 and not b.get("into"):
+                            b["into"] = a["id"]
                 ASKS.append(a)
+            print("ASK", a["id"], a["q"], json.dumps(body.get("follow"), ensure_ascii=False), file=sys.stderr, flush=True)
             return self.send(202, {"id": a["id"], "error": None})
         if p == "/knowledge/agents/tutor/cook/asks/settle":
             return self.send(200, {"settled": 0})

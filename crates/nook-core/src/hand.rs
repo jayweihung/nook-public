@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::api::{check_detail, Client, Result};
 use crate::classroom::url_seg;
 use crate::lesson::{lecture_lines, Figure, Slide};
-use crate::natasha::{mood_at, MoodAt, Speech};
+use crate::natasha::{mood_at, Cut, Follow, How, MoodAt, Speech};
 use crate::picture::Picture;
 use crate::seat::{self, Seat};
 use crate::typing;
@@ -35,6 +35,8 @@ pub enum Phase {
     Writing,
     Done,
     Failed,
+    /// 併到後來問的那題一起答了（別台問的）
+    Merged,
     /// 後端之後加的階段：當成還在跑，照樣問
     #[serde(other)]
     Other,
@@ -172,6 +174,9 @@ pub struct Ask {
     /// 按下去那一刻的手寫板，還沒送到
     #[serde(skip)]
     ink: Option<Frozen>,
+    /// 老師還沒出字他又問了：跟下一題一起答
+    #[serde(skip)]
+    merged: bool,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +208,8 @@ struct AskIn<'a> {
     attachment_ids: Option<[i64; 1]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     board: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    follow: Option<Follow>,
     /// 回應掉了會自己再送：後端看到同一個 key 回第一次那題，不會多問一題
     key: &'a str,
 }
@@ -355,6 +362,7 @@ pub fn status_words(s: &AskStatus, now_ms: i64, secs: u64) -> String {
             ),
         },
         Phase::Done => s.answer.clone().unwrap_or_default(),
+        Phase::Merged => "跟下一句一起回".into(),
         Phase::Failed => format!(
             "（老師沒答上來：{}）",
             s.error.as_deref().unwrap_or("不明原因")
@@ -387,13 +395,13 @@ impl Ask {
         }
         let secs = (self.since).map_or(0, |t| (now_ms as u64).saturating_sub(t) / 1000);
         match &self.live {
-            Some(_) if self.id == SENDING => typing::waited("送出中", secs),
-            Some(_) if self.id == LATER => typing::waited("老師答完上一題就回這題", secs),
+            Some(_) if matches!(self.id, SENDING | LATER) => typing::waited("送出中", secs),
             Some(s) => match self.writing() {
                 Some(_) if self.shown == 0 => typing::waited("老師在寫", secs),
                 Some(p) => typing::tidy(p, self.shown),
                 None => status_words(s, now_ms, secs),
             },
+            None if self.merged => "跟下一句一起回".into(),
             None if self.gave_up => "老師還沒答完，晚點回到這張會自動補上".into(),
             None => "還沒有回答，回到這張會再看一次".into(),
         }
@@ -485,8 +493,12 @@ pub struct Hand {
     pub asking: bool,
     /// 送不出去的原因（額度、權限、網路），照後端原話
     pub note: Option<String>,
-    /// 打斷過的題：翻回來時後端還沒記到也不再盯、不再念
+    /// 打斷過、併走的題：翻回來時後端還沒記到也不再盯、不再念
     cut: Vec<i64>,
+    /// 併到正要送的那句的題：沒送成就回來接著等它
+    over: Option<i64>,
+    /// 念到一半被打斷的那題他聽到哪，跟著下一句送
+    heard: Option<Cut>,
     /// 接下來念的換掉停下來的、念完的那題；不是就接在後面（排著的好幾題照順序念）
     renew: bool,
     /// 盯著時新寫完、還沒念的句子（[`Hand::take_say`] 拿走）
@@ -521,7 +533,7 @@ pub struct SayLine {
 
 /// 剛按送出、後端還沒給編號的那一題
 const SENDING: i64 = 0;
-/// 上一題還沒答完，排著還沒送的
+/// 前一句還在送，排著還沒送的
 const LATER: i64 = -1;
 /// 打斷時接在寫到一半的字後面，跟後端存的一樣
 pub const CUT: &str = "（被你打斷）";
@@ -549,6 +561,11 @@ impl Hand {
             return;
         }
         past.reverse();
+        // 沒答案、後面又有問的：那時併到後面那句一起答了
+        for i in 1..past.len() {
+            let a = &mut past[i - 1];
+            a.merged = a.answer.is_none() && a.error.is_none();
+        }
         past.retain(|p| !self.asks.iter().any(|a| a.id == p.id));
         let latest = past
             .last()
@@ -628,15 +645,69 @@ impl Hand {
         Some(std::mem::replace(&mut p.id, picture))
     }
 
-    /// 現在該送的一題（問題、是不是用講的），拿了就算送出中；老師還在答、沒有排著的是 None
-    pub fn send_next(&mut self) -> Option<(String, bool)> {
+    /// 現在該送的一題（問題、怎麼問的），拿了就算送出中；前一句還在送、沒有排著的是 None
+    pub fn send_next(&mut self) -> Option<(String, How)> {
         if self.asking {
             return None;
         }
         let a = self.asks.iter_mut().find(|a| a.id == LATER)?;
         a.id = SENDING;
         self.asking = true;
-        Some((a.question.clone(), a.spoken))
+        let follow = Follow {
+            merge: true,
+            cut: self.heard.take(),
+        };
+        let spoken = a.spoken;
+        Some((a.question.clone(), How { spoken, follow }))
+    }
+
+    /// 念到一半要停了：第 `id` 題的回答他聽到第 `end` 個 byte（[`SayLine::at`]）。要在 [`Hand::cut`] 之前叫
+    pub fn hear_to(&mut self, id: i64, end: usize) {
+        let a = self.asks.iter().find(|a| a.id == id);
+        let text = a.and_then(|a| a.answer.as_deref().or_else(|| a.writing()));
+        self.heard = text.map(|t| Cut::at(id, t, end));
+    }
+
+    /// 沒在念的時候要停了：正在寫的那題他看到（聽到）第 `end` 個 byte
+    pub fn seen_to(&mut self, end: usize) {
+        if let Some(id) = self.watching.filter(|_| self.writing()) {
+            self.hear_to(id, end);
+        }
+    }
+
+    /// 他又問了一句（接著叫 [`Hand::line_up`]）：老師手上那題寫到一半就停掉，回要跟後端說打斷的；
+    /// 還沒寫出字的收起來，跟新的這句一起答（#1474，人對談就是這樣，不會先把上一句答完）
+    pub fn take_over(&mut self) -> Option<i64> {
+        let cut = self.cut();
+        let left = self.watching.filter(|id| {
+            let a = self.asks.iter().find(|a| a.id == *id);
+            a.is_some_and(|a| a.answer.is_none())
+        });
+        if let Some(id) = left {
+            self.merge(id);
+            self.over = Some(id);
+        }
+        cut
+    }
+
+    /// 這題跟下一句一起答，不再盯。後端可能剛好已經開始寫了：說他一個字都沒聽到
+    fn merge(&mut self, id: i64) {
+        self.drop_ask(id);
+        self.heard = Some(Cut { job: id, heard: 0 });
+        if let Some(a) = self.asks.iter_mut().find(|a| a.id == id) {
+            (a.live, a.merged) = (None, true);
+        }
+    }
+
+    /// 不再盯、不再念這題
+    fn drop_ask(&mut self, id: i64) {
+        self.cut.push(id);
+        if self.cut.len() > 16 {
+            self.cut.remove(0);
+        }
+        (self.watching, self.board) = (None, None);
+        self.asking = false;
+        (self.speech, self.say) = Default::default();
     }
 
     /// 有排著的一題，現在就輪到它（[`Hand::send_next`] 拿得到）
@@ -651,7 +722,7 @@ impl Hand {
     }
 
     /// 老師寫到一半被打斷：寫到的留著、不再盯，回要跟後端說打斷的那題。
-    /// 還沒寫出字（在送、在想、排著）不算打斷，回 None，照順序答。
+    /// 還沒寫出字（在送、在想、排著）不算打斷，回 None；他真的又問了走 [`Hand::take_over`]。
     /// 不管哪一種，念到一半的都停了：接下來答的那題從頭念
     pub fn cut(&mut self) -> Option<i64> {
         self.renew = true;
@@ -659,13 +730,7 @@ impl Hand {
         let a = self.asks.iter_mut().find(|a| a.id == id)?;
         a.answer = Some(format!("{}{CUT}", a.writing()?));
         a.live = None;
-        self.cut.push(id);
-        if self.cut.len() > 16 {
-            self.cut.remove(0);
-        }
-        (self.watching, self.board) = (None, None);
-        self.asking = false;
-        (self.speech, self.say) = Default::default();
+        self.drop_ask(id);
         Some(id)
     }
 
@@ -691,7 +756,27 @@ impl Hand {
             self.asks.insert(i.unwrap_or(self.asks.len()), new);
         }
         self.asking = false;
-        if !failed {
+        if failed {
+            return self.unmerge();
+        }
+        self.over = None;
+        // 送的時候他又說了一句：馬上送那句，兩句一起答
+        if self.queued() {
+            self.merge(id);
+            self.over = Some(id);
+        } else {
+            self.watch(id);
+        }
+    }
+
+    /// 那句沒送成：併過去的那題後端還會答，回來接著等；後面還有排著的就併給它
+    fn unmerge(&mut self) {
+        if let Some(id) = self
+            .over
+            .take_if(|_| !self.asks.iter().any(|a| a.id == LATER))
+        {
+            self.cut.retain(|c| *c != id);
+            self.heard = None;
             self.watch(id);
         }
     }
@@ -708,6 +793,7 @@ impl Hand {
                 self.asks.remove(i);
             }
             self.asking = false;
+            self.unmerge();
             self.note = Some(why);
         }
     }
@@ -723,7 +809,7 @@ impl Hand {
         };
         self.asking = true;
         if let Some(a) = self.asks.iter_mut().find(|a| a.id == id) {
-            a.gave_up = false;
+            (a.gave_up, a.merged) = (false, false);
             a.live = Some(AskStatus::default());
             (a.shown, a.growing) = (0, false);
         }
@@ -779,6 +865,12 @@ impl Hand {
             self.board = Some(b);
         }
         let hold = s.hold_until.is_some();
+        if s.phase == Phase::Merged {
+            // 別台又問了一句：這題不會有字，翻回來看得到那一句
+            self.merge(id);
+            self.heard = None;
+            return;
+        }
         let finished = s.ended();
         let stop = (s.phase == Phase::Done && !s.more) || s.phase == Phase::Failed;
         let took = now_ms.saturating_sub(self.asked_at);
@@ -866,11 +958,12 @@ impl Client {
         key: &str,
         now: &seat::Now,
         question: &str,
-        spoken: bool,
+        how: impl Into<How>,
         // 手寫板的圖和 [`Packed::board`](common_pad::carry::Packed)
         board: impl Fn() -> Option<(i64, serde_json::Value)>,
     ) -> Result<(i64, Option<String>)> {
         let request = uuid::Uuid::new_v4().to_string();
+        let how = how.into();
         let body = || {
             let (picture, data) = board().unzip();
             AskIn {
@@ -880,7 +973,8 @@ impl Client {
                 question,
                 // 超過後端的上限整個舉手會 422：不帶就好
                 sentence: now.sentence.filter(|n| *n <= 10_000),
-                spoken,
+                spoken: how.spoken,
+                follow: how.follow.some(),
                 attachment_ids: picture.map(|id| [id]),
                 board: data,
                 key: &request,
@@ -1305,7 +1399,8 @@ mod tests {
         assert!(!h.open("1:a".into()));
         // 讀回來之前就舉了手
         h.line_up("新的", false, 0);
-        assert_eq!(h.send_next(), Some(("新的".into(), false)));
+        let (q, how) = h.send_next().unwrap();
+        assert_eq!((&*q, how.spoken, how.follow.cut), ("新的", false, None));
         assert_eq!(h.send_next(), None);
         assert_eq!(h.asks[0].question, "新的", "馬上看得到自己問的");
         assert_eq!(h.asks[0].words(4000), "送出中…（4 秒）");
@@ -1456,9 +1551,9 @@ mod tests {
         assert!(h.take_board().is_none(), "打斷後才回來的");
     }
 
-    /// 一直聊：老師還沒開口就再問是排著，寫到一半再問是打斷；打斷過的翻回來不再盯
+    /// 一直聊：老師還沒開口就再問，兩句一起答；寫到一半再問是打斷，送他聽到哪；打斷過、併走的翻回來不再盯
     #[test]
-    fn 老師在答時再問_沒寫字排著_寫一半打斷() {
+    fn 老師在答時再問_沒寫字一起答_寫一半打斷() {
         let writing = |p: &str| AskStatus {
             phase: Phase::Writing,
             partial: Some(p.into()),
@@ -1467,30 +1562,30 @@ mod tests {
         let mut h = Hand::default();
         h.open("1:a".into());
         h.line_up("一", true, 0);
-        assert_eq!(h.send_next(), Some(("一".into(), true)));
+        assert!(h.send_next().unwrap().1.spoken);
         h.sent("1:a", 1, "一".into(), None);
+        assert_eq!(h.take_over(), None, "還沒寫出字，不用叫停");
         h.line_up("二", true, 0);
-        assert_eq!(h.cut(), None, "還沒寫出字，不算打斷");
-        assert_eq!(h.send_next(), None, "老師答完才送");
-        assert!(h.asks[1].words(3000).starts_with("老師答完上一題就回這題"));
-        h.due(0);
-        let done = AskStatus {
-            phase: Phase::Done,
-            answer: Some("好。".into()),
-            ..AskStatus::default()
-        };
-        h.status("1:a", 1, done, 0);
-        assert!(h.take_say().first);
-        assert_eq!(h.send_next(), Some(("二".into(), true)));
+        let (q, how) = h.send_next().expect("馬上送，不等上一題");
+        assert_eq!(q, "二");
+        let none = Some(Cut { job: 1, heard: 0 });
+        assert_eq!((how.follow.merge, how.follow.cut), (true, none));
+        assert_eq!(h.asks[0].words(3000), "跟下一句一起回");
+        // 上一題的字這時才到：不出現、不念
+        h.status("1:a", 1, writing("一的答案。"), 0);
+        assert_eq!(h.asks[0].words(3000), "跟下一句一起回");
+        assert_eq!(h.take_say(), Say::default());
         h.sent("1:a", 2, "二".into(), None);
         h.status("1:a", 2, writing("先說。再"), 0);
         let say = h.take_say();
-        assert!(!say.first && say.ask == 2, "接在上一題後面念");
+        assert!(say.first && say.ask == 2, "只念這一則");
         // 寫到一半打斷：字留著，馬上可以送下一題；晚到的進度不蓋掉
-        assert_eq!(h.cut(), Some(2));
+        h.hear_to(2, "先說。".len());
+        assert_eq!(h.take_over(), Some(2));
         assert_eq!(h.asks[1].words(0), "先說。再（被你打斷）");
         h.line_up("三", true, 0);
-        assert!(h.send_next().is_some());
+        let cut = h.send_next().unwrap().1.follow.cut;
+        assert_eq!(cut, Some(Cut { job: 2, heard: 3 }));
         h.status("1:a", 2, writing("先說。再說。"), 0);
         assert_eq!(h.asks[1].words(0), "先說。再（被你打斷）");
         assert_eq!(h.take_say(), Say::default());
@@ -1562,48 +1657,77 @@ mod tests {
         h
     }
 
-    /// 審查 8ce620a：排了好幾題，每一題都接在前一題後面念，不蓋掉還在念的
+    /// 一句話斷成三段（#1474）：前一段還在送就又說了，只有最後一則回答
     #[test]
-    fn 連問三題_後面兩題都接著念() {
+    fn 連說三段_只回最後一則() {
         let mut h = asked(&["一", "二", "三"]);
-        assert!(answered(&mut h, 1));
-        assert!(!answered(&mut h, 2));
-        assert!(!answered(&mut h, 3), "第三題不能換掉還在念的第二題");
-        // 都答完了再問：換掉
+        for id in [1, 2] {
+            let (q, how) = h.send_next().expect("送到了就換下一段");
+            assert!(how.follow.merge);
+            h.sent("1:a", id, q, None);
+            assert!(!h.watching() && !h.asking);
+        }
+        assert!(answered(&mut h, 3));
+        let said: Vec<_> = h.asks[..2].iter().map(|a| a.words(0)).collect();
+        assert_eq!(said, ["跟下一句一起回"; 2]);
+        // 答完了在念，他又說：換掉，帶他聽到哪
+        h.hear_to(3, 0);
+        assert_eq!(h.take_over(), None);
         h.line_up("四", true, 0);
         assert!(answered(&mut h, 4));
+        assert_eq!(h.asks[2].answer.as_deref(), Some("好。"), "答完的照樣留著");
     }
 
-    /// 審查 8ce620a：打斷以後，排著的那題要從頭念（換掉停下來的），再問的接在它後面
+    /// 併過去的那句沒送成：上一題後端還會答，回來接著等；翻回來時後端沒答案的不當成沒答上來
     #[test]
-    fn 排著下一題時打斷_排著的和新問的都念() {
-        let mut h = asked(&["一", "二"]);
-        let (q, _) = h.send_next().unwrap();
-        h.sent("1:a", 1, q, None);
-        h.status("1:a", 1, at(Phase::Writing, "先說。再"), 0);
-        assert!(h.take_say().first);
-        assert_eq!(h.cut(), Some(1));
-        h.line_up("三", true, 0);
-        assert!(answered(&mut h, 2));
-        assert!(!answered(&mut h, 3));
+    fn 併過去的沒送成_上一題接著等() {
+        for busy in [false, true] {
+            let mut h = asked(&["一"]);
+            let (q, _) = h.send_next().unwrap();
+            h.sent("1:a", 1, q, None);
+            h.take_over();
+            h.line_up("二", true, 0);
+            h.send_next().unwrap();
+            if busy {
+                h.sent("1:a", 2, "二".into(), Some("老師不在".into()));
+            } else {
+                h.send_failed("1:a", "斷線".into());
+            }
+            assert!(h.watching(), "{busy}");
+            h.status("1:a", 1, at(Phase::Done, "好。"), 0);
+            assert_eq!(h.asks[0].answer.as_deref(), Some("好。"));
+            assert!(h.take_say().first);
+        }
+        let ask = |id| Ask {
+            id,
+            question: "問".into(),
+            ..Ask::default()
+        };
+        let mut h = Hand::default();
+        h.open("1:a".into());
+        // 後端新的在前
+        h.loaded("1:a", vec![ask(2), ask(1)]);
+        assert_eq!(h.asks[0].words(0), "跟下一句一起回");
+        assert!(h.watching(), "盯最後那題");
+        // 別台又問了一句：這題不會有字
+        h.status("1:a", 2, at(Phase::Merged, ""), 0);
+        assert!(!h.watching() && !h.asking);
+        assert_eq!(h.asks[1].words(0), "跟下一句一起回");
+    }
 
-        // 第一題答完在念、第二題還在想的時候按「換我說」：沒有題要叫停，第二題照樣從頭念
-        let mut h = asked(&["一", "二"]);
+    /// 「換我說」：還在想的不動；他真的說了才一起答
+    #[test]
+    fn 換我說時還在想的照等_說了才一起答() {
+        let mut h = asked(&["一"]);
         assert!(answered(&mut h, 1));
+        h.line_up("二", true, 0);
         let (q, _) = h.send_next().unwrap();
         h.sent("1:a", 2, q, None);
         assert_eq!(h.cut(), None);
+        assert!(h.watching());
+        assert_eq!(h.take_over(), None);
+        assert!(!h.watching());
         h.line_up("三", true, 0);
-        h.status("1:a", 2, at(Phase::Done, "好。"), 0);
-        assert!(h.take_say().first);
-        assert!(!answered(&mut h, 3));
-
-        // 打斷後排著的那題沒送成：換下一題從頭念
-        let mut h = asked(&["一", "二", "三"]);
-        assert!(answered(&mut h, 1));
-        h.send_next();
-        h.cut();
-        h.send_failed("1:a", "太快".into());
         assert!(answered(&mut h, 3));
     }
 

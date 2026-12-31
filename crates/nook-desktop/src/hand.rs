@@ -140,7 +140,7 @@ impl Root {
 
     /// 點延伸問題：問出去，也開始一直聊（同 Natasha 那些按鈕，見 `natasha_talk`）
     pub(crate) fn hand_ask(&mut self, q: String, cx: &mut Context<Self>) {
-        self.hand_say_it(q, false, true, By::Button, cx);
+        self.hand_say_it(q, false, By::Button, cx);
     }
 
     /// 他自己走進教室、點了老師的輸入框：開始聽（同 Natasha 那欄）
@@ -155,18 +155,17 @@ impl Root {
             return;
         };
         let raw = q.read(cx).value().to_string();
-        if self.hand_tell(raw, false, true, By::Type, cx) {
+        if self.hand_tell(raw, false, By::Type, cx) {
             q.update(cx, |q, cx| q.set_value("", window, cx));
         }
     }
 
     /// 自己打的、說的一句，回有沒有收下。「等一下」「繼續」只管停和接著講，不當成問題送。
-    /// `spoken`：用講的、等著聽，老師先回一句短的；`over`：蓋過老師了（見 [`Self::hand_send`]）
+    /// `spoken`：用講的、等著聽，老師先回一句短的
     pub(crate) fn hand_tell(
         &mut self,
         raw: String,
         spoken: bool,
-        over: bool,
         by: By,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -177,20 +176,13 @@ impl Root {
         if go_on_only(&raw) && self.teacher_go_on(cx) {
             return true;
         }
-        self.hand_say_it(raw, spoken, over, by, cx)
+        self.hand_say_it(raw, spoken, by, cx)
     }
 
     /// 他問的這句，手寫板開著就一起送
-    fn hand_say_it(
-        &mut self,
-        raw: String,
-        spoken: bool,
-        over: bool,
-        by: By,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    fn hand_say_it(&mut self, raw: String, spoken: bool, by: By, cx: &mut Context<Self>) -> bool {
         let ink = self.ink_now(With::Teacher, cx);
-        let told = self.hand_send(raw, spoken, over, Some(by), ink, cx);
+        let told = self.hand_send(raw, spoken, Some(by), ink, cx);
         if told {
             self.ink_asked(With::Teacher, cx);
         }
@@ -230,13 +222,30 @@ impl Root {
         waited || paused
     }
 
-    /// 打斷老師：回答不念了，寫到一半的叫後端停；還沒寫出字的不算打斷，照順序答
-    fn hand_hush(&mut self) {
-        self.seat_quiet();
+    /// 打斷老師：回答不念了、記下他聽到哪，寫到一半的叫後端停。`over`：他又問了一句，
+    /// 還沒寫出字的跟那句一起答；只是換他說的先不動
+    fn hand_hush(&mut self, over: bool) {
+        let voice = self.answer_voice();
+        if let Some(s) = self.classroom.seat.as_mut() {
+            let said = s.answer_spots.get(s.answer_at).filter(|_| s.answering);
+            match said.map(|(id, at)| (*id, at.end)) {
+                Some((id, end)) => s.hand.hear_to(id, end),
+                // 沒在念的時候寫到一半：關了念稿照看到的算，開著就是還沒聽到
+                None => s.hand.seen_to(if voice { 0 } else { usize::MAX }),
+            }
+            if s.answering || s.hand.writing() {
+                self.seat_quiet();
+            }
+        }
         let (Some(api), Some(s)) = (self.api.clone(), self.classroom.seat.as_mut()) else {
             return;
         };
-        if let Some(id) = s.hand.cut() {
+        let cut = if over {
+            s.hand.take_over()
+        } else {
+            s.hand.cut()
+        };
+        if let Some(id) = cut {
             let tutor = s.tutor.clone();
             std::thread::spawn(move || {
                 if let Err(e) = api.ask_interrupt(&tutor, id) {
@@ -252,7 +261,7 @@ impl Root {
         if lecturing {
             self.lecture_yield(cx);
         }
-        self.hand_hush();
+        self.hand_hush(false);
     }
 
     /// 要開始一直聊了：按著說的那句不要了，老師的喇叭先準備好（插話要知道老師放了什麼）
@@ -300,12 +309,11 @@ impl Root {
     }
 
     /// 要問的一題（輸入框、說的、延伸問題、再送一次都走這裡）；回有沒有收下。
-    /// `over`：老師在念、已經寫出字的就打斷；不是（老師還沒開口他又問一句）就排在後面，照順序答
+    /// 老師念到、寫到一半就停下來答這句；還沒開口就跟上一句一起答
     pub(crate) fn hand_send(
         &mut self,
         raw: String,
         spoken: bool,
-        over: bool,
         by: Option<By>,
         ink: Option<PendingInk>,
         cx: &mut Context<Self>,
@@ -324,28 +332,16 @@ impl Root {
         if self.classroom.chat.is_some() {
             self.lecture_yield(cx);
         }
-        if over
-            && self
-                .classroom
-                .seat
-                .as_ref()
-                .is_some_and(|s| s.answering || s.hand.writing())
-        {
-            self.hand_hush();
-        }
+        self.hand_hush(true);
         // 重送按鈕的回呼也可能比撤權晚到。
         let ink = ink.filter(|i| self.ink_current(With::Teacher, i));
         let temp = self.natasha.picture_temp();
         let Some(s) = self.classroom.seat.as_mut() else {
             return false;
         };
-        // 問新的：上一題的答案不念了；排在後面的那種，上一題照樣念完
-        let fresh = over || !s.hand.asking;
-        if fresh {
-            s.answer.clear();
-            s.answer_on = false;
-        }
-        let quiet = fresh && s.answering;
+        // 上一題的答案不念了
+        s.answer.clear();
+        s.answer_on = false;
         // 沒開始聽的原因（剛在 chat_auto 寫的）要留著給他看
         let why = (s.hand.note.take()).filter(|n| n == open_mic::BUSY);
         s.hand.line_up(&q, spoken, now_ms());
@@ -357,9 +353,6 @@ impl Root {
         // 馬上捲到剛問的那題
         s.follow = true;
         s.hand_retry = None;
-        if quiet {
-            self.seat_quiet();
-        }
         if let Some(ink) = ink {
             self.ink_shown(temp, ink.frozen, cx);
         }
@@ -368,7 +361,7 @@ impl Root {
         true
     }
 
-    /// 輪到的那一題送出去；老師還在答上一題就等
+    /// 輪到的那一題送出去；前一句還在送就等
     fn hand_go(&mut self, cx: &mut Context<Self>) {
         let (Some(api), Some(s)) = (self.api.clone(), self.classroom.seat.as_mut()) else {
             return;
@@ -376,7 +369,7 @@ impl Root {
         let Some(now) = s.now() else {
             return;
         };
-        let Some((q, spoken)) = s.hand.send_next() else {
+        let Some((q, how)) = s.hand.send_next() else {
             return;
         };
         let (key, tutor) = (s.hand.key.clone(), s.tutor.clone());
@@ -401,7 +394,7 @@ impl Root {
                                 .filter(|_| ink.as_ref().is_some_and(PendingInk::live))
                                 .map(|(id, b)| (*id, b.board.clone()))
                         };
-                        let got = a.ask_tutor(&t, &k, &now, &qq, spoken, board);
+                        let got = a.ask_tutor(&t, &k, &now, &qq, how, board);
                         (uploaded.map(|(id, b)| (id, b.revision)), got)
                     }
                 })
@@ -800,11 +793,10 @@ impl Root {
                 s.hand_hearing = false;
                 match got {
                     Ok(_) if s.hand.key != key => s.hand.note = Some(MOVED.into()),
-                    // 按下說話時該打斷的已經打斷了：老師還在想上一題就排在後面
                     Ok(q) => {
                         r.ink_with(With::Teacher, ink, cx, |r, cx| {
                             let voice = theme::look().voice;
-                            if !r.hand_tell(q.clone(), voice, false, By::Button, cx) {
+                            if !r.hand_tell(q.clone(), voice, By::Button, cx) {
                                 r.classroom.unsaid = Some(q);
                             }
                         });
@@ -932,7 +924,7 @@ impl Root {
                             .ghost()
                             .label("再送一次")
                             .on_click(cx.listener(move |r, _, _, cx| {
-                                r.hand_send(q.clone(), false, true, None, ink.clone(), cx);
+                                r.hand_send(q.clone(), false, None, ink.clone(), cx);
                             }))
                     })),
             );

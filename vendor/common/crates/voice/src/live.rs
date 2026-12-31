@@ -2,24 +2,28 @@
 //! 切句、送不送、丟不丟在 [`Chat`]（不連網）；[`Live`] 是一次聊天，拿去聽寫、等他真的講完才把字交出去。
 //! 播放、麥克風、畫面在各平台。聲音只在記憶體，作廢的、按結束後才回來的都不交出去。
 //!
-//! 一句的樣子：開口 → 安靜 0.36 秒先送去聽寫（搶時間）→ 安靜 0.7 秒算講完；
-//! 中途又開口，先送的那次作廢、整句重送。聽到的字像沒講完（「然後…」）就等到 1.8 秒。
+//! 一句的樣子：開口 → 安靜 0.36 秒先送去聽寫（搶時間）→ 看聽到的字（[`crate::ended`]）：
+//! 是完整的一句就等到 0.7 秒，看不出來 1.5 秒，停在「然後…」這種地方 3.5 秒。
+//! 中途又開口，先送的那次作廢、整句重送。
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::ear::{Floor, FRAME};
+use crate::ended::{ended, Ended};
 use crate::silent::Dead;
 use crate::speech::{rms, wav};
 use crate::{stay, Fail};
 
 /// 一秒幾格（20 毫秒一格）
 const SEC: usize = 50;
-/// 安靜多久先送去聽寫、算講完、像沒講完時最多等多久
+/// 安靜多久先送去聽寫
 const EARLY: usize = 18;
+/// 安靜多久算講完：是完整的一句、看不出來（字還沒回來也是）、還在想。上限寫死，誰都不能讓麥克風等更久
 const HUSH: usize = 35;
-const MORE: usize = 90;
+const PAUSE: usize = 75;
+const THINK: usize = 175;
 /// 開口前補 0.3 秒，字頭才不會被切掉；講完後留 0.2 秒
 const HEAD: usize = 15;
 const TAIL: usize = 10;
@@ -330,10 +334,10 @@ pub struct Chat {
     /// 最後一次有事（他講話、她在想或在念）、最後一次因為她在念而不聽
     busy: usize,
     deaf: Option<usize>,
-    /// 送了幾次、這一句先送的那次、它聽起來還沒講完
+    /// 送了幾次、這一句先送的那次、照它聽起來講完了沒要再等幾格
     sent: u32,
     early: Option<u32>,
-    more: bool,
+    wait: usize,
     /// 算數的，照講的順序；交出去就拿掉
     done: BTreeSet<u32>,
     /// 還沒拿走的聲音
@@ -549,7 +553,7 @@ impl Chat {
             deaf: None,
             sent: 0,
             early: None,
-            more: false,
+            wait: PAUSE,
             done: BTreeSet::new(),
             pcm: BTreeMap::new(),
             flying: 0,
@@ -781,7 +785,7 @@ impl Chat {
     fn begin(&mut self, back: usize, from: From) {
         self.first = Some(self.at.saturating_sub(back));
         self.last = self.at;
-        self.more = false;
+        self.wait = PAUSE;
         self.from = from;
     }
 
@@ -792,11 +796,11 @@ impl Chat {
             self.last = self.at;
             // 又開口：先送的那次作廢
             self.early = None;
-            self.more = false;
+            self.wait = PAUSE;
         }
         let hush = self.at - self.last;
         let long = self.at - first >= LONG;
-        if long || hush >= if self.more { MORE } else { HUSH } {
+        if long || hush >= self.wait {
             let (n, new) = match self.early.take() {
                 Some(n) => (n, false),
                 None => (self.send(first), true),
@@ -847,10 +851,15 @@ impl Chat {
     }
 
     /// 第 `n` 次聽寫回來了（拿不到是 `None`）；`lost` 是聽寫那邊沒接上
-    pub fn got(&mut self, n: u32, text: Option<&str>, lost: bool) {
+    /// `end`：聽到的像不像講完了，沒聽到字是 `None`
+    pub fn got(&mut self, n: u32, end: Option<Ended>, lost: bool) {
         self.flying = self.flying.saturating_sub(1);
         if self.early == Some(n) {
-            self.more = text.is_some_and(unfinished);
+            self.wait = match end {
+                Some(Ended::Yes) => HUSH,
+                Some(Ended::No) => THINK,
+                Some(Ended::Unsure) | None => PAUSE,
+            };
         }
         // 作廢的那次失敗不算
         if self.settled(n) != Some(false) {
@@ -1009,13 +1018,24 @@ impl Live {
         })
     }
 
-    /// 第 `n` 次的聲音拿去聽寫，等到他真的講完才回。`hers`：她正在念的那兩句；
-    /// `listen`：App 拿去聽寫的函式，要送時才拿連線；`Ok(None)` 是前面兩句還在聽，等一下再試
+    /// 同 [`Live::say_heard`]，聽寫只回字
     pub fn say(
         &self,
         n: u32,
         hers: &str,
         listen: impl Fn(&[u8]) -> Result<Option<String>, Fail>,
+    ) -> Said {
+        self.say_heard(n, hers, |wav| Ok(listen(wav)?.map(|t| (t, None))))
+    }
+
+    /// 第 `n` 次的聲音拿去聽寫，等到他真的講完才回。`hers`：她正在念的那兩句；
+    /// `listen`：App 拿去聽寫的函式，回字和語調分數（[`ended`] 的 `turn`，沒有就 `None`），要送時才拿連線；
+    /// `Ok(None)` 是前面兩句還在聽，等一下再試
+    pub fn say_heard(
+        &self,
+        n: u32,
+        hers: &str,
+        listen: impl Fn(&[u8]) -> Result<Option<(String, Option<f32>)>, Fail>,
     ) -> Said {
         let Some((Some(pcm), Some(from))) = self.with(|c| (c.take(n), c.froms.remove(&n))) else {
             return Said::Drop;
@@ -1045,9 +1065,19 @@ impl Live {
             }
         };
         let lost = matches!(got, Err(Fail::Lost));
-        if self.with(|c| c.got(n, got.as_deref().ok(), lost)).is_none() {
+        // 聽到的是她自己：不用等他，早點接著念
+        let hers_own = |t: &str| made_up(t) || over && (echo(t, hers) || word_echo(t, hers));
+        let end = got.as_ref().ok().map(|(t, turn)| {
+            if hers_own(t) {
+                Ended::Yes
+            } else {
+                ended(t, *turn)
+            }
+        });
+        if self.with(|c| c.got(n, end, lost)).is_none() {
             return Said::Drop;
         }
+        let got = got.map(|(t, _)| t);
         loop {
             match self.with(|c| c.settled(n)) {
                 Some(Some(true)) => break,
@@ -1122,47 +1152,6 @@ impl Live {
         });
         out
     }
-}
-
-/// 聽起來還沒講完：停在連接詞、「嗯」上
-fn unfinished(text: &str) -> bool {
-    const ZH: [&str; 22] = [
-        "嗯",
-        "呃",
-        "然後",
-        "因為",
-        "所以",
-        "但是",
-        "可是",
-        "還有",
-        "而且",
-        "或是",
-        "或者",
-        "以及",
-        "如果",
-        "比如",
-        "例如",
-        "就是",
-        "的話",
-        "えっと",
-        "それで",
-        "でも",
-        "그리고",
-        "그래서",
-    ];
-    const EN: [&str; 14] = [
-        "and", "but", "because", "so", "if", "or", "um", "uh", "the", "a", "to", "of", "with",
-        "like",
-    ];
-    let t = text.trim();
-    if t.ends_with(['？', '?', '！', '!']) {
-        return false;
-    }
-    let t = t
-        .trim_end_matches(|c: char| !c.is_alphanumeric())
-        .to_lowercase();
-    ZH.iter().any(|w| t.ends_with(w))
-        || (t.rsplit(' ').next()).is_some_and(|last| EN.contains(&last))
 }
 
 /// 這段聲音多大聲：大聲的那兩成從哪裡起
@@ -1290,9 +1279,9 @@ mod tests {
         let pcm = c.take(1).unwrap().len() as f32 / 16_000.0;
         assert!((1.7..2.2).contains(&pcm), "前後只留一點：{pcm}");
         assert!(c.take(1).is_none(), "拿走就不留");
+        c.got(1, Some(Ended::Yes), false);
         assert!(run(&mut c, &sound(&[(0.5, 0.0)]), QUIET).is_empty());
         assert_eq!(c.settled(1), Some(true));
-        c.got(1, Some("這是什麼"), false);
         c.close(1);
         assert!(!c.talking());
     }
@@ -1300,7 +1289,7 @@ mod tests {
     #[test]
     fn 中途又開口_先送的作廢_整句重送() {
         let mut c = Chat::new(true);
-        let s = sound(&[(1.0, 0.0), (1.0, 0.3), (0.5, 0.0), (1.0, 0.3), (1.0, 0.0)]);
+        let s = sound(&[(1.0, 0.0), (1.0, 0.3), (0.5, 0.0), (1.0, 0.3), (2.0, 0.0)]);
         let e = run(&mut c, &s, QUIET);
         assert_eq!(kinds(&e), [Event::Talk, Event::Send(1), Event::Send(2)]);
         assert_eq!((c.settled(1), c.settled(2)), (Some(false), Some(true)));
@@ -1311,21 +1300,58 @@ mod tests {
         assert!(c.lost);
     }
 
+    /// 還在想就等：看不出來 1.5 秒，停在「然後」3.5 秒，再久也不等；講完的照樣 0.7 秒。等的時候一直是在聽他說
     #[test]
-    fn 停在連接詞上就多等一下() {
+    fn 等多久看聽到的字_接著講就是同一句() {
+        let ms = |end: Option<Ended>| {
+            let mut c = Chat::new(true);
+            run(&mut c, &sound(&[(1.0, 0.0), (1.0, 0.3), (0.5, 0.0)]), QUIET);
+            c.got(1, end, false);
+            let mut ms = 500;
+            while c.settled(1).is_none() {
+                assert!(c.talking(), "還在等就是還在聽");
+                run(&mut c, &sound(&[(0.1, 0.0)]), QUIET);
+                ms += 100;
+                assert!(ms < 5_000);
+            }
+            ms
+        };
+        let near = |got: i32, want: i32| assert!((got - want).abs() <= 100, "{got} 要 {want}");
+        near(ms(Some(Ended::Yes)), 700);
+        near(ms(Some(Ended::Unsure)), 1_500);
+        near(ms(None), 1_500);
+        near(ms(Some(Ended::No)), 3_500);
+        // 想了 2 秒又接著講：先送的作廢，整句一起
         let mut c = Chat::new(true);
         run(&mut c, &sound(&[(1.0, 0.0), (1.0, 0.3), (0.5, 0.0)]), QUIET);
-        c.got(1, Some("我想問計數器，然後…"), false);
-        run(&mut c, &sound(&[(0.8, 0.0)]), QUIET);
-        assert_eq!(c.settled(1), None, "1.3 秒還在等");
-        run(&mut c, &sound(&[(0.7, 0.0)]), QUIET);
-        assert_eq!(c.settled(1), Some(true), "滿 1.8 秒一律送");
-        for t in ["What is this and", "그리고", "嗯…", "如果的話，"] {
-            assert!(unfinished(t), "{t}");
+        c.got(1, Some(Ended::No), false);
+        let e = run(&mut c, &sound(&[(1.5, 0.0), (1.0, 0.3), (0.5, 0.0)]), QUIET);
+        assert_eq!(kinds(&e), [Event::Send(2)]);
+        assert_eq!(c.settled(1), Some(false));
+        assert!(c.take(2).unwrap().len() > 16_000 * 3, "從頭整句");
+        assert_eq!(c.wait, PAUSE, "上一次的級數不留到後面");
+    }
+
+    /// 等他想的那 3.5 秒裡按了結束、換到本機檔：馬上停，聽到一半的不交出去
+    #[test]
+    fn 等他想的時候結束了_馬上丟掉() {
+        let live = Arc::new(Live::open(true, &Slips::default()));
+        let mut n = None;
+        for b in sound(&[(1.0, 0.0), (1.0, 0.3), (0.5, 0.0)]).chunks(1600) {
+            if let Some(Event::Send(k)) = live.hear(b, Hers::Quiet).unwrap().event {
+                n = Some(k);
+            }
         }
-        for t in ["這是什麼？", "講完了", "What is sand", "然後呢？", ""] {
-            assert!(!unfinished(t), "{t}");
-        }
+        let l = live.clone();
+        let said = std::thread::spawn(move || {
+            l.say_heard(n.unwrap(), "", |_| {
+                Ok(Some(("我想問，然後".into(), Some(0.9))))
+            })
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!said.is_finished(), "還在等他");
+        live.end();
+        assert_eq!(said.join().unwrap(), Said::Drop);
     }
 
     #[test]
@@ -1333,7 +1359,7 @@ mod tests {
         let mut c = Chat::new(true);
         let e = run(
             &mut c,
-            &sound(&[(1.0, 0.0), (1.5, 0.3), (1.0, 0.0)]),
+            &sound(&[(1.0, 0.0), (1.5, 0.3), (2.0, 0.0)]),
             SPEAKING,
         );
         assert_eq!(kinds(&e), [Event::Cut, Event::Send(1)]);
@@ -1364,7 +1390,7 @@ mod tests {
         let said = |secs: f32, amp: f32| {
             let live = Live::new(true);
             let mut n = None;
-            for b in sound(&[(1.0, 0.0), (secs, amp), (1.0, 0.0)]).chunks(1600) {
+            for b in sound(&[(1.0, 0.0), (secs, amp), (2.0, 0.0)]).chunks(1600) {
                 if let Some(Event::Send(k)) = live.hear(b, Hers::Quiet).unwrap().event {
                     n = Some(k);
                 }
@@ -1383,7 +1409,7 @@ mod tests {
     /// 前後安靜、中間 `secs` 秒 `amp` 大聲的一句，聽寫回 `words`
     fn speak(live: &Live, hers: Hers, secs: f32, amp: f32, words: &str) -> Said {
         let mut n = None;
-        for b in sound(&[(1.2, 0.0), (secs, amp), (1.2, 0.0)]).chunks(1600) {
+        for b in sound(&[(1.2, 0.0), (secs, amp), (2.0, 0.0)]).chunks(1600) {
             if let Some(Event::Send(k)) = live.hear(b, hers).unwrap().event {
                 n = Some(k);
             }
@@ -1414,7 +1440,7 @@ mod tests {
         let live = Live::open(true, &Slips::default());
         let say = |down: u32| {
             let mut n = None;
-            for b in sound(&[(1.2, 0.0), (1.0, 0.3), (1.2, 0.0)]).chunks(1600) {
+            for b in sound(&[(1.2, 0.0), (1.0, 0.3), (2.0, 0.0)]).chunks(1600) {
                 let h = live.hear(b, Hers::Quiet).expect("聊天自己結束了");
                 if let Some(Event::Send(k)) = h.event {
                     n = Some(k);
@@ -1455,7 +1481,7 @@ mod tests {
     fn 再試的時候按了結束_不再送() {
         let live = Live::open(true, &Slips::default());
         let mut n = None;
-        for b in sound(&[(1.2, 0.0), (1.0, 0.3), (1.2, 0.0)]).chunks(1600) {
+        for b in sound(&[(1.2, 0.0), (1.0, 0.3), (2.0, 0.0)]).chunks(1600) {
             if let Some(Event::Send(k)) = live.hear(b, Hers::Quiet).unwrap().event {
                 n = Some(k);
             }
@@ -1557,7 +1583,7 @@ mod tests {
         // 她在念時聽到 `amp` 大聲的 1 秒，聽寫成 `text`
         let hear = |amp: f32, text: &str| {
             let mut n = None;
-            for (i, b) in sound(&[(1.0, 0.0), (1.0, amp), (1.0, 0.0)])
+            for (i, b) in sound(&[(1.0, 0.0), (1.0, amp), (2.0, 0.0)])
                 .chunks(1600)
                 .enumerate()
             {
@@ -1588,7 +1614,7 @@ mod tests {
 
     /// 有一聲：`over` 她正在念，不然是她念完三秒後。聽寫成 `text`。回聽到了沒、現在能不能插話
     fn once(live: &Live, over: bool, text: &str) -> (bool, bool) {
-        let s = sound(&[(3.0, 0.0), (1.0, 0.4), (1.0, 0.0)]);
+        let s = sound(&[(3.0, 0.0), (1.0, 0.4), (2.0, 0.0)]);
         let mut n = None;
         for (i, b) in s.chunks(1600).enumerate() {
             let now = if i < 40 && over {
@@ -1808,7 +1834,7 @@ mod tests {
             let slips = Slips::default();
             let live = Live::open(barge, &slips);
             for _ in 0..9 {
-                let s = sound(&[(1.0 + after, 0.0), (0.4, 0.3), (1.0, 0.0)]);
+                let s = sound(&[(1.0 + after, 0.0), (0.4, 0.3), (2.0, 0.0)]);
                 let mut sent = None;
                 for (i, b) in s.chunks(FRAME).enumerate() {
                     let now = if i < SEC { Hers::Speaking } else { Hers::Quiet };
@@ -1831,7 +1857,7 @@ mod tests {
         let slips = Slips::default();
         let live = Live::open(true, &slips);
         rested(&slips);
-        let s = sound(&[(1.5, 0.0), (1.0, 0.4), (1.0, 0.0)]);
+        let s = sound(&[(1.5, 0.0), (1.0, 0.4), (2.0, 0.0)]);
         let mut sent = None;
         for (i, b) in s.chunks(FRAME).enumerate() {
             let now = if i < SEC { Hers::Speaking } else { Hers::Quiet };
@@ -1851,7 +1877,7 @@ mod tests {
         for _ in 0..4 {
             assert_eq!(once(&live, false, ""), (true, true));
         }
-        let s = sound(&[(1.0, 0.0), (1.0, 0.4), (1.0, 0.0)]);
+        let s = sound(&[(1.0, 0.0), (1.0, 0.4), (2.0, 0.0)]);
         let n = s.chunks(1600).find_map(|b| {
             let e = live.hear(b, Hers::Speaking).unwrap().event;
             matches!(e, Some(Event::Send(_))).then_some(e)
@@ -1945,20 +1971,20 @@ mod tests {
         let mut c = Chat::new(true);
         c.lasting = true;
         (c.at, c.busy) = (FULL + 5, 0);
-        assert!(run(&mut c, &sound(&[(1.0, 0.0)]), QUIET).is_empty());
+        assert!(run(&mut c, &sound(&[(2.0, 0.0)]), QUIET).is_empty());
     }
 
     #[test]
     fn 她在念時_只說一個字也停_字和字中間小聲也停() {
         for long in [0.2, 0.3, 0.4] {
             let mut c = Chat::new(true);
-            let s = sound(&[(1.0, 0.0), (long, 0.3), (1.0, 0.0)]);
+            let s = sound(&[(1.0, 0.0), (long, 0.3), (2.0, 0.0)]);
             let e = run(&mut c, &s, SPEAKING);
             assert_eq!(kinds(&e), [Event::Cut, Event::Send(1)], "{long} 秒");
         }
         // 敲一下桌子不算
         let mut c = Chat::new(true);
-        let s = sound(&[(1.0, 0.0), (0.1, 0.3), (1.0, 0.0)]);
+        let s = sound(&[(1.0, 0.0), (0.1, 0.3), (2.0, 0.0)]);
         assert!(run(&mut c, &s, SPEAKING).is_empty());
         // 她的聲音漏進來過，門檻調高了：每個字中間都掉到門檻以下
         let mut c = Chat::new(true);
@@ -2549,7 +2575,7 @@ mod tests {
     fn 她念完才照著說一遍_是他說的() {
         let live = Live::new(true);
         let mut n = None;
-        for (i, b) in sound(&[(3.0, 0.0), (1.0, 0.3), (1.0, 0.0)])
+        for (i, b) in sound(&[(3.0, 0.0), (1.0, 0.3), (2.0, 0.0)])
             .chunks(1600)
             .enumerate()
         {
@@ -2596,13 +2622,13 @@ mod tests {
     #[test]
     fn 已經兩句在聽寫就不搶先送_先講的先交() {
         let mut c = Chat::new(true);
-        let one = [(0.5, 0.0), (0.8, 0.3), (1.0, 0.0)];
+        let one = [(0.5, 0.0), (0.8, 0.3), (2.0, 0.0)];
         run(&mut c, &sound(&one), QUIET);
         run(&mut c, &sound(&one), QUIET);
         assert_eq!((c.settled(1), c.settled(2)), (Some(true), None));
         let e = run(&mut c, &sound(&[(0.5, 0.0), (0.8, 0.3), (0.5, 0.0)]), QUIET);
         assert_eq!(kinds(&e), [Event::Talk], "兩句還沒回來");
-        let e = run(&mut c, &sound(&[(0.5, 0.0)]), QUIET);
+        let e = run(&mut c, &sound(&[(1.5, 0.0)]), QUIET);
         assert_eq!(kinds(&e), [Event::Send(3)], "講完還是要送");
         c.close(1);
         assert_eq!(c.settled(2), Some(true));
@@ -2611,8 +2637,8 @@ mod tests {
     #[test]
     fn 不能再搶先送時又開口_先送的照樣作廢() {
         let mut c = Chat::new(true);
-        run(&mut c, &sound(&[(0.5, 0.0), (0.8, 0.3), (1.0, 0.0)]), QUIET);
-        let s = [(0.5, 0.0), (0.8, 0.3), (0.5, 0.0), (0.8, 0.3), (1.0, 0.0)];
+        run(&mut c, &sound(&[(0.5, 0.0), (0.8, 0.3), (2.0, 0.0)]), QUIET);
+        let s = [(0.5, 0.0), (0.8, 0.3), (0.5, 0.0), (0.8, 0.3), (2.0, 0.0)];
         let e = run(&mut c, &sound(&s), QUIET);
         assert_eq!(kinds(&e), [Event::Talk, Event::Send(2), Event::Send(3)]);
         assert_eq!(c.settled(2), Some(false), "只有前半句");

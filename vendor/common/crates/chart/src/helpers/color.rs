@@ -63,6 +63,15 @@ fn over(top: Rgba, base: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| top[i] * top[3] + base[i] * (1.0 - top[3]))
 }
 
+/// 頁面底色（網站 --background）
+pub(crate) fn page(dark: bool) -> [f64; 3] {
+    if dark {
+        [9.0, 9.0, 11.0]
+    } else {
+        [255.0; 3]
+    }
+}
+
 /// 色塊上的字：`fg` 對「`fill` 疊在 `page` 上」的對比有 4.5 就照用，不到就換白或黑（取對比高的）
 pub(crate) fn readable(fg: &str, fill: &str, page: [f64; 3]) -> String {
     let (Some(f), Some(b)) = (parse_color(fg), parse_color(fill)) else {

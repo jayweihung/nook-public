@@ -3,6 +3,7 @@
 //! 2026-12-26 從 nook `5efe775` 的 nook-core（natasha.rs、ear.rs、chat.rs）搬來，之前的歷史在 nook。
 
 pub mod ear;
+pub mod ended;
 pub mod live;
 pub mod open_mic;
 pub mod silent;

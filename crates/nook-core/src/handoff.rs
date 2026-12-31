@@ -18,6 +18,7 @@ const CHANGED: &str = "草稿變了，看一下再按";
 pub const DO: &str = "要做";
 pub const NO: &str = "先不要";
 const SENDING: &str = "送出中…";
+const GONE: &str = "你選的那一格現在派不出去，再選一次";
 
 /// 附上的一樣。[`PartialEq`]：改版後內容不同就是另一樣，他之前勾的不算
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -85,6 +86,29 @@ fn grouped(n: u64) -> String {
     })
 }
 
+/// 可以派的一格
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Choice {
+    pub at: String,
+    pub name: String,
+    /// 管什麼
+    #[serde(default)]
+    pub what: String,
+}
+
+/// 卡上「派給」那一列
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct To {
+    /// 現在派給誰；她沒挑到是「還沒選」
+    pub name: String,
+    /// 為什麼是它、它管什麼
+    pub why: Option<String>,
+    /// 右邊那顆：換人、收起；沒得換是 null
+    pub act: Option<&'static str>,
+    /// 開著的名單，現在這一格不列
+    pub list: Vec<Choice>,
+}
+
 /// 這一串裡最新的那張草稿（[`crate::natasha::Chat::draft`]）
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Draft {
@@ -102,6 +126,15 @@ pub struct Draft {
     pub to: String,
     #[serde(default)]
     pub to_name: String,
+    /// 她為什麼派給這一格
+    #[serde(default)]
+    pub to_why: Option<String>,
+    /// 還可以換成哪幾格；舊的後端沒有
+    #[serde(default)]
+    pub choices: Vec<Choice>,
+    /// 「to」：只差派給誰，他選了就能按
+    #[serde(default)]
+    pub needs: Option<String>,
     /// open、pressed、opened、declined、failed、expired、done、returned
     #[serde(default)]
     pub state: String,
@@ -118,10 +151,6 @@ pub struct Draft {
 }
 
 impl Draft {
-    fn seen(&self) -> String {
-        format!("{}/{}", self.id, self.rev)
-    }
-
     /// 還沒交出去：他按得了，或她還在改
     fn asks(&self) -> bool {
         matches!(self.state.as_str(), "open" | "failed" | "expired")
@@ -152,6 +181,12 @@ pub struct Card {
     unsure: bool,
     /// 這次按沒成的原因、「草稿變了」
     note: Option<String>,
+    /// 他換了派給誰
+    to: Option<String>,
+    /// 他換的那格從名單上不見了：不能自己換回她挑的，等他再選
+    gone: bool,
+    /// 名單開著
+    choosing: bool,
     /// 展開超過四樣的
     all: bool,
     /// 正在看全文的那一份
@@ -181,6 +216,7 @@ pub struct View {
     pub title: String,
     /// 欄名和內容，沒談到的不列
     pub fields: Vec<(&'static str, String)>,
+    pub to: To,
     pub rows: Vec<Row>,
     /// 「還有 2 樣」；都列出來了是 null
     pub more: Option<String>,
@@ -189,8 +225,8 @@ pub struct View {
     /// 按鈕上面那句：不能按、沒開成、變了
     pub why: Option<String>,
     pub can: bool,
-    /// 按了、還沒回：按鈕旁邊那句
-    pub sending: Option<&'static str>,
+    /// 按鈕旁邊那句：派給誰；按了、還沒回就寫在送
+    pub beside: Option<String>,
     /// 按了、還沒開好：整張收成這一行，其他都不畫
     pub folded: Option<String>,
     /// 她整理的那份的全文（標題、幾個字、字）；沒有在看是 null
@@ -225,9 +261,18 @@ impl Card {
         if was.map(|w| w.0) != now.map(|n| n.0) {
             self.flipped.clear();
             self.all = false;
+            (self.to, self.gone, self.choosing) = (None, false, false);
         }
         let old = std::mem::replace(&mut self.draft, new);
         let (old, new) = (old.unwrap_or_default(), self.draft.as_ref());
+        // 她改版換了人就照她新的
+        if new.is_none_or(|d| d.to != old.to) {
+            (self.to, self.gone) = (None, false);
+        }
+        let here = |at: &String| new.is_some_and(|d| d.choices.iter().any(|c| c.at == *at));
+        if self.to.as_ref().is_some_and(|at| !here(at)) {
+            (self.to, self.gone) = (None, true);
+        }
         let new = new.map(|d| d.attach.as_slice()).unwrap_or_default();
         self.flipped
             .retain(|id| old.attach.iter().any(|a| a.id == *id && new.contains(a)));
@@ -251,6 +296,40 @@ impl Card {
         }
     }
 
+    /// 按「換人」「收起」
+    pub fn choose(&mut self) {
+        self.choosing = !self.choosing;
+    }
+
+    /// 名單上按了這一格
+    pub fn give(&mut self, at: &str) {
+        let here = |d: &Draft| d.asks() && d.choices.iter().any(|c| c.at == at);
+        if self.sending || !self.draft.as_ref().is_some_and(here) {
+            return;
+        }
+        let hers = self.draft.as_ref().is_some_and(|d| d.to == at);
+        self.to = (!hers).then(|| at.to_owned());
+        (self.gone, self.choosing) = (false, false);
+    }
+
+    /// 按得了：後端說可以，或只差派給誰、他選了
+    fn can(&self, d: &Draft) -> bool {
+        !self.gone && (d.can_press || d.needs.as_deref() == Some("to") && self.to.is_some())
+    }
+
+    /// 畫面上這份是哪一張、第幾版、派給誰（換人版次不變）
+    fn seen(&self, d: &Draft) -> String {
+        format!("{}/{}/{}", d.id, d.rev, self.at(d))
+    }
+
+    /// 畫面上寫的那一格；還沒選是空的
+    fn at<'a>(&'a self, d: &'a Draft) -> &'a str {
+        if self.gone {
+            return "";
+        }
+        self.to.as_deref().unwrap_or(&d.to)
+    }
+
     /// 按了「還有 N 樣」
     pub fn show_all(&mut self) {
         self.all = true;
@@ -272,10 +351,10 @@ impl Card {
     /// `seen`：他按的那份（[`View::seen`]）。新的一版剛到、畫面還沒換上的那一下不算
     pub fn press(&mut self, make: bool, seen: &str) -> Option<Press> {
         let d = self.draft.as_ref().filter(|d| d.asks())?;
-        if self.sending || (make && !d.can_press) {
+        if self.sending || (make && !self.can(d)) {
             return None;
         }
-        if d.seen() != seen {
+        if self.seen(d) != seen {
             self.note = Some(CHANGED.into());
             return None;
         }
@@ -285,6 +364,9 @@ impl Card {
             rev: d.rev,
             make,
             keep: keep.map(|a| a.id.clone()).collect(),
+            // 他換過人草稿的版次不變：每次都帶畫面上這個，別台換過也不會送到別的格
+            to: (make && !d.choices.is_empty() && !self.at(d).is_empty())
+                .then(|| self.at(d).to_owned()),
         };
         self.sending = true;
         self.note = None;
@@ -316,7 +398,7 @@ impl Card {
             "pressed" => 4,
             "opened" => 60,
             _ if self.unsure => 4,
-            _ if d.asks() && !d.can_press => 30,
+            _ if d.asks() && (!d.can_press || self.gone) => 30,
             _ => return None,
         };
         Some(Duration::from_secs(secs))
@@ -324,16 +406,41 @@ impl Card {
 
     /// 他拿掉或勾了東西、正在看全文、在送：重開 App 就沒了
     pub fn half(&self) -> bool {
-        self.sending || !self.flipped.is_empty() || self.reading
+        self.sending || !self.flipped.is_empty() || self.to.is_some() || self.reading
     }
 
     /// 沒有草稿、按了先不要的不畫。開好了、有結果的也不畫：對話裡有那一行了
     pub fn view(&self) -> Option<View> {
         let d = self.draft.as_ref();
         let d = d.filter(|d| d.asks() || d.state == "pressed")?;
-        let to = match d.to_name.trim() {
-            "" => d.to.as_str(),
-            name => name,
+        let picked = |at: &str| d.choices.iter().find(|c| c.at == at);
+        let mine = self.to.as_deref().and_then(picked);
+        let to = match (mine, d.to_name.trim()) {
+            _ if self.gone => "",
+            (Some(c), _) => c.name.as_str(),
+            (_, "") => d.to.as_str(),
+            (_, name) => name,
+        };
+        let some = |s: &str| (!s.trim().is_empty()).then(|| s.to_owned());
+        let what = |c: &Choice| some(&c.what);
+        let why = match mine {
+            _ if self.gone => None,
+            Some(c) => Some(what(c).map_or("你選的".into(), |w| format!("你選的・{w}"))),
+            None => (d.to_why.as_deref().and_then(some)).or_else(|| picked(&d.to).and_then(what)),
+        };
+        // 她沒挑到：名單直接開著，不用他找
+        let open = self.choosing || to.is_empty();
+        let now = self.at(d);
+        let others: Vec<_> = (d.choices.iter().filter(|c| c.at != now).cloned()).collect();
+        let given = To {
+            name: if to.is_empty() { "還沒選" } else { to }.into(),
+            why,
+            act: (!others.is_empty() && !to.is_empty()).then_some(if open {
+                "收起"
+            } else {
+                "換人"
+            }),
+            list: if open { others } else { vec![] },
         };
         let folded = (!d.asks()).then(|| format!("交給 {to} 了，等著開任務"));
         let shown = |(i, a): &(usize, &Attach)| self.all || *i < FIRST || self.on(a);
@@ -358,25 +465,32 @@ impl Card {
         let rest = d.attach.len() - rows.len();
         let field = |k, v: &str| (!v.trim().is_empty()).then(|| (k, v.to_owned()));
         let sends_image = d.attach.iter().any(|a| a.kind == "image" && self.on(a));
-        let blocked = d.why.clone().filter(|_| !d.can_press);
+        let blocked = d.why.clone().filter(|_| !self.can(d));
+        let gone = (self.gone && d.asks()).then(|| GONE.to_owned());
         Some(View {
-            seen: d.seen(),
+            seen: self.seen(d),
             title: d.title.clone(),
             fields: [
                 field("目標", &d.goal),
                 field("邊界", &d.bounds),
                 field("驗收方式", &d.check),
-                field("派給", to),
             ]
             .into_iter()
             .flatten()
             .collect(),
+            to: given,
             rows,
             more: (rest > 0).then(|| format!("還有 {rest} 樣")),
             kept: sends_image.then_some(KEPT),
-            why: (self.note.clone()).or(blocked).or_else(|| d.note.clone()),
-            can: d.can_press && !self.sending,
-            sending: self.sending.then_some(SENDING),
+            why: (gone.or_else(|| self.note.clone()))
+                .or(blocked)
+                .or_else(|| d.note.clone()),
+            can: self.can(d) && !self.sending,
+            beside: if self.sending {
+                Some(SENDING.into())
+            } else {
+                (!to.is_empty()).then(|| format!("派給 {to}"))
+            },
             folded,
             reading: self.doc().filter(|_| self.reading).map(|a| {
                 let size = format!("{} 字，接的格讀到的就是這份", grouped(a.size));
@@ -400,6 +514,8 @@ pub struct Press {
     rev: i64,
     make: bool,
     keep: Vec<String>,
+    /// 畫面上那一格；後端還沒有名單（舊的）、按「先不要」就不帶
+    to: Option<String>,
 }
 
 impl Client {
@@ -411,7 +527,10 @@ impl Client {
             return Err(ApiError::Parse("這張草稿讀不懂，請她重新整理一張".into()));
         }
         let path = format!("/knowledge/agents/chief/draft/{}/press", p.id);
-        let body = serde_json::json!({ "rev": p.rev, "do": p.make, "keep": p.keep });
+        let mut body = serde_json::json!({ "rev": p.rev, "do": p.make, "keep": p.keep });
+        if let Some(to) = &p.to {
+            body["to"] = to.as_str().into();
+        }
         let auth = self.bearer()?;
         self.brisk(BRISK, |agent, wait| {
             let req = agent.post(self.url(&path)).header("Authorization", &auth);
@@ -473,8 +592,12 @@ mod tests {
                 ("目標", "寫起來跟手".to_owned()),
                 ("邊界", "不改送出".into()),
                 ("驗收方式", "真手機寫三行".into()),
-                ("派給", "Nook 圖形".into())
             ]
+        );
+        assert_eq!(
+            (v.to.name.as_str(), v.to.act),
+            ("Nook 圖形", None),
+            "舊的後端沒有名單"
         );
         let notes: Vec<_> = v.rows.iter().map(|r| r.note.as_str()).collect();
         assert_eq!(
@@ -503,6 +626,115 @@ mod tests {
         );
     }
 
+    /// 站長 12/31：「希望ai幫我判斷」。她挑好的寫得出為什麼，他不用選；要換才換
+    #[test]
+    fn 派給誰她先挑好_他換了才送() {
+        let list = json!([{"at": "pc/figures", "name": "Nook 圖形", "what": "畫圖表和人物"},
+            {"at": "pc/app", "name": "Nook 前端", "what": "App 的畫面和聲音"}]);
+        let with = |f: &dyn Fn(&mut Value)| {
+            draft(|v| {
+                v["choices"] = list.clone();
+                f(v)
+            })
+        };
+        let mut c = Card::default();
+        c.take(Some(with(&|v| v["to_why"] = json!("這是筆觸的事"))), 0);
+        let to = c.view().unwrap().to;
+        assert_eq!(
+            (to.why.as_deref(), to.act),
+            (Some("這是筆觸的事"), Some("換人"))
+        );
+        assert!(to.list.is_empty() && c.view().unwrap().can);
+        let sent = press(&mut c.clone(), true).unwrap().to;
+        assert_eq!(sent.as_deref(), Some("pc/figures"), "沒換也帶畫面上那個");
+        c.choose();
+        let names = |c: &Card| -> Vec<_> {
+            let l = c.view().unwrap().to.list;
+            l.into_iter().map(|x| x.at).collect()
+        };
+        assert_eq!(names(&c), ["pc/app"], "現在這一格不列");
+        c.give("root/x");
+        assert!(c.to.is_none(), "名單外的不收");
+        c.give("pc/app");
+        let to = c.view().unwrap().to;
+        assert_eq!(
+            (&*to.name, to.why.as_deref()),
+            ("Nook 前端", Some("你選的・App 的畫面和聲音"))
+        );
+        assert!(c.half() && names(&c).is_empty());
+        assert_eq!(
+            press(&mut c.clone(), false).unwrap().to,
+            None,
+            "先不要就不帶"
+        );
+        assert_eq!(press(&mut c, true).unwrap().to.as_deref(), Some("pc/app"));
+        // 她改版換了人：照她新的
+        let mut c = Card::default();
+        c.take(Some(with(&|_| ())), 0);
+        c.give("pc/app");
+        c.take(
+            Some(with(&|v| (v["rev"], v["to"]) = (json!(3), json!("pc/new")))),
+            0,
+        );
+        assert!(c.to.is_none());
+        // 沒挑到：名單直接開著；只差這個，選了就能按
+        let none = with(&|v| {
+            (v["to"], v["to_name"]) = (json!(""), json!(""));
+            (v["can_press"], v["why"], v["needs"]) =
+                (json!(false), json!("還沒選派給誰"), json!("to"));
+        });
+        let mut c = Card::default();
+        c.take(Some(none.clone()), 0);
+        let v = c.view().unwrap();
+        assert_eq!((&*v.to.name, v.to.list.len(), v.can), ("還沒選", 2, false));
+        c.give("pc/app");
+        let v = c.view().unwrap();
+        assert!(v.can && v.why.is_none());
+        // 還差別的，選了也不能按
+        let mut c = Card::default();
+        let more = Draft {
+            needs: None,
+            why: Some("還差標題".into()),
+            ..none
+        };
+        c.take(Some(more), 0);
+        c.give("pc/app");
+        assert!(!c.view().unwrap().can && press(&mut c, true).is_none());
+    }
+
+    /// 他選的那格從名單不見了：不會默默換回她挑的，等他再選；照舊畫面按的那一下也不送
+    #[test]
+    fn 他選的那格不見了_再選一次才送() {
+        let with = |ats: &[&str]| {
+            let list: Vec<_> = (ats.iter())
+                .map(|at| json!({"at": at, "name": at, "what": "x"}))
+                .collect();
+            draft(|v| v["choices"] = json!(list))
+        };
+        let mut c = Card::default();
+        c.take(Some(with(&["pc/figures", "pc/app"])), 0);
+        let hers = c.view().unwrap().seen;
+        c.give("pc/app");
+        let old = c.view().unwrap().seen;
+        assert_eq!(c.clone().press(true, &hers), None, "畫面還寫著她挑的");
+        for _ in 0..2 {
+            c.take(Some(with(&["pc/figures"])), 0);
+            let v = c.view().unwrap();
+            assert_eq!((&*v.to.name, v.can, v.beside), ("還沒選", false, None));
+            assert_eq!(v.why.as_deref(), Some(GONE));
+            assert_eq!(v.to.list.len(), 1, "她挑的那格也要能選");
+            assert_eq!(c.press(true, &old), None);
+            assert_eq!(press(&mut c, true), None);
+            assert!(c.again().is_some());
+        }
+        c.give("pc/figures");
+        assert_eq!(c.clone().press(true, &old), None, "按的是寫著另一格的畫面");
+        assert_eq!(
+            press(&mut c, true).unwrap().to.as_deref(),
+            Some("pc/figures")
+        );
+    }
+
     /// 圖一張一張由他勾：後端說預設要送也不算。勾了才寫會留在任務卡上；拿掉的不送
     #[test]
     fn 圖預設不送_勾了才寫會留著() {
@@ -515,11 +747,14 @@ mod tests {
         assert_eq!(c.view().unwrap().rows[1].act, "放回");
         assert_eq!(press(&mut c, true).unwrap().keep, ["doc", "s2", "i41"]);
         assert_eq!(press(&mut c, true), None, "還沒回：連按不會送兩次");
-        assert_eq!(c.view().unwrap().sending, Some(SENDING));
+        assert_eq!(c.view().unwrap().beside.as_deref(), Some(SENDING));
         c.flip("i40");
         c.pressed(Err("連線失敗".into()));
         let v = c.view().unwrap();
-        assert_eq!((v.why.as_deref(), v.sending), (Some("連線失敗"), None));
+        assert_eq!(
+            (v.why.as_deref(), v.beside.as_deref()),
+            (Some("連線失敗"), Some("派給 Nook 圖形"))
+        );
         assert_eq!(
             press(&mut c, true).unwrap().keep,
             ["doc", "s2", "i41"],
@@ -685,6 +920,32 @@ mod tests {
             let e = api.press_draft(&odd).unwrap_err().to_string();
             assert!(e.contains("讀不懂"), "{id}: {e}");
         }
+    }
+
+    /// 派給誰真的放進送出的內容：少了會送到後端記的那一格
+    #[test]
+    fn 要做送出去的內容帶著派給誰() {
+        let took = json!({"draft": raw()}).to_string();
+        let (base, h) = serve_many(vec![
+            reply("200 OK", "", took.as_bytes()),
+            reply("200 OK", "", took.as_bytes()),
+        ]);
+        let api = client(&base);
+        let mut c = Card::default();
+        let list = json!([{"at": "pc/figures", "name": "a"}, {"at": "pc/app", "name": "b"}]);
+        c.take(Some(draft(|v| v["choices"] = list)), 0);
+        c.give("pc/app");
+        api.press_draft(&press(&mut c.clone(), true).unwrap())
+            .unwrap();
+        api.press_draft(&press(&mut c, false).unwrap()).unwrap();
+        let sent: Vec<Value> = (h.join().unwrap().iter())
+            .map(|r| serde_json::from_str(&r[r.find('{').unwrap()..]).unwrap())
+            .collect();
+        assert_eq!(
+            (&sent[0]["to"], &sent[0]["do"]),
+            (&json!("pc/app"), &json!(true))
+        );
+        assert!(sent[1].get("to").is_none());
     }
 
     #[test]

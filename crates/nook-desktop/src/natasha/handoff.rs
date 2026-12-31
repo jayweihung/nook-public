@@ -7,7 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{div, prelude::*, rgb, AnyElement, Context};
 use nook_core::api::ApiError;
-use nook_core::handoff::{Card, Draft, Row, View, DO, NO};
+use nook_core::handoff::{Card, Draft, Row, To, View, DO, NO};
 
 use super::{seen_view, Natasha};
 use crate::theme::{px, tx, Tokens};
@@ -120,6 +120,8 @@ impl Root {
             "read" => self.natasha.card_mut().read(true),
             "back" => self.natasha.card_mut().read(false),
             "more" => self.natasha.card_mut().show_all(),
+            "to" => self.natasha.card_mut().choose(),
+            to if to.contains('/') => self.natasha.card_mut().give(to),
             id => self.natasha.card_mut().flip(id),
         }
         cx.notify();
@@ -172,6 +174,7 @@ impl Root {
             .gap(px(8.))
             .child(div().text_size(tx(15.)).child(v.title))
             .children(fields)
+            .child(self.card_to(v.to, t, cx))
             .when(some, |d| d.child(muted("附上什麼".into()).pt(px(4.))))
             .children(rows)
             .when(!pictures.is_empty(), |d| {
@@ -198,7 +201,7 @@ impl Root {
                     .justify_end()
                     .gap(px(8.))
                     .pt(px(4.))
-                    .children(v.sending.map(|s| muted(s.into())))
+                    .children(v.beside.map(muted))
                     .child(
                         Button::new("card-no").ghost().label(NO).on_click(
                             cx.listener(move |r, _, _, cx| r.card_press(false, &same, cx)),
@@ -214,6 +217,45 @@ impl Root {
                             ),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// 派給誰、為什麼是它；要換才按「換人」，名單列在下面，按一格就換
+    fn card_to(&self, to: To, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let muted = |s: String| div().text_size(tx(12.)).text_color(rgb(t.muted)).child(s);
+        let hover = rgb(t.hover);
+        let list = to.list.into_iter().map(|c| {
+            let at = c.at.clone();
+            (div().id(gpui_kit::SharedString::from(format!("card-to-{}", c.at))))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(div().text_size(tx(13.)).child(c.name))
+                .when(!c.what.is_empty(), |d| d.child(muted(c.what)))
+                .on_click(cx.listener(move |r, _, _, cx| {
+                    r.natasha.card_mut().give(&at);
+                    cx.notify();
+                }))
+        });
+        let list: Vec<_> = list.collect();
+        (div().flex().items_start().gap(px(10.)))
+            .child(muted("派給".into()).w(px(56.)).flex_none().pt(px(1.)))
+            .child(
+                (div().flex_1().min_w_0().flex().flex_col().gap(px(2.)))
+                    .child(div().text_size(tx(13.)).child(to.name))
+                    .children(to.why.map(muted))
+                    .children(list),
+            )
+            .children(to.act.map(|s| {
+                (Button::new("card-to").xsmall().ghost().label(s)).on_click(cx.listener(
+                    |r, _, _, cx| {
+                        r.natasha.card_mut().choose();
+                        cx.notify();
+                    },
+                ))
+            }))
             .into_any_element()
     }
 

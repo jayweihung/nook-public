@@ -87,7 +87,7 @@ impl Root {
             "wiki-page" => self.go(Section::Wiki, cx),
             // 教室首頁按「上課」
             "enter" => self.enter_seat(arg.to_owned(), cx),
-            "seat" => drop(self.hand_tell(arg.to_owned(), false, true, By::Type, cx)),
+            "seat" => drop(self.hand_tell(arg.to_owned(), false, By::Type, cx)),
             "seat-more" => self.hand_ask(arg.to_owned(), cx),
             "seat-talk" => self.hand_talk_down(cx),
             "seat-talk-go" => self.hand_talk_go(cx),

@@ -22,6 +22,9 @@ pub struct VpStyle {
     pub width_ratio: Option<f64>,
     /// 價值區的兩個價位（順序不拘）：價位在外面的長條畫淡，一眼看出 70% 的量在哪。None＝全部一樣
     pub value_area: Option<(f64, f64)>,
+    /// 畫每個價位的外盤減內盤，不畫分價量：零線在長條區中間，正的往右（漲色）、負的往左（跌色），
+    /// 差最大的那格占半個長條區。日 K 估算（`DailyApprox`）不分買賣，什麼都不畫
+    pub delta: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +52,9 @@ pub struct VolumeProfile {
     pub down_color: String,
     pub accent_color: String,
 }
+
+/// 零線（深淺底都看得到的灰）
+const ZERO_LINE: &str = "rgba(128, 128, 128, 0.8)";
 
 /// computeVpLayout：長條區的寬
 pub fn histogram_width(chart_width: f64, pane_width: f64) -> f64 {
@@ -115,8 +121,20 @@ pub fn draw_styled(
     if vp.levels.is_empty() || max_vol.is_nan() || max_vol <= 0.0 {
         return;
     }
+    if style.delta && vp.mode == VpMode::DailyApprox {
+        return;
+    }
     let hw = histogram_width_with(chart_width, pane_width, style.width_ratio);
     let (hpr, vpr) = (scope.horizontal_pixel_ratio, scope.vertical_pixel_ratio);
+    // 買賣差的零線和最大的差；zero_span 是零線要畫的上下範圍
+    let zero = if left {
+        hw / 2.0
+    } else {
+        pane_width - hw / 2.0
+    };
+    let diff = |l: &VpLevel| l.buy_volume - l.sell_volume;
+    let max_diff = vp.levels.iter().map(|l| diff(l).abs()).fold(0.0, f64::max);
+    let mut zero_span: Option<(f64, f64)> = None;
     let width = |v: f64| {
         if v > 0.0 {
             (v / max_vol * hw).max(1.0)
@@ -145,6 +163,24 @@ pub fn draw_styled(
             .value_area
             .is_some_and(|(a, b)| l.price < a.min(b) || l.price > a.max(b));
         let (up, down, accent) = if dim { &outside } else { &inside };
+        if style.delta {
+            if l.total_volume > 0.0 {
+                let (a, b) = zero_span.unwrap_or((top, bottom));
+                zero_span = Some((a.min(top), b.max(bottom)));
+                let d = diff(l);
+                if d != 0.0 {
+                    let w = (d.abs() / max_diff * hw / 2.0).max(1.0);
+                    let (x, color) = if d > 0.0 {
+                        (zero, up)
+                    } else {
+                        (zero - w, down)
+                    };
+                    ctx.set_fill_style(color);
+                    ctx.fill_rect(x * hpr, top * vpr, w * hpr, (bottom - top) * vpr);
+                }
+            }
+            continue;
+        }
         // 從貼齊的那一邊往裡排：分時是 [買][賣]，靠右時賣貼右緣、靠左時買貼左緣
         let mut parts: Vec<(f64, &String)> = match vp.mode {
             VpMode::Tick if l.total_volume > 0.0 => {
@@ -165,6 +201,10 @@ pub fn draw_styled(
             }
             edge += if left { w } else { -w };
         }
+    }
+    if let Some((top, bottom)) = zero_span {
+        ctx.set_fill_style(ZERO_LINE);
+        ctx.fill_rect((zero - 0.5) * hpr, top * vpr, hpr, (bottom - top) * vpr);
     }
 }
 
@@ -342,6 +382,7 @@ mod tests {
                 width_ratio: Some(0.3),
                 // 順序反過來給也一樣；剛好在邊上的 10、12 算裡面
                 value_area: Some((12.0, 10.0)),
+                delta: false,
             },
         );
         let got: Vec<(f64, f64, String)> =
@@ -371,6 +412,7 @@ mod tests {
             VpStyle {
                 width_ratio: None,
                 value_area: Some((10.0, 12.0)),
+                delta: false,
             },
         );
         let got: Vec<String> = rects(&ctx).into_iter().map(|r| r.4).collect();
@@ -395,6 +437,53 @@ mod tests {
             false,
         );
         assert!(rects(&ctx).is_empty());
+    }
+
+    /// 寬 1000、圖區 900 → 長條區 162：零線靠右在 819、靠左在 81，最大的差（40）占 81
+    #[test]
+    fn delta_is_buy_minus_sell_around_a_zero_line() {
+        let mut vp = VolumeProfile {
+            levels: vec![
+                level(10.0, 60.0, 20.0),
+                level(11.0, 10.0, 30.0),
+                level(12.0, 5.0, 5.0),
+                level(13.0, 0.0, 0.0),
+            ],
+            mode: VpMode::Tick,
+            up_color: "#ef5350".into(),
+            down_color: "#26a69a".into(),
+            accent_color: "#2962ff".into(),
+        };
+        let scope = Scope {
+            bitmap_width: 900.0,
+            bitmap_height: 400.0,
+            horizontal_pixel_ratio: 1.0,
+            vertical_pixel_ratio: 1.0,
+        };
+        let ys = [Some(300.0), Some(200.0), Some(100.0), Some(50.0)];
+        let run = |vp: &VolumeProfile, left: bool| {
+            let mut ctx = Canvas::default();
+            let style = VpStyle {
+                delta: true,
+                ..VpStyle::default()
+            };
+            draw_styled(&mut ctx, &scope, vp, &ys, 1000.0, 900.0, 400.0, left, style);
+            rects(&ctx)
+        };
+        let up = "rgba(239, 83, 80, 0.65)".to_string();
+        let down = "rgba(38, 166, 154, 0.65)".to_string();
+        // 差 0 的價位沒有長條、但零線蓋得到；沒量的價位都不算
+        let want = |zero: f64| {
+            vec![
+                (zero, 294.0, 81.0, 12.0, up.clone()),
+                (zero - 40.5, 194.0, 40.5, 12.0, down.clone()),
+                (zero - 0.5, 94.0, 1.0, 212.0, ZERO_LINE.to_string()),
+            ]
+        };
+        assert_eq!(run(&vp, false), want(819.0));
+        assert_eq!(run(&vp, true), want(81.0));
+        vp.mode = VpMode::DailyApprox;
+        assert!(run(&vp, false).is_empty());
     }
 
     #[test]
