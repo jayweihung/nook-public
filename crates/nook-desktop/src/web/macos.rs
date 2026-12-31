@@ -17,6 +17,7 @@ use objc2_foundation::NSObjectProtocol;
 use objc2_web_kit::{
     WKNavigationAction, WKNavigationActionPolicy, WKNavigationDelegate, WKNavigationType, WKWebView,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use wry::WebViewExtMacOS;
 
 pub fn build(window: &Window, kind: super::Kind) -> Result<super::Page, String> {
@@ -38,11 +39,13 @@ pub fn build(window: &Window, kind: super::Kind) -> Result<super::Page, String> 
     let keys = (kind == super::Kind::Reader)
         .then(|| Keys::new(web.webview().into_super(), mtm))
         .flatten();
+    let press = Press::new(web.webview().into_super(), mtm);
     Ok(super::Page {
         web,
         zoom: std::cell::Cell::new(1.),
         _nav: nav,
         _keys: keys,
+        _press: press,
     })
 }
 
@@ -87,6 +90,104 @@ impl Drop for Keys {
         // SAFETY: 就是 addLocalMonitor 給的那個
         unsafe { NSEvent::removeMonitor(&self.0) };
     }
+}
+
+/// 按進網頁就說一聲（[`super::pressed_inbox`]）。事件照樣往下傳
+pub struct Press(Retained<AnyObject>);
+
+impl Press {
+    fn new(web: Retained<WKWebView>, mtm: MainThreadMarker) -> Option<Self> {
+        let seen = block2::RcBlock::new(move |e: NonNull<NSEvent>| {
+            // SAFETY: AppKit 給的事件，這次呼叫裡都有效
+            let at = unsafe { e.as_ref() };
+            // 收起來的頁面還留著原本的大小，不能算
+            if !web.isHiddenOrHasHiddenAncestor()
+                && web.window().is_some()
+                && web.window() == at.window(mtm)
+            {
+                let p = web.convertPoint_fromView(at.locationInWindow(), None);
+                let size = web.bounds().size;
+                if p.x >= 0. && p.y >= 0. && p.x < size.width && p.y < size.height {
+                    let _ = super::pressed_chan().0.try_send(());
+                }
+            }
+            e.as_ptr()
+        });
+        let mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown;
+        // SAFETY: 回的就是收到的那個事件
+        unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &seen) }.map(Self)
+    }
+}
+
+impl Drop for Press {
+    fn drop(&mut self) {
+        // SAFETY: 就是 addLocalMonitor 給的那個
+        unsafe { NSEvent::removeMonitor(&self.0) };
+    }
+}
+
+/// 鍵盤在網頁裡，就還給網頁外面那一層（gpui 的 view）
+pub fn keys_back(window: &Window) {
+    let Ok(RawWindowHandle::AppKit(h)) = HasWindowHandle::window_handle(window).map(|h| h.as_raw())
+    else {
+        return;
+    };
+    // SAFETY: 視窗還在（借著 `window`），這個 view 就有效；畫面都在主執行緒
+    let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
+    let Some(native) = view.window() else { return };
+    let mut at = native
+        .firstResponder()
+        .and_then(|r| r.downcast::<NSView>().ok());
+    while let Some(v) = at {
+        if v.downcast_ref::<WKWebView>().is_some() {
+            native.makeFirstResponder(Some(view));
+            return;
+        }
+        // SAFETY: 主執行緒，view 樹沒在改
+        at = unsafe { v.superview() };
+    }
+}
+
+/// 測試用：跟真的一樣從系統事件送一個鍵、點一下（`dispatch_keystroke` 直接進 gpui，看不出鍵盤其實在書頁裡）
+#[cfg(debug_assertions)]
+pub fn real_input(step: &str, arg: &str) {
+    use objc2_app_kit::{NSApplication, NSEventType};
+    use objc2_foundation::{NSPoint, NSString};
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(w) = app.windows().iter().find(|w| w.isVisible()) else {
+        return;
+    };
+    let mut events = Vec::new();
+    if step == "nk" {
+        let (chars, code) = match arg {
+            "backspace" => ("\u{7f}".to_owned(), 51),
+            "left" => ("\u{f702}".to_owned(), 123),
+            "right" => ("\u{f703}".to_owned(), 124),
+            c => (c.to_owned(), 0),
+        };
+        let s = NSString::from_str(&chars);
+        for t in [NSEventType::KeyDown, NSEventType::KeyUp] {
+            events.push(NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                t, NSPoint::ZERO, NSEventModifierFlags::empty(), 0., w.windowNumber(), None, &s, &s, false, code,
+            ));
+        }
+    } else if let Some((x, y)) = arg.split_once(',') {
+        let (x, y) = (x.parse().unwrap_or(0.), y.parse().unwrap_or(0.));
+        let h = w.contentView().map_or(0., |v| v.bounds().size.height);
+        for t in [NSEventType::LeftMouseDown, NSEventType::LeftMouseUp] {
+            events.push(NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                t, NSPoint::new(x, h - y), NSEventModifierFlags::empty(), 0., w.windowNumber(), None, 0, 1, 1.,
+            ));
+        }
+    }
+    for e in events.into_iter().flatten() {
+        app.postEvent_atStart(&e, false);
+    }
+    let who = w.firstResponder().map(|r| r.class().name().to_owned());
+    eprintln!("nook: {step} {arg} 之前鍵盤在 {who:?}");
 }
 
 /// 鍵盤現在在不在這個 webview 裡

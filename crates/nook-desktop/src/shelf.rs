@@ -126,7 +126,11 @@ pub(crate) fn search_box(q: &Entity<InputState>) -> AnyElement {
 
 impl Root {
     /// 搜尋框第一次畫時建（要 window）
-    fn shelf_query(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+    pub(crate) fn shelf_query(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
         if let Some(q) = &self.shelf_ui.query {
             return q.clone();
         }

@@ -434,6 +434,9 @@ struct Root {
     _link_inbox: Task<()>,
     _gone_inbox: Task<()>,
     _opened_inbox: Task<()>,
+    _pressed_inbox: Task<()>,
+    /// 上一次畫的時候焦點在哪（[`Root::keys_follow`]）
+    keys_at: Option<gpui_kit::FocusHandle>,
     /// 熱門每分鐘看一次要不要重拿（側欄的數字、報告寫好的提示）
     _hot_tick: Task<()>,
 }
@@ -591,6 +594,18 @@ impl Root {
                 }
             }
         });
+        // 按進網頁：輸入框的焦點放掉，不然框還亮著、打的字卻進了網頁
+        let pressed = web::pressed_inbox();
+        let _pressed_inbox = cx.spawn_in(window, async move |this, cx| {
+            while pressed.recv().await.is_ok() {
+                if this
+                    .update_in(cx, |r, window, cx| window.focus(&r.focus, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let _hot_tick = cx.spawn(async move |this, cx| loop {
             let on = this.update(cx, |r, cx| {
                 r.hot_tick(cx);
@@ -651,6 +666,8 @@ impl Root {
             _link_inbox,
             _gone_inbox,
             _opened_inbox,
+            _pressed_inbox,
+            keys_at: None,
             _hot_tick,
             section: Section::Library,
             book_from: None,
@@ -1710,6 +1727,19 @@ impl Root {
         self.llm = llm::Llm::default();
     }
 
+    /// 焦點換到輸入框（點的、快捷鍵開的都算），鍵盤就從網頁拿回來。
+    /// 回到最外層的不拿：剛按進書頁時方向鍵是要翻頁
+    fn keys_follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = window.focused(cx);
+        if now == self.keys_at {
+            return;
+        }
+        if now.as_ref().is_some_and(|f| *f != self.focus) {
+            web::keys_back(window);
+        }
+        self.keys_at = now;
+    }
+
     /// 登出：畫面回登入，背景撤金鑰、清本機
     fn sign_out(&mut self, cx: &mut Context<Self>) {
         let Some((api, line)) = self.leave(cx) else {
@@ -2350,6 +2380,7 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keys_follow(window, cx);
         voice::frame();
         self.wiki_src_input(window, cx);
         let t = theme::tokens(window);
@@ -3413,6 +3444,9 @@ impl Root {
                                 r.natasha_heard(arg.to_owned(), cx);
                             });
                         }
+                        // 真的系統按鍵、點擊
+                        #[cfg(target_os = "macos")]
+                        ("nk" | "nc", _) => web::real_input(kind, arg),
                         ("do", _) => {
                             let _ = this.update(cx, |r, cx| r.trace_do(arg, cx));
                         }
@@ -3602,5 +3636,28 @@ mod tests {
         assert_eq!(what(&r, cx), Some("劃線沒存到"));
         r.update(cx, |r, _| r.reading = None);
         assert_eq!(what(&r, cx), None);
+    }
+
+    /// #1496：按進書頁，輸入框要放掉（不能還亮著）；點回輸入框，鍵盤要從書頁拿回來。
+    /// 回最外層時不拿：剛按進書頁，方向鍵是要翻頁
+    #[gpui_kit::test]
+    fn the_keyboard_follows_the_press(cx: &mut gpui_kit::TestAppContext) {
+        let (r, cx) = root(cx);
+        let q = r.update_in(cx, |r, w, cx| r.shelf_query(w, cx));
+        let took = |cx: &mut gpui_kit::VisualTestContext| {
+            let was = web::KEYS_BACK.get();
+            r.update_in(cx, |r, w, cx| r.keys_follow(w, cx));
+            web::KEYS_BACK.get() - was
+        };
+        q.update_in(cx, |q, w, cx| q.focus(w, cx));
+        assert_eq!(took(cx), 1, "點輸入框");
+        assert_eq!(took(cx), 0, "沒換地方就不再拿");
+        web::press();
+        cx.run_until_parked();
+        let root_has = r.update_in(cx, |r, w, _| r.focus.is_focused(w));
+        assert!(root_has, "按進書頁，輸入框放掉");
+        assert_eq!(took(cx), 0, "鍵盤留給書頁");
+        q.update_in(cx, |q, w, cx| q.focus(w, cx));
+        assert_eq!(took(cx), 1, "再點回輸入框");
     }
 }

@@ -72,4 +72,4 @@ raw-window-handle = "=0.6.2"
 webview2-com = "=0.39.1"
 windows-core = "=0.62.2"
 # 本機 Natasha 用這台自己的聲音念：SAPI（src/local_say.rs）；wry 已經帶了這版
-windows = { version = "=0.62.2", features = ["Win32_Media_Speech", "Win32_System_Com"] }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_Media_Speech", "Win32_System_Com", "Win32_UI_Input_KeyboardAndMouse"] }

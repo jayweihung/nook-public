@@ -24,6 +24,8 @@ use nook_core::trend::{self, YtMsg, YT_CSP};
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(all(debug_assertions, target_os = "macos"))]
+pub use macos::real_input;
 #[cfg(windows)]
 mod win;
 
@@ -119,6 +121,48 @@ fn gone(kind: Kind, whole: bool) {
 
 /// 開好了（true）或開不起來（false）的是哪一頁；Windows 要等一下才知道
 type Opened = (Kind, bool);
+
+/// 使用者按進網頁（書、報告、影片、動畫）：鍵盤跟著過去了，App 的輸入框不能還亮著
+type Pressed = (async_channel::Sender<()>, async_channel::Receiver<()>);
+
+#[cfg(not(test))]
+fn pressed_chan() -> Pressed {
+    static C: OnceLock<Pressed> = OnceLock::new();
+    C.get_or_init(async_channel::unbounded).clone()
+}
+
+/// 測試一條執行緒一份：好幾個 App 同時在跑，共用的話訊號會被別的測試收走
+#[cfg(test)]
+fn pressed_chan() -> Pressed {
+    thread_local!(static C: Pressed = async_channel::unbounded());
+    C.with(Clone::clone)
+}
+
+pub fn pressed_inbox() -> async_channel::Receiver<()> {
+    pressed_chan().1
+}
+
+/// 鍵盤在某個網頁裡就拿回來給 App。gpui 不認得 wry 加的子 view，換焦點時不會自己拿：
+/// 字母會一路傳到輸入框，刪除、方向鍵、注音卻被網頁吃掉（#1496）
+pub fn keys_back(window: &Window) {
+    #[cfg(test)]
+    KEYS_BACK.set(KEYS_BACK.get() + 1);
+    #[cfg(target_os = "macos")]
+    macos::keys_back(window);
+    #[cfg(windows)]
+    win::keys_back(window);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = window;
+}
+
+#[cfg(test)]
+thread_local!(pub static KEYS_BACK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+
+/// 測試當作按進網頁
+#[cfg(test)]
+pub fn press() {
+    let _ = pressed_chan().0.try_send(());
+}
 
 fn opened_chan() -> &'static (
     async_channel::Sender<Opened>,
@@ -506,6 +550,9 @@ pub struct Page {
     /// 書頁裡的 E 鍵；頁面收掉就拿掉
     #[cfg(target_os = "macos")]
     _keys: Option<macos::Keys>,
+    /// 按進這一頁；頁面收掉就拿掉
+    #[cfg(target_os = "macos")]
+    _press: Option<macos::Press>,
     /// WebView2 的資料夾；建立時讀，跟著頁面留著
     #[cfg(windows)]
     _context: wry::WebContext,

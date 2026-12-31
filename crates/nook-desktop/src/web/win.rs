@@ -23,7 +23,11 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
 };
-use webview2_com::{take_pwstr, NavigationStartingEventHandler, ProcessFailedEventHandler};
+use webview2_com::{
+    take_pwstr, FocusChangedEventHandler, NavigationStartingEventHandler, ProcessFailedEventHandler,
+};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_core::{Interface, BOOL, PWSTR};
 use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
@@ -40,6 +44,18 @@ pub fn open_later(slot: super::Slot, kind: super::Kind, window: &mut Window, cx:
             let _ = cx.update(|window, _| window.refresh());
         })
         .detach();
+}
+
+/// 鍵盤在網頁裡，就還給 gpui 的視窗（已經在那裡時系統什麼都不做）
+pub fn keys_back(window: &Window) {
+    if let Ok(RawWindowHandle::Win32(h)) =
+        HasWindowHandle::window_handle(window).map(|h| h.as_raw())
+    {
+        // SAFETY: 視窗還在（借著 `window`），handle 有效
+        if let Err(e) = unsafe { SetFocus(Some(HWND(h.hwnd.get() as *mut _))) } {
+            eprintln!("nook: 鍵盤拿不回來：{e}");
+        }
+    }
 }
 
 /// 滑鼠側鍵、手勢的上一頁／下一頁：會退到空白的閱讀器、甚至上一本書，一律不要（#692）。
@@ -110,6 +126,15 @@ fn build(hwnd: NonZeroIsize, kind: super::Kind) -> Result<super::Page, String> {
     };
     if let Err(e) = hung {
         eprintln!("nook: 頁面當掉時不會知道：{e}");
+    }
+    // 鍵盤進了這一頁
+    let mut token = 0i64;
+    let heard = FocusChangedEventHandler::create(Box::new(|_, _| {
+        let _ = super::pressed_chan().0.try_send(());
+        Ok(())
+    }));
+    if let Err(e) = unsafe { web.controller().add_GotFocus(&heard, &mut token) } {
+        eprintln!("nook: 按進頁面時不會知道：{e}");
     }
     // 主框架的網址 wry 已經擋（它先掛、先跑，這裡再取消不會被蓋掉）；這裡擋上一頁／下一頁，
     // 閱讀器再看是不是使用者按的連結（報告的交給系統瀏覽器）
