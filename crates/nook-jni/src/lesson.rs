@@ -728,7 +728,7 @@ pub fn close() -> Value {
 }
 
 /// 手機的中文字型：svg 裡寫的是 Noto Sans TC 這些，手機上叫 Noto Sans CJK TC
-fn fonts() -> Arc<usvg::fontdb::Database> {
+pub(crate) fn fonts() -> Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
@@ -739,9 +739,11 @@ fn fonts() -> Arc<usvg::fontdb::Database> {
         }
         let named = |k: &str| {
             let mut all = db.faces().flat_map(|f| &f.families).map(|(n, _)| n);
-            all.find(|n| n.contains("Sans") && n.contains(k)).cloned()
+            all.find(|n| n.contains(k)).cloned()
         };
-        if let Some(n) = named("CJK TC").or_else(|| named("CJK")) {
+        // 編譯機沒有 Noto，中文字型只有文泉驛
+        let han = ["Sans CJK TC", "Sans CJK", "WenQuanYi"];
+        if let Some(n) = han.into_iter().find_map(named) {
             db.set_sans_serif_family(n.clone());
             db.set_serif_family(n);
         }

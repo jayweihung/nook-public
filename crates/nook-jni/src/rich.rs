@@ -60,7 +60,10 @@ pub(crate) fn said(text: &str) -> Value {
             }
         }
     }
-    run.json()
+    let mut v = run.json();
+    // 念給看不見的人聽的：公式寫成一行，不念原始碼
+    v["say"] = nook_core::math::flat(text).into();
+    v
 }
 
 /// 同 [`script`]，再把老師正在講的那句（`text` 的位元組範圍）標成 "said"（#762，像影音逐字稿的目前那句）
@@ -293,8 +296,12 @@ impl Doc<'_> {
 fn formula(tex: &str, own: bool, em: f32, color: u32) -> Option<Vec<u8>> {
     let (svg, w, h, down) =
         nook_core::math::typeset(tex, own)?.svg_line(em, &format!("#{color:06x}"));
-    // 字形都是線條，不用載系統字型；一條最長 4 KB，寬的也留得下
-    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).ok()?;
+    // 數學字形都是線條；`\text{}` 裡的中文是 <text>，要有系統字型才畫得出來。一條最長 4 KB，寬的也留得下
+    let mut opt = usvg::Options::default();
+    if svg.contains("<text") {
+        opt.fontdb = crate::lesson::fonts();
+    }
+    let tree = usvg::Tree::from_str(&svg, &opt).ok()?;
     let px = |x: f32| (x.ceil() as u32).clamp(1, 8192);
     let mut map = tiny_skia::Pixmap::new(px(w), px(h))?;
     resvg::render(&tree, tiny_skia::Transform::identity(), &mut map.as_mut());
@@ -403,11 +410,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn 公式裡的中文字畫得出來() {
+        // 手機的系統字型一定有中文；沒裝中文字型的測試機量不出來
+        let named = |n: &String| {
+            ["CJK", "PingFang", "Heiti", "WenQuanYi"]
+                .iter()
+                .any(|k| n.contains(k))
+        };
+        if !(crate::lesson::fonts().faces()).any(|f| f.families.iter().any(|(n, _)| named(n))) {
+            return eprintln!("這台沒有中文字型，沒測到");
+        }
+        let ink = |tex: &str| {
+            let png = formula(tex, false, 40., 0).unwrap();
+            let map = tiny_skia::Pixmap::decode_png(&png[4..]).unwrap();
+            map.pixels().iter().filter(|p| p.alpha() > 128).count()
+        };
+        assert!(ink(r"\text{寬度}") > 200, "中文字是空白");
+        assert!(ink(r"\sqrt{\text{每頭寬度}}") > ink(r"\sqrt{x}") + 400);
+    }
+
+    #[test]
     fn a_lesson_line_marks_formulas_where_the_words_are() {
         let v = said("電洞 $n_i^2$ 個");
         assert_eq!(v["text"], "電洞 $n_i^2$ 個");
         assert_eq!(v["spans"], json!([[3, 10, "m", 0, "n_i^2"]]));
-        assert_eq!(said("a_1 * b"), json!({"text": "a_1 * b", "spans": []}));
+        assert_eq!(v["say"], "電洞 nᵢ² 個");
+        assert_eq!(
+            said("a_1 * b"),
+            json!({"text": "a_1 * b", "spans": [], "say": "a_1 * b"})
+        );
     }
 
     #[test]

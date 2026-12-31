@@ -143,9 +143,7 @@ impl Knob {
         }
         match self.unit.as_str() {
             "" if self.max <= 1. => format!("{:.0}%", v * 100.),
-            // si 把 1 奈以下當雜訊寫成 0，電容要寫得出皮法拉
-            "µF" if v < 1e-3 => si(v * 1e6, "pF"),
-            "µF" => si(v * 1e-6, "F"),
+            "µF" => farads(v),
             u => si(v, u),
         }
     }
@@ -242,6 +240,9 @@ const SHAPE: [&str; 3] = ["正弦波", "方波", "三角波"];
 /// 桌上有訊號產生器時，一次看幾個週期；後端最多算 100 個，留一點
 const CYCLES: f64 = 10.;
 const MAX_CYCLES: f64 = 99.;
+/// 後端說這樣還是算不完（零件多、轉折多，事先估不準）：每次縮成幾成再送，最多幾次
+const SHORTER: f64 = 0.7;
+const MAX_CUT: i32 = 5;
 
 /// 桌上的東西有幾個接頭
 fn plugs(kind: &str) -> usize {
@@ -648,6 +649,15 @@ pub struct Fault {
     pub part: String,
 }
 
+/// 電容，給的是 µF：`100 pF`、`4.7 µF`。[`si`] 把 1 奈以下當雜訊寫成 0，電容要寫得出皮法拉
+pub fn farads(uf: f64) -> String {
+    if uf < 1e-3 {
+        si(uf * 1e6, "pF")
+    } else {
+        si(uf * 1e-6, "F")
+    }
+}
+
 /// 帶單位的數字，三位有效：`20.9 mA`、`1.5 kΩ`
 pub fn si(x: f64, unit: &str) -> String {
     let a = x.abs();
@@ -686,6 +696,8 @@ pub struct Lab {
     pub tasks: Vec<Task>,
     /// 課寫的一次看多久；沒寫照訊號的頻率抓
     span: Option<f64>,
+    /// 後端說一次算不完、這個接法已經自己縮短幾次
+    cut: i32,
     undo: Vec<(Vec<Part>, Vec<Wire>)>,
     /// 接法改一次換一個號碼（[`fresh`]）：晚回來的那次不蓋掉
     rev: u64,
@@ -867,6 +879,7 @@ impl Lab {
     fn touch(&mut self) {
         self.rev = fresh();
         self.fault = None;
+        self.cut = 0;
     }
 
     /// 接法、旋鈕動一次就換：變了才要重算
@@ -1324,16 +1337,23 @@ impl Lab {
         } else {
             want
         };
+        let want = want * SHORTER.powi(self.cut);
         match self.table.span_s[..] {
             [lo, hi, ..] if lo <= hi => Some(want.clamp(lo, hi)),
             _ => Some(want),
         }
     }
 
-    /// 算好了；接法又改過的那次不要。沒算成時上一次的讀數收掉，免得看成現在的
-    pub fn got(&mut self, rev: u64, got: std::result::Result<Reply, Fault>) {
+    /// 算好了；接法又改過的那次不要。沒算成時上一次的讀數收掉，免得看成現在的。
+    /// 回 true：時間太長算不完，已經縮短，請馬上再送一次（畫面上沒有地方讓他縮）
+    pub fn got(&mut self, rev: u64, got: std::result::Result<Reply, Fault>) -> bool {
         if rev != self.rev {
-            return;
+            return false;
+        }
+        let long = got.as_ref().is_err_and(|f| f.code == "too_fast");
+        if long && self.cut < MAX_CUT && self.span().is_some() {
+            self.cut += 1;
+            return true;
         }
         match got {
             Ok(r) => {
@@ -1351,6 +1371,7 @@ impl Lab {
             }
             Err(f) => (self.reply, self.fault) = (None, Some(f)),
         }
+        false
     }
 
     /// LED 多亮：0 到 1（20 mA 算全亮）
@@ -2166,6 +2187,23 @@ mod tests {
         l.turn("hz", 10_000.);
         let got = l.ask().unwrap().1["span_s"].as_f64().unwrap();
         assert!(got * 10_000. < 100., "課寫的太長就縮短：{got}");
+        // 後端說還是算不完：自己縮短再送，試到底才說；動過旋鈕就從頭算
+        let long = || Fault {
+            code: "too_fast".into(),
+            message: "時間拉太長了".into(),
+            ..Fault::default()
+        };
+        let mut last = got;
+        for _ in 0..MAX_CUT {
+            assert!(l.got(l.rev(), Err(long())) && l.fault.is_none());
+            let now = l.ask().unwrap().1["span_s"].as_f64().unwrap();
+            assert!(now < last * 0.8, "{now} 要比 {last} 短");
+            last = now;
+        }
+        assert!(!l.got(l.rev(), Err(long())) && l.fault.is_some());
+        l.turn("hz", 5_000.);
+        l.turn("hz", 10_000.);
+        assert_eq!(l.ask().unwrap().1["span_s"].as_f64(), Some(got));
         // 旋鈕
         let k = l.kind("signal").unwrap();
         assert_eq!(k.set[0].stops(), [0., 1., 2.]);

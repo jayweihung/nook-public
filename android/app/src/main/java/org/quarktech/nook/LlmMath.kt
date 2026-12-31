@@ -57,9 +57,12 @@ internal class LlmMath(private val act: NookActivity) {
         }
         val formula = m.optJSONArray("formula") ?: JSONArray()
         if (formula.length() > 0) put(text("式子", 14f, col(R.color.fg), true), 20)
-        for (i in 0 until formula.length()) put(text("", 15f, col(R.color.fg)).apply { text = line(formula.getJSONArray(i)) }, 4)
+        for (i in 0 until formula.length()) put(text("", 15f, col(R.color.fg)).apply { val r = formula.getJSONArray(i); text = line(r); contentDescription = aloud(r); Rich.fit(this) }, 4)
         if (parts.isNotEmpty()) put(act.soft("回到一開始") { got(JSONObject(NativeNook.mathDo("reset", "", 0, 0.0, 0.0, 0.0))) }, 8, WRAP_CONTENT)
     }
+
+    /** 念給看不見的人聽的那一行 */
+    private fun aloud(runs: JSONArray) = (0 until runs.length()).joinToString("") { act.aloud(runs.getJSONArray(it).getString(0)) }
 
     /** 一行式子：[[字,是不是下標]…]，下標縮小、往下放 */
     private fun line(runs: JSONArray) = SpannableStringBuilder().apply {

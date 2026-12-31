@@ -308,7 +308,7 @@ internal class Journey(
                 addView(text(('A' + i % 26).toString(), 15f, col(R.color.muted)), LinearLayout.LayoutParams(dp(24), WRAP_CONTENT))
                 addView(text(o.optString("text"), 15f, col(if (right && ok == null) R.color.muted else R.color.fg)), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 if (edge != null) addView(act.icon(if (ok == true) R.drawable.ic_check else R.drawable.ic_x, edge, 18))
-                contentDescription = o.optString("text") + when (ok) { true -> "，答對了"; false -> "，不對"; null -> "" }
+                contentDescription = act.aloud(o.optString("text")) + when (ok) { true -> "，答對了"; false -> "，不對"; null -> "" }
                 if (!right && sending == null) setOnClickListener { answer(id, i, null) }
             }, 8)
         }

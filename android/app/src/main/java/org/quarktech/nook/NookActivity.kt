@@ -1201,7 +1201,9 @@ class NookActivity : Activity() {
         addOnAttachStateChangeListener(pick)
     }
     /** 課文：寫成 `$…$` 的排成公式，其他同 [text] */
-    internal fun said(s: String, size: Float, c: Int, bold: Boolean = false) = text("", size, c, bold).apply { text = said(s); if ('$' in s) Rich.fit(this) }
+    internal fun said(s: String, size: Float, c: Int, bold: Boolean = false) = text("", size, c, bold).apply { text = said(s); if ('$' in s) { contentDescription = aloud(s); Rich.fit(this) } }
+    /** 念給看不見的人聽的字：公式寫成一行（∂L/∂a），不念原始碼 */
+    internal fun aloud(s: String): String = if ('$' in s) JSONObject(NativeNook.said(s)).optString("say") else s
     internal fun said(s: String): CharSequence = if ('$' in s) Rich(this).spanned(JSONObject(NativeNook.said(s))) else s
     /** 每個地方的字都能複製 */
     internal val pick = Pick(this)

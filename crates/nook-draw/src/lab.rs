@@ -4,7 +4,8 @@
 use std::f64::consts::{PI, TAU};
 
 use nook_core::lab::{
-    bands, desk_at, si, Hole, Lab, Part, Pick, Place, Scope, Spot, Tint, Tool, Trace, BAND, COLS,
+    bands, desk_at, farads, si, Hole, Lab, Part, Pick, Place, Scope, Spot, Tint, Tool, Trace, BAND,
+    COLS,
 };
 use qt_chart::render::text::{make_font, TextMeasurer};
 use qt_chart::render::{LineCap, PathOp, Prim, TextAlign, TextBaseline};
@@ -444,7 +445,7 @@ impl Pen<'_> {
                 self.tag("＋", at(-0.4, 0.0), LIGHT);
                 tag = at(0.0, up * 1.6);
                 let uf = p.set.get("uf").copied().unwrap_or(0.0);
-                self.tag(self.label(&p.id, si(uf * 1e-6, "F")), tag, fg);
+                self.tag(self.label(&p.id, farads(uf)), tag, fg);
                 return;
             }
             "diode" | "rectifier" | "zener" => {
@@ -545,11 +546,12 @@ impl Pen<'_> {
             }
             if let Some(s) = lab.scope(&p.id) {
                 let v = View::of(s);
-                let top = v.volts.iter().fold(0.0f64, |a, &b| a.max(b)) * 4.0;
+                let top = v.volts.iter().fold(0.0f64, |a, &b| a.max(b)) * DIV_Y / 2.0;
                 for (trace, color, dash) in [(&s.ch1, CH1, vec![]), (&s.ch2, CH2, vec![3.0, 2.0])] {
                     let pts: Vec<_> = (v.points(&s.t, &trace.v).into_iter())
                         .map(|(tx, value)| {
-                            let up = (value / top.max(f64::MIN_POSITIVE)).clamp(-1.0, 1.0);
+                            let up =
+                                ((value - v.mid) / top.max(f64::MIN_POSITIVE)).clamp(-1.0, 1.0);
                             (x + tx * wide, y + high / 2.0 - up * high / 2.0)
                         })
                         .collect();
@@ -703,6 +705,8 @@ struct View {
     time: f64,
     /// CH1、CH2 一格幾伏
     volts: [f64; 2],
+    /// 正中間那條是幾伏。平常是 0；訊號小、墊得高的時候移過去，兩路同一個刻度
+    mid: f64,
 }
 
 impl View {
@@ -738,7 +742,26 @@ impl View {
                 1.0
             }
         });
-        View { from, time, volts }
+        let mut view = View {
+            from,
+            time,
+            volts,
+            mid: 0.0,
+        };
+        // 小訊號墊在高的電壓上（0.5 V 墊 2 V），0 V 放中間會擠成一條：中線移到訊號那裡、兩路一起放大。
+        // 擺不到 5% 的當直流，不放大：一點點漣波不該看起來像大波浪
+        let seen = [&s.ch1, &s.ch2].into_iter().zip(peaks);
+        let (lo, hi) = (seen.filter(|(_, p)| *p > 1e-6))
+            .flat_map(|(trace, _)| s.t.iter().zip(&trace.v))
+            .filter(|(t, _)| **t >= from)
+            .fold((f64::MAX, f64::MIN), |a, (_, v)| (a.0.min(*v), a.1.max(*v)));
+        let wide = hi - lo;
+        if period.is_some() && (0.05 * other..0.5 * other).contains(&wide) {
+            let per = step125(wide / (DIV_Y * 0.75));
+            view.volts = [per; 2];
+            view.mid = ((lo + hi) / 2.0 / per).round() * per;
+        }
+        view
     }
 
     /// 這一段裡的點：(橫向 0–1, 伏)。時間不是等間隔，照真的時間；開頭那點用內插補齊
@@ -775,11 +798,14 @@ pub fn scope_chart(s: &Scope, w: f64, h: f64, c: &Colors, m: &dyn TextMeasurer) 
         [CH1, CH2]
     };
     // 下面的刻度放不下一行就換行
-    let says = [
+    let mut says = vec![
         (format!("CH1 {}/格", si(view.volts[0], "V")), colors[0]),
         (format!("CH2 {}/格", si(view.volts[1], "V")), colors[1]),
         (format!("時間 {}/格", si(view.time, "s")), c.fg),
     ];
+    if view.mid != 0.0 {
+        says.push((format!("中線 {}", si(view.mid, "V")), c.fg));
+    }
     let mut at = vec![];
     let (mut x, mut row) = (4.0, 0.0);
     for (say, color) in says {
@@ -835,7 +861,7 @@ pub fn scope_chart(s: &Scope, w: f64, h: f64, c: &Colors, m: &dyn TextMeasurer) 
     }
     for i in 0..=DIV_Y as i32 {
         let y = top + ph * f64::from(i) / DIV_Y;
-        // 中間那條是 0 V
+        // 中間那條平常是 0 V
         let color = if f64::from(i) == DIV_Y / 2.0 {
             c.muted
         } else {
@@ -844,7 +870,7 @@ pub fn scope_chart(s: &Scope, w: f64, h: f64, c: &Colors, m: &dyn TextMeasurer) 
         line(&mut out, &[(left, y), (left + pw, y)], color, 1.0, vec![]);
     }
     let y_of = |v: f64, per: f64| {
-        let up = (v / per).clamp(-DIV_Y / 2.0, DIV_Y / 2.0);
+        let up = ((v - view.mid) / per).clamp(-DIV_Y / 2.0, DIV_Y / 2.0);
         top + ph / 2.0 - up * ph / DIV_Y
     };
     // 線尾巴的字：兩條收在同一個高度就上下錯開
@@ -1170,6 +1196,33 @@ mod tests {
         );
     }
 
+    // mutation：標籤改回 si（1 奈以下寫成「0 F」）→ 紅
+    #[test]
+    fn 電容寫得出皮法拉() {
+        let mut t = sample_table();
+        t.parts.retain(|k| k.kind != "capacitor");
+        t.parts.extend(
+            serde_json::from_value::<Vec<nook_core::lab::Kind>>(json!([
+                {"kind": "capacitor", "title": "電容", "pins": ["+", "-"], "set": [
+                    {"key": "uf", "title": "電容", "unit": "µF", "min": 0, "max": 1e4, "init": 1}]},
+            ]))
+            .unwrap(),
+        );
+        let l = Lab::course(
+            t,
+            &json!({"parts": [
+                {"id": "C1", "kind": "capacitor", "at": ["b2", "b6"], "set": {"uf": 0.0001}},
+                {"id": "C2", "kind": "capacitor", "at": ["b9", "b13"], "set": {"uf": 0.01}},
+            ]}),
+        )
+        .unwrap();
+        // 夠寬才寫值
+        let t = texts(&draw(&l, 1200.0));
+        for w in ["C1 100 pF", "C2 10 nF"] {
+            assert!(t.iter().any(|s| s == w), "缺 {w}：{t:?}");
+        }
+    }
+
     // mutation：畫整段（暫態佔滿）、當等間隔、刻度不取 1-2-5、CH2 沒接就不畫 → 紅
     #[test]
     fn 大波形圖() {
@@ -1198,11 +1251,39 @@ mod tests {
             ..Trace::default()
         };
         assert_eq!(View::of(&flat).volts, [0.5, 0.5]);
+        // 小訊號墊得高：中線移到訊號那裡，兩路同一個刻度、填滿大半格，寫出中線是幾伏
+        let lift = |s: &Scope, k: f64| {
+            let mut s = s.clone();
+            for v in s.ch1.v.iter_mut().chain(&mut s.ch2.v) {
+                *v = 2.0 + *v * k;
+            }
+            s
+        };
+        let up = lift(&s, 0.25);
+        let v = View::of(&up);
+        assert!((v.mid - 2.0).abs() <= v.volts[0], "{}", v.mid);
+        assert!(
+            v.volts[0] == v.volts[1] && v.volts[0] <= 0.1,
+            "{:?}",
+            v.volts
+        );
+        for x in up.ch1.v.iter().chain(&up.ch2.v) {
+            assert!((x - v.mid).abs() <= v.volts[0] * DIV_Y / 2.0, "{x} 出界");
+        }
+        let t = texts(&scope_chart(&up, 360.0, 240.0, &WAVE.c, &Em));
+        assert!(t.iter().any(|x| x.starts_with("中線 ")), "{t:?}");
+        // 0 V 上下的、幾乎是直流的：中線還是 0 V
+        assert_eq!(
+            (View::of(&s).mid, View::of(&lift(&s, 0.02)).mid),
+            (0.0, 0.0)
+        );
+        let t = texts(&scope_chart(&s, 360.0, 240.0, &WAVE.c, &Em));
+        assert!(!t.iter().any(|x| x.starts_with("中線")), "{t:?}");
         // 直流沒有週期：整段
         let mut dc = flat.clone();
         (dc.ch1.hz, dc.ch2.hz) = (None, None);
         assert_eq!(View::of(&dc).from, dc.t[0]);
-        for s in [&s, &flat, &dc, &Scope::default()] {
+        for s in [&s, &up, &flat, &dc, &Scope::default()] {
             for w in [280.0, 360.0, 640.0] {
                 let out = scope_chart(s, w, 240.0, &WAVE.c, &Em);
                 let t = texts(&out);

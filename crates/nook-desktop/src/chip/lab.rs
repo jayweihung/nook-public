@@ -290,8 +290,8 @@ impl Root {
                     Err(e) => l.note = Some(e.to_string()),
                     Ok(x) => {
                         l.note = None;
-                        if let Some(b) = &mut l.lab {
-                            b.got(rev, x);
+                        if l.lab.as_mut().is_some_and(|b| b.got(rev, x)) {
+                            return r.lab_send(0, cx);
                         }
                     }
                 }

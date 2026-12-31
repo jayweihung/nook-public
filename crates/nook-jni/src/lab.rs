@@ -179,6 +179,7 @@ fn run() -> Value {
         Some((_, Err(ApiError::Http(429)))) => return json!({"busy": true}),
         _ => {}
     }
+    let mut again = false;
     {
         let mut d = lock(&DESK);
         if LOGIN.load(Ordering::SeqCst) != login {
@@ -186,14 +187,14 @@ fn run() -> Value {
         }
         d.note = None;
         match got {
-            Some((rev, Ok(x))) => {
-                if let Some(b) = &mut d.lab {
-                    b.got(rev, x);
-                }
-            }
+            Some((rev, Ok(x))) => again = d.lab.as_mut().is_some_and(|b| b.got(rev, x)),
             Some((_, Err(e))) => d.note = Some(e.to_string()),
             None => {}
         }
+    }
+    // 縮短的次數有上限（Lab::got），不會一直繞
+    if again {
+        return run();
     }
     view()
 }

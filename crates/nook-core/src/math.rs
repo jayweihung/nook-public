@@ -285,13 +285,14 @@ fn literal(out: &mut String, s: &str) {
     }
 }
 
-/// 只放得下一行字的地方（今天再考的那排）：公式換成一般字，換不了的寫「…」
+/// 只放得下一行字、或要念出來的地方（今天再考的那排）：公式換成一般字，分數寫成 `a/b`、
+/// 沒有小字的下標照寫（`Vov`）；還是換不了的寫「…」
 pub fn flat(s: &str) -> String {
     let Some(all) = bits(s) else { return s.into() };
     all.into_iter()
         .map(|b| match b {
             Bit::Text(t) => t,
-            Bit::Tex(t) => unicode(&t).unwrap_or_else(|| "…".into()),
+            Bit::Tex(t) => line(&t, true).unwrap_or_else(|| "…".into()),
         })
         .collect()
 }
@@ -798,14 +799,15 @@ pub fn brief(md: &str) -> String {
 
 /// 換得了才回；有分數、根號、總和、粗體、帽子、沒有上下標字的都回 None（改畫圖）
 pub fn unicode(tex: &str) -> Option<String> {
+    line(tex, false)
+}
+
+/// `loose`：分數、根號、沒有小字的上下標也寫成一行
+fn line(tex: &str, loose: bool) -> Option<String> {
     if tex.len() > 200 {
         return None;
     }
-    let mut p = Uni {
-        s: tex,
-        out: String::new(),
-        func: false,
-    };
+    let mut p = Uni::new(tex, loose);
     p.run(false)?;
     p.s.is_empty()
         .then(|| p.out.trim().to_owned())
@@ -817,9 +819,76 @@ struct Uni<'a> {
     out: String,
     /// 剛放了 log 這種函數名，後面接字母要空一格
     func: bool,
+    loose: bool,
+    /// 乘在一起的有幾個：不只一個的當分母、根號裡的、上標時要括起來
+    many: usize,
 }
 
 impl<'a> Uni<'a> {
+    fn new(s: &'a str, loose: bool) -> Self {
+        Uni {
+            s,
+            out: String::new(),
+            func: false,
+            loose,
+            many: 0,
+        }
+    }
+
+    /// 下一個 `{…}`、指令或字，寫成一行；`sum`：只有加減、關係、又是分數的才括（當分子），
+    /// 不然不只一個的都括
+    fn part(&mut self, sum: bool) -> Option<String> {
+        self.s = self.s.trim_start();
+        let mut p = Uni::new(self.s, self.loose);
+        match p.next()? {
+            '{' => p.run(true)?,
+            '\\' => {
+                let name = p.command()?;
+                p.named(name)?;
+            }
+            c if c.is_alphanumeric() => p.atom(c.encode_utf8(&mut [0; 4])),
+            _ => return None,
+        }
+        self.s = p.s;
+        let t = p.out.trim();
+        let wrap = t.contains([' ', '/']) || !sum && p.many > 1;
+        (!t.is_empty()).then(|| if wrap { format!("({t})") } else { t.into() })
+    }
+
+    /// 放一個分數或根號：前後直接接著乘的東西時括起來，`(k/2)Vov²` 才不會看成 k/(2Vov²)
+    fn whole(&mut self, t: &str) {
+        let before = self
+            .out
+            .ends_with(|c: char| c.is_alphanumeric() || ")]/√".contains(c));
+        if before || self.more() {
+            self.atom(&format!("({t})"));
+        } else {
+            self.atom(t);
+        }
+        self.many += 1;
+    }
+
+    /// 後面（跳過空白）直接接著乘的東西，或上標
+    fn more(&self) -> bool {
+        let mut s = self.s.trim_start();
+        while let Some(b) = ["\\,", "\\;", "\\:", "\\!", "\\ ", "~"]
+            .iter()
+            .find_map(|x| s.strip_prefix(x))
+        {
+            s = b.trim_start();
+        }
+        let Some(x) = s.strip_prefix('\\') else {
+            return s.starts_with(|c: char| c.is_alphanumeric() || "([{^".contains(c));
+        };
+        let n = x.bytes().take_while(u8::is_ascii_alphabetic).count();
+        let (name, rest) = x.split_at(n);
+        match name {
+            "left" => !rest.trim_start().starts_with(['.', ')', ']']),
+            "right" | "quad" | "qquad" | "text" | "bmod" | "pmod" | "" => false,
+            _ => look(RELS, name).is_none(),
+        }
+    }
+
     fn next(&mut self) -> Option<char> {
         let c = self.s.chars().next()?;
         self.s = &self.s[c.len_utf8()..];
@@ -856,6 +925,12 @@ impl<'a> Uni<'a> {
             self.out.push(' ');
         }
         self.func = false;
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit() || c == '.');
+        // 多位數、∂a、Δt、開頭的 dt 都算一個
+        let one = digit(t.chars().next()) && digit(self.out.chars().last());
+        if !(one || self.out.ends_with(['∂', 'Δ']) || self.out == "d") {
+            self.many += 1;
+        }
         self.out.push_str(t);
     }
 
@@ -952,6 +1027,14 @@ impl<'a> Uni<'a> {
                 .find(|(k, _)| *k == w)?;
                 self.atom(t);
             }
+            "frac" | "dfrac" | "tfrac" if self.loose => {
+                let (a, b) = (self.part(true)?, self.part(false)?);
+                self.whole(&format!("{a}/{b}"));
+            }
+            "sqrt" if self.loose => {
+                let x = self.part(false)?;
+                self.whole(&format!("√{x}"));
+            }
             "left" | "right" | "big" | "Big" | "bigl" | "bigr" | "Bigl" | "Bigr" | "!" => {}
             "," | ":" | ";" | " " => {
                 if !self.out.ends_with(' ') {
@@ -982,11 +1065,7 @@ impl<'a> Uni<'a> {
     /// 上下標：裡面每個字都要有對應的 Unicode 上下標字
     fn script(&mut self, up: bool) -> Option<()> {
         self.s = self.s.trim_start();
-        let mut inner = Uni {
-            s: "",
-            out: String::new(),
-            func: false,
-        };
+        let mut inner = Uni::new("", self.loose);
         let c = self.next()?;
         match c {
             '{' => {
@@ -1004,6 +1083,18 @@ impl<'a> Uni<'a> {
             c => inner.out.push(c),
         }
         let table = if up { SUP } else { SUB };
+        let has = |c| c == ' ' || table.iter().any(|(k, _)| *k == c) || up && "′″‴⋆*°†".contains(c);
+        // 整個字當下標的（`V_{in}`）跟換不了的（`V_{out}`）寫法一樣
+        let name = !up && inner.out.len() > 1 && inner.out.bytes().all(|c| c.is_ascii_alphabetic());
+        if self.loose && (name || !inner.out.chars().all(has)) {
+            let t = inner.out.trim();
+            self.out += &match up {
+                false => t.to_owned(),
+                true if t.chars().count() > 1 => format!("^({t})"),
+                true => format!("^{t}"),
+            };
+            return Some(());
+        }
         for c in inner.out.chars().filter(|c| *c != ' ') {
             // 本來就畫在上面的
             if up && "′″‴⋆*°†".contains(c) {
@@ -1237,7 +1328,46 @@ mod tests {
         // 排不出來的留原文
         let (md, maths) = plain(r"看 $\nosuch{x}$").unwrap();
         assert!(maths.is_empty() && md.contains("nosuch"), "{md}");
-        assert_eq!(flat(r"摻了 $10^{17}$ 個，$\frac{1}{2}$"), "摻了 10¹⁷ 個，…");
+        assert_eq!(
+            flat(r"摻了 $10^{17}$ 個，$\frac{1}{2}$"),
+            "摻了 10¹⁷ 個，1/2"
+        );
+        // 分數、根號、沒有小字的下標也看得出是什麼，不要變成「…」：晶片課「汲極電壓超過 Vov」
+        assert_eq!(
+            flat(r"電壓超過 $V_{ov}$，$V_{out}/V_{in}$"),
+            "電壓超過 Vov，Vout/Vin"
+        );
+        for (tex, want) in [
+            (r"$\frac{\partial L}{\partial a}$ 是多少", "∂L/∂a 是多少"),
+            (r"$\dfrac{1}{2\pi RC}$", "1/(2πRC)"),
+            (r"$\sqrt{\phi + V_R}$", "√(ϕ + VR)"),
+            (r"$\frac{x - 1}{n}$", "(x − 1)/n"),
+            (r"$2^{\text{指數} - 1}$", "2^(指數 − 1)"),
+            (r"$x^2$、$n_i$", "x²、nᵢ"),
+            (r"$\sum_{i=1}^{n} x_i$", "…"),
+            // 前後直接接著乘的括起來，不然會讀成另一個式子
+            (r"$I = \dfrac{k}{2}V_{ov}^2$", "I = (k/2)Vov²"),
+            (r"$\tfrac{1}{2} E_{max} W$", "(1/2)EmaxW"),
+            (r"$\frac{1}{2}(1+\cos \pi s)$", "(1/2)(1 + cos πs)"),
+            (r"$\frac{1}{2}x\left(1 + y\right)$", "(1/2)x(1 + y)"),
+            (r"$\frac{1}{2}\left(1 + y\right)$", "(1/2)(1 + y)"),
+            (
+                r"$\sqrt{\frac{2\varepsilon}{q}\left(\frac{1}{N_A}+\frac{1}{N_D}\right)V}$",
+                "√((2ε/q)(1/NA + 1/ND)V)",
+            ),
+            (r"$\sqrt{x}y$、$\sqrt{xy}$", "(√x)y、√(xy)"),
+            (r"$a/\frac{b}{c}$", "a/(b/c)"),
+            (r"$x^{\frac{1}{2}}$", "x^(1/2)"),
+            (r"$\frac{1}{R_1} + \frac{1}{R_2}$", "1/R₁ + 1/R₂"),
+            (r"$\frac{a}{b} \cdot c$", "a/b · c"),
+            (
+                r"$C\,\frac{dv}{dt}$、$\frac{\Delta v}{\Delta t}$",
+                "C dv/dt、Δv/Δt",
+            ),
+            (r"$\frac{1}{2a}$、$\frac{1}{10}$", "1/(2a)、1/10"),
+        ] {
+            assert_eq!(flat(tex), want, "{tex}");
+        }
     }
 
     #[test]
