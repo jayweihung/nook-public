@@ -20,7 +20,7 @@ pub mod train;
 pub use deep::{Bound, Cards, Fit, Load, Roof, CHINCHILLA};
 pub use desk::{
     settings, Bad, Change, CmpRow, Compare, Desk, Fact, FlopRow, Flops, Kind, Knob, Part, Preset,
-    Setting, View, EXPORT_KEYS, PRESETS,
+    Setting, View, EXPORT_KEYS, PRESETS, ROOF,
 };
 
 /// 位置編碼
@@ -386,8 +386,13 @@ impl Config {
 
     /// 每個 token 真的會乘到的參數：只拿來查表的不算
     pub fn active(&self) -> u128 {
+        self.per_token() - self.lookup()
+    }
+
+    /// 只拿來查表的參數：每個 token 讀一列，不用整張讀。詞表跟輸出層綁在一起時，輸出要整張乘，不算
+    fn lookup(&self) -> u128 {
         let p = self.params();
-        self.per_token() - p.pos - if self.tie { 0 } else { p.vocab }
+        p.pos + if self.tie { 0 } else { p.vocab }
     }
 
     /// 權重檔幾 byte
@@ -489,21 +494,22 @@ impl Config {
         }
     }
 
-    /// 一次寫 b 段時，平均要讀幾 byte 的權重：MoE 只讀選到的專家，路由平均分配時
-    /// b 段一起選到的專家是 E × (1 − (1 − k/E)^b) 個
+    /// 一次寫 b 段時，平均要讀幾 byte 的權重：查表的那幾張只讀一列，小到不計；MoE 只讀選到的專家，
+    /// 路由平均分配時 b 段一起選到的專家是 E × (1 − (1 − k/E)^b) 個
     pub fn read_weights(&self, b: f64) -> f64 {
+        let all = self.params().total() - self.lookup();
         if self.experts <= 1 {
-            return self.weights() as f64;
+            return all as f64 * f64::from(self.bits) / 8.;
         }
         let e = f64::from(self.experts);
         let hit = e * (1. - (1. - f64::from(self.top_k) / e).powf(b));
         let routed = u128::from(self.layers) * u128::from(self.experts) * self.expert();
-        let rest = (self.params().total() - routed) as f64;
+        let rest = (all - routed) as f64;
         let n = rest + f64::from(self.layers) * hit * self.expert() as f64;
         n * f64::from(self.bits) / 8.
     }
 
-    /// 讀記憶體的速度上限：每寫一個 token 要把權重（MoE 只讀選到的）和 KV 讀一遍
+    /// 讀記憶體的速度上限：每寫一個 token 要把會乘到的權重（MoE 只讀選到的）和 KV 讀一遍
     pub fn speed(&self, m: Machine) -> Speed {
         let need = self.weights() + self.kv_full();
         if need > u128::from(m.mem) << 30 {
@@ -820,7 +826,7 @@ mod tests {
         let Speed::AtMost(v) = preset("llama3").speed(MAC) else {
             panic!("放得下")
         };
-        assert!((v - 35.84).abs() < 0.05, "{v}");
+        assert!((v - 38.18).abs() < 0.05, "{v}");
         assert_eq!(preset("llama3").speed(PHONE), Speed::TooBig);
         assert_eq!(preset("base").speed(MAC), Speed::Small);
         let four = Config {
@@ -835,9 +841,27 @@ mod tests {
         };
         let read = m.read_weights(1.) + m.kv_full() as f64;
         assert!((moe - 614e9 / read).abs() < 1e-9);
-        assert!((m.read_weights(1.) - 2. * m.per_token() as f64).abs() < 1.);
+        assert!((m.read_weights(1.) - 2. * m.active() as f64).abs() < 1.);
         // 一次很多段，全部專家都會被選到
-        assert!((m.read_weights(1e6) - m.weights() as f64).abs() < 1.);
+        let all = (m.params().total() - m.params().vocab) as f64;
+        assert!((m.read_weights(1e6) - 2. * all).abs() < 1.);
+    }
+
+    // mutation：詞表照樣整張讀 → 每個字多搬 1 GB，速度和瓶頸都算錯（#1452，兩位老師抓到的）
+    #[test]
+    fn 查表的那張不用整張讀() {
+        let l = preset("llama3");
+        assert_eq!(l.read_weights(1.) as u128, 15_009_849_344);
+        assert_eq!(l.weights(), 16_060_522_496, "放不放得下還是整份");
+        // 詞表跟輸出層同一張：輸出要整張乘
+        let tied = preset("base");
+        assert_eq!(tied.read_weights(1.) as u128, tied.weights());
+        // 學來的位置表也是查一列
+        let g = preset("gpt2");
+        assert_eq!(
+            g.read_weights(1.) as u128,
+            2 * (g.params().total() - 1024 * 768)
+        );
     }
 
     #[test]

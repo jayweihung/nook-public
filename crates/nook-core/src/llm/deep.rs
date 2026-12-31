@@ -61,7 +61,7 @@ impl Config {
         let t = u128::from(self.context);
         let prompt = |n: u128| {
             let f: f64 = self.flops_prompt(n).iter().sum();
-            (f, self.weights() as f64 + self.kv_at(n) as f64)
+            (f, self.read_weights(n as f64) + self.kv_at(n) as f64)
         };
         let (pf, pb) = prompt(t);
         let prefill_flip = if pf / pb < ridge {
@@ -354,7 +354,7 @@ mod tests {
         assert!((150..210).contains(&b), "{b}");
         let at = |b: u128| {
             let f = b as f64 * short.write_ops() as f64;
-            f / (short.weights() as f64 + b as f64 * short.kv_full() as f64)
+            f / (short.read_weights(1.) + b as f64 * short.kv_full() as f64)
         };
         assert!(at(b) >= r.ridge && at(b - 1) < r.ridge);
         // 提示短到某個長度以下卡在頻寬

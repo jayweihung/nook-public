@@ -27,6 +27,8 @@ static SHAPES: AtomicU64 = AtomicU64::new(0);
 struct Page {
     /// 開著這一頁
     on: bool,
+    /// 從哪一課打開的：返回回那一課
+    course: Option<String>,
     m: Mine,
     /// 撥不成的原因
     oops: Option<String>,
@@ -135,7 +137,7 @@ fn view_of(g: &mut Page) -> Value {
         })
     });
     json!({
-        "at": at, "error": error, "on": g.on, "in": m.on().is_some(), "bad": m.bad(), "next": next,
+        "at": at, "error": error, "on": g.on, "course": g.course, "in": m.on().is_some(), "bad": m.bad(), "next": next,
         "chips": m.list.chips.iter().map(|c| json!({"id": c.id, "name": c.name, "line": c.line()})).collect::<Vec<_>>(),
         "from": m.list.from.iter().map(|x| json!({"key": x, "name": start_name(x)})).collect::<Vec<_>>(),
         "full": m.full(), "chip": chip,
@@ -175,6 +177,8 @@ fn step(beat: u64) -> Value {
 
 /// 做了什麼見 NativeNook.mineDo
 fn act(what: &str, key: &str, a: f64, b: f64) -> Value {
+    // 課那邊的鎖先放掉再鎖這邊
+    let from = (what == "lesson").then(crate::llm_map::chip).flatten();
     let mut g = lock(&PAGE);
     let g = &mut *g;
     let tab = Tab::ALL.into_iter().find(|t| t.key() == key);
@@ -182,11 +186,25 @@ fn act(what: &str, key: &str, a: f64, b: f64) -> Value {
     g.oops = None;
     match what {
         "open" => {
-            g.on = true;
+            (g.on, g.course) = (true, None);
             g.m.reload();
         }
-        "back" if opened => g.m.leave(),
-        "back" => g.on = false,
+        // 課頁按「在我的晶片打開」
+        "lesson" => {
+            if let Some((key, from)) = from {
+                (g.on, g.course) = (true, Some(key));
+                g.m.begin(&from);
+            }
+        }
+        "back" if opened && g.course.is_none() => g.m.leave(),
+        // 從課來的一次回到那一課
+        "back" => {
+            g.m.out();
+            if opened {
+                g.m.leave();
+            }
+            (g.on, g.course) = (false, None);
+        }
         "new" => g.m.create(Some(key).filter(|k| !k.is_empty())),
         "enter" => g.m.enter(key),
         "drop" => g.m.remove(key),

@@ -335,6 +335,8 @@ pub enum Make {
     Attn,
     /// 擺好的實驗桌和要量到的讀數（#1452，[`crate::lab::Shelf`]）
     Bench,
+    /// 「我的晶片」的一顆：`params.from` 是哪個範例起頭（#1452）
+    Chip,
     /// 數學課拉的、按的（#1210）：哪一種。圖和算式在 `nook_draw::math`
     Math(&'static str),
 }
@@ -385,6 +387,7 @@ impl<'de> Deserialize<'de> for Make {
             "bpe" => Make::Bpe,
             "attn" => Make::Attn,
             "bench" => Make::Bench,
+            "chip" => Make::Chip,
             k => (MATH.iter().find(|m| **m == k)).map_or(Make::None, |m| Make::Math(m)),
         })
     }
@@ -396,9 +399,9 @@ pub struct Build {
     pub kind: Make,
     #[serde(deserialize_with = "text")]
     pub say: String,
-    /// desk：設計台匯出的 nook-llm 設定；bpe：{text, merges}；bench：桌上擺什麼、任務
+    /// desk：{design：設計台匯出的 nook-llm 設定, look}（見 `design`）；bpe：{text, merges}；bench：桌上擺什麼、任務
     pub params: Value,
-    /// 擺好之後看設計台哪一塊：params、flops、kv（沒寫：desk 看 params、attn 看 kv）
+    /// 擺好之後看設計台哪一塊：params、flops、kv、roof（沒寫：desk 看 params、attn 看 kv）
     #[serde(deserialize_with = "text")]
     pub look: String,
 }
@@ -406,11 +409,24 @@ pub struct Build {
 impl Build {
     /// 要看設計台哪一塊
     pub fn look(&self) -> &str {
-        match (self.look.as_str(), self.kind) {
+        // 後端的課放在 params 裡
+        let inner = self.params.get("look").and_then(Value::as_str);
+        match (inner.unwrap_or(&self.look), self.kind) {
             ("", Make::Desk) => "params",
             ("", Make::Attn) => "kv",
             (l, _) => l,
         }
+    }
+
+    /// 設計台要擺成什麼：後端給 `{design, look}`；設定直接放 params 的也認
+    pub fn design(&self) -> &Value {
+        self.params.get("design").unwrap_or(&self.params)
+    }
+
+    /// 在「我的晶片」開哪個範例起頭的那顆
+    pub fn chip(&self) -> Option<&str> {
+        let from = self.params.get("from")?.as_str()?;
+        (self.kind == Make::Chip && !from.is_empty()).then_some(from)
     }
 
     /// 數學課：先猜的那句、每一段怎麼玩、式子
@@ -1132,7 +1148,7 @@ impl Tour {
             None => desk.clone(),
         };
         // 讀不懂的設定不動設計台：課頁照樣開，看的是原本的數字
-        if !self.desks.contains_key(&key) && next.open(&l.build.params).is_err() {
+        if !self.desks.contains_key(&key) && next.open(l.build.design()).is_err() {
             return false;
         }
         self.hold(desk);
@@ -1142,6 +1158,16 @@ impl Tour {
         *desk = next;
         self.desk_at = Some(key);
         true
+    }
+
+    /// 課頁上設計台那句：沒擺進去就老實說，不要讓他拿別的模型的數字去對課文
+    pub fn desk_says(&self) -> &'static str {
+        let on = |l: &Lesson| self.desk_at.as_deref() == Some(l.key.as_str());
+        if self.lesson.as_ref().is_some_and(on) {
+            "設計台已經照這課擺好。撥過的會留著，下次進這課還是你撥的樣子"
+        } else {
+            "這課的設定讀不懂，設計台沒有換：下面是你原本那個模型，數字跟課文對不上"
+        }
     }
 
     /// 有哪課的設計台他撥過。只在記憶體裡：App 重開後再進那課是起點
@@ -1776,6 +1802,35 @@ mod tests {
         assert!(!t.got_lesson(first, "text-2", Err(ApiError::Network("斷了".into()))));
         assert!(t.got_lesson(again, "text-2", Ok(Some(lesson(json!({"key": "text-2"}))))));
         assert_eq!(t.lesson_at, Fetch::Done);
+    }
+
+    // 線上真的 8 課（tests/llm-desk-builds.json，2026-12-31 照抄）。mutation：把整個 params 當設定讀 →
+    // 每一課都沒擺進去、停在預設的小模型，畫面卻說擺好了（#1452）
+    #[test]
+    fn 線上的課都擺得進設計台() {
+        let all: std::collections::BTreeMap<String, Value> =
+            serde_json::from_str(include_str!("../../tests/llm-desk-builds.json")).unwrap();
+        assert_eq!(all.len(), 8);
+        for (k, b) in all {
+            let (mut t, mut desk) = (Tour::default(), Desk::default());
+            let n = t.ask_lesson(&k);
+            t.got_lesson(n, &k, Ok(Some(lesson(json!({"key": k, "build": b})))));
+            assert!(t.place(&mut desk), "{k}");
+            let total: u64 = desk.view().total.value.replace(',', "").parse().unwrap();
+            assert_eq!(json!(total), b["params"]["design"]["expect_params"], "{k}");
+            assert!(t.desk_says().contains("擺好"), "{k}");
+            let look = t.lesson.as_ref().unwrap().build.look().to_owned();
+            assert_eq!(json!(look), b["params"]["look"], "{k}");
+        }
+        // 讀不懂：設計台不動，而且說出來
+        let (mut t, mut desk) = (Tour::default(), Desk::default());
+        let n = t.ask_lesson("x");
+        let l =
+            lesson(json!({"key": "x", "build": {"kind": "desk", "params": {"design": {"n": 1}}}}));
+        t.got_lesson(n, "x", Ok(Some(l)));
+        assert!(!t.place(&mut desk));
+        assert_eq!(desk, Desk::default());
+        assert!(t.desk_says().contains("讀不懂"));
     }
 
     // #107：再進同一課，設計台照撥過的擺，不回起點；換一課照那課的起點

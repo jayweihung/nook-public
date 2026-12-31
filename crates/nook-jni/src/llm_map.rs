@@ -146,6 +146,13 @@ pub(crate) fn bench() -> Option<Course> {
     })
 }
 
+/// 開著的課要在「我的晶片」開哪個範例起頭的：(課, 範例)
+pub(crate) fn chip() -> Option<(String, String)> {
+    let g = lock(&MAP);
+    let l = g.tour.lesson.as_ref()?;
+    Some((l.key.clone(), l.build.chip()?.to_owned()))
+}
+
 fn lesson(g: &Seat, l: &Lesson) -> Value {
     let (needs, (prev, next)) = atlas(&g.tour, |map| {
         let name = |k: &String| map.map_or_else(|| k.clone(), |m| m.name(k));
@@ -159,6 +166,7 @@ fn lesson(g: &Seat, l: &Lesson) -> Value {
         Make::Attn => "attn",
         Make::Math(_) => "math",
         Make::Bench => "bench",
+        Make::Chip => "chip",
         Make::None => "none",
     };
     let look = match b.kind {
@@ -178,7 +186,7 @@ fn lesson(g: &Seat, l: &Lesson) -> Value {
         "needs": (!l.needs.is_empty()).then(|| format!("先學過：{needs}")),
         "problem": if l.problem.is_empty() { "（這課的問題還沒寫）" } else { &l.problem },
         "build": {
-            "kind": kind, "say": b.say, "look": look,
+            "kind": kind, "say": b.say, "look": look, "desk": g.tour.desk_says(),
             "bpe": b.bpe().map(|x| bpe(&x, g.bpe)),
             "math": matches!(b.kind, Make::Math(_) | Make::Bench).then(|| json!({
                 "guess": b.guess(), "steps": b.steps(), "formula": b.formula(),
@@ -350,7 +358,7 @@ fn act(what: &str, key: &str, a: i32) -> Value {
                     .as_ref()
                     .filter(|l| l.build.kind == Make::Desk);
                 if let Some(l) = l {
-                    let _ = crate::llm::open(&l.build.params);
+                    let _ = crate::llm::open(l.build.design());
                 }
                 false
             }

@@ -194,6 +194,12 @@ internal class Chip(private val act: NookActivity) {
         lab.lesson()
     }
 
+    /** 課頁打開「我的晶片」那一顆：開著的檔先關掉，不然蓋在上面 */
+    fun lessonChip() {
+        if (opened) { doc = JSONObject(NativeNook.chipDo("close", 0.0, 0.0)); busy = null; playing = 0; leaf = "" }
+        mine.lesson()
+    }
+
     /** 從全圖點去 LLM 頁的課看完回來：做完幾課可能變了 */
     fun fromLlm() { mapDay = null; act.goTab(TAB) }
 

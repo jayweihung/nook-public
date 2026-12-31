@@ -314,7 +314,7 @@ internal class LlmMap(
         val look = b.optJSONObject("look")?.let(desk)
         when (b.optString("kind")) {
             "desk" -> {
-                put(muted("設計台已經照這課擺好。撥過的會留著，下次進這課還是你撥的樣子"), 8)
+                put(muted(b.optString("desk")), 8)
                 look?.let { put(it, 8) }
                 put(act.sideRow(listOf(
                     act.button("到設計台撥撥看", true) { deskOn = true; act.render(); act.syncBack() },
@@ -328,6 +328,7 @@ internal class LlmMap(
                 put(stack().also { Lab.tasks(act, it, b.optJSONArray("tasks")) }, 12)
                 put(act.button("打開實驗桌", true) { act.chip.lesson() }, 8, WRAP_CONTENT)
             }
+            "chip" -> put(act.button("在我的晶片打開", true) { act.chip.lessonChip() }, 8, WRAP_CONTENT)
             "attn" -> {
                 put(muted("先看設計台現在這個模型：每多看一個字，KV 快取就多存一份"), 8)
                 look?.let { put(it, 8) }

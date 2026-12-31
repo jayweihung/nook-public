@@ -19,7 +19,7 @@ use jni::sys::{jint, jstring};
 use jni::JNIEnv;
 use nook_core::llm::own::{Ask, Opening, Own, Picked, Talk};
 use nook_core::llm::train::{Tone, Trainer, FILES};
-use nook_core::llm::{Desk, HONEST};
+use nook_core::llm::{Desk, HONEST, ROOF};
 use serde_json::{json, Value};
 
 use crate::{api, api_err, call, fail, lock, string, text, LATE};
@@ -397,17 +397,20 @@ pub(crate) fn with_desk<R>(f: impl FnOnce(&mut Desk) -> R) -> R {
 }
 
 /// LLM 學習路這站要看設計台的哪一塊（同電腦版 llm_look），欄位同 llmView 的那幾塊：
-/// params 是總參數那塊 {total,parts}、flops 是 {flops}、kv 是推論那組 {facts}；都帶 kind 和 bad（設定不行，數字是上一份可以用的）。
+/// params 是總參數那塊 {total,parts}、flops 是 {flops}、kv 是推論那組、roof 是瓶頸那組 {facts}；都帶 kind 和 bad（設定不行，數字是上一份可以用的）。
 /// 不認得的、沒有那組是 null
 pub(crate) fn look(kind: &str) -> Value {
     let v = desk().view();
     let mut out = match kind {
         "params" => json!({"total": v.total, "parts": v.parts}),
         "flops" => json!({"flops": v.flops}),
-        "kv" => match v.groups.iter().find(|g| g.name == "推論") {
-            Some(g) => json!({"facts": g.facts}),
-            None => return Value::Null,
-        },
+        "kv" | "roof" => {
+            let name = if kind == "kv" { "推論" } else { ROOF };
+            match v.groups.iter().find(|g| g.name == name) {
+                Some(g) => json!({"facts": g.facts}),
+                None => return Value::Null,
+            }
+        }
         _ => return Value::Null,
     };
     out["kind"] = json!(kind);

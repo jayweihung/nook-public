@@ -1519,6 +1519,9 @@ fn flops(c: &Config) -> Flops {
     }
 }
 
+/// 瓶頸那組的名字：課指定看這一塊時照它找
+pub const ROOF: &str = "瓶頸（roofline）";
+
 /// 用的時候、訓練的時候、瓶頸、多卡；`base` 有給才跟它比
 fn groups(c: &Config, base: Option<&Config>) -> Vec<Group> {
     vec![
@@ -1531,7 +1534,7 @@ fn groups(c: &Config, base: Option<&Config>) -> Vec<Group> {
             facts: training(c, base),
         },
         Group {
-            name: "瓶頸（roofline）",
+            name: ROOF,
             facts: [MAC, PHONE].into_iter().flat_map(|m| roof(c, m)).collect(),
         },
         Group {
@@ -1880,7 +1883,9 @@ fn roof(c: &Config, m: Machine) -> Vec<Fact> {
                 None => "整段都還卡在頻寬".into(),
             }
         ),
-        formula: "強度 = FLOPs ÷ (權重 + 寫進的 KV)；時間 = max(FLOPs ÷ 算力, bytes ÷ 頻寬)".into(),
+        formula:
+            "強度 = FLOPs ÷ (會乘到的權重 + 寫進的 KV)；時間 = max(FLOPs ÷ 算力, bytes ÷ 頻寬)"
+                .into(),
         sub: format!(
             "{} ÷ {} = {} FLOP/byte {} {}{}",
             flop(r.prefill.flops),
@@ -2093,7 +2098,7 @@ fn speed(c: &Config, base: Option<&Config>, m: Machine, key: &'static str) -> Fa
             if c.experts > 1 {
                 "讀記憶體的速度 ÷ (選到的權重 + 寫滿的 KV)"
             } else {
-                "讀記憶體的速度 ÷ (權重 + 寫滿的 KV)"
+                "讀記憶體的速度 ÷ (會乘到的權重 + 寫滿的 KV)"
             },
             format!("{} ÷ ({sum})= {}", comma((m.gbps * 1e9) as u128), short(v)),
         ),
@@ -2925,7 +2930,8 @@ mod tests {
         let kv = fact(&v, "kv_full");
         assert_eq!(kv.value, "1 GiB");
         assert_eq!(kv.sub, "131,072 × 8,192 = 1,073,741,824 bytes");
-        assert_eq!(fact(&v, "speed_mac").value, "每秒 35.8 個 token");
+        // 614 GB/s ÷（會乘到的權重 15.01 GB＋KV 1.07 GB）：詞嵌入表只查一列，不算
+        assert_eq!(fact(&v, "speed_mac").value, "每秒 38.2 個 token");
         assert_eq!(fact(&v, "speed_phone").value, "記憶體放不下");
         assert_eq!(fact(&v, "roof_mac_flip").value, "翻不過去");
         assert!(fact(&v, "roof_mac_decode").value.starts_with("頻寬瓶頸"));

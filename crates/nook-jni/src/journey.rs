@@ -1007,6 +1007,13 @@ pub(crate) mod tests {
             .as_array()
             .is_some_and(|f| !f.is_empty()));
         assert!(crate::llm::look("?").is_null());
+        // 晶片課看瓶頸那組：兩台機器各三列
+        let roof = crate::llm::look("roof");
+        let keys: Vec<&str> = (roof["facts"].as_array().unwrap().iter())
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(keys.len(), 6, "{keys:?}");
+        assert!(keys.contains(&"roof_mac_decode") && keys.contains(&"roof_phone_flip"));
 
         // 答題用的是 LLM 那條的 ex；晶片那條的題找不到
         assert!(lock(&LLM_STATE)

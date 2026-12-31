@@ -171,6 +171,7 @@ pub fn start_name(id: &str) -> &str {
         "counter-4bit" => "4 位元計數器",
         "sync-fifo" => "先進先出佇列",
         "uart" => "UART 收發",
+        "mac-unit" => "乘加單元",
         id => id,
     }
 }
@@ -312,6 +313,8 @@ pub struct Mine {
     todo: VecDeque<What>,
     /// 回清單時還在存的（每顆最後那次）：存成了，這台那份草稿才拿掉
     leaving: Vec<What>,
+    /// 課裡按了「在我的晶片打開」：清單拿到了再看開哪一顆
+    start: Option<String>,
     /// 回清單以後存成的，等 [`Self::keep`] 拿掉草稿
     stored: Vec<String>,
     /// 這次沒成的原因
@@ -363,6 +366,29 @@ impl Mine {
             .push_back(What::New(name, from.map(str::to_owned)));
     }
 
+    /// 課裡按「在我的晶片打開」：以前從同一個範例開過（名字沒改）就開那顆，沒有就開新的
+    pub fn begin(&mut self, from: &str) {
+        if self.on().is_some() {
+            self.leave();
+        }
+        self.start = Some(from.into());
+        self.reload();
+    }
+
+    fn begin_now(&mut self, from: &str) {
+        let name = start_name(from);
+        if let Some(c) = self.list.chips.iter().find(|c| c.name == name) {
+            let id = c.id.clone();
+            self.enter(&id);
+        } else if !self.list.from.iter().any(|f| f == from) {
+            self.bad = Some(format!("還沒有「{name}」這個起點，晚一點再試"));
+        } else if self.full() {
+            self.bad = Some(format!("已經有 {MAX_CHIPS} 顆了，刪掉一顆再開「{name}」"));
+        } else {
+            self.create(Some(from));
+        }
+    }
+
     pub fn full(&self) -> bool {
         self.list.chips.len() >= MAX_CHIPS
     }
@@ -380,6 +406,11 @@ impl Mine {
         (self.want, self.open, self.tab) = (Some(id.into()), None, Tab::Code);
         self.turn = TURN.fetch_add(1, Ordering::Relaxed);
         self.asking = false;
+    }
+
+    /// 離開這頁：課裡按的那次還沒等到清單就不開了
+    pub fn out(&mut self) {
+        self.start = None;
     }
 
     /// 回清單。還沒存的順手存上去；沒存成也已經放在這台，下次打開接著存
@@ -790,7 +821,12 @@ impl Mine {
             Err(e) => return self.failed(want, late, &e),
         };
         match (&want.what, got) {
-            (What::List, Back::List(l)) => (self.at, self.list) = (Fetch::Done, l),
+            (What::List, Back::List(l)) => {
+                (self.at, self.list) = (Fetch::Done, l);
+                if let Some(from) = self.start.take() {
+                    self.begin_now(&from);
+                }
+            }
             (What::New(..), Back::Chip(c)) if !late => {
                 self.at = Fetch::Idle;
                 self.enter(&c.id.clone());
@@ -1221,6 +1257,53 @@ mod tests {
             Ok(Got(Back::Chip(Box::new(chip("v1", "原本", stages))))),
         );
         m
+    }
+
+    // mutation：不看名字直接開新的 → 每按一次課就多一顆；起點、顆數不查 → 後端退回，他只看到一行錯
+    #[test]
+    fn 課裡打開同一顆不會越開越多() {
+        let list = |chips: Value, from: Value| {
+            let l = json!({"chips": chips, "from": from});
+            Ok(Got(Back::List(serde_json::from_value(l).unwrap())))
+        };
+        let go = |chips: Value, from: Value| {
+            let mut m = Mine::default();
+            m.begin("mac-unit");
+            let w = want(&mut m);
+            assert_eq!(w.what, What::List, "先看有哪幾顆");
+            m.got(&w, list(chips, from));
+            m
+        };
+        let mut m = go(json!([]), json!(["mac-unit"]));
+        let w = want(&mut m);
+        assert_eq!(
+            w.what,
+            What::New("乘加單元".into(), Some("mac-unit".into()))
+        );
+
+        let mine = json!([{"id": "a", "name": "別的"}, {"id": "b", "name": "乘加單元"}]);
+        let m = go(mine, json!(["mac-unit"]));
+        assert_eq!(m.on(), Some("b"), "開過的那顆");
+
+        let mut m = go(json!([]), json!(["uart"]));
+        assert_eq!(step(&mut m), None);
+        assert_eq!(m.on(), None);
+        assert!(m.bad().unwrap().contains("還沒有「乘加單元」"));
+
+        let ten: Vec<Value> = (0..MAX_CHIPS)
+            .map(|i| json!({"id": format!("c{i}"), "name": format!("第 {i} 顆")}))
+            .collect();
+        let m = go(json!(ten), json!(["mac-unit"]));
+        assert!(m.bad().unwrap().contains("刪掉一顆"));
+
+        // 還沒等到清單就走了：之後拿到清單也不自己開
+        let mut m = Mine::default();
+        m.begin("mac-unit");
+        let w = want(&mut m);
+        m.out();
+        m.got(&w, list(json!([]), json!(["mac-unit"])));
+        assert_eq!(step(&mut m), None);
+        assert_eq!(m.on(), None);
     }
 
     #[test]

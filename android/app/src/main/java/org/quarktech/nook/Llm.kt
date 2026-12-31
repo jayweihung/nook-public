@@ -385,14 +385,14 @@ internal class Llm(private val act: NookActivity) {
         }
     }
 
-    /** LLM 學習路這站要看設計台的哪一塊（同電腦版 llm_look）：總參數、FLOPs 拆開，或推論那組（KV 快取在裡面）。
+    /** LLM 學習路這站要看設計台的哪一塊（同電腦版 llm_look）：總參數、FLOPs 拆開，推論那組（KV 快取在裡面），或瓶頸那組。
      *  數字照設計台現在的（nook-jni llm.rs 的 look）；設定不行時畫淡，數字是上一份可以用的 */
     private fun look(l: JSONObject): View? {
         val redo = { act.refresh() }
         val box = when (l.optString("kind")) {
             "params" -> card().also { total(it, l.getJSONObject("total"), l.getJSONArray("parts").each(), redo) }
             "flops" -> flops(l.getJSONObject("flops"), redo)
-            "kv" -> card().also { facts(it, l.getJSONArray("facts").each(), redo) }
+            "kv", "roof" -> card().also { facts(it, l.getJSONArray("facts").each(), redo) }
             else -> return null
         }
         if (l.optBoolean("bad")) box.alpha = .4f

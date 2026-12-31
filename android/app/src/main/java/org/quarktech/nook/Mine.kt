@@ -83,7 +83,15 @@ internal class Mine(private val act: NookActivity, private val redraw: () -> Uni
 
     fun open() = go("open")
 
-    fun back() { if (drop != null) { drop = null; redraw() } else go("back") }
+    /** 課頁按「在我的晶片打開」：開過的那顆，沒有就從課說的範例開一顆 */
+    fun lesson() { act.goTab(Chip.TAB); go("lesson") }
+
+    fun back() {
+        if (drop != null) { drop = null; redraw(); return }
+        val from = act.str(j, "course")
+        go("back")
+        if (from != null) act.llm.backTo(from)
+    }
 
     private fun kind() = when {
         !shown -> "out"

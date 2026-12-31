@@ -17,7 +17,7 @@ use gpui_kit::{
     div, prelude::*, relative, rgb, AnyElement, ClipboardItem, Context, Div, Entity, FontFeatures,
     FontWeight, SharedString, Subscription, Window,
 };
-use nook_core::llm::{Compare, Desk, Fact, Flops, Kind, Knob, Part, View};
+use nook_core::llm::{Compare, Desk, Fact, Flops, Kind, Knob, Part, View, ROOF};
 
 use crate::chip::journey::Jr;
 
@@ -119,7 +119,7 @@ impl Root {
         }
     }
 
-    /// 學習路這站要看設計台的哪一塊：參數、算力，或推論那組（KV 快取在裡面）
+    /// 學習路這站要看設計台的哪一塊：參數、算力、推論那組（KV 快取在裡面），或瓶頸那組
     pub(crate) fn llm_look(
         &self,
         look: &str,
@@ -131,8 +131,9 @@ impl Root {
         let part = match look {
             "params" => self.llm_total(&v, pair, t, cx),
             "flops" => self.llm_flops(&v.flops, pair, t, cx),
-            "kv" => {
-                let g = v.groups.iter().find(|g| g.name == "推論")?;
+            "kv" | "roof" => {
+                let name = if look == "kv" { "推論" } else { ROOF };
+                let g = v.groups.iter().find(|g| g.name == name)?;
                 let n = g.facts.len();
                 div().flex().flex_col().children(
                     (g.facts.iter().enumerate()).map(|(i, f)| self.llm_fact(f, i + 1 == n, t, cx)),

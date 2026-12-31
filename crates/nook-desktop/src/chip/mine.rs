@@ -27,6 +27,8 @@ const CODE_MIN_W: f32 = 420.;
 #[derive(Default)]
 pub(super) struct Panel {
     pub(super) on: bool,
+    /// 從哪一課打開的：返回回那一課
+    pub(super) course: Option<String>,
     m: Mine,
     boxes: Option<Boxes>,
     /// 從這裡打開的波形、電路圖、版圖：關掉回這頁，也不把內容給 Natasha
@@ -92,7 +94,7 @@ impl Root {
                         .small()
                         .label("我的晶片")
                         .on_click(cx.listener(|r, _, _, cx| {
-                            r.chip.mine.on = true;
+                            (r.chip.mine.on, r.chip.mine.course) = (true, None);
                             r.chip.jr.open = false;
                             r.mychip_do(Mine::reload, cx);
                         })),
@@ -103,6 +105,39 @@ impl Root {
                         .child(say),
                 ),
         )
+    }
+
+    /// 課頁按「在我的晶片打開」：開過的那顆，沒有就從這個範例開一顆新的
+    pub(crate) fn mychip_lesson(&mut self, key: String, from: &str, cx: &mut Context<Self>) {
+        let p = &mut self.chip;
+        (p.cur, p.drag, p.own, p.lab.on, p.jr.open) = (None, None, false, false, false);
+        (p.mine.on, p.mine.course, p.mine.note) = (true, Some(key), None);
+        self.go(crate::Section::Chip, cx);
+        self.mychip_keep();
+        self.mychip_do(|m| m.begin(from), cx);
+    }
+
+    /// 離開這頁：從課來的回那一課，不然回晶片全圖
+    fn mychip_out(&mut self, cx: &mut Context<Self>) {
+        self.mychip_keep();
+        let p = &mut self.chip.mine;
+        (p.on, p.note) = (false, None);
+        let from = p.course.take();
+        self.mychip_do(
+            |m| {
+                m.out();
+                if m.on().is_some() {
+                    m.leave();
+                }
+            },
+            cx,
+        );
+        if let Some(key) = from {
+            self.go(crate::Section::Llm, cx);
+            if self.map_open_key().as_ref() != Some(&key) {
+                self.map_back(key, cx);
+            }
+        }
     }
 
     /// 動一下、接著做該做的
@@ -334,10 +369,15 @@ impl Root {
         if p.m.on().is_none() {
             let bar = bar()
                 .child(
-                    back("mine-out", "返回").on_click(cx.listener(|r, _, _, cx| {
-                        r.chip.mine.on = false;
-                        cx.notify();
-                    })),
+                    back(
+                        "mine-out",
+                        if p.course.is_some() {
+                            "回這一課"
+                        } else {
+                            "返回"
+                        },
+                    )
+                    .on_click(cx.listener(|r, _, _, cx| r.mychip_out(cx))),
                 )
                 .child(
                     (div().flex_1().min_w_0().text_size(tx(15.)))

@@ -717,32 +717,29 @@ impl Root {
         match b.kind {
             Make::Desk => {
                 let v = self.llm.desk.view();
-                let params = b.params.clone();
-                col.child(muted(
-                    "設計台已經照這課擺好。撥過的會留著，下次進這課還是你撥的樣子",
-                    t,
-                ))
-                .children(self.llm_look(b.look(), t, cx))
-                .child(
-                    (div().flex().flex_col().gap(px(8.)))
-                        .child(ui::heading("旋鈕"))
-                        .child(self.llm_knobs(&v, self.main_w < ONE_COL_W, t, cx)),
-                )
-                .child(
-                    (div().flex().flex_wrap().gap(px(8.)))
-                        .child(
-                            Button::new("llm-lesson-reset")
-                                .ghost()
-                                .small()
-                                .icon(Lucide::RotateCcw)
-                                .label("回到這課的起點")
-                                .on_click(cx.listener(move |r, _, _, cx| {
-                                    let p = params.clone();
-                                    r.llm_do(|d| _ = d.open(&p), cx);
-                                })),
-                        )
-                        .child(self.map_desk_button("llm-lesson-desk", cx)),
-                )
+                let params = b.design().clone();
+                col.child(muted(self.llm.map.tour.desk_says(), t))
+                    .children(self.llm_look(b.look(), t, cx))
+                    .child(
+                        (div().flex().flex_col().gap(px(8.)))
+                            .child(ui::heading("旋鈕"))
+                            .child(self.llm_knobs(&v, self.main_w < ONE_COL_W, t, cx)),
+                    )
+                    .child(
+                        (div().flex().flex_wrap().gap(px(8.)))
+                            .child(
+                                Button::new("llm-lesson-reset")
+                                    .ghost()
+                                    .small()
+                                    .icon(Lucide::RotateCcw)
+                                    .label("回到這課的起點")
+                                    .on_click(cx.listener(move |r, _, _, cx| {
+                                        let p = params.clone();
+                                        r.llm_do(|d| _ = d.open(&p), cx);
+                                    })),
+                            )
+                            .child(self.map_desk_button("llm-lesson-desk", cx)),
+                    )
             }
             Make::Bpe => match b.bpe() {
                 Some(x) => col.child(self.map_bpe(&x, t, cx)),
@@ -770,6 +767,19 @@ impl Root {
                                 ),
                         ),
                     )
+            }
+            Make::Chip => {
+                let (key, from) = (l.key.clone(), b.chip().map(str::to_owned));
+                col.children(from.map(|from| {
+                    div().flex().child(
+                        Button::new("llm-lesson-chip")
+                            .small()
+                            .label("在我的晶片打開")
+                            .on_click(cx.listener(move |r, _, _, cx| {
+                                r.mychip_lesson(key.clone(), &from, cx)
+                            })),
+                    )
+                }))
             }
             Make::Attn => col
                 .child(muted(

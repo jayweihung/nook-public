@@ -127,7 +127,12 @@ impl Root {
         (self.chip.map.note, self.chip.map.want) = (None, None);
         // 全圖還沒拿到（重開接回來的）也認得晶片課
         let own = (home(&key) == CHIP).then_some(Go::Llm);
-        match self.cm_map().and_then(|m| m.go(&key)).or(own) {
+        let to = self.cm_map().and_then(|m| m.go(&key)).or(own);
+        // 從一課按「下一課」到範例、學習路的站：先收起那課回晶片頁，不然開好了還蓋在下面看不到
+        if matches!(to, Some(Go::Example | Go::Station)) && self.map_chip() {
+            self.map_close(cx);
+        }
+        match to {
             Some(Go::Example) => self.chip_lesson(&key, again.is_some(), cx),
             Some(Go::Station) => {
                 let j = &self.chip.jr;
@@ -316,6 +321,14 @@ mod tests {
             assert!(r.chip.jr.open && r.chip.jr.study.at == 1);
             r.cm_open("spec".into(), cx);
             assert!(r.section == crate::Section::Llm);
+            // 晶片的一課按「下一課」：範例、站都在晶片頁
+            for next in ["rc-charge", "synth"] {
+                r.section = crate::Section::Llm;
+                r.llm.map.tour.ask_lesson("chip-divider-01");
+                r.map_mark_chip();
+                r.cm_open(next.into(), cx);
+                assert!(r.section == crate::Section::Chip && !r.map_chip(), "{next}");
+            }
         });
     }
 
