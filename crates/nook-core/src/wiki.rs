@@ -969,7 +969,7 @@ pub fn prepare(
             }
         } else {
             let part = maths.replace(&strip_html(part, &mut figs, audio));
-            res.push_str(&links(&part, targets));
+            res.push_str(&crate::bold::bold(&links(&part, targets)));
         }
     }
     (res, figs, maths.list)

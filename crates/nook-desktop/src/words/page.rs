@@ -12,9 +12,9 @@ use gpui_kit::{
 };
 use nook_core::words::say::{self, hits, MORE, TRY};
 use nook_core::words::store::View;
-use nook_core::words::{Item, Line, Song};
+use nook_core::words::{Item, Line, Said, Song, NOTE};
 
-use super::{means, senses, sentence, small, toggle, Edit};
+use super::{means, senses, small, toggle, Edit};
 use crate::media::width_probe;
 use crate::theme::{self, px, tx, Tokens};
 use crate::{ui, Root};
@@ -291,10 +291,9 @@ impl Root {
         )
     }
 
-    fn words_pick(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+    pub(super) fn words_pick(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
         self.clip_stop();
         self.words.sel = id;
-        self.words.sure = None;
         self.words.edit = None;
         cx.notify();
     }
@@ -426,7 +425,7 @@ impl Root {
                             .text_size(tx(22.))
                             .line_height(tx(30.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(i.word.clone()),
+                            .child(self.words_text("word-head", i.word.clone(), None, None, t, cx)),
                     )
                     .when(!i.about().is_empty(), |d| d.child(small(i.about(), t))),
             )
@@ -471,7 +470,6 @@ impl Root {
             .map(|(k, l)| self.words_line(("word-line", i.lines.len() + k), l, true, t, cx))
             .collect();
         let pic = self.words_pic(i, SIDE_W - PAD * 2., false, t, cx);
-        let sure = self.words.sure == Some(id);
         let off = i.retired();
         let foot = div()
             .flex()
@@ -497,21 +495,10 @@ impl Root {
             })
             .child(
                 Button::new("word-delete")
+                    .ghost()
                     .small()
-                    .map(|b| if sure { b.danger() } else { b.ghost() })
-                    .label(if sure {
-                        "再按一次就刪掉"
-                    } else {
-                        "刪掉"
-                    })
-                    .on_click(cx.listener(move |r, _, _, cx| {
-                        if r.words.sure != Some(id) {
-                            r.words.sure = Some(id);
-                            return cx.notify();
-                        }
-                        r.words_pick(None, cx);
-                        r.words_do(|w, api| w.delete(api, id), cx);
-                    })),
+                    .label("刪掉")
+                    .on_click(cx.listener(move |r, _, _, cx| r.words_take(id, cx))),
             );
         let card = ui::card(t)
             .id("word-item")
@@ -550,16 +537,24 @@ impl Root {
 
     /// 單字歌：聽歌、誰做的、歌詞
     fn words_song(&self, s: &Song, t: &Tokens, cx: &mut Context<Self>) -> Div {
-        let lines = s.lines.iter().filter(|l| !l.en.is_empty()).map(|l| {
-            div()
-                .child(
-                    div()
-                        .text_size(tx(15.))
-                        .line_height(tx(23.))
-                        .child(l.en.clone()),
-                )
-                .children(l.zh.clone().map(|z| small(z, t).text_size(tx(13.))))
-        });
+        let sung = s.lines.iter().filter(|l| !l.en.is_empty()).enumerate();
+        let lines: Vec<Div> = sung
+            .map(|(k, l)| {
+                // 歌詞是一行一行唱的，不當例句存，只存那個字
+                let said = Said {
+                    kind: NOTE.into(),
+                    ..Said::default()
+                };
+                let en = self.words_text(("song-en", k), l.en.clone(), None, Some(said), t, cx);
+                let zh = l.zh.clone().map(|z| {
+                    let z = self.words_text(("song-zh", k), z, None, None, t, cx);
+                    z.text_size(tx(13.))
+                        .line_height(tx(18.))
+                        .text_color(rgb(t.muted))
+                });
+                (div().child(en.text_size(tx(15.)).line_height(tx(23.)))).children(zh)
+            })
+            .collect();
         div()
             .flex()
             .flex_col()
@@ -594,6 +589,14 @@ impl Root {
         cx: &mut Context<Self>,
     ) -> Div {
         let to = (l.video_id.clone()).filter(|_| go).map(|v| (v, l.start_ms));
+        let zh = l.zh.clone().map(|z| {
+            let key = gpui_kit::SharedString::from(format!("{}-zh-{}", id.0, id.1));
+            (self
+                .words_text(key, z, None, None, t, cx)
+                .text_size(tx(13.5)))
+            .line_height(tx(18.))
+            .text_color(rgb(t.muted))
+        });
         // 下面那排是空的就不留
         let from = l.clip().is_some() || to.is_some() || l.source().is_some();
         div()
@@ -601,12 +604,11 @@ impl Root {
             .flex_col()
             .gap(px(4.))
             .child(
-                div()
+                self.words_text(id, l.text.clone(), l.at(), Some(l.said()), t, cx)
                     .text_size(tx(16.))
-                    .line_height(tx(25.))
-                    .child(sentence(&l.text, l.at(), t)),
+                    .line_height(tx(25.)),
             )
-            .children((l.zh.clone()).map(|z| small(z, t).text_size(tx(13.5))))
+            .children(zh)
             .children(from.then(|| {
                 div()
                     .flex()
@@ -635,6 +637,7 @@ fn item_row(i: &Item, on: bool, t: &Tokens, cx: &mut Context<Root>) -> AnyElemen
     let n = i.lines.len();
     div()
         .id(gpui_kit::SharedString::from(format!("mine-{id}")))
+        .group("my-word")
         .w_full()
         .h(px(ROW_H))
         .px(px(BLEED))
@@ -675,5 +678,18 @@ fn item_row(i: &Item, on: bool, t: &Tokens, cx: &mut Context<Root>) -> AnyElemen
         )
         .when(n > 1, |d| d.child(small(format!("{n} 句"), t).flex_none()))
         .child(small(i.when(), t).flex_none())
+        .child(ui::reveal(
+            Button::new(gpui_kit::SharedString::from(format!("mine-take-{id}")))
+                .ghost()
+                .xsmall()
+                .icon(Lucide::Trash)
+                .tooltip(say::TAKE)
+                .accessibility_label(format!("{}：{}", say::TAKE, i.word))
+                .on_click(cx.listener(move |r, _, _, cx| {
+                    cx.stop_propagation();
+                    r.words_take(id, cx);
+                })),
+            "my-word",
+        ))
         .into_any_element()
 }

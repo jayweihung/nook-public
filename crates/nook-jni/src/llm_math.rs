@@ -162,7 +162,43 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_mathDo<'l>(
     })
 }
 
-/// `colors` 是畫面給的 [bg, fg, muted, line, accent, 紅, 藍]（ARGB，只取 RGB）
+/// 畫面給的 [bg, fg, muted, line, accent, 紅, 藍]（ARGB，只取 RGB）
+fn palette(env: &mut JNIEnv, colors: &JIntArray) -> jni::errors::Result<WaveColors> {
+    let mut c = [0; 7];
+    env.get_int_array_region(colors, 0, &mut c)?;
+    let [bg, fg, muted, line, accent, x, z] = c.map(|v| v as u32 & 0xff_ffff);
+    Ok(WaveColors {
+        c: Colors {
+            bg,
+            fg,
+            muted,
+            line,
+            accent,
+        },
+        x,
+        z,
+    })
+}
+
+/// 設計台「瓶頸」的屋頂線圖：w 寬、240 高（dp），dpr 倍的 PNG
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_roofPng<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    w: jdouble,
+    dpr: jdouble,
+    colors: JIntArray<'l>,
+) -> jbyteArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        let c = palette(env, &colors)?;
+        Ok(match crate::llm::roof_png(w, dpr, &c) {
+            Some(b) => env.byte_array_from_slice(&b)?.into_raw(),
+            None => std::ptr::null_mut(),
+        })
+    })
+}
+
+/// `colors` 見 [`palette`]
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_mathPng<'l>(
     mut env: JNIEnv<'l>,
@@ -173,20 +209,7 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_mathPng<'l>(
     colors: JIntArray<'l>,
 ) -> jbyteArray {
     guard(&mut env, std::ptr::null_mut(), |env| {
-        let mut c = [0; 7];
-        env.get_int_array_region(&colors, 0, &mut c)?;
-        let [bg, fg, muted, line, accent, x, z] = c.map(|v| v as u32 & 0xff_ffff);
-        let c = WaveColors {
-            c: Colors {
-                bg,
-                fg,
-                muted,
-                line,
-                accent,
-            },
-            x,
-            z,
-        };
+        let c = palette(env, &colors)?;
         Ok(match png(at.max(0) as usize, w, dpr, &c) {
             Some(b) => env.byte_array_from_slice(&b)?.into_raw(),
             None => std::ptr::null_mut(),

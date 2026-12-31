@@ -128,6 +128,8 @@ internal class Chip(private val act: NookActivity) {
     /** 原始碼選起來的字：在那塊字裡從哪到哪（含行號欄，Rust 換算成第幾行、原文），給 Natasha；換檔就沒了 */
     private var picked: Pair<Int, Int>? = null
     private var info: LinearLayout? = null
+    /** 波形上面換進位的鈕，字跟著現在用幾進位 */
+    private var radix: TextView? = null
     private var side: LinearLayout? = null
     /** 畫的時候又動了：畫完再畫一次 */
     private var drawing = false
@@ -1146,6 +1148,8 @@ internal class Chip(private val act: NookActivity) {
         bar.addView(info, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         bar.addView(act.iconButton(R.drawable.ic_chevron_left, "上一個變化") { got(NativeNook.chipDo("edge", 0.0, 0.0)) })
         bar.addView(act.iconButton(R.drawable.ic_chevron_right, "下一個變化") { got(NativeNook.chipDo("edge", 1.0, 0.0)) })
+        radix = act.soft("") { got(NativeNook.chipDo("radix", 0.0, 0.0)) }.apply { maxLines = 1 }
+        bar.addView(radix, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = dp(4) })
         bar.addView(act.soft("全部") { got(NativeNook.chipDo("full", 0.0, 0.0)) })
         bar.addView(act.soft(if (sideOpen) "收起訊號" else "訊號") { if (wideNow() && drill == null) { sideOpen = !sideOpen; act.render() } else pickDialog() }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(4) })
         fillInfo()
@@ -1319,6 +1323,7 @@ internal class Chip(private val act: NookActivity) {
         val b = info ?: return
         val w = doc?.optJSONObject("wave") ?: return
         str(w, "state")?.let { stateLine?.text = it }
+        radix?.run { text = w.optString("radix"); contentDescription = "匯流排用${text}寫，點一下換" }
         b.removeAllViews()
         b.addView(text("${w.optString("from")} – ${w.optString("to")}", 13f, col(R.color.fg)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
         val cur = str(w, "cursor")

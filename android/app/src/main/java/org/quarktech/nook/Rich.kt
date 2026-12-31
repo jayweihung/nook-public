@@ -28,7 +28,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Natasha、老師的回答：nook-jni 的 rich.rs 切好一塊一塊（字、程式碼、表格），這裡照位置套字型，不經過 HTML */
-internal class Rich(private val act: NookActivity, /** 回答的出處（lines、asks 帶的 sources）：外面的網址只有這些做成連結 */ private val sources: JSONArray? = null, /** 還在寫：連結先不能點，等存好、出處核過 */ private val live: Boolean = false) {
+internal class Rich(private val act: NookActivity, /** 回答的出處（lines、asks 帶的 sources）：外面的網址只有這些做成連結 */ private val sources: JSONArray? = null, /** 還在寫：連結先不能點，等存好、出處核過 */ private val live: Boolean = false, /** 排好的每塊字再加什麼（點英文字出單字小卡） */ private val also: (TextView) -> Unit = {}) {
     private fun col(id: Int) = act.col(id)
     private fun dp(n: Int) = act.dp(n)
 
@@ -76,7 +76,7 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
             val v = when {
                 x.has("code") -> wide(plain(x.getString("code"), 13f).apply { typeface = Typeface.MONOSPACE; setPadding(dp(10), dp(8), dp(10), dp(8)) })
                 x.has("table") -> wide(table(x.getJSONArray("table")))
-                else -> line(x, 15f, c).apply { maxWidth = dp(640); lines += this }
+                else -> line(x, 15f, c).apply { maxWidth = dp(640); lines += this; also(this) }
             }
             box.addView(v, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { if (i > 0) topMargin = dp(8) })
             drawn += x.toString() to lines.size - had
@@ -146,6 +146,7 @@ internal class Rich(private val act: NookActivity, /** 回答的出處（lines�
                 for (k in 0 until r.length()) addView(line(r.getJSONObject(k), 14f).apply {
                     setPadding(dp(10), dp(6), dp(10), dp(6)); maxWidth = dp(220); lines += this
                     if (i == 0) setTypeface(null, Typeface.BOLD)
+                    also(this)
                 })
             })
         }

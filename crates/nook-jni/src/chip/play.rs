@@ -97,7 +97,8 @@ fn show(g: &mut Chip, path: &Path, keep: Option<WaveSave>) -> Result<(), String>
     if let (Body::Wave(o), Some(k)) = (&mut body, keep) {
         let v = k.apply(&o.tree, o.scale, o.range);
         if !v.signals.is_empty() {
-            o.picked = v.signals.into_iter().map(|s| s.0).collect();
+            o.picked = v.signals.iter().map(|s| s.0).collect();
+            o.radix = v.signals.into_iter().collect();
         }
         if let Some(t) = v.time {
             (o.win, o.cursor) = (t.win, t.cursor);
@@ -213,7 +214,7 @@ pub(super) fn arrived(g: &mut Chip, was: Option<PathBuf>) {
     }
     let keep = match &d.body {
         Body::Wave(o) if again => {
-            let picked: Vec<_> = o.picked.iter().map(|&i| (i, Radix::Hex)).collect();
+            let picked: Vec<_> = o.picked.iter().map(|&i| (i, o.rx(i))).collect();
             // 看整段的，換了長度照樣看整段
             let win = if o.win == cw::full_window(o.range) {
                 (0, u64::MAX)

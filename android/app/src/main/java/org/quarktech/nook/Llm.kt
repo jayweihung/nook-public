@@ -17,6 +17,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.concurrent.thread
 
 /**
  * LLM 頁：模型設計台（同電腦版 llm.rs）。撥旋鈕，參數、記憶體、運算、速度馬上跟著變。
@@ -392,11 +393,27 @@ internal class Llm(private val act: NookActivity) {
         val box = when (l.optString("kind")) {
             "params" -> card().also { total(it, l.getJSONObject("total"), l.getJSONArray("parts").each(), redo) }
             "flops" -> flops(l.getJSONObject("flops"), redo)
-            "kv", "roof" -> card().also { facts(it, l.getJSONArray("facts").each(), redo) }
+            "kv" -> card().also { facts(it, l.getJSONArray("facts").each(), redo) }
+            "roof" -> card().also { it.addView(Roof(), LinearLayout.LayoutParams(MATCH_PARENT, act.dp(240))); facts(it, l.getJSONArray("facts").each(), redo) }
             else -> return null
         }
         if (l.optBoolean("bad")) box.alpha = .4f
         return box
+    }
+
+    /** 屋頂線圖：讀提示、寫一個字兩點，照設計台現在的設定（Rust 畫） */
+    private inner class Roof : android.widget.ImageView(act) {
+        override fun onSizeChanged(w: Int, h: Int, ow: Int, oh: Int) {
+            super.onSizeChanged(w, h, ow, oh)
+            if (w == ow) return
+            val d = act.resources.displayMetrics.density.toDouble()
+            val colors = palette(act)
+            thread(name = "roof") {
+                val png = NativeNook.roofPng(w / d, d, colors) ?: return@thread
+                val b = android.graphics.BitmapFactory.decodeByteArray(png, 0, png.size)
+                act.ui.post { if (!act.isDestroyed) setImageBitmap(b) }
+            }
+        }
     }
 
     /** 技術名詞，下面一行淡一點的白話 */

@@ -7,6 +7,7 @@ pub mod asked;
 pub mod audio;
 pub mod avatar_file;
 pub mod board;
+pub mod bold;
 pub mod cache;
 pub mod changes;
 pub mod chat;

@@ -252,18 +252,7 @@ impl Root {
     }
 
     fn toy_part(&self, x: &Toy, i: usize, p: &Part, t: &Tokens, cx: &mut Context<Self>) -> Div {
-        let colors = WaveColors {
-            c: Colors {
-                bg: t.card,
-                fg: t.fg,
-                muted: t.muted,
-                line: t.line,
-                accent: t.accent,
-            },
-            // 紅、藍：每個主題裡都跟強調色分得開
-            x: t.series5,
-            z: t.series2,
-        };
+        let colors = colors(t);
         let math = x.math.clone();
         let w = f64::from(unpx(x.areas[i].get().size.width)).max(1.);
         let h = math.height(i, w) as f32;
@@ -372,7 +361,22 @@ impl Root {
     }
 }
 
-/// 一行式子：下標縮小、往下放
+/// 小工具圖的顏色
+pub(crate) fn colors(t: &Tokens) -> WaveColors {
+    WaveColors {
+        c: Colors {
+            bg: t.card,
+            fg: t.fg,
+            muted: t.muted,
+            line: t.line,
+            accent: t.accent,
+        },
+        // 紅、藍：每個主題裡都跟強調色分得開
+        x: t.series5,
+        z: t.series2,
+    }
+}
+
 fn formula_line(runs: Vec<(String, bool)>) -> Div {
     (div()
         .flex()

@@ -1,6 +1,6 @@
 //! 第五批的推論圖。比較數字取課文 rows，KV 容量沿用模型設計台。
 use super::*;
-use nook_core::llm::{Config, PRESETS};
+use nook_core::llm::{Config, Load, Machine, Roof as Limit, PRESETS};
 
 const HIDDEN: &str = "先想一想，再動手比較";
 const MISSING: &str = "這個設定沒有資料";
@@ -764,6 +764,252 @@ const ROOF_LABELS: [&str; 3] = ["算力上限", "頻寬上限", "理論上限"];
 const CONTEXTS: [u32; 4] = [1024, 2048, 4096, 8192];
 const HEADS: [u32; 4] = [1, 2, 4, 8];
 
+/// 屋頂線圖的兩條軸：`[左, 上, 右, 下]`。LLM 課的小工具和 [`roof_chart`] 共用
+fn axes(out: &mut Vec<Prim>, [left, top, right, bottom]: [f64; 4], c: &WaveColors) {
+    segment(out, (left, top), (left, bottom), c.c.line, 1.0, false);
+    segment(out, (left, bottom), (right, bottom), c.c.line, 1.0, false);
+}
+
+/// 一條折線：相鄰兩點都有值才連；`dot` 是第幾點畫小方塊
+fn curve(
+    out: &mut Vec<Prim>,
+    points: &[Option<(f64, f64)>],
+    (color, width, dash): (u32, f64, bool),
+    dot: Option<usize>,
+) {
+    let mut before = None;
+    for (i, &point) in points.iter().enumerate() {
+        if let Some(p) = point {
+            if let Some(prev) = before {
+                segment(out, prev, p, color, width, dash);
+            }
+            if dot == Some(i) {
+                fill(out, p.0 - 2.0, p.1 - 2.0, 4.0, 4.0, color);
+            }
+        }
+        before = point;
+    }
+}
+
+/// [`roof_chart`] 的軸固定（10 的幾次方）：換機器、撥旋鈕時看得出屋頂和點在動
+const ROOF_X: (f64, f64) = (-1.0, 4.0);
+const ROOF_Y: (f64, f64) = (9.0, 14.0);
+
+/// 左、上、右、下
+type Area = [f64; 4];
+
+fn overlaps(a: Area, b: Area) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// 線段有沒有穿過框
+fn crosses((a, b): ((f64, f64), (f64, f64)), r: Area) -> bool {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let (mut from, mut to) = (0.0f64, 1.0f64);
+    for (p, q) in [
+        (-dx, a.0 - r[0]),
+        (dx, r[2] - a.0),
+        (-dy, a.1 - r[1]),
+        (dy, r[3] - a.1),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else if p < 0.0 {
+            from = from.max(q / p);
+        } else {
+            to = to.min(q / p);
+        }
+    }
+    from <= to
+}
+
+fn text_area(m: &dyn TextMeasurer, s: &str, x: f64, y: f64, align: TextAlign) -> Area {
+    let w = m.measure(s, &make_font(FONT, "sans-serif", None)).width;
+    let left = match align {
+        TextAlign::Right => x - w,
+        TextAlign::Center => x - w / 2.0,
+        _ => x,
+    };
+    [left, y - FONT / 2.0, left + w, y + FONT / 2.0]
+}
+
+/// 圖裡會移動的字：照順序試幾個位置，放第一個不壓字、不壓線的
+struct Spots<'a> {
+    m: &'a dyn TextMeasurer,
+    room: Area,
+    taken: Vec<Area>,
+    lines: [((f64, f64), (f64, f64)); 3],
+}
+
+impl Spots<'_> {
+    fn free(&self, a: Area) -> bool {
+        let r = self.room;
+        a[0] >= r[0]
+            && a[1] >= r[1]
+            && a[2] <= r[2]
+            && a[3] <= r[3]
+            && !self.taken.iter().any(|t| overlaps(*t, a))
+            && !self.lines.iter().any(|l| crosses(*l, a))
+    }
+
+    /// 想放的位置都不行就一行一行往上下找
+    fn place(&mut self, out: &mut Vec<Prim>, s: &str, at: &[(f64, f64, TextAlign)], color: u32) {
+        let shifted = at.iter().flat_map(|&(x, y, align)| {
+            (1..12).flat_map(move |n| {
+                let d = f64::from(n) * (FONT + 2.0);
+                [(x, y + d, align), (x, y - d, align)]
+            })
+        });
+        let found = (at.iter().copied().chain(shifted))
+            .find(|&(x, y, align)| self.free(text_area(self.m, s, x, y, align)));
+        if let Some((x, y, align)) = found.or_else(|| at.first().copied()) {
+            self.taken.push(text_area(self.m, s, x, y, align));
+            text(out, s, x, y, color, align);
+        }
+    }
+}
+
+/// 屋頂線圖（模型設計台「瓶頸」、晶片課）：橫軸算術強度、縱軸每秒幾次運算，兩軸都是對數。
+/// 折線 = min(頻寬 × 強度, 算力)；兩個點是讀提示、寫一個字。平衡點和兩個點的數字都是
+/// [`Config::roof`] 給的，這裡只擺位置。`h` 240 左右最剛好；手機 360 寬放得下。
+pub fn roof_chart(
+    roof: &Limit,
+    machine: Machine,
+    w: f64,
+    h: f64,
+    c: &WaveColors,
+    m: &dyn TextMeasurer,
+) -> Vec<Prim> {
+    let [left, top, right, bottom] = [42.0, 28.0, w - 10.0, h - 40.0];
+    if !(right - left >= 40.0 && bottom - top >= 40.0) {
+        return vec![];
+    }
+    let (peak, bandwidth) = (machine.tflops * 1e12, machine.gbps * 1e9);
+    let at = |v: f64, (lo, hi): (f64, f64)| (v.log10().clamp(lo, hi) - lo) / (hi - lo);
+    let px = |i: f64| left + at(i, ROOF_X) * (right - left);
+    let py = |v: f64| bottom - at(v, ROOF_Y) * (bottom - top);
+    let mut out = vec![];
+    let mut taken = vec![];
+    for (n, name) in ["0.1", "1", "10", "100", "1000", "1萬"].iter().enumerate() {
+        let x = px(10f64.powi(n as i32 - 1));
+        segment(&mut out, (x, top), (x, bottom), c.c.line, 0.5, false);
+        // 頭尾兩個往裡靠：才不會出界、跟縱軸的刻度擠在一起
+        let align = match n {
+            0 => TextAlign::Left,
+            5 => TextAlign::Right,
+            _ => TextAlign::Center,
+        };
+        text(&mut out, *name, x, bottom + 13.0, c.c.muted, align);
+    }
+    for (n, name) in ["1G", "10G", "100G", "1T", "10T", "100T"]
+        .iter()
+        .enumerate()
+    {
+        let y = py(10f64.powi(n as i32 + 9));
+        segment(&mut out, (left, y), (right, y), c.c.line, 0.5, false);
+        text(&mut out, *name, left - 5.0, y, c.c.muted, TextAlign::Right);
+    }
+    axes(&mut out, [left, top, right, bottom], c);
+    let who = format!("{}（假設的速度）", machine.name);
+    for (s, x, y, align) in [
+        ("每秒運算次數", 4.0, 11.0, TextAlign::Left),
+        (who.as_str(), w - 4.0, 11.0, TextAlign::Right),
+        (
+            "算術強度（運算／byte）→",
+            w - 4.0,
+            bottom + 29.0,
+            TextAlign::Right,
+        ),
+    ] {
+        text(&mut out, s, x, y, c.c.muted, align);
+    }
+
+    // 屋頂：斜的是頻寬、平的是算力
+    let low = 10f64.powf(ROOF_X.0);
+    let start = (px(low), py(bandwidth * low));
+    let knee = (px(roof.ridge), py(peak));
+    let end = (right, knee.1);
+    let foot = (knee.0, bottom);
+    segment(&mut out, knee, foot, c.c.muted, 1.0, true);
+    let line = [Some(start), Some(knee), Some(end)];
+    curve(&mut out, &line, (c.c.fg, 2.5, false), None);
+
+    // 兩個點：實際跑到幾次 = 運算 ÷ 秒
+    let dots: Vec<_> = [
+        (&roof.prefill, "讀提示", c.c.accent),
+        (&roof.decode, "寫一個字", c.z),
+    ]
+    .into_iter()
+    .filter(|(l, ..)| l.secs > 0.0 && l.intensity().is_finite())
+    .map(|(l, name, color): (&Load, _, _)| {
+        let p = (px(l.intensity()), py(l.flops / l.secs));
+        (p, name, color, l.intensity() < roof.ridge)
+    })
+    .collect();
+    for &((x, y), _, color, _) in &dots {
+        out.push(Prim::Fill {
+            path: vec![PathOp::Arc(x, y, 5.0, 0.0, std::f64::consts::TAU, false)],
+            color: css(color),
+        });
+        taken.push([x - 5.0, y - 5.0, x + 5.0, y + 5.0]);
+    }
+
+    let mut spots = Spots {
+        m,
+        // 屋頂快頂到上緣時，平衡點的字寫進上面留白
+        room: [left, 18.0, w - 2.0, bottom],
+        taken,
+        lines: [(start, knee), (knee, end), (knee, foot)],
+    };
+    let (x, y) = knee;
+    spots.place(
+        &mut out,
+        &format!("平衡點 {:.1}", roof.ridge),
+        &[
+            (x, y - 12.0, TextAlign::Center),
+            (x + 6.0, y + 15.0, TextAlign::Left),
+        ],
+        c.c.fg,
+    );
+    for ((x, y), name, color, slope) in dots {
+        // 斜線的左上、平線的下面是空的
+        let below = (x, y + 16.0, TextAlign::Center);
+        let choices = if slope {
+            [
+                (x - 8.0, y - 10.0, TextAlign::Right),
+                (x + 10.0, y + 10.0, TextAlign::Left),
+                below,
+            ]
+        } else {
+            [
+                below,
+                (x + 3.0, y + 16.0, TextAlign::Left),
+                (x - 3.0, y + 16.0, TextAlign::Right),
+            ]
+        };
+        spots.place(&mut out, name, &choices, color);
+    }
+    spots.place(
+        &mut out,
+        "卡在算力",
+        &[
+            (right, knee.1 - 12.0, TextAlign::Right),
+            (right, knee.1 + 36.0, TextAlign::Right),
+        ],
+        c.c.muted,
+    );
+    // 斜線右下方
+    let under = [0.55, 0.35, 0.75, 0.15].map(|t| {
+        let x = start.0 + (knee.0 - start.0) * t;
+        let y = start.1 + (knee.1 - start.1) * t;
+        (x + 11.0, y + 15.0, TextAlign::Left)
+    });
+    spots.place(&mut out, "卡在頻寬", &under, c.c.muted);
+    out
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Roof {
     config: Config,
@@ -903,15 +1149,7 @@ impl Roof {
             c.c.muted,
             TextAlign::Right,
         );
-        segment(&mut out, (left, top), (left, bottom), c.c.line, 1.0, false);
-        segment(
-            &mut out,
-            (left, bottom),
-            (right, bottom),
-            c.c.line,
-            1.0,
-            false,
-        );
+        axes(&mut out, [left, top, right, bottom], c);
         segment(
             &mut out,
             (selected, top),
@@ -946,25 +1184,12 @@ impl Roof {
         );
         let colors = [c.c.accent, c.z, c.c.fg];
         for (series, color) in colors.into_iter().enumerate() {
-            for (i, row) in self.rows.iter().enumerate() {
-                let Some(row) = row else {
-                    continue;
-                };
-                let point = (x(i), y(row[series]));
-                if let Some(prev) = i.checked_sub(1).and_then(|i| self.rows[i]) {
-                    segment(
-                        &mut out,
-                        (x(i - 1), y(prev[series])),
-                        point,
-                        color,
-                        if series == 2 { 2.5 } else { 1.5 },
-                        series != 2,
-                    );
-                }
-                if i == self.intensity {
-                    fill(&mut out, point.0 - 2.0, point.1 - 2.0, 4.0, 4.0, color);
-                }
-            }
+            let points: Vec<_> = (self.rows.iter().enumerate())
+                .map(|(i, row)| row.map(|row| (x(i), y(row[series]))))
+                .collect();
+            let width = if series == 2 { 2.5 } else { 1.5 };
+            let style = (color, width, series != 2);
+            curve(&mut out, &points, style, Some(self.intensity));
         }
         let legend = [left - 41.0, w / 2.0 - 30.0, right - 60.0];
         for ((label, x), color) in ROOF_LABELS.iter().zip(legend).zip(colors) {
@@ -1092,6 +1317,7 @@ impl Panel for Roof {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nook_core::llm::{MAC, PHONE};
 
     fn fresh(kind: &str, params: &Value, parts: usize) -> Math {
         let m = Math::new(kind, params).unwrap();
@@ -1197,5 +1423,169 @@ mod tests {
         m.set("intensity", 9.0);
         assert_eq!(m.parts()[1].lines[2].value, "20 TFLOP/s");
         reopened("roof", &params, 2, &m);
+    }
+
+    struct Em;
+    impl TextMeasurer for Em {
+        fn measure(&self, s: &str, _: &str) -> qt_chart::render::text::TextMetrics {
+            let w: f64 = (s.chars())
+                .map(|c| if c.is_ascii() { 0.6 } else { 1.0 })
+                .sum();
+            qt_chart::render::text::TextMetrics {
+                width: w * FONT,
+                ascent: 9.0,
+                descent: 3.0,
+            }
+        }
+    }
+
+    fn roofs() -> Vec<(Limit, Machine)> {
+        let mut out = vec![];
+        for p in PRESETS {
+            for context in [1u32, 64, 1024, 8192] {
+                for bits in [4, 16] {
+                    let c = Config {
+                        context,
+                        bits,
+                        ..p.config
+                    };
+                    out.extend([MAC, PHONE].map(|m| (c.roof(m), m)));
+                }
+            }
+        }
+        // 點跑到兩端、疊在一起、貼著平衡點
+        let base = out[0].0;
+        let load = |i: f64| Load {
+            flops: i * 1e9,
+            bytes: 1e9,
+            secs: (i * 1e9 / (MAC.tflops * 1e12)).max(1e9 / (MAC.gbps * 1e9)),
+        };
+        for a in [
+            0.01, 0.1, 1.0, 30.0, 68.0, 69.4, 75.0, 500.0, 10000.0, 1000000.0,
+        ] {
+            for b in [a, a * 1.3, 0.5, 69.0, 80.0] {
+                let r = Limit {
+                    prefill: load(a),
+                    decode: load(b),
+                    ..base
+                };
+                out.push((r, MAC));
+            }
+        }
+        out
+    }
+
+    // mutation：字固定放一個位置、不閃線 → 疊在一起或壓到折線就紅
+    #[test]
+    fn 屋頂線圖的字不壓字也不壓線() {
+        for (roof, m) in roofs() {
+            for (w, h) in [(328.0, 240.0), (360.0, 240.0), (720.0, 300.0)] {
+                let out = roof_chart(&roof, m, w, h, &crate::chip_theme::WAVE, &Em);
+                let words: Vec<_> = (out.iter())
+                    .filter_map(|p| match p {
+                        Prim::Text {
+                            text, x, y, align, ..
+                        } => Some((text.clone(), text_area(&Em, text, *x, *y, *align))),
+                        _ => None,
+                    })
+                    .collect();
+                let thick: Vec<_> = (out.iter())
+                    .filter_map(|p| match p {
+                        Prim::Stroke { path, width, .. } if *width > 2.0 => {
+                            match (&path[0], &path[1]) {
+                                (PathOp::MoveTo(a, b), PathOp::LineTo(c, d)) => {
+                                    Some(((*a, *b), (*c, *d)))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(thick.len(), 2);
+                let ridge = format!("平衡點 {:.1}", roof.ridge);
+                for name in ["卡在頻寬", "卡在算力", "讀提示", "寫一個字", &ridge] {
+                    assert!(words.iter().any(|(t, _)| t == name), "缺 {name}");
+                }
+                for (i, (s, a)) in words.iter().enumerate() {
+                    let inside = a[0] >= 0.0 && a[2] <= w && a[1] >= 0.0 && a[3] <= h;
+                    assert!(inside, "error {w} {s} 出界 {a:?}");
+                    for (t, b) in &words[i + 1..] {
+                        assert!(
+                            !overlaps(*a, *b),
+                            "error {w} {} {s} 疊到 {t} {a:?} {b:?}",
+                            m.name
+                        );
+                    }
+                    for l in &thick {
+                        assert!(
+                            !crosses(*l, *a),
+                            "error {w} {} {s} 壓到折線 {a:?} {l:?} {:.1}",
+                            m.name,
+                            roof.ridge
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // mutation：點不照強度放、換機器屋頂不動 → 紅
+    #[test]
+    fn 屋頂線圖的點跟著數字走() {
+        let c = PRESETS[0].config;
+        let dots = |m: Machine| -> Vec<(f64, f64)> {
+            roof_chart(&c.roof(m), m, 360.0, 240.0, &crate::chip_theme::WAVE, &Em)
+                .into_iter()
+                .filter_map(|p| match p {
+                    Prim::Fill { path, .. } => match path[0] {
+                        PathOp::Arc(x, y, ..) => Some((x, y)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        let (mac, phone) = (dots(MAC), dots(PHONE));
+        assert_eq!(mac.len(), 2);
+        assert_ne!(mac, phone);
+    }
+
+    /// 看樣子：NOOK_ROOF_SVG=<資料夾> cargo test -p nook-draw 畫屋頂樣張 -- --ignored
+    #[test]
+    #[ignore]
+    fn 畫屋頂樣張() {
+        use qt_chart::render::svg::{svg, Layer};
+        let Some(dir) = std::env::var_os("NOOK_ROOF_SVG") else {
+            return;
+        };
+        let dark = crate::chip_theme::WAVE;
+        let light = WaveColors {
+            c: crate::stats::Colors {
+                bg: 0xfbfaf7,
+                fg: 0x22201d,
+                muted: 0x77716a,
+                line: 0xe4e0d8,
+                accent: 0x8a5a2b,
+            },
+            x: 0xc62828,
+            z: 0xb77900,
+        };
+        for (name, theme, m, w, h) in [
+            ("dark-360-mac", &dark, MAC, 360.0, 240.0),
+            ("light-360-phone", &light, PHONE, 360.0, 240.0),
+            ("light-720-mac", &light, MAC, 720.0, 300.0),
+            ("dark-720-phone", &dark, PHONE, 720.0, 300.0),
+        ] {
+            let p = roof_chart(&PRESETS[0].config.roof(m), m, w, h, theme, &Em);
+            let layer = Layer {
+                origin: (0.0, 0.0),
+                clip: (0.0, 0.0, w, h),
+                prims: &p,
+            };
+            let s = svg(w, h, 1.0, &css(theme.c.bg), &[layer]);
+            let file = std::path::Path::new(&dir).join(format!("roof-{name}.svg"));
+            std::fs::write(file, s).unwrap();
+        }
     }
 }

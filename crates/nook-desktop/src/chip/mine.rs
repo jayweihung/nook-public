@@ -37,7 +37,7 @@ pub(super) struct Panel {
     drop: Option<String>,
     /// 開結果：正在拿哪一個、拿不到的原因
     opening: bool,
-    note: Option<String>,
+    pub(super) note: Option<String>,
     /// 撥輸入：選了哪一支、不行的原因
     pin: Option<String>,
     oops: Option<String>,
@@ -148,7 +148,7 @@ impl Root {
     }
 
     /// 還沒存上去的字放在這台
-    fn mychip_keep(&mut self) {
+    pub(super) fn mychip_keep(&mut self) {
         if let Some(d) = eda::dir() {
             self.chip.mine.m.keep(&d);
         }

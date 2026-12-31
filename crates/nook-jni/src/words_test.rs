@@ -135,8 +135,8 @@ fn 查字帶那句和位置_領域在前_點了意思存起來_復原收回() {
     assert_eq!((&c["left"], &c["right"]), (&json!(false), &json!(false)));
     assert_eq!(c["near"][0], json!([0, "We’ll", false]));
     assert_eq!(
-        (&c["save"], &c["can"]),
-        (&json!("加進單字庫"), &json!(true))
+        (&c["save"], &c["take"]),
+        (&json!("加進單字庫"), &Value::Null)
     );
     let old = c["n"].as_i64().unwrap();
     assert_eq!(net(&json!({"do": "look", "n": old}))["again"], false);
@@ -213,6 +213,77 @@ fn 查字帶那句和位置_領域在前_點了意思存起來_復原收回() {
     assert!(see("page", 0, "")["rows"].as_array().unwrap().is_empty());
     // 上一個字晚回來的查詢不理
     assert_eq!(net(&json!({"do": "look", "n": old}))["again"], false);
+    crate::set_token("http://127.0.0.1:9", None).unwrap();
+}
+
+#[test]
+fn 她的回答點字存那句_存過的能換意思_能拿掉_復原回來() {
+    let _g = crate::test_global();
+    let (site, _) = serve(|req| match () {
+        _ if req.contains("/knowledge/words?") => (
+            200,
+            json!([{"word": "lifeline", "senses": [
+                {"id": "a", "pos": "noun", "zh": ["救生索"], "from": "dict"},
+                {"id": "b", "pos": "noun", "zh": ["生命線"], "from": "dict"}]}]),
+        ),
+        _ => (503, json!({})),
+    });
+    login(&site, "said");
+    let body = "用法：The loan threw the company a lifeline. 那筆貸款救了公司。";
+    let at = u16_at(body, body.find("lifeline").unwrap() + 3);
+    let tap = |at: usize| {
+        let said = json!({"kind": "natasha", "video_id": "v9"});
+        ops(json!({"do": "said", "text": body, "at": at, "said": said}))["card"].clone()
+    };
+    assert_eq!(tap(1), false, "點在中文上");
+    let open = || {
+        assert_eq!(tap(at), true);
+        let c = see("card", 0, "");
+        net(&json!({"do": "look", "n": c["n"]}));
+        see("card", 0, "")
+    };
+    let c = open();
+    assert_eq!((&c["word"], &c["i"]), (&json!("lifeline"), &Value::Null));
+    assert_eq!(c["near"].as_array().unwrap().len(), 4, "旁邊的字也點得到");
+    ops(json!({"do": "sense", "k": 0}));
+    ops(json!({"do": "save", "zh": ""}));
+    let id = see("page", 0, "")["rows"][0]["id"].as_i64().unwrap();
+    let l = see("item", id, "")["lines"][0].clone();
+    assert_eq!(
+        (&l["text"], &l["zh"], &l["source"]),
+        (
+            &json!("The loan threw the company a lifeline."),
+            &json!("那筆貸款救了公司。"),
+            &json!("Natasha 說的")
+        )
+    );
+    // 例句再點：帶著是她說的
+    assert_eq!(l["said"]["kind"], "natasha");
+    // 同一句再點：勾著現在的意思，沒有東西要存；換一個才有鈕
+    let c = open();
+    assert_eq!(
+        (&c["senses"][0]["on"], &c["save"], &c["take"]),
+        (&json!(true), &Value::Null, &json!(say::TAKE))
+    );
+    ops(json!({"do": "sense", "k": 0}));
+    ops(json!({"do": "sense", "k": 1}));
+    assert_eq!(see("card", 0, "")["save"], "存修改");
+    let got = ops(json!({"do": "save", "zh": ""}));
+    assert_eq!(got["toast"], "lifeline 的意思改好了");
+    let means = || see("page", 0, "")["rows"][0]["means"].clone();
+    assert_eq!(means(), json!([[null, "生命線"]]));
+    let c = open();
+    let got = ops(json!({"do": "take", "id": c["id"]}));
+    assert_eq!(got["toast"], "lifeline 從單字庫拿掉了");
+    assert!(see("page", 0, "")["rows"].as_array().unwrap().is_empty());
+    let back = ops(json!({"do": "unsave", "undo": got["undo"]}));
+    assert_eq!(back["toast"], say::undone(true));
+    assert_eq!(means(), json!([[null, "生命線"]]));
+    assert_eq!(
+        ops(json!({"do": "explain", "text": "a\n b"}))["ask"],
+        "講解這段：「a b」"
+    );
+    ops(json!({"do": "close"}));
     crate::set_token("http://127.0.0.1:9", None).unwrap();
 }
 

@@ -1,5 +1,5 @@
 //! Natasha（第 5 步，桌面）：每頁右邊一欄（放大時整塊）上面是人物，下面對話串，最底下輸入框和說話鍵。
-//! 換頁接著聊（#1196）：對話留在畫面上，換了在看的東西就插一行「現在在看：…」。
+//! 每個在看的東西自己一串（#870、#1473）：換頁就換成那頁自己的對話，不留上一頁的。
 //! 對話、切句、context 的規則在 nook_core::natasha；錄音、念稿在 voice，人物在 stage。
 //! 按住 ⌥Space（Windows Ctrl+Space）或按住麥克風鈕說話，放開送出；她在念、在寫時再說話就是插話。
 
@@ -36,7 +36,7 @@ use nook_core::open_mic::{self, By};
 use nook_core::picture::{Picture, BOARD_TOO, FITTING, MAX, NEED_WORDS, TOO_MANY};
 use nook_core::reader::{self, At};
 use nook_core::spot::{opens, Source};
-use nook_core::thread::{Row as _, Spot, Thread, Turned};
+use nook_core::thread::{Row as _, Spot, Thread};
 use nook_core::typing;
 use nook_core::voices::{Pick, SAMPLE};
 use nook_core::{api::TrendRow, media, trend};
@@ -68,10 +68,8 @@ pub(crate) const STRIP_W: f32 = 48.;
 
 #[derive(Default)]
 pub struct Natasha {
-    /// 畫面上的對話（#1196）：換頁不清空，多一段「現在在看：…」；每段是後端的一串（[`Seeing::topic`]，#870），None 是一般那串
+    /// 畫面上的對話：現在在看的那一串（[`Seeing::topic`]，#870），換頁就換（#1473）；None 是一般那串
     lines: Thread<Line>,
-    /// 重開前畫著哪一串，第一次看到那欄時接回來
-    talk: Option<(Option<String>, String)>,
     loaded: bool,
     /// outbox 最前面那句送出去、還沒拿到 job：這時不換段（不然她的回答沒人接）
     sending: bool,
@@ -193,12 +191,10 @@ pub struct Natasha {
     goto: Option<(i64, Instant)>,
     /// 還沒捲過去：只捲一次，之後他自己捲不會被拉回來
     goto_scroll: std::cell::Cell<bool>,
-    /// 按的時候對話還沒拿回來（欄收著、載入中、換頁拿以前聊的還在路上）：拿回來再找這則
+    /// 按的時候對話還沒拿回來（欄收著、載入中）：拿回來再找這則
     goto_wait: Option<i64>,
     /// 剛拿回前後那段、正在找的那則（[`Root::natasha_around`]）：這次找不到就說找不到，不再拿
     around: Option<i64>,
-    /// 拿以前聊的還在路上幾次（[`Root::natasha_older`]）
-    older_busy: u32,
 }
 
 /// 這則寫好了、一句都沒念
@@ -300,6 +296,20 @@ impl Natasha {
             || !self.unsent.is_empty()
             || self.unsaid.is_some()
             || self.cards.values().any(nook_core::handoff::Card::half)
+    }
+
+    /// 正在回、正在念的不是畫面上這一串的：換頁前那一輪（在新的頁直接問，她先把上一句回完）
+    fn aside(&self) -> bool {
+        self.stray || self.replay.is_none() && self.job_topic.as_deref() != self.lines.topic()
+    }
+
+    /// 她寫到一半、畫在這一串最後面的字；是別串的就沒有
+    fn wrote(&self) -> &str {
+        if self.job_topic.as_deref() == self.lines.topic() {
+            &self.partial
+        } else {
+            ""
+        }
     }
 
     /// 先不換段：她在回、在送、在錄、在聽寫、在整理重點（那一輪屬於原本那段）
@@ -451,13 +461,6 @@ fn at_bottom(below: Pixels, room: Pixels, up: bool) -> bool {
     below < px(2.) && !(up && room > px(0.) && below > px(0.))
 }
 
-/// 現在幾秒（unix）：接著聊的 30 分鐘照這個算
-fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
-}
-
 /// 放開之後：停錄、聽寫（連網，背景執行緒叫）。`at`：在看哪一頁。錯誤是給人看的一句，None 是登入過期
 pub(crate) fn hear(api: &Client, rec: Recorder, at: &HearAt) -> Result<String, Option<String>> {
     let pcm = rec.finish().map_err(Some)?;
@@ -484,6 +487,8 @@ pub(crate) fn said_view(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<TextViewState> {
+    let (body, at) = nook_core::bold::bold_said(body, said.clone().unwrap_or_default());
+    let (body, said) = (body.as_str(), said.map(|_| at));
     let md = window.use_keyed_state(id, cx, |_, cx| {
         TextViewState::markdown(body, cx).hit_testable(true)
     });
@@ -888,10 +893,7 @@ impl Root {
         self.natasha.loaded = true;
         let topic = self.seeing_of(false, cx).fit().topic();
         let label = self.natasha_label_of(topic.as_deref());
-        self.natasha.lines = match self.natasha.talk.take().filter(|(t, _)| *t != topic) {
-            Some((t, label)) => Thread::resume(t, label),
-            None => Thread::new(topic, label),
-        };
+        self.natasha.lines = Thread::new(topic, label);
         if theme::look().figure != Figure::Off {
             self.natasha.stage = Some(Stage::start(api.clone(), None));
         }
@@ -906,16 +908,6 @@ impl Root {
                 break;
             }
         }));
-    }
-
-    /// 那欄畫著的對話是哪一串；這次開 App 還沒看過那欄，就還是上次那串
-    pub(crate) fn natasha_shows(&self) -> Option<(Option<String>, String)> {
-        let n = &self.natasha;
-        n.lines.talk().or_else(|| n.talk.clone())
-    }
-
-    pub(crate) fn natasha_resume(&mut self, talk: Option<(Option<String>, String)>) {
-        self.natasha.talk = talk;
     }
 
     /// 拿現在這一段的那一串；先那次還沒回來就不等了。first：剛開，她還在寫的接著等
@@ -941,7 +933,6 @@ impl Root {
                 if r.natasha.loads != loads || !r.same_api(&api) {
                     return;
                 }
-                r.natasha.lines.arrived();
                 let Some(c) = r.natasha_done(r.natasha.seq, got) else {
                     if r.api.is_some() {
                         r.natasha.missed = Some(loads);
@@ -969,33 +960,6 @@ impl Root {
         .detach();
     }
 
-    /// 換到別頁、說話前沒說過的那段：背景拿那頁以前聊的，收在「這頁以前聊過 N 句」。
-    /// 不寫載入中、不動 seq，拿不到就算了
-    fn natasha_older(&mut self, topic: Option<String>, cx: &mut Context<Self>) {
-        let Some(api) = self.natasha_api() else {
-            return;
-        };
-        self.natasha.older_busy += 1;
-        let turn = self.natasha.card_turn(&topic);
-        cx.spawn(async move |this, cx| {
-            let (a, t) = (api.clone(), topic.clone());
-            let got = cx
-                .background_executor()
-                .spawn(async move { a.chat(t.as_deref()) })
-                .await;
-            let _ = this.update(cx, |r, cx| {
-                r.natasha.older_busy = r.natasha.older_busy.saturating_sub(1);
-                if let (Ok(c), true) = (got, r.same_api(&api)) {
-                    r.natasha.lines.older(topic.as_deref(), c.chat);
-                    r.natasha.card_take(&topic, c.draft, turn);
-                    cx.notify();
-                }
-                r.natasha_goto_again(cx);
-            });
-        })
-        .detach();
-    }
-
     /// 回應回來：舊的、已登出丟掉；401 走登入過期；其他錯誤寫在說明。Ok 才回 Some
     fn natasha_done<T>(&mut self, seq: u64, res: Result<T, ApiError>) -> Option<T> {
         if self.api.is_none() || self.natasha.seq != seq {
@@ -1017,15 +981,15 @@ impl Root {
         }
     }
 
-    /// 換了在看的東西（#870、#1196）：對話留著，多一段「現在在看：…」；30 分鐘沒說話才整條換成那一串。
-    /// 她在回、在送、在錄、在聽寫、在整理重點時不換段（那一輪屬於原本那段），回完下一次畫面再換；念到一半的照念
+    /// 換了在看的東西（#870、#1473）：整條換成那一串。
+    /// 她在回、在送、在錄、在聽寫、在整理重點時不換（那一輪屬於原本那串），回完下一次畫面再換；念到一半的照念
     fn natasha_topic_check(&mut self, cx: &mut Context<Self>) {
-        if self.natasha.busy() || self.natasha.lines.resuming() {
+        if self.natasha.busy() {
             return;
         }
         let topic = self.seeing_of(false, cx).fit().topic();
         if topic.as_deref() == self.natasha.lines.topic() {
-            // 名字比頁晚到（Wiki 標題還在載）；一般那串換頁時還沒說話，寫成現在這頁
+            // 名字比頁晚到（Wiki 標題還在載）；一般那串還沒說話，寫成現在這頁
             let label = self.natasha_label_of(topic.as_deref());
             let n = &mut self.natasha.lines;
             if n.label() != label && n.follows() {
@@ -1039,23 +1003,20 @@ impl Root {
         self.natasha_turn_to(topic, cx);
     }
 
-    /// 換到 `topic` 那一串：接著聊的去背景拿那頁以前的，整條換掉的重拿
+    /// 換到 `topic` 那一串，去拿它以前聊的
     fn natasha_turn_to(&mut self, topic: Option<String>, cx: &mut Context<Self>) {
         let label = self.natasha_label_of(topic.as_deref());
-        match (self.natasha.lines).turn(topic.clone(), label, now_secs()) {
-            Turned::Same | Turned::Back => {}
-            Turned::Kept => self.natasha_older(topic, cx),
-            Turned::Fresh => {
-                let n = &mut self.natasha;
-                n.discard_unsent();
-                n.replay = None;
-                n.stray = true;
-                self.natasha_fetch(false, cx);
-            }
+        let n = &mut self.natasha;
+        if n.lines.turn(topic, label) {
+            n.discard_unsent();
+            n.replay = None;
+            n.tail = None;
+            n.stray = true;
+            self.natasha_fetch(false, cx);
         }
     }
 
-    /// 一段的名字（「在聊：…」「現在在看：…」）：一般那串寫現在這頁
+    /// 一串的名字（「在聊：…」）：一般那串寫現在這頁
     fn natasha_label_of(&self, topic: Option<&str>) -> String {
         if topic.is_none() {
             return match self.face() {
@@ -1612,10 +1573,8 @@ impl Root {
         self.natasha.selection = None;
         self.wiki_unpick();
         let topic = seeing.clone().fit().topic();
-        // 在新的頁直接說話：馬上多一段（按鈕直接問的也可能比畫面先換頁）
-        if topic.as_deref() != self.natasha.lines.topic() {
-            self.natasha_turn_to(topic.clone(), cx);
-        }
+        // 在新的頁直接說話：馬上換（按鈕直接問的也可能比畫面先換頁）；上一頁那輪照樣回完，只是不畫在這裡
+        self.natasha_turn_to(topic.clone(), cx);
         let n = &mut self.natasha;
         // 按鈕問的：照念，暫停著的改在這一段接著聽
         let ask = (n.chat.as_mut()).is_some_and(|c| c.asked(topic.as_deref()));
@@ -1652,7 +1611,6 @@ impl Root {
             state: None,
             board: None,
         });
-        n.lines.spoke(now_secs());
         if !n.waiting() {
             n.asked = Some(Instant::now());
         }
@@ -1773,7 +1731,10 @@ impl Root {
                 return cx.notify();
             }
         };
-        if let Some(l) = n.lines.find(o.id) {
+        if n.lines.find(said.id).is_some() {
+            // 剛換到這一串，拿回來的那份已經有這句了：不留兩次
+            n.lines.remove(o.id);
+        } else if let Some(l) = n.lines.find(o.id) {
             l.id = said.id;
             // 手上就有圖，不用再跟後端拿
             for (p, id) in l.pictures.iter_mut().zip(ids) {
@@ -1845,7 +1806,7 @@ impl Root {
                     eprintln!("nook: 打斷沒送到：{e}");
                 }
             });
-            if !self.natasha.partial.is_empty() {
+            if !self.natasha.wrote().is_empty() {
                 let body = format!("{}（被你打斷）", self.natasha.partial);
                 self.natasha.lines.push(Line {
                     id: -job,
@@ -2202,7 +2163,7 @@ impl Root {
         let n = &self.natasha;
         let sp = n.speaker.as_ref()?;
         // 念試聽那句（#1259）時不把上一個回答標成正在念
-        if n.stray || n.notes_for.is_some() || !sp.speaking() || n.words == SAMPLE {
+        if n.aside() || n.notes_for.is_some() || !sp.speaking() || n.words == SAMPLE {
             return None;
         }
         let at = n.spots.get(n.at?)?.clone();
@@ -2337,14 +2298,14 @@ impl Root {
         if n.script.is_empty() || !theme::look().voice || n.notes_for.is_some() {
             return None;
         }
-        if n.stray && !sp.speaking() {
+        if n.aside() && !sp.speaking() {
             return None;
         }
         let bar = SayBar {
             id: "natasha-say",
             script: &n.script,
-            // 對話裡已經標著正在念的那句；換到別段、還在念上一段的那幾句，這裡看不到
-            slim: !n.stray,
+            // 對話裡已經標著正在念的那句；換到別串、還在念上一串的那幾句，這裡看不到
+            slim: !n.aside(),
             at: n.at.unwrap_or(0),
             speaking: sp.speaking(),
             paused: sp.paused(),
@@ -2394,7 +2355,6 @@ impl Root {
                         let none = natasha::no_reply(&c.chat, &tail);
                         r.natasha_lines(topic.as_deref(), c.chat);
                         r.natasha.card_take(&topic, c.draft, turn);
-                        r.natasha.lines.spoke(now_secs());
                         // 剛問的那句在字幕上做記號（#1211）：開著影音才拿
                         r.media_asked(cx);
                         if now {
@@ -2441,7 +2401,7 @@ impl Root {
             let reply = last.as_ref().map_or("", |l| &l.body);
             let n = &mut self.natasha;
             // 存好的整則換上了，字從剛剛顯示到的地方接著長
-            n.tail = (n.lines.lines().iter().rfind(|l| l.hers()))
+            n.tail = (n.lines.lines().iter().rfind(|l| l.hers() && !n.aside()))
                 .map(|l| (typing::resume(&l.body, reply, &tail, n.typed), &l.body))
                 .filter(|(at, body)| !none && *at < body.len())
                 .map(|(at, body)| (body.clone(), at));
@@ -2888,11 +2848,15 @@ impl Root {
                 Pane::Hers.press(e, window, cx);
             }
         });
+        // 在影音聽著哪一集：存她說的那句時一起記
+        let vid = (self.section == Section::Media)
+            .then(|| self.media_vid())
+            .flatten();
         let said = self.natasha_reading();
         let (follow, scroll) = (!self.natasha.away, &self.natasha.scroll);
         let written = self.natasha.lines.lines().len();
         // 在念的是最後這則（或還在寫的）就連那句一起顧；在重念以前那則，畫面留在那則
-        let newest = if self.natasha.partial.is_empty() {
+        let newest = if self.natasha.wrote().is_empty() {
             written.saturating_sub(1)
         } else {
             written
@@ -2917,10 +2881,18 @@ impl Root {
                 (div().flex().flex_col().items_center().gap(px(6.)))
                     .children(starts.iter().copied().enumerate().map(one))
             });
-        // 換頁接著聊：每段開頭那條先畫好（下面的 bubble 一直借著 cx）
-        let mut heads: Vec<(usize, AnyElement)> = (self.natasha.lines.parts().iter().enumerate())
-            .filter_map(|(p, part)| Some((part.from, self.natasha_part(p, part, t, cx)?)))
-            .collect();
+        // 字幕框要找的比拿回來的還早：那幾則收在最上面（先畫好，下面的 bubble 一直借著 cx）
+        let older = self.natasha.lines.older().len();
+        let older = (older > 0).then(|| {
+            div().flex().justify_center().child(
+                Button::new("natasha-older")
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::ChevronUp)
+                    .label(format!("更早聊過 {older} 句"))
+                    .on_click(cx.listener(|r, _, _, cx| r.natasha_unfold(cx))),
+            )
+        });
         // 圖晚到時不能動的：跟著捲的由 keep_up 顧，重念以前那則是那則，自己捲走了是畫面中間以下
         let pin = |i: usize| match &said {
             _ if !follow => Some(0.5),
@@ -2965,6 +2937,7 @@ impl Root {
                     })
             });
             let me = me.clone();
+            let tap = (hers && !writing).then(|| (me.clone(), vid.clone()));
             let said = said.as_ref().filter(|(line, _)| *line == i);
             let said = said.map(|(_, at)| at.clone());
             let from = said.as_ref().filter(|_| i == newest && follow);
@@ -2974,6 +2947,7 @@ impl Root {
             if let Some(from) = from {
                 keep_up(Some((md.clone(), from)), scroll.clone(), window);
             }
+            let body = md.clone();
             let text = TextView::new(&md)
                 .selectable(true)
                 .stream_fade(writing)
@@ -3015,6 +2989,13 @@ impl Root {
                             ui::tint(mix(t.card, t.accent, 0.28), 0xf0)
                         })
                         .text_size(tx(14.))
+                        // 點她說的英文字：出單字小卡（words/tap.rs）
+                        .when_some(tap, |d, (me, vid)| {
+                            d.capture_any_mouse_down(move |e, _, cx| {
+                                let said = nook_core::words::Said::natasha(vid.as_deref());
+                                let _ = me.update(cx, |r, cx| r.tap_md(&body, said, e, cx));
+                            })
+                        })
                         .child(text),
                 )
                 // 圖用整個寬度，不縮在字的泡泡裡
@@ -3043,7 +3024,7 @@ impl Root {
             .goto
             .filter(|(_, at)| at.elapsed() < GOTO_LIT)
             .map(|(id, _)| id);
-        if n.lines.lines().is_empty() && !n.waiting() && n.partial.is_empty() {
+        if n.lines.lines().is_empty() && !n.waiting() {
             list = list.child(
                 div()
                     .px(px(12.))
@@ -3060,12 +3041,10 @@ impl Root {
             );
             list = list.children(starts.take());
         }
+        kids += usize::from(older.is_some());
+        list = list.children(older);
         let end = n.lines.lines().len();
         for (i, l) in n.lines.lines().iter().enumerate() {
-            // 換頁接著聊：這一段從這則起（#1196）
-            let head: Vec<_> = heads.extract_if(.., |(from, _)| *from == i).collect();
-            kids += head.len();
-            list = list.children(head.into_iter().map(|(_, h)| h));
             if !l.pictures.is_empty() {
                 kids += 1;
                 list =
@@ -3099,9 +3078,8 @@ impl Root {
                 lit,
             ));
         }
-        list = list.children(heads.into_iter().map(|(_, h)| h));
         // 寫完到存好的那則拿回來之間，片段先留著，不閃
-        if !n.partial.is_empty() {
+        if !n.wrote().is_empty() {
             let body = typing::tidy(&n.partial, n.typed);
             list = list.child(bubble(
                 end,
@@ -3114,11 +3092,12 @@ impl Root {
             ));
         } else if n.waiting() {
             let secs = n.asked.map_or(0, |t| t.elapsed().as_secs());
-            let line = Live::waiting(n.live.as_ref(), secs);
+            // 還在回上一頁那句時不寫她在那頁查什麼
+            let line = Live::waiting(n.live.as_ref().filter(|_| !n.aside()), secs);
             list = list.child(ui::waiting("natasha-wait", line, t).px(px(14.)).py(px(9.)));
         }
         // 先說了一段、還在查：下面一行寫在查什麼
-        let more = n.live.as_ref().filter(|_| !n.partial.is_empty());
+        let more = n.live.as_ref().filter(|_| !n.wrote().is_empty());
         if let Some(l) = more.and_then(Live::looking) {
             list = list.child(
                 div()
@@ -3158,78 +3137,23 @@ impl Root {
             .into_any_element()
     }
 
-    /// 對話裡一段的開頭：換頁之後寫「現在在看：…」；這頁以前聊過的收著，按了展開
-    fn natasha_part(
-        &self,
-        i: usize,
-        part: &nook_core::thread::Part<Line>,
-        t: &Tokens,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let older = part.older.len();
-        if i == 0 && older == 0 {
-            return None;
-        }
-        let head = (div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(4.))
-            .py(px(4.)))
-        .when(i > 0, |d| {
-            d.child(
-                (div().w_full().flex().items_center().gap(px(8.)))
-                    .text_size(tx(12.))
-                    .text_color(rgb(t.muted))
-                    .child(div().flex_1().h_px().bg(rgb(t.line)))
-                    .child(
-                        div()
-                            .flex_none()
-                            .max_w(gpui_kit::relative(0.8))
-                            .truncate()
-                            .child(format!("現在在看：{}", part.label)),
-                    )
-                    .child(div().flex_1().h_px().bg(rgb(t.line))),
-            )
-        })
-        .when(older > 0, |d| {
-            d.child(
-                Button::new(("natasha-older", i))
-                    .xsmall()
-                    .ghost()
-                    .icon(IconName::ChevronUp)
-                    .label(format!("這頁以前聊過 {older} 句"))
-                    .tooltip("展開以前在這頁聊的")
-                    .on_click(cx.listener(move |r, _, _, cx| r.natasha_unfold(i, cx))),
-            )
-        });
-        Some(head.into_any_element())
-    }
-
-    /// 展開第 `i` 段以前聊的：正在重念的那則跟著往後移
-    fn natasha_unfold(&mut self, i: usize, cx: &mut Context<Self>) {
+    /// 展開更早聊過的：正在重念的那則跟著往後移
+    fn natasha_unfold(&mut self, cx: &mut Context<Self>) {
         let n = &mut self.natasha;
-        let Some(p) = n.lines.parts().get(i) else {
-            return;
-        };
-        let (from, more) = (p.from, p.older.len());
-        n.lines.unfold(i);
-        if let Some(r) = n.replay.as_mut().filter(|r| **r >= from) {
+        let more = n.lines.unfold();
+        if let Some(r) = n.replay.as_mut() {
             *r += more;
         }
         n.away = true;
         cx.notify();
     }
 
-    /// 字幕框「到對話裡看前後」（#1211）：打開 Natasha、捲到那則（收在「這頁以前聊過」的先展開），
+    /// 字幕框「到對話裡看前後」（#1211）：打開 Natasha、捲到那則（收在「更早聊過」的先展開），
     /// 框起來亮幾秒。對話裡找不到（比拿回來的還早）回 false，框裡寫一句
     pub(crate) fn natasha_goto(&mut self, id: i64, cx: &mut Context<Self>) -> bool {
         let n = &self.natasha;
         // 欄收著時對話停在收起來那時的那一串，打開才換成這頁的
-        let coming = !self.natasha_open
-            || !n.loaded
-            || n.note.as_deref() == Some(LOADING)
-            || n.older_busy > 0;
+        let coming = !self.natasha_open || !n.loaded || n.note.as_deref() == Some(LOADING);
         if coming && n.lines.spot(id).is_none() {
             // 還沒拿回來不算找不到：打開她的欄，拿回來再找（[`Self::natasha_goto_again`]）
             self.natasha.goto_wait = Some(id);
@@ -3238,8 +3162,8 @@ impl Root {
             return true;
         }
         let spot = match self.natasha.lines.spot(id) {
-            Some(Spot::Folded(p)) => {
-                self.natasha_unfold(p, cx);
+            Some(Spot::Folded) => {
+                self.natasha_unfold(cx);
                 self.natasha.lines.spot(id)
             }
             s => s,
@@ -3263,7 +3187,7 @@ impl Root {
         true
     }
 
-    /// 字幕框要找的那則比對話裡拿回來的還早（#1211）：打開她的欄，拿那則前後那段收進「這頁以前聊過」，再找一次。
+    /// 字幕框要找的那則比對話裡拿回來的還早（#1211）：打開她的欄，拿那則前後那段收進「更早聊過」，再找一次。
     /// 拿的時候換了串、登出就不管；拿不到，字幕框寫原因、鈕留著可以再按
     fn natasha_around(&mut self, id: i64, cx: &mut Context<Self>) -> bool {
         let Some(api) = self.natasha_api() else {
@@ -3312,7 +3236,7 @@ impl Root {
     /// 對話拿回來了：按的時候還沒拿到的那則再找一次；拿完了還是沒有，字幕框改說「比對話裡拿回來的還早」
     fn natasha_goto_again(&mut self, cx: &mut Context<Self>) {
         let n = &self.natasha;
-        if n.older_busy > 0 || n.note.as_deref() == Some(LOADING) {
+        if n.note.as_deref() == Some(LOADING) {
             return;
         }
         let Some(id) = self.natasha.goto_wait.take() else {

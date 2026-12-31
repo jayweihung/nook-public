@@ -14,8 +14,8 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::{
-    div, prelude::*, relative, rgb, AnyElement, ClipboardItem, Context, Div, Entity, FontFeatures,
-    FontWeight, SharedString, Subscription, Window,
+    canvas, div, prelude::*, relative, rgb, AnyElement, ClipboardItem, Context, Div, Entity,
+    FontFeatures, FontWeight, SharedString, Subscription, Window,
 };
 use nook_core::llm::{Compare, Desk, Fact, Flops, Kind, Knob, Part, View, ROOF};
 
@@ -27,8 +27,11 @@ mod map;
 mod math;
 mod train;
 use crate::split::LLM_SIDE;
-use crate::theme::{px, tx, Tokens};
+use crate::theme::{px, tx, unpx, zoom, Tokens};
 use crate::{ui, Root};
+
+/// 屋頂線圖多高
+const ROOF_H: f32 = 240.;
 
 /// 兩欄至少要這麼寬，再窄就上下排
 const SPLIT_W: f32 = 680.;
@@ -135,7 +138,8 @@ impl Root {
                 let name = if look == "kv" { "推論" } else { ROOF };
                 let g = v.groups.iter().find(|g| g.name == name)?;
                 let n = g.facts.len();
-                div().flex().flex_col().children(
+                let chart = (look == "roof").then(|| self.llm_roof(t));
+                div().flex().flex_col().children(chart).children(
                     (g.facts.iter().enumerate()).map(|(i, f)| self.llm_fact(f, i + 1 == n, t, cx)),
                 )
             }
@@ -151,6 +155,26 @@ impl Root {
                 .child(part.when(v.bad.is_some(), |d| d.opacity(0.4)))
                 .into_any_element(),
         )
+    }
+
+    /// 屋頂線圖：讀提示、寫一個字兩點，撥旋鈕跟著移動
+    fn llm_roof(&self, t: &Tokens) -> Div {
+        let (machine, roof) = self.llm.desk.roof();
+        let colors = math::colors(t);
+        let paint = canvas(
+            |_, _, _| {},
+            move |b, _, window, cx| {
+                let m = qt_chart_gpui::GpuiMeasurer::new(window, cx, zoom);
+                let font = window.text_style().font();
+                let (w, h) = (unpx(b.size.width), unpx(b.size.height));
+                let all =
+                    nook_draw::math::roof_chart(&roof, machine, w.into(), h.into(), &colors, &m);
+                for p in all {
+                    qt_chart_gpui::paint_prim(&font, 1., zoom(), &p, b.origin, window, cx);
+                }
+            },
+        );
+        (div().w_full().max_w(px(640.)).h(px(ROOF_H)).mb(px(8.))).child(paint.size_full())
     }
 
     /// 畫之前要 window 才能做的：建拉桿和選單，跟旋鈕對齊（main.rs 的 render 叫）

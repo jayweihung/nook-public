@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use super::store::{Session, Stored, View, Words};
-use super::{pos_zh, Ask, Item, Line, Lookup, Sense, Today, WordCard};
+use super::{pos_zh, Ask, Item, Line, Lookup, NewLine, Sense, Today, WordCard};
 use crate::api::{ApiError, Client};
 
 /// 做完了再來幾張
@@ -136,23 +136,59 @@ impl Item {
     }
 
     /// 小卡上：這個字別的句子，最多兩句。`at`：畫面上正在看的那句，不再列
-    pub fn others(&self, at: Option<(&str, i64)>) -> Vec<Line> {
+    pub fn others(&self, at: Option<&NewLine>) -> Vec<Line> {
         let mut v = self.sentences();
-        v.retain(|l| {
-            at.is_none_or(|(v, ms)| {
-                l.video_id.as_deref() != Some(v) || l.start_ms != Some(ms.max(0))
-            })
-        });
+        v.retain(|l| at.is_none_or(|a| !l.is(a)));
         v.truncate(2);
         v
     }
 
-    /// 這一句（哪一集、幾毫秒）存過了；`None` 是沒有句子的字
-    pub fn has_line(&self, at: Option<(&str, i64)>) -> bool {
-        at.is_none_or(|(v, ms)| {
-            (self.lines.iter())
-                .any(|l| l.video_id.as_deref() == Some(v) && l.start_ms == Some(ms.max(0)))
-        })
+    /// 這一句存過了；`None` 是沒有句子的字
+    pub fn has_line(&self, at: Option<&NewLine>) -> bool {
+        at.is_none_or(|a| self.lines.iter().any(|l| l.is(a)))
+    }
+
+    /// 現在用的是 `list` 的哪幾個；自己寫的、對不到的是空的。後端只給連起來的字，照字認：多的先，被包住的不算
+    pub fn using(&self, list: &[Sense]) -> HashSet<usize> {
+        if self.zh_from == "user" {
+            return HashSet::new();
+        }
+        let cut = |s: &str| -> Vec<String> {
+            let v = s.split(['；', '、']).map(|p| p.trim().to_owned());
+            v.filter(|p| !p.is_empty()).collect()
+        };
+        let mut left = cut(&self.zh);
+        let all = left.clone();
+        let mut v: Vec<(usize, Vec<String>)> =
+            (list.iter().map(|s| cut(&s.say())).enumerate()).collect();
+        v.sort_by_key(|(i, p)| (std::cmp::Reverse(p.len()), *i));
+        let mut out = HashSet::new();
+        for (i, p) in v {
+            if p.iter().any(|x| left.contains(x)) && p.iter().all(|x| all.contains(x)) {
+                left.retain(|x| !p.contains(x));
+                out.insert(i);
+            }
+        }
+        // 有一段對不到：不是照這幾個意思存的，不要打一半的勾
+        if left.is_empty() {
+            out
+        } else {
+            HashSet::new()
+        }
+    }
+
+    /// 小卡上改了意思：換了勾，或寫了不一樣的。勾全拿掉不算（總要有一個意思）
+    pub fn changed(&self, list: &[Sense], picked: &HashSet<usize>, own: &str) -> bool {
+        match own.trim() {
+            "" => !picked.is_empty() && *picked != self.using(list),
+            own => own != self.own(),
+        }
+    }
+
+    /// 小卡上：意思列裡看不出現在用哪個時寫的那行
+    pub fn now(&self, list: &[Sense]) -> Option<String> {
+        (!self.zh.is_empty() && self.using(list).is_empty())
+            .then(|| format!("現在的意思：{}", self.zh))
     }
 }
 
@@ -162,13 +198,35 @@ impl Lookup {
     }
 }
 
-/// 小卡存的那顆鈕。`has`：這句存過了；`mean`：他點了、寫了意思
-pub fn save_label(mine: bool, has: bool, mean: bool) -> &'static str {
-    match (mine, has, mean) {
+/// 小卡存的那顆鈕；None 是沒有東西要存，不放。`mine`：存過的字；`has`：這句存過了；`mean`：改了意思
+pub fn save_label(mine: bool, has: bool, mean: bool) -> Option<&'static str> {
+    Some(match (mine, has, mean) {
         (false, ..) => "加進單字庫",
-        (_, true, true) => "換成這個意思",
-        (_, true, false) => "這句存過了",
+        (_, true, true) => "存修改",
+        (_, true, false) => return None,
         (_, false, _) => "把這句也加進去",
+    })
+}
+
+/// 小卡、清單上整張拿掉的那顆
+pub const TAKE: &str = "從單字庫拿掉";
+/// 存過的字，自己寫意思那格的提示；沒存過的
+pub const REWRITE: &str = "改成自己寫的意思";
+pub const WRITE: &str = "自己寫意思";
+
+/// 拿掉了：連句子一起，說清楚
+pub fn taken(i: &Item) -> String {
+    match i.lines.len() {
+        0 | 1 => format!("{} 從單字庫拿掉了", i.word),
+        n => format!("{} 和它的 {n} 句從單字庫拿掉了", i.word),
+    }
+}
+
+/// 按了復原。`back`：放回來的是拿掉的那張，不是收回剛存的
+pub fn undone(back: bool) -> &'static str {
+    match back {
+        true => "放回單字庫了，句子和複習進度都在",
+        false => "收回了，沒有加進去",
     }
 }
 
@@ -177,7 +235,7 @@ pub fn stored(word: &str, s: Stored, mean: bool) -> (String, Option<String>) {
     match s {
         Stored::Added(id) => (format!("{word} 已加進單字庫"), Some(id)),
         Stored::Line(id) => (format!("這句加進 {word} 那張卡了"), Some(id)),
-        Stored::Same if mean => (format!("{word} 換成這個意思了"), None),
+        Stored::Same if mean => (format!("{word} 的意思改好了"), None),
         Stored::Same => (format!("{word} 已經在單字庫了"), None),
     }
 }
@@ -206,6 +264,18 @@ pub fn ask(word: &str, line: Option<&str>) -> String {
     match line {
         Some(l) => format!("「{word}」在這句是什麼意思、怎麼用：「{}」", l.trim()),
         None => format!("「{word}」是什麼意思、怎麼用？"),
+    }
+}
+
+/// 帶進一句話裡的字最多幾個：她的回答本來就在對話串裡，不用整段再送一次
+const QUOTE_MAX: usize = 300;
+
+/// 選了一段字按「講解」：併成一行、太長的截掉
+pub fn explain(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(QUOTE_MAX) {
+        Some((i, _)) => format!("講解這段：「{}…」", &line[..i]),
+        None => format!("講解這段：「{line}」"),
     }
 }
 
@@ -368,8 +438,64 @@ mod tests {
             assert!(hits(&i, q), "{q}");
         }
         assert!(!hits(&i, "token"));
-        assert!(i.has_line(Some(("v1", 900))) && i.has_line(None));
-        assert!(!i.has_line(Some(("v2", 900))));
+        let at = |v: &str, ms: Option<i64>, text: &str| NewLine {
+            kind: "media".into(),
+            video_id: Some(v.into()),
+            start_ms: ms,
+            end_ms: None,
+            text: text.into(),
+            zh: None,
+            surface: String::new(),
+            range: None,
+        };
+        assert!(i.has_line(Some(&at("v1", Some(900), "字幕改過"))) && i.has_line(None));
+        assert!(!i.has_line(Some(&at("v2", Some(900), ""))));
+        // 她說的沒有時間：同一集也要字一樣才算存過
+        let mut hers = i.clone();
+        hers.lines[0].start_ms = None;
+        assert!(hers.has_line(Some(&at("v1", None, "I was Thrilled to speak."))));
+        assert!(!hers.has_line(Some(&at("v1", None, "Another one."))));
+    }
+
+    #[test]
+    fn 講解選的那段_併成一行_太長截掉() {
+        assert_eq!(explain(" 折現率\n 變高 "), "講解這段：「折現率 變高」");
+        let long = explain(&"字".repeat(QUOTE_MAX + 5));
+        assert_eq!(long, format!("講解這段：「{}…」", "字".repeat(QUOTE_MAX)));
+    }
+
+    #[test]
+    fn 小卡_打勾的是現在用的_改了才有鈕() {
+        let s = |zh: &[&str]| Sense {
+            zh: zh.iter().map(|z| (*z).to_owned()).collect(),
+            ..Sense::default()
+        };
+        let list = [s(&["甲", "乙"]), s(&["甲"]), s(&["丙"]), s(&["丁"])];
+        let mut i = Item {
+            zh: "甲、乙；丙".into(),
+            zh_from: "dict".into(),
+            ..Item::default()
+        };
+        // 「甲」被第一個包住，不另外打勾；後端用「、」連的一樣認得
+        assert_eq!(i.using(&list), HashSet::from([0, 2]));
+        i.zh = "甲、乙、丙".into();
+        assert_eq!(i.using(&list), HashSet::from([0, 2]));
+        assert_eq!(i.now(&list), None);
+        assert!(!i.changed(&list, &HashSet::from([0, 2]), " "));
+        assert!(!i.changed(&list, &HashSet::new(), ""), "勾全拿掉不算");
+        assert!(i.changed(&list, &HashSet::from([2]), ""));
+        assert!(i.changed(&list, &HashSet::from([0, 2]), "我的"));
+        // 自己寫的、對不到的：不打勾，寫出來
+        i.zh = "甲、不在裡面".into();
+        assert!(i.using(&list).is_empty() && i.now(&list).is_some());
+        (i.zh, i.zh_from) = ("丙".into(), "user".into());
+        assert_eq!(i.now(&list).as_deref(), Some("現在的意思：丙"));
+        assert!(!i.changed(&list, &HashSet::new(), "丙"));
+
+        assert_eq!(save_label(true, true, false), None);
+        assert_eq!(save_label(true, true, true), Some("存修改"));
+        assert_eq!(save_label(true, false, false), Some("把這句也加進去"));
+        assert_eq!(save_label(false, false, false), Some("加進單字庫"));
     }
 
     #[test]

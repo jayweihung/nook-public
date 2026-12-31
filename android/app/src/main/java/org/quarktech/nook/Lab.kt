@@ -159,7 +159,9 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
         val goals = stack().apply { setPadding(dp(16), 0, dp(16), dp(4)) }
         var ticks = ""
         val tray = LlmMap.Wrap(act, dp(2)).apply { setPadding(dp(12), 0, dp(12), 0) }
-        val pic = Picture()
+        val pic = Picture(MIN_W, true, NativeNook::labPng)
+        // 示波器的大波形圖：貼著旋鈕，撥的時候看得到它變
+        val wave = Picture(0, false, NativeNook::labScopePng).apply { visibility = View.GONE }
         val desk = HorizontalScrollView(act).apply {
             isFillViewport = true; setBackgroundColor(Chip.BG)
             addView(pic)
@@ -196,11 +198,13 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
                 put(i)
                 pic.contentDescription = "麵包板。" + objs(i.optJSONArray("lines")).joinToString("，") { l -> l.optString("label") + " " + l.optString("value") }
                 pic.redraw()
+                wave.visibility = if (d.optBoolean("scope")) View.VISIBLE else View.GONE
+                if (d.optBoolean("scope")) { wave.contentDescription = "示波器的波形"; wave.redraw() }
             }
         }
         fill?.invoke()
-        val body: Array<View> = if (!two) arrayOf(desk, act.narrow(near), act.narrow(info)) else arrayOf(LinearLayout(act).apply {
-            addView(desk, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(info, LinearLayout.LayoutParams(dp(280), WRAP_CONTENT))
+        val body: Array<View> = if (!two) arrayOf(desk, act.narrow(near), act.narrow(wave), act.narrow(info)) else arrayOf(LinearLayout(act).apply {
+            addView(desk, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(stack().apply { put(wave); put(info) }, LinearLayout.LayoutParams(dp(320), WRAP_CONTENT))
         })
         return act.keepPage(KEY, bar, goals, say, tray, *body)
     }
@@ -270,26 +274,26 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
         }
     }
 
-    /** 整張桌子一張圖：螢幕窄時至少 [MIN_W] 寬，橫著捲；孔才點得準 */
+    /** 一張圖（整張桌子、示波器的波形）：螢幕窄時桌子至少 [MIN_W] 寬，橫著捲；孔才點得準 */
     @SuppressLint("ViewConstructor", "ClickableViewAccessibility")
-    private inner class Picture : ImageView(act) {
+    private inner class Picture(private val min: Int, private val desk: Boolean, private val make: (Double, Double) -> ByteArray?) : ImageView(act) {
         private var busy = false
         private var more = false
 
         init {
-            adjustViewBounds = true; minimumWidth = dp(MIN_W); minimumHeight = dp(240)
-            last?.let { setImageBitmap(it) }
+            adjustViewBounds = true; minimumWidth = dp(min); minimumHeight = dp(240)
+            if (desk) last?.let { setImageBitmap(it) }
             val d = resources.displayMetrics.density.toDouble()
             val tap = GestureDetector(act, object : GestureDetector.SimpleOnGestureListener() {
                 override fun onDown(e: MotionEvent) = true
                 override fun onSingleTapUp(e: MotionEvent): Boolean { go("tap", "", width / d, e.x / d, e.y / d); return true }
             })
-            setOnTouchListener { _, e -> tap.onTouchEvent(e) }
+            if (desk) setOnTouchListener { _, e -> tap.onTouchEvent(e) }
         }
 
         override fun onMeasure(w: Int, h: Int) {
             val room = MeasureSpec.getSize(w).takeIf { MeasureSpec.getMode(w) != MeasureSpec.UNSPECIFIED } ?: (parent as View).measuredWidth
-            super.onMeasure(MeasureSpec.makeMeasureSpec(maxOf(room, dp(MIN_W)), MeasureSpec.EXACTLY), h)
+            super.onMeasure(MeasureSpec.makeMeasureSpec(maxOf(room, dp(min)), MeasureSpec.EXACTLY), h)
         }
 
         fun redraw() {
@@ -299,11 +303,11 @@ internal class Lab(private val act: NookActivity, private val redraw: () -> Unit
             val d = resources.displayMetrics.density.toDouble()
             val (w, e) = width / d to epoch
             draw.execute {
-                val b = NativeNook.labPng(w, d)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
+                val b = make(w, d)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
                 act.ui.post {
                     busy = false
                     if (act.isDestroyed || e != epoch) return@post
-                    if (b != null) { last = b; setImageBitmap(b) }
+                    if (b != null) { if (desk) last = b; setImageBitmap(b) }
                     if (more) redraw()
                 }
             }

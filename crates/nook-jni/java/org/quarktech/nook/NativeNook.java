@@ -338,7 +338,7 @@ public final class NativeNook {
      *  sch 多 info（下面那一行），點到的元件有原始碼再多 src:{design,file,line}（三個值給 chipOpenAt 開到那一行），
      *  還能往下走多 go（鈕上的字）；合成的圖有 crumbs（路徑，最後一個是現在這層）、layer（整層畫不下時的說明，不然 null）、points（可以挑幾個點往回看） */
     public static native String chipView();
-    /** 波形的操作（不連網）：zoom（a=x、b=倍數）、pan（a=往右拖）、full、tap（a=x、b=y）、scroll（a=列）、toggle（a=訊號 id）、
+    /** 波形的操作（不連網）：zoom（a=x、b=倍數）、pan（a=往右拖）、full、tap（a=x、b=y）、scroll（a=列）、toggle（a=訊號 id）、radix（選起來那條換下一種進位，沒選就全部；鈕上的字是 wave.radix）、
      *  edge（a=1 往後、0 往前）、close；會亮的板子：board-edge（同 edge）、board-play（a=1 是剛按播放；沒有下一步回的多 stop:true）、
      *  board-first、board-tap（a=x、b=y）；動手題：lab-go（a=第幾題）、lab-peek（先看波形）、lab-off、lab-look（停到那一刻）；
      *  自己撥開關：play-on、play-off（回原來的波形）、play-run、play-more（多跑幾拍）、play-stop（不等了）、play-clear、play-remove（a=第幾次）；
@@ -438,6 +438,9 @@ public final class NativeNook {
     public static native String labDo(String what, String key, double w, double x, double y);
     /** 整張桌子（PNG，w 是 dp，高照圖）；沒有是 null。不要在 UI 執行緒叫 */
     public static native byte[] labPng(double w, double dpr);
+
+    /** 示波器的大波形圖（同一塊右欄的寬）；桌上沒有、還沒算好是 null */
+    public static native byte[] labScopePng(double w, double dpr);
     /** 我的晶片現在的樣子（不連網）：{at（同 map_at，gone 是後端還沒有）,error,on（開著這頁）,in（開著一顆，chip 是 null 就是還在讀）,bad（上一步沒成的原因）,
      *  next:{beat,ms}（隔 ms 叫 mineStep(beat)，null 是沒事）,chips:[{id,name,line}],from:[{key,name}],full,
      *  chip:{name,top,clock,code,limit（最多幾行）,saved（存檔的那句）,marks:[第幾行],faults:[字],ports:[[名字,方向,寬度]]（還沒跑過是 null）,ports_old,clash（別台也改過）,
@@ -476,6 +479,9 @@ public final class NativeNook {
     public static native String mathDo(String what, String key, int part, double w, double x, double y);
     /** 數學課第 part 張圖（PNG，w 是 dp，高照圖）；colors＝[bg,fg,muted,line,accent,紅,藍]。沒有是 null。不要在 UI 執行緒叫 */
     public static native byte[] mathPng(int part, double w, double dpr, int[] colors);
+
+    /** 設計台「瓶頸」的屋頂線圖：w 寬、240 高（dp），dpr 倍；colors 同 mathPng */
+    public static native byte[] roofPng(double w, double dpr, int[] colors);
     /** LLM 程式練習（#1210，會連網）：拿題目和進度。回的同 codeView；登入過期是 {"error","login"} */
     public static native String codeLoad();
     /** 程式練習現在的樣子（不連網）：{board:{summary,worker（排隊的機器不在線是一句，在線是 null）,problems:[{id,title,mark（new、tried、again、passed）}]},error,
@@ -528,10 +534,9 @@ public final class NativeNook {
     public static native String natashaVoice(String pick);
     /** Natasha 對話串（舊的在前），topic 那一串（#870，空的是一般）：{"lines":[{"mine","body","fig":有圖,"key":拿圖用的,"what":圖說,"link":圖說點了去哪,"paint":自己有淺色底，不用墊黑板色}],"job":還在寫的那輪|null} */
     public static native String natashaChat(String topic);
-    /** 換頁接著聊（#1317）：畫面上的對話是幾段接起來的，規則同電腦版，不連網。
-     *  q：{"op":new|resume|turn|name|load|merge|older|around|push|set|remove|unfold|spot,"topic":鍵|null,"label","now":秒,"lines","line","id","with","keep","at"}
-     *  回 {"lines":整份,"parts":[{"from":第幾則起,"label","older":收著幾則}],"topic","label","keep":重開後要接回的 {"topic","label"}|null,
-     *  "turned":same|kept|back|fresh,"put":[插在第幾則],"spot":找到了,"open":[第幾則起,展開幾則]} */
+    /** Natasha 那欄畫著的對話（#1317、#1473）：每個在看的東西一串，換頁就換；規則同電腦版，不連網。
+     *  q：{"op":turn|name|load|merge|around|push|set|remove|unfold|spot,"topic":鍵|null,"label","lines","line","id","with","keep"}
+     *  回 {"lines":整份,"older":收著幾則更早的,"topic","label","turned":換了,"put":[插在第幾則],"spot":找到了,"open":最前面多了幾則} */
     public static native String natashaThread(String q);
     /** 字幕框要找的那則不在拿回來的對話裡（#1211）：topic（空的是一般那串）那一串 id 前後那段，舊的在前：{"lines":[…]}（那則不在這串是空的）或 {"error","login"}。會連網 */
     public static native String natashaAround(String topic, long id);

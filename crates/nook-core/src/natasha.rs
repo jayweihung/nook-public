@@ -398,12 +398,6 @@ impl Seeing {
     }
 }
 
-/// 這一串重開 App 後要不要接回：日報和自己電腦上的檔（鍵裡有檔名）不記
-pub fn keepable(topic: Option<&str>) -> bool {
-    let own = format!("chip:{LOCAL_DESIGN}");
-    topic.is_none_or(|t| !t.starts_with("daily:") && !t.starts_with(&own))
-}
-
 /// 晶片頁現在在做什麼：還沒說過話時列的那幾句跟著換
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Doing {

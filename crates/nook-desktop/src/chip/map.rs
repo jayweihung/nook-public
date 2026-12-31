@@ -131,6 +131,11 @@ impl Root {
         // 從一課按「下一課」到範例、學習路的站：先收起那課回晶片頁，不然開好了還蓋在下面看不到
         if matches!(to, Some(Go::Example | Go::Station)) && self.map_chip() {
             self.map_close(cx);
+            // 晶片頁本來停在「我的晶片」、實驗桌、別的範例的，也收掉：開好之前看到的是全圖
+            self.mychip_keep();
+            let p = &mut self.chip;
+            (p.cur, p.drag, p.own, p.lab.on, p.jr.open) = (None, None, false, false, false);
+            (p.mine.on, p.mine.course, p.mine.note) = (false, None, None);
         }
         match to {
             Some(Go::Example) => self.chip_lesson(&key, again.is_some(), cx),
@@ -326,8 +331,13 @@ mod tests {
                 r.section = crate::Section::Llm;
                 r.llm.map.tour.ask_lesson("chip-divider-01");
                 r.map_mark_chip();
+                (r.chip.mine.on, r.chip.lab.on) = (true, true);
                 r.cm_open(next.into(), cx);
                 assert!(r.section == crate::Section::Chip && !r.map_chip(), "{next}");
+                assert!(
+                    !r.chip.mine.on && !r.chip.lab.on,
+                    "{next}：上次停的那頁收掉"
+                );
             }
         });
     }

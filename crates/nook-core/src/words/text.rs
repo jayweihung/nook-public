@@ -55,6 +55,195 @@ pub fn plain(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// 一段字裡點到的字，和它在的那句
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spot {
+    /// 那句英文；點到夾在中文裡的一個字、一個片語時就是那幾個字
+    pub text: String,
+    pub pick: Pick,
+    /// 緊接著寫的中文；沒寫、看不出是翻譯的是 None
+    pub zh: Option<String>,
+    /// 是完整的一句（可以當例句）
+    pub whole: bool,
+    /// 點到的字在原本那段字的哪裡（位元組）
+    pub at: Range<usize>,
+}
+
+/// 英文句子裡會有的字：拉丁字母、數字、半形標點、彎引號、破折號
+fn english(c: char) -> bool {
+    c != '\n' && (c < '\u{250}' || ('\u{2010}'..='\u{2026}').contains(&c))
+}
+
+fn han(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+/// 句點不是句尾的那幾個縮寫
+const SHORT: [&str; 12] = [
+    "mr", "mrs", "ms", "dr", "st", "vs", "no", "prof", "e.g", "i.e", "u.s", "u.k",
+];
+
+/// 每句的句尾在哪（標點、收尾引號之後，後面有空白的才算）
+fn ends(s: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if !matches!(c, '.' | '?' | '!' | '\u{2026}') {
+            continue;
+        }
+        let word = s[..i].rsplit(char::is_whitespace).next().unwrap_or("");
+        let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+        while it
+            .next_if(|x| {
+                matches!(
+                    x.1,
+                    '.' | '?' | '!' | '"' | '\'' | ')' | '\u{201d}' | '\u{2019}'
+                )
+            })
+            .is_some()
+        {}
+        let next = it.peek().map(|x| x.1);
+        let title = c == '.' && SHORT.iter().any(|x| word.eq_ignore_ascii_case(x));
+        if next.is_none_or(char::is_whitespace) && !(title && next.is_some()) {
+            out.push(it.peek().map_or(s.len(), |x| x.0));
+        }
+    }
+    out
+}
+
+/// 句子前後不屬於它的：項目符號、「1.」「1:」、外面那層引號。回剩下的在哪
+fn trimmed(s: &str) -> Range<usize> {
+    let quote = |c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}'
+        )
+    };
+    let mut t = s.trim_start_matches(|c: char| c.is_whitespace() || "-*•–—:;,.)/|=>→".contains(c));
+    let n = t.trim_start_matches(|c: char| c.is_ascii_digit());
+    if n.len() < t.len() && n.starts_with(['.', ':', ')']) {
+        t = n[1..].trim_start();
+    }
+    let from = s.len() - t.len();
+    let mut t = t.trim_end_matches(|c: char| c.is_whitespace() || "-*–—:;,(/|=<".contains(c));
+    let inner = t.trim_start_matches(quote);
+    let open = t.len() - inner.len();
+    if open > 0 {
+        t = inner.trim_end_matches(quote);
+    } else if t.chars().filter(|c| matches!(c, '"' | '\u{201d}')).count() == 1 {
+        t = t.trim_end_matches(quote);
+    }
+    from + open..from + open + t.len()
+}
+
+/// 英文那句後面緊接著的翻譯：括號裡的、或接著寫的第一句中文；裡面有英文的是在解釋，不算
+fn meaning(rest: &str) -> Option<String> {
+    let skip = |c: char| c.is_whitespace() || "\"'”’」—–-:：→•*".contains(c);
+    let s = rest.trim_start_matches(skip);
+    let inner = (s.strip_prefix('（').and_then(|s| s.split('）').next()))
+        .or_else(|| s.strip_prefix('(').and_then(|s| s.split(')').next()));
+    let z = match inner {
+        Some(z) => z.trim(),
+        None => {
+            let end = s
+                .char_indices()
+                .find(|x| matches!(x.1, '。' | '！' | '？' | '\n'));
+            let end = end.map_or(s.len(), |(i, c)| {
+                i + if c == '\n' { 0 } else { c.len_utf8() }
+            });
+            s[..end].trim()
+        }
+    };
+    let says = ["這句", "這裡", "意思是", "也就是"];
+    let ok = z.starts_with(|c: char| han(c) || matches!(c, '「' | '『'))
+        && z.chars().filter(|c| han(*c)).count() >= 2
+        && !z.chars().any(|c| c.is_ascii_alphabetic())
+        && !says.iter().any(|x| z.starts_with(x));
+    ok.then(|| z.to_owned())
+}
+
+/// 她的回答、單字的說明這種中英夾雜的字，點在第 `at` 個位元組：哪個字、在哪一句。點在中文、空白上是 None
+pub fn spot(text: &str, at: usize) -> Option<Spot> {
+    let from = text.get(..at)?.rfind('\n').map_or(0, |i| i + 1);
+    let to = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    let line = &text[from..to];
+    let at = at - from;
+    if !line[at..].starts_with(english) {
+        return None;
+    }
+    // 前後到中文為止
+    let a = (line[..at].char_indices().rev())
+        .find(|x| !english(x.1))
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    let b = line[at..]
+        .find(|c| !english(c))
+        .map_or(line.len(), |i| at + i);
+    let run = &line[a..b];
+    let cuts = ends(run);
+    let at = at - a;
+    let start = cuts.iter().rev().find(|e| **e <= at).copied().unwrap_or(0);
+    let end = cuts.iter().find(|e| **e > at).copied().unwrap_or(run.len());
+    let cut = trimmed(&run[start..end]);
+    let cut = start + cut.start..start + cut.end;
+    let said = run.get(cut.clone())?;
+    let pick = Pick::at(said, at.checked_sub(cut.start)?)?;
+    let n = pick.words.len();
+    let stop = said.ends_with(['.', '?', '!', '\u{2026}']);
+    let upper = said
+        .chars()
+        .find(|c| c.is_alphabetic())
+        .is_some_and(char::is_uppercase);
+    let whole = n >= 3 && (stop || (upper && n >= 4)) && said.chars().count() <= MAX_LINE;
+    let base = from + a + cut.start;
+    let r = pick.range();
+    Some(Spot {
+        zh: whole.then(|| meaning(&text[from + a + end..])).flatten(),
+        text: said.to_owned(),
+        whole,
+        at: base + r.start..base + r.end,
+        pick,
+    })
+}
+
+/// 拖選了 `sel` 那一段：同一句裡、碰到的字不太多才有；跨句、夾著中文是 None
+pub fn spot_span(text: &str, sel: Range<usize>) -> Option<Spot> {
+    let first = words_in(text.get(sel.clone())?).first()?.start + sel.start;
+    let mut s = spot(text, first)?;
+    let base = s.at.start - s.pick.range().start;
+    let to = sel.start + text[sel.clone()].trim_end().len();
+    let from = sel.start + (sel.len() - text[sel].trim_start().len());
+    // 前面多選到引號、項目符號沒關係；多選到別的字就不算
+    let lead = &text[from.min(base)..base];
+    if !(lead.chars().all(english) && words_in(lead).is_empty()) || to > base + s.text.len() + 2 {
+        return None;
+    }
+    s.pick = Pick::span(
+        &s.text,
+        from.saturating_sub(base)..(to - base).min(s.text.len()),
+    )?;
+    let r = s.pick.range();
+    s.at = base + r.start..base + r.end;
+    Some(s)
+}
+
+/// 原文（markdown）的第 `at` 個位元組在連結、網址裡：點了是開連結，不是查字
+pub fn in_link(md: &str, at: usize) -> bool {
+    let Some(head) = md.get(..at) else {
+        return false;
+    };
+    let from = head.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    let word = md[from..].split_whitespace().next().unwrap_or("");
+    if word.contains("://") || word.contains("www.") {
+        return true;
+    }
+    let line = head.rfind('\n').map_or(0, |i| i + 1);
+    let open = head[line..].rfind(['[', ']', ')']).map(|i| line + i);
+    open.is_some_and(|i| md[i..].starts_with('['))
+        && md[at..]
+            .find(['[', ']', '\n'])
+            .is_some_and(|i| md[at + i..].starts_with("]("))
+}
+
 /// 比對用：[`plain`] 再轉小寫
 pub fn key(s: &str) -> String {
     plain(s).to_lowercase()
@@ -285,6 +474,89 @@ mod tests {
         Pick::at(S, S.find(p).unwrap()).unwrap()
     }
 
+    /// 點 `word` 第一次出現的地方：（那句, 中文, 成句）
+    fn tap(body: &str, word: &str) -> Option<(String, Option<String>, bool)> {
+        let s = spot(body, body.find(word)?)?;
+        assert_eq!(&body[s.at.clone()], s.pick.text(&s.text), "{body}");
+        Some((s.text, s.zh, s.whole))
+    }
+
+    #[test]
+    fn 她的回答_拖一段在同一句裡才算_連結裡的字不算() {
+        let s =
+            "用法：Throw someone a lifeline, please. 丟一條救生索。He was thrown a lifeline again.";
+        let of = |t: &str| {
+            let i = s.find(t).unwrap();
+            spot_span(s, i..i + t.len())
+        };
+        let p = of("a lifeline").unwrap();
+        assert_eq!(p.pick.text(&p.text), "a lifeline");
+        assert_eq!(&s[p.at.clone()], "a lifeline");
+        assert_eq!(p.zh.as_deref(), Some("丟一條救生索。"));
+        // 選到半個字算整個字，前後的空白不管
+        let p = of("hrown a life").unwrap();
+        assert_eq!(p.pick.text(&p.text), "thrown a lifeline");
+        assert_eq!(p.text, "He was thrown a lifeline again.");
+        for no in ["please. 丟一條", "丟一條救生索", "用法：Throw"] {
+            assert_eq!(of(no), None, "{no}");
+        }
+        let two = "One little step here. Another big step there.";
+        assert_eq!(spot_span(two, 11..29), None);
+
+        let md = "see [the lifeline page](https://a.b/c) and lifeline [1] https://x.y/lifeline";
+        let at = |n: usize| md.match_indices("lifeline").nth(n).unwrap().0;
+        assert!(in_link(md, at(0)) && !in_link(md, at(1)) && in_link(md, at(2)));
+    }
+
+    #[test]
+    fn 她的回答_點到哪個字就是哪一句_中文跟著() {
+        let a = "再來幾句，都是我自己造的例子。\nFor many old people, the radio is a lifeline to the outside world. 對很多老人來說，收音機是他們跟外面世界的連結。a lifeline to 後面接「連到哪裡」。\n回到節目那句，football became a lifeline for them，足球是他們撐下去的依靠。";
+        let (s, zh, ok) = tap(a, "radio").unwrap();
+        assert_eq!(
+            s,
+            "For many old people, the radio is a lifeline to the outside world."
+        );
+        assert_eq!(
+            zh.as_deref(),
+            Some("對很多老人來說，收音機是他們跟外面世界的連結。")
+        );
+        assert!(ok);
+        // 夾在中文裡的片語不當例句
+        assert_eq!(
+            tap(a, "football"),
+            Some(("football became a lifeline for them".into(), None, false))
+        );
+        for miss in ["再來", " the radio", "。a"] {
+            assert_eq!(tap(a, miss), None, "{miss}");
+        }
+        assert_eq!(spot(a, a.len()), None);
+        assert_eq!(spot("", 0), None);
+    }
+
+    #[test]
+    fn 她的回答_連著兩句_引號編號縮寫_中文在下一行或括號() {
+        let a = "1. \"Mr. Smith lives in the U.S. now.\" He likes it! 他喜歡。\n- It costs 3.5 dollars.\n  （要三塊半。）\nIt’s late. This means 很晚。\nI see it. 這句很常用。";
+        assert_eq!(
+            tap(a, "Smith").unwrap(),
+            ("Mr. Smith lives in the U.S. now.".into(), None, true)
+        );
+        assert_eq!(
+            tap(a, "likes").unwrap(),
+            ("He likes it!".into(), Some("他喜歡。".into()), true)
+        );
+        assert_eq!(
+            tap(a, "dollars").unwrap(),
+            (
+                "It costs 3.5 dollars.".into(),
+                Some("要三塊半。".into()),
+                true
+            )
+        );
+        // 後面是在解釋、還有英文的，不拿來當翻譯
+        assert_eq!(tap(a, "late").unwrap().1, None);
+        assert_eq!(tap(a, "see").unwrap(), ("I see it.".into(), None, true));
+    }
+
     #[test]
     fn 斷字_縮寫和連字號算一個字_中文數字標點不算() {
         let w: Vec<&str> = words_in(S).into_iter().map(|r| &S[r]).collect();
@@ -386,5 +658,13 @@ mod tests {
             [("Looking  forward to".into(), 2), ("looks".into(), 1)]
         );
         assert!(Known::default().hits("look").is_empty());
+    }
+
+    #[test]
+    fn 選句尾的片語也是一個片語() {
+        let s = "Then we stack a few of these blocks on top of each other.";
+        let i = s.find("each other").unwrap();
+        let hit = spot_span(s, i..i + "each other".len()).unwrap();
+        assert_eq!(hit.pick.text(&hit.text), "each other");
     }
 }

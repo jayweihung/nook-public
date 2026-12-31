@@ -15,9 +15,9 @@ use nook_core::api::{ApiError, Client};
 use nook_core::media::{Cue, Illustration};
 use nook_core::wiki_read::Grade;
 use nook_core::words::store::{Synced, View, Words};
-use nook_core::words::text::Pick;
+use nook_core::words::text::{spot, Pick, Spot};
 use nook_core::words::{
-    say, sound, Ask, Draft, Item, Line, Lookup, NewLine, Sense, Song, WordCard, SONG_BY,
+    say, sound, Ask, Draft, Item, Line, Lookup, NewLine, Said, Sense, Song, WordCard, NOTE, SONG_BY,
 };
 use serde_json::{json, Value};
 
@@ -47,6 +47,8 @@ enum Src {
         cue: Cue,
         zh: Option<String>,
     },
+    /// Natasha 的回答、單字庫的例句裡點的
+    Said { spot: Spot, said: Said },
     /// 字表的一個字（沒有句子）
     Word,
 }
@@ -108,19 +110,28 @@ fn held() -> Option<String> {
 
 impl Src {
     fn line(&self, pick: Option<&Pick>) -> Option<NewLine> {
-        match (self, pick) {
-            (Src::Cue { vid, cue, zh, .. }, Some(p)) => {
-                Some(NewLine::cue(vid, cue, zh.as_deref(), p))
-            }
-            _ => None,
+        match (self, pick?) {
+            (Src::Cue { vid, cue, zh, .. }, p) => Some(NewLine::cue(vid, cue, zh.as_deref(), p)),
+            (Src::Said { spot, said }, p) => NewLine::said(said, spot, p),
+            (Src::Word, _) => None,
         }
     }
 
-    /// 那句的字；字表來的是空的
+    /// 選字用的那段；字表來的是空的
     fn said(&self) -> &str {
         match self {
             Src::Cue { cue, .. } => &cue.text,
+            Src::Said { spot, .. } => &spot.text,
             Src::Word => "",
+        }
+    }
+
+    /// 完整的一句（查字、問 Natasha 時一起給）
+    fn sentence(&self) -> Option<&str> {
+        match self {
+            Src::Cue { cue, .. } => Some(&cue.text),
+            Src::Said { spot, .. } => spot.whole.then_some(&*spot.text),
+            Src::Word => None,
         }
     }
 }
@@ -150,20 +161,19 @@ impl Card {
     fn ask(&mut self) {
         static N: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
         self.looks = vec![here(&self.text)];
-        self.sel = 0;
-        self.picked.clear();
+        self.choose(0);
         self.look = Look::Wait(Instant::now());
         self.n = N.fetch_add(1, Ordering::Relaxed) + 1;
     }
 
-    /// 換成查到的第 `k` 種（單字 ⇄ 片語）；句子裡標的範圍跟著換
+    /// 換成查到的第 `k` 種（單字 ⇄ 片語）；句子裡標的範圍跟著換，存過的字先勾好現在用的意思
     fn choose(&mut self, k: usize) {
         let Some(l) = self.looks.get(k) else { return };
         if let Some(p) = l.range.and_then(|r| Pick::at_chars(self.src.said(), r)) {
             self.pick = Some(p);
         }
         self.sel = k;
-        self.picked.clear();
+        self.picked = (view().has(&l.word)).map_or_else(HashSet::new, |i| i.using(&l.senses));
     }
 
     fn turn(&mut self, f: impl FnOnce(&Pick, &str) -> Pick) {
@@ -213,41 +223,33 @@ impl Card {
 
     /// 這個字連這一句都存過了
     fn saved(&self, v: &View) -> bool {
-        let at = match &self.src {
-            Src::Cue { vid, cue, .. } => Some((&**vid, cue.start_ms)),
-            Src::Word => None,
-        };
-        (self.looks.get(self.sel).and_then(|l| v.has(&l.word))).is_some_and(|i| i.has_line(at))
+        let at = self.src.line(self.pick.as_ref());
+        (self.looks.get(self.sel).and_then(|l| v.has(&l.word)))
+            .is_some_and(|i| i.has_line(at.as_ref()))
     }
 
     /// 要存的那筆；這句存過、又沒改意思是 None
     fn draft(&self, zh: &str) -> Option<Draft> {
-        if self.saved(&view()) && self.picked.is_empty() && zh.trim().is_empty() {
-            return None;
-        }
         let look = self.looks.get(self.sel)?.clone();
         let line = self.src.line(self.pick.as_ref());
-        Some(
-            if matches!(self.look, Look::Ok) || !self.picked.is_empty() {
-                Draft::new(look, &self.picked, zh, line)
-            } else {
-                // 還不知道原形、意思：先記下來，送之前再去查
-                let word = if self.sel == 0 {
-                    &self.text
-                } else {
-                    &look.word
-                };
-                Draft::unsure(&word.clone(), look, zh, line)
-            },
-        )
+        let text = if self.sel == 0 {
+            &self.text
+        } else {
+            &look.word
+        }
+        .clone();
+        let (v, sure) = (view(), matches!(self.look, Look::Ok));
+        let mine = v.has(&look.word);
+        Draft::card(look, mine, &self.picked, zh, line, sure, &text)
     }
 
     /// `{"n":第幾次查,"i":第幾句|null,"range":選了哪段（UTF-16）|null,"from":那句開頭 ms,"to":句尾 ms,"wait":還在查,"word","about","sound",
     /// "near":[[第幾個字,字,選了]]|null,"left","right":那邊還有字,"kinds":[查到的幾種],"sel",
-    /// "note":為什麼還沒有意思|null,"bones":畫成在載入,"senses":[[`senses`]],"had":已在單字庫哪天再考|null,"save":鈕上的字,"can":按得下去,"ask":請 Natasha 講的話}`，
+    /// "note":為什麼還沒有意思|null,"bones":畫成在載入,"senses":[[`senses`]],"had":已在單字庫哪天再考|null,"take":拿掉那顆|null,"id":存過的那張|null,"now":意思列裡看不出來時寫現在的意思|null,"hint":自己寫那格的提示,
+    /// "save":鈕上的字（沒有東西要存是 null）,"ask":請 Natasha 講的話}`，
     /// 存過的字多 `"others":[別的句子]` 和 [`extras`]；
-    /// `own` 是他自己寫了意思沒有
-    fn json(&self, own: bool) -> Value {
+    /// `own` 是他自己寫的意思
+    fn json(&self, own: &str) -> Value {
         let v = view();
         let Some(l) = self.looks.get(self.sel) else {
             return Value::Null;
@@ -262,7 +264,9 @@ impl Card {
             Look::Ok if bare => Some(say::NO_SENSE),
             _ => None,
         };
-        let (has, mean) = (self.saved(&v), own || !self.picked.is_empty());
+        let mean = item.map_or(!own.trim().is_empty() || !self.picked.is_empty(), |i| {
+            i.changed(&l.senses, &self.picked, own)
+        });
         let said = self.src.said();
         let mut j = json!({
             "n": self.n, "wait": matches!(self.look, Look::Wait(_) | Look::Soon(_)),
@@ -270,22 +274,23 @@ impl Card {
             "kinds": self.looks.iter().map(|l| &l.word).collect::<Vec<_>>(), "sel": self.sel,
             "note": note, "bones": bare && !slow && matches!(self.look, Look::Wait(_)),
             "senses": senses(&l.senses, &self.picked),
-            "had": item.map(Item::had), "save": say::save_label(item.is_some(), has, mean), "can": !has || mean,
-            "ask": say::ask(&self.text, Some(said).filter(|s| !s.is_empty())),
+            "had": item.map(Item::had), "take": item.map(|_| say::TAKE), "id": item.map(|i| i.id),
+            "now": item.and_then(|i| i.now(&l.senses)), "hint": if item.is_some() { say::REWRITE } else { say::WRITE },
+            "save": say::save_label(item.is_some(), self.saved(&v), mean),
+            "ask": say::ask(&self.text, self.src.sentence()),
         });
         // 存過的字：圖和別的句子（正在看的那句不再列）
         if let Some(i) = item {
-            let at = match &self.src {
-                Src::Cue { vid, cue, .. } => Some((&**vid, cue.start_ms)),
-                Src::Word => None,
-            };
-            j["others"] = i.others(at).iter().map(line).collect();
+            let at = self.src.line(self.pick.as_ref());
+            j["others"] = i.others(at.as_ref()).iter().map(line).collect();
             extras(&mut j, i);
         }
         if let (Src::Cue { i, cue, .. }, Some(p)) = (&self.src, &self.pick) {
             j["i"] = json!(i);
             j["range"] = span(said, &p.range());
             (j["from"], j["to"]) = (json!(cue.start_ms), json!(cue.end_ms()));
+        }
+        if let Some(p) = &self.pick {
             let all: Vec<_> = p.words().collect();
             let a = all.iter().position(|w| w.1).unwrap_or(0);
             let b = all.iter().rposition(|w| w.1).unwrap_or(0);
@@ -326,7 +331,9 @@ fn put(mut d: Draft) -> Value {
         return json!({});
     };
     if let (Some(l), None) = (&d.body.line, &d.title) {
-        (d.title, d.audio_url) = media::from_of(&l.video_id);
+        if let Some(v) = &l.video_id {
+            (d.title, d.audio_url) = media::from_of(v);
+        }
     }
     let word = d.body.word.clone();
     let mean = d.body.zh.is_some() || !d.body.sense_ids.is_empty();
@@ -349,7 +356,7 @@ fn line(l: &Line) -> Value {
         .and_then(|(u, a, b)| Some(json!([api().ok()?.media_url(u)?, a, b])));
     json!({
         "text": l.text, "at": l.at().map(|r| span(&l.text, &r)), "zh": l.zh, "place": l.place(), "source": l.source(),
-        "vid": to.map(|t| t.0), "ms": to.and_then(|t| t.1), "clip": clip, "play": l.play_label(),
+        "vid": to.map(|t| t.0), "ms": to.and_then(|t| t.1), "clip": clip, "play": l.play_label(), "said": l.said(),
     })
 }
 
@@ -363,6 +370,11 @@ fn song(s: &Song) -> Value {
         .map(|l| json!([l.en, l.zh]))
         .collect();
     j["credit"] = json!(c);
+    // 歌詞是一行一行唱的，不當例句存，只存那個字
+    j["said"] = json!(Said {
+        kind: NOTE.into(),
+        ..Said::default()
+    });
     j
 }
 
@@ -520,10 +532,7 @@ pub fn see(what: &str, id: i64, q: &str) -> Value {
         "page" => page(&v, q),
         "item" => v.item(id).map_or(Value::Null, item),
         "review" => review(&v),
-        "card" => {
-            let own = !q.trim().is_empty();
-            (lock(&CARD).as_ref()).map_or(Value::Null, |c| c.json(own))
-        }
+        "card" => (lock(&CARD).as_ref()).map_or(Value::Null, |c| c.json(q)),
         "song-by" => json!({ "text": SONG_BY.0, "url": SONG_BY.1 }),
         "seen" => json!(v.seen().into_iter().take(50).collect::<Vec<_>>()),
         // 每次畫面重排都問：分頁上的張數、在不在複習、還有沒有沒送的
@@ -576,6 +585,24 @@ fn open(op: &Value) -> Value {
     json!({ "card": true })
 }
 
+/// 點了她的回答、單字庫例句（`text`）的第 `at` 個字元：點在英文字上才出小卡。`said` 是那段字從哪來（[`Said`]）
+fn said(op: &Value) -> Value {
+    let s = op["text"].as_str().unwrap_or("");
+    let n = op["at"].as_i64().unwrap_or(-1);
+    // 手指沒那麼準：點在字和字中間算旁邊的
+    let near = [n, n - 1, n + 1].into_iter();
+    let hit = (near.filter_map(|a| usize::try_from(a).ok()))
+        .filter_map(|a| byte_at(s, a))
+        .find_map(|b| spot(s, b));
+    let Some(spot) = hit else {
+        return json!({ "card": false });
+    };
+    let said = serde_json::from_value(op["said"].clone()).unwrap_or_default();
+    let (p, text) = (spot.pick.clone(), spot.pick.text(&spot.text));
+    *lock(&CARD) = Some(Card::new(Src::Said { spot, said }, Some(p), text));
+    json!({ "card": true })
+}
+
 /// 改這台的（不連網）。`{"toast","undo"}`、`{"card":有沒有小卡}` 或 `{}`；改完 Kotlin 叫 [`net`] 的 push 去送
 pub fn act(op: &Value) -> Value {
     let s = |k: &str| op[k].as_str().unwrap_or("");
@@ -589,6 +616,8 @@ pub fn act(op: &Value) -> Value {
     };
     match s("do") {
         "open" => return open(op),
+        "said" => return said(op),
+        "explain" => return json!({ "ask": say::explain(s("text")) }),
         "word" => {
             let c = Card::new(Src::Word, None, s("w").to_owned());
             *lock(&CARD) = Some(c);
@@ -624,10 +653,16 @@ pub fn act(op: &Value) -> Value {
     let id = n("id");
     match s("do") {
         "unsave" => {
-            w.unsave(&a, s("undo"));
-            return json!({ "toast": "收回了，沒有加進去" });
+            let back = w.unsave(&a, s("undo"));
+            return json!({ "toast": say::undone(back) });
         }
-        "delete" => w.delete(&a, id),
+        // 整張從單字庫拿掉，可以復原
+        "take" => {
+            return match w.take(&a, id) {
+                Some((i, undo)) => json!({ "toast": say::taken(&i), "undo": undo }),
+                None => json!({}),
+            }
+        }
         "retire" => w.retire(&a, id, op["off"] == true),
         "mean" => {
             let on = op["picked"].as_array().into_iter().flatten();
@@ -706,13 +741,13 @@ fn look(a: &Client, w: &Words, n: i64) -> Value {
         Some(c) => (c.text.clone(), c.src.clone()),
         None => return json!({ "again": false }),
     };
-    let got = match &src {
-        Src::Cue { vid, cue, .. } => {
-            let at = Some((vid.as_str(), cue.start_ms.max(0)));
-            w.look(a, &text, Some(&cue.text), at)
-        }
-        Src::Word => w.look(a, &text, None, None),
+    let at = match &src {
+        Src::Cue { vid, cue, .. } => Some((vid.as_str(), cue.start_ms)),
+        Src::Said { said, .. } => said.video_id.as_deref().zip(said.at.map(|a| a.0)),
+        Src::Word => None,
     };
+    let at = at.map(|(v, ms)| (v, ms.max(0)));
+    let got = w.look(a, &text, src.sentence(), at);
     if matches!(got, Err(ApiError::Unauthorized)) {
         return api_err(ApiError::Unauthorized);
     }

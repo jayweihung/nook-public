@@ -29,6 +29,7 @@ use gpui_kit::{
 };
 use nook_core::api::{ApiError, Client};
 use nook_core::asked;
+use nook_core::bold::bold;
 use nook_core::items::{Item, Pick};
 use nook_core::lesson::Figure;
 use nook_core::look;
@@ -37,8 +38,9 @@ use nook_core::media::{
     Shadow, Suggestion, Term, Word,
 };
 use nook_core::natasha::VISIBLE_MAX;
+use nook_core::words::Said;
 
-use crate::natasha::With;
+use crate::natasha::{said_view, With};
 use crate::theme::{self, px, tx, Tokens};
 use crate::{askpick, late, now_ms, ui, web, words, Root, Section, OPENING};
 
@@ -1482,6 +1484,11 @@ impl Root {
         let c = p.cues.get(i).filter(|c| cue_opens(p.mode, p.study, c))?;
         let zh = p.zh.get(i).map(|z| z.text.clone());
         Some((p.asset.video_id.clone(), c.clone(), zh))
+    }
+
+    /// 正在聽哪一集
+    pub(crate) fn media_vid(&self) -> Option<String> {
+        Some(self.media.player.as_ref()?.asset.video_id.clone())
     }
 
     /// 開著的那集的名字、聲音（存單字時一起記，沒收到後端回的之前先用）
@@ -3174,7 +3181,7 @@ impl Root {
                 )
                 // 不載圖、不開連結：只看字
                 .child(
-                    TextView::markdown(("lesson-grammar", i), g.body.clone())
+                    TextView::markdown(("lesson-grammar", i), bold(&g.body))
                         .selectable(true)
                         .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None))),
                 )
@@ -3616,7 +3623,7 @@ impl Root {
                         })),
                 )
         });
-        let asked_box = asked_open.then(|| self.asked_box(i, w, t, cx));
+        let asked_box = asked_open.then(|| self.asked_box(i, w, t, window, cx));
         cue_line(("cue", i), on, past, start, t)
             .group("cue")
             // 廣告句留著但淡掉、斜體、標「廣告」（同網頁：藏起來時間會跳一段說不出為什麼）
@@ -3692,7 +3699,14 @@ impl Root {
 
     /// 展開的那句問過的問答：照時間排，最新的一則打開，舊的收成一行（點了打開）。
     /// 點框裡不算點這句（不跳過去），字選得起來
-    fn asked_box(&self, i: usize, w: f32, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+    fn asked_box(
+        &self,
+        i: usize,
+        w: f32,
+        t: &Tokens,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(p) = self.media.player.as_ref() else {
             return div().into_any_element();
         };
@@ -3737,78 +3751,89 @@ impl Root {
                     let said: String = m.said.trim().chars().take(30).collect();
                     d.child(div().min_w_0().truncate().child(format!("你：{said}")))
                 });
-            let body = open.then(|| {
-                let answer = m.answer.clone().filter(|a| !a.trim().is_empty());
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_color(rgb(t.fg))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(SelectableText::new(
-                                ("asked-said", id as u64),
-                                format!("你：{}", m.said.trim()),
-                            )),
-                    )
-                    .child(match answer {
-                        Some(a) => TextView::markdown(("asked-answer", id as u64), a)
-                            .selectable(true)
-                            .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
-                            .into_any_element(),
-                        None if m.reply.is_none() => div()
-                            .text_color(rgb(t.muted))
-                            .child("她還沒回這句")
-                            .into_any_element(),
-                        None => div()
-                            .text_color(rgb(t.muted))
-                            .child("她有回，這版後端還沒給回答的內容；打開 Natasha 的對話看")
-                            .into_any_element(),
-                    })
-                    .children(m.reply.and_then(|id| {
-                        // 後端沒給圖時，她的對話拿回來過就用那則的
-                        let own = m.figure.as_ref().map(|f| (-id, f));
-                        let (id, f) = own.or_else(|| self.natasha_fig(id))?;
-                        self.natasha.figs.view(id, f, w, None, t, cx)
-                    }))
-                    // 回答說「像剛剛講的」時要看前文：跳到對話裡那一刻
-                    .child(if let Some(None) = p.asked_far.get(&id) {
-                        div()
-                            .text_size(tx(12.5))
-                            .text_color(rgb(t.muted))
-                            .child("Natasha 的對話裡找不到這則")
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id(("asked-goto", id as u64))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .text_size(tx(12.5))
-                            .text_color(rgb(t.muted))
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(rgb(t.fg)))
-                            .child(Icon::new(Lucide::MessageCircle).size(px(12.)))
-                            .child("到對話裡看前後")
-                            .on_click(cx.listener(move |r, _, _, cx| {
-                                if let Some(p) = r.media.player.as_mut() {
-                                    p.asked_far.remove(&id);
-                                }
-                                if !r.natasha_goto(id, cx) {
-                                    r.media_asked_far(id, None);
-                                }
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                    })
-                    .children(p.asked_far.get(&id).cloned().flatten().map(|why| {
-                        div()
-                            .text_size(tx(12.5))
-                            .text_color(rgb(t.muted))
-                            .child(format!("沒拿到那段對話（{why}），再按一次"))
-                    }))
-            });
+            let body =
+                open.then(|| {
+                    let answer = m.answer.clone().filter(|a| !a.trim().is_empty());
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_color(rgb(t.fg))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(SelectableText::new(
+                                    ("asked-said", id as u64),
+                                    format!("你：{}", m.said.trim()),
+                                )),
+                        )
+                        .child(match answer {
+                            Some(a) => {
+                                let key = ("asked-answer", id as usize);
+                                let md = said_view(key, &a, None, t.accent, false, window, cx);
+                                let (body, vid) = (md.clone(), p.asset.video_id.clone());
+                                // 點她說的英文字：出單字小卡
+                                div()
+                                    .capture_any_mouse_down(cx.listener(move |r, e, _, cx| {
+                                        r.tap_md(&body, Said::natasha(Some(&vid)), e, cx)
+                                    }))
+                                    .child(TextView::new(&md).selectable(true).image_source(|_| {
+                                        ImageSource::Custom(Arc::new(|_, _| None))
+                                    }))
+                                    .into_any_element()
+                            }
+                            None if m.reply.is_none() => div()
+                                .text_color(rgb(t.muted))
+                                .child("她還沒回這句")
+                                .into_any_element(),
+                            None => div()
+                                .text_color(rgb(t.muted))
+                                .child("她有回，這版後端還沒給回答的內容；打開 Natasha 的對話看")
+                                .into_any_element(),
+                        })
+                        .children(m.reply.and_then(|id| {
+                            // 後端沒給圖時，她的對話拿回來過就用那則的
+                            let own = m.figure.as_ref().map(|f| (-id, f));
+                            let (id, f) = own.or_else(|| self.natasha_fig(id))?;
+                            self.natasha.figs.view(id, f, w, None, t, cx)
+                        }))
+                        // 回答說「像剛剛講的」時要看前文：跳到對話裡那一刻
+                        .child(if let Some(None) = p.asked_far.get(&id) {
+                            div()
+                                .text_size(tx(12.5))
+                                .text_color(rgb(t.muted))
+                                .child("Natasha 的對話裡找不到這則")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id(("asked-goto", id as u64))
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(tx(12.5))
+                                .text_color(rgb(t.muted))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(rgb(t.fg)))
+                                .child(Icon::new(Lucide::MessageCircle).size(px(12.)))
+                                .child("到對話裡看前後")
+                                .on_click(cx.listener(move |r, _, _, cx| {
+                                    if let Some(p) = r.media.player.as_mut() {
+                                        p.asked_far.remove(&id);
+                                    }
+                                    if !r.natasha_goto(id, cx) {
+                                        r.media_asked_far(id, None);
+                                    }
+                                    cx.notify();
+                                }))
+                                .into_any_element()
+                        })
+                        .children(p.asked_far.get(&id).cloned().flatten().map(|why| {
+                            div()
+                                .text_size(tx(12.5))
+                                .text_color(rgb(t.muted))
+                                .child(format!("沒拿到那段對話（{why}），再按一次"))
+                        }))
+                });
             Some(
                 div()
                     .flex()

@@ -1190,6 +1190,10 @@ mod tests {
             explain_text("`#![allow(x)]` 和 ![a][ref] 再 ![圖](nook-fig:0)。"),
             "`#![allow(x)]` 和 ![a][ref] 再 。"
         );
+        // 粗體旁邊隔開用的看不見的字不送（crate::bold）
+        let (md, ..) = crate::wiki::prepare("**`reg`**這個", &HashMap::new(), &HashMap::new());
+        assert!(md.contains("&#8203;"), "{md}");
+        assert_eq!(explain_text(&md), "**`reg`**這個");
     }
 
     #[test]

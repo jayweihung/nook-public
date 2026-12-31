@@ -313,6 +313,8 @@ impl Line {
         let by = match self.kind.as_str() {
             "video" => Some("影音庫"),
             "editor" => Some("編輯寫的"),
+            NATASHA => Some("Natasha 說的"),
+            NOTE => Some("單字庫的例句"),
             _ => None,
         };
         let all: Vec<String> = (by.map(String::from).into_iter())
@@ -360,6 +362,10 @@ impl Example {
     }
 }
 
+/// [`Line::kind`]：Natasha 回答裡的一句
+pub const NATASHA: &str = "natasha";
+/// [`Line::kind`]：單字庫裡編輯寫的說明、例句
+pub const NOTE: &str = "note";
 /// [`Line::kind`]：整首歌
 const SONG: &str = "song";
 
@@ -826,11 +832,15 @@ pub struct NewWord {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NewLine {
-    /// media、lesson
+    /// media、lesson、[`NATASHA`]、[`NOTE`]
     pub kind: String,
-    pub video_id: String,
-    pub start_ms: i64,
-    pub end_ms: i64,
+    #[serde(default)]
+    pub video_id: Option<String>,
+    /// 她說的、編輯寫的沒有時間
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_ms: Option<i64>,
     pub text: String,
     pub zh: Option<String>,
     pub surface: String,
@@ -842,16 +852,89 @@ fn short(zh: &str) -> String {
     zh.chars().take(text::MAX_LINE).collect()
 }
 
+/// 一段中英夾雜的字是從哪來的：點了裡面的英文字，照這個存那句
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Said {
+    /// media、[`NATASHA`]、[`NOTE`]
+    pub kind: String,
+    pub video_id: Option<String>,
+    /// 影音庫找到的例句才有
+    pub at: Option<(i64, i64)>,
+    /// 後端給的中譯；她說的是 None，從字裡找
+    pub zh: Option<String>,
+}
+
+impl Said {
+    /// Natasha 說的；在影音那頁帶著是哪一集
+    pub fn natasha(video_id: Option<&str>) -> Said {
+        Said {
+            kind: NATASHA.into(),
+            video_id: video_id.map(str::to_owned),
+            ..Said::default()
+        }
+    }
+}
+
+impl Line {
+    /// 點了單字庫裡這句的別的字：影音庫找到的照那一集那幾秒存（聽得到原句），其他是一句話
+    pub fn said(&self) -> Said {
+        let at = self.start_ms.zip(self.end_ms);
+        let cue = at.filter(|_| self.video_id.is_some());
+        let kind = match (cue, self.kind.as_str()) {
+            (Some(_), "lesson") => "lesson",
+            (Some(_), _) => "media",
+            (None, NATASHA) => NATASHA,
+            (None, _) => NOTE,
+        };
+        Said {
+            kind: kind.into(),
+            video_id: self.video_id.clone(),
+            at: cue,
+            zh: self.zh.clone(),
+        }
+    }
+
+    /// 同一句（跟後端一樣認：同一集同一個開始時間，沒有時間就比字）
+    fn same(&self, video_id: &Option<String>, start_ms: Option<i64>, text: &str) -> bool {
+        self.video_id == *video_id
+            && self.start_ms == start_ms
+            && (start_ms.is_some() || self.text == text)
+    }
+
+    fn is(&self, l: &NewLine) -> bool {
+        self.same(&l.video_id, l.start_ms, &l.text)
+    }
+}
+
 impl NewLine {
+    /// 一段字裡點到的那句；只點到一個字、一個片語（不成句）是 None
+    pub fn said(from: &Said, s: &text::Spot, p: &Pick) -> Option<NewLine> {
+        s.whole.then(|| NewLine {
+            kind: from.kind.clone(),
+            video_id: from.video_id.clone(),
+            start_ms: from.at.map(|a| a.0.max(0)),
+            end_ms: from
+                .at
+                .map(|a| a.1.clamp(a.0.max(0), a.0.max(0) + MAX_CLIP_MS)),
+            text: s.text.clone(),
+            zh: (from.zh.as_deref().or(s.zh.as_deref()))
+                .filter(|z| !z.trim().is_empty())
+                .map(short),
+            surface: p.text(&s.text),
+            range: Some(clip(&s.text, &p.range()).1),
+        })
+    }
+
     /// 字幕的一句：選的字、中譯（有就帶）
     pub fn cue(video_id: &str, cue: &crate::media::Cue, zh: Option<&str>, p: &Pick) -> NewLine {
         let (text, range) = clip(&cue.text, &p.range());
         let start = cue.start_ms.max(0);
         NewLine {
             kind: "media".into(),
-            video_id: video_id.into(),
-            start_ms: start,
-            end_ms: start + cue.dur_ms.clamp(0, MAX_CLIP_MS),
+            video_id: Some(video_id.into()),
+            start_ms: Some(start),
+            end_ms: Some(start + cue.dur_ms.clamp(0, MAX_CLIP_MS)),
             text,
             zh: zh.filter(|z| !z.trim().is_empty()).map(short),
             surface: p.text(&cue.text),
@@ -868,9 +951,9 @@ impl NewLine {
         let end = e.end_ms().unwrap_or(start);
         Some(NewLine {
             kind: "lesson".into(),
-            video_id: video_id.into(),
-            start_ms: start,
-            end_ms: end.min(start + MAX_CLIP_MS),
+            video_id: Some(video_id.into()),
+            start_ms: Some(start),
+            end_ms: Some(end.min(start + MAX_CLIP_MS)),
             text,
             zh: e.zh.as_deref().map(short),
             surface: hit.clone().map_or(t.word.clone(), |r| e.en[r].to_owned()),
@@ -940,6 +1023,41 @@ impl Draft {
         d
     }
 
+    /// 小卡按了存。存過這句、又沒改意思是 None。`mine`：存過的那張；`sure`：查到了（不然先記下來，送之前再去查）；
+    /// `text`：畫面上的原樣
+    pub fn card(
+        look: Lookup,
+        mine: Option<&Item>,
+        picked: &HashSet<usize>,
+        zh: &str,
+        line: Option<NewLine>,
+        sure: bool,
+        text: &str,
+    ) -> Option<Draft> {
+        let none = HashSet::new();
+        let (mut picked, mut zh) = (picked, zh.trim().to_owned());
+        if let Some(i) = mine.filter(|i| !i.changed(&look.senses, picked, &zh)) {
+            if i.has_line(line.as_ref()) {
+                return None;
+            }
+            // 打勾的是現在用的：只多一句，意思不動
+            (picked, zh) = (&none, String::new());
+        }
+        let on: Vec<&Sense> = (look.senses.iter().enumerate())
+            .filter(|(k, _)| picked.contains(k))
+            .map(|(_, s)| s)
+            .collect();
+        // 斷網時從字表來的意思沒有編號：當成自己寫的
+        if zh.is_empty() && on.iter().any(|s| s.id.is_empty()) {
+            zh = on.iter().map(|s| s.say()).collect::<Vec<_>>().join("；");
+        }
+        Some(if sure || !picked.is_empty() {
+            Draft::new(look, picked, &zh, line)
+        } else {
+            Draft::unsure(text, look, &zh, line)
+        })
+    }
+
     /// 查到了：換成原形、意思、句子裡的範圍
     fn known(&mut self, look: Lookup) {
         self.ask = None;
@@ -1003,10 +1121,10 @@ impl Draft {
         Some(Line {
             id: 0,
             kind: l.kind.clone(),
-            video_id: Some(l.video_id.clone()),
+            video_id: l.video_id.clone(),
             title: self.title.clone(),
-            start_ms: Some(l.start_ms),
-            end_ms: Some(l.end_ms),
+            start_ms: l.start_ms,
+            end_ms: l.end_ms,
             text: l.text.clone(),
             zh: l.zh.clone(),
             range: l.range,
@@ -1016,17 +1134,17 @@ impl Draft {
 }
 
 /// 挑的意思寫成什麼：（字，從哪來）
-type Said = (String, String);
+type Meant = (String, String);
 
 /// 挑的那幾個意思連成一段
-fn said(senses: &[Sense], ids: &[String]) -> Option<Said> {
+fn said(senses: &[Sense], ids: &[String]) -> Option<Meant> {
     let of: Vec<&Sense> = (senses.iter()).filter(|s| ids.contains(&s.id)).collect();
     let zh = of.iter().map(|s| s.say()).collect::<Vec<_>>().join("；");
     Some((zh, of.first()?.from.clone()))
 }
 
 /// 換意思：自己寫的優先，再來是點的那幾個（`keep`：點的當時的字，編號對不到就用它）；都沒有就不動
-fn mean(i: &mut Item, zh: Option<&str>, ids: &[String], keep: Option<&Said>) {
+fn mean(i: &mut Item, zh: Option<&str>, ids: &[String], keep: Option<&Meant>) {
     if let Some(z) = zh.filter(|z| !z.is_empty()) {
         (i.zh, i.zh_from, i.zh_picked) = (z.into(), "user".into(), true);
     } else if let Some((zh, from)) = said(&i.senses, ids).or_else(|| keep.cloned()) {
@@ -1106,9 +1224,11 @@ impl Client {
         Ok(check_detail(r)?.body_mut().read_json()?)
     }
 
-    fn word_delete(&self, id: i64) -> Result<()> {
+    /// `client_id`：之後拿它 [`Client::word_unsave`] 整張放回來（句子、意思、複習進度）
+    fn word_delete(&self, id: i64, client_id: Option<&str>) -> Result<()> {
         let r = (self.agent())
             .delete(self.url(&format!("{MINE}/{id}")))
+            .query_pairs(client_id.map(|c| ("client_id", c)))
             .header("Authorization", self.bearer()?)
             .call()?;
         check_detail(r).map(|_| ())
@@ -1201,7 +1321,7 @@ mod tests {
         };
         let p = Pick::at(&cue.text, cue.text.find("thrilled").unwrap()).unwrap();
         let line = NewLine::cue("v1", &cue, Some("我很興奮"), &p);
-        assert_eq!((line.start_ms, line.end_ms), (9000, 29_000));
+        assert_eq!((line.start_ms, line.end_ms), (Some(9000), Some(29_000)));
         assert_eq!((line.range, &*line.surface), (Some((8, 16)), "thrilled"));
         let look: Lookup = serde_json::from_str(
             r#"{"word":"thrilled","senses":[{"id":"s1","zh":["興奮的"]},{"id":"s2","zh":["激動的"]}]}"#,
@@ -1285,6 +1405,102 @@ mod tests {
     }
 
     #[test]
+    fn 小卡按存_沒改就不存_只多一句時意思不動_沒編號的意思當自己寫的() {
+        let s = |id: &str, zh: &str| Sense {
+            id: id.into(),
+            zh: vec![zh.into()],
+            ..Sense::default()
+        };
+        let look = |id: &str| Lookup {
+            word: "lifeline".into(),
+            senses: vec![s(id, "救生索"), s("b", "生命線")],
+            ..Lookup::default()
+        };
+        let i = Item {
+            word: "lifeline".into(),
+            zh: "救生索".into(),
+            zh_from: "dict".into(),
+            ..Item::default()
+        };
+        let (now, new) = (HashSet::from([0]), HashSet::from([1]));
+        let line = || {
+            let s = text::spot("He was thrown a lifeline again.", 17).unwrap();
+            NewLine::said(&Said::natasha(None), &s, &s.pick)
+        };
+        let card = |id, mine, on, zh, l| Draft::card(look(id), mine, on, zh, l, true, "lifeline");
+        assert!(card("a", Some(&i), &now, " ", None).is_none());
+        // 多一句：不帶意思，後端才不會重設
+        let d = card("a", Some(&i), &now, "", line()).unwrap();
+        assert!(d.body.line.is_some() && d.body.sense_ids.is_empty() && d.body.zh.is_none());
+        let d = card("a", Some(&i), &new, "", None).unwrap();
+        assert_eq!(d.body.sense_ids, ["b"]);
+        let d = card("a", Some(&i), &now, "我寫的", None).unwrap();
+        assert_eq!(d.body.zh.as_deref(), Some("我寫的"));
+        let d = card("", None, &now, "", None).unwrap();
+        assert_eq!(d.body.zh.as_deref(), Some("救生索"));
+        // 還沒查到、也沒挑：先記下來
+        let d = Draft::card(
+            look("a"),
+            None,
+            &HashSet::new(),
+            "",
+            None,
+            false,
+            "lifelines",
+        );
+        assert!(d.unwrap().ask.is_some());
+    }
+
+    #[test]
+    fn 她說的那句沒有時間_影音庫的例句照那幾秒存_不成句只存字() {
+        let body = "用在口語：The loan threw the company a lifeline. 那筆貸款救了公司一命。lifeline 是名詞";
+        let s = text::spot(body, body.find("lifeline").unwrap()).unwrap();
+        let l = NewLine::said(&Said::natasha(Some("v1")), &s, &s.pick).unwrap();
+        let v = serde_json::to_value(&l).unwrap();
+        assert_eq!(v["kind"], "natasha");
+        assert_eq!(v["video_id"], "v1");
+        assert_eq!(v["zh"], "那筆貸款救了公司一命。");
+        assert_eq!(v["range"], serde_json::json!([29, 37]));
+        assert!(
+            v.get("start_ms").is_none() && v.get("end_ms").is_none(),
+            "{v}"
+        );
+        // 夾在中文裡的一個字：沒有句子
+        let s = text::spot(body, body.rfind("lifeline").unwrap()).unwrap();
+        assert!(NewLine::said(&Said::natasha(None), &s, &s.pick).is_none());
+
+        let ex = Line {
+            kind: "video".into(),
+            video_id: Some("v2".into()),
+            start_ms: Some(5000),
+            end_ms: Some(90_000),
+            zh: Some("後端的".into()),
+            ..Line::default()
+        };
+        let s = text::spot("She seized the opportunity.", 5).unwrap();
+        let l = NewLine::said(&ex.said(), &s, &s.pick).unwrap();
+        assert_eq!(
+            (&*l.kind, l.start_ms, l.end_ms),
+            ("media", Some(5000), Some(25_000))
+        );
+        assert_eq!((l.zh.as_deref(), &*l.surface), (Some("後端的"), "seized"));
+        let ed = Line {
+            kind: "editor".into(),
+            ..Line::default()
+        };
+        assert_eq!((ed.said().kind, ed.said().at), (NOTE.into(), None));
+        // 存回來的再點別的字，還是她說的
+        let hers = Line {
+            kind: NATASHA.into(),
+            video_id: Some("v1".into()),
+            title: Some("TED".into()),
+            ..Line::default()
+        };
+        assert_eq!(hers.said(), Said::natasha(Some("v1")));
+        assert_eq!(hers.source().as_deref(), Some("Natasha 說的 · TED"));
+    }
+
+    #[test]
     fn 教材的詞_意思例句時間都帶進去_沒時間的只存字() {
         let t: Term = serde_json::from_str(
             r#"{"word":"token","pos":"n","zh":"字塊",
@@ -1293,7 +1509,10 @@ mod tests {
         .unwrap();
         let d = Draft::lesson("v1", &t);
         let l = d.body.line.clone().unwrap();
-        assert_eq!((&*l.kind, l.start_ms, l.end_ms), ("lesson", 1500, 3000));
+        assert_eq!(
+            (&*l.kind, l.start_ms, l.end_ms),
+            ("lesson", Some(1500), Some(3000))
+        );
         assert_eq!((&*l.surface, l.range), ("tokens", Some((9, 15))));
         let i = d.item(-1);
         assert_eq!((&*i.zh, i.zh_picked), ("字塊", false));
@@ -1448,7 +1667,16 @@ mod tests {
         assert_eq!(v[1].zh, None);
         assert_eq!(i.sentences().len(), 3);
         // 小卡：正在看的那句不再列
-        let two = i.others(Some(("v1", 900)));
+        let two = i.others(Some(&NewLine {
+            kind: "media".into(),
+            video_id: Some("v1".into()),
+            start_ms: Some(900),
+            end_ms: None,
+            text: String::new(),
+            zh: None,
+            surface: String::new(),
+            range: None,
+        }));
         assert_eq!(two.len(), 2);
         assert_eq!(two[0].text, "Plants thrive here.");
         // 圖有了，還在重畫也先看著

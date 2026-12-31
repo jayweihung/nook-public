@@ -73,7 +73,7 @@ fn knob(k: &Knob, p: &Part) -> Value {
     if k.key == "on" {
         return json!({"t": "pick", "key": k.key, "label": "", "options": ["斷開", "接通"], "at": usize::from(v > 0.5)});
     }
-    json!({"t": "slide", "key": k.key, "label": k.title, "lo": 0, "step": 1, "fine": true,
+    json!({"t": "slide", "key": k.key, "label": k.name(), "lo": 0, "step": 1, "fine": true,
         "last": k.stops().len().saturating_sub(1), "at": k.stop(v), "text": k.say(v)})
 }
 
@@ -111,7 +111,7 @@ fn info(b: &Lab) -> Value {
             format!("{} · {}", f.first()?.1, f.get(1)?.1),
         ))
     });
-    json!({"id": "", "title": null, "knobs": [], "remove": false,
+    json!({"id": "", "title": null, "knobs": [], "remove": false, "about": b.moment(),
         "warns": warns.collect::<Vec<_>>(), "lines": lines.collect::<Vec<_>>()})
 }
 
@@ -137,7 +137,7 @@ fn view() -> Value {
             "warn": bad.is_some() || b.oops.is_some(), "retry": bad.is_some() && d.note.is_some(),
             "tasks": b.tasks.iter().map(|t| json!({"say": t.say, "done": t.done})).collect::<Vec<_>>(),
             "undo": b.can_undo(), "clear": !b.parts.is_empty(),
-            "tray": tray.collect::<Vec<_>>(), "info": info(b)})
+            "tray": tray.collect::<Vec<_>>(), "info": info(b), "scope": b.screen().is_some()})
     });
     // 從課來的：返回要回哪課；`bad` 是這課的零件這版還不認得
     let course = (d.shelf.course.as_ref())
@@ -269,6 +269,35 @@ fn png(w: f64, dpr: f64) -> Option<Vec<u8>> {
     let h = (box_[3] - box_[1]) * cam.k;
     let prims = dl::prims(&lab, &cam, w, h, &chip_theme::WAVE, &EstMeasurer);
     crate::chip::png_on(w, h, dpr, chip_theme::COLORS.bg, &prims)
+}
+
+/// 示波器的大波形圖多高（dp）
+const SCOPE_H: f64 = 260.;
+
+/// 示波器的大波形圖；桌上沒有示波器、還沒算好是 None
+fn scope_png(w: f64, dpr: f64) -> Option<Vec<u8>> {
+    if !(w >= 1.0 && dpr > 0.0) {
+        return None;
+    }
+    let s = lock(&DESK).lab.as_ref()?.screen()?.clone();
+    let c = &chip_theme::COLORS;
+    let prims = dl::scope_chart(&s, w, SCOPE_H, c, &EstMeasurer);
+    crate::chip::png_on(w, SCOPE_H, dpr, c.bg, &prims)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_labScopePng<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+    w: jdouble,
+    dpr: jdouble,
+) -> jbyteArray {
+    guard(&mut env, std::ptr::null_mut(), |env| {
+        match scope_png(w, dpr) {
+            Some(b) => Ok(env.byte_array_from_slice(&b)?.into_raw()),
+            None => Ok(std::ptr::null_mut()),
+        }
+    })
 }
 
 #[no_mangle]

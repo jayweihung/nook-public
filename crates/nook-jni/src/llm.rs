@@ -396,6 +396,19 @@ pub(crate) fn with_desk<R>(f: impl FnOnce(&mut Desk) -> R) -> R {
     r
 }
 
+/// 屋頂線圖多高（dp）
+const ROOF_H: f64 = 240.;
+
+pub(crate) fn roof_png(w: f64, dpr: f64, c: &nook_draw::wave::WaveColors) -> Option<Vec<u8>> {
+    if !(w >= 1.0 && dpr > 0.0) {
+        return None;
+    }
+    let (machine, roof) = desk().roof();
+    let m = nook_draw::wiki_chart::EstMeasurer;
+    let all = nook_draw::math::roof_chart(&roof, machine, w, ROOF_H, c, &m);
+    crate::chip::png_on(w, ROOF_H, dpr, c.c.bg, &all)
+}
+
 /// LLM 學習路這站要看設計台的哪一塊（同電腦版 llm_look），欄位同 llmView 的那幾塊：
 /// params 是總參數那塊 {total,parts}、flops 是 {flops}、kv 是推論那組、roof 是瓶頸那組 {facts}；都帶 kind 和 bad（設定不行，數字是上一份可以用的）。
 /// 不認得的、沒有那組是 null

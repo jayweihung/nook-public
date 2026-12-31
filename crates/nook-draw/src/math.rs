@@ -32,9 +32,12 @@ mod sample;
 mod sched;
 mod shape;
 mod softmax;
+mod systolic;
+mod tile;
 mod transform;
 mod winrate;
 mod xent;
+pub use inference::roof_chart;
 
 /// 一段的旋鈕和旁邊的字
 #[derive(Clone, Debug, PartialEq)]
@@ -112,6 +115,8 @@ enum Kind {
     KvCache(inference::KvCache),
     Quant(inference::Quant),
     Roof(inference::Roof),
+    Tile(tile::Tile),
+    Systolic(systolic::Systolic),
     Latency(latency::Latency),
     Passrate(passrate::Passrate),
     Lowrank(lowrank::Lowrank),
@@ -177,6 +182,8 @@ impl Math {
             "kvcache" => Kind::KvCache(inference::KvCache::new(params)?),
             "quant" => Kind::Quant(inference::Quant::new(params)?),
             "roof" => Kind::Roof(inference::Roof::new(params)?),
+            "tile" => Kind::Tile(tile::Tile::new(params)?),
+            "systolic" => Kind::Systolic(systolic::Systolic::new(params)),
             "latency" => Kind::Latency(latency::Latency::new(params)?),
             "norm" => Kind::Norm(arch::Norm::new(params)),
             "rope" => Kind::Rope(arch::Rope::new(params)),
@@ -213,6 +220,8 @@ impl Math {
             Kind::KvCache(p) => p,
             Kind::Quant(p) => p,
             Kind::Roof(p) => p,
+            Kind::Tile(p) => p,
+            Kind::Systolic(p) => p,
             Kind::Latency(p) => p,
             Kind::Passrate(p) => p,
             Kind::Lowrank(p) => p,
@@ -253,6 +262,8 @@ impl Math {
             Kind::KvCache(p) => p,
             Kind::Quant(p) => p,
             Kind::Roof(p) => p,
+            Kind::Tile(p) => p,
+            Kind::Systolic(p) => p,
             Kind::Latency(p) => p,
             Kind::Passrate(p) => p,
             Kind::Lowrank(p) => p,

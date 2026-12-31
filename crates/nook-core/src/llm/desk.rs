@@ -1014,6 +1014,11 @@ impl Desk {
         PRESETS[self.start].config
     }
 
+    /// 「瓶頸」那張屋頂線圖畫的：M5 Max 上，畫面現在這份設定
+    pub fn roof(&self) -> (Machine, Roof) {
+        (MAC, self.good.roof(MAC))
+    }
+
     /// 給訓練用的設定，見 [`Config::export`]
     pub fn export(&self) -> String {
         self.good.export()

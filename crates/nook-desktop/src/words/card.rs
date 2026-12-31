@@ -1,5 +1,6 @@
 //! 字幕小卡：點正在播那句的字（或拖一段）就暫停、在字旁邊出意思，按一下存進單字庫，關掉接著播。
 //! 別句照舊是跳過去播；右鍵任何一句的字直接存。聽寫、填空、廣告句不出。
+//! Natasha 的回答、單字庫的例句點字也用同一張（tap.rs）。存過的字在這裡改意思、從單字庫拿掉。
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -9,7 +10,7 @@ use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Disableable, IconName, Sizable};
+use gpui_kit::component::{IconName, Sizable};
 use gpui_kit::{
     anchored, canvas, deferred, div, point, prelude::*, rgb, Anchor, AnyElement, ClickEvent,
     ClipboardItem, Context, DispatchPhase, Div, FontWeight, HighlightStyle, KeyDownEvent,
@@ -18,8 +19,8 @@ use gpui_kit::{
 use nook_core::api::ApiError;
 use nook_core::media::Cue;
 use nook_core::words::store::Look as Looked;
-use nook_core::words::text::{Known, Pick};
-use nook_core::words::{say, sound as say_link, Draft, Item, Lookup, NewLine};
+use nook_core::words::text::{Known, Pick, Spot};
+use nook_core::words::{say, sound as say_link, Draft, Item, Lookup, NewLine, Said};
 
 use super::{senses, sentence, small, toggle, Own};
 use crate::theme::{px, tx, Tokens};
@@ -51,6 +52,15 @@ pub(crate) enum Src {
         vid: String,
         cue: Cue,
         zh: Option<String>,
+    },
+    /// Natasha 的回答、單字庫的例句裡點的（tap.rs）
+    Said {
+        /// 在哪一頁點的：換頁就收掉
+        home: Section,
+        /// 那句；點到夾在中文裡的字時就是那幾個字
+        text: String,
+        spot: Spot,
+        said: Said,
     },
     /// 字表的一個字（沒有句子）
     Word,
@@ -271,7 +281,7 @@ impl Root {
         Lookup::here(text, &v.items, self.media.study.dict())
     }
 
-    fn card_open(
+    pub(super) fn card_open(
         &mut self,
         src: Src,
         pick: Option<Pick>,
@@ -279,10 +289,10 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = match (&src, &pick) {
-            (Src::Cue { cue, .. }, Some(p)) => p.text(&cue.text),
-            _ => return,
+        let (Some(line), Some(p)) = (src.text(), &pick) else {
+            return;
         };
+        let text = p.text(line);
         // 點兩下、拖回原本那個字：同一張就不重來
         let same = |c: &Card| {
             c.pick == pick
@@ -307,7 +317,9 @@ impl Root {
         let resume = self.media_loud() || self.words.card.as_ref().is_some_and(|c| c.resume);
         self.media_pause();
         self.words_want_dict(cx);
-        let q = cx.new(|cx| InputState::new(window, cx).placeholder("自己寫意思"));
+        let had = self.words_view().has(&self.look_here(&text).word).is_some();
+        let hint = if had { say::REWRITE } else { say::WRITE };
+        let q = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
         let sub = cx.subscribe_in(&q, window, |r, _, ev: &InputEvent, _, cx| match ev {
             InputEvent::PressEnter { .. } => r.card_save(cx),
             InputEvent::Change => cx.notify(),
@@ -344,11 +356,10 @@ impl Root {
             return;
         };
         c.looks = vec![here];
-        c.sel = 0;
-        c.picked.clear();
         c.look = Look::Wait;
         c.n = n;
         let src = c.src.clone();
+        self.card_choose(0);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SLOW).await;
             let _ = this.update(cx, |r, cx| {
@@ -426,31 +437,32 @@ impl Root {
         false
     }
 
-    /// 換成查到的第 `k` 種（單字 ⇄ 片語）；句子裡標的範圍跟著換
+    /// 換成查到的第 `k` 種（單字 ⇄ 片語）；句子裡標的範圍跟著換，存過的字先勾好現在用的意思
     fn card_choose(&mut self, k: usize) {
+        let v = self.words_view();
         let Some(c) = self.words.card.as_mut() else {
             return;
         };
         let Some(l) = c.looks.get(k) else { return };
-        if let (Src::Cue { cue, .. }, Some(r)) = (&c.src, l.range) {
-            if let Some(p) = Pick::at_chars(&cue.text, r) {
+        if let (Some(line), Some(r)) = (c.src.text(), l.range) {
+            if let Some(p) = Pick::at_chars(line, r) {
                 c.pick = Some(p);
             }
         }
         c.sel = k;
-        c.picked.clear();
+        c.picked = (v.has(&l.word)).map_or_else(HashSet::new, |i| i.using(&l.senses));
     }
 
     fn card_move(&mut self, f: impl FnOnce(&Pick, &str) -> Pick, cx: &mut Context<Self>) {
         let Some(c) = self.words.card.as_mut() else {
             return;
         };
-        let (Src::Cue { cue, .. }, Some(p)) = (&c.src, &c.pick) else {
+        let (Some(line), Some(p)) = (c.src.text(), &c.pick) else {
             return;
         };
-        let new = f(p, &cue.text);
+        let new = f(p, line);
         if new != *p {
-            c.text = new.text(&cue.text);
+            c.text = new.text(line);
             c.pick = Some(new);
             self.card_look(cx);
         }
@@ -480,6 +492,7 @@ impl Root {
             Some(Src::Cue { i, vid, .. }) => {
                 self.section != Section::Media || self.media_cue(*i).is_none_or(|(v, ..)| v != *vid)
             }
+            Some(Src::Said { home, .. }) => self.section != *home,
             Some(Src::Word) => self.section != Section::Media || self.player_on(),
             None => false,
         };
@@ -494,19 +507,14 @@ impl Root {
             return;
         };
         let zh = c.own.0.read(cx).value().to_string();
-        if c.saved(&v) && c.picked.is_empty() && zh.trim().is_empty() {
-            return;
-        }
         let Some(look) = c.looks.get(c.sel).cloned() else {
             return;
         };
-        let line = c.src.line(c.pick.as_ref());
-        let d = if matches!(c.look, Look::Ok) || !c.picked.is_empty() {
-            Draft::new(look, &c.picked, &zh, line)
-        } else {
-            // 還不知道原形、意思：先記下來，送之前再去查
-            let text = if c.sel == 0 { &c.text } else { &look.word };
-            Draft::unsure(&text.clone(), look, &zh, line)
+        let text = if c.sel == 0 { &c.text } else { &look.word }.clone();
+        let (line, sure) = (c.src.line(c.pick.as_ref()), matches!(c.look, Look::Ok));
+        let mine = v.has(&look.word);
+        let Some(d) = Draft::card(look, mine, &c.picked, &zh, line, sure, &text) else {
+            return;
         };
         self.card_close(cx);
         self.words_put(d, cx);
@@ -529,11 +537,7 @@ impl Root {
         };
         self.words.stop_at = None;
         self.media_pause();
-        let line = match &c.src {
-            Src::Cue { cue, .. } => Some(&*cue.text),
-            Src::Word => None,
-        };
-        let ask = say::ask(&c.text, line);
+        let ask = say::ask(&c.text, c.src.line_text());
         self.natasha_ask(ask, cx);
     }
 
@@ -757,13 +761,31 @@ impl Root {
                 .children(self.card_near(c, t, cx))
                 .children(kinds)
                 .children(miss)
+                .children(item.and_then(|i| i.now(&l.senses)).map(|s| small(s, t)))
                 .child(list.mx(px(-8.)))
                 .child(Input::new(&c.own.0).small().cleanable(true))
                 .children(item.map(|i| self.card_more(c, i, t, cx))),
         );
         let has = c.saved(&v);
-        let mean = !c.picked.is_empty() || !c.own.0.read(cx).value().trim().is_empty();
-        let had = item.map(|i| small(i.had(), t));
+        let own = c.own.0.read(cx).value();
+        let mean = item.map_or(!c.picked.is_empty() || !own.trim().is_empty(), |i| {
+            i.changed(&l.senses, &c.picked, &own)
+        });
+        let had = item.map(|i| {
+            let id = i.id;
+            (div().flex().items_center().gap(px(8.)))
+                .child(small(i.had(), t).flex_1().min_w_0())
+                .child(
+                    Button::new("card-take")
+                        .ghost()
+                        .xsmall()
+                        .label(say::TAKE)
+                        .on_click(cx.listener(move |r, _, _, cx| {
+                            r.card_close(cx);
+                            r.words_take(id, cx);
+                        })),
+                )
+        });
         let label = say::save_label(item.is_some(), has, mean);
         let cue = matches!(c.src, Src::Cue { .. });
         let foot = div()
@@ -771,15 +793,14 @@ impl Root {
             .flex_wrap()
             .items_center()
             .gap(px(8.))
-            .child(
+            .children(label.map(|label| {
                 Button::new("card-save")
                     .primary()
                     .small()
                     .label(label)
-                    .disabled(has && !mean)
                     .tooltip("S 或 Enter")
-                    .on_click(cx.listener(|r, _, _, cx| r.card_save(cx))),
-            )
+                    .on_click(cx.listener(|r, _, _, cx| r.card_save(cx)))
+            }))
             .when(cue, |d| {
                 d.child(
                     Button::new("card-replay")
@@ -817,11 +838,8 @@ impl Root {
 
     /// 存過的字：圖和別的句子（正在看的那句不再列）
     fn card_more(&self, c: &Card, i: &Item, t: &Tokens, cx: &mut Context<Self>) -> Div {
-        let at = match &c.src {
-            Src::Cue { vid, cue, .. } => Some((&**vid, cue.start_ms)),
-            Src::Word => None,
-        };
-        let lines = i.others(at).into_iter().map(|l| {
+        let at = c.src.line(c.pick.as_ref());
+        let lines = i.others(at.as_ref()).into_iter().map(|l| {
             (div().flex().flex_col().gap(px(2.)))
                 .child(
                     (div().text_size(tx(14.)).line_height(tx(21.))).child(sentence(
@@ -841,9 +859,7 @@ impl Root {
 
     /// 選的字和旁邊幾個：點旁邊的連成片語
     fn card_near(&self, c: &Card, t: &Tokens, cx: &mut Context<Self>) -> Option<Div> {
-        let (Src::Cue { cue, .. }, Some(p)) = (&c.src, &c.pick) else {
-            return None;
-        };
+        let (line, p) = (c.src.text()?, c.pick.as_ref()?);
         let all: Vec<(Range<usize>, bool)> = p.words().collect();
         let (a, b) = (
             all.iter().position(|w| w.1)?,
@@ -867,7 +883,7 @@ impl Root {
                 .on_click(cx.listener(move |r, _, _, cx| {
                     r.card_move(|p, text| p.tap(text, k), cx);
                 }))
-                .child(cue.text[r].to_owned())
+                .child(line[r].to_owned())
         });
         let n = p.words().count();
         Some(
@@ -890,12 +906,26 @@ impl Root {
 
 impl Src {
     fn line(&self, pick: Option<&Pick>) -> Option<NewLine> {
-        match (self, pick) {
-            (Src::Cue { vid, cue, zh, .. }, Some(p)) => {
-                Some(NewLine::cue(vid, cue, zh.as_deref(), p))
-            }
-            _ => None,
+        match (self, pick?) {
+            (Src::Cue { vid, cue, zh, .. }, p) => Some(NewLine::cue(vid, cue, zh.as_deref(), p)),
+            (Src::Said { spot, said, .. }, p) => NewLine::said(said, spot, p),
+            (Src::Word, _) => None,
         }
+    }
+
+    /// 選字用的那段；字表來的沒有
+    fn text(&self) -> Option<&str> {
+        match self {
+            Src::Cue { cue, .. } => Some(&cue.text),
+            Src::Said { text, .. } => Some(text),
+            Src::Word => None,
+        }
+    }
+
+    /// 完整的一句（查字、問 Natasha 時一起給）
+    fn line_text(&self) -> Option<&str> {
+        self.text()
+            .filter(|_| !matches!(self, Src::Said { spot, .. } if !spot.whole))
     }
 }
 
@@ -907,11 +937,9 @@ impl Card {
 
     /// 這個字連這一句都存過了
     fn saved(&self, v: &super::View) -> bool {
-        let at = match &self.src {
-            Src::Cue { vid, cue, .. } => Some((&**vid, cue.start_ms)),
-            Src::Word => None,
-        };
-        (self.looks.get(self.sel).and_then(|l| v.has(&l.word))).is_some_and(|i| i.has_line(at))
+        let at = self.src.line(self.pick.as_ref());
+        (self.looks.get(self.sel).and_then(|l| v.has(&l.word)))
+            .is_some_and(|i| i.has_line(at.as_ref()))
     }
 }
 
@@ -920,13 +948,12 @@ fn look(api: &nook_core::api::Client, text: &str, src: &Src) -> Result<Looked, A
     let Some(w) = super::book() else {
         return Err(ApiError::Network("這台存不了東西".into()));
     };
-    match src {
-        Src::Cue { vid, cue, .. } => {
-            let at = Some((vid.as_str(), cue.start_ms.max(0)));
-            w.look(api, text, Some(&cue.text), at)
-        }
-        Src::Word => w.look(api, text, None, None),
-    }
+    let at = match src {
+        Src::Cue { vid, cue, .. } => Some((vid.as_str(), cue.start_ms)),
+        Src::Said { said, .. } => said.video_id.as_deref().zip(said.at.map(|a| a.0)),
+        Src::Word => None,
+    };
+    w.look(api, text, src.line_text(), at.map(|(v, ms)| (v, ms.max(0))))
 }
 
 #[cfg(test)]

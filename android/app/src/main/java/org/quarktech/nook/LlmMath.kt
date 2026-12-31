@@ -19,6 +19,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
+/** 小工具圖的顏色：底、字、淡字、線、強調、紅、藍 */
+internal fun palette(act: NookActivity) = intArrayOf(act.tone("card"), act.col(R.color.fg), act.col(R.color.muted), act.col(R.color.line), act.col(R.color.accent), act.col(R.color.bad), act.col(R.color.blue))
+
 /**
  * 數學課的互動（#1210，同電腦版 llm/math.rs）：先猜一句，每一段一張圖、幾支旋鈕、幾行數字，最下面是式子。
  * 圖、算式、字都在 Rust（nook-jni llm_math.rs），這裡只畫旋鈕、把手指交過去。撥的時候只換這塊，不重排整頁。
@@ -200,7 +203,7 @@ internal class LlmMath(private val act: NookActivity) {
             busy = true; more = false
             val d = act.resources.displayMetrics.density.toDouble()
             val (w, mine) = width / d to key
-            val colors = intArrayOf(act.tone("card"), col(R.color.fg), col(R.color.muted), col(R.color.line), col(R.color.accent), col(R.color.bad), col(R.color.blue))
+            val colors = palette(act)
             draw.execute {
                 val b = NativeNook.mathPng(at, w, d, colors)?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
                 act.ui.post {

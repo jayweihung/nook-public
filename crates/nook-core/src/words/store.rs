@@ -49,10 +49,18 @@ enum Op {
         sense_ids: Option<Vec<String>>,
         /// 點的當時那幾個意思的字：之後編號對不到也有字可以放
         #[serde(default)]
-        said: Option<super::Said>,
+        said: Option<super::Meant>,
     },
     Delete {
         id: i64,
+        /// 復原用的；舊版 App 排的沒有
+        #[serde(default)]
+        client_id: Option<String>,
+    },
+    /// 復原剛才那次刪：整張放回來
+    Restore {
+        client_id: String,
+        item: Box<Item>,
     },
     Grade {
         key: String,
@@ -88,6 +96,18 @@ struct Did {
     /// 新的一張（不是的話只加了一句）
     added: bool,
     line: Option<(Option<String>, Option<i64>)>,
+    /// 沒有時間的句子（她說的）用字認
+    #[serde(default)]
+    text: String,
+}
+
+/// 拿掉的那張，復原時放回去
+#[derive(Clone)]
+enum Taken {
+    /// 後端有的
+    Item(Box<Item>),
+    /// 還沒送到後端的：那幾件原本排著的事
+    Ops(Vec<Op>),
 }
 
 /// 今天複習到哪
@@ -149,6 +169,10 @@ struct Inner {
     known: bool,
     /// 送出去的存：復原時要知道後端給了哪張
     sent: HashMap<String, Did>,
+    /// 剛拿掉的（復原用的編號）；App 重開就不能復原了
+    taken: HashMap<String, Taken>,
+    /// 後端說放回去了的：下次拿到清單要真的看得到
+    back: Vec<(i64, String)>,
     /// 先給的編號 → 後端的（畫面手上可能還拿著舊的）
     real: HashMap<i64, i64>,
     view: Arc<View>,
@@ -343,17 +367,24 @@ impl Words {
     /// 存一個字。登出了是 None
     pub fn save(&self, api: &Client, draft: Draft) -> Option<Stored> {
         self.change(api, |i| {
+            let mut draft = draft;
             let did = i.did(&draft);
-            if !did.added && did.line.is_none() {
-                // 句子存過了，這次是換意思
-                let b = draft.body;
-                if b.zh.is_some() || !b.sense_ids.is_empty() {
-                    i.push(Op::Edit {
+            // 存過的字換意思：用改的（整組換掉）。跟著那句存的話，後端只會把意思加上去
+            let mean = (!did.added)
+                .then(|| {
+                    let ids = std::mem::take(&mut draft.body.sense_ids);
+                    let zh = draft.body.zh.take();
+                    (zh.is_some() || !ids.is_empty()).then(|| Op::Edit {
                         id: did.id,
-                        zh: b.zh,
-                        said: super::said(&draft.look.senses, &b.sense_ids),
-                        sense_ids: Some(b.sense_ids),
-                    });
+                        zh,
+                        said: super::said(&draft.look.senses, &ids),
+                        sense_ids: Some(ids),
+                    })
+                })
+                .flatten();
+            if !did.added && did.line.is_none() {
+                if let Some(op) = mean {
+                    i.push(op);
                     i.refresh_card(did.id);
                 }
                 return Stored::Same;
@@ -365,6 +396,10 @@ impl Words {
                 temp,
             });
             i.sent.insert(id.clone(), did.clone());
+            if let Some(op) = mean {
+                i.push(op);
+                i.refresh_card(did.id);
+            }
             match did.added {
                 true => Stored::Added(id),
                 false => Stored::Line(id),
@@ -372,22 +407,28 @@ impl Words {
         })
     }
 
-    /// 復原剛才那次存
-    pub fn unsave(&self, api: &Client, client_id: &str) {
+    /// 復原剛才那次存，或剛才那次拿掉（回 true）
+    pub fn unsave(&self, api: &Client, client_id: &str) -> bool {
         self.change(api, |i| {
+            if let Some(t) = i.taken.remove(client_id) {
+                i.restore(client_id, t);
+                return true;
+            }
             let mine = |q: &Queued| matches!(&q.op, Op::Save { draft, .. } if draft.body.client_id == client_id);
             if let Some(at) = i.state.ops.iter().position(|q| mine(q) && !q.tried) {
                 if let Op::Save { temp, .. } = i.state.ops.remove(at).op {
                     i.alone(temp);
                 }
-                return;
+                return false;
             }
             let did = i.sent.get(client_id).cloned().unwrap_or_default();
             i.push(Op::Unsave {
                 client_id: client_id.into(),
                 did,
             });
-        });
+            false
+        })
+        .unwrap_or(false)
     }
 
     /// 自己寫意思；空的＝拿掉自己寫的
@@ -419,17 +460,28 @@ impl Words {
         });
     }
 
-    /// 整張刪掉
-    pub fn delete(&self, api: &Client, id: i64) {
+    /// 整張拿掉。回那張、和復原用的編號（給 [`Words::unsave`]）
+    pub fn take(&self, api: &Client, id: i64) -> Option<(Item, String)> {
         self.change(api, |i| {
-            let Some(id) = i.view.item(id).map(|x| x.id) else {
-                return;
-            };
+            let item = i.view.item(id)?.clone();
+            let id = item.id;
+            let undo = new_client_id();
             if id > 0 {
-                i.push(Op::Delete { id });
+                i.push(Op::Delete {
+                    id,
+                    client_id: Some(undo.clone()),
+                });
+                i.taken
+                    .insert(undo.clone(), Taken::Item(Box::new(item.clone())));
                 i.drop_card(&format!("word:{id}"));
-                return;
+                return Some((item, undo));
             }
+            let ops = (i.state.ops.iter()).filter(|q| match &q.op {
+                Op::Edit { id: x, .. } | Op::Save { temp: x, .. } => *x == id,
+                _ => false,
+            });
+            let ops = ops.map(|q| q.op.clone()).collect();
+            i.taken.insert(undo.clone(), Taken::Ops(ops));
             // 後端還沒收到的：沒送過的直接拿掉；送過的收回那次存（那個字別台可能早就有了，不能整張刪）
             let mut back = Vec::new();
             i.state.ops.retain(|q| match &q.op {
@@ -447,11 +499,12 @@ impl Words {
                 let did = i.sent.get(&client_id).cloned().unwrap_or(Did {
                     id,
                     added: true,
-                    line: None,
+                    ..Did::default()
                 });
                 i.push(Op::Unsave { client_id, did });
             }
-        });
+            Some((item, undo))
+        })?
     }
 
     /// 不再出／再放回來（單字庫頁按的；複習時用 [`Words::grade`]）
@@ -656,6 +709,14 @@ impl Words {
                 self.change(api, |i| {
                     i.known = true;
                     l.today = i.today(l.today);
+                    for (id, word) in std::mem::take(&mut i.back) {
+                        // 之後又拿掉的不算
+                        let gone = |o: &Queued| matches!(o.op, Op::Delete { id: x, .. } if x == id);
+                        if !l.items.iter().any(|x| x.id == id) && !i.state.ops.iter().any(gone) {
+                            r.dropped
+                                .push(format!("「{word}」沒放回來，要的話再存一次"));
+                        }
+                    }
                     for x in l.items.iter_mut().filter(|x| x.zh.is_empty()) {
                         x.keep(i.list.items.iter().find(|o| o.id == x.id));
                     }
@@ -778,7 +839,7 @@ impl Words {
         };
         let ask = draft.ask.as_ref()?;
         let line = draft.body.line.as_ref();
-        let at = line.map(|l| (&*l.video_id, l.start_ms));
+        let at = line.and_then(|l| Some((l.video_id.as_deref()?, l.start_ms?)));
         let got = self.look(api, &ask.text, line.map(|l| &*l.text), at);
         let set = |f: &dyn Fn(&mut Unsure)| {
             self.quiet(api, |i| {
@@ -827,9 +888,10 @@ impl Synced {
 /// 這件事是哪個字的（複習卡的鍵）：同一個字的要照順序
 fn lane(op: &Op) -> String {
     match op {
-        Op::Save { temp: id, .. } | Op::Edit { id, .. } | Op::Delete { id } => {
+        Op::Save { temp: id, .. } | Op::Edit { id, .. } | Op::Delete { id, .. } => {
             format!("word:{id}")
         }
+        Op::Restore { item, .. } => format!("word:{}", item.id),
         Op::Unsave { did, .. } => format!("word:{}", did.id),
         Op::Grade { key, .. } | Op::Undo { key, .. } | Op::Unretire { key, .. } => key.clone(),
     }
@@ -873,7 +935,7 @@ fn send(api: &Client, op: &Op) -> Result<Got, ApiError> {
             let (new, i) = api.word_save(&draft.body)?;
             Got::Saved(new, i.map(Box::new))
         }
-        Op::Unsave { client_id, .. } => {
+        Op::Unsave { client_id, .. } | Op::Restore { client_id, .. } => {
             api.word_unsave(client_id)?;
             Got::None
         }
@@ -882,11 +944,12 @@ fn send(api: &Client, op: &Op) -> Result<Got, ApiError> {
         } => {
             let body = match (zh, sense_ids) {
                 (Some(z), _) => serde_json::json!({ "zh": z }),
-                (_, s) => serde_json::json!({ "sense_ids": s }),
+                // 自己寫過的要一起清掉，不然後端還是用寫的那個
+                (_, s) => serde_json::json!({ "sense_ids": s, "zh": "" }),
             };
             item(api.word_edit(*id, &body)?)
         }
-        Op::Delete { id } => match api.word_delete(*id) {
+        Op::Delete { id, client_id } => match api.word_delete(*id, client_id.as_deref()) {
             Err(e) if e.gone() && !matches!(e, ApiError::Http(403)) => Got::None,
             r => {
                 r?;
@@ -932,6 +995,7 @@ fn sorry(op: &Op, e: &ApiError) -> String {
     match (op, code) {
         (Op::Undo { .. }, 409) => "這張後來又複習過，不能復原".into(),
         (Op::Save { draft, .. }, _) => format!("「{}」沒存成：{e}", draft.body.word),
+        (Op::Restore { item, .. }, _) => format!("「{}」沒放回來：{e}", item.word),
         (_, 404) => "這張已經刪掉了".into(),
         _ => format!("單字有一筆沒存成：{e}"),
     }
@@ -981,23 +1045,53 @@ impl Inner {
         });
     }
 
+    /// 拿掉的放回來
+    fn restore(&mut self, client_id: &str, t: Taken) {
+        match t {
+            Taken::Item(item) => {
+                let mine = |q: &Queued| matches!(&q.op, Op::Delete { client_id: Some(c), .. } if c == client_id);
+                match (self.state.ops.iter()).position(|q| mine(q) && !q.tried) {
+                    Some(at) => {
+                        self.state.ops.remove(at);
+                    }
+                    None => self.push(Op::Restore {
+                        client_id: client_id.into(),
+                        item,
+                    }),
+                }
+            }
+            // 收回過的編號後端不再收：換新的再存一次
+            Taken::Ops(ops) => {
+                for mut op in ops {
+                    if let Op::Save { draft, .. } = &mut op {
+                        draft.body.client_id = new_client_id();
+                    }
+                    self.push(op);
+                }
+            }
+        }
+    }
+
     /// 這次存會在（疊好的）清單上做什麼
     fn did(&mut self, d: &Draft) -> Did {
-        let line = d.line().map(|l| (l.video_id, l.start_ms));
-        match self.view.has(&d.body.word) {
+        let line = d.body.line.as_ref();
+        let mut did = match self.view.has(&d.body.word) {
             None => Did {
                 id: -(self.state.seq as i64) - 1,
                 added: true,
-                line,
+                ..Did::default()
             },
             Some(i) => Did {
                 id: i.id,
-                added: false,
-                line: line.filter(|(v, s)| {
-                    !(i.lines.iter()).any(|l| (&l.video_id, &l.start_ms) == (v, s))
-                }),
+                ..Did::default()
             },
+        };
+        let item = self.view.has(&d.body.word);
+        if let Some(l) = line.filter(|l| !item.is_some_and(|i| i.has_line(Some(l)))) {
+            did.line = Some((l.video_id.clone(), l.start_ms));
+            did.text.clone_from(&l.text);
         }
+        did
     }
 
     /// 第 `n` 件處理完了
@@ -1028,7 +1122,11 @@ impl Inner {
             }
             (Op::Edit { .. }, Got::Item(i)) => self.put(*i),
             (Op::Unsave { did, .. }, _) => unsave(&mut self.list.items, &did),
-            (Op::Delete { id }, _) => self.list.items.retain(|i| i.id != id),
+            (Op::Delete { id, .. }, _) => self.list.items.retain(|i| i.id != id),
+            (Op::Restore { item, .. }, _) => {
+                self.back.push((item.id, item.word.clone()));
+                back(&mut self.list.items, *item);
+            }
             (
                 Op::Grade {
                     key,
@@ -1102,7 +1200,7 @@ impl Inner {
         }
         for q in &mut self.state.ops {
             match &mut q.op {
-                Op::Edit { id, .. } | Op::Delete { id } | Op::Save { temp: id, .. }
+                Op::Edit { id, .. } | Op::Delete { id, .. } | Op::Save { temp: id, .. }
                     if *id == temp =>
                 {
                     *id = to
@@ -1313,7 +1411,8 @@ fn overlay(items: &mut Vec<Item>, op: &Op) {
                 said.as_ref(),
             );
         }
-        Op::Delete { id } => items.retain(|i| i.id != *id),
+        Op::Delete { id, .. } => items.retain(|i| i.id != *id),
+        Op::Restore { item, .. } => back(items, (**item).clone()),
         Op::Grade { key, grade, .. } if grade == Grade::Retire.wire() => {
             if let Some(i) = items.iter_mut().find(|i| i.key == *key) {
                 i.state = "retired".into();
@@ -1329,14 +1428,23 @@ fn overlay(items: &mut Vec<Item>, op: &Op) {
 }
 
 fn has(i: &Item, l: &Line) -> bool {
-    (i.lines.iter()).any(|x| (&x.video_id, x.start_ms) == (&l.video_id, l.start_ms))
+    (i.lines.iter()).any(|x| x.same(&l.video_id, l.start_ms, &l.text))
+}
+
+/// 拿掉的放回來：照存的先後排
+fn back(items: &mut Vec<Item>, item: Item) {
+    if items.iter().any(|i| i.id == item.id) {
+        return;
+    }
+    let at = items.iter().position(|i| i.saved_at < item.saved_at);
+    items.insert(at.unwrap_or(items.len()), item);
 }
 
 fn unsave(items: &mut Vec<Item>, d: &Did) {
     if d.added {
         items.retain(|i| i.id != d.id);
     } else if let (Some(i), Some((v, s))) = (items.iter_mut().find(|i| i.id == d.id), &d.line) {
-        i.lines.retain(|l| (&l.video_id, &l.start_ms) != (v, s));
+        i.lines.retain(|l| !l.same(v, *s, &d.text));
     }
 }
 

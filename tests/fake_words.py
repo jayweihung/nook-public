@@ -118,6 +118,7 @@ class Words:
         self.items, self.next = [], 57
         self.saves, self.cancelled = {}, set()
         self.grades, self.undone = {}, set()
+        self.taken = {}  # 拿掉的整張卡：client_id → (排第幾, 那張)
         self.reviewed = 0
         if MODE in ("some", "many"):
             self.seed()
@@ -176,6 +177,14 @@ class Words:
             i["zh"], i["zh_from"], i["zh_picked"] = "", None, False
 
     def add_line(self, i, l):
+        if l["kind"] != "media":
+            # Natasha 講的、單字庫例句裡的：沒有時間，同一句話不存兩次
+            if any(x["text"] == l["text"] for x in i["lines"]):
+                return False
+            i["lines"].append({"id": 300 + sum(len(x["lines"]) for x in self.items), "kind": l["kind"], "video_id": l.get("video_id"),
+                               "title": None, "start_ms": None, "end_ms": None, "text": l["text"], "zh": l.get("zh"),
+                               "range": l.get("range"), "audio_url": None})
+            return True
         for x in i["lines"]:
             if (x["video_id"], x["start_ms"]) == (l["video_id"], l["start_ms"]):
                 return False
@@ -250,8 +259,14 @@ class Words:
         if len(b.get("zh") or "") > 200:
             raise Bad(422, "zh 太長")
         l = b.get("line")
-        if l and (len(l.get("text") or "") > 500 or not 0 <= l["end_ms"] - l["start_ms"] <= 20000):
+        if l and len(l.get("text") or "") > 500:
             raise Bad(422, "line 太長")
+        if l and l.get("zh") == "":
+            raise Bad(422, "line.zh 是空的")
+        if l and l["kind"] == "media" and not 0 <= l["end_ms"] - l["start_ms"] <= 20000:
+            raise Bad(422, "line 太長")
+        if l and l["kind"] != "media" and (l["kind"] not in ("natasha", "note") or "start_ms" in l or "end_ms" in l):
+            raise Bad(422, "這種 line 不收 start_ms、end_ms")
         if cid in self.cancelled:
             return {"result": "cancelled", "item": None}
         if cid in self.saves:
@@ -267,10 +282,16 @@ class Words:
         line = bool(l) and self.add_line(i, l)
         if line and r == "same":
             r = "line_added"
-        self.saves[cid] = (r, i["id"], (l["video_id"], l["start_ms"]) if line else None)
+        self.saves[cid] = (r, i["id"], i["lines"][-1]["id"] if line else None)
         return {"result": r, "item": self.show(i)}
 
     def unsave(self, cid):
+        if cid in self.taken:
+            at, i = self.taken.pop(cid)
+            if not any(x["word"].lower() == i["word"].lower() for x in self.items):
+                self.items.insert(at, i)
+            self.cancelled.add(cid)
+            return {}
         if cid not in self.saves:
             self.cancelled.add(cid)
             return {}
@@ -280,7 +301,7 @@ class Words:
         elif r == "line_added":
             for i in self.items:
                 if i["id"] == n:
-                    i["lines"] = [l for l in i["lines"] if (l["video_id"], l["start_ms"]) != line]
+                    i["lines"] = [l for l in i["lines"] if l["id"] != line]
         return {}
 
     def edit(self, n, b):
@@ -290,8 +311,13 @@ class Words:
         self.mean(i, b.get("zh"), b.get("sense_ids"))
         return self.show(i)
 
-    def delete(self, n):
-        self.items = [i for i in self.items if i["id"] != n]
+    def delete(self, n, cid):
+        at = next((k for k, i in enumerate(self.items) if i["id"] == n), None)
+        # 先收到「復原」才收到「拿掉」：不拿
+        if at is not None and not (cid and cid in self.cancelled):
+            i = self.items.pop(at)
+            if cid:
+                self.taken[cid] = (at, i)
         return {}
 
     # ---- 複習 ----
@@ -421,7 +447,7 @@ class Words:
             if method == "PATCH":
                 return self.edit(n, body)
             if method == "DELETE":
-                return self.delete(n)
+                return self.delete(n, one("client_id"))
         if path == "/knowledge/coach/lesson_page":
             return LESSON if one("video_id") == "v1" else {"path": None}
         if path == "/knowledge/wiki/review":

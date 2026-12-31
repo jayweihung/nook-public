@@ -165,11 +165,13 @@ fn alt(tex: &str) -> String {
     escape_text(&s).replace('$', "\\$")
 }
 
-/// 把 [`Maths::replace`] 放的 `![原文](nook-math:N)` 換成 `with(原文)`；原文還是 markdown 跳脫過的樣子
+/// 把 [`Maths::replace`] 放的 `![原文](nook-math:N)` 換成 `with(原文)`；原文還是 markdown 跳脫過的樣子。
+/// 拿內文當字用的都從這裡過，粗體旁邊隔開用的看不見的字也在這裡拿掉
 pub fn each_alt(md: &str, with: impl Fn(&str) -> String) -> String {
+    let md = &md.replace(crate::bold::GAP, "");
     let mark = format!("]({MATH_URL}");
     let mut out = String::with_capacity(md.len());
-    let mut rest = md;
+    let mut rest = md.as_str();
     while let Some(j) = rest.find(&mark) {
         let end = rest[j..].find(')').map(|k| j + k + 1);
         // 原文裡的 [ 都跳脫過，往前第一個 `![` 就是開頭

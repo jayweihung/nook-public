@@ -1,18 +1,16 @@
-//! 選好一段字放開後，旁邊跳出的小鈕：請 Natasha 講解（也可以按 E）。講完直接開口問就好。
-//! Wiki 內文、她的回答、聽力教材的文法說明用（按下時叫 [`Root::ask_pick_down`]）；閱讀器裡的書自己有一排。
+//! 選好一段字放開後，旁邊跳出的小鈕：請 Natasha 講解（也可以按 E）、複製。講完直接開口問就好。
+//! Wiki 內文、她的回答、聽力教材的文法說明、單字庫用（按下時叫 [`Root::ask_pick_down`]）；閱讀器裡的書自己有一排。
 
 use gpui_kit::base::{ElementExt as _, TextSelection};
 use gpui_kit::component::{button::*, Sizable as _};
 use gpui_kit::{
-    anchored, canvas, deferred, div, point, prelude::*, rgb, Context, DispatchPhase, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Window,
+    anchored, canvas, deferred, div, point, prelude::*, rgb, ClipboardItem, Context, DispatchPhase,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Window,
 };
 
 use crate::theme::{px, Tokens};
+use crate::words::tap::Tap;
 use crate::Root;
-
-/// 帶進一句話裡的字最多幾個：她的回答本來就在對話串裡，不用整段再送一次
-const QUOTE_MAX: usize = 300;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum From {
@@ -27,15 +25,6 @@ pub(crate) struct AskPick {
     /// 按下、放開滑鼠的地方（視窗座標）
     at: Point<Pixels>,
     from: From,
-}
-
-/// 引用的那段：併成一行、太長的截掉
-fn quote(text: &str) -> String {
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match line.char_indices().nth(QUOTE_MAX) {
-        Some((i, _)) => format!("「{}…」", &line[..i]),
-        None => format!("「{line}」"),
-    }
 }
 
 impl Root {
@@ -53,29 +42,54 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let tap = self.words.tap.take();
         let Some(down) = self.ask_down.take() else {
             return;
         };
+        // 點在能點的英文字上（她的回答、單字庫）
+        let tap = tap.filter(|t| t.at == down.at);
         let at = e.position;
         let dragged = (at - down.at).magnitude() > 3.;
         if !(dragged || e.click_count > 1) {
+            if let Some(tap) = tap {
+                self.tap_up(tap, None, window, cx);
+            }
             return;
         }
-        // 點兩下選的字，畫過一次才算得出來
-        cx.on_next_frame(window, move |r, window, cx| {
-            if TextSelection::selected_text(window, cx).trim().is_empty() {
-                return;
-            }
-            // 字幕的一句裡：出單字小卡，「講解」在卡上
-            let cue = down.from == From::Talk && r.section == crate::Section::Media;
-            if cue && r.card_drag(down.at, at, window, cx) {
-                return;
-            }
-            if r.natasha_api().is_some() {
-                r.ask_pick = Some(AskPick { at, ..down });
-                cx.notify();
-            }
+        // 選的字畫過一次才算得出來（沒畫過拿到的是整句）。on_next_frame 是畫之前叫的，所以等兩次
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |r, window, cx| {
+                r.ask_picked(down, tap, at, window, cx);
+            });
         });
+    }
+
+    /// 選好了一段字：一個字、一個片語出單字小卡，其他出「講解、複製」
+    fn ask_picked(
+        &mut self,
+        down: AskPick,
+        tap: Option<Tap>,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = TextSelection::selected_text(window, cx);
+        if text.trim().is_empty() {
+            return;
+        }
+        // 「講解」在卡上
+        if tap.is_some_and(|tap| self.tap_up(tap, Some(&text), window, cx)) {
+            return;
+        }
+        // 字幕的一句裡
+        let cue = down.from == From::Talk && self.section == crate::Section::Media;
+        if cue && self.card_drag(down.at, at, window, cx) {
+            return;
+        }
+        if self.natasha_api().is_some() {
+            self.ask_pick = Some(AskPick { at, ..down });
+            cx.notify();
+        }
     }
 
     fn ask_pick_close(&mut self, cx: &mut Context<Self>) {
@@ -110,7 +124,7 @@ impl Root {
         }
         match from {
             From::Wiki => self.natasha_explain_wiki(text, cx),
-            From::Talk => self.natasha_ask(format!("講解這段：{}", quote(&text)), cx),
+            From::Talk => self.natasha_ask(nook_core::words::say::explain(&text), cx),
         }
     }
 
@@ -140,6 +154,17 @@ impl Root {
                     .child(crate::ui::key("E", t))
                     .on_click(cx.listener(|r, _, window, cx| r.ask_pick_go(window, cx))),
             )
+            .child(
+                Button::new("ask-pick-copy")
+                    .ghost()
+                    .small()
+                    .label("複製")
+                    .on_click(cx.listener(|r, _, window, cx| {
+                        let text = TextSelection::selected_text(window, cx);
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        r.ask_pick_close(cx);
+                    })),
+            )
             // 捲動了字就不在這裡了
             .child(
                 canvas(
@@ -163,17 +188,5 @@ impl Root {
                 .snap_to_window_with_margin(px(8.))
                 .child(bar),
         ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quotes_one_line_and_cuts_long_text() {
-        assert_eq!(quote(" 折現率\n 變高 "), "「折現率 變高」");
-        let long = quote(&"字".repeat(QUOTE_MAX + 5));
-        assert_eq!(long, format!("「{}…」", "字".repeat(QUOTE_MAX)));
     }
 }

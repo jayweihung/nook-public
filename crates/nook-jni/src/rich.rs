@@ -81,6 +81,8 @@ struct Doc<'a> {
 /// `[{"text","spans":[[a,b,"b"|"i"|"s"|"c"|"q"|"h1"…"h6"|"a"(,網址)]]} | {"code"} | {"table":[[{"text","spans"}]]}]`，表格第一列是欄名。
 /// `said`：正在念的那句（`md` 的 byte 範圍），另外標成 "said"；沒有給空的範圍
 pub fn blocks(md: &str, said: std::ops::Range<usize>, sources: &[Source]) -> Value {
+    let (md, said) = nook_core::bold::bold_said(md, said);
+    let md = md.as_str();
     let mut d = Doc {
         md,
         said,

@@ -5,7 +5,7 @@ use super::*;
 use crate::api::tests::{client, reply};
 use crate::api::Token;
 use crate::cache::BookCache;
-use crate::words::{Lookup, NewLine};
+use crate::words::{say, Lookup, NewLine};
 
 type Step = (Vec<u8>, Box<dyn FnOnce() + Send>);
 
@@ -92,9 +92,9 @@ fn draft(word: &str, start: i64) -> Draft {
     };
     let line = NewLine {
         kind: "media".into(),
-        video_id: "v1".into(),
-        start_ms: start,
-        end_ms: start + 900,
+        video_id: Some("v1".into()),
+        start_ms: Some(start),
+        end_ms: Some(start + 900),
         text: format!("a {word}."),
         zh: None,
         surface: word.into(),
@@ -414,7 +414,7 @@ fn 編號換了兩次_拿最早的還是同一張() {
     assert_eq!(w.view().item(first).map(|i| i.id), Some(7));
     w.write_zh(&api, first, "我寫的");
     assert_eq!(w.push(&api).left, 0);
-    w.delete(&api, first);
+    w.take(&api, first);
     assert_eq!(w.push(&api).left, 0);
     assert!(names(&c).is_empty());
     let q = h.join().unwrap();
@@ -443,7 +443,7 @@ fn 刪掉的_後端也說沒有就算刪了_改的那張不在就從清單拿掉
     let w = c.words();
     w.bind(&api);
     w.sync(&api);
-    w.delete(&api, 1);
+    w.take(&api, 1);
     assert_eq!(names(&c), ["b", "c"]);
     w.pick(&api, 2, vec!["s1".into()]);
     let r = w.push(&api);
@@ -747,6 +747,150 @@ fn 隔天的牌換新的_舊的後端給的書的章不收() {
     let s = session(&c);
     assert_eq!((s.cards[0].zh(), s.cards[0].can_retire()), ("習慣", false));
     assert!(h.join().unwrap()[0].contains("more=10"));
+}
+
+#[test]
+fn 拿掉再復原_沒送的不送_送過的叫後端放回來_句子進度都在() {
+    let c = cache("take");
+    let full = |id, word| {
+        let more = r#","state":"learning","due":"2027-01-09","saved_at":"2026-12-0","interval_days":5,
+            "lines":[{"id":1,"kind":"media","video_id":"v1","start_ms":1,"text":"a"},{"id":2,"kind":"media","video_id":"v2","start_ms":2,"text":"b"}]"#;
+        item(id, word, more)
+    };
+    let (base, h) = serve(vec![
+        list(&[full(1, "a"), full(2, "b"), full(3, "c")]),
+        ok("{}"),
+        ok("{}"),
+        list(&[full(1, "a"), full(3, "c")]),
+    ]);
+    let api = client(&base);
+    let w = c.words();
+    w.bind(&api);
+    w.sync(&api);
+    let was = w.view().items.clone();
+    // 還沒送就復原：什麼都不用送
+    let (i, undo) = w.take(&api, 2).unwrap();
+    assert_eq!(say::taken(&i), "b 和它的 2 句從單字庫拿掉了");
+    assert_eq!(names(&c), ["a", "c"]);
+    assert!(w.unsave(&api, &undo));
+    assert_eq!((&w.view().items, w.view().waiting), (&was, 0));
+    // 送過了才復原：馬上看得到，叫後端用同一個編號放回來
+    let (_, undo) = w.take(&api, 2).unwrap();
+    assert_eq!(w.push(&api).left, 0);
+    assert_eq!(names(&c), ["a", "c"]);
+    assert!(w.unsave(&api, &undo));
+    let sort = |mut v: Vec<Item>| {
+        v.sort_by_key(|i| i.id);
+        v
+    };
+    assert_eq!(sort(w.view().items.clone()), was);
+    let r = w.push(&api);
+    assert!(r.moved && r.left == 0, "要再拿一次清單");
+    assert_eq!(sort(w.view().items.clone()), was);
+    // 同一個復原只能按一次
+    assert!(!w.unsave(&offline(), &undo));
+    // 後端說放回去了、清單裡卻沒有：要講，不能裝沒事
+    let r = w.sync(&api);
+    assert_eq!(r.dropped, ["「b」沒放回來，要的話再存一次"]);
+    assert_eq!(names(&c), ["a", "c"]);
+    let q = h.join().unwrap();
+    assert!(
+        q[1].contains(&format!("DELETE /knowledge/words/mine/2?client_id={undo}")),
+        "{}",
+        q[1]
+    );
+    assert!(
+        q[2].contains(&format!("DELETE /knowledge/words/mine?client_id={undo}")),
+        "{}",
+        q[2]
+    );
+}
+
+#[test]
+fn 斷網剛存的拿掉再復原_改過的意思也回來_還是只存一次() {
+    let c = cache("take-new");
+    let off = offline();
+    let w = c.words();
+    w.bind(&off);
+    added(w.save(&off, draft("run", 100)));
+    let id = w.view().items[0].id;
+    w.write_zh(&off, id, "跑");
+    let (_, undo) = w.take(&off, id).unwrap();
+    assert_eq!((names(&c).len(), w.view().waiting), (0, 0));
+    assert!(w.unsave(&off, &undo));
+    assert_eq!((&*w.view().items[0].zh, w.view().waiting), ("跑", 2));
+    let (base, h) = serve(vec![
+        saved("added", &item(7, "run", "")),
+        ok(&item(7, "run", "")),
+    ]);
+    let api = client(&base);
+    w.lock().state.who = who(&api);
+    assert_eq!(w.push(&api).left, 0);
+    let q = h.join().unwrap();
+    assert!(q[0].starts_with("POST") && q[1].starts_with("PATCH /knowledge/words/mine/7"));
+}
+
+#[test]
+fn 存過的字多一句又換意思_句子用存的_意思整組用改的() {
+    let c = cache("both");
+    let senses =
+        r#","zh":"甲","zh_from":"dict","senses":[{"id":"s1","zh":["甲"]},{"id":"s2","zh":["乙"]}]"#;
+    let (base, h) = serve(vec![
+        list(&[item(1, "w1", senses)]),
+        saved("line_added", &item(1, "w1", senses)),
+        ok(&item(1, "w1", senses)),
+    ]);
+    let api = client(&base);
+    let w = c.words();
+    w.bind(&api);
+    w.sync(&api);
+    let mut d = draft("w1", 5);
+    d.look.senses = w.view().items[0].senses.clone();
+    d.body.sense_ids = vec!["s2".into()];
+    assert!(matches!(w.save(&api, d), Some(Stored::Line(_))));
+    let v = w.view();
+    assert_eq!((&*v.items[0].zh, v.items[0].lines.len()), ("乙", 1));
+    assert_eq!(w.push(&api).left, 0);
+    let q = h.join().unwrap();
+    assert!(
+        body(&q[1])["sense_ids"].as_array().unwrap().is_empty(),
+        "{}",
+        q[1]
+    );
+    // 自己寫過的也一起清掉，挑的才看得到
+    assert_eq!(
+        body(&q[2]),
+        serde_json::json!({ "sense_ids": ["s2"], "zh": "" })
+    );
+}
+
+#[test]
+fn 她說的兩句沒有時間_都存得進去_同一句只存一次() {
+    let c = cache("hers");
+    let off = offline();
+    let w = c.words();
+    w.bind(&off);
+    let hers = |text: &str| {
+        let mut d = draft("lifeline", 0);
+        let l = d.body.line.as_mut().unwrap();
+        (l.kind, l.start_ms, l.end_ms, l.text) = ("natasha".into(), None, None, text.into());
+        d
+    };
+    added(w.save(&off, hers("One lifeline here.")));
+    let two = w.save(&off, hers("Two lifelines here."));
+    let Some(Stored::Line(two)) = two else {
+        panic!("{two:?}")
+    };
+    assert_eq!(w.save(&off, hers("One lifeline here.")), Some(Stored::Same));
+    let texts = || -> Vec<String> {
+        let v = w.view();
+        v.items[0].lines.iter().map(|l| l.text.clone()).collect()
+    };
+    assert_eq!(texts(), ["One lifeline here.", "Two lifelines here."]);
+    // 只收回第二句
+    w.lock().state.ops[1].tried = true;
+    assert!(!w.unsave(&off, &two));
+    assert_eq!(texts(), ["One lifeline here."]);
 }
 
 #[test]

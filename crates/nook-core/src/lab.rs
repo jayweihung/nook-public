@@ -38,6 +38,9 @@ pub struct Table {
     pub parts: Vec<Kind>,
     #[serde(deserialize_with = "or_default")]
     pub max: Max,
+    /// 一次算多久：最短、最長、沒說時用的（秒）
+    #[serde(deserialize_with = "or_default")]
+    pub span_s: Vec<f64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -70,26 +73,58 @@ pub struct Knob {
 }
 
 impl Knob {
-    /// 撥得到的值，小到大：範圍大的照市售的 E12 跳，額定功率是買得到的那幾種，其他每 0.5 一格
+    /// 旋鈕上寫的字；後端的波形那個帶著「0 正弦、1 方波」，這裡值直接寫名字就不用
+    pub fn name(&self) -> &str {
+        if self.key == "shape" {
+            "波形"
+        } else {
+            &self.title
+        }
+    }
+
+    /// 撥得到的值，小到大：範圍大的照市售的 E12 跳，額定功率、稽納是買得到的那幾種，
+    /// 0 到 1 的每 5%，其他每 0.5 一格；頭、尾和預設值一定撥得到
     pub fn stops(&self) -> Vec<f64> {
         const E12: [f64; 12] = [1., 1.2, 1.5, 1.8, 2.2, 2.7, 3.3, 3.9, 4.7, 5.6, 6.8, 8.2];
+        const VZ: [f64; 25] = [
+            2.4, 2.7, 3., 3.3, 3.6, 3.9, 4.3, 4.7, 5.1, 5.6, 6.2, 6.8, 7.5, 8.2, 9.1, 10., 11.,
+            12., 13., 15., 16., 18., 20., 22., 24.,
+        ];
         const WATT: [f64; 8] = [0.125, 0.25, 0.5, 1., 2., 3., 5., 10.];
         let all: Vec<f64> = match self.key.as_str() {
             "on" => vec![0., 1.],
             "watt" => WATT.to_vec(),
+            "vz" => VZ.to_vec(),
+            "shape" => vec![0., 1., 2.],
+            // 要給得出很小的訊號、很小的限流
+            "vpp" | "limit" => [0., 0.01, 0.02, 0.05, 0.1, 0.2]
+                .into_iter()
+                .chain((1..=(self.max * 2.).floor() as i64).map(|n| n as f64 / 2.))
+                .collect(),
             _ if self.min > 0. && self.max / self.min >= 1000. => {
                 let (a, b) = (self.min.log10().floor(), self.max.log10().ceil());
                 (a as i32..=b as i32)
                     .flat_map(|e| E12.iter().map(move |m| m * 10f64.powi(e)))
                     .collect()
             }
-            _ => ((self.min * 2.).ceil() as i64..=(self.max * 2.).floor() as i64)
-                .take(1000)
-                .map(|n| n as f64 / 2.)
-                .collect(),
+            _ => {
+                let n = if self.max - self.min > 1. { 2. } else { 20. };
+                let mut l: Vec<f64> = ((self.min * n).ceil() as i64
+                    ..=(self.max * n).floor() as i64)
+                    .take(1000)
+                    .map(|i| i as f64 / n)
+                    .chain([self.min, self.max, self.init])
+                    .collect();
+                l.sort_by(f64::total_cmp);
+                l.dedup();
+                l
+            }
         };
         // 10 的次方乘出來會差一點點，邊上的不要因此掉了
-        let (lo, hi) = (self.min * (1. - 1e-9), self.max * (1. + 1e-9));
+        let (lo, hi) = (
+            self.min - self.min.abs() * 1e-9,
+            self.max + self.max.abs() * 1e-9,
+        );
         all.into_iter().filter(|v| (lo..=hi).contains(v)).collect()
     }
 
@@ -103,7 +138,11 @@ impl Knob {
 
     /// 寫給人看的值：`4.7 kΩ`、`100 µF`
     pub fn say(&self, v: f64) -> String {
+        if self.key == "shape" {
+            return SHAPE[(v.max(0.).round() as usize).min(2)].into();
+        }
         match self.unit.as_str() {
+            "" if self.max <= 1. => format!("{:.0}%", v * 100.),
             // si 把 1 奈以下當雜訊寫成 0，電容要寫得出皮法拉
             "µF" if v < 1e-3 => si(v * 1e6, "pF"),
             "µF" => si(v * 1e-6, "F"),
@@ -166,7 +205,7 @@ pub fn bands_say(b: &[&str]) -> String {
 }
 
 /// 這版會畫的零件：代號、編號的字母、放桌上（不插麵包板）、加的時候怎麼說第一支腳
-const KNOWN: [(&str, &str, bool, &str); 7] = [
+const KNOWN: [(&str, &str, bool, &str); 17] = [
     ("battery", "B", true, ""),
     ("voltmeter", "V", true, ""),
     ("ammeter", "A", true, ""),
@@ -174,10 +213,43 @@ const KNOWN: [(&str, &str, bool, &str); 7] = [
     ("resistor", "R", false, "一支腳"),
     ("capacitor", "C", false, "＋（長腳）"),
     ("led_red", "D", false, "＋（長腳）"),
+    ("diode", "D", false, "沒有橫線的那一端"),
+    ("rectifier", "D", false, "沒有橫線的那一端"),
+    ("zener", "D", false, "沒有橫線的那一端"),
+    ("inductor", "L", false, "一支腳"),
+    ("supply", "U", true, ""),
+    ("signal", "G", true, ""),
+    ("scope", "O", true, ""),
+    // 三隻腳：點最左邊那支的孔，另外兩支插右邊兩個孔（標示那面朝自己）
+    ("pot", "P", false, "最左邊那支腳"),
+    ("npn", "Q", false, "最左邊那支腳（平的那面朝自己）"),
+    ("nmos", "M", false, "最左邊那支腳（平的那面朝自己）"),
 ];
+/// 三隻腳的零件，隔壁兩支差一格
+const THREE: usize = 3;
 
 fn known(kind: &str) -> Option<&'static (&'static str, &'static str, bool, &'static str)> {
     KNOWN.iter().find(|k| k.0 == kind)
+}
+
+/// 會供電的
+fn gives(kind: &str) -> bool {
+    matches!(kind, "battery" | "supply" | "signal")
+}
+
+/// 訊號產生器的波形，照後端的 0、1、2
+const SHAPE: [&str; 3] = ["正弦波", "方波", "三角波"];
+/// 桌上有訊號產生器時，一次看幾個週期；後端最多算 100 個，留一點
+const CYCLES: f64 = 10.;
+const MAX_CYCLES: f64 = 99.;
+
+/// 桌上的東西有幾個接頭
+fn plugs(kind: &str) -> usize {
+    if kind == "scope" {
+        3
+    } else {
+        2
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -244,8 +316,8 @@ pub enum Spot {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Place {
-    /// 兩支腳插在哪兩個孔（照零件表的腳序）
-    Board([Hole; 2]),
+    /// 每支腳插在哪個孔（照零件表的腳序）；兩支或三支
+    Board(Vec<Hole>),
     /// 桌上第幾格
     Desk(usize),
 }
@@ -262,10 +334,14 @@ impl Part {
     /// 腳在哪裡
     pub fn pin_at(&self, pin: usize) -> (f64, f64) {
         match &self.place {
-            Place::Board(h) => h[pin.min(1)].at(),
+            Place::Board(h) => h.get(pin).or(h.last()).map_or((0., 0.), |h| h.at()),
             Place::Desk(n) => {
                 let (x, y) = desk_at(*n);
-                (x + if pin == 0 { 2.5 } else { 6.5 }, y + 1.)
+                let at = match plugs(&self.kind) {
+                    3 => [1.8, 4.5, 7.2][pin.min(2)],
+                    _ => [2.5, 6.5][pin.min(1)],
+                };
+                (x + at, y + 1.)
             }
         }
     }
@@ -315,7 +391,7 @@ pub enum Pick {
     Wire(usize),
 }
 
-/// 課擺好的桌子要做到的一件事：哪個零件的電壓（v）或電流（i）落在範圍裡，正負都算
+/// 課擺好的桌子要做到的一件事：哪個零件的電壓（v）、電流（i）或示波器量到的（`ch1.vpp`）落在範圍裡，正負都算
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Task {
     pub say: String,
@@ -336,14 +412,17 @@ struct Setup {
     wires: Vec<[String; 2]>,
     #[serde(default)]
     tasks: Vec<Task>,
+    /// 這張桌子一次看多久（秒）
+    #[serde(default)]
+    span_s: Option<f64>,
 }
 
 #[derive(Deserialize)]
 struct SetPart {
     id: String,
     kind: String,
-    /// 插在哪兩個孔；放桌上的（電池、電表）不寫
-    at: Option<[String; 2]>,
+    /// 每支腳插在哪個孔；放桌上的（電池、電表）不寫
+    at: Option<Vec<String>>,
     #[serde(default)]
     set: BTreeMap<String, f64>,
 }
@@ -447,6 +526,56 @@ pub struct Reply {
     pub reads: HashMap<String, Read>,
     #[serde(deserialize_with = "lenient")]
     pub warnings: Vec<Warn>,
+    #[serde(deserialize_with = "or_default")]
+    pub scopes: HashMap<String, Scope>,
+}
+
+/// 示波器這次抓到的：兩個通道同一排時間
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Scope {
+    pub t: Vec<f64>,
+    #[serde(deserialize_with = "or_default")]
+    pub ch1: Trace,
+    #[serde(deserialize_with = "or_default")]
+    pub ch2: Trace,
+}
+
+/// 一個通道：每一刻幾伏，和最後兩個整週期量到的。直流沒有週期，`hz` 是空的
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Trace {
+    pub v: Vec<f64>,
+    pub vpp: Option<f64>,
+    pub rms: Option<f64>,
+    pub avg: Option<f64>,
+    pub hz: Option<f64>,
+}
+
+impl Scope {
+    /// 任務和畫面看的那個數：`ch1.vpp`
+    pub fn get(&self, read: &str) -> Option<f64> {
+        let (ch, what) = read.split_once('.')?;
+        let c = match ch {
+            "ch1" => &self.ch1,
+            "ch2" => &self.ch2,
+            _ => return None,
+        };
+        match what {
+            "vpp" => c.vpp,
+            "rms" => c.rms,
+            "avg" => c.avg,
+            "hz" => c.hz,
+            _ => None,
+        }
+    }
+}
+
+/// 任務看得了的讀數
+fn readable(read: &str) -> bool {
+    let ch = |r: &str| matches!(r, "vpp" | "rms" | "avg" | "hz");
+    matches!(read, "v" | "i")
+        || (read.split_once('.')).is_some_and(|(c, r)| matches!(c, "ch1" | "ch2") && ch(r))
 }
 
 /// 跨在兩支腳的電壓、從第一支腳流進去的電流
@@ -477,10 +606,22 @@ pub struct Warn {
 impl Warn {
     pub fn say(&self) -> String {
         let (v, l) = (si(self.value, &self.unit), si(self.limit, &self.unit));
+        let is = |c: char| self.part.starts_with(c);
         match self.code.as_str() {
+            "too_much_current" if is('P') => format!(
+                "碳膜那一段電流 {v}，超過上限 {l}：中間那支腳太靠近一端，會燒掉。轉回來一點，或再串一顆電阻"
+            ),
             "too_much_current" => {
                 format!("電流 {v}，超過上限 {l}：真的會燒掉。串一顆電阻，或把阻值調大")
             }
+            "reverse_voltage" if is('Q') => format!(
+                "射極比基極高 {v}，超過上限 {l}：看腳的順序有沒有插反"
+            ),
+            "over_voltage" => format!("電壓 {v}，超過它耐得住的 {l}：會被打穿。電壓降低，或換耐壓高的"),
+            "current_limit" => format!(
+                "電源到了限流 {l}，電壓被拉低：電路要的電流比你設的多。先查有沒有短路，再調高限流"
+            ),
+            "floating_gate" => "閘極沒接，電壓不知道是多少，可能自己導通。接一顆大電阻到 −".into(),
             "reverse_voltage" => format!("接反了：逆向 {v}，超過上限 {l}。兩支腳對調"),
             "too_hot" => {
                 format!("發熱 {v}，這顆只撐得住 {l}：會燙到燒掉。阻值調大，或換瓦數大的")
@@ -488,8 +629,9 @@ impl Warn {
             "fuse_blown" => {
                 format!("電流 {v}，保險絲 {l} 會斷：電流檔要串在路上，不能直接跨在電池兩端")
             }
+            "ground_clip" => "這台的 GND 通大地，跟另一台儀器的 GND 本來就是通的。兩個夾在不同點，中間的電路就被短路了：改夾同一點".into(),
             "short_circuit" => {
-                format!("電池短路，流出 {v}：＋和−之間沒有東西擋著電流，先拔掉一條線")
+                format!("電源短路，流出 {v}：＋和−之間沒有東西擋著電流，先拔掉一條線")
             }
             _ => format!("{v} 超過上限 {l}"),
         }
@@ -542,6 +684,8 @@ pub struct Lab {
     pub fault: Option<Fault>,
     /// 這一課要做到的；自己的桌子是空的
     pub tasks: Vec<Task>,
+    /// 課寫的一次看多久；沒寫照訊號的頻率抓
+    span: Option<f64>,
     undo: Vec<(Vec<Part>, Vec<Wire>)>,
     /// 接法改一次換一個號碼（[`fresh`]）：晚回來的那次不蓋掉
     rev: u64,
@@ -593,9 +737,9 @@ impl Lab {
         let h = |row, col| Hole { row, col };
         for (kind, legs) in [
             ("battery", None),
-            ("switch", Some([h(4, 5), h(4, 8)])),
-            ("resistor", Some([h(3, 8), h(3, 13)])),
-            ("led_red", Some([h(4, 13), h(4, 15)])),
+            ("switch", Some(vec![h(4, 5), h(4, 8)])),
+            ("resistor", Some(vec![h(3, 8), h(3, 13)])),
+            ("led_red", Some(vec![h(4, 13), h(4, 15)])),
         ] {
             let Some(k) = l.kind(kind).cloned() else {
                 return Lab::new(l.table);
@@ -624,14 +768,17 @@ impl Lab {
             let k = l.kind(&p.kind)?.clone();
             let (_, _, desk, _) = known(&k.kind)?;
             let legs = match &p.at {
-                Some([a, b]) => Some([hole(a)?, hole(b)?]),
+                Some(at) => Some(at.iter().map(hole).collect::<Option<Vec<_>>>()?),
                 None => None,
             };
             if *desk == legs.is_some() || l.part(&p.id).is_some() {
                 return None;
             }
-            if legs.is_some_and(|h| h[0] == h[1] || h.iter().any(|h| l.taken(*h))) {
-                return None;
+            if let Some(h) = &legs {
+                let twice = |i: usize| h[..i].contains(&h[i]);
+                if h.len() != k.pins.len() || (0..h.len()).any(|i| twice(i) || l.taken(h[i])) {
+                    return None;
+                }
             }
             l.put(&k, legs);
             let new = l.parts.last_mut()?;
@@ -659,11 +806,12 @@ impl Lab {
             }
             l.join(a, b);
         }
-        let ok = |t: &Task| is_id(&t.part) && matches!(&*t.read, "v" | "i") && t.min <= t.max;
+        let ok = |t: &Task| is_id(&t.part) && readable(&t.read) && t.min <= t.max;
         if !set.tasks.iter().all(ok) {
             return None;
         }
         l.tasks = set.tasks;
+        l.span = set.span_s;
         (l.undo, l.pick) = (vec![], None);
         Some(l)
     }
@@ -674,7 +822,11 @@ impl Lab {
 
     /// 零件盒：後端有、這版也會畫的
     pub fn tray(&self) -> impl Iterator<Item = &Kind> {
-        (self.table.parts.iter()).filter(|k| known(&k.kind).is_some() && k.pins.len() == 2)
+        (self.table.parts.iter()).filter(|k| match known(&k.kind) {
+            Some((_, _, true, _)) => k.pins.len() == plugs(&k.kind),
+            Some(_) => matches!(k.pins.len(), 2 | THREE),
+            None => false,
+        })
     }
 
     pub fn part(&self, id: &str) -> Option<&Part> {
@@ -734,7 +886,7 @@ impl Lab {
         }
     }
 
-    fn put(&mut self, k: &Kind, legs: Option<[Hole; 2]>) {
+    fn put(&mut self, k: &Kind, legs: Option<Vec<Hole>>) {
         let Some((_, letter, ..)) = known(&k.kind) else {
             return;
         };
@@ -803,7 +955,9 @@ impl Lab {
         // 桌上的接頭比孔大，也比孔好按
         let pin = (self.parts.iter())
             .filter(|x| matches!(x.place, Place::Desk(_)))
-            .flat_map(|x| [0, 1].map(|n| (near(x.pin_at(n), p), Spot::Pin(x.id.clone(), n))))
+            .flat_map(|x| {
+                (0..plugs(&x.kind)).map(move |n| (near(x.pin_at(n), p), Spot::Pin(x.id.clone(), n)))
+            })
             .filter(|(d, _)| *d <= tol.max(1.2))
             .min_by(|a, b| a.0.total_cmp(&b.0));
         pin.map(|(_, s)| s)
@@ -812,9 +966,11 @@ impl Lab {
 
     fn body_at(&self, p: (f64, f64)) -> Option<&Part> {
         (self.parts.iter().rev()).find(|x| match &x.place {
-            Place::Board([a, b]) => {
-                let (a, b) = (a.at(), b.at());
-                off(p, a, b) < 0.9 && near(p, a) > 0.6 && near(p, b) > 0.6
+            Place::Board(l) => {
+                let (Some(a), Some(b)) = (l.first(), l.last()) else {
+                    return false;
+                };
+                off(p, a.at(), b.at()) < 0.9 && l.iter().all(|h| near(p, h.at()) > 0.6)
             }
             Place::Desk(n) => {
                 let (l, t) = desk_at(*n);
@@ -826,11 +982,13 @@ impl Lab {
     fn join(&mut self, a: Spot, b: Spot) {
         let plus = |s: &Spot| match s {
             Spot::Hole(h) => matches!(h.row, 0 | 12),
-            Spot::Pin(id, n) => *n == 0 && id.starts_with('B'),
+            Spot::Pin(id, n) => *n == 0 && self.part(id).is_some_and(|p| gives(&p.kind)),
         };
         let minus = |s: &Spot| match s {
             Spot::Hole(h) => matches!(h.row, 1 | 13),
-            Spot::Pin(id, n) => *n == 1 && !id.starts_with('A'),
+            Spot::Pin(id, n) => {
+                (self.part(id)).is_some_and(|p| p.kind != "ammeter" && *n + 1 == plugs(&p.kind))
+            }
         };
         let tint = if plus(&a) || plus(&b) {
             Tint::Plus
@@ -885,6 +1043,9 @@ impl Lab {
             self.tool = Tool::Place(kind, first);
             return;
         }
+        if let Some(k) = self.kind(&kind).filter(|k| k.pins.len() == THREE).cloned() {
+            return self.tap_three(k, h);
+        }
         match first {
             None => self.tool = Tool::Place(kind, Some(h)),
             // 同一個孔再點一次：第一支腳重插
@@ -902,7 +1063,7 @@ impl Lab {
                     );
                     self.tool = Tool::Place(kind, Some(a));
                 } else if let Some(k) = self.kind(&kind).cloned() {
-                    self.put(&k, Some([a, h]));
+                    self.put(&k, Some(vec![a, h]));
                     if a.strip() == h.strip() {
                         self.oops =
                             Some("兩支腳插在同一排，等於用線把它跨過去，電流不會走它".into());
@@ -910,6 +1071,30 @@ impl Lab {
                 }
             }
         }
+    }
+
+    /// 三隻腳的點一次就放好：點的是最左邊那支，右邊兩個孔也要空著
+    fn tap_three(&mut self, k: Kind, h: Hole) {
+        let legs: Vec<_> = (0..THREE as u8)
+            .map(|n| Hole {
+                row: h.row,
+                col: h.col + n,
+            })
+            .collect();
+        let long = matches!(h.row, 0 | 1 | 12 | 13);
+        let why = if long {
+            Some("三支腳要插在 a–j 那幾列，＋−長排整條是通的，會全部接在一起".into())
+        } else if h.col as usize + THREE - 1 > COLS as usize {
+            Some("右邊放不下另外兩支腳，往左一點".into())
+        } else {
+            (legs.iter().find(|h| self.taken(**h)))
+                .map(|h| format!("{} 插了東西，三支腳要連著三個空的孔", h.name()))
+        };
+        if why.is_some() {
+            (self.oops, self.tool) = (why, Tool::Place(k.kind, None));
+            return;
+        }
+        self.put(&k, Some(legs));
     }
 
     fn tap_idle(&mut self, p: (f64, f64), tol: f64) {
@@ -1002,7 +1187,7 @@ impl Lab {
         }
     }
 
-    /// 選著的零件兩支腳對調
+    /// 選著的零件轉半圈：兩支腳對調，三支的左右對調、中間不動
     pub fn swap(&mut self) {
         let Some(id) = self.picked().map(|p| p.id.clone()) else {
             return;
@@ -1010,7 +1195,7 @@ impl Lab {
         self.save();
         for p in self.parts.iter_mut().filter(|p| p.id == id) {
             if let Place::Board(l) = &mut p.place {
-                l.swap(0, 1);
+                l.reverse();
             }
         }
     }
@@ -1056,7 +1241,7 @@ impl Lab {
             }
             Tool::Wire(s) => format!("從{}拉線：點另一頭", self.spot_name(s)),
             Tool::Idle if self.parts.is_empty() => "從零件盒拿一顆電池開始".into(),
-            Tool::Idle if !self.powered() => "桌上還沒有電池，沒有電".into(),
+            Tool::Idle if !self.powered() => "桌上還沒有電池、電源或訊號產生器，沒有電".into(),
             Tool::Idle => "點一個空的孔或接頭開始拉線，點零件看它的電壓和電流".into(),
         }
     }
@@ -1073,10 +1258,10 @@ impl Lab {
     }
 
     fn powered(&self) -> bool {
-        self.parts.iter().any(|p| p.kind == "battery")
+        self.parts.iter().any(|p| gives(&p.kind))
     }
 
-    /// 要送去算的；桌上沒有電池就不送。號碼交回 [`Lab::got`]
+    /// 要送去算的；桌上沒有會供電的就不送。號碼交回 [`Lab::got`]
     pub fn ask(&mut self) -> Option<(u64, Value)> {
         if !self.powered() {
             (self.reply, self.fault) = (None, None);
@@ -1091,7 +1276,7 @@ impl Lab {
         };
         let legs = self.parts.iter().flat_map(|p| {
             let holes = match &p.place {
-                Place::Board(l) => l.to_vec(),
+                Place::Board(l) => l.clone(),
                 Place::Desk(_) => vec![],
             };
             (holes.into_iter().enumerate())
@@ -1104,7 +1289,32 @@ impl Lab {
         let parts: Vec<_> = (self.parts.iter())
             .map(|p| json!({"id": p.id, "kind": p.kind, "set": p.set}))
             .collect();
-        Some((self.rev, json!({"parts": parts, "wires": wires})))
+        let mut ask = json!({"parts": parts, "wires": wires});
+        if let Some(s) = self.span() {
+            ask["span_s"] = s.into();
+        }
+        Some((self.rev, ask))
+    }
+
+    /// 一次看多久：課寫的，不然看最慢那個訊號的十個週期；轉快了就縮短，不超過後端算得了的。
+    /// 沒有訊號產生器、課也沒寫就不送，照後端的
+    fn span(&self) -> Option<f64> {
+        let hz = || {
+            (self.parts.iter())
+                .filter(|p| p.kind == "signal")
+                .filter_map(|p| p.set.get("hz").copied())
+        };
+        let (slow, fast) = (hz().fold(f64::INFINITY, f64::min), hz().fold(0., f64::max));
+        let want = self.span.or((fast > 0.).then(|| CYCLES / slow))?;
+        let want = if fast > 0. {
+            want.min(MAX_CYCLES / fast)
+        } else {
+            want
+        };
+        match self.table.span_s[..] {
+            [lo, hi, ..] if lo <= hi => Some(want.clamp(lo, hi)),
+            _ => Some(want),
+        }
     }
 
     /// 算好了；接法又改過的那次不要。沒算成時上一次的讀數收掉，免得看成現在的
@@ -1116,10 +1326,12 @@ impl Lab {
             Ok(r) => {
                 // 照順序一次一件：撥旋鈕時路過後面那件的範圍不算
                 if let Some(t) = self.tasks.iter_mut().find(|t| !t.done) {
-                    let x = r
-                        .now
-                        .get(&t.part)
-                        .map(|n| if t.read == "v" { n.v } else { n.i });
+                    let now = r.now.get(&t.part);
+                    let x = match &*t.read {
+                        "v" => now.map(|n| n.v),
+                        "i" => now.map(|n| n.i),
+                        ch => r.scopes.get(&t.part).and_then(|s| s.get(ch)),
+                    };
                     t.done = x.is_some_and(|x| (t.min..=t.max).contains(&x.abs()));
                 }
                 (self.reply, self.fault) = (Some(r), None);
@@ -1166,19 +1378,56 @@ impl Lab {
         format!("{} {}", self.kind(&p.kind).map_or("", |k| &k.title), p.id)
     }
 
-    /// 選著的零件現在怎麼了：跨壓、電流、功率
+    /// 示波器這次抓到的波形
+    pub fn scope(&self, id: &str) -> Option<&Scope> {
+        self.reply.as_ref()?.scopes.get(id)
+    }
+
+    /// 大波形圖畫哪一台：選著的那台，沒選就第一台；撥別的零件時也看得到波形跟著變
+    pub fn screen(&self) -> Option<&Scope> {
+        let p = (self.picked().filter(|p| p.kind == "scope"))
+            .or_else(|| self.parts.iter().find(|p| p.kind == "scope"))?;
+        self.scope(&p.id)
+    }
+
+    /// 訊號一直在變時，每個零件排在一起的那些數要先說清楚是哪一刻的
+    pub fn moment(&self) -> Option<&'static str> {
+        let on = |k: &str| self.parts.iter().any(|p| p.kind == k);
+        (self.reply.is_some() && on("signal")).then_some(
+            "訊號一直在變：示波器是量整個波形，其他零件是最後那一刻的數字。要看怎麼變，把示波器接過去",
+        )
+    }
+
+    /// 選著的零件現在怎麼了：跨壓、電流、功率；示波器是量到的那幾個數
     pub fn facts(&self, p: &Part) -> Vec<(&'static str, String)> {
+        if p.kind == "scope" {
+            let Some(s) = self.scope(&p.id) else {
+                return vec![];
+            };
+            return ([("CH1 峰對峰", "ch1.vpp", "V"), ("CH1 頻率", "ch1.hz", "Hz")].into_iter())
+                .chain([("CH1 有效值", "ch1.rms", "V"), ("CH1 平均", "ch1.avg", "V")])
+                .chain([("CH2 峰對峰", "ch2.vpp", "V"), ("CH2 頻率", "ch2.hz", "Hz")])
+                .chain([("CH2 有效值", "ch2.rms", "V"), ("CH2 平均", "ch2.avg", "V")])
+                .filter_map(|(say, read, unit)| Some((say, si(s.get(read)?, unit))))
+                .collect();
+        }
         let Some(n) = self.now(&p.id) else {
             return vec![];
         };
-        // 電池是流出來的，寫成正的
-        let (say, i) = if p.kind == "battery" {
-            ("流出電流", -n.i)
-        } else {
-            ("電流", n.i)
+        // 電池、電源是流出來的，寫成正的
+        let (across, say, i) = match p.kind.as_str() {
+            "signal" => ("這一刻的電壓", "這一刻流出的電流", -n.i),
+            k if gives(k) => ("兩端電壓", "流出電流", -n.i),
+            "npn" => ("C 到 E 的電壓", "C 的電流", n.i),
+            "nmos" => ("D 到 S 的電壓", "D 的電流", n.i),
+            // 訊號一直在變，算的是最後那一刻
+            _ if self.parts.iter().any(|p| p.kind == "signal") => {
+                ("這一刻的電壓", "這一刻的電流", n.i)
+            }
+            _ => ("兩端電壓", "電流", n.i),
         };
         vec![
-            ("兩端電壓", si(n.v, "V")),
+            (across, si(n.v, "V")),
             (say, si(i, "A")),
             ("功率", si((n.v * n.i).abs(), "W")),
         ]
@@ -1200,19 +1449,14 @@ impl Lab {
                 let v = p.set.get(&k.key).copied().unwrap_or(k.init);
                 s += &match k.key.as_str() {
                     "on" => format!("，{}", if v > 0.5 { "接通" } else { "斷開" }),
+                    "shape" => format!("，{}", k.say(v)),
                     _ => format!("，{} {v} {}", k.title, k.unit),
                 };
             }
-            if let Place::Board([a, b]) = &p.place {
-                let pins = self.kind(&p.kind).map(|k| k.pins.clone());
-                let pin = |n: usize| (pins.as_ref()).and_then(|p| p.get(n)).map_or("", |p| p);
-                s += &format!(
-                    "，{} 腳在 {}、{} 腳在 {}",
-                    pin(0),
-                    a.name(),
-                    pin(1),
-                    b.name()
-                );
+            if let (Place::Board(l), Some(k)) = (&p.place, self.kind(&p.kind)) {
+                let at = |(pin, h): (&String, &Hole)| format!("{pin} 腳在 {}", h.name());
+                let at: Vec<_> = k.pins.iter().zip(l).map(at).collect();
+                s += &format!("，{}", at.join("、"));
             }
             for (k, v) in self.facts(p) {
                 s += &format!("，{k} {v}");
@@ -1315,6 +1559,37 @@ mod tests {
         let t = sample_table();
         let k = &t.parts.iter().find(|k| k.kind == "resistor").unwrap().set[0];
         assert!(k.stops().iter().all(|v| bands(*v).len() == 3));
+    }
+
+    /// 正式站 `/eda/bench` 的零件表（2026-12-31 抓的）
+    fn real_table() -> Table {
+        serde_json::from_str(include_str!("../tests/data/bench-parts.json")).unwrap()
+    }
+
+    #[test]
+    fn 正式站每個旋鈕都撥得細() {
+        let t = real_table();
+        assert!(t.parts.len() > 12);
+        for (p, k) in (t.parts.iter()).flat_map(|p| p.set.iter().map(move |k| (&p.kind, k))) {
+            let (s, name) = (k.stops(), format!("{p}.{}：{:?}", k.key, k.stops()));
+            assert!(s.windows(2).all(|w| w[0] < w[1]), "{name}");
+            let has = |v: f64| s.iter().any(|x| (x - v).abs() <= v.abs() * 1e-6);
+            assert!(has(k.init), "預設值撥走要回得來 {name}");
+            assert!(has(k.max), "撥得到底 {name}");
+            assert!(has(k.min) || k.key == "watt", "撥得到頭 {name}");
+            assert!(
+                s.len() >= 20 || ["on", "shape", "watt", "limit"].contains(&&*k.key),
+                "{name}"
+            );
+        }
+        let k = |kind: &str, key: &str| {
+            let k = t.parts.iter().find(|k| k.kind == kind).unwrap();
+            k.set.iter().find(|k| k.key == key).unwrap().clone()
+        };
+        let pos = k("pot", "pos");
+        assert_eq!(pos.stops().len(), 21);
+        assert_eq!(pos.say(pos.stops()[7]), "35%");
+        assert!(k("zener", "vz").stops().contains(&3.3));
     }
 
     #[test]
@@ -1466,6 +1741,26 @@ mod tests {
         );
     }
 
+    // mutation：三隻腳的也叫他「兩支腳對調」、沒接的閘極印「0 超過上限 0」 → 照做會更錯
+    #[test]
+    fn 新零件的警告說得出要做什麼() {
+        let say = |part: &str, code: &str, value: f64, limit: f64, unit: &str| {
+            let w: Warn = serde_json::from_value(
+                json!({"part": part, "code": code, "value": value, "limit": limit, "unit": unit}),
+            )
+            .unwrap();
+            w.say()
+        };
+        let q = say("Q1", "reverse_voltage", 8., 6., "V");
+        assert!(q.contains("射極") && !q.contains("兩支腳"), "{q}");
+        assert!(say("D1", "reverse_voltage", 8., 5., "V").contains("兩支腳對調"));
+        assert!(say("P1", "too_much_current", 0.05, 0.01, "A").contains("碳膜"));
+        assert!(say("C1", "over_voltage", 30., 25., "V").contains("30 V"));
+        assert!(say("U1", "current_limit", 0.1, 0.1, "A").contains("限流 100 mA"));
+        let g = say("M1", "floating_gate", 0., 0., "");
+        assert!(!g.contains('0'), "{g}");
+    }
+
     #[test]
     fn 旋鈕收在範圍裡_同一排會說() {
         let mut l = Lab::first(sample_table());
@@ -1594,6 +1889,72 @@ mod tests {
     }
 
     // mutation：任務的零件要先在桌上、線不能接零件的腳 → 後端收得下的課，App 打不開
+    fn three() -> Table {
+        let mut t = sample_table();
+        t.parts.extend(
+            serde_json::from_value::<Vec<Kind>>(json!([
+                {"kind": "npn", "title": "NPN 電晶體", "pins": ["E", "B", "C"]},
+                {"kind": "supply", "title": "可調電源", "pins": ["+", "-"], "set": [
+                    {"key": "v", "title": "電壓", "unit": "V", "min": 0, "max": 30, "init": 5}]}]))
+            .unwrap(),
+        );
+        t
+    }
+
+    // mutation：放的時候不看右邊兩個孔 → 疊在別的腳上；送出去少一支腳 → 電晶體懸空
+    #[test]
+    fn 三隻腳的點一次就放好() {
+        let mut l = Lab::new(three());
+        assert!(l.tray().any(|k| k.kind == "npn"));
+        let at = |row, col| Hole { row, col }.at();
+        l.take("supply");
+        l.take("npn");
+        let (x, y) = at(3, 29);
+        assert!(!l.tap(x, y, 0.5), "右邊放不下");
+        assert!(l.hint().contains("往左"));
+        let (x, y) = at(0, 5);
+        assert!(!l.tap(x, y, 0.5) && l.hint().contains("長排"));
+        let (x, y) = at(3, 10);
+        assert!(l.tap(x, y, 0.5));
+        let q = l.part("Q1").unwrap().clone();
+        assert_eq!((q.pin_at(0), q.pin_at(2)), (at(3, 10), at(3, 12)));
+        // 中間那支佔著的孔不能再插
+        l.take("npn");
+        let (x, y) = at(3, 9);
+        assert!(!l.tap(x, y, 0.5) && l.hint().contains("b10"));
+        l.cancel();
+        let (_, ask) = l.ask().expect("可調電源也是電");
+        let wires = ask["wires"].to_string();
+        for w in [
+            r#"["Q1.E","bb.10T"]"#,
+            r#"["Q1.B","bb.11T"]"#,
+            r#"["Q1.C","bb.12T"]"#,
+        ] {
+            assert!(wires.contains(w), "{wires}");
+        }
+        l.pick = Some(Pick::Part("Q1".into()));
+        l.swap();
+        let q = l.part("Q1").unwrap();
+        assert_eq!(
+            (q.pin_at(0), q.pin_at(1)),
+            (at(3, 12), at(3, 11)),
+            "左右對調，中間不動"
+        );
+        assert!(l
+            .seen()
+            .iter()
+            .any(|s| s.contains("E 腳在 b12、B 腳在 b11、C 腳在 b10")));
+        // 課裡少寫一支腳就整張不要
+        let desk = |at: Value| {
+            Lab::course(
+                three(),
+                &json!({"parts": [{"id": "Q1", "kind": "npn", "at": at}]}),
+            )
+        };
+        assert!(desk(json!(["b3", "b4", "b5"])).is_some());
+        assert!(desk(json!(["b3", "b4"])).is_none() && desk(json!(["b3", "b4", "b4"])).is_none());
+    }
+
     #[test]
     fn 後端收的桌子這裡也擺得出來() {
         let mut c = led();
@@ -1727,5 +2088,114 @@ mod tests {
         assert_eq!(lab.as_ref().unwrap().tasks.len(), 1);
         s.leave(&mut lab);
         assert_eq!(lab.unwrap().parts, Lab::first(sample_table()).parts);
+    }
+
+    /// 有訊號產生器、示波器的桌子
+    fn wave_table() -> Table {
+        let knob = |key: &str, title: &str, unit: &str, min: f64, max: f64, init: f64| json!({"key": key, "title": title, "unit": unit, "min": min, "max": max, "init": init});
+        let mut t = sample_table();
+        let more: Vec<Kind> = serde_json::from_value(json!([
+            {"kind": "signal", "title": "訊號產生器", "pins": ["OUT", "GND"], "set": [
+                knob("shape", "波形（0 正弦、1 方波、2 三角）", "", 0., 2., 0.),
+                knob("hz", "頻率", "Hz", 0.1, 1e6, 1000.),
+                knob("vpp", "峰對峰", "V", 0., 20., 2.),
+                knob("offset", "往上移", "V", -10., 10., 0.)]},
+            {"kind": "scope", "title": "示波器", "pins": ["CH1", "CH2", "GND"], "set": []}
+        ]))
+        .unwrap();
+        t.parts.extend(more);
+        t.span_s = vec![1e-6, 10., 0.1];
+        t
+    }
+
+    #[test]
+    fn 訊號產生器和示波器_接頭_旋鈕_時間() {
+        let mut l = Lab::new(wave_table());
+        assert_eq!(l.tray().filter(|k| k.pins.len() == 3).count(), 1);
+        l.take("signal");
+        l.take("scope");
+        assert!(l.part("G1").is_some() && l.part("O1").is_some());
+        // 三個接頭都點得到、各在各的地方
+        let pins: Vec<_> = (0..3).map(|n| l.part("O1").unwrap().pin_at(n)).collect();
+        for (n, p) in pins.iter().enumerate() {
+            assert_eq!(l.spot_near(*p, 0.6), Some(Spot::Pin("O1".into(), n)));
+        }
+        let out = l.part("G1").unwrap().pin_at(0);
+        assert!(!tap(&mut l, out) && tap(&mut l, pins[0]));
+        assert_eq!(l.wires[0].tint, Tint::Plus);
+        let gnd = l.part("G1").unwrap().pin_at(1);
+        tap(&mut l, gnd);
+        tap(&mut l, pins[2]);
+        assert_eq!(l.wires[1].tint, Tint::Minus);
+        let (_, ask) = l.ask().unwrap();
+        assert_eq!(
+            ask["wires"],
+            json!([["G1.OUT", "O1.CH1"], ["G1.GND", "O1.GND"]])
+        );
+        assert_eq!(ask["span_s"], json!(0.01), "1 kHz 看十個週期");
+        // 頻率轉到底：不超過後端的一百個週期，也不短過後端的下限
+        l.pick = Some(Pick::Part("G1".into()));
+        for (hz, want) in [(1e6, 1e-5), (0.1, 10.)] {
+            l.turn("hz", hz);
+            let got = l.ask().unwrap().1["span_s"].as_f64().unwrap();
+            assert!((got - want).abs() < want * 1e-9, "{hz} Hz：{got}");
+        }
+        l.span = Some(0.1);
+        l.turn("hz", 10_000.);
+        let got = l.ask().unwrap().1["span_s"].as_f64().unwrap();
+        assert!(got * 10_000. < 100., "課寫的太長就縮短：{got}");
+        // 旋鈕
+        let k = l.kind("signal").unwrap();
+        assert_eq!(k.set[0].stops(), [0., 1., 2.]);
+        assert_eq!((k.set[0].name(), &*k.set[0].say(1.)), ("波形", "方波"));
+        assert!(
+            k.set[2].stops().starts_with(&[0., 0.01, 0.02]) && k.set[2].stops().ends_with(&[20.])
+        );
+        // 沒有訊號產生器、課沒寫：不送，照後端的
+        assert!(Lab::first(wave_table())
+            .ask()
+            .unwrap()
+            .1
+            .get("span_s")
+            .is_none());
+    }
+
+    #[test]
+    fn 示波器的讀數_任務_接地夾() {
+        let params = json!({"span_s": 0.005,
+            "parts": [{"id": "G1", "kind": "signal"}, {"id": "O1", "kind": "scope"}],
+            "wires": [["G1.OUT", "O1.CH1"], ["G1.GND", "O1.GND"]],
+            "tasks": [{"say": "把峰對峰調到 2 V", "part": "O1", "read": "ch1.vpp", "min": 1.9, "max": 2.1}]});
+        let mut l = Lab::course(wave_table(), &params).unwrap();
+        let (rev, ask) = l.ask().unwrap();
+        assert_eq!(ask["span_s"], json!(0.005));
+        let reply: Reply = serde_json::from_value(json!({
+            "now": {"G1": {"v": 0.3, "i": -0.001}, "O1": {"v": 0, "i": 0}},
+            "scopes": {"O1": {"t": [0, 0.001], "ch1": {"v": [0, 1], "vpp": 1.997, "rms": 0.7, "avg": 0, "hz": 1000},
+                "ch2": {"v": [0, 0], "vpp": 0, "rms": 0, "avg": 0, "hz": null}}},
+            "warnings": [{"part": "O1", "code": "ground_clip", "value": 0, "limit": 0, "unit": ""}]}))
+        .unwrap();
+        l.got(rev, Ok(reply));
+        assert!(l.tasks[0].done);
+        let f = l.facts(l.part("O1").unwrap());
+        assert_eq!(
+            f[..2],
+            [("CH1 峰對峰", "2 V".into()), ("CH1 頻率", "1 kHz".into())]
+        );
+        assert!(f.iter().all(|x| x.0 != "CH2 頻率"), "直流沒有頻率：{f:?}");
+        let say = l.warn("O1").unwrap().say();
+        assert!(say.contains("夾同一點") && !say.contains("0 "), "{say}");
+        assert!(l.facts(l.part("G1").unwrap())[0].0.contains("這一刻"));
+        assert!(l.moment().is_some_and(|s| s.contains("最後那一刻")));
+        // 選著產生器在撥也看得到波形；拿掉示波器就沒有
+        l.pick = Some(Pick::Part("G1".into()));
+        assert_eq!(l.screen().unwrap().ch1.vpp, Some(1.997));
+        l.pick = Some(Pick::Part("O1".into()));
+        l.remove();
+        assert!(l.screen().is_none());
+        // 不認得的讀數整張不要
+        let mut bad = params.clone();
+        bad["tasks"][0]["read"] = "ch3.vpp".into();
+        assert!(Lab::course(wave_table(), &bad).is_none());
     }
 }

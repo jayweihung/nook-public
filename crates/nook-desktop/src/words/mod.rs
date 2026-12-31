@@ -6,6 +6,7 @@ mod clip;
 mod page;
 mod pic;
 mod review;
+pub(crate) mod tap;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -32,6 +33,8 @@ use crate::{ui, web, Root, Section};
 const AGAIN: Duration = Duration::from_secs(20);
 /// 下面那行「已加進單字庫」留多久
 const TOAST: Duration = Duration::from_secs(6);
+/// 有「復原」的多留一下：來得及發現按錯
+const TOAST_UNDO: Duration = Duration::from_secs(10);
 
 /// 寫意思的輸入框
 type Own = (Entity<InputState>, Subscription);
@@ -39,6 +42,8 @@ type Own = (Entity<InputState>, Subscription);
 #[derive(Default)]
 pub(crate) struct Ui {
     pub(crate) card: Option<card::Card>,
+    /// 按下時點在哪個字上，放開才用
+    pub(crate) tap: Option<tap::Tap>,
     /// 這次畫面上每一句字幕的字畫在哪（畫之前清掉，所以在裡面的一定畫過了）
     pub(crate) lay: Rc<RefCell<HashMap<usize, TextLayout>>>,
     /// 小卡畫在哪：在裡面捲不關掉
@@ -73,8 +78,6 @@ pub(crate) struct Ui {
     width: Rc<Cell<f32>>,
     /// 打開來看的那張
     sel: Option<i64>,
-    /// 按了一次「刪掉」，再按一次才刪
-    sure: Option<i64>,
     edit: Option<Edit>,
     /// 只聽原句的題目按了「看句子」
     peek: bool,
@@ -287,7 +290,9 @@ impl Root {
             return;
         };
         if let Some(l) = &d.body.line {
-            (d.title, d.audio_url) = self.media_line_from(&l.video_id);
+            if let Some(v) = &l.video_id {
+                (d.title, d.audio_url) = self.media_line_from(v);
+            }
         }
         let word = d.body.word.clone();
         let mean = d.body.zh.is_some() || !d.body.sense_ids.is_empty();
@@ -326,8 +331,13 @@ impl Root {
             undo,
         });
         cx.notify();
+        let stay = if self.words.toast.as_ref().is_some_and(|t| t.undo.is_some()) {
+            TOAST_UNDO
+        } else {
+            TOAST
+        };
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TOAST).await;
+            cx.background_executor().timer(stay).await;
             let _ = this.update(cx, |r, cx| {
                 if r.words.toast.as_ref().is_some_and(|t| t.seq == seq) {
                     r.words.toast = None;
@@ -338,13 +348,28 @@ impl Root {
         .detach();
     }
 
-    /// 剛存的收回
+    /// 整張從單字庫拿掉；下面那行可以復原
+    pub(super) fn words_take(&mut self, id: i64, cx: &mut Context<Self>) {
+        let (Some(api), Some(w)) = (self.api.clone(), book()) else {
+            return;
+        };
+        if self.words.sel == Some(id) {
+            self.words_pick(None, cx);
+        }
+        if let Some((i, undo)) = w.take(&api, id) {
+            self.words_toast(say::taken(&i), Some(undo), cx);
+            self.words_push(cx);
+        }
+    }
+
+    /// 剛存的收回、剛拿掉的放回來
     fn words_undo_save(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.words.toast.as_mut().and_then(|t| t.undo.take()) else {
             return;
         };
-        self.words_do(|w, api| w.unsave(api, &id), cx);
-        self.words_toast("收回了，沒有加進去", None, cx);
+        let mut back = false;
+        self.words_do(|w, api| back = w.unsave(api, &id), cx);
+        self.words_toast(say::undone(back), None, cx);
     }
 
     /// 單獨念一個字；跟 Wiki、聽力教材同一個喇叭
@@ -370,7 +395,7 @@ impl Root {
     ) -> bool {
         let m = &ev.keystroke.modifiers;
         if !self.whats_new.is_empty()
-            || self.section != Section::Media
+            || (self.section != Section::Media && self.words.card.is_none())
             || m.control
             || m.alt
             || m.platform
@@ -378,7 +403,8 @@ impl Root {
         {
             return false;
         }
-        self.card_key(ev, window, cx) || self.review_key(ev, window, cx)
+        self.card_key(ev, window, cx)
+            || (self.section == Section::Media && self.review_key(ev, window, cx))
     }
 
     /// 浮在最上面的：小卡、下面那行「已加進單字庫」

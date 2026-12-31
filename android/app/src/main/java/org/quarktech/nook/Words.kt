@@ -81,7 +81,7 @@ internal class Words(private val act: NookActivity) {
         epoch++
         closeCard(false); stopClip(); bar?.let(act.root::removeView); bar = null
         pushing = false; again = false; relist = false; asked = false; listing = false; dealing = false
-        sel = null; sure = false; edit = null; dict = false; peek = false; box.setText(""); marks.clear()
+        sel = null; edit = null; dict = false; peek = false; box.setText(""); marks.clear()
         figs.forget(); figs.close()
         brief = JSONObject()
     }
@@ -179,7 +179,7 @@ internal class Words(private val act: NookActivity) {
     /** 每次整頁重畫完叫：小卡指的那句不在了就收掉，離開單字庫就不念了 */
     fun drawn() {
         if (!onPage) stopClip()
-        if (layer != null && !(act.signedIn && act.tab == 1 && !act.inBook && act.ep === cardEp && (if (cardEp == null) act.study == 2 else act.mode == 0 && !act.lessonOn))) closeCard(false)
+        if (layer != null && !(act.signedIn && act.tab == 1 && !act.inBook && act.ep === cardEp && (if (cardEp == null) act.study == 2 else act.mode == 0 && !act.lessonOn) || said && act.signedIn && act.tab == saidTab)) closeCard(false)
         place()
     }
 
@@ -190,6 +190,9 @@ internal class Words(private val act: NookActivity) {
     private var layer: Layer? = null
     private var cardEp: JSONObject? = null
     private var card = JSONObject()
+    /** 從她的回答、單字庫例句點的：在哪個分頁，換了就收掉 */
+    private var said = false
+    private var saidTab = 0
     /** 小卡是從哪個字點出來的（字表、範例句）；字幕的現算 */
     private var from: Rect? = null
     /** 是小卡叫停的：收起來就接著播 */
@@ -255,10 +258,52 @@ internal class Words(private val act: NookActivity) {
         show(null, Rect(spot ?: Rect(0, 0, by.width, by.height)).apply { offset(at[0], at[1]) })
     }
 
-    private fun show(ep: JSONObject?, at: Rect?) {
+    /** Natasha 說的；vid 是正在聽的那集 */
+    fun hers(vid: String?): JSONObject = JSONObject().put("kind", "natasha").put("video_id", vid ?: JSONObject.NULL)
+
+    /** v 的字選得起來（長按：複製、講解），點裡面的英文字出小卡；from 是這段字從哪來，沒有就只能選 */
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    fun pick(v: TextView, from: JSONObject?): TextView = v.apply {
+        if (!isTextSelectable) setTextIsSelectable(true)
+        customSelectionActionModeCallback = object : android.view.ActionMode.Callback {
+            override fun onCreateActionMode(m: android.view.ActionMode, menu: android.view.Menu): Boolean { menu.add(0, EXPLAIN, 0, "講解"); return true }
+            override fun onPrepareActionMode(m: android.view.ActionMode, menu: android.view.Menu) = false
+            override fun onActionItemClicked(m: android.view.ActionMode, i: android.view.MenuItem): Boolean {
+                if (i.itemId != EXPLAIN) return false
+                val s = text.substring(minOf(selectionStart, selectionEnd).coerceAtLeast(0), maxOf(selectionStart, selectionEnd).coerceAtLeast(0))
+                m.finish()
+                if (s.isNotBlank()) { act.natGo(); act.natAsk(put(op("explain").put("text", s)).optString("ask")) }
+                return true
+            }
+            override fun onDestroyActionMode(m: android.view.ActionMode) {}
+        }
+        if (from == null) return@apply
+        // 有選著的字時，點一下是取消選取
+        var busy = false
+        val tap = android.view.GestureDetector(act, object : android.view.GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapUp(e: MotionEvent): Boolean { if (!busy) spoken(v, e.rawX, e.rawY, from); return false }
+        })
+        setOnTouchListener { _, e -> if (e.actionMasked == MotionEvent.ACTION_DOWN) busy = hasSelection(); tap.onTouchEvent(e); false }
+    }
+
+    private fun spoken(v: TextView, x: Float, y: Float, from: JSONObject) {
+        val k = letter(v, x, y) ?: return
+        // 連結照舊是開連結
+        if ((v.text as? Spanned)?.getSpans(k, k + 1, ClickableSpan::class.java)?.isNotEmpty() == true) return
+        if (!put(op("said").put("text", v.text.toString()).put("at", k).put("said", from)).optBoolean("card")) return
+        stopClip()
+        val l = v.layout ?: return
+        val row = l.getLineForOffset(k)
+        val at = IntArray(2).also(v::getLocationOnScreen)
+        val left = l.getPrimaryHorizontal(k).toInt()
+        show(null, Rect(left, l.getLineTop(row), left, l.getLineBottom(row)).apply { offset(at[0] + v.totalPaddingLeft, at[1] + v.totalPaddingTop) }, true)
+    }
+
+    private fun show(ep: JSONObject?, at: Rect?, hers: Boolean = false) {
         if (layer == null) resume = ep != null && act.playing
         if (ep != null) act.pausePlay()
-        act.quietHer()
+        if (!hers) act.quietHer() // 她在念的時候點她說的字：不打斷她
+        said = hers; saidTab = act.tab
         cardEp = ep; from = at; stopAt = -1
         own.setText("")
         if (layer == null) layer = Layer().also { act.root.addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)) }
@@ -320,7 +365,8 @@ internal class Words(private val act: NookActivity) {
 
     private fun saveButton() {
         val c = JSONObject(see("card", 0, own.text.toString()))
-        save?.apply { text = c.optString("save"); isEnabled = c.optBoolean("can"); alpha = if (isEnabled) 1f else .45f }
+        val s = str(c, "save")
+        save?.apply { text = s ?: ""; visibility = if (s == null) View.GONE else View.VISIBLE }
     }
 
     /** 小卡的字照現在的重畫；他正在打的那格不動 */
@@ -329,6 +375,7 @@ internal class Words(private val act: NookActivity) {
         val c = JSONObject(see("card", 0, own.text.toString()))
         if (!c.has("word")) return closeCard(false)
         card = c
+        own.hint = c.optString("hint")
         act.cuesChanged()
         l.head.apply {
             removeAllViews()
@@ -347,13 +394,17 @@ internal class Words(private val act: NookActivity) {
             if (kinds.length() > 1) addView(act.chipRow((0 until kinds.length()).map { "$it" to kinds.optString(it) }, "${c.optInt("sel")}") { put(op("kind").put("k", it.toInt())); fill() }.apply { setPadding(-dp(12), 0, 0, 0) })
             str(c, "note")?.let { addView(small(it).apply { setPadding(0, dp(4), 0, dp(4)) }) }
             if (c.optBoolean("bones")) addView(act.bones("查字中").apply { setPadding(0, 0, 0, 0) })
+            str(c, "now")?.let { addView(small(it).apply { setPadding(0, dp(4), 0, 0) }) }
             c.optJSONArray("senses")?.let { ss -> senses(this, ss, R.color.bg, { ss.getJSONObject(it).optBoolean("on") }) { put(op("sense").put("k", it)); fill() } }
         }
         l.foot.apply {
             removeAllViews()
-            str(c, "had")?.let { addView(small(it).apply { setPadding(0, 0, 0, dp(4)) }) }
+            str(c, "had")?.let { had -> addView(line(8).apply {
+                addView(small(had), rest())
+                str(c, "take")?.let { t -> addView(act.button(t, false) { val id = c.optLong("id"); closeCard(); take(id) }.apply { setTextColor(col(R.color.muted)) }) }
+            }) }
             addView(line().apply {
-                addView(act.button(c.optString("save"), true) { saveCard() }.also { save = it })
+                addView(act.button("", true) { saveCard() }.also { save = it })
                 if (cardEp != null) addView(act.button("重聽這句", false) { stopAt = c.optLong("to"); act.playFrom(c.optLong("from")) })
                 addView(act.button("講解", false) {
                     val i = if (cardEp != null) c.optInt("i") else -1
@@ -554,6 +605,14 @@ internal class Words(private val act: NookActivity) {
 
     fun has(w: String): Boolean = NativeNook.wordsHits(w).isNotEmpty()
 
+    /** 整張從單字庫拿掉；下面那條可以復原 */
+    private fun take(id: Long) {
+        val got = put(op("take").put("id", id))
+        if (sel == id) { stopClip(); sel = null; edit = null }
+        str(got, "toast")?.let { toast(it, str(got, "undo")) }
+        push(); redraw()
+    }
+
     /** 字表、聽力教材按「＋」：不開小卡，直接存 */
     fun add(op: JSONObject) {
         val got = put(op)
@@ -582,7 +641,7 @@ internal class Words(private val act: NookActivity) {
         bar = v
         act.root.addView(v, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         placeBar(v)
-        act.ui.postDelayed({ if (bar === v) { bar = null; act.root.removeView(v) } }, 6000)
+        act.ui.postDelayed({ if (bar === v) { bar = null; act.root.removeView(v) } }, if (undo == null) 6000 else 10_000) // 有「復原」的多留一下
     }
 
     private fun placeBar(v: View) {
@@ -599,7 +658,6 @@ internal class Words(private val act: NookActivity) {
     var dict = false
         private set
     private var sel: Long? = null
-    private var sure = false
     private var edit: Edit? = null
     private var peek = false
     private var rows = JSONArray()
@@ -754,9 +812,9 @@ internal class Words(private val act: NookActivity) {
         addView(act.soft("去挑一集來聽") { act.setStudy(0) }, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
     })
 
-    private fun choose(id: Long?) { stopClip(); sel = id; sure = false; edit = null; act.render() }
+    private fun choose(id: Long?) { stopClip(); sel = id; edit = null; act.render() }
 
-    private class Row(val word: TextView, val mean: TextView, val from: TextView, val n: TextView, val at: TextView)
+    private class Row(val word: TextView, val mean: TextView, val from: TextView, val n: TextView, val at: TextView, val del: View)
 
     private inner class Rows : BaseAdapter() {
         override fun getCount() = rows.length()
@@ -764,14 +822,14 @@ internal class Words(private val act: NookActivity) {
         override fun getItemId(i: Int) = i.toLong()
         override fun getView(i: Int, old: View?, parent: ViewGroup): View {
             val v = old ?: line(12).apply {
-                minimumHeight = dp(64); setPadding(dp(16), dp(8), dp(16), dp(8))
+                minimumHeight = dp(64); setPadding(dp(16), dp(8), dp(4), dp(8))
                 fun one(size: Float, c: Int, bold: Boolean = false) = text("", size, col(c), bold).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
-                val r = Row(one(16f, R.color.fg, true), one(14f, R.color.fg), one(13f, R.color.muted), small(""), small(""))
+                val r = Row(one(16f, R.color.fg, true), one(14f, R.color.fg), one(13f, R.color.muted), small(""), small(""), act.iconButton(R.drawable.ic_trash, "從單字庫拿掉", size = 18) {})
                 addView(column(2).apply {
                     addView(LinearLayout(act).apply { addView(r.word); addView(r.mean, rest().apply { leftMargin = dp(10) }) }) // 照字的底線對齊
                     addView(r.from)
                 }, rest())
-                addView(r.n); addView(r.at)
+                addView(r.n); addView(r.at); addView(r.del, LinearLayout.LayoutParams(dp(48), dp(48)))
                 tag = r
             }
             val (r, w) = v.tag as Row to getItem(i)
@@ -785,6 +843,8 @@ internal class Words(private val act: NookActivity) {
             val id = w.optLong("id")
             v.background = if (id == sel && side) act.ripple(ROW_R, act.round(ROW_R, act.tone("sel"))) else act.ripple(ROW_R)
             v.setOnClickListener { hideKeys(box); choose(id) }
+            r.del.contentDescription = "從單字庫拿掉：${w.optString("word")}"
+            r.del.setOnClickListener { hideKeys(box); take(id) }
             return v
         }
     }
@@ -805,7 +865,7 @@ internal class Words(private val act: NookActivity) {
         addView(line().apply {
             if (!side) addView(act.iconButton(R.drawable.ic_chevron_left, "回清單", col(R.color.fg)) { choose(null) }, LinearLayout.LayoutParams(dp(48), dp(48)).apply { leftMargin = -dp(12) })
             addView(column().apply {
-                addView(text(i.optString("word"), 24f, col(R.color.fg), true))
+                addView(pick(text(i.optString("word"), 24f, col(R.color.fg), true), null))
                 i.optString("about").takeIf { it.isNotEmpty() }?.let { addView(small(it)) }
             }, rest())
             sound(i)?.let { addView(it) }
@@ -826,9 +886,7 @@ internal class Words(private val act: NookActivity) {
             val off = i.optBoolean("off")
             // 還沒送到後端的不能退出
             if (i.optBoolean("sent")) addView(act.button(if (off) "放回來複習" else "不再出", false) { put(op("retire").put("id", id).put("off", !off)); push(); act.render() }.apply { setTextColor(col(R.color.muted)) })
-            addView(act.button(if (sure) "再按一次就刪掉" else "刪掉", false) {
-                if (!sure) { sure = true; act.render() } else { put(op("delete").put("id", id)); push(); choose(null) }
-            }.apply { setTextColor(col(if (sure) R.color.bad else R.color.muted)) })
+            addView(act.button("刪掉", false) { take(id) }.apply { setTextColor(col(R.color.muted)) })
         })
     }
 
@@ -839,7 +897,7 @@ internal class Words(private val act: NookActivity) {
         addView(small(s.optString("about")))
         val ls = s.optJSONArray("lyrics") ?: JSONArray()
         for (k in 0 until ls.length()) ls.getJSONArray(k).let { l ->
-            addView(column().apply { addView(text(l.optString(0), 15f, col(R.color.fg))); if (!l.isNull(1)) addView(small(l.optString(1))) })
+            addView(column().apply { addView(pick(text(l.optString(0), 15f, col(R.color.fg)), s.optJSONObject("said"))); if (!l.isNull(1)) addView(pick(small(l.optString(1)), null)) })
         }
     }
 
@@ -862,7 +920,7 @@ internal class Words(private val act: NookActivity) {
     private fun meaning(e: JSONObject, means: JSONArray?, none: String, size: Float): View {
         val id = e.optLong("id")
         val now = edit?.takeIf { it.id == id } ?: return line(8).apply {
-            addView(text("", size, col(if ((means?.length() ?: 0) == 0) R.color.muted else R.color.fg)).apply { text = means(means, none); setLineSpacing(0f, 1.2f) }, rest())
+            addView(pick(text("", size, col(if ((means?.length() ?: 0) == 0) R.color.muted else R.color.fg)).apply { text = means(means, none); setLineSpacing(0f, 1.2f) }, null), rest())
             addView(act.soft(if (e.optString("zh").isEmpty()) "寫意思" else "改意思") { edit = Edit(id, e.optString("own"), if (open) R.color.bg else R.color.panel); act.render() })
         }
         return column().apply {
@@ -894,8 +952,8 @@ internal class Words(private val act: NookActivity) {
 
     /** 一句：字標出來、中譯、聽原句、（go）跳回那集、從哪來 */
     private fun sentence(l: JSONObject, go: Boolean): View = column(4).apply {
-        addView(marked(l, 16f))
-        str(l, "zh")?.let { addView(small(it)) }
+        addView(pick(marked(l, 16f), l.optJSONObject("said")))
+        str(l, "zh")?.let { addView(pick(small(it), null)) }
         val vid = str(l, "vid").takeIf { go }
         if (l.optJSONArray("clip") != null || vid != null) addView(line(8).apply {
             clipButton(l)?.let { addView(it) }
@@ -1101,5 +1159,7 @@ internal class Words(private val act: NookActivity) {
     private companion object {
         /** 比平常久就說一聲；字典還在準備時隔這麼久再問 */
         const val SLOW = 8000L
+        /** 選了字跳出的那排裡「講解」的編號 */
+        const val EXPLAIN = 1471
     }
 }

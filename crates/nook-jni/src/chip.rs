@@ -5,6 +5,7 @@
 //! 清單只拿摘要，點開才拿完整內容。
 //! 會連網、讀檔的（chipExamples、chipExFind、chipExPage、chipOpen）和出圖（chipWave）不要在 UI 執行緒叫。
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -110,6 +111,8 @@ struct Opened {
     cursor: Option<u64>,
     /// 選起來的那條（訊號 id）
     sel: Option<SigId>,
+    /// 換過進位的那幾條；沒有的是 16 進位
+    radix: HashMap<SigId, Radix>,
     /// 從第幾列看起
     top: usize,
     /// 上次畫的（點的時候換算時間、列）和畫布大小（CSS 像素）
@@ -126,6 +129,20 @@ impl Opened {
     /// 板子、狀態圖看的那一刻
     fn now(&self) -> u64 {
         self.cursor.unwrap_or(self.start)
+    }
+
+    fn rx(&self, id: SigId) -> Radix {
+        self.radix.get(&id).copied().unwrap_or_default()
+    }
+
+    /// 勾的訊號各用幾進位，照列的順序
+    fn radixes(&self) -> Vec<Radix> {
+        self.picked.iter().map(|&i| self.rx(i)).collect()
+    }
+
+    /// 換進位換的是哪幾條：選起來那條，沒選就勾的全部（同電腦版 chip_radix）
+    fn aim(&self) -> Vec<SigId> {
+        self.sel.map_or_else(|| self.picked.clone(), |s| vec![s])
     }
 
     fn plot_w(&self) -> f64 {
@@ -825,6 +842,7 @@ fn load(path: &Path, ex: Option<&Example>) -> Result<Body, String> {
                 win: cw::full_window(range),
                 cursor: None,
                 sel: None,
+                radix: HashMap::new(),
                 top: 0,
                 shown: None,
                 slots,
@@ -958,7 +976,8 @@ pub(crate) fn seen(lines: Option<Range<usize>>, pick: Option<Range<usize>>) -> O
             wave_at = o.cursor.map(|c| cw::fmt_time(o.scale, c));
             let (win, c) = (o.win, o.cursor);
             let place = (&*ex.seen_name(), &*file);
-            chip_text::wave(&mut o.wave, place, &o.picked, &[], win, (c, None), max).ok()
+            let radix = o.radixes();
+            chip_text::wave(&mut o.wave, place, &o.picked, &radix, win, (c, None), max).ok()
         }
         Body::Src(l) => {
             let l: Vec<String> = (l.iter())
@@ -1099,6 +1118,8 @@ fn wave_json(o: &Opened) -> Value {
         "to": t(o.win.1),
         "cursor": o.cursor.map(t),
         "rows": o.picked.len(),
+        // 換進位那顆鈕上的字：現在用幾進位寫
+        "radix": o.aim().first().map_or(Radix::Hex, |&i| o.rx(i)).label(),
         "top": o.top,
         // 板子上有哪些零件；空的就沒有板子
         "board": (o.slots.iter().map(|s| s.name.as_str()))
@@ -1132,7 +1153,7 @@ pub fn wave_png(w: f64, h: f64, dpr: f64) -> Option<Vec<u8>> {
     let rows = cw::visible(o.picked.len(), o.top, Opened::fit(h));
     o.top = rows.start;
     let ids = o.picked[rows].to_vec();
-    let radix = vec![Radix::Hex; ids.len()];
+    let radix: Vec<Radix> = ids.iter().map(|&i| o.rx(i)).collect();
     let plot = (w - dw::label_w(w)).max(1.0) as u32;
     let v = match o.wave.view(&ids, &radix, o.win, plot, o.cursor) {
         Ok(v) => v,
@@ -1371,6 +1392,11 @@ pub fn act(what: &str, a: f64, b: f64) -> Value {
             } else if b >= dw::AXIS_H {
                 o.cursor = time_at(o, a);
             }
+        }
+        "radix" => {
+            let ids = o.aim();
+            let next = ids.first().map_or(Radix::Hex, |&i| o.rx(i)).next();
+            o.radix.extend(ids.into_iter().map(|i| (i, next)));
         }
         "scroll" if a.is_finite() => {
             let n = o.picked.len();
@@ -2019,6 +2045,55 @@ b11 c
         if let Some(Body::Wave(o)) = lock(&STATE).doc.as_ref().map(|d| &d.body) {
             assert_eq!((o.sel, &o.picked), (Some(go), &vec![go]));
         }
+        forget();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // mutation：wave_png 照舊寫 16 進位 → 畫出來是 FFFE1；seen 沒帶進位 → Natasha 讀到的不是 -31
+    #[test]
+    fn 換進位_負的看得出來_選了就只換那條_她讀到的一樣() {
+        let _g = crate::test_global();
+        forget();
+        let dir = std::env::temp_dir().join(format!("nook-jni-radix-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sum_tb.vcd");
+        let vcd = "$timescale 1ns $end\n$scope module tb $end\n$var wire 20 a sum $end\n\
+                   $var wire 8 b x $end\n$upscope $end\n$enddefinitions $end\n\
+                   #0\nb11111111111111100001 a\nb11111111 b\n#20\nb0 b\n";
+        std::fs::write(&path, vcd).unwrap();
+        let ex: Example = serde_json::from_value(json!({"id": "sum", "title": "累加"})).unwrap();
+        let body = load(&path, None).unwrap();
+        {
+            let mut g = lock(&STATE);
+            g.full = vec![ex];
+            g.doc = Some(Doc {
+                ex: Some("sum".into()),
+                path,
+                body,
+            });
+        }
+        let drawn = || {
+            wave_png(400., 300., 1.).unwrap();
+            let g = lock(&STATE);
+            let Some(Body::Wave(o)) = g.doc.as_ref().map(|d| &d.body) else {
+                panic!("不是波形");
+            };
+            format!("{:?}", o.shown.as_ref().unwrap().0)
+        };
+        assert_eq!(view()["wave"]["radix"], "16 進位");
+        assert!(drawn().contains("FFFE1"));
+        act("radix", 0., 0.);
+        assert_eq!(act("radix", 0., 0.)["wave"]["radix"], "有號 10 進位");
+        let all = drawn();
+        assert!(all.contains("-31") && !all.contains("FF"), "{all}");
+        assert!(seen(None, None).unwrap().text.unwrap().contains("-31"));
+        // 選起第二條：只換它
+        if let Some(Body::Wave(o)) = lock(&STATE).doc.as_mut().map(|d| &mut d.body) {
+            o.sel = Some(o.picked[1]);
+        }
+        assert_eq!(act("radix", 0., 0.)["wave"]["radix"], "2 進位");
+        let one = drawn();
+        assert!(one.contains("-31") && one.contains("11111111"), "{one}");
         forget();
         let _ = std::fs::remove_dir_all(&dir);
     }

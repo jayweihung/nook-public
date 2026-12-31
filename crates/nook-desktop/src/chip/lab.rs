@@ -24,7 +24,10 @@ const BUSY_MS: u64 = 1500;
 /// 右邊讀數那欄多寬；桌子最少留這麼寬，不夠就放到下面（高度固定，選零件時桌子不會跳）
 const INFO_W: f32 = 216.;
 const INFO_H: f32 = 168.;
-const DESK_MIN_W: f32 = 420.;
+/// 桌上有示波器時那欄放寬、放高，擺得下大波形圖
+const SCOPE_W: f32 = 320.;
+const SCOPE_H: f32 = 240.;
+const DESK_MIN_W: f32 = 400.;
 /// 選著的零件的立體圖：右邊那欄放最上面，放在下面時擺左邊
 const PART_W: f32 = 168.;
 const PART_LOW: f32 = 128.;
@@ -81,6 +84,26 @@ pub(crate) fn tasks_view(all: impl Iterator<Item = (String, bool)>, t: &Tokens) 
         )
         .child(div().flex_1().min_w_0().child(say))
     }))
+}
+
+/// 示波器的大波形圖
+fn lab_scope(s: &nook_core::lab::Scope) -> Div {
+    let s = s.clone();
+    let paint = canvas(
+        |_, _, _| {},
+        move |b, _, window, cx| {
+            let m = qt_chart_gpui::GpuiMeasurer::new(window, cx, zoom);
+            let font = window.text_style().font();
+            let (w, h) = (unpx(b.size.width), unpx(b.size.height));
+            for p in dl::scope_chart(&s, w.into(), h.into(), &chip_theme::COLORS, &m) {
+                qt_chart_gpui::paint_prim(&font, 1., zoom(), &p, b.origin, window, cx);
+            }
+        },
+    );
+    (div().w_full().h(px(SCOPE_H)).flex_none().rounded(px(6.)))
+        .overflow_hidden()
+        .bg(rgb(chip_theme::COLORS.bg))
+        .child(paint.size_full())
 }
 
 fn slot(r: &mut Root) -> &mut Option<Spin> {
@@ -457,7 +480,11 @@ impl Root {
                 (div().flex_none().w(px(48.)))
                     .children(l.sending.then(|| small("算…".into(), t.muted))),
             );
-        let wide = self.main_w >= INFO_W + 16. + DESK_MIN_W;
+        // 看桌上有沒有示波器，不看算好了沒：等答案時桌子不會變寬又變窄
+        let scope = b.parts.iter().any(|p| p.kind == "scope");
+        let info_w = if scope { SCOPE_W } else { INFO_W };
+        let info_h = if scope { SCOPE_H + 8. } else { INFO_H };
+        let wide = self.main_w >= info_w + 16. + DESK_MIN_W;
         let tray = b.tray().map(|k| {
             let kind = k.kind.clone();
             let held = matches!(&b.tool, Tool::Place(x, _) if *x == k.kind);
@@ -472,13 +499,22 @@ impl Root {
         let tray = (div().flex().flex_none().flex_wrap().gap(px(2.))).children(tray);
         let desk = self.lab_desk(b, cx);
         let info = self.lab_info(b, t, wide, cx);
+        let info = match b.screen().filter(|_| scope) {
+            Some(s) if wide => (div().flex().flex_col().gap(px(12.)))
+                .child(lab_scope(s))
+                .child(info),
+            Some(s) => (div().flex().gap(px(16.)))
+                .child(lab_scope(s).flex_1().min_w_0())
+                .child(info.flex_1().min_w_0()),
+            None => info,
+        };
         let info = (div().id("lab-info").flex_none().overflow_y_scroll()).child(info);
         let body = (div().flex_1().min_h_0().flex().gap(px(16.)))
             .when(!wide, |d| d.flex_col())
             .child(desk)
             .child(match wide {
-                true => info.w(px(INFO_W)),
-                false => info.h(px(INFO_H)),
+                true => info.w(px(info_w)),
+                false => info.h(px(info_h)),
             });
         let held = l.spin.as_ref().is_some_and(Spin::held);
         let tasks = b.tasks.iter().map(|x| (x.say.clone(), x.done));
@@ -561,7 +597,8 @@ impl Root {
                 let (v, i) = (&f.first()?.1, &f.get(1)?.1);
                 Some(row(&b.title(p), format!("{v} · {i}")))
             });
-            return col().children(warns).children(all);
+            let when = b.moment().map(|s| small(s.into(), t.muted));
+            return col().children(warns).children(all).children(when);
         };
         let kind = b.kind(&p.kind);
         let knobs = kind.map_or(&[][..], |k| &k.set).iter().map(|k| {
@@ -591,9 +628,9 @@ impl Root {
             };
             let bar = (self.chip.lab.bars.as_ref())
                 .and_then(|(_, b)| b.iter().find(|b| b.key == k.key))
-                .map(|b| Slider::new(&b.at).accessibility_label(k.title.clone()));
+                .map(|b| Slider::new(&b.at).accessibility_label(k.name().to_owned()));
             (div().flex().flex_col().gap(px(4.)))
-                .child(row(&k.title, k.say(v)))
+                .child(row(k.name(), k.say(v)))
                 .child(
                     (div().flex().items_center().gap(px(6.)))
                         .child(step(
