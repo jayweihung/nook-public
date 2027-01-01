@@ -264,6 +264,15 @@ fn temp_id(k: i64, i: usize) -> i64 {
     -(k * MAX as i64 + i as i64 + 1)
 }
 
+/// 等待提示換成回答的同一幀就要有字。只收到排版記號或半個連結時先等下一段。
+fn first_frame(text: &str, shown: usize) -> usize {
+    if shown == 0 {
+        typing::first_visible(text)
+    } else {
+        shown
+    }
+}
+
 impl Natasha {
     fn remove_ink(o: &mut Out, lines: &mut Thread<Line>, pictures: &mut HashMap<i64, Seen>) {
         if o.along.ink.take().is_some() {
@@ -330,6 +339,18 @@ impl Natasha {
     /// 正在回、正在念的不是畫面上這一串的：換頁前那一輪（在新的頁直接問，她先把上一句回完）
     fn aside(&self) -> bool {
         self.stray || self.replay.is_none() && self.job_topic.as_deref() != self.lines.topic()
+    }
+
+    /// 每次回來都是目前的全文。還沒可見字時只留在 live，避免把半個連結當成待顯示或被打斷的回答。
+    fn receive_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.typed = first_frame(text, self.typed);
+        if self.typed > 0 {
+            self.partial.clear();
+            self.partial.push_str(text);
+        }
     }
 
     /// 她寫到一半、畫在這一串最後面的字；是別串的就沒有
@@ -2216,9 +2237,7 @@ impl Root {
             self.ink_wrote(&b, cx);
         }
         let n = &mut self.natasha;
-        if !l.partial.is_empty() {
-            n.partial.clone_from(&l.partial);
-        }
+        n.receive_text(&l.partial);
         if let Some(job) = n.job {
             n.drawing.add(job, l.figure.take());
         }
@@ -2649,7 +2668,10 @@ impl Root {
             let n = &mut self.natasha;
             // 存好的整則換上了，字從剛剛顯示到的地方接著長
             n.tail = (n.lines.lines().iter().rfind(|l| l.hers() && !n.aside()))
-                .map(|l| (typing::resume(&l.body, reply, &tail, n.typed), &l.body))
+                .map(|l| {
+                    let at = typing::resume(&l.body, reply, &tail, n.typed);
+                    (first_frame(&l.body, at), &l.body)
+                })
                 .filter(|(at, body)| !none && *at < body.len())
                 .map(|(at, body)| (body.clone(), at));
             let (body, moods) = last.map_or((tail, Vec::new()), |l| (l.body, l.moods));
@@ -4138,6 +4160,42 @@ mod tests {
             assert_eq!(out[1].along.ink.is_some(), keep);
             assert_eq!(out[1].along.shots.len(), 1);
         }
+    }
+
+    #[test]
+    fn incomplete_opening_does_not_keep_typing_or_leave_an_interrupted_bubble() {
+        for text in ["[熱鍋](", "**", "   "] {
+            let mut n = Natasha {
+                job: Some(1),
+                ..Default::default()
+            };
+            n.receive_text(text);
+            assert!(n.waiting() && n.wrote().is_empty());
+            n.job = None;
+            assert!(!n.growing() && !n.half());
+            n.closing = true;
+            n.close_missed();
+            assert!(!n.waiting() && !n.growing() && n.wrote().is_empty());
+        }
+        let mut n = Natasha::default();
+        n.receive_text("[熱鍋](");
+        n.receive_text("[熱鍋](abc)再下菜");
+        assert_eq!(typing::tidy(n.wrote(), n.typed), "[熱鍋](abc)");
+        assert!(n.growing());
+    }
+
+    #[test]
+    fn natasha_first_frame() {
+        for text in ["熱鍋再下菜", "**熱鍋**再下菜", "[熱鍋](abc)再下菜"] {
+            let body = typing::tidy(text, first_frame(text, 0));
+            assert!(body.contains('熱') && !body.contains("再下菜"), "{text}");
+        }
+        assert_eq!(first_frame("[熱鍋](", 0), 0);
+        let text = "熱鍋再下菜";
+        let at = typing::resume(text, text, "", 0);
+        assert_eq!(first_frame(text, at), "熱".len());
+        let at = typing::resume(text, text, "熱鍋", "熱鍋".len());
+        assert_eq!(first_frame(text, at), "熱鍋".len());
     }
 
     #[test]
