@@ -377,11 +377,16 @@ impl Hot {
     }
 
     fn status_json(&self, now: i64, tz: i32) -> Value {
-        if self.loaded_at.is_none() && self.saved.at == 0 {
-            return json!({ "text": "載入中…", "red": false, "running": false });
-        }
         let at = self.list.at.as_deref().and_then(trend::iso_ms);
-        let s = trend::status_line(&self.status, at, now, tz);
+        let mut s = trend::status_line(&self.status, at, now, tz);
+        // loaded_at 也記錄失敗的嘗試。沒有狀態或清單時間可用時，不推斷排程沒跑過。
+        if self.saved.raw("status").is_null() && at.is_none() {
+            s.text = if self.loaded_at.is_none() {
+                "載入中…".into()
+            } else {
+                String::new()
+            };
+        }
         // 深入查那一行：報告分頁都寫；熱門分頁只寫這台按的（mine）
         let deep = self.deep(now).map(|(topic, run)| {
             json!({ "text": run.text(&topic), "red": !run.busy(), "mine": self.asked.is_some() })
@@ -506,7 +511,7 @@ impl Hot {
             "sorts": trend::Sort::ALL.map(|s| chip(s.key().into(), s.label().into(), s == by)),
             "notes": lines(topic.map_or(Vec::new(), |q| notes(q).1)),
             "groups": groups,
-            "empty": if self.loaded_at.is_none() && self.saved.at == 0 { None } else { empty },
+            "empty": if self.saved.raw("list").is_null() { None } else { empty },
         })
     }
 
@@ -645,7 +650,7 @@ impl Hot {
             "listen": star.is_some() && n_star > 0,
             "again": star.is_some() && self.last_queue().len() > 1,
             "groups": groups,
-            "empty": if self.loaded_at.is_none() && self.saved.at == 0 { None } else { empty },
+            "empty": if self.saved.raw("videos").is_null() { None } else { empty },
         })
     }
 
@@ -654,7 +659,7 @@ impl Hot {
         json!({
             "reports": self.reports.iter().map(one).collect::<Vec<_>>(),
             "open": self.reports.iter().find(|r| r.name == self.prefs.report).map(one),
-            "empty": (self.reports.is_empty() && self.loaded_at.is_some()).then_some("還沒有報告"),
+            "empty": (self.reports.is_empty() && !self.saved.raw("reports").is_null()).then_some("還沒有報告"),
         })
     }
 
@@ -1427,6 +1432,29 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn missing_snapshots_are_not_empty_results() {
+        let mut h = Hot::default();
+        assert_eq!(h.view(0)["status"]["text"], "載入中…");
+        h.loaded_at = Some(1);
+        h.note = Some("中途斷線".into());
+        for tab in ["hot", "videos", "reports"] {
+            h.prefs.tab = tab.into();
+            let v = h.view(0);
+            assert_eq!(v["note"], "中途斷線");
+            assert_eq!(v["status"]["text"], "");
+            assert!(v["empty"].is_null(), "{tab}: {v}");
+        }
+        h.saved.set("reports", json!([]), 1);
+        h.parse();
+        assert_eq!(h.view(0)["empty"], "還沒有報告");
+        h.prefs.tab = "hot".into();
+        assert!(h.view(0)["empty"].is_null());
+        h.saved.set("list", json!({"rows": []}), 2);
+        h.parse();
+        assert!(h.view(0)["empty"].as_str().unwrap().contains("還沒有熱門"));
+    }
 
     const VID: &str = "abcdefghijk";
     const VID2: &str = "ABCDEFGHIJK";
