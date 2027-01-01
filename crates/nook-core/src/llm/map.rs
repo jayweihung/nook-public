@@ -400,7 +400,7 @@ pub enum Make {
 }
 
 /// 數學課的互動種類
-const MATH: [&str; 52] = [
+const MATH: [&str; 55] = [
     "vector",
     "matmul",
     "tile",
@@ -445,6 +445,9 @@ const MATH: [&str; 52] = [
     "loglog",
     "scale",
     "sweep",
+    "splitdoc",
+    "maskmean",
+    "strideeval",
     "noise",
     "process",
     "expo",
@@ -2134,6 +2137,35 @@ mod tests {
         }
         let b = lesson(json!({"key": "m", "build": {"kind": "matrix"}})).build;
         assert_eq!(b.kind, Make::None);
+    }
+
+    #[test]
+    fn 評估課載入各自的互動和進度() {
+        let mut toys = Toys::default();
+        for (key, kind, params, state) in [
+            ("eval-2", "splitdoc", json!({"docs": 2}), json!({"mode": 1})),
+            (
+                "math-27",
+                "maskmean",
+                json!({"lengths": [2, 6]}),
+                json!({"a": 3}),
+            ),
+            (
+                "eval-3",
+                "strideeval",
+                json!({"strides": [1, 2, 4]}),
+                json!({"win": 2}),
+            ),
+        ] {
+            let b: Build = serde_json::from_value(json!({"kind": kind, "params": params})).unwrap();
+            assert_eq!(b.kind, Make::Math(kind));
+            assert_eq!(b.params, params);
+            toys.put(key, Some(state), None);
+        }
+        toys.put("math-27", None, None);
+        assert_eq!(toys.get("eval-2"), Some(&json!({"mode": 1})));
+        assert_eq!(toys.get("math-27"), None);
+        assert_eq!(toys.get("eval-3"), Some(&json!({"win": 2})));
     }
 
     #[test]

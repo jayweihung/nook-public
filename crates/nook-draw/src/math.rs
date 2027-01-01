@@ -19,6 +19,7 @@ mod descent;
 mod dpo;
 mod dram;
 mod entropy;
+mod eval;
 mod expo;
 mod eye;
 mod gelu;
@@ -158,6 +159,7 @@ enum Kind {
     Loglog(loglog::Loglog),
     Scale(scale::Scale),
     Sweep(sweep::Sweep),
+    Eval(eval::Eval),
     Noise(noise::Noise),
     Expo(expo::Expo),
     Loops(loops::Loops),
@@ -241,6 +243,7 @@ impl Math {
             "bits" => Kind::Bits(bits::Bits::new()),
             "loglog" => Kind::Loglog(loglog::Loglog::new(params)),
             "scale" => Kind::Scale(scale::Scale::new(params)?),
+            "splitdoc" | "maskmean" | "strideeval" => Kind::Eval(eval::Eval::new(kind, params)?),
             "sweep" => Kind::Sweep(sweep::Sweep::new(params)?),
             "noise" => Kind::Noise(noise::Noise::new(params)),
             "process" => Kind::Process(process::Process::new(params)),
@@ -300,6 +303,7 @@ impl Math {
             Kind::Loglog(p) => p,
             Kind::Scale(p) => p,
             Kind::Sweep(p) => p,
+            Kind::Eval(p) => p,
             Kind::Noise(p) => p,
             Kind::Process(p) => p,
             Kind::Expo(p) => p,
@@ -357,6 +361,7 @@ impl Math {
             Kind::Loglog(p) => p,
             Kind::Scale(p) => p,
             Kind::Sweep(p) => p,
+            Kind::Eval(p) => p,
             Kind::Noise(p) => p,
             Kind::Process(p) => p,
             Kind::Expo(p) => p,
