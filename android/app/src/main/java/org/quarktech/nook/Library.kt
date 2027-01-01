@@ -353,7 +353,7 @@ internal class Library(private val act: NookActivity) {
             addView(add, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)); addView(more)
         })
         addView(error)
-        foreground = act.ripple(IN_R)
+        foreground = act.bookFeedback(IN_R)
         tag = Cell(cover, score, title, sub, step, wiki, tap, add, more, error)
     }
 

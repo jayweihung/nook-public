@@ -57,6 +57,20 @@ internal fun NookActivity.round(r: Int, c: Int) = GradientDrawable().apply { cor
 /** 按下的水波，照 r 的圓角切；over 是平常的底 */
 internal fun NookActivity.ripple(r: Int, over: Drawable? = null) = RippleDrawable(ColorStateList.valueOf(tone("sel")), over, round(r, Color.WHITE))
 
+/** 開書卡片改用靜態前景，避免第一次點擊時等待水波繪製（#692）。 */
+internal fun NookActivity.bookFeedback(r: Int) = round(r, Color.TRANSPARENT).apply {
+    val ink = col(R.color.fg) and 0x00FFFFFF
+    setColor(ColorStateList(
+        arrayOf(
+            intArrayOf(android.R.attr.state_pressed),
+            intArrayOf(android.R.attr.state_focused),
+            intArrayOf(android.R.attr.state_hovered),
+            intArrayOf(),
+        ),
+        intArrayOf(ink or 0x29000000, ink or 0x1F000000, ink or 0x14000000, Color.TRANSPARENT),
+    ))
+}
+
 internal val NookActivity.wide get() = roomW >= 600
 /** 這一頁有多寬（dp）：螢幕寬扣掉旁邊那欄 Natasha */
 internal val NookActivity.roomW get() = resources.configuration.screenWidthDp - natW

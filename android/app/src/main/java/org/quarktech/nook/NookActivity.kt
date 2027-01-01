@@ -1823,7 +1823,8 @@ class NookActivity : Activity() {
     private fun resumeTile(b: JSONObject) = LinearLayout(this).apply {
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(10), dp(10), dp(16), dp(10))
-        background = ripple(CARD_R, round(CARD_R, tone("card")))
+        background = round(CARD_R, tone("card"))
+        foreground = bookFeedback(CARD_R)
         layoutParams = LinearLayout.LayoutParams(dp(268), WRAP_CONTENT)
         addView(Cover(this@NookActivity).also { showCover(it, b, true) }, LinearLayout.LayoutParams(dp(56), WRAP_CONTENT).apply { rightMargin = dp(14) })
         val pct = b.optDouble("percent", 0.0)
@@ -1907,7 +1908,7 @@ class NookActivity : Activity() {
         }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         val kind = if (a.isNull("kind") || a.isNull("book")) null else a.optString("kind")
         if (kind != null) {
-            background = ripple(CARD_R, background)
+            foreground = bookFeedback(CARD_R)
             setOnClickListener {
                 openBook(JSONObject().put("id", a.getLong("book")).put("title", a.optString("title")).put("kind", kind), a.optString("location"))
             }
@@ -4898,7 +4899,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             val tap = FrameLayout(context).apply { setPadding(dp(16), dp(16), dp(6), dp(6)); addView(wiki) }
             addView(FrameLayout(context).apply { addView(cover); addView(tap, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END)) })
             addView(title); addView(sub); addView(step)
-            foreground = ripple(IN_R)
+            foreground = bookFeedback(IN_R)
             tag = Cell(cover, title, sub, step, wiki, tap)
         }
 
