@@ -275,7 +275,6 @@ fn curation(start: bool, expected: jlong) -> Value {
     }
     let mut view = json!(p);
     view["round"] = json!(round);
-    view["note"] = json!(nook_core::curation::NOTE);
     view
 }
 

@@ -87,19 +87,19 @@ impl Root {
     fn update_curation(&mut self, start: bool, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
         let c = &mut self.catalog;
-        if !c.curation_visible
-            || c.curation_busy
-            || (start && !c.curation.as_ref().is_some_and(|p| p.enabled))
-        {
+        if !c.curation_visible || c.curation_busy {
             return;
+        }
+        if start {
+            let Some(panel) = c.curation.as_mut().filter(|p| p.enabled) else {
+                return;
+            };
+            panel.sending();
+            cx.notify();
         }
         c.curation_busy = true;
         c.curation_seq += 1;
         let seq = c.curation_seq;
-        if start {
-            c.curation = Some(curation::Panel::sending());
-            cx.notify();
-        }
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let panel = cx
@@ -643,7 +643,7 @@ impl Root {
                                         div()
                                             .text_size(tx(12.))
                                             .text_color(rgb(t.muted))
-                                            .child(curation::NOTE),
+                                            .child(p.note.clone()),
                                     )
                                 })
                         }))

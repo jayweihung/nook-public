@@ -6,24 +6,36 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const PATH: &str = "/knowledge/library/curation-status";
-pub const NOTE: &str = "只自動下載已核准版本。與夜間共用每天 46 次上限，保留 4 次給手動下載。每天可按 3 次，間隔 1 小時，排入後即使額度不足也算一次。";
+const LIMITS: &str =
+    "保留 4 次給單本下載。每天可按 3 次，間隔 1 小時，排入後即使額度不足也算一次。";
 
 #[derive(Serialize)]
 pub struct Panel {
     pub words: String,
+    pub note: String,
     pub enabled: bool,
     pub show_button: bool,
     pub poll_ms: u64,
 }
 
 impl Panel {
-    pub fn sending() -> Self {
-        Self {
-            words: "正在送出找書要求…".into(),
-            enabled: false,
-            show_button: true,
-            poll_ms: 0,
-        }
+    pub fn sending(&mut self) {
+        self.words = "正在送出找書要求…".into();
+        self.enabled = false;
+        self.poll_ms = 0;
+    }
+}
+
+fn manual_note(v: &Value) -> String {
+    // 夜間和手動的選書規則可能不同，舊版服務沒有回傳手動模式。
+    let rule = if v["manual_score_only"].as_bool() == Some(true) {
+        "依分數由高到低下載 40 分以上的書，不逐本核對授權或版本。"
+    } else {
+        "只自動下載已核准版本。"
+    };
+    match v["daily_attempt_limit"].as_u64() {
+        Some(n) if n > 0 => format!("{rule}與夜間共用額度，每天最多試 {n} 次，{LIMITS}"),
+        _ => format!("{rule}與夜間共用額度，{LIMITS}"),
     }
 }
 
@@ -106,6 +118,7 @@ fn status(v: &Value) -> Option<Panel> {
     if current.is_object() {
         return Some(Panel {
             words: describe(current, true),
+            note: manual_note(v),
             enabled: false,
             show_button: true,
             poll_ms: 5000,
@@ -123,6 +136,7 @@ fn status(v: &Value) -> Option<Panel> {
     }
     Some(Panel {
         words: words.join("　"),
+        note: manual_note(v),
         enabled: blocked.is_null(),
         show_button: true,
         poll_ms: match blocked.as_str() {
@@ -151,6 +165,7 @@ impl Client {
         let run: Value = resp.body_mut().read_json()?;
         Ok(Panel {
             words: describe(&run, true),
+            note: manual_note(&run),
             enabled: false,
             show_button: true,
             poll_ms: 1500,
@@ -174,6 +189,7 @@ impl Client {
         };
         Some(Panel {
             words: text.into(),
+            note: LIMITS.into(),
             enabled: false,
             show_button: start,
             poll_ms: if start { 2500 } else { 0 },
@@ -186,6 +202,45 @@ mod tests {
     use super::*;
     use crate::api::tests::{client, reply, serve_many};
     use serde_json::json;
+
+    #[test]
+    fn 立即找書顯示服務回報的共用上限() {
+        let mut data =
+            json!({"can_start":true,"current":null,"blocked":null,"manual_score_only":true});
+        for limit in [146, 46] {
+            data["daily_attempt_limit"] = json!(limit);
+            let mut p = status(&data).unwrap();
+            p.sending();
+            assert!(p.note.contains(&format!("每天最多試 {limit} 次")));
+            assert!(p.note.contains("保留 4 次"));
+        }
+        for limit in [Value::Null, json!(0), json!("146"), json!(-1)] {
+            data["daily_attempt_limit"] = limit;
+            let p = status(&data).unwrap();
+            assert!(!p.note.contains("每天最多試") && !p.note.contains("46 次"));
+            assert!(p.note.contains("共用") && p.enabled);
+        }
+    }
+
+    #[test]
+    fn 立即找書說明只看本人按鈕的模式() {
+        let mut data = json!({"can_start":true,"current":null,"blocked":null,"score_only":true});
+        for mode in [Value::Null, json!(false), json!("true")] {
+            data["manual_score_only"] = mode;
+            assert!(status(&data).unwrap().note.contains("已核准版本"));
+        }
+        data["manual_score_only"] = json!(true);
+        for current in [Value::Null, json!({"stage":"queued"})] {
+            data["current"] = current;
+            let mut panel = status(&data).unwrap();
+            panel.sending();
+            assert!(!panel.enabled);
+            let view = serde_json::to_value(panel).unwrap();
+            let note = view["note"].as_str().unwrap();
+            assert!(note.contains("40 分以上") && note.ends_with(LIMITS));
+            assert!(!note.contains("已核准版本"));
+        }
+    }
 
     #[test]
     fn 只有明確可用才能啟動() {
@@ -249,7 +304,11 @@ mod tests {
     #[test]
     fn 只在點擊送一次空請求_逾時和退回不重送() {
         let (base, h) = serve_many(vec![
-            reply("202 Accepted", "", br#"{"source":"zlib","stage":"queued"}"#),
+            reply(
+                "202 Accepted",
+                "",
+                br#"{"source":"zlib","stage":"queued","manual_score_only":true,"daily_attempt_limit":146}"#,
+            ),
             reply(
                 "200 OK",
                 "",
@@ -264,7 +323,10 @@ mod tests {
         let c = client(&base);
         let p = c.curation(true).unwrap();
         assert!(!p.enabled && p.poll_ms > 0 && p.words.contains("排隊"));
-        assert!(c.curation(false).unwrap().enabled);
+        assert!(p.note.contains("40 分以上") && p.note.contains("每天最多試 146 次"));
+        let old = c.curation(false).unwrap();
+        assert!(old.enabled && old.note.contains("已核准版本"));
+        assert!(!old.note.contains("46 次"));
         assert!(c.curation(true).unwrap().words.contains("Z-Library"));
         assert!(c.curation(true).unwrap().words.contains("3 次"));
         assert!(c.curation(true).is_none() && c.curation(false).is_none());
