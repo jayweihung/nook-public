@@ -90,11 +90,19 @@ fn progress_json(p: Option<Progress>) -> Value {
 }
 
 /// 匯入進度：`{"line","pct"}`（還在跑）、`{"have":true,"doc"}`、`{"failed","retry"}`；一次沒問到回 `{"line":""}` 再問
-pub fn progress(task: &str) -> Value {
-    match api().and_then(|a| a.anna_progress(task)) {
+pub fn progress(task: &str, since_ok_ms: u64) -> Value {
+    progress_reply(api().and_then(|a| a.anna_progress(task)), since_ok_ms)
+}
+
+fn progress_reply(got: Result<Option<Progress>, ApiError>, since_ok_ms: u64) -> Value {
+    match got {
         Ok(p) => progress_json(p),
         Err(e @ ApiError::Unauthorized) => api_err(e),
-        Err(_) => json!({ "line": "", "pct": -1 }),
+        Err(_) if since_ok_ms < anna::GIVE_UP_MS => json!({ "line": "", "pct": -1 }),
+        Err(e) => json!({
+            "failed": format!("一直看不到進度（{e}），到書架看看有沒有進來"),
+            "retry": true,
+        }),
     }
 }
 
@@ -182,8 +190,14 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_annaProgress<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     task: JString<'l>,
+    since_ok_ms: jlong,
 ) -> jstring {
-    call(env, |env| Ok(text(progress(&string(env, &task)?))))
+    call(env, |env| {
+        Ok(text(progress(
+            &string(env, &task)?,
+            since_ok_ms.max(0) as u64,
+        )))
+    })
 }
 
 #[no_mangle]
@@ -218,6 +232,26 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_annaCover<'l>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 匯入進度斷線只等五分鐘_有回覆仍照常處理() {
+        let offline = |ms| progress_reply(Err(ApiError::Http(503)), ms);
+        assert_eq!(offline(299_999), json!({"line":"", "pct":-1}));
+        let late = offline(300_000);
+        assert!(late["failed"].as_str().unwrap().contains("書架"));
+        assert_eq!(late["retry"], true);
+        let p = Progress {
+            status: "downloading".into(),
+            progress: 0.25,
+            ..Progress::default()
+        };
+        assert_eq!(progress_reply(Ok(Some(p)), 310_000)["pct"], 25);
+        assert_eq!(progress_reply(Ok(None), 310_000)["retry"], false);
+        assert_eq!(
+            progress_reply(Err(ApiError::Unauthorized), 310_000)["login"],
+            true
+        );
+    }
 
     #[test]
     fn 只接受兩種來源_空字串讀取() {

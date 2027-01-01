@@ -250,7 +250,7 @@ public final class NativeNook {
 
     public static native String annaImport(String raw);
 
-    public static native String annaProgress(String task);
+    public static native String annaProgress(String task, long sinceOkMs);
 
     /** 空字串讀取下次搜尋的來源，anna 或 zlib 才寫入。 */
     public static native String bookSource(String change);

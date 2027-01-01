@@ -1,6 +1,7 @@
 package org.quarktech.nook
 
 import android.app.AlertDialog
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -187,15 +188,19 @@ internal class Anna(private val act: NookActivity) {
                 bar.visibility = View.GONE; meta.text = why; meta.setTextColor(col(R.color.warn))
                 show(if (retry) act.button("重試", false) { start() } else View(act))
             }
-            fun track(task: String): Unit = later(2000) {
-                run(d, { NativeNook.annaProgress(task) }) { j ->
+            // 和 postDelayed 用同一個時鐘，深度睡眠期間沒查進度，不算斷線。
+            fun track(task: String, lastOk: Long = SystemClock.uptimeMillis()): Unit = later(2000) {
+                if (dlg !== d || !d.isShowing || !act.signedIn) return@later
+                run(d, { NativeNook.annaProgress(task, SystemClock.uptimeMillis() - lastOk) }) { j ->
                     when {
                         // shortcut: 等 1.5 秒讓書架重拿回來再找這本給「打開」；書架很慢時只寫已在書庫，要的話改成書架拿到時通知
                         j.optBoolean("have") -> { act.loadShelf(quiet = true); later(1500) { if (dlg === d) have(j.optLong("doc")) }; if (bookQuota.shouldRefresh(rowSource)) loadQuota() }
                         j.has("failed") -> { failed(j.optString("failed"), j.optBoolean("retry")); if (bookQuota.shouldRefresh(rowSource)) loadQuota() }
+                        j.has("error") -> failed(j.optString("error"), true)
+                        j.optInt("pct", -1) < 0 -> track(task, lastOk)
                         else -> {
                             act.str(j, "line")?.let { meta.text = it; meta.setTextColor(col(R.color.muted)) }
-                            j.optInt("pct", -1).takeIf { it >= 0 }?.let { bar.progress = it }
+                            bar.progress = j.optInt("pct")
                             track(task)
                         }
                     }

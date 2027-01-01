@@ -26,6 +26,7 @@ use nook_core::spot::InChip;
 pub(super) struct Src {
     pub(super) path: PathBuf,
     lines: Vec<SharedString>,
+    widest: usize,
     /// 每一行上色的段
     toks: Vec<Vec<(Range<usize>, Tok)>>,
     /// 亮的那一行（從 0 起）
@@ -194,7 +195,7 @@ impl Src {
         nook_core::chip_text::source(&self.lines, seen, max)
     }
 
-    /// 亮第 `line` 行（從 1 起）、捲到中間
+    /// 亮第 `line` 行（從 1 起），讓行首可見
     pub(super) fn goto(&mut self, line: usize, scroll: &UniformListScrollHandle) {
         let i = line
             .saturating_sub(1)
@@ -203,18 +204,47 @@ impl Src {
         self.to = None;
         self.span = None;
         self.copied = None;
+        // 同檔跳行會沿用捲動位置，先回到行首，避免短行整行落在畫面左側。
+        let handle = scroll.0.borrow().base_handle.clone();
+        handle.set_offset(gpui_kit::point(Pixels::ZERO, handle.offset().y));
         scroll.scroll_to_item(i, ScrollStrategy::Center);
+    }
+}
+
+// GPUI 的清單只量一行。中文字型的實際寬度不一定是等寬英文字的兩倍。
+fn widest_line<W: Ord>(
+    lines: &[SharedString],
+    mut measure: impl FnMut(usize, &SharedString) -> W,
+) -> usize {
+    lines
+        .iter()
+        .enumerate()
+        .max_by_key(|(i, line)| measure(*i, line))
+        .map_or(0, |(i, _)| i)
+}
+
+fn token_font(k: Tok) -> HighlightStyle {
+    HighlightStyle {
+        font_weight: (k == Tok::Keyword).then_some(FontWeight::SEMIBOLD),
+        font_style: (k == Tok::Comment).then_some(FontStyle::Italic),
+        ..Default::default()
     }
 }
 
 /// 讀本機檔：太大、不是 UTF-8 就說不能開
 type Lines = (
+    usize,
     Vec<SharedString>,
     Vec<Vec<(Range<usize>, Tok)>>,
     Vec<(&'static str, &'static str)>,
 );
 
-fn read(path: &Path) -> Result<Lines, String> {
+fn read(
+    path: &Path,
+    system: std::sync::Arc<gpui_kit::TextSystem>,
+    mono: SharedString,
+    size: Pixels,
+) -> Result<Lines, String> {
     let name = file_name(path);
     let f = std::fs::File::open(path).map_err(|e| format!("{name}：{e}"))?;
     let mut buf = Vec::new();
@@ -226,31 +256,73 @@ fn read(path: &Path) -> Result<Lines, String> {
     }
     let text = String::from_utf8(buf).map_err(|_| format!("{name}：不是文字檔（UTF-8）"))?;
     let text = eda::src_text(&text);
-    let lines = text
+    let lines: Vec<_> = text
         .split('\n')
         .map(|l| SharedString::from(l.to_owned()))
         .collect();
-    Ok((lines, eda::hdl_tokens(&text), eda::hdl_glossary(&text)))
+    let toks = eda::hdl_tokens(&text);
+    let style = gpui_kit::TextStyle {
+        font_family: mono,
+        ..Default::default()
+    };
+    // 在讀檔的背景工作量一次，每批釋放排版快取，避免整份檔案的字形常駐。
+    let mut layout = gpui_kit::WindowTextSystem::new(system.clone());
+    let mut runs = Vec::new();
+    let widest = widest_line(&lines, |i, line| {
+        if i != 0 && i % 512 == 0 {
+            layout = gpui_kit::WindowTextSystem::new(system.clone());
+        }
+        if line.is_empty() {
+            return Pixels::default();
+        }
+        runs.clear();
+        let mut start = 0;
+        for (range, token) in &toks[i] {
+            if !matches!(token, Tok::Keyword | Tok::Comment) {
+                continue;
+            }
+            if start < range.start {
+                runs.push(style.to_run(range.start - start));
+            }
+            runs.push(
+                style
+                    .clone()
+                    .highlight(token_font(*token))
+                    .to_run(range.len()),
+            );
+            start = range.end;
+        }
+        if start < line.len() {
+            runs.push(style.to_run(line.len() - start));
+        }
+        layout.layout_line(line.clone(), size, &runs, None).width
+    });
+    Ok((widest, lines, toks, eda::hdl_glossary(&text)))
 }
 
 impl Root {
     /// 打開原始碼；`self.chip.goto` 指到這個檔就亮那一行
     pub(super) fn chip_open_src(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.chip_loading(cx);
+        let system = cx.text_system().clone();
+        let mono = cx.theme().mono_font_family.clone();
+        let size = tx(13.);
         cx.spawn(async move |this, cx| {
             let p = path.clone();
             let got = cx
                 .background_executor()
-                .spawn(async move { read(&p) })
+                .spawn(async move { read(&p, system, mono, size) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 let line = match r.chip.goto.take() {
                     Some((p, InChip::Line(l))) if p == path => Some(l),
                     _ => None,
                 };
-                let got = got.map(|(lines, toks, gloss)| {
+                let got = got.map(|(widest, lines, toks, gloss)| {
+                    r.chip.src_scroll = UniformListScrollHandle::new();
                     let mut s = Src {
                         path,
+                        widest,
                         lines,
                         toks,
                         hl: None,
@@ -272,7 +344,7 @@ impl Root {
         .detach();
     }
 
-    /// 中間：行號＋原始碼，一行一列（長的行不換行，超出畫面的切掉）
+    /// 中間：行號＋原始碼，一行一列（長行左右捲動）
     pub(super) fn chip_src(&self, s: &Src, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let digits = s.lines.len().to_string().len();
         let mono = cx.theme().mono_font_family.clone();
@@ -347,6 +419,10 @@ impl Root {
                     }),
                 )
                 .size_full()
+                .with_width_from_item(Some(s.widest))
+                .with_horizontal_sizing_behavior(
+                    gpui_kit::ListHorizontalSizingBehavior::Unconstrained,
+                )
                 .track_scroll(&self.chip.src_scroll),
             )
             // 在字上按住拖：選一片字（像一般編輯器），複製鈕、⌘C／Ctrl+C 拿走；行號那欄照舊點選整行
@@ -449,9 +525,7 @@ fn code(
             })
             .into(),
         ),
-        font_weight: (k == Tok::Keyword).then_some(FontWeight::SEMIBOLD),
-        font_style: (k == Tok::Comment).then_some(FontStyle::Italic),
-        ..Default::default()
+        ..token_font(k)
     };
     let hl: Vec<_> = (toks.iter())
         .filter(|(r, k)| {
@@ -497,9 +571,21 @@ fn code(
 mod tests {
     use super::*;
 
+    #[test]
+    fn mixed_source_uses_layout_width_instead_of_column_count() {
+        // macOS Menlo 13：欄數是 20、18，但實際排版寬度是 130、140.88。
+        let lines = ["中文中文中文中文中文", "abcdefghijklmnopqr"].map(SharedString::from);
+        let measure = |_: usize, line: &SharedString| if line.is_ascii() { 14088 } else { 13000 };
+        assert_eq!(widest_line(&lines, measure), 1);
+        let [a, b] = lines;
+        assert_eq!(widest_line(&[b, a], measure), 0);
+        assert_eq!(widest_line(&[], measure), 0);
+    }
+
     fn src(lines: &[&str]) -> Src {
         Src {
             path: PathBuf::from("a.v"),
+            widest: 0,
             lines: lines
                 .iter()
                 .map(|l| SharedString::from(l.to_string()))
@@ -512,6 +598,24 @@ mod tests {
             dragging: false,
             gloss: Vec::new(),
         }
+    }
+
+    #[test]
+    fn jump_to_line_reveals_start_after_scrolling_right() {
+        let mut s = src(&["// a very long comment", "endmodule"]);
+        let scroll = UniformListScrollHandle::new();
+        let handle = scroll.0.borrow().base_handle.clone();
+        handle.set_offset(gpui_kit::point(gpui_kit::px(-120.), gpui_kit::px(-16.)));
+        s.span = Some(((0, 3), (0, 4)));
+
+        s.goto(2, &scroll);
+
+        assert_eq!(
+            handle.offset(),
+            gpui_kit::point(Pixels::ZERO, gpui_kit::px(-16.))
+        );
+        assert_eq!(s.picked(), Some(1..=1));
+        assert_eq!(s.copy(), "endmodule");
     }
 
     #[test]
