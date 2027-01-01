@@ -75,7 +75,7 @@ pub fn import(raw: &str) -> Value {
 fn progress_json(p: Option<Progress>) -> Value {
     match p {
         None => {
-            json!({ "failed": "看不到進度了（只留幾分鐘），到書架看看有沒有進來", "retry": false })
+            json!({ "failed": anna::MISSING_PROGRESS, "retry": false })
         }
         Some(p) if p.done() => json!({ "have": true, "doc": p.doc_id }),
         Some(p) if p.failed() => json!({
@@ -95,10 +95,12 @@ pub fn progress(task: &str, since_ok_ms: u64) -> Value {
 }
 
 fn progress_reply(got: Result<Option<Progress>, ApiError>, since_ok_ms: u64) -> Value {
+    if anna::keep_polling(&got, since_ok_ms) {
+        return json!({ "line": "", "pct": -1 });
+    }
     match got {
         Ok(p) => progress_json(p),
         Err(e @ ApiError::Unauthorized) => api_err(e),
-        Err(_) if since_ok_ms < anna::GIVE_UP_MS => json!({ "line": "", "pct": -1 }),
         Err(e) => json!({
             "failed": format!("一直看不到進度（{e}），到書架看看有沒有進來"),
             "retry": true,
@@ -235,6 +237,9 @@ mod tests {
 
     #[test]
     fn 匯入進度斷線只等五分鐘_有回覆仍照常處理() {
+        assert_eq!(progress_reply(Ok(None), 2000)["pct"], -1);
+        assert_eq!(progress_reply(Ok(None), 299_999)["pct"], -1);
+        assert_eq!(progress_reply(Ok(None), 300_000)["retry"], false);
         let offline = |ms| progress_reply(Err(ApiError::Http(503)), ms);
         assert_eq!(offline(299_999), json!({"line":"", "pct":-1}));
         let late = offline(300_000);

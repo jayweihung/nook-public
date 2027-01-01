@@ -412,16 +412,16 @@ impl Root {
                     .background_executor()
                     .spawn(async move { a.anna_progress(&t) })
                     .await;
-                let got_ok = got.is_ok();
+                let got_ok = matches!(got, Ok(Some(_)));
                 let go_on = this.update(cx, |r, cx| {
                     let out = matches!(got, Err(ApiError::Unauthorized));
                     let Some(s) = r.anna_reply(&api, open, out, cx) else {
                         return false;
                     };
+                    if anna::keep_polling(&got, last_ok.elapsed().as_millis() as u64) {
+                        return true;
+                    }
                     let (row, more) = match got {
-                        Err(_) if last_ok.elapsed() < Duration::from_millis(anna::GIVE_UP_MS) => {
-                            return true
-                        }
                         Err(e) => (
                             Row::Failed {
                                 why: format!("一直看不到進度（{e}），到書架看看有沒有進來"),
@@ -431,7 +431,7 @@ impl Root {
                         ),
                         Ok(None) => (
                             Row::Failed {
-                                why: "看不到進度了（只留幾分鐘），到書架看看有沒有進來".into(),
+                                why: anna::MISSING_PROGRESS.into(),
                                 retry: false,
                             },
                             false,

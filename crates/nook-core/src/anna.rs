@@ -10,6 +10,13 @@ pub const POLL_MS: u64 = 3000;
 pub const GIVE_UP_MS: u64 = 5 * 60_000;
 /// 匯入進度多久問一次
 pub const IMPORT_POLL_MS: u64 = 2000;
+pub const MISSING_PROGRESS: &str = "五分鐘沒收到進度，請先到書架確認是否已匯入";
+
+/// 多本排隊時，收到工作編號後可能還查不到進度。只重查原工作，不重送匯入。
+pub fn keep_polling(got: &Result<Option<Progress>>, since_ok_ms: u64) -> bool {
+    since_ok_ms < GIVE_UP_MS && !matches!(got, Ok(Some(_)) | Err(ApiError::Unauthorized))
+}
+
 /// 重建書網址用，要跟後端 ANNA_ARCHIVE_BASE_URL 一樣（後端照 source_url 原字比對重複）
 const BASE: &str = "https://annas-archive.gl";
 
@@ -355,7 +362,7 @@ impl Client {
         Ok(Started::Task(g.task_id))
     }
 
-    /// 匯入進度；過期了（後端只留幾分鐘）回 None
+    /// 匯入進度；尚未有紀錄或紀錄已過期時回 None
     pub fn anna_progress(&self, task: &str) -> Result<Option<Progress>> {
         match self.get_json(
             &format!("/knowledge/anna/import/{}/status", id_ok(task)?),
@@ -395,6 +402,31 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 排隊暫無進度仍可接回同一筆_不延長時限() {
+        use crate::api::tests::{client, reply, serve_many};
+        let ok = |b| reply("200 OK", "Content-Type: application/json\r\n", b);
+        let (base, h) = serve_many(vec![
+            reply("404 Not Found", "", b"{}"),
+            ok(br#"{"status":"completed","doc_id":12}"#),
+            ok(br#"{"status":"completed","doc_id":13}"#),
+        ]);
+        let c = client(&base);
+        let missing = c.anna_progress("third");
+        assert!(matches!(missing, Ok(None)));
+        assert!(keep_polling(&missing, 2000));
+        assert!(!keep_polling(&missing, 300_000));
+        assert!(!keep_polling(&Err(ApiError::Unauthorized), 1));
+        for (task, doc) in [("second", 12), ("third", 13)] {
+            let got = c.anna_progress(task);
+            assert!(!keep_polling(&got, 4000));
+            assert_eq!(got.unwrap().unwrap().doc_id, Some(doc));
+        }
+        let requests = h.join().unwrap();
+        assert_eq!(requests[0].lines().next(), requests[2].lines().next());
+        assert!(requests[2].starts_with("get /knowledge/anna/import/third/status "));
+    }
 
     #[test]
     fn 找書跟著預設_切換後匯入沿用原結果_舊連結走_anna() {
