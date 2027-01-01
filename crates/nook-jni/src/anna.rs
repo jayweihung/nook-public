@@ -1,4 +1,4 @@
-//! 書庫的「找書」（Anna，#621，Android）：API、狀態文字在 nook_core::anna，跟桌面同一份；Kotlin 只畫、只排每幾秒問一次。都會連網。
+//! 書庫的「找書」（#1521，Android）：API、狀態文字在 nook_core::anna，跟桌面同一份；Kotlin 只畫、只排每幾秒問一次。都會連網。
 
 use jni::objects::{JClass, JString};
 use jni::sys::{jbyteArray, jlong, jstring};
@@ -48,7 +48,7 @@ pub fn poll(job: &str, secs: u64) -> Value {
     };
     match api().and_then(|a| a.anna_poll(job)) {
         Ok(Search::Waiting { running }) => wait(running),
-        Ok(Search::Failed) => json!({ "note": anna::BLOCKED }),
+        Ok(Search::Failed(message)) => json!({ "note": message }),
         Ok(Search::Done { results, blocked }) if results.is_empty() => {
             json!({ "note": if blocked { anna::BLOCKED } else { anna::NOTHING } })
         }
@@ -83,13 +83,8 @@ fn progress_json(p: Option<Progress>) -> Value {
             "retry": p.retry(),
         }),
         Some(p) => {
-            let pct = p.progress.clamp(0., 100.) as i64;
-            let what = if p.message.is_empty() {
-                &p.status
-            } else {
-                &p.message
-            };
-            json!({ "line": format!("{what} {pct}%"), "pct": pct })
+            let (line, pct) = p.words();
+            json!({ "line": line, "pct": pct })
         }
     }
 }
@@ -103,19 +98,54 @@ pub fn progress(task: &str) -> Value {
     }
 }
 
-/// 頂端那行：`{"line","warn"}`；還沒回報過或拿不到回 `{}`
-pub fn quota() -> Value {
-    match api()
-        .and_then(|a| a.anna_quota())
-        .ok()
-        .and_then(|q| q.words())
-    {
-        Some((line, warn)) => json!({ "line": line, "warn": warn }),
+/// 頂端那行：`{"line","warn","source"}`；還沒回報過或拿不到回 `{}`
+fn quota(source: &str) -> Value {
+    let Ok(src) = source_arg(source) else {
+        return json!({});
+    };
+    let Ok(q) = api().and_then(|a| a.anna_quota(src)) else {
+        return json!({});
+    };
+    quota_json(&q)
+}
+
+fn quota_json(q: &anna::Quota) -> Value {
+    match q.words() {
+        Some((line, warn)) => json!({ "line": line, "warn": warn, "source": q.source }),
         None => json!({}),
     }
 }
 
+fn source_arg(s: &str) -> Result<Option<anna::Source>, ()> {
+    match s {
+        "" => Ok(None),
+        "anna" => Ok(Some(anna::Source::Anna)),
+        "zlib" => Ok(Some(anna::Source::Zlib)),
+        _ => Err(()),
+    }
+}
+
+fn book_source(change: &str) -> Value {
+    let Ok(target) = source_arg(change) else {
+        return fail("找書來源不正確");
+    };
+    match api().and_then(|a| a.book_source(target)) {
+        Ok(Some(c)) => json!(c),
+        Ok(None) => json!({}),
+        Err(e) => api_err(e),
+    }
+}
+
 // ---- JNI ----
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_bookSource<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    change: JString<'l>,
+) -> jstring {
+    call(env, |env| Ok(text(book_source(&string(env, &change)?))))
+}
 
 #[no_mangle]
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_annaSearch<'l>(
@@ -160,8 +190,9 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_annaProgress<'l>(
 pub extern "system" fn Java_org_quarktech_nook_NativeNook_annaQuota<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
+    source: JString<'l>,
 ) -> jstring {
-    call(env, |_| Ok(text(quota())))
+    call(env, |env| Ok(text(quota(&string(env, &source)?))))
 }
 
 /// 結果的封面（外站的圖，只拿 https、不帶金鑰）；拿不到回 null
@@ -189,6 +220,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn 只接受兩種來源_空字串讀取() {
+        assert_eq!(source_arg(""), Ok(None));
+        assert_eq!(source_arg("zlib"), Ok(Some(anna::Source::Zlib)));
+        assert_eq!(source_arg("anna"), Ok(Some(anna::Source::Anna)));
+        assert!(book_source("other")["error"].is_string());
+    }
+
+    #[test]
+    fn 額度和結果都有來源_供畫面核對() {
+        let q = serde_json::from_str(r#"{"source":"zlib","left":1}"#).unwrap();
+        assert_eq!(quota_json(&q)["source"], "zlib");
+        assert_eq!(row(&anna::pasted("ab"))["raw"]["source"], "anna");
+        assert_eq!(quota_json(&anna::Quota::default()), json!({}));
+    }
+
+    #[test]
     fn 貼_md5_不用送出_進度三種結局() {
         let v = search("0123456789abcdef0123456789abcdef");
         assert_eq!(v["results"][0]["name"], "貼上的書籍連結");
@@ -203,14 +250,14 @@ mod tests {
         assert_eq!(progress_json(None)["retry"], false);
         let p = |status: &str, reason: Option<&str>| Progress {
             status: status.into(),
-            progress: 45.,
+            progress: 0.45,
             message: "下載中".into(),
             reason: reason.map(Into::into),
             ..Progress::default()
         };
         assert_eq!(
-            progress_json(Some(p("downloading", None)))["line"],
-            "下載中 45%"
+            progress_json(Some(p("downloading", None))),
+            json!({"line":"下載中 45%", "pct":45})
         );
         assert_eq!(progress_json(Some(p("completed", None)))["have"], true);
         assert_eq!(

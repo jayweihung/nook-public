@@ -243,7 +243,7 @@ public final class NativeNook {
 
     public static native String uploadStop(boolean keep);
 
-    /** 書庫找書（Anna）：都是 JSON 字串，格式寫在 nook-jni 的 anna.rs；都會連網，別在主執行緒叫 */
+    /** 書庫找書：都是 JSON 字串，格式寫在 nook-jni 的 anna.rs；都會連網，別在主執行緒叫 */
     public static native String annaSearch(String q);
 
     public static native String annaPoll(String job, long secs);
@@ -252,7 +252,9 @@ public final class NativeNook {
 
     public static native String annaProgress(String task);
 
-    public static native String annaQuota();
+    /** 空字串讀取下次搜尋的來源，anna 或 zlib 才寫入。 */
+    public static native String bookSource(String change);
+    public static native String annaQuota(String source);
 
     public static native byte[] annaCover(String url);
 

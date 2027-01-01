@@ -164,7 +164,7 @@ fn typing(cx: &App) -> bool {
 
 /// 找東西的框照提示字認（重打一次就有）。認不出來的當作打到一半，只留那顆
 fn finds(hint: &str) -> bool {
-    ["搜尋", "找", "在這頁找", "書名、作者"]
+    ["搜尋", "找", "在這頁找", crate::anna::SEARCH_HINT]
         .iter()
         .any(|h| hint.starts_with(h))
 }
@@ -434,7 +434,7 @@ pub(crate) mod tests {
             "搜尋 Wiki",
             "找書名或作者",
             "在這頁找",
-            "書名、作者，或貼上 Anna 的書籍網址、md5",
+            crate::anna::SEARCH_HINT,
         ] {
             let find = make(hint, cx);
             find.update_in(cx, |s, w, cx| s.replace("晶片", w, cx));

@@ -1772,7 +1772,9 @@ class NookActivity : Activity() {
         menu("進度", reads, f.read) { f.read = it }
         if (d != null) {
             val tops = some(d.optJSONArray("top"))
-            rows += sideRow(listOf(chip("全部 ${d.optLong("total")}", f.domain == 0L) { f.domain = 0; f.sub = 0; changed() }) + tops.map { o ->
+            // 書架的總數和格子用同批資料，分類統計可能還在路上。
+            val total = if (f === shelfPick) shelfTotal.toLong() else d.optLong("total")
+            rows += sideRow(listOf(chip("全部 $total", f.domain == 0L) { f.domain = 0; f.sub = 0; changed() }) + tops.map { o ->
                 val id = o.optLong("id")
                 chip(named(o), id == f.domain) { f.domain = if (f.domain == id) 0 else id; f.sub = 0; changed() }
             }, 8)
@@ -4765,6 +4767,7 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
 
     private var shelfAsks = 0
     private var shelfGot = 0
+    private var domainAsks = 0
 
     /** quiet：背景重拿，畫面不閃、拿不到就留著舊的；now：使用者按的，不排在存進度後面，也不先補送沒存到的 */
     internal fun loadShelf(quiet: Boolean = false, now: Boolean = false) {
@@ -4783,16 +4786,27 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             }
         }
         // 分類另外拿：慢了書先出來，到了才多出篩選列
-        if (domains == null || now) load.execute {
-            val d = JSONObject(NativeNook.shelfDomains()).optJSONObject("domains") ?: return@execute
-            ui.post { if (!isDestroyed && signedIn && "$d" != "$domains") { domains = d; if (shelfTotal > 0) render() } }
+        fun refreshDomains() {
+            val request = ++domainAsks
+            load.execute {
+                val d = JSONObject(NativeNook.shelfDomains()).optJSONObject("domains") ?: return@execute
+                ui.post {
+                    if (isDestroyed || !signedIn || request != domainAsks || "$d" == "$domains") return@post
+                    domains = d
+                    if (shelfTotal > 0 && grid.isAttachedToWindow) render()
+                }
+            }
         }
+        val fetchingDomains = domains == null || now
+        if (fetchingDomains) refreshDomains()
         (if (now) load else net).execute {
             val j = JSONObject(NativeNook.books(!now))
             ui.post {
                 // 後來的已經拿到了：這次的不要（Rust 那邊留的也是後來的）
                 if (isDestroyed || !signedIn || n < shelfGot) return@post
                 if (j.optBoolean("login")) return@post signOut("登入過期了，請重新登入")
+                val previousTotal = shelfTotal
+                val previousNote = note
                 if (j.has("books")) {
                     shelfGot = n; shelfSorts = j.optJSONArray("sorts") ?: JSONArray()
                     pickShelf() // 照現在的篩選重排剛拿到的書
@@ -4800,7 +4814,10 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                     shelfPoll = j.optLong("poll")
                 } else if (!quiet) note = "拿不到書架：" + j.optString("error") + if (shelfTotal > 0) "，先看上次的內容" else ""
                 if (shelfPoll > 0) ui.postDelayed(pollShelf, shelfPoll)
-                if (!quiet) render()
+                // pickShelf 只更新書格。背景匯入改變本數或提示時，已顯示的頁首也得更新。
+                val changed = previousTotal != shelfTotal
+                if (changed && !fetchingDomains) refreshDomains()
+                if (!quiet || (changed || previousNote != note) && grid.isAttachedToWindow) render()
             }
         }
     }

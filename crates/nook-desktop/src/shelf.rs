@@ -352,18 +352,23 @@ impl Root {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
+        let find = Button::new("shelf-anna")
+            .ghost()
+            .small()
+            .icon(Icon::new(Lucide::Download))
+            .label("找書")
+            .tooltip("找書並匯入書庫")
+            .on_click(cx.listener(|r, _, window, cx| r.open_anna(window, cx)))
+            .into_any_element();
+        let upload = self.upload_button(cx);
+        if matches!(&self.shelf, Shelf::Ready(books) if books.is_empty()) {
+            return vec![find, upload];
+        }
         let q = self.shelf_query(window, cx);
         vec![
             search_box(&q),
-            Button::new("shelf-anna")
-                .ghost()
-                .small()
-                .icon(Icon::new(Lucide::Download))
-                .label("找書")
-                .tooltip("到 Anna 找書、匯入書庫")
-                .on_click(cx.listener(|r, _, window, cx| r.open_anna(window, cx)))
-                .into_any_element(),
-            self.upload_button(cx),
+            find,
+            upload,
             crate::wiki_queue::button(false, cx).into_any_element(),
             Button::new("shelf-refresh")
                 .ghost()
@@ -430,7 +435,7 @@ impl Root {
                 return ui::empty(
                     Lucide::BookOpenText,
                     "書架是空的",
-                    Some("到「圖書館」挑一本加進來，或按上面的「上傳」放自己的書".into()),
+                    Some("按上面的「找書」或「上傳」，也可以到「圖書館」挑一本加進來".into()),
                     t,
                 )
                 .child(retry("shelf-retry", "重新整理", cx))

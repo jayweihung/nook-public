@@ -1,6 +1,5 @@
-//! 書庫找書（Anna's Archive，網頁 AnnaSearchModal、annaSearch.ts、annaMd5.ts、AnnaQuotaNote 照搬，#621）：
-//! 送出搜尋拿 job → 每幾秒問一次 → 結果；匯入拿 task → 問進度；已在書庫回 409 帶 doc_id。
-//! 搜尋常被 Anna 的 DDoS-Guard 擋：可以把在自己瀏覽器找到的書網址或 md5 貼進來直接匯入。
+//! 書庫找書（#621、#1521）：搜尋由後端在入列時決定來源。匯入與重試沿用該筆結果的來源和書號。
+//! 沿用 /knowledge/anna 路徑，已在書庫回 409 帶 doc_id。貼 Anna 網址或 md5 仍走 Anna。
 
 use serde::{Deserialize, Serialize};
 
@@ -14,8 +13,28 @@ pub const IMPORT_POLL_MS: u64 = 2000;
 /// 重建書網址用，要跟後端 ANNA_ARCHIVE_BASE_URL 一樣（後端照 source_url 原字比對重複）
 const BASE: &str = "https://annas-archive.gl";
 
+/// 舊結果只來自 Anna，沒有 source 欄位。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    #[default]
+    Anna,
+    Zlib,
+}
+
+impl Source {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Anna => "Anna",
+            Self::Zlib => "Z-Library",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct Found {
+    #[serde(default)]
+    pub source: Source,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -58,16 +77,22 @@ impl Found {
         }
     }
 
-    /// EPUB · 2.1MB；不能下載的寫為什麼
+    /// 列出格式、大小和來源。不能下載的寫為什麼
     pub fn meta(&self) -> String {
         if self.best_format.is_empty() {
-            return self.book_url.clone();
+            return match self.source {
+                Source::Anna => self.book_url.clone(),
+                Source::Zlib => self.source.name().into(),
+            };
         }
         let f = self.best_format.to_ascii_uppercase();
-        if self.can_download() {
-            format!("{f} · {}", self.file_size)
+        let source = self.source.name();
+        if !self.can_download() {
+            format!("{source} · 這一筆是 {f}，只能匯入 EPUB、PDF")
+        } else if self.file_size.is_empty() {
+            format!("{f} · {source}")
         } else {
-            format!("只下載 EPUB、PDF：這一筆是 {f}，下載了也整理不了")
+            format!("{f} · {} · {source}", self.file_size)
         }
     }
 }
@@ -79,12 +104,12 @@ pub enum Search {
     Waiting {
         running: bool,
     },
-    /// blocked＝Anna 把我們擋了（跟真的沒有這本不一樣）
+    /// blocked＝來源拒絕搜尋（跟真的沒有這本不一樣）
     Done {
         results: Vec<Found>,
         blocked: bool,
     },
-    Failed,
+    Failed(String),
 }
 
 /// 按了匯入
@@ -111,6 +136,17 @@ pub struct Progress {
 }
 
 impl Progress {
+    /// 後端進度是 0 到 1 的比例，文字和進度條用同一個百分比。
+    pub fn words(&self) -> (String, u8) {
+        let pct = (self.progress.clamp(0., 1.) * 100.).round() as u8;
+        let what = if self.message.is_empty() {
+            &self.status
+        } else {
+            &self.message
+        };
+        (format!("{what} {pct}%"), pct)
+    }
+
     pub fn done(&self) -> bool {
         self.status == "completed"
     }
@@ -123,9 +159,11 @@ impl Progress {
     }
 }
 
-/// 最近一次下載時 Anna 回報的剩餘額度（沒有免費的查詢方式，所以附回報時間）
+/// 目前來源最近回報的剩餘額度
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Quota {
+    #[serde(default)]
+    pub source: Source,
     #[serde(default)]
     pub left: Option<i64>,
     #[serde(default)]
@@ -138,6 +176,7 @@ impl Quota {
     /// 頂端那行；用完時 warn＝true（按了匯入會失敗，先講清楚）。還沒回報過不寫
     pub fn words(&self) -> Option<(String, bool)> {
         let left = self.left?;
+        let source = self.source.name();
         let per = self.per_day.map_or(String::new(), |p| format!("/{p}"));
         let when = self
             .at
@@ -149,11 +188,14 @@ impl Quota {
                 .per_day
                 .map_or(String::new(), |p| format!("（每日 {p} 本）"));
             (
-                format!("今日 Anna 下載額度已用完{per}，現在匯入會失敗，等額度恢復再試{when}"),
+                format!("今日 {source} 下載額度已用完{per}，等額度恢復再試{when}"),
                 true,
             )
         } else {
-            (format!("今日 Anna 下載額度剩 {left}{per} 本{when}"), false)
+            (
+                format!("今日 {source} 下載額度剩 {left}{per} 本{when}"),
+                false,
+            )
         })
     }
 }
@@ -198,8 +240,7 @@ pub fn wait_words(running: bool, secs: u64) -> String {
 }
 
 /// 搜尋沒結果、被擋、出錯時那一行
-pub const BLOCKED: &str =
-    "搜尋失敗（Anna 搜尋常被 DDoS-Guard 擋）。可在自己的瀏覽器搜到書後，把書籍網址或 md5 貼進來直接匯入。";
+pub const BLOCKED: &str = "找書服務暫時無法使用，請稍後再試。";
 pub const NOTHING: &str = "找不到相關書籍";
 pub const TIMEOUT: &str = "等了 5 分鐘還沒輪到：負責找書的那台正在忙別的工作，稍後再搜一次。";
 
@@ -224,7 +265,33 @@ fn id_ok(id: &str) -> Result<&str> {
     }
 }
 
+/// 所有裝置共用的下次搜尋來源，與已取得的書目分開。
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct BookSource {
+    pub source: Source,
+    pub zlib_ready: bool,
+}
+
 impl Client {
+    /// 不指定時讀取。舊站台或沒有權限時隱藏切換鈕，保留原來的找書流程。
+    pub fn book_source(&self, change: Option<Source>) -> Result<Option<BookSource>> {
+        const PATH: &str = "/knowledge/anna/source";
+        let response = match change {
+            Some(source) => self
+                .put(PATH, &serde_json::json!({ "source": source }))
+                .and_then(check),
+            None => self.get(PATH, &[]),
+        };
+        match response {
+            Err(ApiError::Http(403 | 404)) => Ok(None),
+            Err(ApiError::Http(409)) => Err(ApiError::Refused(
+                409,
+                "Z-Library 還不能用，請重新確認來源".into(),
+            )),
+            other => Ok(Some(other?.body_mut().read_json()?)),
+        }
+    }
+
     /// 送出搜尋，回 job（之後用 [`Client::anna_poll`] 問）
     pub fn anna_search(&self, q: &str) -> Result<String> {
         #[derive(Deserialize)]
@@ -247,6 +314,7 @@ impl Client {
             results: Vec<Found>,
             #[serde(default)]
             blocked: bool,
+            message: Option<String>,
         }
         let g: Got = self.get_json(&format!("/knowledge/anna/search/{}", id_ok(job)?), &[])?;
         Ok(match g.state.as_str() {
@@ -254,7 +322,11 @@ impl Client {
                 results: g.results,
                 blocked: g.blocked,
             },
-            "failed" => Search::Failed,
+            "failed" => Search::Failed(
+                g.message
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| BLOCKED.into()),
+            ),
             s => Search::Waiting {
                 running: s == "running",
             },
@@ -271,7 +343,7 @@ impl Client {
             doc_id: Option<i64>,
         }
         let body = serde_json::json!({
-            "book_url": f.book_url, "best_format": f.best_format,
+            "source": f.source, "book_url": f.book_url, "best_format": f.best_format,
             "title": f.title, "author": f.author, "language": f.language,
         });
         let mut resp = self.post("/knowledge/anna/import", &body)?;
@@ -294,8 +366,18 @@ impl Client {
         }
     }
 
-    pub fn anna_quota(&self) -> Result<Quota> {
-        self.get_json("/knowledge/anna/quota", &[])
+    /// 已有搜尋結果時，讀該來源的額度，不能因為換了預設就查另一家。
+    pub fn anna_quota(&self, source: Option<Source>) -> Result<Quota> {
+        let query = source.map(|src| {
+            (
+                "source",
+                String::from(match src {
+                    Source::Anna => "anna",
+                    Source::Zlib => "zlib",
+                }),
+            )
+        });
+        self.get_json("/knowledge/anna/quota", query.as_slice())
     }
 
     /// 搜尋結果的封面（外站的圖，網頁也是瀏覽器直接拿）：只拿 https、不帶金鑰、最多 1MB
@@ -313,6 +395,127 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 找書跟著預設_切換後匯入沿用原結果_舊連結走_anna() {
+        use crate::api::tests::{client, reply, serve_many};
+        let ok = |b| reply("200 OK", "Content-Type: application/json\r\n", b);
+        let (base, h) = serve_many(vec![
+            ok(br#"{"job":"find-1"}"#),
+            ok(br#"{"state":"done","results":[{"source":"zlib","book_url":"zlib:812:ab1234","best_format":"pdf"}]}"#),
+            ok(br#"{"source":"anna","left":2}"#),
+            ok(br#"{"task_id":"t1"}"#),
+            ok(br#"{"task_id":"t2"}"#),
+        ]);
+        let c = client(&base);
+        let job = c.anna_search("  電路  ").unwrap();
+        let Search::Done { results, .. } = c.anna_poll(&job).unwrap() else {
+            panic!()
+        };
+        let raw = serde_json::to_string(&results[0]).unwrap();
+        let book: Found = serde_json::from_str(&raw).unwrap();
+        assert_eq!(book.meta(), "PDF · Z-Library");
+        assert!(c
+            .anna_quota(None)
+            .unwrap()
+            .words()
+            .unwrap()
+            .0
+            .contains("Anna"));
+        c.anna_import(&book).unwrap();
+        c.anna_import(&pasted("0123456789abcdef0123456789abcdef"))
+            .unwrap();
+        let requests = h.join().unwrap();
+        let body = |i: usize| {
+            serde_json::from_str::<serde_json::Value>(requests[i].rsplit_once("\r\n").unwrap().1)
+                .unwrap()
+        };
+        assert_eq!(body(0), serde_json::json!({"q": "電路"}));
+        assert_eq!(body(3)["source"], "zlib");
+        assert_eq!(body(3)["book_url"], "zlib:812:ab1234");
+        assert_eq!(body(4)["source"], "anna");
+    }
+
+    #[test]
+    fn 切換預設後仍能查指定來源額度() {
+        use crate::api::tests::{client, reply, serve_many};
+        let (base, h) = serve_many(vec![
+            reply("200 OK", "", br#"{"source":"zlib","left":3}"#),
+            reply("200 OK", "", br#"{"source":"anna","left":0}"#),
+        ]);
+        let c = client(&base);
+        for src in [Source::Zlib, Source::Anna] {
+            assert_eq!(c.anna_quota(Some(src)).unwrap().source, src);
+        }
+        let requests = h.join().unwrap();
+        assert!(requests[0].starts_with("get /knowledge/anna/quota?source=zlib "));
+        assert!(requests[1].starts_with("get /knowledge/anna/quota?source=anna "));
+    }
+
+    #[test]
+    fn 切來源只寫共用預設_未登入和權限不足不能切換() {
+        use crate::api::tests::{client, reply, serve_many};
+        let (base, h) = serve_many(vec![
+            reply("200 OK", "", br#"{"source":"anna","zlib_ready":false}"#),
+            reply("409 Conflict", "", b"{}"),
+            reply("200 OK", "", br#"{"source":"zlib","zlib_ready":true}"#),
+            reply("403 Forbidden", "", b"{}"),
+            reply("404 Not Found", "", b"{}"),
+            reply("503 Service Unavailable", "", b"{}"),
+            reply("200 OK", "", br#"{"source":"other","zlib_ready":true}"#),
+        ]);
+        let c = client(&base);
+        let a = c.book_source(None).unwrap().unwrap();
+        assert_eq!(a.source, Source::Anna);
+        assert!(!a.zlib_ready);
+        assert!(matches!(
+            c.book_source(Some(Source::Zlib)),
+            Err(ApiError::Refused(409, _))
+        ));
+        let z = c.book_source(Some(Source::Zlib)).unwrap().unwrap();
+        assert_eq!(z.source, Source::Zlib);
+        assert!(z.zlib_ready);
+        assert!(c.book_source(Some(Source::Anna)).unwrap().is_none());
+        assert!(c.book_source(None).unwrap().is_none());
+        assert!(matches!(c.book_source(None), Err(ApiError::Http(503))));
+        assert!(c.book_source(None).is_err());
+        let requests = h.join().unwrap();
+        assert!(requests[0].starts_with("get /knowledge/anna/source "));
+        for (i, name) in [(1, "zlib"), (2, "zlib"), (3, "anna")] {
+            assert!(requests[i].starts_with("put /knowledge/anna/source "));
+            let body: serde_json::Value =
+                serde_json::from_str(requests[i].rsplit_once("\r\n").unwrap().1).unwrap();
+            assert_eq!(body, serde_json::json!({"source":name}));
+        }
+    }
+
+    #[test]
+    fn 額度和搜尋失敗不誤報_anna() {
+        use crate::api::tests::{client, reply, serve_many};
+        let (base, h) = serve_many(vec![
+            reply(
+                "200 OK",
+                "",
+                r#"{"state":"failed","reason":"login_required","message":"請先登入 Z-Library"}"#
+                    .as_bytes(),
+            ),
+            reply("200 OK", "", br#"{"state":"failed"}"#),
+        ]);
+        let c = client(&base);
+        assert_eq!(
+            c.anna_poll("j1").unwrap(),
+            Search::Failed("請先登入 Z-Library".into())
+        );
+        assert_eq!(
+            c.anna_poll("j2").unwrap(),
+            Search::Failed("找書服務暫時無法使用，請稍後再試。".into())
+        );
+        h.join().unwrap();
+        let q: Quota = serde_json::from_str(r#"{"source":"zlib","left":0,"per_day":10}"#).unwrap();
+        let (line, warn) = q.words().unwrap();
+        assert!(warn && line.contains("Z-Library") && !line.contains("Anna"));
+        assert!(!search_failure(&ApiError::Http(503)).contains("Anna"));
+    }
 
     #[test]
     fn 接進路徑的編號只收英數字和減號() {
@@ -337,6 +540,23 @@ mod tests {
     }
 
     #[test]
+    fn 匯入的比例轉成百分比() {
+        for (status, progress, message, expected, pct) in [
+            ("downloading", 0.1, "下載中", "下載中 10%", 10),
+            ("importing", 0.9, "匯入中", "匯入中 90%", 90),
+            ("resolving", 0., "", "resolving 0%", 0),
+        ] {
+            let p = Progress {
+                status: status.into(),
+                progress,
+                message: message.into(),
+                ..Progress::default()
+            };
+            assert_eq!(p.words(), (expected.into(), pct));
+        }
+    }
+
+    #[test]
     fn 只下載_epub_pdf_額度用完先講() {
         let f = |b: &str| Found {
             best_format: b.into(),
@@ -344,9 +564,10 @@ mod tests {
             ..Found::default()
         };
         assert!(f("EPUB").can_download() && f("pdf").can_download() && !f("mobi").can_download());
-        assert_eq!(f("epub").meta(), "EPUB · 2.1MB");
+        assert_eq!(f("epub").meta(), "EPUB · 2.1MB · Anna");
         assert!(f("mobi").meta().contains("MOBI"));
         let q = |left| Quota {
+            source: Source::Anna,
             left: Some(left),
             per_day: Some(25),
             at: Some("2026-12-18T07:05:00Z".into()),

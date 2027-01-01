@@ -1,4 +1,4 @@
-//! 書庫的「找書」（Anna，#621，網頁 AnnaSearchModal 搬來）：蓋在書庫上的一塊。
+//! 書庫的「找書」（#1521，網頁 AnnaSearchModal 搬來）：蓋在書庫上的一塊。
 //! 搜尋要排找書那台的佇列，常等一兩分鐘，所以每幾秒問一次；貼書的網址或 md5 就跳過搜尋直接匯入。
 //! API、狀態文字在 nook_core::anna；書庫標題列的「找書」叫 [`Root::open_anna`]。
 
@@ -15,17 +15,28 @@ use gpui_kit::{
     div, img, prelude::*, rgb, AnyElement, Context, Entity, FontWeight, Image, ObjectFit,
     SharedString, Subscription, Window,
 };
-use nook_core::anna::{self, Found, Progress, Quota, Search, Started};
+use nook_core::anna::{self, BookSource, Found, Progress, Quota, Search, Source, Started};
 use nook_core::api::{ApiError, Client};
 
 use crate::theme::{px, tx, Tokens};
 use crate::{library, Root};
 
+pub(crate) const SEARCH_HINT: &str = "書名或作者";
+
 /// 每開一次加一：關掉再開後，舊的搜尋、匯入回來就丟掉
 static OPENS: AtomicU64 = AtomicU64::new(0);
 
+enum SourcePanel {
+    Hidden,
+    Loading,
+    Saving,
+    Ready(BookSource),
+    Failed(String),
+}
+
 enum Phase {
     Idle,
+    Submitting,
     /// 送出了，等找書那台；running＝輪到了正在找
     Waiting {
         running: bool,
@@ -53,8 +64,10 @@ pub(crate) struct Anna {
     q: Entity<InputState>,
     _sub: Subscription,
     phase: Phase,
+    source: SourcePanel,
     /// 每搜一次加一；舊搜尋的輪詢看到不一樣就停
     seq: u64,
+    quota_seq: u64,
     quota: Option<Quota>,
     /// 照 book_url
     rows: HashMap<String, Row>,
@@ -70,9 +83,7 @@ impl Root {
         if self.api.is_none() {
             return;
         }
-        let q = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("書名、作者，或貼上 Anna 的書籍網址、md5")
-        });
+        let q = cx.new(|cx| InputState::new(window, cx).placeholder(SEARCH_HINT));
         let sub = cx.subscribe_in(&q, window, |r, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 r.anna_search(cx);
@@ -84,12 +95,14 @@ impl Root {
             q,
             _sub: sub,
             phase: Phase::Idle,
+            source: SourcePanel::Hidden,
             seq: 0,
+            quota_seq: 0,
             quota: None,
             rows: HashMap::new(),
             covers: HashMap::new(),
         });
-        self.anna_quota(cx);
+        self.anna_source(None, cx);
         cx.notify();
     }
 
@@ -118,20 +131,79 @@ impl Root {
         self.anna.as_mut().filter(|a| a.open == open)
     }
 
-    fn anna_quota(&mut self, cx: &mut Context<Self>) {
-        let (Some(api), Some(open)) = (self.api.clone(), self.anna.as_ref().map(|a| a.open)) else {
+    // 來源設定一次只送一筆。寫入失敗時重讀，不能假設伺服器一定沒收到。
+    fn anna_source(&mut self, change: Option<Source>, cx: &mut Context<Self>) {
+        let (Some(api), Some(s)) = (self.api.clone(), self.anna.as_mut()) else {
             return;
         };
+        if matches!(s.source, SourcePanel::Saving | SourcePanel::Loading) {
+            return;
+        }
+        let open = s.open;
+        s.source = if change.is_some() {
+            if matches!(s.phase, Phase::Idle) {
+                s.quota_seq += 1;
+                s.quota = None;
+            }
+            SourcePanel::Saving
+        } else {
+            SourcePanel::Loading
+        };
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
             let got = cx
                 .background_executor()
-                .spawn(async move { a.anna_quota() })
+                .spawn(async move { a.book_source(change) })
                 .await;
             let _ = this.update(cx, |r, cx| {
                 let out = matches!(got, Err(ApiError::Unauthorized));
-                if let (Some(s), Ok(q)) = (r.anna_reply(&api, open, out, cx), got) {
-                    s.quota = Some(q);
+                let Some(s) = r.anna_reply(&api, open, out, cx) else {
+                    return;
+                };
+                s.source = match got {
+                    Ok(None) => SourcePanel::Hidden,
+                    Ok(Some(config)) => SourcePanel::Ready(config),
+                    Err(e) => SourcePanel::Failed(e.to_string()),
+                };
+                if matches!(s.phase, Phase::Idle) {
+                    r.anna_quota(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn anna_quota(&mut self, cx: &mut Context<Self>) {
+        let (Some(api), Some(s)) = (self.api.clone(), self.anna.as_mut()) else {
+            return;
+        };
+        let source = match &s.phase {
+            Phase::Idle => match &s.source {
+                SourcePanel::Ready(c) => Some(c.source),
+                _ => None,
+            },
+            Phase::Results(list) => list.first().map(|f| f.source),
+            _ => return,
+        };
+        s.quota_seq += 1;
+        let (open, request) = (s.open, s.quota_seq);
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let got = cx
+                .background_executor()
+                .spawn(async move { a.anna_quota(source) })
+                .await;
+            let _ = this.update(cx, |r, cx| {
+                let out = matches!(got, Err(ApiError::Unauthorized));
+                if let Some(s) = r
+                    .anna_reply(&api, open, out, cx)
+                    .filter(|s| s.quota_seq == request)
+                {
+                    s.quota = got
+                        .ok()
+                        .filter(|q| source.is_none_or(|src| src == q.source));
                     cx.notify();
                 }
             });
@@ -143,21 +215,24 @@ impl Root {
         let Some(api) = self.api.clone() else { return };
         let Some(s) = self.anna.as_mut() else { return };
         let text = s.q.read(cx).value().trim().to_string();
-        if text.is_empty() {
+        if text.is_empty()
+            || matches!(s.source, SourcePanel::Saving)
+            || matches!(s.phase, Phase::Submitting)
+        {
             return;
         }
         s.seq += 1;
+        s.quota_seq += 1;
+        s.quota = None;
         let (seq, open) = (s.seq, s.open);
         if let Some(m) = anna::md5_of(&text) {
             s.phase = Phase::Results(vec![anna::pasted(&m)]);
+            self.anna_quota(cx);
             cx.notify();
             return;
         }
         let since = Instant::now();
-        s.phase = Phase::Waiting {
-            running: false,
-            since,
-        };
+        s.phase = Phase::Submitting;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let a = api.clone();
@@ -166,7 +241,20 @@ impl Root {
                 .spawn(async move { a.anna_search(&text) })
                 .await;
             let job = match got {
-                Ok(j) => j,
+                Ok(j) => {
+                    let _ = this.update(cx, |r, cx| {
+                        if let Some(s) =
+                            r.anna_reply(&api, open, false, cx).filter(|s| s.seq == seq)
+                        {
+                            s.phase = Phase::Waiting {
+                                running: false,
+                                since,
+                            };
+                            cx.notify();
+                        }
+                    });
+                    j
+                }
                 Err(e) => {
                     let _ = this.update(cx, |r, cx| {
                         let out = matches!(e, ApiError::Unauthorized);
@@ -202,7 +290,7 @@ impl Root {
                         Ok(Search::Waiting { running }) => Phase::Waiting { running, since },
                         // 一次沒問到（網路晃一下）就再問
                         Err(_) => return true,
-                        Ok(Search::Failed) => Phase::Note(anna::BLOCKED.into()),
+                        Ok(Search::Failed(message)) => Phase::Note(message),
                         Ok(Search::Done { results, blocked }) if results.is_empty() => Phase::Note(
                             if blocked {
                                 anna::BLOCKED
@@ -216,6 +304,8 @@ impl Root {
                     let waiting = matches!(next, Phase::Waiting { .. });
                     s.phase = next;
                     if !waiting {
+                        r.anna_source(None, cx);
+                        r.anna_quota(cx);
                         r.anna_covers(cx);
                         #[cfg(debug_assertions)]
                         r.debug_anna_import(cx);
@@ -473,27 +563,14 @@ impl Root {
             Some(Row::Failed { .. }) => div().into_any_element(),
         };
         // 書名下面第三行：平常是格式大小；匯入中換成進度，失敗換成原因
-        let (line, warn): (String, bool) = match row {
-            Some(Row::Starting) => ("送出中…".into(), false),
-            Some(Row::Going(p)) => (
-                format!(
-                    "{} {}%",
-                    if p.message.is_empty() {
-                        &p.status
-                    } else {
-                        &p.message
-                    },
-                    (p.progress.clamp(0., 100.)) as u32
-                ),
-                false,
-            ),
-            Some(Row::Failed { why, .. }) => (why.clone(), true),
-            _ => (f.meta(), !ok),
-        };
-        let pct = match row {
-            Some(Row::Going(p)) => Some(p.progress.clamp(0., 100.) as f32 / 100.),
-            Some(Row::Starting) => Some(0.),
-            _ => None,
+        let (line, warn, pct) = match row {
+            Some(Row::Starting) => (String::from("送出中…"), false, Some(0.)),
+            Some(Row::Going(p)) => {
+                let (line, percent) = p.words();
+                (line, false, Some(f32::from(percent) / 100.))
+            }
+            Some(Row::Failed { why, .. }) => (why.clone(), true, None),
+            _ => (f.meta(), !ok, None),
         };
         div()
             .flex()
@@ -547,18 +624,19 @@ impl Root {
         let a = self.anna.as_ref()?;
         let small = |s: SharedString| div().text_size(tx(12.)).child(s);
         let body: AnyElement = match &a.phase {
-            Phase::Idle => small(
-                "搜尋要排找書那台的隊，常要等一兩分鐘。只匯入 EPUB、PDF；搜不到時，可在自己的瀏覽器找到書，把網址或 md5 貼進來".into(),
-            )
-            .line_height(tx(19.))
-            .text_color(rgb(t.muted))
-            .into_any_element(),
-            Phase::Waiting { running, since } => small(
-                anna::wait_words(*running, secs(since.elapsed())).into(),
-            )
-            .py(px(16.))
-            .text_color(rgb(t.muted))
-            .into_any_element(),
+            Phase::Idle => {
+                small("可匯入 EPUB、PDF。已有 Anna 書籍網址或 md5，也可以直接貼上。".into())
+                    .line_height(tx(19.))
+                    .text_color(rgb(t.muted))
+                    .into_any_element()
+            }
+            Phase::Submitting => small("送出中…".into()).into_any_element(),
+            Phase::Waiting { running, since } => {
+                small(anna::wait_words(*running, secs(since.elapsed())).into())
+                    .py(px(16.))
+                    .text_color(rgb(t.muted))
+                    .into_any_element()
+            }
             Phase::Note(s) => small(s.clone().into())
                 .py(px(16.))
                 .line_height(tx(19.))
@@ -576,8 +654,57 @@ impl Root {
                 .into_any_element(),
         };
         let quota = a.quota.as_ref().and_then(Quota::words);
-        let waiting = matches!(a.phase, Phase::Waiting { .. });
+        let submitting = matches!(a.phase, Phase::Submitting);
+        let waiting = submitting || matches!(a.phase, Phase::Waiting { .. });
         let q = a.q.clone();
+        let source = div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .text_size(tx(13.));
+        let source = match &a.source {
+            SourcePanel::Hidden => None,
+            SourcePanel::Loading => Some(source.child("正在確認找書來源…")),
+            SourcePanel::Saving => Some(source.child("正在切換找書來源…")),
+            SourcePanel::Failed(why) => Some(
+                source
+                    .child(small(format!("無法確認找書來源，{why}").into()).text_color(rgb(t.warn)))
+                    .child(
+                        Button::new("anna-source-retry")
+                            .small()
+                            .label("重新讀取")
+                            .on_click(cx.listener(|r, _, _, cx| r.anna_source(None, cx))),
+                    ),
+            ),
+            SourcePanel::Ready(c) => Some(source.child("下次搜尋").children(
+                [Source::Zlib, Source::Anna].into_iter().map(|src| {
+                    let selected = c.source == src;
+                    let unavailable = src == Source::Zlib && !c.zlib_ready;
+                    let label = if unavailable {
+                        "Z-Library（還不能用）"
+                    } else {
+                        src.name()
+                    };
+                    let button = Button::new(src.name())
+                        .small()
+                        .label(label)
+                        .disabled(unavailable || submitting)
+                        .accessibility_label(if selected {
+                            format!("{label}，已選取")
+                        } else {
+                            label.to_string()
+                        });
+                    if selected {
+                        button.primary().icon(IconName::Check)
+                    } else {
+                        button
+                            .secondary()
+                            .on_click(cx.listener(move |r, _, _, cx| r.anna_source(Some(src), cx)))
+                    }
+                }),
+            )),
+        };
 
         let panel = div()
             .id("anna-panel")
@@ -618,6 +745,7 @@ impl Root {
                             .on_click(cx.listener(|r, _, _, cx| r.close_anna(cx))),
                     ),
             )
+            .children(source)
             .child(
                 div()
                     .flex()
@@ -627,7 +755,7 @@ impl Root {
                         Button::new("anna-go")
                             .primary()
                             .label("搜尋")
-                            .disabled(waiting)
+                            .disabled(waiting || matches!(a.source, SourcePanel::Saving))
                             .on_click(cx.listener(|r, _, _, cx| r.anna_search(cx))),
                     ),
             )

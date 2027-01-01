@@ -2493,7 +2493,7 @@ impl Render for Root {
             && self.wiki_src.tab.is_none()
             && self.mine.is_none()
             && self.reading.is_none()
-            && matches!(self.shelf, Shelf::Ready(ref b) if !b.is_empty()))
+            && matches!(self.shelf, Shelf::Ready(_)))
         .then(|| self.shelf_bar(window, cx));
         let media_bar = (in_media && self.api.is_some() && self.on_episodes())
             .then(|| self.media_bar(window, cx));
