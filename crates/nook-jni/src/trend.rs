@@ -444,7 +444,15 @@ impl Hot {
         let running = self.running(now);
         let notes = |q: &str| {
             let n = l.topics.get(q).map_or(0, Vec::len);
-            (n, trend::topic_notes(q, n, self.topics.as_ref(), running))
+            (
+                n,
+                trend::topic_notes(
+                    q,
+                    (!self.saved.raw("list").is_null()).then_some(n),
+                    self.topics.as_ref(),
+                    running,
+                ),
+            )
         };
         let mine: Vec<Value> = my
             .iter()
@@ -574,6 +582,7 @@ impl Hot {
 
     fn videos_view(&self, now: i64, tz: i32) -> Value {
         let v = &self.videos;
+        let snapshot = (!self.saved.raw("videos").is_null()).then_some(v);
         let queries = self.queries();
         let muted = trend::muted(&self.favs);
         let shown = self.shown(&queries);
@@ -628,7 +637,7 @@ impl Hot {
                     let xs = trend::video_order(&all, by);
                     json!({
                         "title": q,
-                        "notes": lines(trend::video_notes(q, all.len(), xs.len(), v, running)),
+                        "notes": lines(trend::video_notes(q, all.len(), xs.len(), snapshot, running)),
                         "rows": xs.into_iter().map(card).collect::<Vec<_>>(),
                     })
                 })
@@ -650,7 +659,7 @@ impl Hot {
             "listen": star.is_some() && n_star > 0,
             "again": star.is_some() && self.last_queue().len() > 1,
             "groups": groups,
-            "empty": if self.saved.raw("videos").is_null() { None } else { empty },
+            "empty": if snapshot.is_none() { None } else { empty },
         })
     }
 
@@ -1454,6 +1463,21 @@ mod tests {
         h.saved.set("list", json!({"rows": []}), 2);
         h.parse();
         assert!(h.view(0)["empty"].as_str().unwrap().contains("還沒有熱門"));
+    }
+
+    #[test]
+    fn topic_status_without_list_is_not_an_empty_search() {
+        let mut h = Hot::default();
+        h.saved.set("topics", json!({"queries": ["Rust"]}), 1);
+        h.parse();
+        h.prefs.pick = "topic:Rust".into();
+        assert_eq!(h.view(0)["notes"][0]["text"], "主題資料尚未載入");
+        h.saved.set("list", json!({"rows": []}), 2);
+        h.parse();
+        assert_eq!(
+            h.view(0)["notes"][0]["text"],
+            "還沒有結果：下一輪搜（約一小時一次）"
+        );
     }
 
     const VID: &str = "abcdefghijk";

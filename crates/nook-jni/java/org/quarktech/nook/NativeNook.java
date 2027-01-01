@@ -100,8 +100,8 @@ public final class NativeNook {
     public static native byte[] cover(long id);
     /** 先把書檔抓到這支手機（有了就馬上回）：{} 或 {"error"}；會跑很久，不要放在 openBook 那條執行緒 */
     public static native String fetchBook(long id, String kind);
-    /** 這本正在下載：「下載中… 12 / 80 MB」；沒在下載是 null（不連網） */
-    public static native String fetchLine(long id);
+    /** 書檔進度 {line, stalled}；尚未收到資料時是 null（不連網） */
+    public static native String fetchProgress(long id);
     /** 下載（快取沒有的話）、拿位置和劃線：{"url":閱讀器網址}；from 是我的劃線那筆的 location（null 從上次位置開） */
     public static native String openBook(long id, String kind, String from);
     /** 我的劃線：{"items":[{"book","title","kind","location","text","note","rgb","page"}],"more"} */

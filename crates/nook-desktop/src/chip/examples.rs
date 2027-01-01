@@ -716,6 +716,15 @@ impl Root {
             (note.or(bad).cloned())
                 .map(|n| div().text_size(tx(13.)).text_color(rgb(t.warn)).child(n)),
         );
+        if e.note.is_some() && !e.loading && !self.old.contains_key("examples") {
+            // 設計和範例同時失敗時，共用上面那行原因，兩份一起重拿。
+            let retry = if e.note == s.note {
+                Self::chip_reload
+            } else {
+                Self::ex_load
+            };
+            col = col.child(late::retry("examples", cx, retry));
+        }
         let Some(sections) = &e.browse.sections else {
             return col.into_any_element();
         };

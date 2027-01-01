@@ -1002,14 +1002,16 @@ pub fn topic_searched(q: &str, topics: Option<&TrendTopics>) -> bool {
 /// 正在搜：這一輪排程在跑、這個主題哪一站都還沒搜好（Nook 不能自己叫搜，看排程）。後面的 bool：是錯誤（畫紅）
 pub fn topic_notes(
     q: &str,
-    n: usize,
+    n: Option<usize>,
     topics: Option<&TrendTopics>,
     running: bool,
 ) -> Vec<(String, bool)> {
     let none = TrendTopics::default();
     let t = topics.unwrap_or(&none);
     let mut v = Vec::new();
-    if n == 0 {
+    if n.is_none() || (n == Some(0) && topics.is_none()) {
+        v.push(("主題資料尚未載入".to_owned(), false));
+    } else if n == Some(0) {
         let s = if running && !topic_searched(q, topics) {
             "正在搜 HN、PTT、Reddit、Dcard…（Reddit、Dcard 要開瀏覽器，一兩分鐘）"
         } else {
@@ -1747,9 +1749,12 @@ pub fn video_notes(
     q: &str,
     shown: usize,
     listed: usize,
-    v: &TrendVideos,
+    v: Option<&TrendVideos>,
     running: bool,
 ) -> Vec<(String, bool)> {
+    let Some(v) = v else {
+        return vec![("影片資料尚未載入".to_owned(), false)];
+    };
     let mut out = Vec::new();
     if shown == 0 {
         let searched = v.done.keys().any(|k| k.ends_with(&format!(" {q}")));
@@ -2195,25 +2200,43 @@ mod tests {
         .unwrap();
         let texts = |v: Vec<(String, bool)>| v.into_iter().map(|x| x.0).collect::<Vec<_>>();
         assert_eq!(
-            topic_notes("台積電", 0, Some(&t), true),
+            topic_notes("台積電", Some(0), Some(&t), true),
             [
                 ("還沒有結果：下一輪搜（約一小時一次）".to_owned(), false),
                 ("Reddit：被擋了：6 小時後再試一次".to_owned(), true)
             ]
         );
-        let v = texts(topic_notes("Rust", 0, Some(&t), true));
+        let v = texts(topic_notes("Rust", Some(0), Some(&t), true));
         assert!(v[0].starts_with("正在搜 HN、PTT、Reddit、Dcard…"));
         assert_eq!(
             &v[1..],
             ["PTT：HTTP 500", "Reddit：被擋了：6 小時後再試一次"]
         );
         assert_eq!(
-            topic_notes("Rust", 3, Some(&t), true).len(),
+            topic_notes("Rust", Some(3), Some(&t), true).len(),
             2,
             "有結果就不寫還沒有"
         );
         assert_eq!(
-            texts(topic_notes("x", 0, None, false)),
+            texts(topic_notes("x", Some(0), None, false)),
+            ["主題資料尚未載入"]
+        );
+        assert!(topic_notes("x", Some(1), None, false).is_empty());
+        assert_eq!(
+            texts(topic_notes("Rust", None, Some(&t), true)),
+            [
+                "主題資料尚未載入",
+                "PTT：HTTP 500",
+                "Reddit：被擋了：6 小時後再試一次"
+            ]
+        );
+        assert_eq!(
+            texts(topic_notes(
+                "x",
+                Some(0),
+                Some(&TrendTopics::default()),
+                false
+            )),
             ["還沒有結果：下一輪搜（約一小時一次）"]
         );
         let mut l = TrendList::default();
@@ -2346,21 +2369,27 @@ mod tests {
         );
         assert_eq!(video_meta(shown[0]), "2 天前 · 200萬");
         assert_eq!(
-            video_notes("tzuyu", 3, 0, &v, false),
+            video_notes("tzuyu", 3, 0, Some(&v), false),
             [
                 ("這份清單還沒有影片".to_owned(), false),
                 ("HTTP 429".to_owned(), true)
             ]
         );
-        assert!(video_notes("tzuyu", 0, 0, &v, true)[0]
+        for running in [false, true] {
+            assert_eq!(
+                video_notes("貓", 0, 0, None, running),
+                [("影片資料尚未載入".to_owned(), false)]
+            );
+        }
+        assert!(video_notes("tzuyu", 0, 0, Some(&v), true)[0]
             .0
             .starts_with("搜過了"));
         assert_eq!(
-            video_notes("貓", 0, 0, &v, true)[0].0,
+            video_notes("貓", 0, 0, Some(&v), true)[0].0,
             "正在搜 YouTube…（三份清單，約半分鐘）"
         );
         assert_eq!(
-            video_notes("貓", 0, 0, &v, false)[0].0,
+            video_notes("貓", 0, 0, Some(&v), false)[0].0,
             "還沒搜：下一輪會搜"
         );
         assert_eq!(

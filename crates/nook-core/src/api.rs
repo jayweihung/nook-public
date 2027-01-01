@@ -1768,6 +1768,14 @@ pub struct Got {
 }
 
 impl Got {
+    /// 收過書檔後，已經一段時間沒有新資料。
+    pub fn stalled(&self) -> bool {
+        self.last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() >= QUIET)
+    }
+
     /// 「下載中… 12 / 80 MB」；還沒開始收是 None。不知道全部多大（或後端壓縮過、對不起來）就只寫收了多少。
     /// 停了 [`QUIET`] 沒收到東西就在後面說一聲
     pub fn line(&self) -> Option<String> {
@@ -1776,8 +1784,7 @@ impl Got {
             self.got.load(Ordering::Relaxed),
             self.all.load(Ordering::Relaxed),
         );
-        let last = *self.last.lock().unwrap_or_else(|e| e.into_inner());
-        let quiet = match last.is_some_and(|t| t.elapsed() >= QUIET) {
+        let quiet = match self.stalled() {
             true => "，停住了，還在等…",
             false => "",
         };
@@ -3340,8 +3347,10 @@ pub(crate) mod tests {
         // 停一陣子就說；又收到就拿掉
         let slow = g(2_000_000, 43_000_000);
         *slow.last.lock().unwrap() = Instant::now().checked_sub(QUIET);
+        assert!(slow.stalled());
         assert_eq!(slow.line().unwrap(), "下載中… 2 / 43 MB，停住了，還在等…");
         Counting(&mut Vec::new(), &slow).write_all(b"x").unwrap();
+        assert!(!slow.stalled());
         assert_eq!(slow.line().unwrap(), "下載中… 3 / 43 MB");
     }
 

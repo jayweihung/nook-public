@@ -79,7 +79,7 @@ const ASSETS: &[(&str, &str, &str)] = &[
 ];
 
 static CACHE: OnceLock<BookCache> = OnceLock::new();
-/// 正在下載的書各收到多少（[`fetch_line`]）；下載完那筆就讀不到了
+/// 正在下載的書各收到多少（[`fetch_progress`]）；下載完那筆就讀不到了
 static GOT: Mutex<BTreeMap<u64, Weak<Got>>> = Mutex::new(BTreeMap::new());
 static API: RwLock<Option<Arc<Client>>> = RwLock::new(None);
 static OPEN: Mutex<Option<Open>> = Mutex::new(None);
@@ -419,9 +419,10 @@ fn fetch(
 }
 
 /// 這本正在下載的話，收到多少那一句（「下載中… 12 / 80 MB」）；不連網，UI 執行緒可以叫
-pub fn fetch_line(id: i64) -> Option<String> {
+pub fn fetch_progress(id: i64) -> Option<String> {
     let id = u64::try_from(id).ok()?;
-    lock(&GOT).get(&id)?.upgrade()?.line()
+    let seen = lock(&GOT).get(&id)?.upgrade()?;
+    Some(json!({"line": seen.line()?, "stalled": seen.stalled()}).to_string())
 }
 
 /// 打開之前先把書檔抓好：不動開著的那本，可以跟別的呼叫同時跑。`{}` 或錯誤
@@ -1154,12 +1155,12 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_fetchBook<'l>(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_org_quarktech_nook_NativeNook_fetchLine<'l>(
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_fetchProgress<'l>(
     env: JNIEnv<'l>,
     _: JClass<'l>,
     id: jlong,
 ) -> jstring {
-    call(env, |_| Ok(fetch_line(id)))
+    call(env, |_| Ok(fetch_progress(id)))
 }
 
 #[no_mangle]

@@ -103,6 +103,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.TimeZone
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -179,7 +180,12 @@ class NookActivity : Activity() {
     private val waits = HashMap<String, Long>()
     /** 抓整本書檔（打開、下載原檔）：大本的要好一陣子，不能佔著 [net] 讓別頁跟著等 */
     private val fetch = Executors.newFixedThreadPool(2)
-    private val fetching = HashSet<Long>()
+    private class BookFetch {
+        val start = SystemClock.elapsedRealtime()
+        var line = OPENING
+        var slow = false
+    }
+    private val fetching = ConcurrentHashMap<Long, BookFetch>()
     internal val ui = Handler(Looper.getMainLooper())
 
     /** 後端網址；debug 版可用 intent 的 nook_api 換成假後端（同桌面的 NOOK_API） */
@@ -2696,8 +2702,14 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         ).toTypedArray()))
         // 還沒打開、打不開時不放閱讀器：空的 WebView 是一整片黑
         readNote?.let { n ->
-            addView(if (n == OPENING) blank(R.drawable.ic_book_open_text, reading?.let { NativeNook.fetchLine(it.getLong("id")) } ?: n).also { openLine = it.getChildAt(1) as TextView }
-                else blank(R.drawable.ic_book_open_text, "這本書打不開", n, button("再試一次", false) { reading?.let { openBook(it, readFrom) } }))
+            val pending = reading?.let { fetching[it.getLong("id")] }
+            val retry = if (n != OPENING || pending?.slow == true) button("再試一次", false) {
+                reading?.let {
+                    if (n != OPENING || fetching[it.getLong("id")] === pending) openBook(it, readFrom, retry = true)
+                }
+            } else null
+            addView(if (n == OPENING) blank(R.drawable.ic_book_open_text, pending?.line ?: n, act = retry).also { openLine = it.getChildAt(1) as TextView }
+                else blank(R.drawable.ic_book_open_text, "這本書打不開", n, retry))
             return@apply
         }
         val w = web ?: Reader.create(this@NookActivity, look.getString("js"), ::readerGone) { onPage(it) }.also {
@@ -4937,22 +4949,34 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
         if (reading != null && t != 0) bookTab = t
     }
 
-    internal fun openBook(b: JSONObject, from: String? = null) {
+    internal fun openBook(b: JSONObject, from: String? = null, retry: Boolean = false) {
         val kind = b.optString("kind").takeIf { it == "pdf" || it == "epub" } ?: return toast(if (b.has("save")) "App 只能開 PDF 和 EPUB；長按這本可以下載原檔，用別的 App 開" else "這本不是 PDF 或 EPUB，App 還開不了")
         val id = b.getLong("id")
         reading = b; readFrom = from; readNote = OPENING
+        // 回到同一本沿用下載，明確按重試才換一筆，舊的進度和結果都不再畫。
+        if (!retry && fetching.containsKey(id)) { render(); return }
+        val pending = BookFetch()
+        fetching[id] = pending
         render()
-        if (!fetching.add(id)) return // 退出去又點同一本：那次抓完會接著開
         ui.postDelayed(object : Runnable {
             override fun run() {
-                if (isDestroyed || id !in fetching) return
-                if (reading?.optLong("id") == id) NativeNook.fetchLine(id)?.let { openLine?.text = it }
+                if (isDestroyed || fetching[id] !== pending) return
+                if (reading?.optLong("id") == id && readNote == OPENING) {
+                    val progress = NativeNook.fetchProgress(id)?.let { JSONObject(it) }
+                    val slow = progress?.optBoolean("stalled") ?: (SystemClock.elapsedRealtime() - pending.start >= SLOW)
+                    pending.line = progress?.optString("line") ?: if (slow) "比平常久，還在打開…" else OPENING
+                    if (pending.slow != slow) { pending.slow = slow; refresh() }
+                    else openLine?.text = pending.line
+                }
                 ui.postDelayed(this, 500)
             }
         }, 500)
         fetch.execute {
+            // 排隊時可能又按了重試，只讓同一本書最後一次排的開始下載。
+            if (fetching[id] !== pending) return@execute
             val j = JSONObject(NativeNook.fetchBook(id, kind))
             ui.post {
+                if (fetching[id] !== pending) return@post
                 fetching -= id
                 if (isDestroyed || reading?.optLong("id") != id) return@post
                 when {
@@ -4960,7 +4984,10 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
                     // 關掉再開接回來的這本已經不在了：回書架
                     j.optBoolean("gone") && bookBack == id -> { closeBook(); toast("上次那本書打不開了：" + j.optString("error")) }
                     j.has("error") -> { readNote = j.optString("error"); render() }
-                    else -> openFetched(id, kind)
+                    else -> {
+                        if (pending.slow) refresh()
+                        openFetched(id, kind)
+                    }
                 }
             }
         }

@@ -406,7 +406,7 @@ impl Hot {
             let n = self.list.topics.get(&q).map_or(0, Vec::len);
             let errs = self.topics.as_ref().map(|t| &t.errors);
             let own = errs.is_some_and(|e| e.keys().any(|k| k.ends_with(&format!(" {q}"))));
-            let failed = trend::topic_notes(&q, n, self.topics.as_ref(), false)
+            let failed = trend::topic_notes(&q, Some(n), self.topics.as_ref(), false)
                 .into_iter()
                 .filter(move |x| own && x.1);
             let q = q.clone();
@@ -2562,7 +2562,12 @@ impl Root {
         let topic_notes = match &h.pick {
             Pick::Topic(q) => {
                 let n = h.list.topics.get(q).map_or(0, Vec::len);
-                trend::topic_notes(q, n, h.topics.as_ref(), busy)
+                trend::topic_notes(
+                    q,
+                    (!h.saved.raw("list").is_null()).then_some(n),
+                    h.topics.as_ref(),
+                    busy,
+                )
             }
             _ => Vec::new(),
         };
@@ -3135,7 +3140,7 @@ impl Root {
             .into_iter()
             .enumerate()
             .map(|(g, (q, all, xs))| {
-                let notes = trend::video_notes(&q, all, xs.len(), v, running);
+                let notes = trend::video_notes(&q, all, xs.len(), h.videos.as_ref(), running);
                 let cards = xs
                     .into_iter()
                     .map(|x| {

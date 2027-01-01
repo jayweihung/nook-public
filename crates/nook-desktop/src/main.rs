@@ -228,6 +228,7 @@ struct Reading {
     title: SharedString,
     /// 下載中、打開失敗這類的一行字；None 就是開好了
     status: Option<SharedString>,
+    stalled: bool,
     /// status 是閱讀器當掉：給「再試一次」
     gone: bool,
     /// 沒下載到（書還在）：給「再試一次」，照原本要開的地方再開
@@ -1094,6 +1095,7 @@ impl Root {
             linked: HashSet::new(),
             title,
             status: Some(OPENING.into()),
+            stalled: false,
             gone: false,
             failed: Some((jump.clone(), seek.clone())),
             notice: None,
@@ -1117,13 +1119,17 @@ impl Root {
             cx.background_executor()
                 .timer(Duration::from_millis(500))
                 .await;
-            let Some(line) = look.upgrade().map(|s| s.line()) else {
+            let Some((line, stalled)) = look.upgrade().map(|s| (s.line(), s.stalled())) else {
                 return;
             };
             let _ = this.update(cx, |r, cx| {
-                // 同一本關掉又開：舊的那次還在下載，不要蓋掉已經開好的
+                // 舊下載的進度也不能蓋過重試那次。
+                if !r.newest("book", n) {
+                    return;
+                }
                 let book = (r.reading.as_mut()).filter(|b| b.id == id && b.fetching());
                 if let (Some(b), Some(l)) = (book, line) {
+                    b.stalled = stalled;
                     b.status = Some(l.into());
                     cx.notify();
                 }
@@ -2923,7 +2929,8 @@ impl Render for Root {
                     .filter(|_| in_library)
                     .and_then(|b| {
                         let s = b.status.clone().filter(|s| s != OPENING)?;
-                        let again = !s.starts_with("下載中") && (b.gone || b.failed.is_some());
+                        let again = (!s.starts_with("下載中") || b.stalled)
+                            && (b.gone || b.failed.is_some());
                         Some((s, again))
                     }),
                 |d, (s, again)| {
