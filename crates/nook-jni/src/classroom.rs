@@ -1146,8 +1146,10 @@ mod tests {
     fn 書單_給_kotlin_的樣子() {
         let s = Books::from_class(
             &json!({
-            "books": [{"id": 1, "tutor": "cook", "title": "OFC", "author": "McGee", "kind": "new", "stage": "failed", "todo": true,
-                        "candidates": [{"title": "a", "format": "pdf"}], "chosen": 0, "error": "逾時"}],
+            "books": [{"id": 3, "tutor": "cook", "title": "第三冊", "stage":"done", "todo":false},
+                      {"id": 1, "tutor": "cook", "title": "OFC", "author": "McGee", "kind": "new", "stage": "failed", "todo": true,
+                        "shelf_matches":[{"document_id":42,"title":"OFC 第二版","stage":"done"}],
+                        "candidates": [{"title": "a", "format": "pdf", "source":"zlib"}], "chosen": 0, "error": "逾時"}],
             "skipped_books": [{"id": 2, "tutor": "cook", "title": "b", "kind": "new"}]}),
             "cook",
         );
@@ -1155,7 +1157,11 @@ mod tests {
         let b = &v["active"][0];
         assert_eq!(
             (&b["meta"], &b["tone"], &b["open"]),
-            (&json!("McGee · 要下載"), &json!("warn"), &json!(false))
+            (
+                &json!("McGee · 有同名館藏 · Z-Library"),
+                &json!("warn"),
+                &json!(false)
+            )
         );
         assert_eq!(
             b["keys"]
@@ -1166,11 +1172,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["retry", "pick", "skip"]
         );
-        assert_eq!(b["cands"][0]["detail"], "PDF · 上次試的");
+        assert_eq!(b["lines"][0], "下載失敗：逾時");
+        assert_eq!(b["lines"][2], "《OFC 第二版》 · 館藏 42 · 已進 Wiki");
+        assert_eq!(b["cands"].as_array().unwrap().len(), 1);
+        assert_eq!(b["cands"][0]["detail"], "Z-Library · PDF · 上次試的");
         assert_eq!(
             (&v["skipped"][0]["id"], &v["busy"]["choose"]),
             (&json!(2), &json!("送出下載中…"))
         );
+        assert_eq!(v["recent"][0], "第三冊 · 整理完成 · 已進 wiki");
         assert_eq!(books_json(&Books::default()), json!({}));
     }
 

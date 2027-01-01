@@ -1042,7 +1042,9 @@ class NookActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        shown = true; words.beat.run(); syncFrame(); hot.resume(); classroom.lesson.resume()
+        shown = true
+        if (signedIn && library.shown && libraryVisible() && mine == null && wikiSrc.kind == null) library.curationVisible(true)
+        words.beat.run(); syncFrame(); hot.resume(); classroom.lesson.resume()
         chatTick()
         ui.removeCallbacks(wikiTicker); ui.postDelayed(wikiTicker, 5000)
         if (avFig != null) avStart()
@@ -1061,6 +1063,7 @@ class NookActivity : Activity() {
     override fun onPause() {
         super.onPause()
         boards.stopSync()
+        library.curationVisible(false)
         shown = false; ui.removeCallbacks(frame); hot.pause(); classroom.lesson.pause()
         keepPlace() // 更新時直接從這裡被收掉，等不到 onStop
         ui.removeCallbacks(wikiTicker); wikiTick(false)
@@ -1123,6 +1126,7 @@ class NookActivity : Activity() {
         if (natSheet && !natFits()) { natSheet = false; if (!natBeside()) return goTab(4) }
         edge?.dismiss() // 畫面要重建：選單跟著舊的把手，先關（審查 41d70a8）
         // 分頁一律用左邊把手叫出的浮動選單（同 Herdr 手機版 #508），不佔一條固定的欄（站長 12/20：空出來給 Wiki 分類）
+        library.curationVisible(signedIn && library.shown && libraryVisible() && mine == null && wikiSrc.kind == null)
         val navOn = signedIn && reading == null
         val main: View = when {
             !signedIn -> loginView()

@@ -158,6 +158,8 @@ pub const EXACT_PENDING: &str = "老師正在查這本書是哪一冊、哪一�
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Candidate {
     #[serde(default)]
+    pub source: Option<crate::anna::Source>,
+    #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
     pub author: Option<String>,
@@ -234,6 +236,9 @@ pub struct Book {
     stage_raw: Option<String>,
     #[serde(skip)]
     pub stage: Stage,
+    /// 只有書名相符，不能當成老師已選的書，也不能混入下載候選。
+    #[serde(skip)]
+    shelf_hints: Vec<String>,
     #[serde(default)]
     todo: Option<bool>,
     #[serde(default)]
@@ -261,6 +266,8 @@ pub struct Book {
     #[serde(default)]
     wait: Option<String>,
     #[serde(default)]
+    queue_full: bool,
+    #[serde(default)]
     progress: Option<Progress>,
     /// 下載額度用完：候選看得到、不能下載
     #[serde(default)]
@@ -281,6 +288,25 @@ impl Book {
             None if b.status == "failed" => Stage::Failed,
             None => Stage::Pending,
         };
+        if b.kind == "new" && !b.stage.in_library() {
+            b.shelf_hints = arr(&v["shelf_matches"])
+                .iter()
+                .filter_map(|m| {
+                    let title = m["title"].as_str()?.trim();
+                    let id = m["document_id"].as_u64()?;
+                    if title.is_empty() || id == 0 {
+                        return None;
+                    }
+                    let state = match m["stage"].as_str() {
+                        Some("done") => " · 已進 Wiki",
+                        Some("queued") => " · 已排入整理",
+                        Some("ingesting") => " · 整理中",
+                        _ => "",
+                    };
+                    Some(format!("《{title}》 · 館藏 {id}{state}"))
+                })
+                .collect();
+        }
         Some(b)
     }
 
@@ -307,6 +333,11 @@ impl Book {
         }
     }
 
+    // 舊書籍候選只有 Anna。講義與網頁的出處仍顯示原網站。
+    fn book_source(&self, c: &Candidate) -> Option<&'static str> {
+        (self.kind == "new").then(|| c.source.unwrap_or_default().name())
+    }
+
     /// 哪來的 · 哪一種 · 哪個網站 · 補第幾單元（一行）
     pub fn meta(&self) -> String {
         let web = matches!(self.kind.as_str(), "resource" | "page");
@@ -323,6 +354,7 @@ impl Book {
             "resource" => "公開的課程講義（老師在網路上找的 PDF）",
             "page" => "網頁短文（老師在網路上找的官方公告、文件改版；只留正文存進書庫）",
             _ if self.stage.in_library() => "下載好了，在書庫",
+            _ if !self.shelf_hints.is_empty() => "有同名館藏",
             _ => "要下載",
         };
         let host = web
@@ -336,7 +368,11 @@ impl Book {
         let parts = [
             origin.map(str::to_owned),
             Some(kind.into()),
-            host.map(str::to_owned),
+            host.or_else(|| {
+                self.chosen
+                    .and_then(|i| self.book_source(self.candidates.get(i)?))
+            })
+            .map(str::to_owned),
             unit,
         ];
         parts.into_iter().flatten().collect::<Vec<_>>().join(" · ")
@@ -410,9 +446,12 @@ impl Book {
         };
         let auto = self.auto == Some(true);
         let n = self.candidates.len();
-        match self.stage {
+        let mut lines = match self.stage {
             Stage::Pending if self.kind == "library" => {
                 later(format!("書庫已有 · 按「用這本上課」排給{who}整理進 wiki（不會下載）"))
+            }
+            Stage::Pending if !self.shelf_hints.is_empty() => {
+                vec!["可以繼續搜尋，挑檔後才會下載".into()]
             }
             Stage::Pending => {
                 vec!["書庫沒有 · 先搜尋可下載的檔（這一步只列出候選，不會下載；你挑一個檔才下載）".into()]
@@ -428,6 +467,9 @@ impl Book {
                 "page" => format!("老師找到 {n} 篇網頁短文 · 挑一份才下載（下載完進書庫，你按「整理進 wiki」才整理）"),
                 _ => format!("找到 {n} 個檔 · 挑一個才下載"),
             }],
+            Stage::Empty if !self.shelf_hints.is_empty() => {
+                vec!["這次找不到檔，可以改書名或作者再找".into()]
+            }
             Stage::Empty => vec![
                 "書庫沒有 · 這個書名找不到檔，可以改書名或作者再找，或按「不用這本上課」".into(),
             ],
@@ -450,6 +492,11 @@ impl Book {
                 // 上一個檔是掃描圖片、自動換了這一筆
                 v.extend(some(&self.error).map(|e| format!("{e}，你不用做什麼")));
                 v
+            }
+            Stage::Ready if self.queue_full => {
+                let mut lines = vec![format!("已在書庫 · {who}的整理佇列已滿，尚未排入")];
+                lines.extend(stopped);
+                lines
             }
             Stage::Ready => later(format!(
                 "已在書庫 · 還沒整理進 wiki · 要整理時按「整理進 wiki」排給{who}"
@@ -497,12 +544,17 @@ impl Book {
                 Some(w) => std::iter::once("整理完成".into()).chain(w.split(" · ").map(str::to_owned)).collect(),
                 None => vec!["整理完成 · 已進 wiki".into()],
             },
+        };
+        if !self.shelf_hints.is_empty() {
+            lines.push("書庫有同名書，請核對作者、版次和冊次".into());
+            lines.extend(self.shelf_hints.iter().cloned());
         }
+        lines
     }
 
     /// 接成一行（最近處理的那幾本）
     pub fn text(&self) -> String {
-        self.lines().join(" · ")
+        format!("{} · {}", self.title, self.lines().join(" · "))
     }
 
     /// 下載失敗、卡住：候選要按「換一個檔」才攤開
@@ -538,7 +590,12 @@ impl Book {
         } else {
             spec.join(" · ")
         };
-        let mut d: Vec<String> = some(&c.author).map(str::to_owned).into_iter().collect();
+        let mut d: Vec<String> = self
+            .book_source(c)
+            .into_iter()
+            .chain(some(&c.author))
+            .map(str::to_owned)
+            .collect();
         d.push(spec);
         d.extend(some(&c.host).map(str::to_owned));
         if c.isbn == Some(true) {
@@ -683,6 +740,8 @@ impl Books {
         let n = active.iter().filter(|b| b.todo()).count();
         Some(if n > 0 {
             (format!("{n} 本書等你處理"), true)
+        } else if active.iter().any(|b| b.stage == Stage::Ready) {
+            ("有書尚未排入整理".into(), false)
         } else {
             ("都在處理中，不用你動手".into(), false)
         })
@@ -1293,6 +1352,24 @@ mod tests {
         assert_eq!((t.chars().count(), a.len()), (300, 200));
     }
 
+    #[test]
+    fn 選檔與重試顯示原書源_不影響講義和網頁() {
+        let files = json!([{"format":"pdf"}, {"format":"epub","source":"zlib"}]);
+        let choose = book(json!({"stage":"choose","candidates":files}));
+        assert_eq!(choose.candidate_text(0).unwrap().1, "Anna · PDF");
+        assert_eq!(choose.candidate_text(1).unwrap().1, "Z-Library · EPUB");
+        for stage in ["downloading", "failed", "stuck"] {
+            let b = book(json!({"stage":stage,"chosen":1,"candidates":files}));
+            assert!(b.meta().contains("Z-Library"));
+            assert!(!b.meta().contains("Anna"));
+        }
+        for kind in ["resource", "page"] {
+            let b =
+                book(json!({"kind":kind,"stage":"choose","candidates":[{"host":"example.org"}]}));
+            assert_eq!(b.candidate_text(0).unwrap().1, "格式不明 · example.org");
+        }
+    }
+
     fn labels(b: &Book) -> Vec<String> {
         b.keys().into_iter().map(|k| k.label).collect()
     }
@@ -1317,6 +1394,34 @@ mod tests {
         assert_eq!(s.skipped.len(), 1);
         assert_eq!(s.skipped[0].text(), "不要的 · 書庫已有 · 原本要補第 4 單元");
         assert!(Books::from_class(&json!({}), "cook").is_empty());
+    }
+
+    #[test]
+    fn 同名書只供比對_不改老師指定的書或可用動作() {
+        let mut v = json!({"title":"Calculus","author":"Spivak","exact":{"edition":"4th"},
+            "shelf_matches":[{"document_id":2722,"title":"Calculus — Stewart","stage":"done"},
+                             {"document_id":2723,"title":"Calculus 2nd","stage":"ready"}]});
+        for stage in ["pending", "empty", "choose"] {
+            v["stage"] = json!(stage);
+            let b = book(v.clone());
+            let mut old = v.clone();
+            old.as_object_mut().unwrap().remove("shelf_matches");
+            let text = b.lines().join(" ");
+            assert!(text.contains("Stewart") && text.contains("Calculus 2nd"));
+            assert!(!text.contains("書庫沒有") && !b.meta().contains("書庫已有"));
+            assert_eq!(b.author.as_deref(), Some("Spivak"));
+            assert!(b.exact_line().unwrap().contains("4th"));
+            assert_eq!(labels(&b), labels(&book(old)));
+        }
+        let missing = book(
+            json!({"stage":"pending", "shelf_matches":[null,{},{"document_id":123,"title":" "}]}),
+        );
+        assert_eq!(missing.lines(), book(json!({"stage":"pending"})).lines());
+        v["stage"] = json!("ready");
+        assert!(!book(v.clone()).lines().join(" ").contains("Stewart"));
+        v["stage"] = json!("pending");
+        v["kind"] = json!("library");
+        assert_eq!(book(v).keys()[0].act, Some(Act::Approve));
     }
 
     // 每個階段說什麼、給哪些鈕（同網頁 stageParts、bookButtons）
@@ -1350,7 +1455,7 @@ mod tests {
         assert!(choose.candidates_always());
         assert_eq!(
             choose.candidate_text(0).unwrap(),
-            ("OFC".into(), "EN · EPUB · 12MB · ISBN 對得上".into())
+            ("OFC".into(), "Anna · EN · EPUB · 12MB · ISBN 對得上".into())
         );
         assert_eq!(choose.candidate_text(1).unwrap().0, "（沒有書名）");
 
@@ -1415,7 +1520,7 @@ mod tests {
         );
 
         let done = book(json!({"stage": "done", "todo": false}));
-        assert_eq!(done.text(), "整理完成 · 已進 wiki");
+        assert_eq!(done.text(), "On Food and Cooking · 整理完成 · 已進 wiki");
         assert!(done.keys().is_empty());
 
         let x = book(json!({"stage": "pending", "exact_pending": true}));
@@ -1472,6 +1577,16 @@ mod tests {
     }
 
     #[test]
+    fn 學院已滿和已排入不同() {
+        let b = book(json!({"stage":"ready", "todo":false,"queue_full":true, "wait":"暫停中"}));
+        assert!(b.lines()[0].contains("尚未排入"));
+        assert!(b.lines().join(" ").contains("暫停中"));
+        assert!(!b.lines().join(" ").contains("會先排著"));
+        let queued = book(json!({"stage":"queued","queue_full":true}));
+        assert!(!queued.lines().join(" ").contains("尚未排入"));
+    }
+
+    #[test]
     fn 標題底下那一句() {
         let of = |mut v: Value| {
             v.as_array_mut()
@@ -1486,6 +1601,10 @@ mod tests {
         assert_eq!(s.summary(), Some(("1 本書等你處理".into(), true)));
         let s = of(json!([{"id": 2, "title": "b", "stage": "queued", "todo": false}]));
         assert_eq!(s.summary(), Some(("都在處理中，不用你動手".into(), false)));
+        let s = of(
+            json!([{"id": 4, "title": "d", "stage": "ready", "queue_full": true, "todo": false}]),
+        );
+        assert!(s.summary().unwrap().0.contains("尚未排入"));
         let s = of(json!([{"id": 3, "title": "c", "stage": "done", "todo": false}]));
         assert_eq!((s.summary(), s.recent().count()), (None, 1));
     }

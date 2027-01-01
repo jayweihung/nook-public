@@ -14,6 +14,7 @@ pub mod chat;
 pub mod chip_text;
 pub mod circuit;
 pub mod classroom;
+pub mod curation;
 pub use common_voice::{ear, open_mic, slot};
 pub mod eda;
 pub mod find;

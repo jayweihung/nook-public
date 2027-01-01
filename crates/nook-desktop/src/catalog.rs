@@ -9,13 +9,14 @@ use std::time::Duration;
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{Icon, IconName, Sizable};
+use gpui_kit::component::{Disableable, Icon, IconName, Sizable};
 use gpui_kit::{
     div, hsla, prelude::*, rgb, AnyElement, Context, Entity, FontWeight, SharedString,
     Subscription, Window,
 };
 use nook_core::api::{ApiError, Domains, LibraryBook};
 use nook_core::cache::BookKind;
+use nook_core::curation;
 use nook_core::media::WIKI_POLL_MS;
 use nook_core::natasha::VISIBLE_MAX;
 use nook_core::shelf::{self, Filter, LibraryList};
@@ -34,6 +35,10 @@ enum Books {
 pub(crate) struct Catalog {
     /// 書庫現在看的是圖書館
     pub(crate) shown: bool,
+    curation: Option<curation::Panel>,
+    curation_visible: bool,
+    curation_busy: bool,
+    curation_seq: u64,
     /// None：還沒拿過（第一次切過來才拿）
     books: Option<Books>,
     filter: Filter,
@@ -69,6 +74,60 @@ fn openable(b: &LibraryBook) -> Option<(u64, BookKind, SharedString)> {
 }
 
 impl Root {
+    /// 只在進圖書館、按重新整理或輪詢時讀。重畫書卡不會另外查。
+    pub(crate) fn curation_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.catalog.curation_visible != visible {
+            self.catalog.curation_visible = visible;
+            if visible {
+                self.update_curation(false, cx);
+            }
+        }
+    }
+
+    fn update_curation(&mut self, start: bool, cx: &mut Context<Self>) {
+        let Some(api) = self.api.clone() else { return };
+        let c = &mut self.catalog;
+        if !c.curation_visible
+            || c.curation_busy
+            || (start && !c.curation.as_ref().is_some_and(|p| p.enabled))
+        {
+            return;
+        }
+        c.curation_busy = true;
+        c.curation_seq += 1;
+        let seq = c.curation_seq;
+        if start {
+            c.curation = Some(curation::Panel::sending());
+            cx.notify();
+        }
+        cx.spawn(async move |this, cx| {
+            let a = api.clone();
+            let panel = cx
+                .background_executor()
+                .spawn(async move { a.curation(start) })
+                .await;
+            let wait = panel.as_ref().map_or(0, |p| p.poll_ms);
+            let _ = this.update(cx, |r, cx| {
+                if r.same_api(&api) && r.catalog.curation_seq == seq {
+                    r.catalog.curation_busy = false;
+                    r.catalog.curation = panel;
+                    cx.notify();
+                }
+            });
+            if wait > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(wait))
+                    .await;
+                let _ = this.update(cx, |r, cx| {
+                    if r.same_api(&api) && r.catalog.curation_seq == seq {
+                        r.update_curation(false, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// 切到圖書館；第一次才拿
     pub(crate) fn show_catalog(&mut self, cx: &mut Context<Self>) {
         self.mine = None;
@@ -377,6 +436,7 @@ impl Root {
                 .on_click(cx.listener(|r, _, _, cx| {
                     r.load_catalog(cx);
                     r.load_catalog_domains(cx);
+                    r.update_curation(false, cx);
                 }))
                 .into_any_element(),
         ]
@@ -430,7 +490,16 @@ impl Root {
         let title = div()
             .flex()
             .items_center()
+            .flex_wrap()
+            .gap(px(8.))
             .child(ui::heading("圖書館"))
+            .children(c.curation.as_ref().filter(|p| p.show_button).map(|p| {
+                Button::new("curate-now")
+                    .small()
+                    .label("立即找書")
+                    .disabled(!p.enabled || c.curation_busy)
+                    .on_click(cx.listener(|r, _, _, cx| r.update_curation(true, cx)))
+            }))
             .child(div().flex_1())
             .child(sorts);
 
@@ -561,6 +630,23 @@ impl Root {
                         .flex_col()
                         .gap(px(16.))
                         .child(title)
+                        .children(c.curation.as_ref().map(|p| {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .when(!p.words.is_empty(), |d| {
+                                    d.child(div().text_size(tx(14.)).child(p.words.clone()))
+                                })
+                                .when(p.show_button, |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(tx(12.))
+                                            .text_color(rgb(t.muted))
+                                            .child(curation::NOTE),
+                                    )
+                                })
+                        }))
                         .child(body),
                 )
                 .into_any_element(),

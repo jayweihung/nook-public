@@ -257,12 +257,58 @@ pub extern "system" fn Java_org_quarktech_nook_NativeNook_libraryAdd<'l>(
     call(env, |_| Ok(text(add(id))))
 }
 
+/// 從讀取到按下之間換了帳號，就不能用新帳號發出上一個畫面的請求。
+fn curation(start: bool, expected: jlong) -> Value {
+    let round = SHELF_ROUND.load(Ordering::SeqCst);
+    if start && expected != round as jlong {
+        return json!({});
+    }
+    let Ok(client) = api() else { return json!({}) };
+    if SHELF_ROUND.load(Ordering::SeqCst) != round {
+        return json!({});
+    }
+    let Some(p) = client.curation(start) else {
+        return json!({});
+    };
+    if SHELF_ROUND.load(Ordering::SeqCst) != round {
+        return json!({});
+    }
+    let mut view = json!(p);
+    view["round"] = json!(round);
+    view["note"] = json!(nook_core::curation::NOTE);
+    view
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_quarktech_nook_NativeNook_libraryCuration<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    start: jni::sys::jboolean,
+    round: jlong,
+) -> jstring {
+    call(env, |_| Ok(text(curation(start != 0, round))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{set_token, test_global};
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn 立即找書_換帳號後不能送舊畫面的請求() {
+        let _g = test_global();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let site = format!("http://{}", listener.local_addr().unwrap());
+        set_token(&site, Some("first".into())).unwrap();
+        let old = SHELF_ROUND.load(Ordering::SeqCst);
+        set_token(&site, Some("next".into())).unwrap();
+        // 讓誤送立即斷線，避免回歸時卡在讀取。
+        drop(listener);
+        assert_eq!(curation(true, old as jlong), json!({}));
+        set_token(&site, None).unwrap();
+    }
 
     #[test]
     fn 圖書館_拿書_再載入_加入書架_登出就清() {

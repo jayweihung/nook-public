@@ -2488,6 +2488,7 @@ impl Render for Root {
         let in_catalog = in_library && self.catalog.shown && self.api.is_some();
         let catalog_bar = (in_catalog && self.mine.is_none() && self.reading.is_none())
             .then(|| self.catalog_bar(window, cx));
+        self.curation_visible(catalog_bar.is_some(), cx);
         let shelf_bar = (in_library
             && !in_catalog
             && self.wiki_src.tab.is_none()

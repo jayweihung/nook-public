@@ -504,9 +504,7 @@ impl Root {
             (Some((x, g)), Some(a)) if x == tutor => g.listed(&a.lacking()),
             _ => vec![],
         };
-        let recent: Vec<_> = (s.recent())
-            .map(|b| small(format!("{} · {}", b.title, b.text()), t.muted))
-            .collect();
+        let recent: Vec<_> = (s.recent()).map(|b| small(b.text(), t.muted)).collect();
         let skipped = s.skipped.iter().map(|k| {
             let id = k.id;
             let label = match c.book_busy {

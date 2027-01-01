@@ -94,6 +94,8 @@ public final class NativeNook {
     public static native String libraryMore();
     /** 有書在排進 Wiki（library() 回的 poll 大於 0）：只重拿那幾頁的 Wiki 狀態（連網），回同 library() */
     public static native String libraryPoll();
+    /** 圖書館立即找書（連網）。start 只在本人點擊時為 true，round 用畫面上次看到的值。 */
+    public static native String libraryCuration(boolean start, long round);
     /** 圖書館的一本加入書架（連網）：{} 或 {"error"} */
     public static native String libraryAdd(long id);
     /** 封面（PNG、JPEG、WebP、GIF）；沒有是 null */

@@ -96,6 +96,57 @@ internal class Library(private val act: NookActivity) {
         }
     }
 
+    // 只有本人按下才送出。逾時、切回圖書館和重新整理都只讀狀態。
+    private val statusBox by lazy { LinearLayout(act).apply { orientation = LinearLayout.VERTICAL } }
+    private var status: JSONObject? = null
+    private var checking = false
+    private var visible = false
+    private val checkLater = Runnable { checkCuration() }
+
+    fun curationVisible(on: Boolean) {
+        if (visible == on) return
+        visible = on
+        if (on) checkCuration() else act.ui.removeCallbacks(checkLater)
+    }
+
+    private fun checkCuration(start: Boolean = false) {
+        if (!visible || checking || !act.signedIn || (start && status?.optBoolean("enabled") != true)) return
+        val e = epoch
+        val round = status?.optLong("round", -1) ?: -1L
+        checking = true
+        act.ui.removeCallbacks(checkLater)
+        drawCuration(start)
+        act.load.execute {
+            val result = JSONObject(NativeNook.libraryCuration(start, round))
+            act.ui.post {
+                if (act.isDestroyed || !act.signedIn || e != epoch) return@post
+                checking = false
+                status = result.takeIf { it.has("words") }
+                drawCuration()
+                val delay = result.optLong("poll_ms")
+                if (visible && delay > 0) act.ui.postDelayed(checkLater, delay)
+            }
+        }
+    }
+
+    private fun drawCuration(sending: Boolean = false) {
+        statusBox.removeAllViews()
+        val p = status ?: return
+        if (p.optBoolean("show_button")) statusBox.addView(act.button(if (sending) "送出中…" else "立即找書", false) {
+            checkCuration(true)
+        }.apply {
+            isEnabled = !checking && p.optBoolean("enabled")
+            if (!isEnabled) alpha = .5f
+        }, WRAP_CONTENT, WRAP_CONTENT)
+        fun line(s: String, size: Float, color: Int) {
+            if (s.isNotEmpty()) statusBox.addView(act.text(s, size, col(color)).apply {
+                setPadding(dp(16), 0, dp(16), dp(6))
+            })
+        }
+        if (!sending) line(p.optString("words"), 14f, R.color.fg)
+        if (p.optBoolean("show_button")) line(p.optString("note"), 12f, R.color.muted)
+    }
+
     fun show(on: Boolean) {
         shown = on; list.setSelection(0)
         if (on && j == null) load() else act.render()
@@ -103,6 +154,8 @@ internal class Library(private val act: NookActivity) {
 
     /** 登出：上一個帳號看過、搜過什麼都不留 */
     fun reset() {
+        curationVisible(false)
+        status = null; checking = false; statusBox.removeAllViews()
         seq++; epoch++; shown = false; j = null; note = null; pick.clear(); pick.sort = null; adding.clear(); errors.clear(); rows = emptyList()
         asked = null; more = false; moreError = null; busy = false; named = false
         act.ui.removeCallbacks(pollLater)
@@ -194,13 +247,14 @@ internal class Library(private val act: NookActivity) {
         head.removeAllViews()
         head.addView(act.topBar(
             act.title("館藏"),
-            act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { load() },
+            act.iconButton(R.drawable.ic_refresh_cw, "重新整理") { load(); checkCuration() },
         ))
         head.addView(act.libraryHead(true, box.takeIf { j != null }))
         note?.let { head.addView(act.say("library", it) { load() }) }
         j?.let { v ->
             act.filterRows(pick, v.optJSONObject("domains"), v.optJSONArray("sorts") ?: JSONArray()) { load() }.forEach { head.addView(it) }
         }
+        head.addView(statusBox)
         head.addView(empty)
         fill()
         (list.parent as? ViewGroup)?.removeView(list)
