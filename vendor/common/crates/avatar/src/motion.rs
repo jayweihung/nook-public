@@ -537,16 +537,19 @@ fn face(mood: Mood, variant: u8) -> Parts {
                 ("Fcl_MTH_Joy", 0.7),
             ],
         ],
+        // 為難、忍笑的眼睛不是全瞇就是睜開：瞇一半只剩垂下來的眼皮，看起來像沒睡飽
         Mood::Awkward => [
+            // 閉眼乾笑：眉毛下垂
             &[
-                ("Fcl_BRW_Sorrow", 0.9),
-                ("Fcl_EYE_Joy", 0.7),
-                ("Fcl_MTH_Small", 0.8),
+                ("Fcl_BRW_Sorrow", 1.0),
+                ("Fcl_EYE_Joy", 1.0),
+                ("Fcl_MTH_Joy", 0.35),
             ],
+            // 呃：睜著眼、嘴往下
             &[
-                ("Fcl_BRW_Sorrow", 0.7),
-                ("Fcl_EYE_Close_R", 0.5),
-                ("Fcl_MTH_Down", 0.7),
+                ("Fcl_BRW_Sorrow", 0.8),
+                ("Fcl_EYE_Surprised", 0.35),
+                ("Fcl_MTH_Down", 0.8),
             ],
             &[
                 ("Fcl_BRW_Sorrow", 1.0),
@@ -557,14 +560,16 @@ fn face(mood: Mood, variant: u8) -> Parts {
         Mood::Amused => [
             // 抿著嘴笑、眼睛彎
             &[
-                ("Fcl_EYE_Joy", 0.8),
+                ("Fcl_EYE_Joy", 1.0),
                 ("Fcl_MTH_Small", 0.9),
                 ("Fcl_MTH_Up", 0.7),
             ],
+            // 睜眼挑眉、抿著嘴偷笑
             &[
-                ("Fcl_BRW_Fun", 0.6),
-                ("Fcl_EYE_Fun", 0.9),
-                ("Fcl_MTH_Small", 0.7),
+                ("Fcl_BRW_Fun", 0.8),
+                ("Fcl_EYE_Spread", 0.25),
+                ("Fcl_MTH_Small", 0.6),
+                ("Fcl_MTH_Up", 0.9),
             ],
             &[
                 ("Fcl_BRW_Sorrow", 0.3),

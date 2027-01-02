@@ -13,6 +13,8 @@ const QUIET: Duration = Duration::from_secs(2);
 
 /// 問老師的那句還在聽寫就翻頁了
 pub(crate) const MOVED: &str = "翻到別張了，剛剛那句沒送";
+/// 他說了「等一下」，她停著
+const HELD: &str = "聽到了，停著等你。說「繼續」就接著";
 
 /// 在跟誰聊
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -829,6 +831,8 @@ impl Root {
             _ if dead => ("麥克風沒有聲音".into(), hers == Hers::Speaking),
             (Some(m), _) if m.talking() => ("在聽你說".into(), false),
             _ if c.turns.hearing() => ("在聽寫".into(), false),
+            // 聽到「等一下」不回話：不寫出來就像沒聽到他（#1552）
+            _ if self.chat_waits(w) => (HELD.into(), false),
             (Some(m), Hers::Speaking) if m.barge() && c.slips.firm() => {
                 ("多講幾個字就能插話".into(), true)
             }

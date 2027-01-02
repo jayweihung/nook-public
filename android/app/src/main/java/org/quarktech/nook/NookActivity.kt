@@ -676,8 +676,8 @@ class NookActivity : Activity() {
     /** 一排幾個字：寬 200dp、間隔 20dp 放得下幾個 */
     private var vocCols = 1
     private val vocList by lazy {
-        ListView(this).apply {
-            divider = null; clipToPadding = false; itemsCanFocus = true
+        RowList(this).apply {
+            divider = null; clipToPadding = false
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS // 頁首的搜尋框要拿得到焦點
             addHeaderView(vocHead, null, false)
             adapter = vocAdapter
@@ -725,8 +725,8 @@ class NookActivity : Activity() {
     /** 一排幾張影音卡片：寬 180dp、間隔 12dp 放得下幾張，最少 2（同網頁） */
     private var epCols = 2
     private val epList by lazy {
-        ListView(this).apply {
-            divider = null; clipToPadding = false; itemsCanFocus = true
+        RowList(this).apply {
+            divider = null; clipToPadding = false
             addHeaderView(epHead, null, false)
             adapter = epAdapter
             addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
@@ -807,10 +807,9 @@ class NookActivity : Activity() {
     internal fun columns(w: Int) = maxOf(1, (w - dp(32) + dp(12)) / dp(136 + 12))
     /** 書一排一列（ListView 才有頁首、又只建看得到的那幾排，封面不會一次全抓） */
     private val grid by lazy {
-        ListView(this).apply {
+        RowList(this).apply {
             divider = null
             clipToPadding = false
-            itemsCanFocus = true
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS // 頁首的搜尋框要拿得到焦點
             addHeaderView(shelfHead, null, false)
             adapter = this@NookActivity.adapter
@@ -1577,10 +1576,12 @@ class NookActivity : Activity() {
     }
 
     /** 設定頁「改動紀錄」：這版以前每一版 */
+    private val historyPosition = HistoryPosition()
+
     private fun changesHistory() {
         val me = packageManager.getPackageInfo(packageName, 0).longVersionCode
         val v = JSONObject(NativeNook.whatsNew(-1, true, me, true)).getJSONArray("versions")
-        if (v.length() == 0) toast("這版還沒有改動紀錄") else changesDialog("改動紀錄", v)
+        if (v.length() == 0) toast("這版還沒有改動紀錄") else showHistory(v, historyPosition)
     }
 
     private fun changesDialog(title: String, v: org.json.JSONArray) {
@@ -4084,12 +4085,15 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             val she = if (who) "老師" else "她"
             val hers = chatHers()
             val other = !who && c == null && natTopic != chatTopic
+            val held = if (who) teacher.wait else natStay
             val s = when {
                 other -> "暫停了，這是另一段對話"
                 c == null || chatLostAt != 0L -> if (chatLoudAt != 0L && now - chatLoudAt < 2000) "有別的聲音在播，停了再聽" else chatSaid
                 c.dead -> "麥克風沒有聲音"
                 c.talking -> "在聽你說"
                 chatWait -> "在聽寫"
+                // 聽到「等一下」不回話：不寫出來就像沒聽到他（#1552）
+                held -> "聽到了，停著等你。說「繼續」就接著"
                 hers == 2 -> if (c.barge && chatFirm) "多講幾個字就能插話" else if (c.barge && c.unsure) "開口沒停就按「換我說」" else if (c.barge) "開口就能插話" else "${she}講完再聽你說"
                 hers == 1 -> thinkingWord(who, natTyped.isNotEmpty(), natDoing)
                 chatBackAt != 0L && now - chatBackAt < 3000 -> "接著聽了"
@@ -4101,8 +4105,8 @@ ${look.optString("fig")}ul.back{list-style:none;padding:0}ul.back li{padding:6px
             val send = go.contentDescription == "送出"
             val dead = c?.dead == true
             word.set(if (dead) if (c!!.off) "手機現在不讓這裡收音：看看是不是按了靜音、關了麥克風，或別的 App 在用" else "麥克風沒有聲音進來：看看耳機，或換一支麥克風" else if (deaf) chatWhy else s)
-            word.see(c == null || dead || deaf || chatLostAt != 0L || teacher.resting || box.text.isNotEmpty())
-            tip(if (c == null) "暫停中，可以打字" else if (teacher.resting) "換你說" else if (deaf && who) "可以先打字" else s)
+            word.see(c == null || dead || deaf || chatLostAt != 0L || teacher.resting || held || box.text.isNotEmpty())
+            tip(if (c == null) "暫停中，可以打字" else if (held && !c.talking && !chatWait && !dead) "停著等你" else if (teacher.resting) "換你說" else if (deaf && who) "可以先打字" else s)
             if (waves.contentDescription != s) waves.contentDescription = s
             val told = if (other) "在這段接著聽" else if (hers == 2 && c != null && (!c.barge || c.dead || c.unsure)) "換我說" else ""
             more.set(told)

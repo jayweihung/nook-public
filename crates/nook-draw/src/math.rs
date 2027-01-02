@@ -13,7 +13,9 @@ mod batch;
 mod bigram;
 mod bits;
 mod budget;
+mod chain;
 mod confuse;
+mod crc;
 mod deriv;
 mod descent;
 mod dpo;
@@ -167,6 +169,8 @@ enum Kind {
     Dram(dram::Dram),
     Eye(eye::Eyes),
     Ring(ring::Ring),
+    Chain(chain::Chain),
+    Crc(crc::Crc),
     Process(process::Process),
     // 放堆上：不然 math 的 Kind 整個被它撐大
     Ablate(Box<arch::Ablate>),
@@ -253,6 +257,8 @@ impl Math {
             "dram" => Kind::Dram(dram::Dram::new(params)),
             "eye" => Kind::Eye(eye::Eyes::new(params)),
             "ring" => Kind::Ring(ring::Ring::new(params)),
+            "chain" => Kind::Chain(chain::Chain::new(params)),
+            "crc" => Kind::Crc(crc::Crc::new(params)),
             _ => return None,
         };
         Some(Math { kind })
@@ -312,6 +318,8 @@ impl Math {
             Kind::Dram(p) => p,
             Kind::Eye(p) => p,
             Kind::Ring(p) => p,
+            Kind::Chain(p) => p,
+            Kind::Crc(p) => p,
             Kind::Ablate(p) => p.as_ref(),
         }
     }
@@ -370,6 +378,8 @@ impl Math {
             Kind::Dram(p) => p,
             Kind::Eye(p) => p,
             Kind::Ring(p) => p,
+            Kind::Chain(p) => p,
+            Kind::Crc(p) => p,
             Kind::Ablate(p) => p.as_mut(),
         }
     }
@@ -1315,6 +1325,37 @@ pub(super) mod tests {
     }
 
     /// 手機到寬螢幕每一段都畫得出來、字裡沒有 inf／NaN
+    /// 圖上的字都在框裡、兩兩不疊
+    pub(super) fn apart(out: &[Prim], w: f64, h: f64) {
+        let areas: Vec<_> = (out.iter())
+            .filter_map(|p| match p {
+                Prim::Text {
+                    text, x, y, align, ..
+                } => {
+                    let wide: f64 = (text.chars())
+                        .map(|c| if c.is_ascii() { 0.6 } else { 1.0 })
+                        .sum::<f64>()
+                        * FONT;
+                    let l = match align {
+                        TextAlign::Center => x - wide / 2.0,
+                        TextAlign::Right => x - wide,
+                        _ => *x,
+                    };
+                    Some((text, l, l + wide, y - FONT / 2.0, y + FONT / 2.0))
+                }
+                _ => None,
+            })
+            .collect();
+        for (i, a) in areas.iter().enumerate() {
+            let inside = a.1 >= 0.0 && a.2 <= w && a.3 >= 0.0 && a.4 <= h;
+            assert!(inside, "{w} {} 出界 {a:?}", a.0);
+            for o in &areas[i + 1..] {
+                let hit = a.1 < o.2 && o.1 < a.2 && a.3 < o.4 && o.3 < a.4;
+                assert!(!hit, "{w} {} 疊到 {}", a.0, o.0);
+            }
+        }
+    }
+
     pub(super) fn clean(m: &Math, parts: usize) {
         assert_eq!(m.parts().len(), parts);
         assert_eq!(bare(m, 4), [""; 0]);

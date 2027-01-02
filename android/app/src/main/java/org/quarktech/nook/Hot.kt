@@ -259,8 +259,8 @@ internal class Hot(private val act: NookActivity) {
             val h = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; setPadding(0, 0, 0, dp(4)) }.also { heads[tab] = it }
             val rows = Rows()
             val top = LinearLayout(act).apply { orientation = LinearLayout.VERTICAL }.also { tops[tab] = it }
-            ListView(act).apply {
-                divider = null; clipToPadding = false; itemsCanFocus = true
+            RowList(act).apply {
+                divider = null; clipToPadding = false
                 setPadding(0, 0, 0, dp(16))
                 selector = ColorDrawable(Color.TRANSPARENT)
                 descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS // 頁首的輸入框要拿得到焦點

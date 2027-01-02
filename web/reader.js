@@ -287,7 +287,7 @@ function row(dot, quote, note, where, onGo) {
   body.className = "body";
   const q = document.createElement("div");
   q.className = "q";
-  q.textContent = clip(quote, 300);
+  q.textContent = $("sideq").value.trim() ? quote : clip(quote, 300);
   body.append(q);
   if (note) {
     const n = document.createElement("div");
@@ -311,9 +311,22 @@ function row(dot, quote, note, where, onGo) {
   return li;
 }
 
+$("sideq").oninput = () => {
+  $("sidelist").scrollTop = 0;
+  drawSide();
+};
+$("sideq").onkeydown = (e) => {
+  if (e.key === "Escape") e.stopPropagation();
+};
+
+function sideMatches(item, query) {
+  return !query || [item.quote || item.text || item.label, item.note].some((s) => s?.toLowerCase().includes(query));
+}
+
 function drawSide() {
   if ($("side").hidden) return;
   const list = $("sidelist");
+  const query = $("sideq").value.trim().toLowerCase();
   list.replaceChildren();
   const go = (x) => () => (leap(), jump(atOf(x)));
   const of = (tab) => [...marks.values()].filter((h) => !!(h.note && h.note.trim()) === (tab === "note"));
@@ -347,6 +360,7 @@ function drawSide() {
   );
   if (sideTab === "bookmark") {
     for (const b of [...bms].sort(byPlace)) {
+      if (!sideMatches(b, query)) continue;
       const li = row(null, b.label, "", "", go(b));
       const rm = document.createElement("button");
       rm.className = "rm";
@@ -366,7 +380,7 @@ function drawSide() {
   } else {
     const want = sideTab === "note";
     for (const h of items) {
-      if (sideColor && h.color !== sideColor) continue;
+      if ((sideColor && h.color !== sideColor) || !sideMatches(h, query)) continue;
       const where = [h.page && "第 " + h.page + " 頁", dayOf(h.at)].filter(Boolean).join("・");
       const li = row(COLORS[h.color], h.quote || h.text || "", want ? h.note : "", where, go(h));
       if (canEdit(h)) {
@@ -388,9 +402,11 @@ function drawSide() {
   if (!list.childElementCount) {
     const li = document.createElement("li");
     li.className = "empty";
-    li.textContent = { highlight: "這本還沒有劃線", note: "這本還沒有筆記", bookmark: "這本還沒有書籤（按書籤鈕或 B 加）" }[sideTab];
+    li.textContent = query ? "這個分頁沒有符合的項目" : { highlight: "這本還沒有劃線", note: "這本還沒有筆記", bookmark: "這本還沒有書籤（按書籤鈕或 B 加）" }[sideTab];
     list.append(li);
   }
+  // 搜尋會重畫整列，編輯時保留尚未存的字。
+  $("sideq").disabled = !!list.querySelector("textarea");
   tellTyping();
 }
 

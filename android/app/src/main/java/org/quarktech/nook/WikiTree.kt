@@ -124,8 +124,8 @@ internal class WikiTree(private val act: NookActivity) {
 
     private val head by lazy { LinearLayout(act).apply { orientation = LinearLayout.VERTICAL } }
     private val list by lazy {
-        ListView(act).apply {
-            divider = null; itemsCanFocus = true; clipToPadding = false
+        RowList(act).apply {
+            divider = null; clipToPadding = false
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS // 頁首的搜尋框要拿得到焦點
             setPadding(0, 0, 0, dp(16))
             addHeaderView(head, null, false)

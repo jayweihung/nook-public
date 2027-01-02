@@ -2,6 +2,7 @@
 //! 圖、算式、字都在 `nook_draw::math`，這裡只畫旋鈕、把滑鼠交過去、記住撥過的（`nook_core::llm::map::Toys`）。
 
 use std::cell::Cell;
+use std::path::Path;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -33,8 +34,8 @@ pub(crate) struct Toy {
     /// 每張圖在畫面上的位置
     areas: Vec<Rc<Cell<Bounds<Pixels>>>>,
     dials: Vec<Dial>,
-    /// 播放的計時器已經在跑
-    ticking: bool,
+    /// 重設後課號不變，用計時器本身辨認舊回呼。
+    timer: Option<Rc<()>>,
     /// 按著的是第幾張圖、按在哪、抓到東西了沒（沒抓到、沒移動就放開是「點」）
     press: Option<(usize, Point<Pixels>, bool)>,
 }
@@ -57,9 +58,47 @@ impl Toy {
             areas: math.parts().iter().map(|_| Rc::default()).collect(),
             math,
             dials: vec![],
-            ticking: false,
+            timer: None,
             press: None,
         })
+    }
+
+    fn keep(&self, dir: &Path, keep: bool) {
+        Toys::stored(dir).put(&self.key, keep.then(|| self.math.save()), Some(dir));
+    }
+
+    fn start_timer(&mut self) -> Option<Rc<()>> {
+        if !self.math.playing() {
+            self.timer = None;
+            return None;
+        }
+        if self.timer.is_some() {
+            return None;
+        }
+        let timer = Rc::new(());
+        self.timer = Some(timer.clone());
+        Some(timer)
+    }
+
+    fn tick(&mut self, timer: &Rc<()>, dir: Option<&Path>) -> bool {
+        if !self
+            .timer
+            .as_ref()
+            .is_some_and(|active| Rc::ptr_eq(active, timer))
+        {
+            return false;
+        }
+        // 等計時器的這段時間可能已經暫停或重設，不能把清掉的進度又寫回去。
+        if self.math.playing() {
+            self.math.set("tick", 0.);
+            if let Some(dir) = dir {
+                self.keep(dir, true);
+            }
+        }
+        if !self.math.playing() {
+            self.timer = None;
+        }
+        self.timer.is_some()
     }
 
     pub(crate) fn seen(&self) -> Vec<String> {
@@ -94,26 +133,20 @@ impl Root {
 
     /// 圖說在播就每 0.4 秒走一步，播完或換了課就停
     fn toy_tick(&mut self, cx: &mut Context<Self>) {
-        let Some(t) = self.llm.map.toy.as_mut().filter(|t| !t.ticking) else {
+        let Some(timer) = self.llm.map.toy.as_mut().and_then(Toy::start_timer) else {
             return;
         };
-        if !t.math.playing() {
-            return;
-        }
-        t.ticking = true;
-        let key = t.key.clone();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(400))
                 .await;
             let more = this.update(cx, |r, cx| {
-                let Some(t) = r.llm.map.toy.as_mut().filter(|t| t.key == key) else {
+                let Some(t) = r.llm.map.toy.as_mut() else {
                     return false;
                 };
-                t.math.set("tick", 0.0);
-                t.ticking = t.math.playing();
+                let more = t.tick(&timer, nook_core::eda::dir().as_deref());
                 cx.notify();
-                t.ticking
+                more
             });
             if !more.unwrap_or(false) {
                 break;
@@ -127,7 +160,7 @@ impl Root {
         let (Some(t), Some(dir)) = (&self.llm.map.toy, nook_core::eda::dir()) else {
             return;
         };
-        Toys::stored(&dir).put(&t.key, keep.then(|| t.math.save()), Some(&dir));
+        t.keep(&dir, keep);
     }
 
     /// 畫之前要 window 才能做的：滑桿跟旋鈕對齊
@@ -470,4 +503,61 @@ fn toy_line(l: &Line, t: &Tokens) -> Div {
             .text_color(rgb(color))
             .child(l.value.clone()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn playback_survives_lesson_changes_and_reopening() {
+        let dir = std::env::temp_dir().join(format!("nook-play-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let open_crc = || Toy::new("a", "crc", &serde_json::json!({"flip":[3]})).unwrap();
+        let mut t = open_crc();
+        t.math.set("play", 0.);
+        t.keep(&dir, true);
+        let timer = t.start_timer().unwrap();
+        for step in 1..=10 {
+            assert_eq!(t.tick(&timer, Some(&dir)), step < 10);
+            assert_eq!(Toys::stored(&dir).get("a").unwrap()["step"], step);
+        }
+        drop(t);
+
+        let mut other = Toy::new("b", "loops", &serde_json::json!({})).unwrap();
+        other.math.set("play", 0.);
+        let other_timer = other.start_timer().unwrap();
+        other.tick(&other_timer, Some(&dir));
+        drop(other);
+
+        let mut back = open_crc();
+        back.math.load(Toys::stored(&dir).get("a").unwrap());
+        assert_eq!(back.math.save()["step"], 10);
+        assert!(!back.math.playing());
+        back.keep(&dir, false);
+        assert!(!back.tick(&timer, Some(&dir)));
+        let stored = Toys::stored(&dir);
+        assert!(stored.get("a").is_none());
+        assert_eq!(stored.get("b").unwrap()["step"], 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_timer_cannot_advance_restarted_lesson() {
+        let new = || Toy::new("same", "crc", &serde_json::json!({})).unwrap();
+        let mut old = new();
+        old.math.set("play", 0.);
+        let stale = old.start_timer().unwrap();
+        drop(old);
+
+        let mut current = new();
+        current.math.set("play", 0.);
+        let active = current.start_timer().unwrap();
+        assert!(current.start_timer().is_none());
+        assert!(!current.tick(&stale, None));
+        assert_eq!(current.math.save()["step"], 0);
+        assert!(current.tick(&active, None));
+        assert!(!current.tick(&stale, None));
+        assert_eq!(current.math.save()["step"], 1);
+    }
 }

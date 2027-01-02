@@ -153,8 +153,10 @@
   .grip:hover::before, .grip.on::before { background: var(--accent); opacity: 1; }
   @media (hover: hover) and (min-width: 640px) { .grip { display: flex; } }
   #findform { display: flex; gap: 4px; padding: 12px 12px 4px; }
-  #findq { flex: 1; min-width: 0; font: inherit; color: var(--fg); background: var(--bg); border: 0; border-radius: 8px; padding: 6px 10px; }
-  #findq:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  #findq { flex: 1; }
+  #sideq { margin: 0 12px 8px; min-height: 36px; }
+  #findq, #sideq { min-width: 0; font: inherit; color: var(--fg); background: var(--bg); border: 0; border-radius: 8px; padding: 6px 10px; }
+  #findq:focus-visible, #sideq:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   #findform button { color: var(--accent); font-weight: 600; padding: 0 12px; }
   #findrow { display: flex; align-items: center; padding: 4px 16px; color: var(--muted); font-size: 12px; }
   #findrow:not(:has(#findnav:not([hidden]), #findinfo:not(:empty))) { display: none; }
@@ -252,7 +254,7 @@
   <div id="lkcard" hidden></div>
   <aside id="tocside" class="left" hidden aria-label="目錄"><ol id="toclist"></ol></aside>
   <aside id="findside" class="left" hidden aria-label="書內搜尋">
-    <form id="findform"><input id="findq" type="search" maxlength="200" placeholder="找這本書裡的字" aria-label="要找的字"><button id="findgo">找</button></form>
+    <form id="findform"><input id="findq" type="search" autocorrect="off" autocapitalize="off" spellcheck="false" maxlength="200" placeholder="找這本書裡的字" aria-label="要找的字"><button id="findgo">找</button></form>
     <div id="findrow"><div id="findinfo"></div></div>
     <ol id="findlist"></ol>
   </aside>
@@ -262,6 +264,7 @@
       <button data-tab="note" aria-pressed="false">筆記</button>
       <button data-tab="bookmark" aria-pressed="false">書籤</button>
     </nav>
+    <input id="sideq" type="search" autocorrect="off" autocapitalize="off" spellcheck="false" maxlength="200" placeholder="搜尋這個分頁" aria-label="搜尋這個分頁" autocomplete="off">
     <div id="sidecolors" hidden></div>
     <ol id="sidelist"></ol>
   </aside>

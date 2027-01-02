@@ -82,8 +82,8 @@ internal class Library(private val act: NookActivity) {
     private val empty by lazy { LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL } }
     private val foot by lazy { LinearLayout(act).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(16), 0, dp(16), dp(8)) } }
     private val list: ListView by lazy {
-        ListView(act).apply {
-            divider = null; clipToPadding = false; itemsCanFocus = true
+        RowList(act).apply {
+            divider = null; clipToPadding = false
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
             setPadding(0, 0, 0, dp(16))
             addHeaderView(head, null, false)

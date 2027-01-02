@@ -694,8 +694,8 @@ internal class Words(private val act: NookActivity) {
     private val head by lazy { column() }
     private var none: View? = null
     private val list: ListView by lazy {
-        ListView(act).apply {
-            divider = null; clipToPadding = false; itemsCanFocus = true
+        RowList(act).apply {
+            divider = null; clipToPadding = false
             descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS // 頁首的搜尋框要拿得到焦點
             addHeaderView(head, null, false)
             adapter = Rows()

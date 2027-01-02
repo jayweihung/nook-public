@@ -484,8 +484,8 @@ impl Root {
                                                         .ghost()
                                                         .small()
                                                         .label("改動紀錄")
-                                                        .on_click(cx.listener(|r, _, _, cx| {
-                                                            r.open_whats_new(cx)
+                                                        .on_click(cx.listener(|r, _, w, cx| {
+                                                            r.open_whats_new(w, cx)
                                                         })),
                                                 )
                                                 .child(

@@ -368,8 +368,7 @@ struct Root {
     palette: Option<palette::Palette>,
     /// 「這版改了什麼」浮層要列的版本（#758）；空的就沒開
     whats_new: Vec<nook_core::changes::Version>,
-    /// 是設定頁按開的（標題寫「改動紀錄」，不是「已更新到」）
-    whats_new_asked: bool,
+    change_history: whatsnew::History,
     /// 這次開 App 開過的書、Wiki 頁、影音（⌘K 沒打字時列在最上面）
     recent: Vec<palette::Pick>,
     hot: Option<Hot>,
@@ -638,7 +637,7 @@ impl Root {
         let mut root = Root {
             api,
             whats_new,
-            whats_new_asked: false,
+            change_history: Default::default(),
             shelf: Shelf::NoLogin(None),
             shelf_ui: shelf::ShelfUi::default(),
             catalog: catalog::Catalog::default(),
@@ -735,7 +734,7 @@ impl Root {
             }
             Ok("settings") => root.go(Section::Settings, cx),
             #[cfg(debug_assertions)]
-            Ok("whatsnew") => root.open_whats_new(cx),
+            Ok("whatsnew") => root.open_whats_new(window, cx),
             Ok("media") => root.go(Section::Media, cx),
             Ok("hot") => root.go(Section::Hot, cx),
             Ok(s) if s.starts_with("llm") => root.go(Section::Llm, cx),
@@ -3026,10 +3025,10 @@ impl Render for Root {
             .track_focus(&self.focus)
             .map(|d| self.shapes_follow(d, cx))
             // 按住說話的鍵先攔（輸入框有焦點也算）
-            .capture_key_down(cx.listener(|r, ev: &gpui_kit::KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|r, ev: &gpui_kit::KeyDownEvent, window, cx| {
                 if bigfig::key(ev, cx)
                     || r.anim_key(ev, cx)
-                    || r.whats_new_key(ev, cx)
+                    || r.whats_new_key(ev, window, cx)
                     || r.wiki_queue_key(ev, cx)
                     || r.upload_key(ev, cx)
                     || r.natasha_key_down(ev, cx)
@@ -3055,20 +3054,42 @@ impl Render for Root {
                 r.chip_key(ev, window, cx);
                 r.wiki_key(ev, window, cx);
             }))
-            .on_action(cx.listener(|r, _: &ShowLibrary, _, cx| r.go(Section::Library, cx)))
-            .on_action(cx.listener(|r, _: &ShowMedia, _, cx| r.go(Section::Media, cx)))
-            .on_action(cx.listener(|r, _: &ShowWiki, _, cx| r.go(Section::Wiki, cx)))
-            .on_action(cx.listener(|r, _: &ShowHot, _, cx| r.go(Section::Hot, cx)))
-            .on_action(cx.listener(|r, _: &ShowClassroom, _, cx| r.go(Section::Classroom, cx)))
-            .on_action(cx.listener(|r, _: &ShowChip, _, cx| r.visit(Section::Chip, cx)))
-            .on_action(cx.listener(|r, _: &ShowLlm, _, cx| r.visit(Section::Llm, cx)))
-            .on_action(cx.listener(|r, _: &ShowSettings, _, cx| r.go(Section::Settings, cx)))
+            .on_action(cx.listener(|r, _: &ShowLibrary, w, cx| {
+                r.above_log(w, cx, |r, _, cx| r.go(Section::Library, cx))
+            }))
+            .on_action(cx.listener(|r, _: &ShowMedia, w, cx| {
+                r.above_log(w, cx, |r, _, cx| r.go(Section::Media, cx))
+            }))
+            .on_action(cx.listener(|r, _: &ShowWiki, w, cx| {
+                r.above_log(w, cx, |r, _, cx| r.go(Section::Wiki, cx))
+            }))
+            .on_action(cx.listener(|r, _: &ShowHot, w, cx| {
+                r.above_log(w, cx, |r, _, cx| r.go(Section::Hot, cx))
+            }))
+            .on_action(cx.listener(|r, _: &ShowClassroom, w, cx| {
+                r.above_log(w, cx, |r, _, cx| r.go(Section::Classroom, cx))
+            }))
+            .on_action(cx.listener(|r, _: &ShowChip, w, cx| {
+                r.above_log(w, cx, |r, _, cx| r.visit(Section::Chip, cx))
+            }))
+            .on_action(cx.listener(|r, _: &ShowLlm, w, cx| {
+                r.above_log(w, cx, |r, _, cx| r.visit(Section::Llm, cx))
+            }))
+            .on_action(cx.listener(|r, _: &ShowSettings, w, cx| {
+                r.above_log(w, cx, |r, _, cx| r.go(Section::Settings, cx))
+            }))
             .on_action(cx.listener(|r, _: &ZoomIn, w, cx| r.set_look(|l| l.zoom_by(1), w, cx)))
             .on_action(cx.listener(|r, _: &ZoomOut, w, cx| r.set_look(|l| l.zoom_by(-1), w, cx)))
             .on_action(cx.listener(|r, _: &ZoomReset, w, cx| r.set_look(|l| l.zoom = 100, w, cx)))
-            .on_action(cx.listener(|r, _: &ToggleNatasha, _, cx| r.natasha_toggle(cx)))
-            .on_action(cx.listener(|r, _: &ZoomNatasha, _, cx| r.natasha_go(cx)))
-            .on_action(cx.listener(|r, _: &OpenPalette, w, cx| r.palette_toggle(w, cx)))
+            .on_action(cx.listener(|r, _: &ToggleNatasha, w, cx| {
+                r.above_log(w, cx, |r, _, cx| r.natasha_toggle(cx))
+            }))
+            .on_action(cx.listener(|r, _: &ZoomNatasha, w, cx| {
+                r.above_log(w, cx, |r, _, cx| r.natasha_go(cx))
+            }))
+            .on_action(cx.listener(|r, _: &OpenPalette, w, cx| {
+                r.above_log(w, cx, |r, w, cx| r.palette_toggle(w, cx))
+            }))
             .size_full()
             .flex()
             .flex_col()
