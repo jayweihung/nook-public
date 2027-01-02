@@ -400,7 +400,7 @@ pub enum Make {
 }
 
 /// 數學課的互動種類
-const MATH: [&str; 57] = [
+const MATH: [&str; 60] = [
     "vector",
     "matmul",
     "tile",
@@ -458,6 +458,9 @@ const MATH: [&str; 57] = [
     "ring",
     "chain",
     "crc",
+    "system",
+    "ofdm",
+    "cache",
 ];
 
 impl<'de> Deserialize<'de> for Make {

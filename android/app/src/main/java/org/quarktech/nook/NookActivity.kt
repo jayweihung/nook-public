@@ -1199,9 +1199,13 @@ class NookActivity : Activity() {
     internal fun hideKeys() { currentFocus?.let { getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(it.windowToken, 0) } }
     internal fun refresh() {
         if (rec != null || boards.writing || pick.on) { redraw = true; return }
-        val f = currentFocus as? EditText
+        val f = currentFocus
+        val list = if (f == null || f is EditText) null else generateSequence(f.parent) { it.parent }.firstOrNull { it is RowList } as? RowList
+        val spot = list?.spot()
         render()
-        if (f != null && f.isAttachedToWindow && !f.hasFocus()) f.requestFocus()
+        if (f is EditText) { if (f.isAttachedToWindow && !f.hasFocus()) f.requestFocus() }
+        // 排好才有那一列可以放
+        else if (spot != null) page.post { if (list.isAttachedToWindow) spot() }
     }
 
     internal fun text(s: String, size: Float, c: Int, bold: Boolean = false) = TextView(this).apply {

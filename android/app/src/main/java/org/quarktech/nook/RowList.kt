@@ -7,6 +7,7 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.ListView
+import android.widget.TextView
 
 /**
  * 一列有好幾個能按的清單，接鍵盤時用。系統的 ListView 以「一列」為單位：Tab 當成往下一列，同一列右邊的跳過、走到底又繞回來，
@@ -49,6 +50,23 @@ internal class RowList(context: Context) : ListView(context) {
         val at = all.indexOf(now)
         return if (at < 0) null else all.getOrNull(at + if (dir == FOCUS_FORWARD) 1 else -1)
     }
+
+    /** 整頁重畫會把清單拿下來再放回去，焦點在那時就沒了：先記在第幾列第幾個，畫完、排好再叫回傳的那個放回去 */
+    fun spot(): (() -> Unit)? {
+        val now = findFocus()?.takeIf { it !== this } ?: return null
+        val row = getPositionForView(now)
+        val nth = if (row < 0) -1 else getChildAt(row - firstVisiblePosition)?.getFocusables(FOCUS_FORWARD)?.indexOf(now) ?: -1
+        val name = named(now)
+        return if (nth < 0) null else { { back(row, nth, name) } }
+    }
+
+    /** 那一列可能多了或少了幾個：先認名字，名字也變了（整理中 3／8）才照順序 */
+    private fun back(row: Int, nth: Int, name: String) {
+        val all = (getChildAt(row - firstVisiblePosition) as? ViewGroup)?.getFocusables(FOCUS_FORWARD)?.takeIf { it.isNotEmpty() } ?: return
+        (all.getOrNull(nth)?.takeIf { named(it) == name } ?: all.firstOrNull { name.isNotEmpty() && named(it) == name } ?: all.getOrNull(nth) ?: all.last()).requestFocus()
+    }
+
+    private fun named(v: View) = (v.contentDescription ?: (v as? TextView)?.text ?: "").toString()
 
     /** 內容更新會重做每一列：焦點放回同一列的同一個 */
     override fun layoutChildren() {

@@ -13,6 +13,7 @@ mod batch;
 mod bigram;
 mod bits;
 mod budget;
+mod cache;
 mod chain;
 mod confuse;
 mod crc;
@@ -39,6 +40,7 @@ mod lowrank;
 mod mask;
 mod matmul;
 mod noise;
+mod ofdm;
 mod passrate;
 mod pll;
 mod process;
@@ -49,6 +51,7 @@ mod sched;
 mod shape;
 mod softmax;
 mod sweep;
+mod system;
 mod systolic;
 mod tile;
 mod transform;
@@ -170,6 +173,9 @@ enum Kind {
     Eye(eye::Eyes),
     Ring(ring::Ring),
     Chain(chain::Chain),
+    System(system::System),
+    Ofdm(ofdm::Ofdm),
+    Cache(cache::Cache),
     Crc(crc::Crc),
     Process(process::Process),
     // 放堆上：不然 math 的 Kind 整個被它撐大
@@ -259,6 +265,9 @@ impl Math {
             "ring" => Kind::Ring(ring::Ring::new(params)),
             "chain" => Kind::Chain(chain::Chain::new(params)),
             "crc" => Kind::Crc(crc::Crc::new(params)),
+            "system" => Kind::System(system::System::new(params)),
+            "ofdm" => Kind::Ofdm(ofdm::Ofdm::new(params)),
+            "cache" => Kind::Cache(cache::Cache::new(params)),
             _ => return None,
         };
         Some(Math { kind })
@@ -319,6 +328,9 @@ impl Math {
             Kind::Eye(p) => p,
             Kind::Ring(p) => p,
             Kind::Chain(p) => p,
+            Kind::System(p) => p,
+            Kind::Ofdm(p) => p,
+            Kind::Cache(p) => p,
             Kind::Crc(p) => p,
             Kind::Ablate(p) => p.as_ref(),
         }
@@ -379,6 +391,9 @@ impl Math {
             Kind::Eye(p) => p,
             Kind::Ring(p) => p,
             Kind::Chain(p) => p,
+            Kind::System(p) => p,
+            Kind::Ofdm(p) => p,
+            Kind::Cache(p) => p,
             Kind::Crc(p) => p,
             Kind::Ablate(p) => p.as_mut(),
         }

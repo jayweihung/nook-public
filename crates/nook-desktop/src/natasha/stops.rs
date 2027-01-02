@@ -1,6 +1,7 @@
 //! 她念到一半停下來的紀錄：下次說「打斷不了」時查得出那時怎麼了（#1244）。
 //! 只有時刻、停還是接著念、哪一種停法、麥克風多大聲（減掉她的聲音之後、之前）；沒有聲音、沒有字。
-//! 每次送聽寫也一行：她在不在念、幾秒、多大聲、他平常多大聲、跟她正在放的有多像、開麥幾秒、送了沒（#1488 冒出他沒說的字）。
+//! 每次送聽寫也一行：她在不在念、幾秒、多大聲、他平常多大聲、跟她正在放的有多像、開麥幾秒、
+//! 聽寫回了幾個字（只有數字）、送了沒（#1488 冒出他沒說的字、#1552 講了沒反應）。
 //! 只留在這台，登出就刪。
 
 use std::io::Write;
@@ -44,9 +45,10 @@ fn size(s: &Size, got: &Said) -> String {
     let her = if s.over { "她在念" } else { "她沒在念" };
     let usual = s.usual.map_or("不知道".into(), |u| format!("{u:.4}"));
     let alike = s.alike.map_or("沒比".into(), |a| format!("{a:.2}"));
+    let words = s.words.map_or("沒有".into(), |n| n.to_string());
     let at = chrono::Local::now().format("%m-%d %H:%M:%S%.3f");
     format!(
-        "{at} 聽寫 {her} 秒 {:.1} 最大 {:.4} 平常 {usual} 像 {alike} 開麥 {:.1} {what}\n",
+        "{at} 聽寫 {her} 秒 {:.1} 最大 {:.4} 平常 {usual} 像 {alike} 開麥 {:.1} 字 {words} {what}\n",
         s.secs, s.level, s.open
     )
 }
@@ -100,16 +102,21 @@ mod tests {
             usual: None,
             alike: None,
             open: 1.2,
+            words: Some(4),
         };
         let l = size(&s, &Said::Text("那麼快點".into()));
         assert!(
             l.ends_with(
-                " 聽寫 她在念 秒 0.9 最大 0.0112 平常 不知道 像 沒比 開麥 1.2 當成他說的\n"
+                " 聽寫 她在念 秒 0.9 最大 0.0112 平常 不知道 像 沒比 開麥 1.2 字 4 當成他說的\n"
             ),
             "{l}"
         );
+        // 「等一下」：那行剩下的字全是固定的說法，原字不會多出來
+        let l = size(&s, &Said::Hold);
+        assert!(l.ends_with(" 開麥 1.2 字 4 等一下\n"), "{l}");
         let s = Size {
             alike: Some(0.912),
+            words: None,
             ..s
         };
         let hers = Said::Error {
@@ -117,7 +124,7 @@ mod tests {
             login: false,
         };
         let l = size(&s, &hers);
-        assert!(l.contains(" 像 0.91 開麥 1.2 像她的聲音\n"), "{l}");
+        assert!(l.contains(" 像 0.91 開麥 1.2 字 沒有 像她的聲音\n"), "{l}");
         let other = Said::Error {
             why: "伺服器說了什麼".into(),
             login: false,

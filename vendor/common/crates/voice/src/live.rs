@@ -988,6 +988,8 @@ pub struct Size {
     pub alike: Option<f32>,
     /// 麥克風開了幾秒
     pub open: f32,
+    /// 聽寫回了幾個字（空白、標點不算），只有數字；沒有字、沒接上、太小聲的是 `None`
+    pub words: Option<usize>,
 }
 
 /// 一句聽寫的結果
@@ -1174,6 +1176,8 @@ impl Live {
             return Said::Drop;
         };
         let got = got.map(|(t, _)| t);
+        // 「等一下」那種結果不帶字，要在判斷之前數
+        let words = got.as_ref().map_or(0, |t| letters(t).count());
         loop {
             match self.with(|c| c.settled(n)) {
                 Some(Some(true)) => break,
@@ -1229,6 +1233,7 @@ impl Live {
             Said::Error { why, .. } => [UNCLEAR, TOO_FAINT, HER_SOUND].contains(&why.as_str()),
             _ => false,
         };
+        let faint = matches!(&out, Said::Error { why, .. } if why == TOO_FAINT);
         self.with(|c| {
             c.sizes.insert(
                 n,
@@ -1239,6 +1244,7 @@ impl Live {
                     usual: c.normal(),
                     alike: like.map(|l| l.0),
                     open: c.at as f32 / SEC as f32,
+                    words: (words > 0 && !faint).then_some(words),
                 },
             );
             while c.sizes.len() > FLYING {
@@ -2743,6 +2749,30 @@ mod tests {
         });
         let n = n.unwrap();
         live.say(n, "", |_| Ok(Some(text.to_owned())))
+    }
+
+    #[test]
+    fn 字數在判斷之前就數好_等一下也有_沒字的沒有() {
+        let words = |text: &str| {
+            let live = Live::new(true);
+            let out = said(&live, text);
+            (out, live.sized(1).unwrap().words)
+        };
+        assert_eq!(words("等一下，等 一下。"), (Said::Hold, Some(6)));
+        let long = "那為什麼 RC 要等？";
+        assert_eq!(words(long), (Said::Text(long.into()), Some(8)));
+        assert_eq!(words("。 "), (Said::Text("。".into()), None));
+        assert_eq!(words(""), (Said::Again, None));
+        let live = Live::new(true);
+        let n = live.with(|c| {
+            c.first = Some(0);
+            let n = c.send(0);
+            c.done.insert(n);
+            n
+        });
+        let out = live.say(n.unwrap(), "", |_| Err(Fail::Other("連不上伺服器".into())));
+        assert!(matches!(out, Said::Error { .. }));
+        assert_eq!(live.sized(n.unwrap()).unwrap().words, None);
     }
 
     /// 會動到 [`KEPT`] 的一次跑一題
