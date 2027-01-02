@@ -400,7 +400,7 @@ pub enum Make {
 }
 
 /// 數學課的互動種類
-const MATH: [&str; 60] = [
+const MATH: [&str; 62] = [
     "vector",
     "matmul",
     "tile",
@@ -461,6 +461,8 @@ const MATH: [&str; 60] = [
     "system",
     "ofdm",
     "cache",
+    "mixdown",
+    "incast",
 ];
 
 impl<'de> Deserialize<'de> for Make {
@@ -778,6 +780,13 @@ impl Map {
             .chain(track.map(|t| &t.title))
             .find(|s| !s.is_empty())
             .map_or_else(|| k.to_owned(), String::clone)
+    }
+
+    /// 課頁的「先學過：…」。全圖還沒拿到就先不寫：那時只有代號，看不懂
+    pub fn needs_line(map: Option<&Map>, l: &Lesson) -> Option<String> {
+        let map = map.filter(|_| !l.needs.is_empty())?;
+        let names: Vec<_> = l.needs.iter().map(|k| map.name(k)).collect();
+        Some(format!("先學過：{}", names.join("、")))
     }
 
     /// 這課那條軌的課，照順序（換軌不跳過去）
@@ -1722,6 +1731,18 @@ mod tests {
         assert_eq!(m.name(&m.stages[0].steps[0].key), "文字變數字");
         assert_eq!(m.name("math"), "數學");
         assert_eq!(m.name("nowhere"), "nowhere");
+        let lesson = |needs: &[&str]| -> Lesson {
+            serde_json::from_value(
+                serde_json::json!({"key": "attn-1", "title": "注意力", "needs": needs}),
+            )
+            .unwrap()
+        };
+        let l = lesson(&["math", "text-2"]);
+        let line = Map::needs_line(Some(&m), &l).unwrap();
+        assert_eq!(line, "先學過：數學、BPE：常一起出現的就合成一塊");
+        // 全圖還沒拿到：不把代號寫出來
+        assert_eq!(Map::needs_line(None, &l), None);
+        assert_eq!(Map::needs_line(Some(&m), &lesson(&[])), None);
         let text = &build.steps[0].lessons;
         assert!(text[0].done && !text[0].now);
         assert!(text[1].now && text[1].ready);

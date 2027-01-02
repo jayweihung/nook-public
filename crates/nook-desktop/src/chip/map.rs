@@ -67,11 +67,16 @@ impl Root {
         self.chip.map.asked = None;
     }
 
-    /// 每次畫晶片頁之前：今天還沒拿過就拿
-    pub(super) fn cm_tick(&mut self, cx: &mut Context<Self>) {
+    /// 全圖今天還沒拿過就拿
+    pub(crate) fn cm_need(&mut self, cx: &mut Context<Self>) {
         if self.chip.map.asked != Some(today()) && self.api.is_some() {
             self.cm_load(cx);
         }
+    }
+
+    /// 每次畫晶片頁之前
+    pub(super) fn cm_tick(&mut self, cx: &mut Context<Self>) {
+        self.cm_need(cx);
         self.cm_station(cx);
         self.lab_tick(cx);
         self.mychip_tick(cx);

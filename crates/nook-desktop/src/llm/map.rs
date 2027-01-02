@@ -126,6 +126,10 @@ impl Root {
     /// `lab`：從「今天再考」來的，課畫出來就捲到那題；`seen`：記成看到這課
     fn map_enter(&mut self, key: String, lab: Option<String>, seen: bool, cx: &mut Context<Self>) {
         let Some(api) = self.api.clone() else { return };
+        // 重開接回晶片課時沒經過晶片頁：「先學過」和上、下一課要用全圖
+        if home(&key) == CHIP {
+            self.cm_need(cx);
+        }
         let p = &mut self.llm.map;
         p.from_chip = home(&key) == CHIP;
         if p.tour.open.as_deref() != Some(key.as_str()) {
@@ -564,16 +568,7 @@ impl Root {
     fn map_lesson_body(&self, l: &Lesson, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let tour = &self.llm.map.tour;
         let map = tour.atlas(self.cm_map());
-        let name = |k: &String| map.map_or_else(|| k.clone(), |m| m.name(k));
-        let needs = (!l.needs.is_empty()).then(|| {
-            muted(
-                format!(
-                    "先學過：{}",
-                    l.needs.iter().map(name).collect::<Vec<_>>().join("、")
-                ),
-                t,
-            )
-        });
+        let needs = Map::needs_line(map, l).map(|s| muted(s, t));
         let mut n = 0;
         let mut step = |head: &str, body: Div| {
             n += 1;

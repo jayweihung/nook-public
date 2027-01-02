@@ -28,6 +28,7 @@ mod eye;
 mod gelu;
 mod grad;
 mod graph;
+mod incast;
 mod inference;
 mod latency;
 mod line;
@@ -39,6 +40,7 @@ mod losses;
 mod lowrank;
 mod mask;
 mod matmul;
+mod mixdown;
 mod noise;
 mod ofdm;
 mod passrate;
@@ -176,6 +178,8 @@ enum Kind {
     System(system::System),
     Ofdm(ofdm::Ofdm),
     Cache(cache::Cache),
+    Mixdown(mixdown::Mixdown),
+    Incast(incast::Incast),
     Crc(crc::Crc),
     Process(process::Process),
     // 放堆上：不然 math 的 Kind 整個被它撐大
@@ -268,6 +272,8 @@ impl Math {
             "system" => Kind::System(system::System::new(params)),
             "ofdm" => Kind::Ofdm(ofdm::Ofdm::new(params)),
             "cache" => Kind::Cache(cache::Cache::new(params)),
+            "mixdown" => Kind::Mixdown(mixdown::Mixdown::new(params)),
+            "incast" => Kind::Incast(incast::Incast::new(params)),
             _ => return None,
         };
         Some(Math { kind })
@@ -331,6 +337,8 @@ impl Math {
             Kind::System(p) => p,
             Kind::Ofdm(p) => p,
             Kind::Cache(p) => p,
+            Kind::Mixdown(p) => p,
+            Kind::Incast(p) => p,
             Kind::Crc(p) => p,
             Kind::Ablate(p) => p.as_ref(),
         }
@@ -394,6 +402,8 @@ impl Math {
             Kind::System(p) => p,
             Kind::Ofdm(p) => p,
             Kind::Cache(p) => p,
+            Kind::Mixdown(p) => p,
+            Kind::Incast(p) => p,
             Kind::Crc(p) => p,
             Kind::Ablate(p) => p.as_mut(),
         }

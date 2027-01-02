@@ -154,11 +154,7 @@ pub(crate) fn chip() -> Option<(String, String)> {
 }
 
 fn lesson(g: &Seat, l: &Lesson) -> Value {
-    let (needs, (prev, next)) = atlas(&g.tour, |map| {
-        let name = |k: &String| map.map_or_else(|| k.clone(), |m| m.name(k));
-        let needs: Vec<_> = l.needs.iter().map(name).collect();
-        (needs.join("、"), g.tour.near(map))
-    });
+    let (needs, (prev, next)) = atlas(&g.tour, |map| (Map::needs_line(map, l), g.tour.near(map)));
     let b = &l.build;
     let kind = match b.kind {
         Make::Desk => "desk",
@@ -183,7 +179,7 @@ fn lesson(g: &Seat, l: &Lesson) -> Value {
         .map(|r| json!({"slug": r.slug, "title": if r.title.is_empty() { &r.slug } else { &r.title }}));
     json!({
         "key": l.key, "no": l.no, "title": l.title,
-        "needs": (!l.needs.is_empty()).then(|| format!("先學過：{needs}")),
+        "needs": needs,
         "goal": (!l.goal.is_empty()).then(|| format!("學完：{}", l.goal)),
         "note": (!l.note.is_empty()).then(|| json!({"name": NOTE, "paras": l.notes()})),
         "myth": (!l.myth.is_empty()).then(|| json!({"name": MYTH, "open": MYTH_OPEN, "text": l.myth})),
