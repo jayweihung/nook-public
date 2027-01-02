@@ -15,21 +15,25 @@ mod bits;
 mod budget;
 mod cache;
 mod chain;
+mod clos;
 mod confuse;
 mod crc;
 mod deriv;
 mod descent;
 mod dpo;
 mod dram;
+mod energy;
 mod entropy;
 mod eval;
 mod expo;
 mod eye;
+mod faults;
 mod gelu;
 mod grad;
 mod graph;
 mod incast;
 mod inference;
+mod inflight;
 mod latency;
 mod line;
 mod load;
@@ -51,12 +55,14 @@ mod sample;
 mod scale;
 mod sched;
 mod shape;
+mod shmoo;
 mod softmax;
 mod sweep;
 mod system;
 mod systolic;
 mod tile;
 mod transform;
+mod wafer;
 mod winrate;
 mod xbar;
 mod xent;
@@ -180,6 +186,12 @@ enum Kind {
     Cache(cache::Cache),
     Mixdown(mixdown::Mixdown),
     Incast(incast::Incast),
+    Faults(faults::Faults),
+    Shmoo(shmoo::Shmoo),
+    Clos(clos::Clos),
+    Wafer(wafer::Wafer),
+    Energy(energy::Energy),
+    Inflight(inflight::Inflight),
     Crc(crc::Crc),
     Process(process::Process),
     // 放堆上：不然 math 的 Kind 整個被它撐大
@@ -274,6 +286,12 @@ impl Math {
             "cache" => Kind::Cache(cache::Cache::new(params)),
             "mixdown" => Kind::Mixdown(mixdown::Mixdown::new(params)),
             "incast" => Kind::Incast(incast::Incast::new(params)),
+            "faults" => Kind::Faults(faults::Faults::new(params)),
+            "shmoo" => Kind::Shmoo(shmoo::Shmoo::new(params)),
+            "clos" => Kind::Clos(clos::Clos::new(params)),
+            "wafer" => Kind::Wafer(wafer::Wafer::new(params)),
+            "energy" => Kind::Energy(energy::Energy::new(params)),
+            "inflight" => Kind::Inflight(inflight::Inflight::new(params)),
             _ => return None,
         };
         Some(Math { kind })
@@ -339,6 +357,12 @@ impl Math {
             Kind::Cache(p) => p,
             Kind::Mixdown(p) => p,
             Kind::Incast(p) => p,
+            Kind::Faults(p) => p,
+            Kind::Shmoo(p) => p,
+            Kind::Clos(p) => p,
+            Kind::Wafer(p) => p,
+            Kind::Energy(p) => p,
+            Kind::Inflight(p) => p,
             Kind::Crc(p) => p,
             Kind::Ablate(p) => p.as_ref(),
         }
@@ -404,6 +428,12 @@ impl Math {
             Kind::Cache(p) => p,
             Kind::Mixdown(p) => p,
             Kind::Incast(p) => p,
+            Kind::Faults(p) => p,
+            Kind::Shmoo(p) => p,
+            Kind::Clos(p) => p,
+            Kind::Wafer(p) => p,
+            Kind::Energy(p) => p,
+            Kind::Inflight(p) => p,
             Kind::Crc(p) => p,
             Kind::Ablate(p) => p.as_mut(),
         }
@@ -1379,6 +1409,34 @@ pub(super) mod tests {
                 assert!(!hit, "{w} {} 疊到 {}", a.0, o.0);
             }
         }
+    }
+
+    /// 看樣子用：把一種互動畫成 <資料夾>/<名字>.svg，名字開頭是 light 就用淺色
+    pub(super) fn sample(dir: &std::ffi::OsStr, name: &str, s: &dyn Panel, w: f64) {
+        use qt_chart::render::svg::{svg, Layer};
+        let light = WaveColors {
+            c: crate::stats::Colors {
+                bg: 0xfcfaf6,
+                fg: 0x2c2a27,
+                muted: 0x77726a,
+                line: 0xe4ded3,
+                accent: 0x8f5a2b,
+            },
+            ..crate::chip_theme::WAVE
+        };
+        let theme = if name.starts_with("light") {
+            light
+        } else {
+            crate::chip_theme::WAVE
+        };
+        let (p, h) = (s.prims(0, w, &theme, &FixedWidthMeasurer), s.height(0, w));
+        let layer = Layer {
+            origin: (0.0, 0.0),
+            clip: (0.0, 0.0, w, h),
+            prims: &p,
+        };
+        let image = svg(w, h, 1.0, &css(theme.c.bg), &[layer]);
+        std::fs::write(std::path::Path::new(dir).join(format!("{name}.svg")), image).unwrap();
     }
 
     pub(super) fn clean(m: &Math, parts: usize) {

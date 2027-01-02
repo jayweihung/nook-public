@@ -184,11 +184,13 @@ internal class LlmMath(private val act: NookActivity) {
                     if (label.isNotEmpty()) box.put(name, 8)
                     box.put(row, 4)
                 }
-                var had = -1
+                // 選項也會跟著別的旋鈕換（雜湊能拆流、分散時不能），只看選了第幾個會留下舊的那批
+                var had: Pair<Int, List<String>>? = null
                 return { j ->
-                    if (j.optInt("at") != had) {
-                        had = j.optInt("at"); row.removeAllViews()
-                        strs(j.optJSONArray("options")).forEachIndexed { n, s -> row.addView(act.chip(s, n == had) { got(set(key, n.toDouble())) }) }
+                    val now = j.optInt("at") to strs(j.optJSONArray("options"))
+                    if (now != had) {
+                        had = now; row.removeAllViews()
+                        now.second.forEachIndexed { n, s -> row.addView(act.chip(s, n == now.first) { got(set(key, n.toDouble())) }) }
                     }
                 }
             }

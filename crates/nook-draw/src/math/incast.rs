@@ -331,7 +331,7 @@ impl Incast {
             let color = if used {
                 c.c.muted
             } else {
-                mix(c.c.bg, c.c.muted, 0.35)
+                mix(c.c.bg, c.c.muted, 0.6)
             };
             segment(out, (x0, y(level)), (x1, y(level)), color, 1.0, true);
             let label = format!("{name} {}", level / 1000.0);

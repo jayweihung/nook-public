@@ -379,6 +379,7 @@ fn build(pb: &mut PathBuilder, ops: &[PathOp], at: &dyn Fn(f64, f64) -> Point<Pi
     let mut cur = (0., 0.);
     // closePath 回到這段子路徑的起點
     let mut start = (0., 0.);
+    let mut spare = ARC_SPARE;
     for op in ops {
         match *op {
             PathOp::MoveTo(x, y) => {
@@ -432,9 +433,9 @@ fn build(pb: &mut PathBuilder, ops: &[PathOp], at: &dyn Fn(f64, f64) -> Point<Pi
                 cur = t2;
             }
             PathOp::Arc(cx, cy, r, a0, a1, ccw) => {
-                // 折線近似，24 段一圈
+                // 折線近似
                 let span = if ccw { a0 - a1 } else { a1 - a0 };
-                let n = ((span.abs() / std::f64::consts::TAU) * 24.).ceil().max(1.) as usize;
+                let n = pieces(span, r, 24., &mut spare);
                 for k in 0..=n {
                     let a = a0 + (a1 - a0) * k as f64 / n as f64;
                     let p = (cx + r * a.cos(), cy + r * a.sin());
@@ -445,7 +446,7 @@ fn build(pb: &mut PathBuilder, ops: &[PathOp], at: &dyn Fn(f64, f64) -> Point<Pi
             PathOp::Ellipse(cx, cy, rx, ry, rot, a0, a1, ccw) => {
                 // 跟 Arc 一樣折線近似，再轉 rot（網站只用 rot 0、0..2π）
                 let span = if ccw { a0 - a1 } else { a1 - a0 };
-                let n = ((span.abs() / std::f64::consts::TAU) * 48.).ceil().max(1.) as usize;
+                let n = pieces(span, rx.max(ry), 48., &mut spare);
                 let (sr, cr) = rot.sin_cos();
                 for k in 0..=n {
                     let a = a0 + (a1 - a0) * k as f64 / n as f64;
@@ -459,9 +460,79 @@ fn build(pb: &mut PathBuilder, ops: &[PathOp], at: &dyn Fn(f64, f64) -> Point<Pi
     }
 }
 
+/// 一條弧最多幾段：半徑和角度可能來自使用者的檔案，再大也不能卡住畫面
+const ARC_MOST: usize = 180;
+/// 一條路徑裡的弧，合起來最多比原本的段數多幾段；用完就照原本的段數畫
+const ARC_SPARE: usize = 4096;
+
+/// 弧線用幾段直線畫：一圈至少 `least` 段，圓越大切越細，直線離真的圓不超過 0.1 點
+/// （半徑 650 點以上受 `ARC_MOST` 限制）。多切的從 `spare` 扣
+fn pieces(span: f64, r: f64, least: f64, spare: &mut usize) -> usize {
+    // 先轉整數：NaN 變 0、無限大變最大，都夾得住
+    let limit = |n: f64| (n.ceil() as usize).clamp(1, ARC_MOST);
+    let fine = 2. * (1. - 0.1 / r.abs().max(0.1)).acos();
+    let base = limit(span.abs() / std::f64::consts::TAU * least);
+    let more = limit(span.abs() / fine).saturating_sub(base);
+    if more > *spare {
+        return base;
+    }
+    *spare -= more;
+    base + more
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // mutation：不看半徑、固定段數 → 紅
+    #[test]
+    fn big_circles_stay_round() {
+        let tau = std::f64::consts::TAU;
+        let count = |span: f64, r: f64, least: f64| pieces(span, r, least, &mut ARC_SPARE.clone());
+        for (r, most) in [
+            (0., 0.1),
+            (0.05, 0.1),
+            (3.5, 0.1),
+            (11., 0.1),
+            (150., 0.1),
+            (600., 0.1),
+            (2000., 0.35),
+        ] {
+            let n = count(tau, r, 24.);
+            let off = r * (1. - (tau / n as f64 / 2.).cos());
+            assert!(
+                n >= 24 && off < most + 1e-9,
+                "半徑 {r} 切 {n} 段，離圓 {off}"
+            );
+        }
+        // 小點不多花，橢圓照舊至少 48
+        assert_eq!(count(tau, 3.5, 24.), 24);
+        assert_eq!(count(-tau / 4., 3.5, 24.), 6);
+        assert_eq!(count(tau, 3.5, 48.), 48);
+    }
+
+    // mutation：拿掉 ARC_MOST、不扣 spare、扣完還照細的畫 → 紅
+    #[test]
+    fn arcs_from_files_cannot_flood() {
+        let tau = std::f64::consts::TAU;
+        for (span, r) in [
+            (tau, 1e12),
+            (tau, f64::INFINITY),
+            (1e15, 5.),
+            (f64::INFINITY, 5.),
+        ] {
+            assert_eq!(
+                pieces(span, r, 24., &mut ARC_SPARE.clone()),
+                180,
+                "{span} {r}"
+            );
+        }
+        assert_eq!(pieces(f64::NAN, f64::NAN, 24., &mut 0), 1);
+        let mut spare = ARC_SPARE;
+        let all: usize = (0..10_000).map(|_| pieces(tau, 1e6, 24., &mut spare)).sum();
+        assert!(all <= 10_000 * 24 + ARC_SPARE, "{all}");
+        assert_eq!(pieces(tau, 1e6, 24., &mut spare), 24);
+    }
 
     #[test]
     fn css_colors() {
